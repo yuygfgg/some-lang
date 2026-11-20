@@ -1,6 +1,6 @@
 //! Deterministic abstract worklists for one-body and interprocedural analysis.
 //!
-//! [`analyze_body`] keeps the M1 single-body engine. [`analyze_program`]
+//! [`analyze_body`] checks one body. [`analyze_program`]
 //! tabulates whole entry states for reached contexts: it interns immutable
 //! context keys, registers waiters, and drives calls, returns, status
 //! propagation, and recursion through one FIFO worklist. No analysis step uses
@@ -129,7 +129,7 @@ pub enum AnalysisFailure {
     Preparation { body: BodyId, error: PrepareError },
     /// A configured limit was exceeded.
     Incomplete(AnalysisIncomplete),
-    /// A reachable transfer has no implementation in this milestone.
+    /// The solver has no transfer rule for a reachable operation.
     Unsupported(UnsupportedOp),
     /// The solver found an inconsistent body or internal table.
     Internal(AnalysisError),

@@ -1,4 +1,4 @@
-//! M3 interprocedural preparation, context-table, and boundary tests.
+//! Interprocedural preparation, context-table, and boundary tests.
 
 mod support;
 

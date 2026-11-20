@@ -1,8 +1,8 @@
 # PoC Compiler Implementation Decisions
 
 This document records implementation choices for the sequential PoC defined in
-[the syntax specification](syntax-poc.md). The capability rules come from
-[the semantic design](notes-v2-draft.md). Choose the smallest implementation that
+[the syntax specification](../syntax.md). The capability rules come from
+[the semantic design](../semantics.md). Choose the smallest implementation that
 preserves those rules and can test their observable effects.
 
 ## 1. Execution Target and Structure
@@ -228,7 +228,7 @@ Required checks include:
 - Accepted concrete executions remain covered by their abstract states.
 - All positive and negative cases in the syntax specification have tests.
 
-Use the [matrix calibration example](examples/row_pipeline.md) as a combined
+Use the [matrix calibration example](../../examples/row_pipeline.md) as a combined
 positive case. It specifies source-cell results, standard output, and the prelude
 contracts needed to check the program.
 

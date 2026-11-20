@@ -1,4 +1,4 @@
-//! M1 abstract transfer gate tests.
+//! Abstract transfer rule tests.
 //!
 //! These tests drive `analysis::transfer` with explicit prepared shapes and
 //! small typed MIR bodies. State seeds are constructed directly so each test

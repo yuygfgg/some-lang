@@ -54,7 +54,7 @@ pub struct Activation {
     pub id: ActivationId,
     /// The executing body.
     pub body: BodyId,
-    /// Admitted type arguments (empty in M1).
+    /// Admitted type arguments for this activation.
     pub type_arguments: Vec<TypeId>,
     /// Root local cells indexed by `LocalId`.
     pub locals: Vec<CellId>,
@@ -62,7 +62,7 @@ pub struct Activation {
     pub point: ProgramPoint,
     /// Where a normal return continues.
     pub return_to: Option<ReturnContinuation>,
-    /// An optional generator frame cell (unused in M1).
+    /// The frame cell for a generator activation.
     pub frame: Option<CellId>,
     pending_cleanup: Option<Vec<destruction::Work>>,
     drop_receiver: Option<CellId>,
@@ -446,8 +446,7 @@ impl<'a> Machine<'a> {
         &self.output
     }
 
-    /// Append output bytes. M1 has no MIR output operation; this is a public
-    /// runtime hook for later intrinsic support and tests.
+    /// Append bytes to the program's output.
     pub fn emit_output(&mut self, bytes: &[u8]) {
         self.output.extend_from_slice(bytes);
     }

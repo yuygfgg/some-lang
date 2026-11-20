@@ -1,4 +1,4 @@
-//! Durable structural audit for completed milestones M0-M3 and partial M4.
+//! Structural invariants shared across compiler stages.
 //!
 //! These assertions are intentionally independent of any one source fixture.
 //! They protect invariants that must remain true as the compiler grows:

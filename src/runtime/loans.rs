@@ -2,7 +2,7 @@
 //!
 //! Loans are the runtime authority model. The permission store records
 //! ownership tokens and the delegated controller of each loan. Both are checked
-//! independently of the abstract analysis in later milestones.
+//! independently of the abstract analysis.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

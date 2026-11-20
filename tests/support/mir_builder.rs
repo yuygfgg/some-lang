@@ -49,7 +49,7 @@ impl TestProgram {
         self.constants.get(id)
     }
 
-    /// Verify the complete program with M1 context.
+    /// Verify the bodies with the program's signatures, types, and constants.
     pub fn verify(&self) -> Vec<Diagnostic> {
         let bodies: Vec<&TypedBody> = self.bodies.iter().collect();
         verify_program(&bodies, &self.signatures, &self.types, &self.constants)

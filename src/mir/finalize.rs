@@ -11,7 +11,7 @@
 //! use `move` explicitly.
 //!
 //! Finalization also inserts the storage-liveness and void-return
-//! initialization operations that the M2 source subset needs before analysis
+//! initialization operations that typed bodies need before analysis
 //! and execution. It clears a reused temporary destination immediately before a
 //! write so loop iterations observe vacant storage. These inserted operations
 //! are concrete and deterministic.

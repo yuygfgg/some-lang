@@ -1,6 +1,6 @@
 //! Regression tests for interprocedural capability boundaries.
 //!
-//! Every program here uses only M3-supported syntax. The suite focuses on
+//! The suite covers
 //! reference-parameter call/return, shared-holder accounting, caller argument
 //! temporaries, exclusive-target restoration, and recursion.
 

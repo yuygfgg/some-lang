@@ -1,4 +1,4 @@
-//! End-to-end source-to-MIR-to-runtime tests for the M2 subset.
+//! End-to-end tests for source lowering and execution.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -4,8 +4,7 @@
 //! parameter/role relation in a [`CallMapping`]. It never mutates solver tables.
 //! The implementation starts from the complete relevant connected component
 //! and only removes facts that belong to prepared callee-local roles or that
-//! the callee exit replaces. This is deliberately conservative; no framing
-//! optimization drops caller facts in M3.
+//! the callee exit replaces.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

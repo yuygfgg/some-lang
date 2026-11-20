@@ -1,8 +1,6 @@
 //! Array literal, index place, and slice place lowering/typing tests.
 //!
-//! These tests inspect lowered draft MIR and finalized typed MIR. Array
-//! iteration, intrinsics, and runtime execution of owned arrays are deferred to
-//! later milestones.
+//! These tests inspect both draft and finalized MIR.
 
 use std::collections::BTreeMap;
 

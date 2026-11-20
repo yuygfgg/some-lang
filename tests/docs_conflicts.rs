@@ -2,7 +2,7 @@
 //!
 //! These tests pin the sound source rules that resolve the documented
 //! spec/implementation conflicts. They are executable assertions for
-//! `syntax-poc.md`, `docs/language-guide.md`, `docs/implementation-decisions.md`,
+//! `docs/syntax.md`, `docs/language-guide.md`, `docs/implementation-decisions.md`,
 //! and `docs/conformance-map.md`.
 
 use some_lang::analysis::AnalysisLimits;

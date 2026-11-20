@@ -1,4 +1,4 @@
-//! Source-to-draft-MIR lowering tests for the M2 core subset.
+//! Source-to-draft-MIR lowering tests.
 
 use some_lang::diagnostic::Diagnostic;
 use some_lang::frontend::parse_source;

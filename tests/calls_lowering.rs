@@ -1,4 +1,4 @@
-//! Direct-call lowering, finalization, and verification tests for M3.
+//! Direct-call lowering, finalization, and verification tests.
 
 use std::collections::BTreeMap;
 

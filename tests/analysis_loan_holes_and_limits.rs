@@ -51,12 +51,12 @@ fn main() -> void {
 }
 
 #[test]
-fn k2_drop_through_exclusive_reference_vacates_referent() {
+fn drop_through_exclusive_reference_vacates_referent() {
     let source = r#"
 fn f(r: &mut i64) -> void { drop *r; }
 fn main() -> void { let @x: i64 = 1; f(&mut x); print_i64(x); }
 "#;
-    rejects("k2_drop_deref.lang", source);
+    rejects("drop_deref.lang", source);
 
     let aggregate = r#"
 struct S { a: Box<i64>; }
@@ -68,11 +68,11 @@ fn main() -> void {
     drop s;
 }
 "#;
-    rejects("k2_drop_deref_aggregate.lang", aggregate);
+    rejects("drop_deref_aggregate.lang", aggregate);
 }
 
 #[test]
-fn k3_dynamic_drop_records_family_hole_across_calls_and_push() {
+fn dynamic_drop_records_family_hole_across_calls_and_push() {
     let local = r#"
 fn f(i: usize) -> void {
     let @a: Array<i64> = [10, 20, 30];
@@ -82,7 +82,7 @@ fn f(i: usize) -> void {
 }
 fn main() -> void { f(0); }
 "#;
-    rejects("k3_dynamic_drop.lang", local);
+    rejects("dynamic_drop.lang", local);
 
     let cross_call = r#"
 fn punch(a: &mut Array<i64>, i: usize) -> void { drop a[i]; }
@@ -93,7 +93,7 @@ fn main() -> void {
     drop a;
 }
 "#;
-    rejects("k3_dynamic_drop_call.lang", cross_call);
+    rejects("dynamic_drop_call.lang", cross_call);
 
     let cross_slice = r#"
 fn f(a: &mut [i64], i: usize) -> void { drop a[i]; }
@@ -104,7 +104,7 @@ fn main() -> void {
     drop a;
 }
 "#;
-    rejects("k3_dynamic_drop_slice.lang", cross_slice);
+    rejects("dynamic_drop_slice.lang", cross_slice);
 
     let pushed = r#"
 fn f(i: usize) -> void {
@@ -116,11 +116,11 @@ fn f(i: usize) -> void {
 }
 fn main() -> void { f(0); }
 "#;
-    rejects("k3_dynamic_drop_push.lang", pushed);
+    rejects("dynamic_drop_push.lang", pushed);
 }
 
 #[test]
-fn k4_loop_guard_does_not_readmit_dropped_field() {
+fn loop_guard_does_not_readmit_dropped_field() {
     let source = r#"
 struct R { a: Box<i64>; b: Box<i64>; }
 fn go(n: i64) -> void {
@@ -136,11 +136,11 @@ fn go(n: i64) -> void {
 }
 fn main() -> void { go(1); }
 "#;
-    rejects("k4_loop_guarded_drop.lang", source);
+    rejects("loop_guarded_drop.lang", source);
 }
 
 #[test]
-fn k9_aggregate_element_holes_survive_push_and_remove() {
+fn aggregate_element_holes_survive_push_and_remove() {
     let push = r#"
 fn main() -> void {
     let @a: Array<[i64;2]> = [[1,2],[3,4]];
@@ -151,7 +151,7 @@ fn main() -> void {
     drop a;
 }
 "#;
-    rejects("k9_push_hole.lang", push);
+    rejects("push_hole.lang", push);
 
     let remove = r#"
 fn main() -> void {
@@ -164,7 +164,7 @@ fn main() -> void {
     drop a;
 }
 "#;
-    rejects("k9_remove_hole.lang", remove);
+    rejects("remove_hole.lang", remove);
 
     let nested = r#"
 fn main() -> void {
@@ -176,11 +176,11 @@ fn main() -> void {
     drop a;
 }
 "#;
-    rejects("k9_nested_push_hole.lang", nested);
+    rejects("nested_push_hole.lang", nested);
 }
 
 #[test]
-fn h1_call_boolean_assumption_is_invalidated_by_a_write() {
+fn call_boolean_assumption_is_invalidated_by_a_write() {
     let source = r#"
 fn f(@b: bool) -> void {
     b = false;
@@ -191,7 +191,7 @@ fn f(@b: bool) -> void {
 }
 fn main() -> void { f(true); }
 "#;
-    rejects("h1_assume_overwrite.lang", source);
+    rejects("assume_overwrite.lang", source);
 
     let nonterminating = r#"
 fn f(@b: bool) -> void {
@@ -203,11 +203,11 @@ fn f(@b: bool) -> void {
 }
 fn main() -> void { f(true); }
 "#;
-    rejects("h1_assume_nontermination.lang", nonterminating);
+    rejects("assume_nontermination.lang", nonterminating);
 }
 
 #[test]
-fn h2_mutable_borrow_poisons_boolean_constant() {
+fn mutable_borrow_poisons_boolean_constant() {
     let source = r#"
 fn set_false(p: &mut bool) -> void { *p = false; }
 fn main() -> void {
@@ -219,11 +219,11 @@ fn main() -> void {
     let z: i64 = x;
 }
 "#;
-    rejects("h2_alias_const.lang", source);
+    rejects("alias_const.lang", source);
 }
 
 #[test]
-fn m11_store_chain_reaches_a_true_entry_assumption() {
+fn store_chain_reaches_a_true_entry_assumption() {
     let source = r#"
 fn f(@b: bool) -> void {
     let c: bool = b;
@@ -234,11 +234,11 @@ fn f(@b: bool) -> void {
 }
 fn main() -> void { f(true); }
 "#;
-    accepts("m11_store_chain.lang", source);
+    accepts("store_chain.lang", source);
 }
 
 #[test]
-fn m7_split_half_element_copy_does_not_retain_the_half_loan() {
+fn split_half_element_copy_does_not_retain_the_half_loan() {
     let direct = r#"
 fn main() -> void {
     let @a: Array<u8> = [65, 66];
@@ -249,7 +249,7 @@ fn main() -> void {
     drop a;
 }
 "#;
-    accepts("m7_split_copy.lang", direct);
+    accepts("split_copy.lang", direct);
 
     let copied = r#"
 fn main() -> void {
@@ -262,7 +262,7 @@ fn main() -> void {
     print_i64(x as i64);
 }
 "#;
-    accepts("m7_split_copy_scalar.lang", copied);
+    accepts("split_copy_scalar.lang", copied);
 
     let recombined = r#"
 fn main() -> void {
@@ -277,11 +277,11 @@ fn main() -> void {
     print_i64(x as i64);
 }
 "#;
-    accepts("m7_split_recombine.lang", recombined);
+    accepts("split_recombine.lang", recombined);
 }
 
 #[test]
-fn m8_copying_a_shared_reference_out_of_a_dereference_keeps_its_loan() {
+fn copying_a_shared_reference_out_of_a_dereference_keeps_its_loan() {
     let nested = r#"
 fn main() -> void {
     let x: i64 = 7;
@@ -291,7 +291,7 @@ fn main() -> void {
     print_i64(*z);
 }
 "#;
-    accepts("m8_reference_out_of_deref.lang", nested);
+    accepts("reference_out_of_deref.lang", nested);
 
     let call = r#"
 fn dup(rr: & &i64) -> &i64 { *rr }
@@ -302,16 +302,16 @@ fn main() -> void {
     print_i64(*z);
 }
 "#;
-    accepts("m8_reference_out_of_deref_call.lang", call);
+    accepts("reference_out_of_deref_call.lang", call);
 }
 
 #[test]
-fn h4_inline_array_expansion_hits_a_structured_resource_limit() {
+fn inline_array_expansion_hits_a_structured_resource_limit() {
     let source = r#"
 fn f(a: [u8; 100000]) -> void { drop a; }
 fn main() -> void { }
 "#;
-    let program = compile("h4_large_inline_array.lang", source);
+    let program = compile("large_inline_array.lang", source);
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err("a huge inline array must stop at the preparation budget");
     assert!(
@@ -324,7 +324,7 @@ fn main() -> void { }
 }
 
 #[test]
-fn c4_partition_entries_are_bounded_per_state_not_per_program() {
+fn partition_entries_are_bounded_per_state_not_per_program() {
     let source = r#"
 fn main() -> void {
     let @x: i64 = 1;
@@ -332,15 +332,15 @@ fn main() -> void {
     print_i64(y);
 }
 "#;
-    let program = compile("c4_per_state_entries.lang", source);
+    let program = compile("per_state_entries.lang", source);
     let limits = AnalysisLimits::new(1_000_000, 1, 1_000_000);
     check_main(program, &limits).expect("one-entry states must fit a one-entry per-state budget");
 }
 
 #[test]
-fn l4_safe_nontermination_reports_may_abort() {
+fn safe_nontermination_reports_may_abort() {
     let source = "fn spin() -> void { while (true) { } }\nfn main() -> void { spin(); }\n";
-    let program = compile("l4_spin.lang", source);
+    let program = compile("spin.lang", source);
     let report = analyze_main(&program, &AnalysisLimits::default())
         .expect("safe nontermination must not be a capability failure");
     assert!(!report.analysis.bad, "safe nontermination must not be Bad");
@@ -391,7 +391,7 @@ fn loop_status_distinguishes_bounded_and_overflowing_counters() {
 }
 
 #[test]
-fn l5_partition_key_contains_handles_unsorted_positional_keys() {
+fn partition_key_contains_handles_unsorted_positional_keys() {
     let one = ObservationLabel::Tag(VariantId::from_u32(1));
     let two = ObservationLabel::Tag(VariantId::from_u32(2));
     let three = ObservationLabel::Tag(VariantId::from_u32(3));
@@ -402,7 +402,7 @@ fn l5_partition_key_contains_handles_unsorted_positional_keys() {
 }
 
 #[test]
-fn l6_bounded_subslice_can_exclude_an_existing_hole() {
+fn bounded_subslice_can_exclude_an_existing_hole() {
     let source = r#"
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
@@ -414,5 +414,5 @@ fn main() -> void {
     drop a;
 }
 "#;
-    accepts("l6_bounded_subslice.lang", source);
+    accepts("bounded_subslice.lang", source);
 }

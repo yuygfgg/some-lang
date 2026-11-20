@@ -1,4 +1,4 @@
-//! Focused regressions for the round-2 analysis boundary/solver fixes.
+//! Regression tests for call boundaries and solver entry assumptions.
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
@@ -139,7 +139,7 @@ fn main() -> void {
 
 
 #[test]
-fn h1_entry_assumption_survives_a_write_after_the_last_branch_use() {
+fn entry_assumption_survives_a_write_after_the_last_branch_use() {
     let late_write = r#"
 fn f(@b: bool) -> void {
     let @x: i64 = 1;
@@ -178,7 +178,7 @@ fn main() -> void { f(true); }
 }
 
 #[test]
-fn n9_returned_field_loans_keep_the_caller_lender_suspended() {
+fn returned_field_loans_keep_the_caller_lender_suspended() {
     let move_lender = r#"
 struct S { a: i64; b: i64; }
 fn borrow_a(s: &mut S) -> &mut i64 { &mut (*s).a }
@@ -221,7 +221,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n2_shared_parameters_do_not_authorize_writes_or_moves() {
+fn shared_parameters_do_not_authorize_writes_or_moves() {
     let write_through_shared = r#"
 fn f(r: &i64) -> void { *r = 5; }
 fn main() -> void {
@@ -264,7 +264,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n23_generator_resume_inside_a_block_is_not_a_cleanup_survivor_error() {
+fn generator_resume_inside_a_block_is_not_a_cleanup_survivor_error() {
     let source = r#"
 gen each_mut(xs: &mut [i64; 3]) -> &mut i64 {
     let @i: usize = 0;
@@ -282,7 +282,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n7_frame_instances_keep_outgoing_loans_and_do_not_conflate() {
+fn frame_instances_keep_outgoing_loans_and_do_not_conflate() {
     let drop_lender = r#"
 gen g(xs: &mut [i64; 2]) -> &mut i64 { yield &mut xs[0]; }
 fn main() -> void {
@@ -318,7 +318,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n3_subslice_start_offset_holes_cross_call_boundaries() {
+fn subslice_start_offset_holes_cross_call_boundaries() {
     let moved_view_element = r#"
 fn f(s: &mut [i64]) -> void { drop s[0]; }
 fn main() -> void {

@@ -1,4 +1,4 @@
-//! Persisted regression corpus for milestones M0 through the completed part of M4.
+//! Regression corpus for the compiler and interpreter.
 //!
 //! Every `.lang` file under `tests/cases/regression/` has one manifest row below.
 //! Accepted cases assert the real acceptance path: source compilation, `main`

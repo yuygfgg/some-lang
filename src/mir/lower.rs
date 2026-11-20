@@ -1,4 +1,4 @@
-//! AST to draft-MIR lowering for the core M2 source subset.
+//! Lowering from the AST to draft MIR.
 //!
 //! Lowering walks each function body exactly once. Names are resolved with
 //! [`ScopeStack`], type constraints are emitted to [`TypeInference`], and every
@@ -1370,14 +1370,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         if !self.unsupported.insert((span, construct.to_owned())) {
             return;
         }
-        self.diagnostics.push(
-            Diagnostic::new(
-                DiagnosticCode::Internal(InternalCode::NotImplemented),
-                format!("{construct} is not implemented in current milestone"),
-                span,
-            )
-            .with_note("this source feature is deferred beyond the current development stage"),
-        );
+        self.diagnostics.push(Diagnostic::new(
+            DiagnosticCode::Internal(InternalCode::NotImplemented),
+            format!("{construct} is not implemented"),
+            span,
+        ));
     }
 
     pub(crate) fn internal(&mut self, message: impl Into<String>, span: Span) {

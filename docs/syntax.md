@@ -3,7 +3,7 @@
 This document defines the source language for the first sequential PoC. Types
 specify value shape. The compiler derives dependency, permission, initialization,
 and cleanup effects from typed bodies using the capability ledger described in
-[the semantic design](notes-v2-draft.md).
+[the semantic design](semantics.md).
 
 The language uses braces, semicolons, postfix type annotations, and explicit
 ownership operations. References are ordinary values. Function summaries record
@@ -52,7 +52,7 @@ A file contains module imports and `struct`, `enum`, `fn`, `gen`, and `drop` dec
 Declaration order does not matter. Use `export` to expose a declaration or
 forward an import. Each file has access to the fixed prelude. Executable
 statements belong inside a body. Execution starts at `fn main() -> void` in
-the entry file. See the module rules in [the language guide](docs/language-guide.md#modules).
+the entry file. See the module rules in [the language guide](language-guide.md#modules).
 
 Braces delimit blocks. Simple statements end with `;`. Comma-separated lists
 permit trailing commas. There is no automatic semicolon insertion. Redeclaration
@@ -754,7 +754,7 @@ summaries and family rules. Each iteration reuses the fixed abstract roles.
 Programmable row routing is a required PoC acceptance case. It must exercise
 ordinary function summaries, family separation, coverage, and access through
 noncontiguous views. The resource contracts are defined in Sections 6.5-6.6 and
-11.4 of [the semantic design](notes-v2-draft.md).
+11.4 of [the semantic design](semantics.md).
 
 ### 12.1 Input and Routing
 

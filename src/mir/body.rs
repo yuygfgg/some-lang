@@ -1,9 +1,7 @@
 //! Typed non-SSA MIR bodies, operations, terminators, and signatures.
 //!
-//! `Body<Ty, Op>` is the shared body container from the implementation plan.
-//! M1 defines the typed form only: `TypedBody = Body<TypeId, Operation>`. Draft
-//! operations and `DraftBody` belong to M2 lowering, when unresolved
-//! type-dependent requests have a concrete representation.
+//! Draft and typed MIR share `Body<Ty, Op>`. A typed body stores resolved
+//! `TypeId` values and `Operation` instructions.
 //!
 //! Every operation and terminator carries a `SourceRef`. A block always has
 //! exactly one terminator; the last valid `ProgramPoint` in a block has
@@ -177,7 +175,7 @@ impl Operation {
     }
 }
 
-/// The fully typed operation vocabulary from plan Section 6.2.
+/// An operation in a typed basic block.
 ///
 /// There are deliberately no unresolved or draft variants in this type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -647,7 +645,7 @@ impl Terminator {
     }
 }
 
-/// The fully typed terminator vocabulary from plan Section 6.2.
+/// The control transfer that ends a typed basic block.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TerminatorKind {
     /// Unconditional jump.

@@ -2,7 +2,7 @@
 //!
 //! This module is deliberately standalone. It does not use host behavior by
 //! accident: every integer operation is checked, conversions follow the rules
-//! fixed by `syntax-poc.md` Section 4, and every outcome is a value or a
+//! fixed by `docs/syntax.md` Section 4, and every outcome is a value or a
 //! structured numeric error. The machine maps these errors to source aborts.
 
 use crate::mir::{BinaryOp, NumericType, UnaryOp};

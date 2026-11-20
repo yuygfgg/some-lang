@@ -22,6 +22,14 @@ fn accepts(name: &str, source: &str) {
 }
 
 #[test]
+fn zero_length_inline_array_can_have_never_elements() {
+    accepts(
+        "empty_never.lang",
+        "fn main() -> void { let a: [never; 0] = []; let b = a; }",
+    );
+}
+
+#[test]
 fn never_expected_rejects_concrete_actual_values() {
     rejects(
         "fix_never_result_bool.lang",

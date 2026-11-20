@@ -1,9 +1,4 @@
-//! Closure capture resolution, environment construction, and callable-call
-//! lowering tests for M4.
-//!
-//! The tests inspect the finalized typed MIR. Analysis dispatch and runtime
-//! execution of callable values are deliberately out of scope; these tests
-//! assert the executable shape that a later milestone consumes.
+//! Closure capture resolution, environment construction, and indirect calls in typed MIR.
 
 use std::collections::BTreeMap;
 

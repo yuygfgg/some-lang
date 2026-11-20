@@ -1,4 +1,4 @@
-//! Runtime regression coverage for completed M1-M3 constructs.
+//! Runtime execution regressions.
 //!
 //! Source fixtures are compiled and, where a `main` exists, checked through the
 //! normal capability pipeline before their bodies are executed. Typed-MIR

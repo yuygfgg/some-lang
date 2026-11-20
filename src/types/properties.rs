@@ -206,7 +206,7 @@ pub enum NumericCategory {
     },
 }
 
-/// Iterator source classification from `syntax-poc.md` Section 7.
+/// Iterator source classification from `docs/syntax.md` Section 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IteratorKind {
     Shared,

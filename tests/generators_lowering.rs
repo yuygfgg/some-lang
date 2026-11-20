@@ -1,4 +1,4 @@
-//! Generator lowering, typing, and frame-layout tests for M6.
+//! Generator lowering, typing, and frame-layout tests.
 //!
 //! These tests inspect finalized typed MIR and the prepared frame-layout table.
 //! Generator analysis and runtime resume are deliberately out of scope; the

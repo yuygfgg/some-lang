@@ -1,4 +1,4 @@
-//! M2 source frontend: tokens, lexer, AST, parser, and lexical resolution.
+//! Source frontend for tokenization, parsing, and lexical resolution.
 //!
 //! This module performs syntax and local-name resolution. It does not infer
 //! types or produce MIR. Diagnostics are structured values.

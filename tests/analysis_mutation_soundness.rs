@@ -68,7 +68,7 @@ fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
 }
 
 #[test]
-fn f1_mutable_parameter_is_not_a_global_constant() {
+fn mutable_parameter_is_not_a_global_constant() {
     // A literal written on one path must not make a mutable parameter
     // globally constant. The second branch moves s.a twice if accepted.
     rejects(
@@ -100,7 +100,7 @@ fn f1_mutable_parameter_is_not_a_global_constant() {
 }
 
 #[test]
-fn f2_exclusive_helper_mutation_replaces_caller_element_facts() {
+fn exclusive_helper_mutation_replaces_caller_element_facts() {
     rejects(
         "audit_f2_helper_punch.lang",
         "fn punch(a: &mut Array<i64>) -> void {\n\
@@ -142,7 +142,7 @@ fn f2_exclusive_helper_mutation_replaces_caller_element_facts() {
 }
 
 #[test]
-fn f3_recombination_requires_a_source_instance_witness() {
+fn recombination_requires_a_source_instance_witness() {
     // Two helper-returned matrices share the constructor call-site port but are
     // distinct source instances.
     rejects(
@@ -181,7 +181,7 @@ fn f3_recombination_requires_a_source_instance_witness() {
 }
 
 #[test]
-fn f4_overlap_does_not_bridge_slot_ids_to_storage_roles() {
+fn overlap_does_not_bridge_slot_ids_to_storage_roles() {
     let key = PartitionKey::empty();
     let slot = |raw| SlotId::from_u32(raw);
     let storage = |raw| StorageRoleId::from_u32(raw);
@@ -213,7 +213,7 @@ fn f4_overlap_does_not_bridge_slot_ids_to_storage_roles() {
 }
 
 #[test]
-fn f5_may_abort_covers_aborting_matrix_intrinsics() {
+fn may_abort_covers_aborting_matrix_intrinsics() {
     for (name, source) in [
         (
             "audit_f5_matrix_dimensions.lang",
@@ -254,7 +254,7 @@ fn f5_may_abort_covers_aborting_matrix_intrinsics() {
 }
 
 #[test]
-fn f5_generic_generator_instantiations_do_not_share_suspensions() {
+fn generic_generator_instantiations_do_not_share_suspensions() {
     assert_eq!(
         accepts_and_runs(
             "audit_f5_generic_generator.lang",
@@ -274,7 +274,7 @@ fn f5_generic_generator_instantiations_do_not_share_suspensions() {
 }
 
 #[test]
-fn f6_assignment_overwrite_drops_stale_non_loan_may_facts() {
+fn assignment_overwrite_drops_stale_non_loan_may_facts() {
     let mut builder = ProgramBuilder::new();
     let void_ty = builder.void_type();
     let i64_ty = builder.integer_type(IntType::I64);
@@ -352,7 +352,7 @@ fn f6_assignment_overwrite_drops_stale_non_loan_may_facts() {
 }
 
 #[test]
-fn f9_cleanup_region_includes_environment_and_element_children() {
+fn cleanup_region_includes_environment_and_element_children() {
     let root = SlotId::from_u32(0);
     let env = SlotId::from_u32(1);
     let element = SlotId::from_u32(2);
@@ -368,7 +368,7 @@ fn f9_cleanup_region_includes_environment_and_element_children() {
 }
 
 #[test]
-fn f11_split_rejects_ambiguous_domain_targets() {
+fn split_rejects_ambiguous_domain_targets() {
     rejects(
         "audit_f11_ambiguous_split_target.lang",
         "fn pick(cond: bool) -> void {\n\

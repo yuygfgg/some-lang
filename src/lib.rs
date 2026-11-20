@@ -1,8 +1,7 @@
 //! The `some-lang` compiler library.
 //!
-//! M0 exposes frozen contracts only: typed identities, source management,
-//! structured diagnostics, deterministic arenas, the type-representation
-//! foundation, and the CLI/dump surface.
+//! The driver checks source programs and passes typed MIR to the interpreter
+//! or native backend.
 
 pub mod analysis;
 pub mod diagnostic;

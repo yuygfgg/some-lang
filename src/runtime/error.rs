@@ -254,7 +254,7 @@ impl fmt::Display for AbortReason {
     }
 }
 
-/// A MIR feature deliberately deferred to a later milestone.
+/// Identifies the MIR feature involved in an unsupported execution path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnsupportedFeature {
     /// A prepared cleanup set.
@@ -273,13 +273,13 @@ pub enum UnsupportedFeature {
     GeneratorOption,
     /// Compiler-known intrinsic dispatch.
     Intrinsic,
-    /// A call argument convention outside the M1 subset.
+    /// An unsupported call argument convention.
     CallArgument,
-    /// A projection or aggregate outside the M1 subset.
+    /// An unsupported projection or aggregate.
     Projection,
-    /// A constant form outside the M1 subset.
+    /// An unsupported constant form.
     Constant,
-    /// A body kind outside the M1 subset.
+    /// An unsupported body kind.
     BodyKind,
 }
 

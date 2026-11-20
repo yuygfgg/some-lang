@@ -1,7 +1,7 @@
 # Implementation Decisions
 
 This record freezes the defaults from Section 17 of
-[compiler-implementation-plan.md](../compiler-implementation-plan.md) and
+[the sequential compiler plan](history/compiler-implementation-plan.md) and
 records the toolchain, dependency, and implementation choices made from M0
 onward. Status values mean:
 
@@ -13,51 +13,12 @@ onward. Status values mean:
 - **Open / deferred** — the decision needs design work; the stated milestone
   does not yet have it.
 
-## Current implementation status (updated)
+## Toolchain
 
-This section is the honest milestone map. It supersedes any earlier statement
-that the package contains only M0 scaffolding.
-
-| Milestone | Status | What actually works | What is missing |
-| --- | --- | --- | --- |
-| M0 | Complete | package, pinned toolchain/dependencies, typed IDs, source map, structured diagnostics, deterministic arenas, CLI framing | none for M0 |
-| M1 | Complete for the base MIR subset | constants, locals, copy, move, borrow, store, drop, branch, return, abort, numeric operations, storage/loan/permission checks, cleanup requests, one-body and interprocedural tabulation base | full family/coverage/frame model (M5/M6) |
-| M2 | Complete for the supported source subset | lexer and broad parser with a bounded depth guard; declaration collection; type inference for primitives, tuples, records, enums, references, calls, generics, numeric conversions, explicit moves at value sinks, never-bottom (including diverging initializer blocks), void-value binding, and callable variance; lowering for the same subset plus owned/inline array literals, index places, slice places with optional bounds, range `for` loops, collection `for` loops over shared/exclusive slices, `&Array`, and owned/inline arrays, owned element moves, closures, generators, and string literals; `check`/`run`/`dump mir`/`dump schema`/`dump analysis` | some prelude pieces remain structured unsupported by design |
-| M3 | Complete | interprocedural tabulation, direct and mutual recursion, boundary normalization/restoration, shared-context reuse, generic forwarding, status propagation, and finite specialization/layout regularity (D09) | no global preservation proof; specialization exhaustion is incomplete, not a regularity proof |
-| M4 | Complete for the supported subset | `?` for `Result`, records/enums/match, partitions and tag refinement, vacancy with explicit repair, closure capture resolution, closure analysis, callable dispatch, runtime environments, and heterogeneous callable families with constant/dynamic prepared implementations | zero-implementation or ambiguous dispatch remains structured unsupported; vacancy forwarding through an ordinary reference is accepted only with explicit repair before the ordinary loan ends |
-| M5 | Partial | owned/inline arrays, index and bounded-subslice places, per-field and constant-index element precision, conservative dynamic-index distinctness, array/`len`/`push`/`remove`/`clear` runtime with growth/removal/clear, whole-region cleanup, element-hole propagation through helper and return boundaries with length-only `len`, `boxed`/`unbox` execution with vacated-payload restoration, partial aggregate initialization, `parse_i64` end-to-end through the CLI, collection `for` loops with owned element moves, `split_at`/`recombine_slices` with runtime source/order/coverage validation, coverage-mask normalization through loops and boundaries, and fixed per-call-site split roles | dynamic indices are not assumed distinct unless constant-proven; general source-indexed rewriting beyond the prepared fixed group roles remains conservative; array removal with a live sibling element loan remains rejected |
-| M6 | Partial | generator frames, independent frame instances and arrays of frames, `yield`, `resume`, explicit and `for`-over-generator loops, constructor internal self-loans, yielded child loans, frame completion, box-handle movement, runtime frame cleanup, and per-frame-state partitioning of resume and movement (`Initial`, each yield, `Completed`) | unknown or ambiguous frame-target resolution and recursive generator schemas remain structured unsupported; body execution remains runtime-authoritative; there is no machine-checked whole-frame preservation proof, and native frame lowering is not part of M6 |
-| M7 | Partial | matrix construction, row views, split/take/append, checked layout, element access, recombination, full runtime validation, and `row_pipeline` check/run with matching stdout | static source/separation and fixed coverage masks are tracked where group roles are known; exact layout, bounds, and membership remain runtime-authoritative per spec, so the static model does not duplicate that exact calculation; moving a matrix owner, or an aggregate containing it, while a view is live remains a deliberate rejection because the runtime rejects it |
-| M8 | Complete for this scope | validation correspondence checks, differential tests, deterministic schema/MIR/analysis dumps, specialization regularity, full limit coverage, measurement bookkeeping, and rejected/incomplete dump labeling | differential coverage is sampled; no machine-checked or exhaustive proof; proof limitations are recorded in `transfer-contracts.md` |
-
-`examples/row_pipeline.lang` now checks, runs through the CLI, and matches
-`examples/row_pipeline.stdout` byte-for-byte. `dump schema` is implemented and
-deterministic, as are MIR and successful analysis dumps. A failed `dump
-analysis` run emits only `analysis rejected` or `analysis incomplete` and is not
-a checked-result dump. The exit-4 cascade remains fixed: unsupported source
-features stop before later phases with exit 2, and aborts render as notices with
-exit 3.
-
-See the regression suite status in
-[conformance-map.md](conformance-map.md#6-regression-suites-and-current-results);
-`analysis_measurements` and `resource_limits` record the M8 measurement
-and limit outcomes.
-
-## Toolchain and dependencies
-
-| Item | Choice | Status |
-| --- | --- | --- |
-| Rust toolchain | `1.98.1`, pinned in `rust-toolchain.toml` with `rustfmt` and `clippy` | Frozen for implementation |
-| Edition | 2021 | Frozen for implementation |
-| Target object width | Explicit 64-bit `usize`; never inherit host pointer width | Frozen for implementation |
-| `ariadne` | `0.6.0` resolved in `Cargo.lock` | Frozen for implementation |
-| `insta` | `1.49.0` resolved in `Cargo.lock`, development only | Frozen for implementation |
-| `proptest` | `1.12.0` resolved in `Cargo.lock`, development only | Frozen for implementation |
-| Lockfile | `Cargo.lock` is generated, retained, and committed with the package | Frozen for implementation |
-
-Only the standard library and the three dependencies above are admitted.
-`ariadne` is used only for optional diagnostic rendering; the deterministic
-plain renderer and structured diagnostic values remain the test oracle.
+The package pins Rust in [rust-toolchain.toml](../rust-toolchain.toml) and
+dependencies in [Cargo.lock](../Cargo.lock). Source `usize` has a fixed width
+of 64 bits. See the [language guide](language-guide.md) for native build
+requirements.
 
 ## Section 17 decisions
 
@@ -190,7 +151,7 @@ executable contract that backs it.
 | Loop temporary cleanup | Compiler-created temporaries in a loop body, including reused call destinations, are scoped to the iteration, use fixed prepared roles, and are cleared/cleaned on the backedge and on `break`/`continue` exits rather than leaking a stale value into the next iteration. | Implemented; `runtime_byte_views_and_argv::reused_compiler_temporary_call_destinations_are_cleared_in_loops`, `e2e::loop_body_reusing_temporaries_checks_and_runs`, `for_range_lowering::break_cleans_the_body_scope_and_targets_the_exit_block`, `iteration_lowering::break_and_continue_end_the_item_loan_each_iteration` |
 | Partial aggregate initialization and drop | A mutable binding may be initialized component by component. Present components are tracked independently, so partial cleanup skips vacant components, including inline array elements, while a partial error-path vacancy summary still reaches the caller for explicit repair. | Implemented; `runtime_byte_views_and_argv::componentwise_initialization_runs_and_partial_drop_skips_vacant_components`, `analysis_loops_closures_vacancy::vacant_partial_component_err_summaries_reach_the_caller` |
 | Box payload restoration through the vacated target | Moving a payload out through `*box` vacates the payload slot but keeps the allocation usable through the surviving handle. A later assignment through the same handle, an exclusive reference to it, a field, or an array element restores the payload at the same slot. A second payload move or use after the handle is moved or dropped is rejected. | Implemented; `analysis_matrix_box_generators::a_moved_box_payload_can_be_restored_by_assignment`, `analysis_loops_closures_vacancy::box_payload_can_be_restored_after_a_move`, `runtime_box_payload_restore::box_payload_restoration_through_references_and_fields_is_checked_and_runs`, `runtime_box_payload_restore::array_element_holes_remain_reinitializable_after_a_move` |
-| Matrix source and coverage witness | Each runtime matrix value has its own allocated source origin; equal construction sites do not make different matrices one source. Split/append/recombine require a matching source-instance witness. Fixed group-role coverage masks are tracked through loops and boundaries, while exact layout, bounds, membership, adjacency, and stale partial coverage remain runtime-validated. Runtime authority also keeps cross-domain append, unboxing a boxed matrix with a live view, and stale-coverage recombination as runtime errors rather than silently succeeding. | Implemented; `prelude_registry_identity::matrix_domains_use_allocated_origins_not_a_fabricated_zero`, `analysis_generator_cleanup::matrix_append_requires_a_source_instance_witness`, `analysis_mutation_soundness::f3_recombination_requires_a_source_instance_witness`, `runtime_byte_views_and_argv::cross_domain_matrix_append_remains_a_runtime_error`, `runtime_byte_views_and_argv::box_matrix_unbox_with_a_live_view_remains_a_runtime_error`, `runtime_byte_views_and_argv::stale_partial_coverage_recombine_remains_a_runtime_error`, `coverage_loops::partition_rows_loop_exports_exact_ab_coverage_and_recombines` |
+| Matrix source and coverage witness | Each runtime matrix value has its own allocated source origin; equal construction sites do not make different matrices one source. Split/append/recombine require a matching source-instance witness. Fixed group-role coverage masks are tracked through loops and boundaries, while exact layout, bounds, membership, adjacency, and stale partial coverage remain runtime-validated. Runtime authority also keeps cross-domain append, unboxing a boxed matrix with a live view, and stale-coverage recombination as runtime errors rather than silently succeeding. | Implemented; `prelude_registry_identity::matrix_domains_use_allocated_origins_not_a_fabricated_zero`, `analysis_generator_cleanup::matrix_append_requires_a_source_instance_witness`, `analysis_mutation_soundness::recombination_requires_a_source_instance_witness`, `runtime_byte_views_and_argv::cross_domain_matrix_append_remains_a_runtime_error`, `runtime_byte_views_and_argv::box_matrix_unbox_with_a_live_view_remains_a_runtime_error`, `runtime_byte_views_and_argv::stale_partial_coverage_recombine_remains_a_runtime_error`, `coverage_loops::partition_rows_loop_exports_exact_ab_coverage_and_recombines` |
 | External-yield frame relocation | Loans that target only caller/external storage do not pin an inline generator frame, even while a yielded item is live. A saved self-borrow into frame storage pins the suspended state even after the yielded item ends. A yielded reference into frame storage pins only while that item survives. A `Box` handle move leaves the payload address unchanged; unboxing follows payload address rules. | Implemented; `generator_mobility_precision::external_yield_allows_the_suspended_move_while_the_item_is_live`, `generator_mobility_precision::external_lender_only_frame_moves_between_yields`, `generator_mobility_precision::scratch_internal_borrow_blocks_inline_movement_after_item_drop` |
 | Generator frame instances and array-of-frame behavior | Each constructor call is a distinct frame instance, and resume/movement are refined per suspension state. Arrays of frames keep per-element state: resuming one element does not advance a sibling, pushing an external-lender sibling is allowed, moving the array handle preserves a suspended frame payload, and growth that would relocate a suspended self-borrowing frame is rejected. | Implemented; `analysis_false_rejects::interleaved_sibling_frames_from_one_body_are_distinct`, `analysis_false_rejects::frames_in_owned_arrays_resume_twice_and_push_siblings`, `analysis_callable_never_and_resume::generator_growth_and_reentry_with_a_live_child_are_rejected`, `generator_runtime::moving_an_array_handle_preserves_a_suspended_frame_payload`, `generator_runtime::array_growth_that_relocates_a_frame_with_an_internal_loan_is_rejected` |
 | `void` value binding | A block producing no value, a call such as `print("a")`, and an `if` whose continuing branches are `void` may initialize a `void` binding. Binding or materializing the value runs the expression normally and stores no payload. | Implemented; `frontend_void_and_abort::void_values_can_be_bound_and_stored` |

@@ -2,10 +2,9 @@
 //!
 //! The verifier is read-only. It reports every independently checkable
 //! structural problem as a deterministic `Vec<Diagnostic>`; it never deletes an
-//! operation or repairs a CFG. Checks that require prepared schema, cleanup, or
-//! frame tables are documented as later-milestone work.
+//! operation or repairs a CFG.
 //!
-//! M1 checks:
+//! Structural checks cover
 //! - body entry, return local, signature, scopes, and local/place references;
 //! - projection index locals and projection type consistency when a type table
 //!   is supplied;
@@ -15,8 +14,7 @@
 //! - generator-only terminators; and
 //! - constant references when a constant pool is supplied.
 //!
-//! M1 has no draft operation variants: `TypedBody` stores only resolved
-//! operations, so an unresolved request cannot reach this verifier.
+//! Finalization resolves draft operations before verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1994,8 +1992,7 @@ pub fn verify_body_result(
     }
 }
 
-/// Verify a set of bodies with full M1 context: signatures, types, constants,
-/// and cross-body direct calls.
+/// Check signatures, types, constants, and direct calls across bodies.
 pub fn verify_program<'a>(
     bodies: &'a [&'a TypedBody],
     signatures: &'a SignatureTable,

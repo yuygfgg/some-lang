@@ -1,6 +1,6 @@
 # Structured Coeffects and Conservative Flow Summaries
 
-Source examples follow [the PoC syntax](syntax-poc.md). Signatures without bodies
+Source examples follow [the PoC syntax](syntax.md). Signatures without bodies
 specify operation interfaces. Capability terms and transfer equations use
 schematic notation. Interface erasure and concurrency describe semantic extensions
 beyond the first PoC.

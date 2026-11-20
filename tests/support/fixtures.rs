@@ -64,7 +64,7 @@ pub fn verify(program: &TestProgram) -> Vec<Diagnostic> {
     program.verify()
 }
 
-/// Assert that a test program verifies under the M1 structural rules.
+/// Assert that a test program passes structural verification.
 pub fn assert_verified(program: &TestProgram) {
     let diagnostics = verify(program);
     let mut rendered = String::new();

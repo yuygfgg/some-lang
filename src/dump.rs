@@ -1,7 +1,4 @@
 //! Stable dump-mode vocabulary and writer contract.
-//!
-//! M0 freezes the mode names and the deterministic header. Phase-specific body
-//! sections are added by later milestones through `DumpWriter::section`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -87,8 +84,7 @@ impl<W: Write> DumpWriter<W> {
             .write_all(dump_header(self.mode, source_name).as_bytes())
     }
 
-    /// Begin a named, deterministic section. Section bodies arrive in later
-    /// milestones; the framing contract is frozen here.
+    /// Write the header for a named section.
     pub fn section(&mut self, name: &str) -> io::Result<()> {
         writeln!(self.out, "[{name}]")
     }

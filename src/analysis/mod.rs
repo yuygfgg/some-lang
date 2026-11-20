@@ -1,7 +1,5 @@
 //! Abstract capability analysis: facts, queries, transfers, and tabulation.
 //!
-//! M1 provides the base abstract-domain core:
-//!
 //! - [`facts`] contains the typed may/must atomic vocabulary.
 //! - [`partitions`] defines finite observation keys.
 //! - [`state`] defines base and partitioned abstract states with order, join,
@@ -9,15 +7,12 @@
 //! - [`query`] contains pure evidence-returning semantic queries.
 //! - [`limits`] contains analysis budgets and structured incompleteness errors.
 //! - [`shape`] contains the immutable prepared context shape.
-//! - [`transfer`] contains checked abstract transfer rules for the M1 MIR
-//!   resource subset.
-//! - [`solver`] contains the deterministic one-body worklist.
+//! - [`transfer`] checks how MIR operations change resource facts.
+//! - [`solver`] drives the single-body and interprocedural worklists.
 //! - [`prepare`] allocates globally unique prepared body shapes and generic
 //!   instantiations.
 //! - [`context`] contains the immutable context/waiters tables.
 //! - [`boundary`] contains pure call-entry and call-exit mappings.
-//!
-//! Family and high-level frame rules are later milestones.
 
 pub mod boundary;
 pub mod cleanup;

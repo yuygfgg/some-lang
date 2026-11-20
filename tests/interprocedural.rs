@@ -1,4 +1,4 @@
-//! M3 interprocedural tabulation, driver integration, and recursion tests.
+//! Interprocedural tabulation, driver integration, and recursion tests.
 
 mod support;
 

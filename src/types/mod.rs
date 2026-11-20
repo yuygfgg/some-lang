@@ -1,7 +1,4 @@
 //! Type representation and deterministic interning.
-//!
-//! M0 freezes the shape of types and the interner contract. Inference,
-//! declaration resolution, and substitution rules belong to later milestones.
 
 pub mod definitions;
 pub mod infer;
@@ -33,7 +30,7 @@ pub use properties::{
 
 use crate::ids::{BodyId, CallableSignatureId, GenericParamId, TypeDefId, TypeId};
 
-/// The canonical resolved-type shape from the implementation plan.
+/// The canonical shape of a resolved type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TypeKind {
     Bool,

@@ -1,4 +1,4 @@
-//! Checked abstract transfer rules for the M1 MIR resource subset.
+//! Checked abstract transfer rules for MIR resource operations.
 //!
 //! The transfer functions in this module are pure: they take an immutable
 //! [`ContextShape`], the body, one program point, and an input
@@ -46,7 +46,7 @@ use crate::types::RefMode;
 type MaySet = BTreeSet<MayFact>;
 type MustSet = BTreeSet<MustFact>;
 
-/// The structured reason a transfer rule was not implemented in M1.
+/// The kind of operation for which the analysis lacks a transfer rule.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum UnsupportedFeature {
     /// A container's summarized elements may change external resource or dispatch facts.
@@ -61,7 +61,7 @@ pub enum UnsupportedFeature {
     Suspend,
     /// Generator completion.
     CompleteGenerator,
-    /// A numeric operation without an M1 resource contract.
+    /// A numeric operation without a resource contract.
     Numeric,
     /// Any other unmodeled operation.
     Operation,
@@ -546,7 +546,7 @@ fn cleanup_obligation_failure(
 
 /// Whether an operation can abort without a continuing successor.
 ///
-/// The M1/M2 transfer has no type table, so this deliberately over-approximates:
+/// Without a type table, the transfer conservatively assumes that
 /// negation may hit an integer minimum, arithmetic may overflow or divide by
 /// zero, shifts may use an invalid count, and conversions may fail. Comparisons,
 /// equality, and bitwise operations cannot abort.
@@ -8841,7 +8841,7 @@ fn convert(
 
 /// Store an incoming prepared value into a destination.
 ///
-/// The M2 lowering emits `Store` directly over an initialized binding or a
+/// Lowering emits `Store` directly over an initialized binding or a
 /// reused temporary, so an existing value is cleaned as part of the write. A
 /// full destination therefore requires prepared write authority instead of a
 /// separate cleanup operation. The strong-update rule rewrites only this

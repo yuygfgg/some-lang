@@ -1,10 +1,8 @@
 # Matrix Calibration Positive Case
 
-[Source](row_pipeline.lang) is an intended positive program for the
-[PoC language](../syntax-poc.md). It is not compiler-verified: the compiler and
-prelude do not exist yet. The example fixes concrete names and contracts for the
-prelude operations it needs. Every ordinary function in the source has a body,
-including `partition_rows`, `cells_mut`, and `zip`.
+Run the [calibration program](row_pipeline.lang) with
+`some-lang run examples/row_pipeline.lang`. The regression suite checks the
+output against [row_pipeline.stdout](row_pipeline.stdout).
 
 ## 1. Program Behavior
 
@@ -170,7 +168,7 @@ For zip, check eight yielded pairs and a ninth resume attempt that creates and
 cleans up one unmatched left projection. The final matrix assertion checks that
 the first tail cell is calibrated to 27, rather than being skipped and left at 17.
 Repeat the integration case with empty, equal-length, left-shorter, and
-right-shorter groups when the interpreter is available. Both step operations run
+right-shorter groups. Both step operations run
 left to right on each attempt, including the final attempt.
 
 ## 4. Validation Status
@@ -181,7 +179,7 @@ implicit receiver borrow, exception path, protocol declaration, or raw pointer i
 required. There is no trusted `partition_rows` implementation hidden in the
 prelude, and zip is ordinary generator code.
 
-The numeric result can be checked independently. Acceptance of the source,
-convergence of its analysis, and the runtime resource trace remain tests for the
-future compiler and interpreter. This example specifies an expected positive
-result; it does not establish that those implementations already exist.
+The [acceptance tests](../tests/acceptance_contracts.rs) check the classifier
+call count and destruction order. The [native corpus tests](../tests/native_corpus.rs)
+compare the executable's output and exit status with the interpreter at both
+optimization levels.

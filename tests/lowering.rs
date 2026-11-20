@@ -1,8 +1,6 @@
 //! Builder and verifier integration tests.
 //!
-//! Source lowering is not part of M1. This file exercises the shared MIR
-//! contract directly: construct a typed body with the test builder, then run
-//! structural verification.
+//! Each test constructs a typed body and checks structural verification.
 
 mod support;
 

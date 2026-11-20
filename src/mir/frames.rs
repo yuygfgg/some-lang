@@ -1,8 +1,6 @@
 //! Generator frame layout data types.
 //!
-//! This milestone defines the prepared layout vocabulary only. The algorithm
-//! that computes layouts, assigns frame states, and validates initialization is
-//! part of later frame-preparation work and does not live here.
+//! Each suspended state identifies a resume block and a cleanup set.
 
 use std::collections::BTreeMap;
 

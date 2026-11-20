@@ -2,10 +2,9 @@
 //! lowering, verification, and read-only visitors.
 //!
 //! [`TypedBody`] is the final shared data contract. [`DraftBody`] carries type
-//! terms and compact unresolved requests from source lowering. Finalization,
-//! frame preparation, and execution remain later milestones.
+//! terms and compact unresolved requests from source lowering.
 //!
-//! [`lower_program`] lowers the core M2 source subset into a [`DraftProgram`].
+//! [`lower_program`] lowers source bodies into a [`DraftProgram`].
 
 pub mod body;
 pub mod draft;

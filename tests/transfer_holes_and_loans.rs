@@ -1,4 +1,4 @@
-//! Regression coverage for the N1/N2/N3/N4/N5/N8/N9/N20/N21/N22/N25 transfer fixes.
+//! Transfer tests for partial initialization and loans through nested places.
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
@@ -227,7 +227,7 @@ fn remove_preserves_holes_in_earlier_elements() {
 }
 
 #[test]
-fn n1_split_result_reference_fields_resolve_through_the_parent_loan() {
+fn split_result_reference_fields_resolve_through_the_parent_loan() {
     assert_eq!(
         accepts_and_runs(
             "fix2_n1_tuple_ref.lang",
@@ -257,7 +257,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n2_shared_reference_does_not_grant_move_drop_write_or_exclusive_child() {
+fn shared_reference_does_not_grant_move_drop_write_or_exclusive_child() {
     rejects(
         "fix2_n2_move_through_shared.lang",
         r#"fn main() -> void {
@@ -301,7 +301,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n3_local_subslice_holes_use_absolute_referent_indices() {
+fn local_subslice_holes_use_absolute_referent_indices() {
     rejects(
         "fix2_n3_local_slice_off.lang",
         r#"fn main() -> void {
@@ -330,7 +330,7 @@ fn n3_local_subslice_holes_use_absolute_referent_indices() {
 }
 
 #[test]
-fn n4_nested_hole_indices_are_compared_at_the_view_level() {
+fn nested_hole_indices_are_compared_at_the_view_level() {
     rejects(
         "fix2_n4_nested_inside_view.lang",
         r#"fn main() -> void {
@@ -361,7 +361,7 @@ fn n4_nested_hole_indices_are_compared_at_the_view_level() {
 }
 
 #[test]
-fn n5_recombined_slices_keep_both_half_holes() {
+fn recombined_slices_keep_both_half_holes() {
     rejects(
         "fix2_n5_recombine_right_hole.lang",
         r#"fn main() -> void {
@@ -395,7 +395,7 @@ fn n5_recombined_slices_keep_both_half_holes() {
 }
 
 #[test]
-fn n8_write_through_a_moved_box_handle_is_rejected() {
+fn write_through_a_moved_box_handle_is_rejected() {
     rejects(
         "fix2_n8_write_through_moved_box.lang",
         r#"fn main() -> void {
@@ -422,7 +422,7 @@ fn n8_write_through_a_moved_box_handle_is_rejected() {
 }
 
 #[test]
-fn n9_returned_field_borrow_blocks_moving_the_lender() {
+fn returned_field_borrow_blocks_moving_the_lender() {
     rejects(
         "fix2_n9_returned_field_move_lender.lang",
         r#"struct S { a: i64; b: i64; }
@@ -439,7 +439,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n20_call_returned_aggregate_keeps_untouched_siblings() {
+fn call_returned_aggregate_keeps_untouched_siblings() {
     assert_eq!(
         accepts_and_runs(
             "fix2_n20_partial_call_result.lang",
@@ -458,7 +458,7 @@ fn main() -> void {
 }
 
 #[test]
-fn n21_nested_inline_array_element_assignment_is_accepted() {
+fn nested_inline_array_element_assignment_is_accepted() {
     assert_eq!(
         accepts_and_runs(
             "fix2_n21_nested_inline_assign.lang",
@@ -474,7 +474,7 @@ fn n21_nested_inline_array_element_assignment_is_accepted() {
 }
 
 #[test]
-fn n22_length_only_read_of_a_holey_array_is_accepted() {
+fn length_only_read_of_a_holey_array_is_accepted() {
     assert_eq!(
         accepts_and_runs(
             "fix2_n22_hole_len.lang",
@@ -491,7 +491,7 @@ fn n22_length_only_read_of_a_holey_array_is_accepted() {
 }
 
 #[test]
-fn n25_componentwise_initialization_allows_the_guarded_field_move() {
+fn componentwise_initialization_allows_the_guarded_field_move() {
     assert_eq!(
         accepts_and_runs(
             "fix2_n25_component_init.lang",

@@ -2,19 +2,18 @@
 
 ## 1. Purpose and Authority
 
-This plan turns [compiler-poc.md](compiler-poc.md) into implementation work. The
-repository currently contains specifications and examples. It has no Cargo
-package, compiler, interpreter, or automated test suite.
+This plan records the original scope of the sequential compiler and interpreter.
+For current commands and language features, see the [language guide](../language-guide.md).
 
 Apply each document to its subject:
 
-1. [syntax-poc.md](syntax-poc.md) defines accepted source programs and observable
+1. [Syntax](../syntax.md) defines accepted source programs and observable
    language behavior.
-2. [notes-v2-draft.md](notes-v2-draft.md), especially Sections 11.1 through 11.12,
+2. [Semantics](../semantics.md), especially Sections 11.1 through 11.12,
    defines the capability model and its proof obligations.
 3. [compiler-poc.md](compiler-poc.md) selects the PoC implementation architecture.
    Its tabulated solver replaces the draft's proposed summary representation.
-4. [examples/row_pipeline.md](examples/row_pipeline.md) fixes the integration
+4. [Matrix calibration](../../examples/row_pipeline.md) fixes the integration
    example's contracts, resource events, matrix contents, and standard output.
 5. This plan selects internal representations, interfaces, work order, and tests.
 
@@ -168,7 +167,6 @@ tests/
   snapshots/
 docs/
   implementation-decisions.md
-  transfer-contracts.md
   conformance-map.md
 ```
 
@@ -1811,7 +1809,7 @@ work without classifier recognition.
 
 ### 15.5 Evidence and Limits of Testing
 
-`docs/transfer-contracts.md` records each primitive's preconditions, concrete
+The plan called for recording each primitive's preconditions, concrete
 transition, abstract transition, footprint, local simulation argument, and tests.
 Give separate arguments for freshness, materialization, folding, loan end,
 cleanup, call substitution, framing, and carrier updates.

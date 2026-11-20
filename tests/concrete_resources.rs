@@ -1,13 +1,13 @@
-//! M1 concrete resource-model gate tests.
+//! Concrete resource-model tests.
 //!
 //! These tests execute deliberately valid and invalid typed MIR directly. They
 //! use only the public runtime API and keep all helpers in this file.
 
 mod support;
 
-use some_lang::ids::{BodyId, CellId, FieldId, LocalId, PlaceId, TypeDefId, VariantId};
+use some_lang::ids::{CellId, FieldId, LocalId, TypeDefId, VariantId};
 use some_lang::mir::{
-    AggregateKind, BinaryOp, BodyKind, CleanupReason, Operand, OperationKind, Place, Projection,
+    AggregateKind, BinaryOp, BodyKind, CleanupReason, Operand, Projection,
 };
 use some_lang::runtime::{
     ExecutionLimit, ExecutionLimits, ExecutionOutcome, FieldLayout, Machine, ObservedValue,
@@ -706,17 +706,6 @@ fn moving_a_borrowed_place_is_a_violation() {
     let mut machine = Machine::new(&program, ExecutionLimits::unlimited());
     let outcome = machine.execute(body_id);
     assert_eq!(violation(outcome), ResourceErrorKind::MoveBlockedByLoan);
-}
-
-#[test]
-fn typed_non_ssa_mir_operations_are_covered() {
-    // A small compile-time reference to the operation vocabulary keeps this
-    // file honest if someone removes a required M1 operation from the runtime.
-    let _ = core::mem::size_of::<OperationKind>();
-    let _ = core::mem::size_of::<Place>();
-    let _ = core::mem::size_of::<PlaceId>();
-    let _ = core::mem::size_of::<VariantId>();
-    let _ = core::mem::size_of::<BodyId>();
 }
 
 #[test]

@@ -259,8 +259,7 @@ impl IntrinsicKind {
     }
 }
 
-/// Metadata for one compiler-provided operation. No body or contract is
-/// present; lowering and analysis add those in later milestones.
+/// Declaration metadata for a compiler-provided operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntrinsicDef {
     pub id: IntrinsicId,

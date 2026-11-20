@@ -1,7 +1,4 @@
 //! Concrete source-domain instances.
-//!
-//! M1 only needs deterministic identities. Domain transfer rules belong to a
-//! later milestone; the store exists so machine state matches the plan.
 
 use std::collections::BTreeMap;
 

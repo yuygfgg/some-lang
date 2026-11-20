@@ -1,4 +1,4 @@
-//! M1 abstract-domain gate tests.
+//! Abstract-domain tests.
 //!
 //! These exercise the public `analysis` API directly. Generated states always
 //! start from a valid seed and only add may facts or remove must guarantees;

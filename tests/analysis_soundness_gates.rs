@@ -1,4 +1,4 @@
-//! Soundness regressions for the analysis audit (F1-F4 and may-abort).
+//! Soundness regressions for mutation, storage overlap, and abort tracking.
 
 use std::collections::BTreeSet;
 
@@ -96,7 +96,7 @@ fn assert_no_accepted_resource_violation(name: &str, source: &str) -> Option<Exe
 }
 
 #[test]
-fn f1_mutable_parameters_are_not_global_constants() {
+fn mutable_parameters_are_not_global_constants() {
     rejects(
         "soundness_f1_mutable_bool_param.lang",
         "struct S { a: i64; }\n\
@@ -136,7 +136,7 @@ fn f1_mutable_parameters_are_not_global_constants() {
 }
 
 #[test]
-fn f1_conditional_nested_array_length_does_not_borrow_another_arm() {
+fn conditional_nested_array_length_does_not_borrow_another_arm() {
     assert_no_accepted_resource_violation(
         "soundness_f1_nested_path.lang",
         "struct P { xs: Array<i64>; }\n\
@@ -153,7 +153,7 @@ fn f1_conditional_nested_array_length_does_not_borrow_another_arm() {
 }
 
 #[test]
-fn f2_exclusive_helper_mutations_replace_descendant_facts() {
+fn exclusive_helper_mutations_replace_descendant_facts() {
     rejects(
         "soundness_f2_punch_element.lang",
         "fn punch(a: &mut Array<i64>) -> void {\n\
@@ -220,7 +220,7 @@ fn f2_exclusive_helper_mutations_replace_descendant_facts() {
 }
 
 #[test]
-fn f3_recombination_requires_a_source_instance_witness() {
+fn recombination_requires_a_source_instance_witness() {
     rejects(
         "soundness_f3_helper_distinct_sources.lang",
         "fn make(value: i64) -> Matrix<i64> { matrix_from_values(1, 1, [value]) }\n\
@@ -278,7 +278,7 @@ fn f3_recombination_requires_a_source_instance_witness() {
 }
 
 #[test]
-fn f4_overlap_does_not_bridge_slot_ids_to_storage_roles() {
+fn overlap_does_not_bridge_slot_ids_to_storage_roles() {
     let key = PartitionKey::empty();
     let slot = |raw| SlotId::from_u32(raw);
     let storage = |raw| StorageRoleId::from_u32(raw);
