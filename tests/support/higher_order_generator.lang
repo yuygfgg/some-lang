@@ -1,0 +1,38 @@
+struct Token { n: i64; }
+drop(t: &mut Token) { print_i64((*t).n); }
+
+fn identity<T>(x: T) -> T { move x }
+fn make_callback<T>() -> fn(T) -> T { identity::<T> }
+fn forward<T>(@f: fn(T) -> T, x: T) -> T { f(move x) }
+gen pipe<T>(@f: fn(T) -> T, a: T, b: T) -> T {
+    print("a");
+    yield forward(f, move a);
+    print("b");
+    yield forward(f, move b);
+    print("c");
+}
+fn token(n: i64) -> Token { Token { n: n } }
+fn main() -> void {
+    let @a = pipe(make_callback::<Token>(), token(1), token(2));
+    drop a;
+    print("|");
+    let @b = pipe(identity::<Token>, token(3), token(4));
+    let b1 = resume(&mut b);
+    drop b1;
+    drop b;
+    print("|");
+    let @c = pipe(identity::<Token>, token(5), token(6));
+    let c1 = resume(&mut c);
+    drop c1;
+    let c2 = resume(&mut c);
+    drop c2;
+    drop c;
+    print("|");
+    let @d = pipe(make_callback::<i64>(), 17, 29);
+    for (i in 0..4) {
+        match (resume(&mut d)) {
+            Option::Some(x) => { print_i64(x); },
+            Option::None => { print("."); },
+        }
+    }
+}

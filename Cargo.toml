@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 ariadne = "0.6"
+llvm-sys = { version = "231.0.2", features = ["prefer-dynamic"], optional = true }
+tempfile = { version = "3", optional = true }
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
@@ -23,3 +25,7 @@ libc = "0.2"
 insta = "1"
 proptest = "1"
 tempfile = "3"
+
+[features]
+default = ["native"]
+native = ["dep:llvm-sys", "dep:tempfile"]

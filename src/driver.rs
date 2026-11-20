@@ -67,6 +67,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 pub const USAGE: &str = concat!(
     "usage: some-lang check <file>\n",
     "       some-lang run <file>\n",
+    "       some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2]\n",
     "       some-lang dump mir|schema|analysis <file>\n",
     "       some-lang --help\n",
     "       prefix a command with --std-root DIR to resolve /path under DIR\n",
@@ -421,7 +422,7 @@ pub fn analyze_main(
         .iter()
         .map(|body| (body.id, body.clone()))
         .collect();
-    let mut types = rebuild_interner(&program.types);
+    let mut types = program.types.clone();
     let analysis = match analyze_program(
         body_id,
         &bodies,
@@ -815,7 +816,7 @@ pub fn check_main(
 /// capability analysis.
 pub fn build_runtime_program(program: &CompiledProgram) -> RuntimeProgram {
     let layouts = build_layouts(&program.definitions, &program.types);
-    let types = rebuild_interner(&program.types);
+    let types = program.types.clone();
     let intrinsics = intrinsic_registry(&program.definitions);
     let prelude = runtime_prelude_with_types(&program.definitions, Some(&types));
     let mut runtime = RuntimeProgram::new(
@@ -1077,50 +1078,6 @@ fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> RuntimeLayo
     layouts
 }
 
-fn rebuild_interner(types: &TypeInterner) -> TypeInterner {
-    let mut rebuilt = TypeInterner::new();
-    for (_, signature) in types.callables().iter() {
-        rebuilt.intern_function_signature(signature.parameters.clone(), signature.result);
-    }
-    for index in 0..types.len() {
-        let Ok(raw) = u32::try_from(index) else {
-            break;
-        };
-        let id = TypeId::from_u32(raw);
-        let Some(kind) = types.get(id).cloned() else {
-            continue;
-        };
-        let rebuilt_id = match kind {
-            TypeKind::Bool => rebuilt.bool(),
-            TypeKind::Void => rebuilt.void(),
-            TypeKind::Never => rebuilt.never(),
-            TypeKind::Integer(kind) => rebuilt.integer(kind),
-            TypeKind::Float(kind) => rebuilt.float(kind),
-            TypeKind::Tuple(elements) => rebuilt.tuple(elements),
-            TypeKind::InlineArray { element, length } => rebuilt.inline_array(element, length),
-            TypeKind::Slice { element } => rebuilt.slice(element),
-            TypeKind::Reference { mode, target } => rebuilt.reference(mode, target),
-            TypeKind::Nominal {
-                definition,
-                arguments,
-            } => rebuilt.nominal(definition, arguments),
-            TypeKind::Function(signature) => rebuilt.function(signature),
-            TypeKind::Closure {
-                body,
-                arguments,
-                vacancies,
-            } => rebuilt.closure(body, arguments, vacancies),
-            TypeKind::GeneratorFrame { body, arguments } => {
-                rebuilt.generator_frame(body, arguments)
-            }
-            TypeKind::Parameter(parameter) => rebuilt.parameter(parameter),
-            TypeKind::Internal(internal) => rebuilt.internal(internal),
-        };
-        debug_assert_eq!(rebuilt_id, id, "type interner rebuild changed an ID");
-    }
-    rebuilt
-}
-
 /// A non-error message, such as a deliberate source abort. Unlike a
 /// [`Diagnostic`], a notice renders without an error code or severity prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1277,9 +1234,33 @@ impl<'a> SomeLangDriver<'a> {
                 }
             }
             "check" | "run" => run_source_command(sources, &command, &rest, std_root.as_deref()),
+            "build" => run_build_command(sources, &rest, std_root.as_deref()),
             "dump" => run_dump_command(sources, &rest, std_root.as_deref()),
             other => CliOutcome::usage_error(format!("unknown subcommand '{other}'")),
         }
+    }
+}
+
+fn run_build_command(
+    sources: &mut SourceMap,
+    args: &[String],
+    std_root: Option<&Path>,
+) -> CliOutcome {
+    let (entry, output, options) = match crate::native::arguments(args) {
+        Ok(args) => args,
+        Err(message) => return CliOutcome::usage_error(message),
+    };
+    let checked = match check_file(sources, entry, std_root) {
+        Ok(checked) => checked,
+        Err(errors) => return rejected(errors),
+    };
+    match crate::native::build(&checked, &output, options) {
+        Ok(()) => CliOutcome::success(Vec::new()),
+        Err(message) => CliOutcome::command_error(Diagnostic::new(
+            DiagnosticCode::Internal(InternalCode::Io),
+            message,
+            Span::synthetic(),
+        )),
     }
 }
 
@@ -1294,26 +1275,27 @@ fn run_source_command(
             "subcommand '{command}' requires exactly one source file"
         ));
     };
-    let compiled = match compile_path(sources, Path::new(path), std_root) {
-        Ok(compiled) => compiled,
-        Err(failure) => return rejected(failure.diagnostics),
+    let checked = match check_file(sources, Path::new(path), std_root) {
+        Ok(checked) => checked,
+        Err(errors) => return rejected(errors),
     };
-
     if command == "check" {
-        match check_main(compiled, &AnalysisLimits::default()) {
-            Ok(_) => CliOutcome::success(Vec::new()),
-            Err(diagnostics) => rejected(diagnostics),
-        }
+        CliOutcome::success(Vec::new())
     } else {
-        let checked = match check_main(compiled, &AnalysisLimits::default()) {
-            Ok(checked) => checked,
-            Err(diagnostics) => return rejected(diagnostics),
-        };
         execution_outcome(execute_checked_with_location(
             &checked,
             ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
         ))
     }
+}
+
+fn check_file(
+    sources: &mut SourceMap,
+    entry: &Path,
+    std_root: Option<&Path>,
+) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    let program = compile_file(sources, entry, std_root)?;
+    check_main(program, &AnalysisLimits::default())
 }
 
 fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcome {

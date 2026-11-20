@@ -1783,6 +1783,22 @@ fn environment_payload_type(types: &TypeInterner, definitions: &Definitions, mut
     ty
 }
 
+/// A rigid argument is opaque to the callee. The shape keeps the box handle
+/// and all fields of its ultimate payload. Adjacent box handles share that
+/// slot, even when a recursive call adds another layer of indirection.
+pub(super) fn direct_argument_shape(
+    types: &mut TypeInterner,
+    definitions: &Definitions,
+    ty: TypeId,
+) -> TypeId {
+    let payload = environment_payload_type(types, definitions, ty);
+    if payload == ty {
+        return ty;
+    }
+    let TypeKind::Nominal { definition, .. } = *types.resolve(ty) else { unreachable!() };
+    types.nominal(definition, vec![payload])
+}
+
 /// Capture storage for a concrete closure or the union of possible function values.
 /// Child layouts follow closure-valued captures through the same preparation path.
 #[derive(Default)]

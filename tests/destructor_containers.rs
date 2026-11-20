@@ -1,5 +1,8 @@
 use some_lang::driver::{SomeLangDriver, EXIT_SUCCESS};
 use some_lang::source::SourceMap;
+#[cfg(feature = "native")]
+#[path = "support/native.rs"]
+mod native;
 
 /// Distinct digits identify each resource, and "|" marks the chosen cleanup point.
 fn run(program: &str, output: &[u8]) {
@@ -27,6 +30,20 @@ fn run(program: &str, output: &[u8]) {
         String::from_utf8_lossy(&result.output),
         String::from_utf8_lossy(output)
     );
+    #[cfg(feature = "native")]
+    {
+        use some_lang::analysis::AnalysisLimits;
+        use some_lang::driver::{check_main, compile_file};
+        let program = compile_file(&mut SourceMap::new(), &path, None).unwrap();
+        let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+        let result = native::run(&checked, false).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, output);
+    }
 }
 
 #[test]

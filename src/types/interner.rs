@@ -97,7 +97,7 @@ impl TypeSubstitution {
 }
 
 /// Owns the canonical type table for one compilation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TypeInterner {
     kinds: Vec<TypeKind>,
     lookup: BTreeMap<TypeKind, TypeId>,

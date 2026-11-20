@@ -3,6 +3,9 @@
 //! The accepted cases exercise typing, lowering, capability analysis, and the
 //! concrete interpreter together, including the recoverable error paths.
 
+#[cfg(feature = "native")]
+#[path = "support/native.rs"]
+mod native;
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
@@ -19,13 +22,6 @@ fn compile(name: &str, text: &str) -> CompiledProgram {
     })
 }
 
-fn check(name: &str, text: &str) -> CompiledProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-        .program
-}
-
 fn main_body(program: &CompiledProgram) -> BodyId {
     let main = program
         .definitions
@@ -36,11 +32,24 @@ fn main_body(program: &CompiledProgram) -> BodyId {
 }
 
 fn run_checked(name: &str, text: &str) -> (ExecutionOutcome, Vec<ObservedValue>) {
-    let program = check(name, text);
+    let checked = check_main(compile(name, text), &AnalysisLimits::default())
+        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"));
+    #[cfg(feature = "native")]
+    let executable = native::run(&checked, false).expect("native slice program");
+    let program = checked.program;
     let runtime = build_runtime_program(&program);
     let body = main_body(&program);
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(body);
+    #[cfg(feature = "native")]
+    {
+        assert!(
+            executable.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&executable.stderr)
+        );
+        assert_eq!(executable.stdout, returned_output(&outcome), "{name}");
+    }
     let observed = machine
         .storage()
         .iter_cells()

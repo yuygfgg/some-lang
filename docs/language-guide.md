@@ -14,17 +14,21 @@ the output shown is what it prints.
 
 ## 1. First steps
 
-Build the compiler once:
+The default build needs LLVM 23.1 and its development libraries. Put
+`llvm-config` on `PATH`, or set `LLVM_SYS_231_PREFIX` to the LLVM installation
+directory. Build the compiler with this command.
 
 ```sh
 cargo build --release
 ```
 
-The command-line tool is `some-lang`. It has three useful modes:
+Use `cargo build --release --no-default-features` for an interpreter-only
+compiler. The command-line tool is `target/release/some-lang`. Its commands are
 
 ```sh
 some-lang check <file>
 some-lang run <file>
+some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2]
 some-lang dump mir|schema|analysis <file>
 ```
 
@@ -63,6 +67,27 @@ hello
 The `\n` is part of the string. Use `print_i64` to print a signed 64-bit integer.
 String literals have type `&[u8]`; text in this language is bytes, not a
 heap-allocated UTF-8 string object.
+
+### Build a native executable
+
+`build` applies the same whole-program checks as `run`. LLVM compiles the
+reachable functions for the host. Clang compiles the embedded C runtime and
+links it with the program. The runtime uses POSIX threads. Put `clang` on
+`PATH`, or set `SOME_LANG_CLANG` to its executable path.
+
+```sh
+some-lang build hello.lang -O2 -o hello
+./hello
+```
+
+The default output is next to the entry file, with the source extension removed
+on Unix. The default optimization level is `-O0`. Use `--emit-llvm` to write
+the verified LLVM module to a `.ll` file. This option stops before linking.
+
+Use `-g` for source file names, function names, and line tables. On macOS,
+`dsymutil` must be on `PATH`. Keep the generated `.dSYM` bundle next to the
+executable. Source local variables and suspended generator frame variables
+do not have debugger descriptions yet.
 
 ### Modules
 

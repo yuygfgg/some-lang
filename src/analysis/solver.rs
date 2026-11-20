@@ -1525,7 +1525,9 @@ impl<'a> ProgramSolver<'a> {
                 DispatchKind::Direct,
                 vec![CallPlan {
                     body: *callee_body,
-                    canonical_args: call_args,
+                    canonical_args: call_args.into_iter()
+                        .map(|ty| super::prepare::direct_argument_shape(self.types, self.definitions, ty))
+                        .collect(),
                     implementation: None,
                 }],
             ),

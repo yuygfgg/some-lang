@@ -34,6 +34,23 @@ fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
+fn generic_box_arguments_preserve_payload_loans() {
+    let source = r#"
+fn relay<T>(value: T) -> T { move value }
+fn main() -> void {
+    let @n: i64 = 42;
+    let owner = relay(boxed(boxed(&n)));
+    let inner = unbox(move owner);
+    let r = unbox(move inner);
+    print_i64(*r);
+}
+"#;
+    accepts("boxed_loan.lang", source);
+    let conflict = source.replace("let inner =", "n = 1; let inner =");
+    rejects("boxed_loan_conflict.lang", &conflict);
+}
+
+#[test]
 fn k2_drop_through_exclusive_reference_vacates_referent() {
     let source = r#"
 fn f(r: &mut i64) -> void { drop *r; }
