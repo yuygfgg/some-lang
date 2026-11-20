@@ -1,0 +1,22 @@
+[package]
+name = "some-lang"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "some_lang"
+path = "src/lib.rs"
+
+[[bin]]
+name = "some-lang"
+path = "src/main.rs"
+
+[dependencies]
+ariadne = "0.6"
+unicode-width = "0.2"
+
+[dev-dependencies]
+insta = "1"
+proptest = "1"
+tempfile = "3"

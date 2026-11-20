@@ -1,0 +1,5 @@
+fn main() -> void {
+    let pair: (i64, bool) = (1, true);
+    let a: i64 = pair.0;
+    let b: bool = pair.1;
+}

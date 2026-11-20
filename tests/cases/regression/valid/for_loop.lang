@@ -1,0 +1,6 @@
+fn main() -> void {
+    let values: [i64; 3] = [1, 2, 3];
+    for (value in &values[..]) {
+        let _ = value;
+    }
+}

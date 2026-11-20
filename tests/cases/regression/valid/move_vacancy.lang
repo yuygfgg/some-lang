@@ -1,0 +1,6 @@
+fn main() -> void {
+    let @x: i64 = 1;
+    let y: i64 = move x;
+    x = 2;
+    let z: i64 = move x;
+}

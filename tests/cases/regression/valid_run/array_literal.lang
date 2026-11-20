@@ -1,0 +1,5 @@
+fn main() -> void {
+    let @values: [i64; 3] = [10, 20, 12];
+    let total: i64 = values[0] + values[1] + values[2];
+    print_i64(total);
+}

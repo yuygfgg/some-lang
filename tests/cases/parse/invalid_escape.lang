@@ -1,0 +1,9 @@
+// expect: fail
+// min-errors: 1
+// codes: S003
+// diagnostic-lines: 8
+// min-span: 2
+
+fn main() -> void {
+    print("bad \q escape");
+}

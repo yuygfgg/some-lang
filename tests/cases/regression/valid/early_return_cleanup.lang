@@ -1,0 +1,17 @@
+fn choose(flag: bool) -> i64 {
+    let x: i64 = 1;
+    if (flag) {
+        return 42;
+    }
+    let y: i64 = x + 1;
+    y
+}
+
+fn main() -> void {
+    let a: i64 = choose(true);
+    let b: i64 = choose(false);
+}
+
+fn compute() -> i64 {
+    choose(true)
+}

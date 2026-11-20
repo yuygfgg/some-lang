@@ -1,0 +1,13 @@
+fn read(r: &i64) -> i64 { *r }
+
+fn main() -> void {
+    let x: i64 = 1;
+    let y: i64 = 2;
+    let rx = &x;
+    let ry = &y;
+    let a = read(rx);
+    let b = read(rx);
+    let c = read(ry);
+    drop rx;
+    drop ry;
+}

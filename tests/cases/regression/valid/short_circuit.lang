@@ -1,0 +1,14 @@
+fn main() -> void {
+    let a = true;
+    let b = false;
+    let c = a && b;
+    let d = a || b;
+}
+
+fn compute() -> i64 {
+    let @count: i64 = 0;
+    let a = false;
+    let r = a && { count += 1; true };
+    let s = !a || { count += 1; false };
+    count
+}

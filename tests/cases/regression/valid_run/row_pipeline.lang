@@ -1,0 +1,445 @@
+// Intended positive case. The companion document defines the prelude contracts.
+
+enum RowGroup {
+    A,
+    B,
+}
+
+enum ConfigError {
+    NegativeBias,
+}
+
+struct Plan {
+    gains: Array<i64>;
+    bias: i64;
+}
+
+struct Settings {
+    a: Plan;
+    b: Plan;
+}
+
+struct GroupStats {
+    writes: usize;
+    total: i64;
+}
+
+struct Audit {
+    routed: usize;
+    zipped_pairs: usize;
+    layout_fallbacks: usize;
+    a: GroupStats;
+    b: GroupStats;
+}
+
+struct Report {
+    matrix: Matrix<i64>;
+    audit: Audit;
+    checksum: i64;
+    mean: f64;
+}
+
+fn expect(condition: bool) -> void {
+    if (!condition) {
+        abort();
+    }
+}
+
+fn print_line(label: &[u8], value: i64) -> void {
+    print(label);
+    print_i64(value);
+    print("\n");
+}
+
+gen counter(start: i64, count: usize) -> &mut i64 {
+    let @scratch: [i64; 1] = [start];
+    let saved = &mut scratch;
+    let @index: usize = 0;
+
+    while (index < count) {
+        yield &mut (*saved)[0];
+        index += 1;
+        if (index < count) {
+            (*saved)[0] += 1;
+        }
+    }
+}
+
+fn make_input(count: usize) -> Array<i64> {
+    let @values = array::<i64>();
+    let @source = boxed(counter(1, count));
+
+    match (resume(&mut *source)) {
+        Option::Some(item) => { push(&mut values, *item); },
+        Option::None => { return move values; },
+    }
+
+    // The frame has an internal loan. Moving the Box preserves its address.
+    let @relocated = move source;
+    while (true) {
+        match (resume(&mut *relocated)) {
+            Option::Some(item) => { push(&mut values, *item); },
+            Option::None => { break; },
+        }
+    }
+
+    // Only the completion branch reaches this payload move.
+    let completed = unbox(move relocated);
+    drop completed;
+    move values
+}
+
+fn try_update<T, E>(
+    target: &mut T,
+    @transform: fn(T) -> Result<T, (T, E)>,
+) -> Result<void, E> {
+    let old = move *target;
+    match (transform(move old)) {
+        Result::Ok(next) => {
+            *target = move next;
+            Result::Ok(())
+        },
+        Result::Err((restored, error)) => {
+            *target = move restored;
+            Result::Err(move error)
+        },
+    }
+}
+
+fn set_bias(plan: &mut Plan, bias: i64) -> Result<void, ConfigError> {
+    try_update(
+        &mut *plan,
+        |old: Plan| with (bias = bias) {
+            if (bias < 0) {
+                Result::Err((move old, ConfigError::NegativeBias))
+            } else {
+                let @next = move old;
+                next.bias = bias;
+                Result::Ok(move next)
+            }
+        },
+    )?;
+    Result::Ok(())
+}
+
+fn configure(
+    settings: &mut Settings,
+    a_bias: i64,
+    b_bias: i64,
+) -> Result<void, ConfigError> {
+    set_bias(&mut (*settings).a, a_bias)?;
+    set_bias(&mut (*settings).b, b_bias)?;
+    Result::Ok(())
+}
+
+fn partition_rows<T>(
+    source: &mut Matrix<T>,
+    @classify: fn(usize) -> RowGroup,
+) -> (RowView<T>, RowView<T>) {
+    let (@a, rest) = split_rows(matrix_rows(move source), 0);
+    let (@b, @remaining) = split_rows(move rest, 0);
+    let @index: usize = 0;
+
+    while (true) {
+        match (take_row(&mut remaining)) {
+            Option::Some(row) => {
+                match (classify(index)) {
+                    RowGroup::A => { append_rows(&mut a, move row); },
+                    RowGroup::B => { append_rows(&mut b, move row); },
+                }
+                index += 1;
+            },
+            Option::None => { break; },
+        }
+    }
+
+    // None establishes that no source members remain outside the two groups.
+    drop remaining;
+    (move a, move b)
+}
+
+fn prefer_stride<T>(
+    view: RowView<T>,
+    layout: RowLayout,
+    fallbacks: &mut usize,
+) -> RowView<T> {
+    match (try_row_layout(move view, layout)) {
+        Result::Ok(compact) => move compact,
+        Result::Err((original, error)) => {
+            *fallbacks += 1;
+            drop error;
+            move original
+        },
+    }
+}
+
+fn swap_values<T>(left: &mut T, right: &mut T) -> void {
+    let old_left = move *left;
+    let old_right = move *right;
+    *left = move old_right;
+    *right = move old_left;
+}
+
+gen cells_mut<T>(view: &mut RowView<T>) -> &mut T {
+    let rows = row_count(&*view);
+    let columns = column_count(&*view);
+    for (row in 0..rows) {
+        for (column in 0..columns) {
+            yield element_mut(&mut *view, row, column);
+        }
+    }
+}
+
+gen zip<T, U, G1, G2>(
+    left: &mut G1,
+    right: &mut G2,
+    @step_left: fn(&mut G1) -> Option<&mut T>,
+    @step_right: fn(&mut G2) -> Option<&mut U>,
+) -> (&mut T, &mut U) {
+    while (true) {
+        match ((step_left(&mut *left), step_right(&mut *right))) {
+            (Option::Some(x), Option::Some(y)) => {
+                yield (move x, move y);
+            },
+            _ => { break; },
+        }
+    }
+}
+
+fn transform_rows(
+    view: &mut RowView<i64>,
+    start_row: usize,
+    @map: fn(usize, i64) -> i64,
+) -> void {
+    let rows = row_count(&*view);
+    let columns = column_count(&*view);
+    expect(start_row <= rows);
+    for (row in start_row..rows) {
+        for (column in 0..columns) {
+            let cell = element_mut(&mut *view, row, column);
+            *cell = map(column, *cell);
+        }
+    }
+}
+
+fn transform_groups(
+    a: &mut RowView<i64>,
+    b: &mut RowView<i64>,
+    @map_a: fn(usize, i64) -> i64,
+    @map_b: fn(usize, i64) -> i64,
+) -> usize {
+    let columns = column_count(&*a);
+    expect(columns == column_count(&*b));
+    let a_rows = row_count(&*a);
+    let b_rows = row_count(&*b);
+    let paired_rows = if (a_rows < b_rows) { a_rows } else { b_rows };
+    let @pairs: usize = 0;
+
+    {
+        let @left = cells_mut(&mut *a);
+        let @right = cells_mut(&mut *b);
+        let @paired = zip(
+            &mut left,
+            &mut right,
+            |frame| resume(move frame),
+            |frame| resume(move frame),
+        );
+        let @column: usize = 0;
+
+        for ((x, y) in &mut paired) {
+            *x = map_a(column, *x);
+            *y = map_b(column, *y);
+            pairs += 1;
+            column += 1;
+            if (column == columns) {
+                column = 0;
+            }
+        }
+
+        // End the outer frame before destroying the frames it borrows.
+        drop paired;
+        drop right;
+        drop left;
+    }
+
+    expect(pairs == paired_rows * columns);
+
+    // Zip can advance one input past the last pair. Revisit the tail by row.
+    transform_rows(&mut *a, paired_rows, move map_a);
+    transform_rows(&mut *b, paired_rows, move map_b);
+    pairs
+}
+
+fn sum_rows(view: &mut RowView<i64>) -> i64 {
+    let rows = row_count(&*view);
+    let columns = column_count(&*view);
+    let @total: i64 = 0;
+    for (row in 0..rows) {
+        for (column in 0..columns) {
+            let cell = element_mut(&mut *view, row, column);
+            total += *cell;
+        }
+    }
+    total
+}
+
+fn expect_contents(view: &mut RowView<i64>, expected: &[i64]) -> void {
+    let rows = row_count(&*view);
+    let columns = column_count(&*view);
+    expect(len(expected) == rows * columns);
+    let @index: usize = 0;
+    for (row in 0..rows) {
+        for (column in 0..columns) {
+            let cell = element_mut(&mut *view, row, column);
+            expect(*cell == (*expected)[index]);
+            index += 1;
+        }
+    }
+}
+
+fn run_pipeline() -> Result<Report, ConfigError> {
+    let rows: usize = 5;
+    let columns: usize = 4;
+    let @settings = Settings {
+        a: Plan { gains: [1, 2, 3, 4], bias: 0 },
+        b: Plan { gains: [4, 3, 2, 1], bias: 0 },
+    };
+
+    // A failed second update preserves Full, but does not undo the first update.
+    match (configure(&mut settings, 10, -1)) {
+        Result::Ok(()) => { abort(); },
+        Result::Err(ConfigError::NegativeBias) => {
+            expect(settings.a.bias == 10);
+            expect(settings.b.bias == 0);
+            expect(len(&settings.a.gains[..]) == columns);
+            expect(len(&settings.b.gains[..]) == columns);
+            expect(settings.b.gains[0] == 4);
+        },
+    }
+    configure(&mut settings, 10, 20)?;
+
+    let @matrix = matrix_from_values(rows, columns, make_input(rows * columns));
+    let @audit = Audit {
+        routed: 0,
+        zipped_pairs: 0,
+        layout_fallbacks: 0,
+        a: GroupStats { writes: 0, total: 0 },
+        b: GroupStats { writes: 0, total: 0 },
+    };
+
+    let (@a, @b) = partition_rows(
+        &mut matrix,
+        |row: usize| with (routed = &mut audit.routed) {
+            *routed += 1;
+            if (row % 2 == 0) { RowGroup::A } else { RowGroup::B }
+        },
+    );
+    expect(audit.routed == rows);
+
+    let a_rows = row_count(&a);
+    let b_rows = row_count(&b);
+
+    // All candidate indices are in bounds, but row 1 belongs to the other group.
+    a = prefer_stride(
+        move a,
+        RowLayout { first: 0, count: a_rows, step: 1 },
+        &mut audit.layout_fallbacks,
+    );
+    expect(audit.layout_fallbacks == 1);
+
+    a = prefer_stride(
+        move a,
+        RowLayout { first: 0, count: a_rows, step: 2 },
+        &mut audit.layout_fallbacks,
+    );
+    b = prefer_stride(
+        move b,
+        RowLayout { first: 1, count: b_rows, step: 2 },
+        &mut audit.layout_fallbacks,
+    );
+    expect(audit.layout_fallbacks == 1);
+
+    {
+        let first_a = element_mut(&mut a, 0, 0);
+        let first_b = element_mut(&mut b, 0, 0);
+        swap_values(move first_a, move first_b);
+    }
+
+    let apply_a = |column: usize, value: i64| with (
+        plan = move settings.a,
+        stats = &mut audit.a,
+    ) {
+        let output = value * plan.gains[column] + plan.bias;
+        (*stats).writes += 1;
+        (*stats).total += output;
+        output
+    };
+    let apply_b = |column: usize, value: i64| with (
+        plan = move settings.b,
+        stats = &mut audit.b,
+    ) {
+        let output = value * plan.gains[column] + plan.bias;
+        (*stats).writes += 1;
+        (*stats).total += output;
+        output
+    };
+
+    audit.zipped_pairs = transform_groups(
+        &mut a,
+        &mut b,
+        move apply_a,
+        move apply_b,
+    );
+
+    let @whole = recombine_rows(move a, move b);
+    let checksum = sum_rows(&mut whole);
+    expect(checksum == audit.a.total + audit.b.total);
+    drop whole;
+
+    Result::Ok(Report {
+        matrix: move matrix,
+        audit: audit,
+        checksum: checksum,
+        mean: checksum as f64 / (rows * columns) as f64,
+    })
+}
+
+fn main() -> void {
+    match (run_pipeline()) {
+        Result::Ok(@report) => {
+            let expected: Array<i64> = [
+                15, 14, 19, 26,
+                24, 38, 34, 28,
+                19, 30, 43, 58,
+                72, 62, 50, 36,
+                27, 46, 67, 90,
+            ];
+            let @whole = matrix_rows(&mut report.matrix);
+            expect_contents(&mut whole, &expected[..]);
+            drop whole;
+
+            expect(report.audit.routed == 5);
+            expect(report.audit.zipped_pairs == 8);
+            expect(report.audit.layout_fallbacks == 1);
+            expect(report.audit.a.writes == 12);
+            expect(report.audit.b.writes == 8);
+            expect(report.audit.a.total == 454);
+            expect(report.audit.b.total == 344);
+            expect(report.checksum == 798);
+
+            print_line("rows routed: ", report.audit.routed as i64);
+            print_line("zipped pairs: ", report.audit.zipped_pairs as i64);
+            print_line("layout fallbacks: ", report.audit.layout_fallbacks as i64);
+            print_line("writes: ", (report.audit.a.writes + report.audit.b.writes) as i64);
+            print_line("group A total: ", report.audit.a.total);
+            print_line("group B total: ", report.audit.b.total);
+            print_line("checksum: ", report.checksum);
+            print_line("mean truncated: ", report.mean as i64);
+        },
+        Result::Err(error) => {
+            drop error;
+            print("configuration error\n");
+            abort();
+        },
+    }
+}

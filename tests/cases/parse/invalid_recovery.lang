@@ -1,0 +1,10 @@
+// expect: fail
+// min-errors: 2
+// codes: S001
+
+@
+fn broken() -> void {
+    let first = ;
+    let second = 2
+    let third = ;
+}

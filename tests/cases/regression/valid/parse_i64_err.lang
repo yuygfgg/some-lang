@@ -1,0 +1,9 @@
+fn compute() -> i64 {
+    let parsed = parse_i64("not a number");
+    match (parsed) {
+        Result::Ok(value) => { value },
+        Result::Err(error) => { drop error; 7 },
+    }
+}
+
+fn main() -> void { }

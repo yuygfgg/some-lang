@@ -1,0 +1,22 @@
+struct Pair {
+    left: i64;
+    right: i64;
+}
+
+fn main() -> void {
+    let first: Pair = Pair { left: 1, right: 2 };
+    let second: Pair = Pair { left: 3, right: 4 };
+    let third: Pair = Pair { left: 5, right: 6 };
+    drop second;
+    drop third;
+    drop first;
+}
+
+fn compute() -> i64 {
+    let p: Pair = Pair { left: 40, right: 2 };
+    let q: Pair = Pair { left: 1, right: 1 };
+    let value: i64 = p.left + q.right;
+    drop q;
+    drop p;
+    value + 1
+}

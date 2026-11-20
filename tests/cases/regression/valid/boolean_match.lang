@@ -1,0 +1,9 @@
+fn main() -> void {
+    let flag = true;
+    let x: i64 = match (flag) { true => 1, false => 0 };
+}
+
+fn compute() -> i64 {
+    let flag = true;
+    match (flag) { true => 42, false => 0 }
+}

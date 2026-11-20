@@ -1,0 +1,14 @@
+fn main() -> void {
+    let x: i64 = 1;
+    {
+        let x: i64 = 2;
+        let y: i64 = x;
+    }
+    let z: i64 = x;
+}
+
+fn compute() -> i64 {
+    let x: i64 = 1;
+    let inner: i64 = { let x: i64 = 41; x };
+    x + inner
+}

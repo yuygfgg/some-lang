@@ -1,0 +1,272 @@
+//! Deterministic analysis measurements for representative accepted programs.
+//!
+//! Counts are reported as a compact table. Exact values are pinned only for
+//! small stable examples; `row_pipeline` is large enough that only sanity upper
+//! bounds are imposed, while equality across two runs still checks determinism.
+
+use some_lang::analysis::context::{table_counts, TableCounts};
+use some_lang::analysis::AnalysisLimits;
+use some_lang::diagnostic::Diagnostic;
+use some_lang::driver::{analyze_main, compile_source, dump_analysis, CompiledProgram};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Measurement {
+    contexts: usize,
+    waiters: usize,
+    partition_entries: usize,
+    facts: usize,
+    processed_items: u64,
+    /// Context and waiter identities in solver table order.
+    table_order: Vec<String>,
+    /// The full deterministic analysis dump.
+    dump: String,
+}
+
+fn measure(program: &CompiledProgram) -> Result<Measurement, Vec<Diagnostic>> {
+    let report = analyze_main(program, &AnalysisLimits::default())?;
+    let TableCounts {
+        contexts,
+        waiters,
+        facts,
+    } = table_counts(&report.analysis.contexts, &report.analysis.waiters);
+
+    let mut partition_entries = 0_usize;
+    let mut table_order = Vec::new();
+    for (id, data) in report.analysis.contexts.iter() {
+        let key = data.key();
+        partition_entries = partition_entries.saturating_add(key.entry.entry_count());
+        for state in data.nodes.values() {
+            partition_entries = partition_entries.saturating_add(state.entry_count());
+        }
+        for state in data.exits.values() {
+            partition_entries = partition_entries.saturating_add(state.entry_count());
+        }
+        table_order.push(format!(
+            "context {id} body {} args {:?} status {} may-abort {}",
+            key.body, key.type_arguments, data.bad, data.may_abort
+        ));
+    }
+    for (id, waiter) in report.analysis.waiters.iter() {
+        let caller = report
+            .analysis
+            .contexts
+            .get(waiter.caller)
+            .expect("waiter caller");
+        assert!(caller.nodes.contains_key(&waiter.call_point));
+        assert!(report.analysis.contexts.get(waiter.callee).is_some());
+        partition_entries = partition_entries.saturating_add(waiter.suspended_caller.entry_count());
+        table_order.push(format!(
+            "waiter {id} caller {} callee {} call-site {}",
+            waiter.caller, waiter.callee, waiter.call_site
+        ));
+    }
+
+    let mut dump = String::new();
+    dump_analysis(&report, &mut dump).expect("analysis dump");
+    Ok(Measurement {
+        contexts,
+        waiters,
+        partition_entries,
+        facts,
+        processed_items: report.analysis.processed_items,
+        table_order,
+        dump,
+    })
+}
+
+fn compile(name: &str, source: &str) -> CompiledProgram {
+    compile_source(name, source)
+        .unwrap_or_else(|diagnostics| panic!("{name} must compile, got {diagnostics:?}"))
+}
+
+fn measure_source(name: &str, source: &str) -> Measurement {
+    let program = compile(name, source);
+    measure(&program)
+        .unwrap_or_else(|diagnostics| panic!("{name} must analyze, got {diagnostics:?}"))
+}
+
+fn assert_repeatable(name: &str, source: &str) -> Measurement {
+    let first = measure_source(name, source);
+    let second = measure_source(name, source);
+    assert_eq!(
+        first, second,
+        "{name}: repeated analysis must produce identical counts, table order, and dump"
+    );
+    println!(
+        "measure {name}: contexts={} waiters={} partition-entries={} facts={} work-items={}",
+        first.contexts, first.waiters, first.partition_entries, first.facts, first.processed_items
+    );
+    first
+}
+
+fn assert_counts(name: &str, actual: &Measurement, expected: MeasurementCounts) {
+    let actual = MeasurementCounts {
+        contexts: actual.contexts,
+        waiters: actual.waiters,
+        partition_entries: actual.partition_entries,
+        facts: actual.facts,
+        processed_items: actual.processed_items,
+    };
+    assert_eq!(actual, expected, "{name}: pinned measurement changed");
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MeasurementCounts {
+    contexts: usize,
+    waiters: usize,
+    partition_entries: usize,
+    facts: usize,
+    processed_items: u64,
+}
+
+const ARITHMETIC_LOOP: &str = "fn main() -> void {\n\
+        let @total: i64 = 0;\n\
+        let @index: i64 = 0;\n\
+        while (index < 5) {\n\
+            total = total + index;\n\
+            index = index + 1;\n\
+        }\n\
+    }\n";
+
+const CLOSURES: &str = "fn main() -> void {\n\
+        let offset: i64 = 10;\n\
+        let f = |v: i64| v + offset;\n\
+        print_i64(f(2));\n\
+        print_i64(f(3));\n\
+    }\n";
+
+const GENERATORS: &str = "gen counter(n: i64) -> i64 {\n\
+        let @i: i64 = 0;\n\
+        while (i < n) { yield i; i += 1; }\n\
+    }\n\
+    fn main() -> void {\n\
+        let @g = counter(3);\n\
+        let a0 = resume(&mut g);\n\
+        match (move a0) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+        let a1 = resume(&mut g);\n\
+        match (move a1) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+        let a2 = resume(&mut g);\n\
+        match (move a2) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+        let a3 = resume(&mut g);\n\
+        match (move a3) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+    }\n";
+
+const RECURSION: &str = "fn factorial(n: i64) -> i64 {\n\
+        if (n <= 1) { 1 } else { n * factorial(n - 1) }\n\
+    }\n\
+    fn is_even(n: i64) -> bool {\n\
+        if (n == 0) { true } else { is_odd(n - 1) }\n\
+    }\n\
+    fn is_odd(n: i64) -> bool {\n\
+        if (n == 0) { false } else { is_even(n - 1) }\n\
+    }\n\
+    fn main() -> void {\n\
+        let a: i64 = factorial(5);\n\
+        let b = is_even(4);\n\
+    }\n";
+
+const ARRAYS: &str = "fn main() -> void {\n\
+        let @a: Array<i64> = [1, 2, 3];\n\
+        let x: i64 = a[1];\n\
+        push(&mut a, 4);\n\
+        let removed = remove(&mut a, 0);\n\
+        drop removed;\n\
+        drop x;\n\
+        drop a;\n\
+    }\n";
+
+#[test]
+fn arithmetic_and_loop_measurement_is_deterministic() {
+    let measured = assert_repeatable("arithmetic_loop", ARITHMETIC_LOOP);
+    assert_counts(
+        "arithmetic_loop",
+        &measured,
+        MeasurementCounts {
+            contexts: 1,
+            waiters: 0,
+            partition_entries: 53,
+            facts: 359,
+            processed_items: 75,
+        },
+    );
+}
+
+#[test]
+fn closure_measurement_is_deterministic() {
+    let measured = assert_repeatable("closures", CLOSURES);
+    assert_counts(
+        "closures",
+        &measured,
+        MeasurementCounts {
+            contexts: 3,
+            waiters: 2,
+            partition_entries: 81,
+            facts: 742,
+            processed_items: 79,
+        },
+    );
+}
+
+#[test]
+fn generator_measurement_is_deterministic() {
+    let measured = assert_repeatable("generators", GENERATORS);
+    assert_counts(
+        "generators",
+        &measured,
+        MeasurementCounts {
+            contexts: 2,
+            waiters: 0,
+            partition_entries: 261,
+            facts: 9306,
+            processed_items: 310,
+        },
+    );
+}
+
+#[test]
+fn recursion_measurement_is_deterministic() {
+    let measured = assert_repeatable("recursion", RECURSION);
+    assert_counts(
+        "recursion",
+        &measured,
+        MeasurementCounts {
+            contexts: 4,
+            waiters: 5,
+            partition_entries: 155,
+            facts: 1081,
+            processed_items: 182,
+        },
+    );
+}
+
+#[test]
+fn array_measurement_is_deterministic() {
+    let measured = assert_repeatable("arrays", ARRAYS);
+    assert_counts(
+        "arrays",
+        &measured,
+        MeasurementCounts {
+            contexts: 1,
+            waiters: 0,
+            partition_entries: 47,
+            facts: 362,
+            processed_items: 45,
+        },
+    );
+}
+
+#[test]
+fn row_pipeline_measurement_is_deterministic_and_sane() {
+    let source = include_str!("../examples/row_pipeline.lang");
+    let measured = assert_repeatable("row_pipeline", source);
+    // The pipeline is large; only sanity bounds are pinned. Re-running must
+    // still reproduce the exact counts, table order, and dump (checked above).
+    assert!(measured.contexts > 0 && measured.contexts < 1_000);
+    assert!(measured.waiters < 1_000);
+    assert!(measured.partition_entries > 0);
+    assert!(measured.facts > 0);
+    assert!(measured.processed_items > 0);
+    println!(
+        "measure row_pipeline bounds: contexts < 1000, waiters < 1000, partition-entries > 0, facts > 0, work-items > 0"
+    );
+}

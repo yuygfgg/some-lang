@@ -1,0 +1,9 @@
+// expect: fail
+// min-errors: 1
+// codes: S002
+// diagnostic-lines: 8
+// min-span: 2
+
+fn main() -> void {
+    /* this comment never closes
+}

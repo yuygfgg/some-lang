@@ -1,0 +1,9 @@
+// expect: fail
+// min-errors: 1
+// codes: S001
+// diagnostic-lines: 8
+// min-span: 5
+
+fn main() -> void {
+    print("unterminated);
+}

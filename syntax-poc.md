@@ -1,0 +1,927 @@
+# PoC Surface Syntax
+
+This document defines the source language for the first sequential PoC. Types
+specify value shape. The compiler derives dependency, permission, initialization,
+and cleanup effects from typed bodies using the capability ledger described in
+[the semantic design](notes-v2-draft.md).
+
+The language uses braces, semicolons, postfix type annotations, and explicit
+ownership operations. References are ordinary values. Function summaries record
+whether a call retains an input reference. The source has no lifetime parameters.
+Examples can be function-body fragments with typed surrounding values and helper
+functions in scope. Library operations come from the prelude.
+
+## 1. Lexical Rules and File Structure
+
+Source files are UTF-8. Identifiers use `[A-Za-z_][A-Za-z0-9_]*` and are
+case-sensitive. `_` alone is a pattern wildcard. Whitespace separates tokens;
+indentation and newlines have no syntactic meaning. Use `//` for line comments
+and non-nesting `/* ... */` for block comments.
+
+Reserved words:
+
+```text
+as break continue drop else enum export false fn for gen if import in let match move mut
+return struct true vacant while with yield
+```
+
+Primitive type names are also reserved:
+
+```text
+bool void never
+i8 i16 i32 i64
+u8 u16 u32 u64 usize
+f32 f64
+```
+
+The lexer takes the longest operator token. The type parser can split `>>` into
+two closing generic brackets while parsing a type list. This does not require
+name resolution. In expressions, explicit type arguments start with `::<`.
+
+Integer literals use decimal, `0x` hexadecimal, or `0b` binary notation.
+Underscores can separate digits. Decimal floating literals have a fraction or
+exponent: `1.5`, `2e3`. A fraction needs digits on both sides of its dot, so
+`0..4` is an integer range. A leading sign is an operator.
+
+Double-quoted strings contain UTF-8 bytes and support `\n`, `\r`, `\t`, `\0`,
+`\"`, and `\\`. There are no character literals, interpolation, or multiline
+strings in the PoC. A string literal produces `&[u8]` backed by immutable
+program-lifetime storage. Owned UTF-8 text uses the prelude type `String`.
+
+A file contains module imports and `struct`, `enum`, `fn`, `gen`, and `drop` declarations.
+Declaration order does not matter. Use `export` to expose a declaration or
+forward an import. Each file has access to the fixed prelude. Executable
+statements belong inside a body. Execution starts at `fn main() -> void` in
+the entry file. See the module rules in [the language guide](docs/language-guide.md#modules).
+
+Braces delimit blocks. Simple statements end with `;`. Comma-separated lists
+permit trailing commas. There is no automatic semicolon insertion. Redeclaration
+in the same scope is an error; an inner scope can shadow an outer name.
+
+The top-level form `drop(g: &mut Guard) { ... }` declares a destructor for
+the module's `Guard` type. Each struct or enum can have one destructor. The
+receiver is its only parameter. The result type is implicitly `void`.
+The declaration has no callable source name and cannot take an `export` prefix.
+A generic declaration such as `drop<T>(g: &mut Guard<T>) { ... }` must
+use each declared generic parameter exactly once as a target type argument.
+Destructors apply to all instances of the target type.
+
+## 2. Types and Ordinary Values
+
+| Type | Meaning |
+| --- | --- |
+| `i8` through `i64`, `u8` through `u64` | Signed and unsigned integers of the stated width. |
+| `usize` | An unsigned integer with the target's object-size width. |
+| `f32`, `f64` | Binary32 and binary64 floating-point values. |
+| `bool` | `true` or `false`, with no numeric conversion. |
+| `void`, `never` | The unit type with value `()`, and the type with no returning value. |
+| `(A, B)` | Tuple; `(x,)` is a one-element tuple. |
+| `[T; N]` | An inline array with a literal nonnegative length. |
+| `Array<T>`, `Box<T>`, `String` | Owners of growable array storage, a separate `T` allocation, and UTF-8 text. |
+| `&T`, `&mut T` | A shared reference or exclusive reference to a `T`. |
+| `&[T]`, `&mut [T]` | A shared or exclusive sequence view. |
+| `Option<T>`, `Result<T, E>` | Ordinary prelude enums. |
+| `fn(A, B) -> R` | A callable shape whose concrete implementations retain their flow summaries. |
+
+`[T]` describes a sequence of runtime length and cannot be a standalone owned
+local in this PoC. References can carry metadata, such as a sequence length.
+Sequence views initially describe contiguous elements; other layouts can use
+ordinary view types with checked indexing contracts.
+
+Annotations supply expected types. Without context, integer literals default
+to `i64` and floating literals to `f64`. A literal must fit its expected type;
+a directly signed literal is checked after its sign, so `-128` can have type `i8`.
+There are no implicit numeric conversions. `value as Type` performs an explicit
+numeric conversion under the rules in Section 4. Recoverable conversion failures
+use library operations that return `Result`. Integer arithmetic aborts on overflow
+or division by zero in every build mode; signed division truncates toward zero.
+Floating operations use their stated precision, including infinities and NaNs.
+
+`void` is an ordinary value. A block with no final value, a `void` call, or a
+`void` `if` may initialize a `void` binding or be materialized and discarded; the
+expression still runs, and the binding stores no payload.
+
+`[1, 2, 3]` constructs an `Array<i64>` unless an expected inline-array type selects
+`[T; N]`; that case requires exactly `N` elements. Empty literals need an element
+type from context. `array::<T>()` constructs an empty owned array.
+
+Scalars, shared references, function items, and aggregates whose components are
+all copyable can copy implicitly. Copying preserves reference dependencies.
+Owned allocations and exclusive references are not implicitly copyable.
+A closure follows the copy rules of its environment fields; copying an environment
+does not introduce hidden shared mutable storage. Generator frames are not
+implicitly copyable. All copies and transfers still undergo capability checks.
+
+## 3. Bindings, Places, and References
+
+```text
+let limit: i64 = 16;
+let scale = 0.5;
+let @total: i64 = 0;
+let @pending: String;
+
+let view = &mut total;
+*view += 1;
+drop view;
+total += 1;
+```
+
+`let name` creates an immutable binding. `let @name` permits reassignment and
+writes through any owned place: fields, tuple slots, indexes, and box payloads.
+It is also required to take an exclusive borrow, to `push` into an owned array,
+and to call a closure that mutates its environment. `@` belongs to the binding,
+not its type. Only a mutable binding with an explicit type can omit its
+initializer; it starts vacant. An immutable binding can still be consumed.
+Initializers resolve names before introducing their new bindings.
+
+Initialization may be componentwise for a mutable binding, as in `let @r: R;`
+followed by assignments to `r.a` and `r.b`. Present components are tracked
+separately, and partial cleanup skips the ones that were never initialized or
+were moved.
+
+A place is a binding, field, indexed element, or dereference. Parentheses can
+group a place. `*reference` accesses its target, and `*box` accesses an owned
+allocation. Field access uses explicit dereference, as in `(*reference).field`.
+Index and slice bases are the one narrow exception: when the base of an index or
+slice place is a reference to an indexable container, the compiler dereferences
+that reference once automatically. Thus `view[1]` and `&view[1..3]` are accepted
+for a sequence view `view`, and `(*view)[1]` remains an equivalent explicit
+form. The same rule applies when the reference comes from a pattern binding, a
+record or tuple field, or a function result. The extension is limited to one
+reference level on an index or slice base; it does not make field access, calls,
+or arbitrary projection chains implicit. Field and index access on owned
+aggregates follows the owner's binding permissions.
+
+Value construction uses the same rules in assignments, calls, returns, aggregate
+fields, and closure captures:
+
+- A fresh value transfers directly to its destination.
+- Reading a copyable place produces a copy.
+- `move place` transfers an existing value and leaves its source vacant. The
+  operand of `move` must be a place; moving a literal or other non-place
+  expression is not part of the language.
+- `&place` creates a shared reference; `&mut place` creates an exclusive reference.
+  Both require a valid place and compatible permissions.
+
+A wildcard declaration is `let _ = expression;` or `let @_ = expression;`; an
+uninitialized `let _;` or `let _: T;` is rejected. A non-place operand of `move`
+is a source error. The same place requirement applies to `drop`.
+
+A reference can be assigned, stored, returned, or captured as a value. Its lenders
+must remain valid. Exclusive references are affine values, so transferring an
+existing one requires `move`. `&*view` and `&mut *view` create child references
+when the current permissions permit the corresponding reborrow.
+
+```text
+struct Window {
+    samples: &mut [f32];
+    weights: &[f32];
+}
+
+let window = Window {
+    samples: &mut samples[start..end],
+    weights: &weights[..],
+};
+```
+
+A local immutable binding can own an exclusive reference and write through it
+because the referent, not the descriptor, is mutated. This includes a reference
+reached through an immutable field or box (`*q.r = 2`, `*(*c) = 8`) and an
+exclusive slice half bound by a pattern (`l[1] = 9` after `split_at`). Changing
+the reference descriptor itself, taking `&mut` of owned storage, writing through
+an owned place, or `push` still requires a mutable binding. The loan still
+suspends the lender, so the lender cannot be read, written, or moved while the
+reference is live. A shared reference to a descriptor does not duplicate or grant
+its exclusive authority.
+
+`array[i]` selects an element place. `array[start..end]` selects a sequence place
+for borrowing; omitted bounds mean zero and length. Bounds are checked and abort
+on failure. A sequence reference may be indexed or sliced directly, as in
+`view[i]` or `&view[start..end]`; the index/slice base rule supplies the one
+implicit dereference, and `(*view)[i]` remains valid. Bounds checks do not
+establish separation between independent exclusive borrows. Consuming partition
+operations provide the required separation witnesses.
+
+Moving an element out leaves a hole. Hole facts propagate through an exclusive
+`&mut` helper and through a returned array, and a conditional repair yields a
+may-be-vacant result rather than a full one. `len(&array[..])` observes only the
+length and is allowed while a hole is present; reading or removing the vacant
+element is rejected. `push`, clearing, or removing a different element is allowed
+and resets stale per-element facts conservatively.
+
+Assignment resolves its destination once, evaluates the incoming value, checks
+cleanup of any old value, and stores the new value. The destination's storage
+must remain valid during evaluation. A proved vacancy needs no old-value cleanup.
+Compound assignment such as `+=` evaluates the destination once. Moving an indexed
+element also requires valid selection and initialization facts; `remove` returns
+an element while closing the container's gap.
+
+`drop place;` destroys present components in place; it does not relocate the value
+first. Scope exit cleans up remaining initialized components in a valid dependency
+order. Temporary holes require state-aware cleanup. The PoC ends retained local
+references at explicit drop or scope exit; it does not require last-use inference.
+
+A complete value with a declared destructor first runs its destructor with an
+exclusive reference to its original storage. Normal return starts recursive
+cleanup of the owned fields. A source abort terminates the process immediately.
+Explicit drop, replacement of a live value, and normal scope exit use this
+same sequence. The receiver must stay live and in place during its destructor.
+Such a value can move as a whole. It cannot copy implicitly or lose a field
+through a partial move after construction. A partially constructed value
+cleans its initialized fields without invoking the outer destructor.
+
+## 4. Expressions and Blocks
+
+Precedence runs from tightest to loosest:
+
+| Level | Operators |
+| --- | --- |
+| Postfix | Calls, field access, indexing, `?` |
+| Prefix | `move`, `&`, `&mut`, `*`, `!`, `~`, unary `-`, unary `+` |
+| Conversion | `as` |
+| Product | `*`, `/`, `%` |
+| Sum | `+`, `-` |
+| Shift | `<<`, `>>` |
+| Bitwise | `&`, then `^`, then `\|` |
+| Range | `..` |
+| Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
+| Conjunction | `&&` |
+| Disjunction | `\|\|` |
+
+Arithmetic, bitwise, and conversion operators associate to the left; prefix
+operators associate to the right. Comparisons and ranges cannot chain.
+Parenthesize a comparison used inside a bitwise expression. Conditions require
+`bool`. `&&` and `||` short-circuit. Other operands evaluate left to right.
+
+An explicit conversion has the form `expression as NumericType`. In the PoC,
+`NumericType` is one concrete primitive integer or floating type name, including
+`usize`. The parser consumes one type-name token after `as`; generic and composite
+targets are outside this syntax. The operand must have a numeric type. Resolve
+its type independently of the target, then evaluate the operand once and convert
+its value. The target does not change the operand's literal inference.
+
+```text
+let rows: usize = 12;
+let signed_rows = rows as i64;
+let ratio = signed_rows as f64 / 5.0;
+let truncated = 3.75 as i32;
+```
+
+| Conversion | Behavior |
+| --- | --- |
+| Same numeric type | Preserve the value. |
+| Integer to integer | Preserve the mathematical value if it fits; otherwise abort. No wrapping or saturation. |
+| Integer to floating | Round to the destination precision using nearest value, ties to even. Precision can be lost. |
+| Floating to integer | Reject NaN and infinities by aborting. Truncate a finite value toward zero, then abort if the resulting integer is outside the destination range. |
+| Floating to floating | Round to the destination precision using nearest value, ties to even. A finite value that rounds beyond the finite range becomes signed infinity. Preserve signed zero and infinities; NaNs remain NaNs, with no payload guarantee. |
+
+Thus `-x as f64` means `(-x) as f64`, and `x as f64 / y` means
+`(x as f64) / y`. Chained conversions apply in order and retain every intermediate
+check and rounding step. All build modes use these rules. Recoverable conversion
+operations return `Err` for the cases where the corresponding `as` would abort.
+
+`as` does not convert Booleans, enums, references, owners, or view layouts. It
+cannot reinterpret storage or create permission. Reference reborrowing and
+checked view construction use their existing operations.
+
+Numeric binary operations require matching operand types after literal inference.
+`%` and bitwise operations require integers. Shift counts must be nonnegative and
+less than the operand width; invalid counts abort. Unsigned right shift is logical;
+signed right shift is arithmetic. Equality supports matching scalar numeric or
+Boolean types. Other equality operations are library calls. No operator overloading
+is part of the PoC.
+
+A block contains statements and an optional final expression. A final expression
+without `;` supplies the block's value; otherwise the block produces `()`.
+`return value;` exits the nearest function or closure. Its operand follows the
+same value rules as a block result. A `void` function can use `return;` or finish
+with a `void` block. A `never` function has no returning path.
+
+`never` is bottom at value sinks. A `never` expression can initialize any
+expected type, supply an aggregate field, argument, result, `return` operand,
+closure body, or generator yield, and terminate the current block without
+producing a continuing value. This includes a diverging initializer block such
+as `let y = { let z = move x; abort(); };`: the right-hand side has type `never`,
+no `let` store occurs on that path, and execution aborts. When branches join, a
+`never` branch does not determine the common type of the continuing branches.
+
+```text
+fn magnitude(x: i64) -> i64 {
+    if (x < 0) { -x } else { x }
+}
+
+let size = if (compact) { 16 } else { 64 };
+```
+
+Assignment, binding, drop, yield, and explicit exits are statements. Blocks and
+control-flow constructs can stand as statements without a trailing semicolon
+when they produce `void` or do not continue; a block or control-flow statement
+may also carry a trailing semicolon, which does not change its value. Control-flow
+expression statements retain the `void` expectation. Other expression statements
+use `;` and may evaluate and discard any value. A discarded non-`void` value
+receives its normal cleanup at the end of the statement. `let _ = expression;`
+remains an explicit way to discard a value, including a `Result`.
+
+Standalone `{ ... }` blocks create nested scopes. A block used as an initializer,
+argument, or result follows the ordinary expression rules. No block placement
+restriction depends on line breaks.
+
+## 5. Functions, Calls, and Borrow Contracts
+
+```text
+fn replace<T>(slot: &mut T, replacement: T) -> T {
+    let old = move *slot;
+    *slot = move replacement;
+    move old
+}
+
+fn main() -> void {
+    let @current: i64 = 1;
+    let previous = replace(&mut current, 2);
+    print_i64(previous);
+}
+```
+
+Named functions declare parameter and result types. A parameter is `name: Type`;
+`@name: Type` permits mutation of its owned local value. Parameters receive values.
+Passing an existing noncopyable local value requires `move`; borrowing is an
+explicit argument expression. There is no implicit address-taking. An
+exclusive-reference parameter is reborrowed when it is passed directly as an
+exclusive-reference argument, including a reference parameter of a prelude
+operation, so `set(slot, value)` does not need `move slot` inside a function
+whose parameter is `slot: &mut T`. A local that merely holds an exclusive
+reference still requires `move` or an explicit child borrow. The index/slice
+base rule in Section 3 is the only implicit dereference. All argument permissions
+must remain compatible when the call starts.
+
+Type arguments can be inferred from arguments and the expected result. Otherwise
+write `identity::<i64>(value)`. Types use `Array<i64>`, and declarations introduce
+parameters with `fn identity<T>`. Expression parsing never treats `f<T>(x)` as a
+generic call. Explicit specialization also applies to function values and record
+constructors, such as `identity::<i64>` and `Pair::<i64, bool> { ... }`.
+
+References have the same dependency rules in parameters, results, and stored
+fields. A completed flow summary records which input loans survive in the result
+or updated environment. A call does not assume that all input loans end at return.
+Cleanup and replacement effects also come from checked bodies and their summaries.
+Imported or foreign operations require contracts that supply the same information.
+
+An ordinary exclusive-reference parameter requires a fully initialized target at
+entry and on every return, including `Err`. This is a boundary requirement, separate
+from permission to keep the reference alive. A callee may temporarily move out of
+its target, but must restore it before returning. Full initialization does not
+promise the old value, rollback, or unrestricted post-call access.
+
+Only an explicit `vacant` parameter can weaken the error-return initialization
+contract. Ordinary loan restoration obligations cannot be erased by generic
+wrappers, closure storage, or callable type annotations. Ending an ordinary loan
+also requires its target to meet the loan's restoration contract.
+
+Recursion and mutual recursion use the finite-schema and summary rules. Generic
+bodies use only operations available from their declared types. A callable type
+such as `fn(T) -> U` records argument and result shape; the checker retains the
+associated implementation, environment state, and operation summary. It does not
+infer repeatability or unrestricted environment access from that shape alone.
+
+Callable variance follows the value order: parameters are contravariant, results
+are covariant, and `never` is bottom. A function returning `never` can satisfy an
+expected callable with any result type, and a function accepting an ordinary
+value can satisfy an expected callable with a `never` parameter. The reverse
+directions are rejected.
+
+## 6. Structs, Enums, and Patterns
+
+```text
+struct Pair<A, B> {
+    left: A;
+    right: B;
+}
+
+enum Option<T> {
+    Some(T),
+    None,
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+let pair = Pair { left: 1, right: true };
+let Pair { left: number, right: flag } = move pair;
+```
+
+Fields have explicit types and no default initializers. Record construction names
+its type and every field exactly once. Initializers run in written order. Tuples
+use `(a, b)` and numeric field projection such as `tuple.0`. Parentheses also group
+types and expressions; one-element tuples require a trailing comma.
+
+Enum variants use qualified names: `Option::Some(value)`, `Option::None`, and
+`Result::Ok(value)`. Unit variants have no parentheses. Arguments and expected
+types determine generic arguments. Ambiguous types require an annotation.
+
+Patterns support bindings, `@` mutable bindings, `_`, Boolean and numeric
+literals, tuples, named record fields, and qualified enum variants. The parser
+recognizes string literals in patterns, but type checking rejects them because
+byte slices have no pattern equality operation. Every record field appears explicitly;
+an ignored field uses `_`. A declaration accepts only an irrefutable pattern.
+Discarding an owned component invokes its checked cleanup.
+
+An owned match operand follows ordinary value rules; `match (move result)` consumes
+an existing noncopyable result, and a by-value `let` pattern uses `move` in the
+same way. Patterns bind its transferred components. `match (&result)` instead
+binds shared component references; `match (&mut result)` binds exclusive component
+references. Their targets use explicit dereference. When matching by value, a
+payload that is already a reference keeps its reference type. Every extraction
+still checks movement, lenders, and cleanup.
+
+## 7. Branches and Loops
+
+```text
+let value = match (move result) {
+    Result::Ok(value) => value,
+    Result::Err(error) => {
+        report(move error);
+        0
+    },
+};
+
+let @total: i64 = 0;
+for (index in 0..10) {
+    if (index == 3) { continue; }
+    total += index;
+}
+while (total < 100) {
+    total += 1;
+}
+```
+
+`if (condition) { ... } else { ... }` and `match (value) { ... }` are expressions.
+All continuing branches must produce one common type. An `if` without `else`
+produces `void` and requires a `void` continuing body. `else if` nests another
+`if`. Parentheses make the condition's boundary explicit beside record literals.
+
+A match evaluates its operand once. Arms use `pattern => expression`, separated
+by commas. Matching must be exhaustive and has no fallthrough. Exhaustiveness is
+structural and recursive: enum and Boolean variants, tuple components, and
+literal subpatterns are considered together, and a payload literal such as
+`Option::Some(5)` covers only that value. Enum and Boolean patterns can establish
+exhaustiveness; integer cases require `_`, and a refutable payload pattern needs
+a wildcard or the remaining finite cases. Unreachable arms are errors. There are
+no pattern guards, alternative patterns, or range patterns in the PoC. A return
+tag also selects its associated environment state; later mutations update that
+state rather than preserving an old snapshot.
+
+`while (condition)` checks a Boolean condition before each iteration.
+`for (pattern in source)` evaluates its source once and requires an irrefutable
+item pattern. A range `a..b` is half-open, with step one and matching integer bound
+types; `a >= b` produces no items. There is no C-style or inclusive-range loop.
+
+| Source | Iteration behavior |
+| --- | --- |
+| `a..b` | Produce integer values of the bound type. |
+| A shared array or sequence reference | Lend shared element references. |
+| An exclusive array or sequence reference | Lend exclusive element references. |
+| An owned `Array<T>` | Transfer each element once; use `move` for an existing owner. |
+| An exclusive generator reference | Resume repeatedly and expose the declared yielded value. |
+
+Borrowed iteration keeps its source storage valid. Each item loan must end before
+the next iteration; owned items can transfer outward. Consuming array iteration
+cleans up unvisited elements on early exit. Accumulating independent exclusive
+views uses consuming partition operations rather than lending item loans.
+
+`break;` and `continue;` target the nearest loop. They have no labels or result
+values. Each iteration is a scope, and every exit performs required cleanup.
+Loops produce `void`. A generator loop's early exit ends its current yielded loan;
+it does not imply generator completion or internal-loan cleanup.
+
+## 8. Errors, Vacancies, and Early Return
+
+```text
+fn add_text(total: &mut i64, text: &[u8]) -> Result<void, ParseError> {
+    let value = parse_i64(text)?;
+    *total += value;
+    Result::Ok(())
+}
+
+fn update_vacant<T, E>(
+    vacant slot: &mut T,
+    @transform: fn(T) -> Result<T, E>,
+) -> Result<void, E> {
+    let old = move *slot;
+    match (transform(move old)) {
+        Result::Ok(value) => {
+            *slot = move value;
+            Result::Ok(())
+        },
+        Result::Err(error) => Result::Err(move error),
+    }
+}
+```
+
+`?` evaluates a `Result<T, E>` once. It extracts `Ok` or returns `Err` from the
+nearest function or closure after normal cleanup. The enclosing result must be
+`Result<U, E>` with the same error type. There is no implicit error conversion
+or `Option` propagation. Use `(move result)?` for an existing noncopyable result.
+
+`vacant name: &mut T` is allowed only on a `Result`-returning callable. Entry and
+`Ok` require a fully initialized target; `Err` may leave vacancies described by
+the summary. The caller must opt in with `vacant reference_expression`:
+
+```text
+update_vacant(vacant &mut state.data, move transform)?;
+```
+
+`vacant` is parameter-contract metadata, not a reference constructor or a new
+reference type. Callable types retain it, as in `fn(vacant &mut T) -> Result<void, E>`.
+It cannot silently weaken an ordinary parameter contract.
+
+If a function receives `self: &mut State`, forwarding
+`vacant &mut (*self).data` does not permit that function to return with `self`
+partly vacant. Its own outgoing contract still requires the whole active value
+to be initialized. An explicit match can restore the field on `Err`; `?` performs
+no repair. Ignoring the result of a vacancy-permitting call loses the associated
+initialization guarantee.
+
+Recoverable failures use `Result`. `abort() -> never` terminates the process
+without language cleanup. There are no exceptions, panic, or stack unwinding.
+Abort and divergence have no return obligation, but every executed prefix must
+still pass the resource checks. Automatic cleanup cannot return a recoverable error.
+
+## 9. Closures and Environment Initialization
+
+A closure has parameters, environment initializers, and a body:
+
+```text
+|parameters| [with (capture_initializers)] body
+```
+
+The brackets above mean optional syntax. A zero-parameter closure starts with
+`||`. The parameter list permits a trailing comma. The body is an expression or
+block. Parameter types can be omitted when an expected callable type supplies
+them. Otherwise they must be written. The result type comes from that context or
+from the body's returns and final expression. This is local inference; named
+function signatures remain explicit.
+
+```text
+let offset = 10;
+let add = |value: i64| value + offset;
+
+let callback = |value: i64| with (
+    config = move config,
+    total = &mut total,
+    factor = factor,
+) {
+    inspect(&config);
+    *total += value * factor;
+};
+drop callback;
+
+visit_all(
+    &values[..],
+    |item: &i64| with (total = &mut total) {
+        *total += *item;
+    },
+);
+```
+
+Each explicit capture is `name = expression`, optionally with a postfix type
+annotation before `=`. It initializes one environment field using ordinary value
+rules. The expression can construct a value, call a function, move an owner, or
+create a reference. References require no intermediate binding or special capture
+mode. A closure has no whole-environment `move` modifier.
+
+Capture initialization follows these rules:
+
+1. Resolve explicit initializer expressions in the enclosing scope and evaluate
+   them once, from left to right, when the closure is created. Capture names are
+   visible only in the body, not in other initializers.
+2. For each remaining free local used by the body, add `name = name` in order of
+   first resolved use. This is ordinary value initialization. A copyable source
+   works; a noncopyable source needs an explicit initializer using move or borrow.
+   An implicit capture is therefore a value snapshot (copy or move) taken at
+   creation, not a hidden shared reference to the source local.
+3. An explicit name overrides that body's implicit capture. Duplicate capture
+   names or a collision with a parameter name are errors. Top-level declarations
+   need no capture. Nested closures use the same lexical resolution rules.
+4. Store the resulting values and dependencies in the environment. An explicitly
+   initialized but unused field still exists and receives normal cleanup.
+
+Thus `|value: i64| value + offset` has the same capture as
+`|value: i64| with (offset = offset) value + offset`. A shared reference can be
+captured by ordinary copying. An existing exclusive reference can be moved into
+a field or reborrowed under its permissions.
+
+Initializer effects belong to the enclosing computation. A `?` in an initializer
+propagates from that computation; a `?` in the body propagates from the closure.
+If initialization exits early, already initialized fields receive normal cleanup.
+A body is not executed during closure creation.
+
+```text
+let consume_later = || with (resource = move resource) {
+    consume(move resource)
+};
+
+let @next = || with (count = 0) {
+    count += 1;
+    count
+};
+```
+
+The first move into `consume_later` happens at creation. The move in its body
+happens at invocation. Each invocation applies the inferred environment transition;
+a consumed capture can prevent a later call. Updating an owned environment field,
+as in `next`, requires mutable control of the closure, so the binding that is
+called must be mutable (`let @next`, not `let next`). Using a stored exclusive
+reference requires control of that capability, even if the descriptor is unchanged.
+Sharing the closure cannot manufacture or duplicate this authority.
+
+A callable shape does not promise repeatability or infer a separate closure-kind
+hierarchy. Calls, movement, copying, and destruction use the environment's ordinary
+capability state. Capture initialization does not rebase references when another
+capture moves their lender. Returning a closure also checks every captured lender.
+
+The compiler lowers creation to an environment aggregate construction and keeps
+a body reference. Captures, returned closures, and inline callback arguments use
+that same representation and the same summary rules.
+
+## 10. Lending Generators
+
+```text
+gen scratch_mut() -> &mut u8 {
+    let @scratch: [u8; 4] = [0, 0, 0, 0];
+    let saved = &mut scratch;
+    for (index in 0..4) {
+        yield &mut (*saved)[index];
+    }
+}
+
+fn inspect_generator() -> void {
+    let @g = scratch_mut();
+    match (resume(&mut g)) {
+        Option::Some(item) => { *item = 7; },
+        Option::None => { return; },
+    }
+    drop g;
+}
+```
+
+`gen name(parameters) -> Y { ... }` declares a generator with yielded type `Y`.
+Calling it constructs a distinct compiler-generated frame instance; execution
+starts at resume. Resume and movement are refined per suspension state, and two
+frames from the same generator body remain independent. `yield expression;` uses
+ordinary value rules, including `yield move value;` and reference expressions.
+`return;` or normal body completion ends the generator. There is no separate
+completion payload in the PoC.
+
+`resume(&mut frame)` returns `Option<Y>`. Its summary records retained loans and
+variant-conditioned frame changes. A yielded loan must end before conflicting
+re-entry. The state machine defines the active fields, initialization, internal
+loans, and cleanup for each suspension position.
+
+Ending the example's `Some` arm ends the outward loan. A saved reference into
+frame storage is a self-borrow: it can prevent inline relocation while that
+state is suspended, even after the yielded item ends. Loans that target only
+caller-owned storage do not pin an inline frame, so such a frame may move
+between yields even while its yielded item is still live. A yielded reference
+into frame storage pins the frame only while that item survives. A `Box` handle
+move relocates only the handle and leaves the payload address unchanged;
+unboxing relocates the payload and follows the payload's address requirements.
+Frames stored in arrays keep per-element state: resuming one element does not
+advance a sibling, and pushing a sibling is allowed while it does not relocate a
+suspended self-borrowing frame. Growing an array that would relocate such a frame
+is rejected. `drop g;` runs in-place cleanup. Completion permits movement only
+when the resulting state has no remaining address requirement. The frame can be
+wrapped or passed through generic parameters like other values. A generator can
+yield explicit `Result` values, but cannot use `?` in its body because it has no
+error-return variant.
+
+## 11. Prelude and a Resource Loop
+
+The minimum prelude supplies array construction, length, insertion, removal,
+clearing, checked access, boxing, unboxing, replacement, partition, and compatible
+recombination. Section 12 also requires dense matrices, row views, and checked row
+layout conversion. Prelude operations have checked bodies or explicit contracts;
+`partition_rows` must have a checked ordinary body. These operations add no
+statement forms. Calls use free functions and explicit operands; receiver-call
+sugar is outside the first PoC.
+
+Representative interfaces are:
+
+```text
+fn array<T>() -> Array<T>;
+fn len<T>(view: &[T]) -> usize;
+fn push<T>(array: &mut Array<T>, item: T) -> void;
+fn split_at<T>(whole: &mut [T], index: usize) -> (&mut [T], &mut [T]);
+fn print(text: &[u8]) -> void;
+fn print_i64(value: i64) -> void;
+fn parse_i64(text: &[u8]) -> Result<i64, ParseError>;
+fn abort() -> never;
+```
+
+These declarations illustrate compiler-provided interfaces; ordinary source
+functions require bodies. Allocation, indexing, and invalid partition bounds
+abort in the PoC. Indices accept integer values and check sign and range; explicit
+function parameters still require their declared numeric types. Fallible library
+alternatives return `Option` or `Result`. `print` and `parse_i64` accept any
+valid byte view, including a shared `&[u8]`, an `Array<u8>` or inline `[u8; N]`
+view, and a bounded subslice; they read exactly the supplied view. `len` observes
+only the sequence length, so `len(&array[..])` is allowed on an array with a
+moved element hole. Split and recombination contracts retain lenders and
+establish only justified separation, provenance, and coverage. The two
+`split_at` outputs are disjoint, so a shared reborrow of each half (`&*left`,
+`&*right`) can be used or printed independently; each shared reborrow ends with
+its use or scope.
+
+```text
+fn single_bytes(input: &mut [u8]) -> Array<&mut [u8]> {
+    let @remaining = move input;
+    let @parts = array::<&mut [u8]>();
+    while (len(&*remaining) != 0) {
+        let (head, tail) = split_at(move remaining, 1);
+        remaining = move tail;
+        push(&mut parts, move head);
+    }
+    move parts
+}
+```
+
+The checker must derive this loop's permissions and separation from the operation
+summaries and family rules. Each iteration reuses the fixed abstract roles.
+
+## 12. Programmable Matrix Views
+
+Programmable row routing is a required PoC acceptance case. It must exercise
+ordinary function summaries, family separation, coverage, and access through
+noncontiguous views. The resource contracts are defined in Sections 6.5-6.6 and
+11.4 of [the semantic design](notes-v2-draft.md).
+
+### 12.1 Input and Routing
+
+The initial input is a dense row-major `Matrix<T>` with runtime row and column
+counts in one owned allocation. Construction checks dimensions and allocation
+size. Rows have disjoint element footprints. `RowView<T>` holds a row permission
+group and its layout. Both types are prelude types and require no new syntax.
+
+For a mutable `matrix: Matrix<i64>` with at least two rows and one column:
+
+```text
+enum RowGroup {
+    A,
+    B,
+}
+
+let (@a, @b) = partition_rows(
+    &mut matrix,
+    |row: usize| {
+        if (row % 2 == 0) { RowGroup::A } else { RowGroup::B }
+    },
+);
+
+{
+    let x = element_mut(&mut a, 0, 0);
+    let y = element_mut(&mut b, 0, 0);
+    *x = 1;
+    *y = 2;
+}
+```
+
+Implement `partition_rows` as ordinary library code. Enumerate rows in source
+order, call the classifier once per row, and transfer each row permission into
+exactly one output group. Record the decisions. Groups preserve source row order;
+matrix elements stay in their original storage. Both outputs retain their source
+dependencies. The compiler must derive the function summary from its body without
+recognizing the function name or granting facts for particular classifier bodies.
+
+The classifier has shape `fn(usize) -> RowGroup`. It can update captured state
+when its inferred summary permits every required invocation. A callback that
+consumes a required capture cannot be called again without restoring that state.
+Abort or divergence produces no completed partition. Later indexing must not
+rerun the classifier to reconstruct membership.
+
+At each loop boundary, maintain the exact partition:
+
+$$
+I = A \uplus B \uplus R.
+$$
+
+`I` is the concrete source row domain, `A` and `B` are output groups, and `R` is
+the remaining input. The union is disjoint. The row iterator's exhaustion result
+establishes that `R` is empty. The checker uses fixed family roles and a selected
+row role, independent of the runtime row count. It must retain separation and
+coverage across both routing branches and the loop backedge.
+
+### 12.2 Checked Layout Conversion
+
+The PoC supports an explicit row-index table and a compact row-stride descriptor:
+
+```text
+struct RowLayout {
+    first: usize;
+    count: usize;
+    step: usize;
+}
+```
+
+Logical row `k` maps to source row `first + k * step`. Columns remain contiguous.
+Require a positive step. For `m` source rows, the example groups can use
+`(first, count, step)` values `(0, m / 2 + m % 2, 2)` and `(1, m / 2, 2)`.
+An empty group maps no rows and cannot produce an element access.
+
+A generic checked conversion consumes a view and validates a candidate layout
+against the held permission group. Check source identity, bounds, arithmetic,
+membership, absence of duplicate members, complete coverage, and row order.
+Return `Result<RowView<T>, (RowView<T>, LayoutError)>`: success transfers the same
+permission package to the new representation; failure returns the original view
+with the error. Validation uses checked arithmetic and reports overflow as a
+layout error. It does not use ordinary overflowing arithmetic that aborts.
+
+Construction may use a temporary index table and linear-time validation. A
+successful compact conversion must release the table once the validated descriptor
+fully represents membership. Groups without a row-stride representation retain
+their index tables. Changing the representation does not copy matrix elements.
+Validated layout data stays bound to its source and permission package. A layout
+change requires another validation before access can use the changed data.
+
+The trusted contracts cover generic member selection, permission transfer, layout
+validation, and checked projection. Define their behavior in the concrete resource
+semantics. Each new classifier must work through those same contracts. An intrinsic
+for each routing pattern does not satisfy this acceptance case.
+
+### 12.3 Access and Recombination
+
+`element_mut` checks logical bounds and projects only a member authorized by the
+view. References from distinct output groups can coexist because the groups are
+separate. Ordinary exclusive borrowing restricts further conflicting access
+through the same view while a returned reference survives. Two different numeric
+indices alone do not establish independent permissions; concurrent live element
+loans within one group require a valid member extraction or partition operation.
+
+Source storage must remain valid while a view or its child loans require it.
+Recombination consumes both complete output groups after conflicting child loans
+end. It checks source identity, coverage, compatible permissions, and layout, then
+restores the original full view. It does not move the matrix owner or its elements.
+The PoC only requires recombination of one partition's complete outputs.
+
+### 12.4 Required Checks
+
+| Case | Required result |
+| --- | --- |
+| Route even and odd rows in an ordinary function | Infer separation and coverage from its body. |
+| Replace parity with a runtime lookup or stateful classifier | Use the same rules; retain decisions and use an index table when needed. |
+| Convert both parity groups to row-stride views | Release their membership tables; retain source dependencies and permissions. |
+| Hold and modify one element from each group | Accept; verify writes reach the expected source cells. |
+| Access or destroy the source in conflict with surviving loans | Reject. |
+| Transfer one row permission into both groups | Reject duplicate transfer. |
+| Supply an out-of-range, overflowing, incomplete, or duplicate-member layout | Reject statically or return a layout error without losing the input view. |
+| Use evidence from a different source instance, including the same allocation site | Reject or fail the checked operation; static origin equality is insufficient. |
+| Recombine both complete outputs | Restore the original full view after checking permissions, coverage, source, and layout. |
+
+Include empty groups, zero rows, zero columns, one row, and odd row counts. Run
+accepted cases through the concrete resource semantics and check actual source
+writes. Static acceptance alone does not validate the projection implementation.
+
+## 13. Parser and PoC Boundaries
+
+Declaration keywords identify items and bindings. Types occur after `:`, after
+`->`, or inside explicitly delimited type arguments. Record expressions start
+with a type path and `{`; control-flow inputs have parentheses. Closure parameter
+pipes contain no initializer expressions; `with (...)` contains the capture
+expressions. Prefix `||` starts an empty closure, while infix `||` is Boolean or.
+These choices separate parsing from type and capability checking. Parsing accepts
+a trailing comma in closure parameter lists and a semicolon after a block or
+control-flow statement. Parsing uses a bounded recursion depth; exceeding it
+produces a structured resource-limit diagnostic rather than a host stack failure.
+Unknown constructor or record names are ordinary source unknown-name errors, and
+user diagnostics use source names rather than compiler-internal identifiers.
+
+The first implementation includes the syntax above, local inference, generic and
+recursive summaries, first-class references, closures, and generated lending
+frames. It also includes the matrix-routing acceptance case in Section 12. Every
+function body is type-checked; the executable capability analysis is rooted at
+`main`, so bodies unreachable from `main` do not receive capability summaries.
+It excludes inheritance, user-defined protocols, user-defined
+type-erasure interfaces, raw pointers, operator overloading, macros, async
+syntax, and native threads. It also excludes default
+arguments, variadics, comprehensions, method lookup, automatic dereference beyond
+the index/slice base rule, and automatic reborrow beyond exclusive-reference
+parameter forwarding. Callable annotations still retain the known body
+alternatives and their associated states in the checker.
+
+Matrix support is limited to row routing, contiguous columns, index-table views,
+and positive row-stride views. Arbitrary multidimensional layouts, automatic
+compact representation of every classifier, and elimination of runtime checks are
+outside this PoC. General merging of unrelated views is also outside its scope.
+
+Parser tests should cover nested blocks, multiline lists, generic specialization
+beside comparisons and shifts, record literals in conditions, pipe closures beside
+Boolean operators, arbitrary capture initializers, and `as` beside prefix,
+arithmetic, and shift operators. Numeric tests must cover integer range limits,
+signed-to-unsigned failures, floating rounding, truncation, NaNs, infinities, and
+intermediate checks in chained conversions. Reject nonnumeric conversion operands
+and targets. Checker tests must cover
+reference capture and escape, capture initialization versus invocation, ordinary
+and vacancy-permitting error returns, recursive summaries, family loops, and
+frame movement before suspension, during internal borrowing, and after cleanup.
+Matrix checks must cover every case in Section 12.4. Threads and dynamic generator
+interfaces remain deferred; row routing is part of the required implementation.

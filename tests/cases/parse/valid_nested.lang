@@ -1,0 +1,39 @@
+// expect: ok
+
+struct Pair<A, B> {
+    left: A;
+    right: B;
+}
+
+fn pick(
+    flag: bool,
+    pair: Pair<i64, bool>,
+    items: &[i64],
+) -> i64 {
+    let Pair {
+        left: number,
+        right: flag2,
+    } = move pair;
+
+    let selected = if (flag) {
+        number
+    } else {
+        0
+    };
+
+    let total = {
+        let @sum: i64 = selected;
+        for (item in items[..]) {
+            sum += *item;
+        }
+        while (sum < 0) {
+            break;
+        }
+        sum
+    };
+
+    match (flag2) {
+        true => total,
+        false => 0,
+    }
+}

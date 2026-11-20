@@ -1,0 +1,13 @@
+fn g(x: i64) -> i64 { x }
+
+fn h(x: i64) -> i64 { x }
+
+fn f(a: i64, b: i64) -> i64 { a + b }
+
+fn main() -> void {
+    let r: i64 = f(g(1), h(2));
+}
+
+fn compute() -> i64 {
+    f(g(20), h(22))
+}

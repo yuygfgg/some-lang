@@ -1,0 +1,15 @@
+import guard;
+
+fn main() -> void {
+    let @count: i64 = 0;
+    let first = Guard { count: &mut count };
+    let owner = move first;
+    drop owner;
+    print_i64(count);
+    print(" ");
+    {
+        let second = Guard { count: &mut count };
+    }
+    print_i64(count);
+    print("\n");
+}

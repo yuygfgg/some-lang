@@ -1,0 +1,6 @@
+gen values() -> i64 {
+    let value = Option::Some(1)?;
+    yield value;
+}
+
+fn main() -> void {}

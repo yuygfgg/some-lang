@@ -1,0 +1,16 @@
+struct Pair {
+    left: i64;
+    right: bool;
+}
+
+fn main() -> void {
+    let p = Pair { left: 1, right: true };
+    let Pair { left: a, right: _ } = move p;
+    let b: i64 = a;
+}
+
+fn compute() -> i64 {
+    let p = Pair { left: 40, right: true };
+    let Pair { left: a, right: _ } = move p;
+    a + 2
+}

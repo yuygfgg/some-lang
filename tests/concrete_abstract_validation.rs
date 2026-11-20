@@ -1,0 +1,471 @@
+//! Concrete-to-abstract observation and coverage regression tests.
+//!
+//! Accepted programs are executed step by step at MIR boundaries. At each
+//! reached point the concrete state is projected into `MayObs`/`MustObs` and
+//! checked against the abstract state. The negative cases mutate the abstract
+//! side deliberately so under-approximation is observable.
+
+use std::collections::BTreeSet;
+
+use some_lang::analysis::{
+    AbstractState, AnalysisLimits, BaseState, MayFact, MustFact, PartitionKey,
+};
+use some_lang::driver::{
+    build_runtime_program, check_main, compile_source, CheckedProgram, CompiledProgram,
+};
+use some_lang::ids::{AllocationRoleId, CellId, LoanOriginId, LoanRoleId, SlotId, StorageRoleId};
+use some_lang::runtime::{
+    ConcreteFootprint, ExecutionLimits, ExecutionOutcome, LoanStore, PermissionStore, Storage,
+    ValueOccurrenceId,
+};
+use some_lang::types::RefMode;
+use some_lang::validation::{
+    check_correspondence, check_observation, observe, observe_parts, ConcreteObservation,
+    MismatchKind, ObservationConfig, RoleInterpretation,
+};
+
+fn compile(name: &str, text: &str) -> CompiledProgram {
+    compile_source(name, text)
+        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
+}
+
+fn checked(name: &str, text: &str) -> CheckedProgram {
+    let program = compile(name, text);
+    check_main(program, &AnalysisLimits::default())
+        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
+}
+
+fn coverage(name: &str, text: &str) -> usize {
+    let checked = checked(name, text);
+    let root = checked.report.root;
+    let root_body = checked
+        .report
+        .analysis
+        .contexts
+        .get(root)
+        .expect("root context")
+        .key()
+        .body;
+    let runtime = build_runtime_program(&checked.program);
+    let mut machine = some_lang::runtime::Machine::new(&runtime, ExecutionLimits::unlimited());
+    let prepared = &checked.report.bodies_prepared;
+    let mut first = true;
+    let mut point_count = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    let outcome = machine.execute_with_boundary(root_body, |machine| {
+        let Some(activation) = machine.activations().last() else {
+            return;
+        };
+        if activation.body != root_body {
+            return;
+        }
+        if first {
+            // The entry boundary is the callable contract, before the concrete
+            // storage-live prologue. Coverage begins at the first MIR point.
+            first = false;
+            return;
+        }
+        let point = activation.point;
+        let Some(state) = checked
+            .report
+            .analysis
+            .contexts
+            .get(root)
+            .and_then(|context| context.nodes.get(&point))
+        else {
+            failures.push(format!(
+                "no abstract node for {} at block {} operation {}",
+                activation.body, point.block, point.operation
+            ));
+            return;
+        };
+        let observation = observe(machine, prepared);
+        let report = check_observation(&observation, state);
+        point_count += 1;
+        if !report.is_ok() {
+            failures.push(format!(
+                "{} at block {} operation {}: {:?}",
+                activation.body, point.block, point.operation, report.mismatches
+            ));
+        }
+    });
+
+    assert!(
+        matches!(outcome, ExecutionOutcome::Returned { .. }),
+        "expected normal execution for {name}, got {outcome:?}"
+    );
+    assert!(
+        failures.is_empty(),
+        "concrete/abstract coverage failed for {name}:\n{}",
+        failures.join("\n")
+    );
+    assert!(point_count > 0, "no MIR boundary checked for {name}");
+    point_count
+}
+
+#[test]
+fn coverage_holds_for_copy_move_and_drop() {
+    coverage(
+        "validation_copy_move.lang",
+        "fn main() -> void {\n\
+             let @x: i64 = 1;\n\
+             let y: i64 = x;\n\
+             let z: i64 = move y;\n\
+             drop z;\n\
+             drop x;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn split_slice_children_retain_the_source_and_distinct_loan_roles() {
+    coverage("split.lang", "fn main() -> void { let @a = [1, 2, 3]; let (l, r) = split_at(&mut a[..], 1); drop r; drop l; }");
+}
+
+#[test]
+fn boxed_tuple_fields_are_observed_through_the_payload() {
+    coverage(
+        "boxed_tuple.lang",
+        "fn main() -> void { let a = boxed((1, 2)); drop a; }",
+    );
+}
+
+#[test]
+fn moving_an_array_element_preserves_ownership_of_the_handle() {
+    coverage(
+        "array_hole.lang",
+        "fn main() -> void { let a = [1, 2]; let x = move a[0]; }",
+    );
+}
+
+#[test]
+fn replacing_through_an_exclusive_reference_preserves_its_loan() {
+    coverage(
+        "reference_write.lang",
+        "fn main() -> void { let @a = 1; let r = &mut a; *r = 3; }",
+    );
+    coverage(
+        "field_write.lang",
+        "fn main() -> void { let @a = (1, 2); let r = &mut a.1; *r = 3; }",
+    );
+}
+
+#[test]
+fn replacing_a_nested_element_selected_by_a_dynamic_row_tracks_its_vacancy() {
+    coverage(
+        "dynamic_row_overwrite.lang",
+        "fn index(i: usize) -> usize { i }
+        fn main() -> void {
+            let @a: [[i64; 2]; 2] = [[1, 2], [3, 4]];
+            a[index(1)][0] = 7;
+            print_i64(a[1][0]);
+        }",
+    );
+}
+
+#[test]
+fn a_matrix_element_reference_uses_its_element_role() {
+    coverage("matrix_element.lang", "fn main() -> void { let @m = matrix_from_values(2, 1, [1, 2]); let @r = matrix_rows(&mut m); let v = element_mut(&mut r, 0, 0); *v = 3; }");
+}
+
+#[test]
+fn coverage_holds_for_borrow_and_dereference() {
+    coverage(
+        "validation_borrow.lang",
+        "fn main() -> void {\n\
+             let @x: i64 = 1;\n\
+             let r = &x;\n\
+             let y: i64 = *r;\n\
+             drop r;\n\
+             drop x;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn matrix_fields_and_row_views_match_analysis_through_moves_and_drops() {
+    coverage(
+        "row_pipeline.lang",
+        include_str!("../examples/row_pipeline.lang"),
+    );
+}
+
+#[test]
+fn returned_split_views_keep_their_matrix_loan_through_recombination() {
+    coverage(
+        "returned_split_views.lang",
+        "fn halves(@m: &mut Matrix<i64>) -> (RowView<i64>, RowView<i64>) {
+             split_rows(matrix_rows(move m), 1)
+         }
+         fn main() -> void {
+             let @m = matrix_from_values(2, 1, [1, 2]);
+             let (a, b) = halves(&mut m);
+             let whole = recombine_rows(move a, move b);
+             drop whole;
+             drop m;
+         }",
+    );
+}
+
+#[test]
+fn captured_values_match_analysis_before_and_after_a_closure_call() {
+    coverage(
+        "closure_capture.lang",
+        "fn main() -> void {
+        let x: i64 = 3;
+        let f = |v: i64| v + x;
+        print_i64(f(4));
+    }",
+    );
+}
+
+#[test]
+fn a_live_loan_without_a_prepared_role_fails_correspondence() {
+    let mut loans = LoanStore::new();
+    let instance = loans
+        .create(
+            LoanOriginId::from_u32(7),
+            RefMode::Exclusive,
+            ConcreteFootprint::from_cells([CellId::from_u64(1)]),
+            BTreeSet::new(),
+            ValueOccurrenceId::from_u64(11),
+            Vec::new(),
+        )
+        .unwrap();
+    let observation = observe_parts(
+        &Storage::new(),
+        &loans,
+        &PermissionStore::new(),
+        &RoleInterpretation::new(),
+        ObservationConfig::default(),
+    );
+    let state = AbstractState::single(
+        PartitionKey::empty(),
+        BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
+    );
+    let report = check_observation(&observation, &state);
+    assert_eq!(report.mismatches.len(), 1);
+    assert_eq!(
+        report.mismatches[0].kind,
+        MismatchKind::UnmappedLiveLoan { instance }
+    );
+}
+
+#[test]
+fn void_call_results_are_initialized_on_return() {
+    coverage(
+        "touch.lang",
+        include_str!("cases/regression/valid/touch1.lang"),
+    );
+}
+
+#[test]
+fn coverage_holds_for_a_direct_call() {
+    coverage(
+        "validation_call.lang",
+        "fn add(a: i64, b: i64) -> i64 { a + b }\n\
+         fn main() -> void {\n\
+             let x: i64 = 1;\n\
+             let y: i64 = add(x, 2);\n\
+             drop y;\n\
+             drop x;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn coverage_holds_for_records() {
+    coverage(
+        "validation_records.lang",
+        "struct Pair { left: i64; right: i64; }\n\
+         fn main() -> void {\n\
+             let p = Pair { left: 1, right: 2 };\n\
+             let x: i64 = p.left;\n\
+             let y: i64 = p.right;\n\
+             drop p;\n\
+             drop x;\n\
+             drop y;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn coverage_holds_for_match() {
+    coverage(
+        "validation_match.lang",
+        "enum Maybe { Some(i64), None }\n\
+         fn main() -> void {\n\
+             let v = Maybe::Some(9);\n\
+             let x: i64 = match (move v) {\n\
+                 Maybe::Some(n) => n,\n\
+                 Maybe::None => 0,\n\
+             };\n\
+             drop x;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn coverage_holds_for_arrays() {
+    coverage(
+        "validation_arrays.lang",
+        "fn main() -> void {\n\
+             let @a: Array<i64> = [1, 2, 3];\n\
+             let x: i64 = a[1];\n\
+             push(&mut a, 4);\n\
+             let removed = remove(&mut a, 0);\n\
+             drop removed;\n\
+             drop x;\n\
+             drop a;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn coverage_holds_for_generated_legal_sequences() {
+    for width in 1..=4 {
+        let mut source = String::from("fn main() -> void {\n");
+        for index in 0..width {
+            source.push_str(&format!(
+                "    let @x{index}: i64 = {index};\n    let y{index}: i64 = x{index};\n    drop y{index};\n"
+            ));
+        }
+        for index in 0..width {
+            source.push_str(&format!("    drop x{index};\n"));
+        }
+        source.push_str("}\n");
+        let name = format!("validation_generated_{width}.lang");
+        coverage(&name, &source);
+    }
+}
+
+#[test]
+fn deliberately_missing_may_fact_is_reported() {
+    let role = LoanRoleId::from_u32(3);
+    let mut observation = ConcreteObservation::default();
+    observation.may.insert(MayFact::live_loan(role));
+
+    let state = AbstractState::single(
+        PartitionKey::empty(),
+        BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
+    );
+    let report = check_observation(&observation, &state);
+    assert!(!report.is_ok());
+    assert_eq!(report.may_mismatch_count(), 1);
+    assert!(matches!(
+        report.mismatches[0].kind,
+        MismatchKind::MayNotCovered { .. }
+    ));
+}
+
+#[test]
+fn deliberately_extra_must_fact_is_reported() {
+    let slot = SlotId::from_u32(4);
+    let observation = ConcreteObservation::default();
+    let mut must = BTreeSet::new();
+    must.insert(MustFact::full(slot));
+    let state = AbstractState::single(
+        PartitionKey::empty(),
+        BaseState::reachable(BTreeSet::new(), must),
+    );
+    let report = check_observation(&observation, &state);
+    assert!(!report.is_ok());
+    assert_eq!(report.must_mismatch_count(), 1);
+    assert!(matches!(
+        report.mismatches[0].kind,
+        MismatchKind::MustNotSupported { .. }
+    ));
+}
+
+#[test]
+fn selection_must_name_a_reachable_partition() {
+    let observation = ConcreteObservation::default();
+    let state = AbstractState::single(
+        PartitionKey::empty(),
+        BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
+    );
+    let labels = [some_lang::analysis::ObservationLabel::Inactive];
+    let report = check_correspondence(&observation, &state, &labels);
+    assert!(!report.is_ok());
+    assert!(matches!(
+        report.mismatches[0].kind,
+        MismatchKind::PartitionMissing { .. }
+    ));
+}
+
+#[test]
+fn loan_instances_with_one_origin_stay_distinct() {
+    let origin = LoanOriginId::from_u32(7);
+    let target_cell = CellId::from_u64(1);
+    let target = ConcreteFootprint::from_cells([target_cell]);
+    let first_holder = ValueOccurrenceId::from_u64(11);
+    let second_holder = ValueOccurrenceId::from_u64(22);
+    let mut loans = LoanStore::new();
+    let first = loans
+        .create(
+            origin,
+            RefMode::Shared,
+            target.clone(),
+            BTreeSet::new(),
+            first_holder,
+            Vec::new(),
+        )
+        .expect("first loan");
+    let second = loans
+        .create(
+            origin,
+            RefMode::Shared,
+            target,
+            BTreeSet::new(),
+            second_holder,
+            Vec::new(),
+        )
+        .expect("second loan");
+
+    let first_role = LoanRoleId::from_u32(40);
+    let second_role = LoanRoleId::from_u32(41);
+    let first_slot = SlotId::from_u32(5);
+    let second_slot = SlotId::from_u32(6);
+    let target_slot = SlotId::from_u32(2);
+    let mut interpretation = RoleInterpretation::new();
+    interpretation.map_cell(target_cell, target_slot, StorageRoleId::from_u32(3));
+    interpretation.map_allocation(
+        some_lang::ids::AllocationId::from_u64(1),
+        AllocationRoleId::from_u32(4),
+    );
+    interpretation.map_loan(first, first_role);
+    interpretation.map_loan(second, second_role);
+    interpretation.map_holder(first_holder, first_slot);
+    interpretation.map_holder(second_holder, second_slot);
+
+    let storage = Storage::new();
+    let permissions = PermissionStore::new();
+    let observation = observe_parts(
+        &storage,
+        &loans,
+        &permissions,
+        &interpretation,
+        ObservationConfig::default(),
+    );
+
+    assert_eq!(observation.loans.len(), 2);
+    assert_eq!(observation.loans[&first].origin, origin);
+    assert_eq!(observation.loans[&second].origin, origin);
+    assert_ne!(
+        observation.loans[&first].role,
+        observation.loans[&second].role
+    );
+    assert!(observation.may.contains(&MayFact::live_loan(first_role)));
+    assert!(observation.may.contains(&MayFact::live_loan(second_role)));
+    assert!(observation
+        .may
+        .contains(&MayFact::held_by(first_role, first_slot)));
+    assert!(observation
+        .may
+        .contains(&MayFact::held_by(second_role, second_slot)));
+    assert_ne!(
+        observation.loans[&first].holder_slots, observation.loans[&second].holder_slots,
+        "instances that share an origin keep distinct holder evidence"
+    );
+}

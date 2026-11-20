@@ -1,0 +1,386 @@
+//! Regression tests for the confirmed special-case analysis audit defects.
+//!
+//! Every unsafe repro must be rejected with C001. Valid companions must check
+//! and execute normally; no accepted program may reach a concrete resource
+//! violation at runtime.
+
+mod support;
+
+use std::collections::BTreeSet;
+
+use some_lang::analysis::{
+    definitely_full, may_overlap, root_region, transfer_operation, AbstractState, BaseState,
+    CardinalityClass, ContextShape, FamilyMemberKey, FieldStep, InitAlternative, MayFact,
+    MissingReason, MustFact, Overlap, PartitionKey,
+};
+use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use some_lang::driver::{
+    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+};
+use some_lang::ids::{BlockId, ImplementationId, LocalId, ProgramPoint, SlotId, StorageRoleId};
+use some_lang::mir::{BodyKind, CleanupReason, TypedBody};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+use some_lang::types::IntType;
+
+use support::mir_builder::ProgramBuilder;
+
+fn compile(name: &str, source: &str) -> CompiledProgram {
+    compile_source(name, source)
+        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
+}
+
+fn checked(name: &str, source: &str) -> CheckedProgram {
+    let program = compile(name, source);
+    check_main(program, &some_lang::analysis::AnalysisLimits::default())
+        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
+}
+
+fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
+    let checked = checked(name, source);
+    match execute_checked(&checked, ExecutionLimits::unlimited()) {
+        ExecutionOutcome::Returned { output, .. } => output,
+        other => panic!("expected `{name}` to return normally, got {other:?}"),
+    }
+}
+
+fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
+    let program = match compile_source(name, source) {
+        Ok(program) => program,
+        Err(diagnostics) => {
+            assert_c001(name, &diagnostics);
+            return diagnostics;
+        }
+    };
+    let diagnostics = check_main(program, &some_lang::analysis::AnalysisLimits::default())
+        .expect_err(&format!("expected `{name}` to be rejected"));
+    assert_c001(name, &diagnostics);
+    diagnostics
+}
+
+fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.code,
+            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
+        )),
+        "expected `{name}` to fail with C001, got {diagnostics:?}"
+    );
+}
+
+#[test]
+fn f1_mutable_parameter_is_not_a_global_constant() {
+    // A literal written on one path must not make a mutable parameter
+    // globally constant. The second branch moves s.a twice if accepted.
+    rejects(
+        "audit_f1_mutable_bool_param.lang",
+        "struct S { a: i64; }\n\
+         fn f(@flag: bool, @cond: bool, @s: S) -> i64 {\n\
+             if (cond) { flag = true; }\n\
+             if (flag) { let x = move s.a; 1 }\n\
+             else { let x = move s.a; let y = move s.a; 2 }\n\
+         }\n\
+         fn main() -> void { let s = S { a: 1 }; print_i64(f(false, false, move s)); }\n",
+    );
+
+    // A parameter used as an index may be reassigned on one path; the other
+    // path still carries an arbitrary caller index.
+    rejects(
+        "audit_f1_mutable_index_param.lang",
+        "fn f(@i: usize, @cond: bool) -> void {\n\
+             let @a: Array<i64> = [1, 2, 3];\n\
+             if (cond) { i = 0; }\n\
+             let x = move a[1];\n\
+             drop x;\n\
+             let y = remove(&mut a, i);\n\
+             drop y;\n\
+             drop a;\n\
+         }\n\
+         fn main() -> void { f(1, false); }\n",
+    );
+}
+
+#[test]
+fn f2_exclusive_helper_mutation_replaces_caller_element_facts() {
+    rejects(
+        "audit_f2_helper_punch.lang",
+        "fn punch(a: &mut Array<i64>) -> void {\n\
+             let x = move a[0];\n\
+             drop x;\n\
+         }\n\
+         fn main() -> void {\n\
+             let @a: Array<i64> = [1, 2];\n\
+             punch(&mut a);\n\
+             let x = move a[0];\n\
+             drop x;\n\
+             drop a;\n\
+         }\n",
+    );
+    rejects(
+        "audit_f2_helper_clear.lang",
+        "fn wipe(a: &mut Array<i64>) -> void { clear(a); }\n\
+         fn main() -> void {\n\
+             let @a: Array<i64> = [1, 2];\n\
+             wipe(&mut a);\n\
+             let x = move a[0];\n\
+             drop x;\n\
+             drop a;\n\
+         }\n",
+    );
+
+    // A helper that only updates declared fields keeps the sibling fields
+    // usable: child replacement is precise, not blanket invalidation.
+    accepts_and_runs(
+        "audit_f2_helper_field_update.lang",
+        "struct P { x: i64; y: i64; }\n\
+         fn set_x(p: &mut P, value: i64) -> void { (*p).x = value; }\n\
+         fn main() -> void {\n\
+             let @p = P { x: 1, y: 2 };\n\
+             set_x(&mut p, 5);\n\
+             print_i64(p.x + p.y);\n\
+         }\n",
+    );
+}
+
+#[test]
+fn f3_recombination_requires_a_source_instance_witness() {
+    // Two helper-returned matrices share the constructor call-site port but are
+    // distinct source instances.
+    rejects(
+        "audit_f3_distinct_matrix_sources.lang",
+        "fn make(value: i64) -> Matrix<i64> { matrix_from_values(1, 1, [value]) }\n\
+         fn view(m: &mut Matrix<i64>) -> RowView<i64> { matrix_rows(m) }\n\
+         fn main() -> void {\n\
+             let @left = make(1);\n\
+             let @right = make(2);\n\
+             let a: RowView<i64> = view(&mut left);\n\
+             let b: RowView<i64> = view(&mut right);\n\
+             let @whole = recombine_rows(move a, move b);\n\
+             drop whole;\n\
+         }\n",
+    );
+
+    // A complete split of one matrix remains recombineable directly and across
+    // a helper boundary.
+    assert_eq!(
+        accepts_and_runs(
+            "audit_f3_same_source_recombine.lang",
+            "fn join_row_parts<T>(a: RowView<T>, b: RowView<T>) -> RowView<T> {\n\
+                 recombine_rows(move a, move b)\n\
+             }\n\
+             fn main() -> void {\n\
+                 let @m: Matrix<i64> = matrix_from_values(4, 1, [1, 2, 3, 4]);\n\
+                 let v = matrix_rows(&mut m);\n\
+                 let (a, b) = split_rows(move v, 2);\n\
+                 let @whole = join_row_parts(move a, move b);\n\
+                 print_i64(row_count(&whole) as i64);\n\
+                 drop whole;\n\
+             }\n",
+        ),
+        b"4",
+    );
+}
+
+#[test]
+fn f4_overlap_does_not_bridge_slot_ids_to_storage_roles() {
+    let key = PartitionKey::empty();
+    let slot = |raw| SlotId::from_u32(raw);
+    let storage = |raw| StorageRoleId::from_u32(raw);
+    let separate = AbstractState::single(
+        key.clone(),
+        BaseState::reachable(
+            BTreeSet::new(),
+            [MustFact::separate(slot(1), slot(2))].into_iter().collect(),
+        ),
+    );
+    assert!(matches!(
+        may_overlap(&separate, storage(2), storage(1)),
+        Overlap::Unknown(MissingReason::NoSeparationOrAlias { .. })
+    ));
+
+    let alias = AbstractState::single(
+        key,
+        BaseState::reachable(
+            [MayFact::may_alias(storage(1), storage(2))]
+                .into_iter()
+                .collect(),
+            BTreeSet::new(),
+        ),
+    );
+    assert!(matches!(
+        may_overlap(&alias, storage(1), storage(2)),
+        Overlap::Possible(_)
+    ));
+}
+
+#[test]
+fn f5_may_abort_covers_aborting_matrix_intrinsics() {
+    for (name, source) in [
+        (
+            "audit_f5_matrix_dimensions.lang",
+            "fn main() -> void {\n\
+                 let @m = matrix_from_values(2, 2, [1, 2, 3]);\n\
+                 drop m;\n\
+             }\n",
+        ),
+        (
+            "audit_f5_split_rows_bounds.lang",
+            "fn main() -> void {\n\
+                 let @m = matrix_from_values(1, 1, [1]);\n\
+                 let v = matrix_rows(&mut m);\n\
+                 let (a, b) = split_rows(move v, 5);\n\
+                 drop a;\n\
+                 drop b;\n\
+                 drop m;\n\
+             }\n",
+        ),
+        (
+            "audit_f5_element_mut_bounds.lang",
+            "fn main() -> void {\n\
+                 let @m = matrix_from_values(1, 1, [1]);\n\
+                 let @v = matrix_rows(&mut m);\n\
+                 let cell = element_mut(&mut v, 5, 0);\n\
+                 drop cell;\n\
+                 drop v;\n\
+                 drop m;\n\
+             }\n",
+        ),
+    ] {
+        let checked = checked(name, source);
+        assert!(
+            checked.report.analysis.may_abort,
+            "`{name}` can abort at runtime and must be marked may-abort"
+        );
+    }
+}
+
+#[test]
+fn f5_generic_generator_instantiations_do_not_share_suspensions() {
+    assert_eq!(
+        accepts_and_runs(
+            "audit_f5_generic_generator.lang",
+            "gen identity<T>(value: T) -> T { yield move value; }\n\
+             fn use_i64() -> void {\n\
+                 let @g = identity(7);\n\
+                 match (resume(&mut g)) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+             }\n\
+             fn use_bool() -> void {\n\
+                 let @g = identity(true);\n\
+                 match (resume(&mut g)) { Option::Some(v) => { if (v) { print_i64(1); } else { print_i64(0); } }, Option::None => { print_i64(-1); } }\n\
+             }\n\
+             fn main() -> void { use_i64(); use_bool(); }\n",
+        ),
+        b"71",
+    );
+}
+
+#[test]
+fn f6_assignment_overwrite_drops_stale_non_loan_may_facts() {
+    let mut builder = ProgramBuilder::new();
+    let void_ty = builder.void_type();
+    let i64_ty = builder.integer_type(IntType::I64);
+    let signature = builder.register_signature(Vec::new(), void_ty, BodyKind::Function);
+    let mut body = builder.body_builder(signature, BodyKind::Function);
+    let body_id = body.body_id();
+    let scope = body.root_scope();
+    let _return_local = body.return_local(void_ty, scope);
+    let x = body.binding(i64_ty, scope);
+    let x_place = body.direct_place(x);
+    let _block = body.block();
+    body.emit_storage_live(x);
+    body.emit_drop(x_place, CleanupReason::AssignmentOverwrite);
+    body.return_();
+    let finished = body.finish();
+    builder.add_body(finished);
+
+    let shape = ContextShape::builder()
+        .place(x_place, SlotId::from_u32(0))
+        .direct_local(x, SlotId::from_u32(0))
+        .slot_footprint(SlotId::from_u32(0), [StorageRoleId::from_u32(0)])
+        .build();
+    let program = builder.finish();
+    let body: &TypedBody = program.body(body_id).expect("body");
+
+    let state = AbstractState::single(
+        PartitionKey::empty(),
+        BaseState::reachable(
+            [
+                MayFact::implementation(SlotId::from_u32(0), ImplementationId::from_u32(3)),
+                MayFact::cardinality(SlotId::from_u32(0), CardinalityClass::Zero),
+                MayFact::initialization(SlotId::from_u32(0), InitAlternative::Full),
+                MayFact::field_initialization(SlotId::from_u32(0), InitAlternative::Vacant),
+                MayFact::family_member_moved(SlotId::from_u32(0), FamilyMemberKey::Constant(0)),
+                MayFact::cursor_member_moved(SlotId::from_u32(0), LocalId::from_u32(1)),
+            ]
+            .into_iter()
+            .collect(),
+            [
+                MustFact::full(SlotId::from_u32(0)),
+                MustFact::owns(SlotId::from_u32(0)),
+                MustFact::can_read(SlotId::from_u32(0)),
+                MustFact::can_write(SlotId::from_u32(0)),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    );
+
+    let step = transfer_operation(
+        &shape,
+        body,
+        ProgramPoint::new(BlockId::from_u32(0), 1),
+        &state,
+    );
+    assert!(!step.bad, "overwrite drop should succeed: {step:?}");
+    let after = step.successor.expect("continuing state");
+    let base = after.get(&PartitionKey::empty()).expect("partition");
+    let may = base.may().expect("reachable may set");
+    assert!(!may.contains(&MayFact::implementation(
+        SlotId::from_u32(0),
+        ImplementationId::from_u32(3)
+    )));
+    let x = SlotId::from_u32(0);
+    assert!(!may.iter().any(|fact| match fact {
+        MayFact::Cardinality(slot, _)
+        | MayFact::Initialization(slot, _)
+        | MayFact::FieldInitialization(slot, _)
+        | MayFact::FamilyMemberMoved(slot, _)
+        | MayFact::CursorMemberMoved(slot, _) => *slot == x,
+        _ => false,
+    }));
+    assert!(some_lang::analysis::definitely_vacant(&after, SlotId::from_u32(0)).is_guaranteed());
+    assert!(!definitely_full(&after, SlotId::from_u32(0)).is_guaranteed());
+}
+
+#[test]
+fn f9_cleanup_region_includes_environment_and_element_children() {
+    let root = SlotId::from_u32(0);
+    let env = SlotId::from_u32(1);
+    let element = SlotId::from_u32(2);
+    let shape = ContextShape::builder()
+        .slot_footprint(root, [StorageRoleId::from_u32(0)])
+        .env_field_slots(root, [env])
+        .field(root, vec![FieldStep::Element(0)], element, None)
+        .build();
+    let region = root_region(&shape, root);
+    assert!(region.contains(&root));
+    assert!(region.contains(&env), "closure environment child omitted");
+    assert!(region.contains(&element), "element child omitted");
+}
+
+#[test]
+fn f11_split_rejects_ambiguous_domain_targets() {
+    rejects(
+        "audit_f11_ambiguous_split_target.lang",
+        "fn pick(cond: bool) -> void {\n\
+             let @m1 = matrix_from_values(2, 1, [1, 2]);\n\
+             let @m2 = matrix_from_values(2, 1, [3, 4]);\n\
+             let v = if (cond) { matrix_rows(&mut m1) } else { matrix_rows(&mut m2) };\n\
+             let (a, b) = split_rows(move v, 1);\n\
+             drop a;\n\
+             drop b;\n\
+             drop m1;\n\
+             drop m2;\n\
+         }\n\
+         fn main() -> void { pick(true); }\n",
+    );
+}

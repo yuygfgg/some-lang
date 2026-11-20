@@ -1,0 +1,16 @@
+fn pick(x: i64) -> i64 { x }
+
+fn c1(x: i64) -> i64 { pick(x) }
+
+fn c2(x: i64) -> i64 { pick(x) }
+
+fn c3(x: i64, r: &i64) -> i64 { pick(x) + *r }
+
+fn main() -> void {
+    let x: i64 = 1;
+    let r = &x;
+    let a = c1(x);
+    let b = c2(x);
+    let c = c3(x, r);
+    drop r;
+}

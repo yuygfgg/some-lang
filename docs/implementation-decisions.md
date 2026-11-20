@@ -1,0 +1,295 @@
+# Implementation Decisions
+
+This record freezes the defaults from Section 17 of
+[compiler-implementation-plan.md](../compiler-implementation-plan.md) and
+records the toolchain, dependency, and implementation choices made from M0
+onward. Status values mean:
+
+- **Frozen for implementation** — the implementation may rely on the decision;
+  changing it requires a design correction and test updates.
+- **Proposed frozen** — a concrete behavior is selected, but a named milestone
+  must add the executable contract or proof before the decision is settled for
+  acceptance.
+- **Open / deferred** — the decision needs design work; the stated milestone
+  does not yet have it.
+
+## Current implementation status (updated)
+
+This section is the honest milestone map. It supersedes any earlier statement
+that the package contains only M0 scaffolding.
+
+| Milestone | Status | What actually works | What is missing |
+| --- | --- | --- | --- |
+| M0 | Complete | package, pinned toolchain/dependencies, typed IDs, source map, structured diagnostics, deterministic arenas, CLI framing | none for M0 |
+| M1 | Complete for the base MIR subset | constants, locals, copy, move, borrow, store, drop, branch, return, abort, numeric operations, storage/loan/permission checks, cleanup requests, one-body and interprocedural tabulation base | full family/coverage/frame model (M5/M6) |
+| M2 | Complete for the supported source subset | lexer and broad parser with a bounded depth guard; declaration collection; type inference for primitives, tuples, records, enums, references, calls, generics, numeric conversions, explicit moves at value sinks, never-bottom (including diverging initializer blocks), void-value binding, and callable variance; lowering for the same subset plus owned/inline array literals, index places, slice places with optional bounds, range `for` loops, collection `for` loops over shared/exclusive slices, `&Array`, and owned/inline arrays, owned element moves, closures, generators, and string literals; `check`/`run`/`dump mir`/`dump schema`/`dump analysis` | some prelude pieces remain structured unsupported by design |
+| M3 | Complete | interprocedural tabulation, direct and mutual recursion, boundary normalization/restoration, shared-context reuse, generic forwarding, status propagation, and finite specialization/layout regularity (D09) | no global preservation proof; specialization exhaustion is incomplete, not a regularity proof |
+| M4 | Complete for the supported subset | `?` for `Result`, records/enums/match, partitions and tag refinement, vacancy with explicit repair, closure capture resolution, closure analysis, callable dispatch, runtime environments, and heterogeneous callable families with constant/dynamic prepared implementations | zero-implementation or ambiguous dispatch remains structured unsupported; vacancy forwarding through an ordinary reference is accepted only with explicit repair before the ordinary loan ends |
+| M5 | Partial | owned/inline arrays, index and bounded-subslice places, per-field and constant-index element precision, conservative dynamic-index distinctness, array/`len`/`push`/`remove`/`clear` runtime with growth/removal/clear, whole-region cleanup, element-hole propagation through helper and return boundaries with length-only `len`, `boxed`/`unbox` execution with vacated-payload restoration, partial aggregate initialization, `parse_i64` end-to-end through the CLI, collection `for` loops with owned element moves, `split_at`/`recombine_slices` with runtime source/order/coverage validation, coverage-mask normalization through loops and boundaries, and fixed per-call-site split roles | dynamic indices are not assumed distinct unless constant-proven; general source-indexed rewriting beyond the prepared fixed group roles remains conservative; array removal with a live sibling element loan remains rejected |
+| M6 | Partial | generator frames, independent frame instances and arrays of frames, `yield`, `resume`, explicit and `for`-over-generator loops, constructor internal self-loans, yielded child loans, frame completion, box-handle movement, runtime frame cleanup, and per-frame-state partitioning of resume and movement (`Initial`, each yield, `Completed`) | unknown or ambiguous frame-target resolution and recursive generator schemas remain structured unsupported; body execution remains runtime-authoritative; there is no machine-checked whole-frame preservation proof, and native frame lowering is not part of M6 |
+| M7 | Partial | matrix construction, row views, split/take/append, checked layout, element access, recombination, full runtime validation, and `row_pipeline` check/run with matching stdout | static source/separation and fixed coverage masks are tracked where group roles are known; exact layout, bounds, and membership remain runtime-authoritative per spec, so the static model does not duplicate that exact calculation; moving a matrix owner, or an aggregate containing it, while a view is live remains a deliberate rejection because the runtime rejects it |
+| M8 | Complete for this scope | validation correspondence checks, differential tests, deterministic schema/MIR/analysis dumps, specialization regularity, full limit coverage, measurement bookkeeping, and rejected/incomplete dump labeling | differential coverage is sampled; no machine-checked or exhaustive proof; proof limitations are recorded in `transfer-contracts.md` |
+
+`examples/row_pipeline.lang` now checks, runs through the CLI, and matches
+`examples/row_pipeline.stdout` byte-for-byte. `dump schema` is implemented and
+deterministic, as are MIR and successful analysis dumps. A failed `dump
+analysis` run emits only `analysis rejected` or `analysis incomplete` and is not
+a checked-result dump. The exit-4 cascade remains fixed: unsupported source
+features stop before later phases with exit 2, and aborts render as notices with
+exit 3.
+
+See the regression suite status in
+[conformance-map.md](conformance-map.md#6-regression-suites-and-current-results);
+`analysis_measurements` and `resource_limits` record the M8 measurement
+and limit outcomes.
+
+## Toolchain and dependencies
+
+| Item | Choice | Status |
+| --- | --- | --- |
+| Rust toolchain | `1.98.1`, pinned in `rust-toolchain.toml` with `rustfmt` and `clippy` | Frozen for implementation |
+| Edition | 2021 | Frozen for implementation |
+| Target object width | Explicit 64-bit `usize`; never inherit host pointer width | Frozen for implementation |
+| `ariadne` | `0.6.0` resolved in `Cargo.lock` | Frozen for implementation |
+| `insta` | `1.49.0` resolved in `Cargo.lock`, development only | Frozen for implementation |
+| `proptest` | `1.12.0` resolved in `Cargo.lock`, development only | Frozen for implementation |
+| Lockfile | `Cargo.lock` is generated, retained, and committed with the package | Frozen for implementation |
+
+Only the standard library and the three dependencies above are admitted.
+`ariadne` is used only for optional diagnostic rendering; the deterministic
+plain renderer and structured diagnostic values remain the test oracle.
+
+## Section 17 decisions
+
+| ID | Topic | Decision | Status | Milestone / condition |
+| --- | --- | --- | --- | --- |
+| D01 | Target object width | The language target uses a 64-bit `usize`. Host pointer width does not select source semantics, runtime widths, or layout calculations. | Frozen for implementation | M0 |
+| D02 | Prelude lookup | Compiler-known intrinsic names and prelude type names are reserved. Ordinary prelude library bodies live in an outer lookup scope; an ordinary source definition with the same name shadows the ordinary body. The registry is the only name-to-intrinsic binding point. | Frozen for implementation | M0 contract; analysis and runtime both dispatch by registry kind/`IntrinsicId` (runtime map built from definitions; direct-program fallback uses the deterministic registry ordinal, never source names or value types) |
+| D03 | Completed resume | `resume(&mut frame)` on a completed frame returns `Option::None` again. It performs no repeated source cleanup and creates no new loan. | Complete | M6 runtime fixtures and `generator_mobility_precision::mixed_generator_completion_cleanup_is_observable_once`, `generator_mobility_precision::early_return_before_a_later_yield_completes_once`; `generator_runtime::counter_yields_zero_one_two_then_none_twice` |
+| D04 | Empty stride layout | A stride layout requires `step > 0`. When `count == 0`, no member index is evaluated and unused `first` values are permitted. Index arithmetic is checked and overflow is a layout `Err`. | Complete | M7 runtime fixtures; `matrix_runtime::empty_layout_allows_unused_first_but_still_requires_positive_step`, `matrix_runtime::matrix_edge_shapes_and_invalid_counts` |
+| D05 | `parse_i64` grammar | Input is the complete byte string: an optional ASCII `+` or `-`, followed by one or more ASCII decimal digits. There is no surrounding whitespace, no separators, no radix prefix, and no empty digit sequence. Full input must be consumed. Success is `Ok(value)`; an empty string, sign-only string, non-digit byte, or value outside `i64` is `Err(ParseError::Invalid)`, not an abort. | Frozen for implementation | M5 grammar/runtime fixtures in `intrinsic_dispatch_runtime`, `array_runtime`, and the CLI cases |
+| D06a | `remove` signature | `remove<T>(array: &mut Array<T>, index: usize) -> T`. An out-of-range or invalid index aborts; it does not return a recoverable error, because the result type is `T`. The removed element is transferred and the container gap is closed with the documented relocation checks. | Frozen for implementation | M5: implemented; `array_runtime::remove_shifts_left_and_returns_the_removed_element` |
+| D06b | `clear` signature | `clear<T>(array: &mut Array<T>) -> void`. It cleans every present member, retains family facts consistent with an empty container, and returns `void`. | Frozen for implementation | M5: implemented, including whole-region cleanup; `array_runtime::clear_destroys_elements_and_retains_the_backing_allocation` |
+| D06c | Slice split signature | `split_at<T>(whole: &mut [T], index: usize) -> (&mut [T], &mut [T])` aborts when `index > len`. The two outputs are exclusive views with the same source-slot identity, exact ordered ranges, and no overlap. | Frozen for implementation | M5: implemented; `slice_split` |
+| D06d | Slice recombination signature | `recombine_slices<T>(a: &mut [T], b: &mut [T]) -> Result<&mut [T], (&mut [T], &mut [T])>`. `Ok` requires the same source allocation and source-slot identity, `a` immediately before `b` in source order, disjoint/adjacent ranges, complete coverage of the returned `a..b` range, and no surviving child loans on either input. Both inputs are consumed and the result is one exclusive view; no element moves. `Err` returns the original two views in their original order with their loans and authority unchanged. A gap, reverse order, different source, or live child loan produces `Err`, not an abort. The explicit tuple error is the frozen spelling; D06c's earlier `LayoutError` shape is superseded for slice recombination. | Frozen for implementation | M5: implemented; prelude metadata, runtime source-slot/child-loan validation, coarse static SameSource/Separate transfer, `slice_recombine` |
+| D07 | Vacant call and loan restoration | An explicit `vacant` marker opts one call target into error-path vacancy. Entry and `Ok` still require `Full`; only the marked `Err` path may report `Vacant`, and independently existing ordinary ancestor obligations survive. An inner `vacant &mut` may be forwarded through a field or target of an ordinary exclusive reference when the enclosing function explicitly repairs the component before its ordinary loan ends. Forwarding through `?` without repair is rejected at the forwarding site. A fresh caller-owned local still requires the explicit `vacant &mut` marker, and ignoring a vacancy-permitting result loses the initialization guarantee. | Complete for explicit repair | M4 fixtures; `vacancy_contracts::vacant_parameter_accepts_an_explicit_marker_and_restores_on_error`, `vacancy_contracts::ordinary_reference_leaving_vacancy_on_error_is_rejected`, `vacancy_contracts::forwarding_vacancy_through_an_ordinary_reference_is_rejected`, `vacancy_contracts::ignoring_a_vacancy_permitting_call_loses_initialization`, `vacancy_forwarding::explicit_repair_forward_through_ordinary_mut_parameter_is_accepted`, `vacancy_forwarding::try_forward_through_ordinary_mut_parameter_is_rejected_at_the_forwarding_site`, `vacancy_forwarding::callable_transform_forward_with_explicit_repair_is_accepted` |
+| D08 | Cleanup order | Cleanup uses a dependency-valid order with deterministic ties. A separate whole-region rule handles values whose components cannot be ordered independently. If no verified order exists, preparation rejects the program; declaration order is not proof. | Implemented | M1 baseline, whole-region cleanup, and M6 runtime frame cleanup are implemented and tested; the ordering argument remains local and executable rather than machine-checked |
+| D08a | User-defined destruction | A module can bind one destructor to each of its own nominal types. All generic instances share the declaration. A complete value runs the user body before recursively cleaning its owned fields. Moving the value transfers this obligation. | Interpreter | `destructor_declarations`, `modules::exported_guard_runs_its_destructor_at_explicit_drop_and_scope_exit` |
+| D09 | Finite boundary quotient | Preparation builds the reached specialization states, rejects a call cycle that visibly grows a constructor around an argument, and rejects nonregular inline nominal layout. Unchanged recursion, finite permutations, finite closed substitutions, and data behind `Box`, `Array`, a reference, or another indirection are admitted. A budget exhaustion is reported as incomplete, never as a regularity proof. | Complete for the implemented finite-state check | M3/M8; `specialization_regularity` unchanged/swap/rotation/closed-substitution, expanding-cycle, inline-recursion, and resource-limit tests |
+| D10 | Coverage transport | Fixed group-role coverage masks support split, selection, append, recombination, loop normalization, and boundary projection. Per-field moves and constant-index element children have precise prepared slots; a dynamic index is one conservative family member, and distinctness between dynamic indices is rejected unless constant-proven. | Implemented for the prepared fixed-role model | The remaining conservatism is dynamic-index distinctness and exact runtime layout/membership; no general source-indexed rewriting beyond the prepared roles is claimed |
+| D11 | Unsafe result order | Use an absorbing unsafe top for a failed required safety check. Unsafe top implies `Bad` and dominates all exits and status observations. Safe nontermination has no exits and carries `MayAbort`; it is not unsafe top. Source abort produces `MayAbort` and no continuing state. An empty exit table is not success. Status propagation preserves failure independently of exits. | Frozen for implementation | Order semantics frozen at M0; executable tests now exist in `tests/abstract_domain.rs` and `tests/transfers.rs` |
+
+## Prelude signatures frozen by D06
+
+These are language-level signatures. M5 chooses the concrete prelude ABI and
+adds the corresponding contracts and tests.
+
+```text
+fn remove<T>(array: &mut Array<T>, index: usize) -> T
+fn clear<T>(array: &mut Array<T>) -> void
+fn split_at<T>(whole: &mut [T], index: usize) -> (&mut [T], &mut [T])
+fn recombine_slices<T>(a: &mut [T], b: &mut [T])
+    -> Result<&mut [T], (&mut [T], &mut [T])>
+```
+
+The recombination signature is frozen by D06d. Its error payload is the original
+ordered pair of views, so `Err` preserves both inputs without inventing a
+`LayoutError` value. The lifetime and ownership encoding in the prelude ABI must
+not weaken the explicit error outcome.
+
+## M0 implementation decisions made by this package
+
+These are implementation-level decisions that were not separate Section 17
+rows. They remain frozen except where a later milestone extends the behavior;
+the status/current-behavior column records what the code does now.
+
+| Topic | Decision | Current behavior |
+| --- | --- | --- |
+| ID backing | Source, declaration, code, type, schema, role, origin, observation, and solver IDs are `u32`. Runtime instance IDs (`CellId`, `AllocationId`, `LoanInstanceId`, `PermissionId`, `DomainInstanceId`, `GroupInstanceId`, `ActivationId`) are `u64`. | implemented |
+| ID overflow | Every allocator returns `Result<Id, IdOverflow>` except infallible convenience methods that document an impractical panic (`SourceMap::intern`, `TypeInterner` constructors). Tests cover the checked `IdCounter` path at `u32::MAX`. | implemented |
+| Line/column coordinates | `Span` is a half-open UTF-8 byte range. Internal line/column values are zero-based; human-facing rendering adds one. | implemented |
+| Invalid UTF-8 | `SourceMap::add_file` accepts a Rust `String` and therefore cannot receive invalid UTF-8. `SourceMap::add_file_bytes` rejects invalid UTF-8 with `SourceError::InvalidUtf8` before assigning a `FileId`. | implemented |
+| CLI ownership of exit | The library never calls `std::process::exit`. `driver::run_cli` returns a structured `CliOutcome`; `main` renders and exits. | implemented; checked by `structural_invariants::library_sources_have_no_exit_todo_or_mutable_global_state` |
+| Commands | `check`, `run`, and `dump mir`/`dump schema`/`dump analysis` run the implemented pipeline. A schema dump depends on preparation but not on a successful analysis. | implemented |
+| Library entry points | `compile_source` runs parse/collect/lower/finalize; `analyze_main` prepares and tabulates `main`; `check_main` freezes a successful report; `execute_checked` runs the concrete interpreter. | implemented |
+| Exit codes | `0` success, `1` source rejected, `2` usage/I/O/resource limit/unsupported, `3` source abort, `4` internal defect. | implemented; unsupported-source exit-2 classification and no exit-4 cascade covered by `driver_classification` |
+| CLI default execution limit | `run` installs a finite default `ExecutionLimits { max_instructions: Some(500_000), .. }` instead of `ExecutionLimits::unlimited()`. Exhaustion is `ExecutionOutcome::Incomplete`, CLI exit 2, and the message `instruction limit reached`; bytes written to stdout before the limit are preserved. The library entry points remain configurable and tests may still request unlimited or custom budgets explicitly. | implemented; `DEFAULT_CLI_INSTRUCTION_LIMIT` in `driver`, covered by `cli_limits` |
+| Dump format | Mode names and the header `some-lang dump <mode>`, `# source: <name>`, `# format: some-lang-dump-v1` are stable. MIR, prepared schema, and successful analysis dumps are deterministic. A failed analysis dump carries only `analysis rejected` or `analysis incomplete`; a failed schema dump carries `schema dump incomplete`; an unknown dump mode is a structured usage error. None carries a checked-result header or status. | implemented for `mir`/`schema`/`analysis`; `schema_dump`, `resource_limits`, `runtime_byte_views_and_argv::dump_mode_labels_and_usage_failures_are_structured` |
+
+## M2-M4 decisions added by this package
+
+| Topic | Decision | Status |
+| --- | --- | --- |
+| Closure environment hidden argument | A callable call passes a hidden first argument with `ArgumentConvention::CallableEnvironment`. It has type `InternalType::CallableEnvironment` and is treated as an exclusive package handle. A capture place is `env.Dereference.TupleField(index)`; reads, moves, borrows, assignments, and compound assignments use the same projection path. Preparation records positional K-schema environment fields in capture order with independent slots, storage, allocation, and selection roles so analysis can move and restore individual captures across calls. | Implemented for prepared callable families; callable analysis and runtime dispatch covered by `closure_analysis`, `closure_runtime`, and `callable_families` |
+| Internal `CallableEnvironment` type | `CallableEnvironment` is an internal `TypeTerm`/`TypeKind`, not a source-spellable nominal type. It carries a closure environment package through MIR verification, lowering, analysis, and runtime call boundaries. | Implemented; not a source type |
+| String constants | A string literal lowers to a shared reference to a `u8` slice. Each distinct `ConstantId` allocates one storage cell per machine execution and reuses it; the storage is never source-dropped. Distinct literals have distinct storage. | Implemented; "program lifetime" means machine-execution lifetime, not a second static pool |
+| Abort exit behavior | Source `abort()` produces `ExecutionOutcome::Aborted`, CLI exit 3, a plain notice (not an error diagnostic), and no language cleanup or `StorageDead`. A prior capability `Bad` before abort remains an ordinary rejection (exit 1). | Implemented; covered by `driver_classification::abort_run_is_not_an_error_and_preserves_stdout` |
+| Unsupported features | A structured unsupported-feature rejection (`NotImplemented`/`I003`) maps to CLI exit 2 and stops the pipeline before finalization, verification, or analysis. Lowering emits one deduplicated `I003` per unsupported construct. Execution-level `Unsupported` also maps to exit 2. | implemented; covered by `driver_classification` |
+| Intrinsic registry dispatch | `CallTarget::Intrinsic(IntrinsicId)` is the MIR binding. Lowering attaches the registry ID. Analysis and runtime dispatch must use the registry entry, not recover behavior from names or argument/destination types. `execute_checked` builds the runtime map from the collected definitions. | implemented and tested for analysis and runtime (`analysis_loans_and_dispatch`, `intrinsic_dispatch_runtime`) |
+
+## M5 array, slice, range, and intrinsic decisions added by this package
+
+These decisions describe the current executable subset. Per-field moves and
+constant-index element children are precise. A dynamic index is one conservative
+family member: distinctness is rejected unless the index is constant-proven, and
+the base remains usable for reads and proven-distinct moves.
+
+| Topic | Decision | Status |
+| --- | --- | --- |
+| Array literal shape | `[a, b, c]` defaults to owned `Array<i64>`; an expected `[T; N]` selects an inline array and requires exactly `N` elements; an empty literal needs a contextual element type. Inline arrays are aggregate components; owned arrays are handles. | Implemented; `arrays_lowering`, `inference` |
+| Owned array representation/backing | `Array<T>` owns an `ArrayBacking` allocation with element cells in index order. Moving the handle preserves cell identity. When the backing is full, `push` checks surviving loans, doubles the capacity (starting at one), and relocates the elements to a new backing. An append within capacity preserves existing cells. Removal shifts survivors left in the same backing. `clear` cleans the elements and retains the empty backing. | Implemented; `array_runtime` |
+| Index places | `Projection::Index(local)` stores an index evaluated once before the access. The base is dereferenced when it is a reference. Indexing works on owned array handles, inline arrays, and slice-view references. A negative index or index at/above the length aborts as a bounds failure; the analysis marks every index/subslice place as possibly aborting and does not prove static bounds. | Implemented; `arrays_lowering`, `array_analysis`, `array_runtime` |
+| Slice places and bounds | `Projection::Subslice { start, end }` stores optional evaluated bound locals. An omitted start means zero and an omitted end means the sequence length. A negative signed bound, a value that does not fit `usize`, `end > len`, or `start > end` aborts as a bounds failure. A slice reference carries its explicit element-cell range, length, and element type; an empty slice uses a stable handle cell. `split_at`/`recombine_slices` use the same explicit element-range view metadata, and `single_bytes` reuses the fixed split roles on each loop iteration. | Implemented for bounded subslice places, split/recombine, and the `single_bytes` loop |
+| Slice recombination model | Every slice view carries a coarse source-slot identity: the complete source element-cell sequence plus the view's offset. `split_at` copies that identity to both halves. `recombine_slices` accepts adjacent same-source ranges whose concatenation equals the returned source range, rejects live child loans, and creates one merged exclusive loan over the union. The concrete interpreter never moves elements. The static transfer is coarser: it requires Full/Owns/exclusive access, compatible SameSource/Separate facts, disjoint held loans, and no live child loan; exact adjacency/coverage remains a runtime obligation. | Implemented; `slice_recombine` |
+| Range `for` codegen | `for (pattern in start..end)` is half-open with step one. Both bounds are evaluated once in written order, must resolve to the same integer type, and the item pattern must be irrefutable. Lowering uses an internal index local, tests `index < end` before the body and before each increment, branches body/exit, and adds a finalized integer constant `1` in the increment block. Because the test precedes the increment, the last increment reaches `end` but does not pass it. `break` targets the exit cleanup; `continue` targets the increment. Empty and reversed ranges execute no iterations. Non-iterable sources remain a structured rejection. | Implemented; `for_range_lowering` |
+| Collection `for` lowering | A `for` over a shared/exclusive slice reference, a `&Array`, or an owned/inline array evaluates its source once and obtains its length through the `len` intrinsic. Lowering uses one index local tested against the cached length, indexes the source place, and makes the item a shared/exclusive element reference for borrowed sources or a move of the indexed element for owned sources. The loop body is a scope, so each item loan ends before the next iteration; `break` targets exit cleanup and `continue` targets the increment. The item pattern must be irrefutable. | Implemented for the documented sources; `iteration_lowering`, `owned_iteration_analysis` |
+| Element precision and dynamic indices | A provably constant index over an array with a statically known length resolves to one prepared element child slot, so distinct child moves and repeated same-child moves are precise. A dynamic index remains one family member keyed by the index local; a second ordinary dynamic move is rejected statically unless the analysis can prove the keys distinct. The synthetic loop cursor advances through one fixed role without allocating per-iteration identities. | Implemented; `element_precision`, `dynamic_index_analysis`, `owned_iteration_analysis` |
+| Slice `split_at` and `single_bytes` | `split_at(&mut [T], index)` aborts when `index > len`; it consumes the input reference and produces ordered exclusive prefix/suffix child loans with the same source-slot identity and no overlap. Empty halves keep a stable handle cell. Preparation reserves one fixed prefix/suffix loan-role pair per call site, reused on loop backedges, so `single_bytes` (repeated one-byte `split_at` plus `push`) checks, runs, and produces three one-byte views without abstract role growth. | Implemented; `slice_split` |
+| Field and dereferenced projection precision | Direct record, tuple, and enum values have deterministic child slots for declared fields. Moving or dropping one field vacates only that child and its subtree while siblings remain precise; a conditional move removes the parent whole-`Full` guarantee and a repeated same-field move is rejected. A projected place starting with `Dereference` resolves the unique loan target and selects declared fields on that target, preserving the ordinary exclusive-reference whole-target restoration contract. | Implemented; `field_precision`, `reference_field_precision`, `acceptance_contracts` conditional-join test |
+| `parse_i64` runtime | The runtime consumes the exact byte argument, applies the D05 grammar, and builds an ordinary `Result`: `Ok(i64)` or `Err(ParseError::Invalid)`. Parse failure never aborts. The result layout is resolved from installed prelude definitions, and CLI `run` attaches both the intrinsic registry and this prelude metadata. | Implemented; `intrinsic_dispatch_runtime`, `array_runtime` |
+| Milestone regression suites | `driver_classification`, `analysis_loans_and_dispatch`, `intrinsic_dispatch_runtime`, `array_runtime`, `array_analysis`, `iteration_lowering`, `owned_iteration_analysis`, `slice_split`, `slice_recombine`, `closure_analysis`, `closure_runtime`, `generator_analysis`, `generator_mobility_precision`, `generator_runtime`, `partition_labels`, `vacancy_contracts`, `matrix_runtime`, `matrix_full_runtime`, `acceptance_contracts`, `concrete_abstract_validation`, `specialization_regularity`, `analysis_measurements`, and `resource_limits`. | present and passing |
+
+## M6-M8 decisions added by this package
+
+| Topic | Decision | Status |
+| --- | --- | --- |
+| Generator frame model | A generator constructor creates a distinct frame value in `Initial` (state 0) and does not execute body operations. Each `yield` has its own suspension state; `Completed` is the first positive state not named by a `Suspend`, so an early return may complete before a later source yield. `resume(&mut frame)` transitions between these states: `Some` per reachable yield state, and `None` for completion. Completed resume returns `None` again without repeated cleanup or a new loan. | Implemented for the supported frame subset; `generator_mobility_precision`, `generator_analysis`, `generator_runtime` |
+| Generator internal/yield loans | Construction installs a persistent internal loan held by the frame. It need not target the frame root, so by itself it does not pin the payload address. Each yield state projects only that state's saved/self-borrow loans and external targets onto the caller; a yielded item is a per-resume child loan with the internal loan as parent. A surviving yielded item blocks conflicting re-entry and frame drop; ending it restores access. | Implemented; `generator_mobility_precision`, `generator_analysis`, `generator_runtime` |
+| Generator mobility per frame state | Movement is decided per active partition. A suspended inline frame with a live self-borrow targeting its own storage blocks movement; a suspended inline frame holding only external caller loans moves between yields. `Initial`, non-self-borrowing yield states, and `Completed` move; completion carries `FrameCompleted` to the destination. A Box handle move relocates only the handle, while unboxing relocates the payload and follows payload address rules. A yielded reference into frame storage pins the frame only while the item lives. | Implemented; `generator_mobility_precision::scratch_internal_borrow_blocks_inline_movement_after_item_drop`, `scratch_box_handle_move_and_unbox_follow_payload_addresses`, `scratch_completed_inline_frame_moves_and_runs`, `external_lender_only_frame_moves_between_yields`, `external_lender_box_handle_and_unbox_are_allowed_while_suspended`, `mixed_generator_moves_in_states_without_a_self_borrow`, `mixed_generator_rejects_a_move_from_the_self_borrowing_yield_state` |
+| Closure environment field schema | Environment fields form a positional K-schema: explicit captures keep written order and implicit captures follow first resolved use. Each position has its own prepared slot, storage footprint, allocation role, and selection role, so moving one capture does not hide another. `CallableEnvironment` is an exclusive package handle; a call maps caller fields to callee environment fields. Constant callable selections dispatch one prepared implementation, dynamic selections join every possible prepared implementation. | Implemented; `closure_analysis`, `closure_runtime`, `callable_families` |
+| Matrix group coverage and runtime validation | Preparation reserves one domain port, source-domain loans, element-child loans, storage roles, an allocation role, group roles, and selection roles per matrix/row intrinsic site. Transfers track `BelongsTo`, `SameSource`, `Separate`, cardinality, live-child-loan facts, and fixed coverage masks through loops and call boundaries. Exact layout, bounds, and membership are validated by the runtime per spec. | Implemented; `coverage_loops`, `coverage_boundaries`, `matrix_runtime`, `matrix_full_runtime` |
+| Matrix/row runtime validation | `matrix_from_values`, `matrix_rows`, `row_count`/`column_count`, `split_rows`, `take_row`, `append_rows`, `try_row_layout`, `element_mut`, and `recombine_rows` execute with checked dimensions, bounds, source identity, membership, and live-loan rules. `row_pipeline` checks and runs with byte-identical stdout. | Implemented at runtime; `matrix_runtime`, `matrix_full_runtime`, `row_matrix_analysis` |
+| Row index table capacity | The interpreter supports up to 1,048,576 entries per row membership table (8 MiB of indices). `matrix_rows` returns `Incomplete(Capacity)` before allocating a larger table. The limit applies to zero-column matrices because each row still has a distinct identity. | Implemented; `matrix_runtime` |
+| Specialization regularity | Preparation admits unchanged recursion, finite permutations, finite closed substitutions, and opaque `Box`/indirection boundaries; it rejects visible constructor growth and nonregular inline layout. Budget exhaustion is an incomplete preparation result, never acceptance. | Implemented (D09); `specialization_regularity` |
+| Differential coverage | At each sampled boundary, validation checks every observed `may` fact and every abstract `must` fact, including facts about compiler temporaries. A live concrete loan without a prepared role fails validation. | Implemented; `concrete_abstract_validation` |
+| Schema dump | `dump schema` dumps the prepared body-shape table, including locals, places, field and element child schemas, footprints, storage roles with deterministic storage origins, allocation roles, loan roles with loan origins, fixed selections, group roles and masks, domain ports, boundary ports, frame slots/states, and cleanup sets. It uses ordered maps only, is deterministic, and does not require a successful capability analysis. | Implemented; `schema_dump`, `resource_limits` |
+| Validation correspondence | Observation projects concrete storage, loans, permissions, and holders into `MayObs`/`MustObs`; correspondence requires may coverage and must support at a reachable selected partition. Loan instances sharing one origin remain distinct. | Implemented and sampled; `concrete_abstract_validation` |
+| Plan 15.3/15.4 acceptance regressions | `acceptance_contracts` asserts the remaining matrix trace claims (exact matrix, classifier count, zip order, source-write count/authority, table release, tail write, and a fresh full view after recombination with no classifier rerun) plus late waiter status, third-caller separation, conditional vacancy and moved-field joins, ignored-value cleanup, lender/descriptor negatives, and consumed-callable rejection. Static matrix acceptance tracks fixed coverage masks; exact layout/membership remains runtime-authoritative. | Implemented; `acceptance_contracts` |
+| Measurement and full limit bookkeeping | Representative accepted programs pin deterministic context/waiter/partition/fact/work counts for small stable cases; `row_pipeline` uses sanity bounds plus exact repeated-run equality. Every preparation, inference, analysis, and execution limit produces a structured incomplete result and never a checked/returned result. | Implemented; `analysis_measurements`, `resource_limits` |
+
+## Audit-fix decisions (source, runtime, and documentation)
+
+These decisions record the rules pinned by the strict adversarial audit. They
+extend the earlier milestones and are not machine-checked proofs; each cites the
+executable contract that backs it.
+
+| Topic | Decision | Status and evidence |
+| --- | --- | --- |
+| Index/slice base dereference | An index or slice base that is a reference to an indexable container dereferences one reference level automatically. `view[i]` and `&view[1..3]` are therefore accepted for a sequence view, and `(*view)[i]` remains an equivalent explicit spelling. The rule also applies when the reference comes from a pattern binding, a record or tuple field, or a function return. It is narrow: field access, calls, and arbitrary projection chains do not gain implicit dereference. | Implemented; `arrays_lowering::slice_references_are_dereferenced_for_index_and_range_places`, `array_runtime` index/slice tests, `docs_conflicts::index_and_slice_bases_auto_dereference_one_reference_level`, `frontend_bindings_and_types::auto_deref_applies_to_pattern_field_tuple_and_return_references` |
+| Exclusive-reference parameter reborrow | An exclusive-reference parameter is reborrowed when passed directly as an exclusive-reference argument, including a reference parameter of a prelude operation. A local that merely holds an exclusive reference still requires explicit `move` or an explicit child borrow. There is no general automatic reborrow for locals, stored fields, or other expressions. | Implemented; `type_aggregate_and_callable::reference_parameters_reborrow_for_calls_and_intrinsics`, `reference_result_typing::missing_move_is_the_only_primary_reference_diagnostic`, `docs_conflicts::exclusive_parameter_reborrow_is_allowed_but_locals_still_need_move` |
+| Discarded expression statements | A non-control-flow expression statement may evaluate and discard any value. A discarded owned value receives its normal cleanup at the end of the statement. `let _ = expression;` remains an explicit alternative and is not required. Control-flow expression statements retain the `void`/`never` expectation. | Implemented; `type_aggregate_and_callable::discarded_value_statements_evaluate_and_clean_up`, `acceptance_contracts::an_ignored_owned_value_is_still_cleaned_at_scope_exit`, `docs_conflicts::non_void_expression_statements_are_discarded_with_cleanup` |
+| `move`/`drop` operand place requirement | The language requires the operand of `move` and `drop` to be a place. A literal or other non-place expression is a source error; no placeholder `void` value is installed. | Implemented; `lowering_places_and_calls::move_drop_and_unknown_constructors_are_source_errors`, `frontend_bindings_and_types::move_and_drop_require_places`, `lowering_source::move_read_and_borrow_have_distinct_operations` |
+| Explicit moves at value sinks | A noncopyable value must be written `move place` when it enters an aggregate field or element, a variant payload, a by-value pattern subject, or a `?` operand. Ordinary use of a noncopyable place at these sinks is rejected with a move-required source diagnostic. | Implemented; `type_moves_and_vacancy::implicit_moves_into_aggregates_and_try_are_rejected`, `type_moves_and_vacancy::explicit_moves_into_aggregates_and_try_still_work` |
+| Implicit closure capture | An implicit capture is `name = name` under ordinary value rules: a copyable source is copied at creation and a noncopyable source needs an explicit `move` or borrow. An implicit capture is a value snapshot, not a hidden shared reference. | Implemented; `closures_lowering::implicit_capture_builds_environment_and_callable_call`, `never_and_callable_values::copyable_scalar_capture_closure_copies_dispatch_independently`, `docs_conflicts::implicit_closure_capture_is_a_value_snapshot` |
+| Never-bottom and callable variance | `never` is bottom at value sinks, including aggregate fields, arguments, results, `return`, closure bodies, and yields. Parameters are contravariant, results are covariant, and `never` is bottom in the callable order, so a `never`-returning function can satisfy an ordinary callable result and a function accepting an ordinary value can satisfy a `never` parameter. The reverse directions are rejected. | Implemented; `type_never_closures_patterns::never_is_bottom_across_value_lists_and_control_contexts`, `type_moves_and_vacancy::never_is_bottom_in_later_positions_and_other_sinks`, `type_never_closures_patterns::callable_never_variance_is_sound_in_both_directions` |
+| Recursive pattern exhaustiveness | Exhaustiveness is structural and recursive through tuple components and variant payloads. A literal payload such as `Option::Some(5)` covers only that value; the remaining finite cases or `_` are still required. Boolean payloads may be enumerated. | Implemented; `pipeline_pattern_and_never::refutable_closure_match_payload_is_not_exhaustive`, `pipeline_pattern_and_never::irrefutable_closure_match_payloads_still_prove_coverage`, `type_never_and_patterns::nested_and_product_pattern_coverage_is_recursive` |
+| Immutable binding and exclusive descriptors | Only a mutable binding may be reassigned, take an exclusive borrow of its owned value, perform projected writes through an owned field, tuple slot, index, or box payload, `push` into an owned array, or call a closure that performs closure-environment mutation. An immutable binding may own an exclusive reference and write through it, but changing the descriptor itself needs a mutable binding. While that loan is live, the lender cannot be read, written, or moved. A shared reference to an exclusive descriptor neither duplicates nor grants that authority. | Implemented; `frontend_bindings_and_types::immutable_bindings_reject_owned_mutation_and_exclusive_borrows`, `frontend_bindings_and_types::immutable_bindings_still_allow_reference_writes`, `type_moves_and_vacancy::immutable_owned_bindings_reject_projected_writes_borrows_and_push`, `analysis_reborrow_loans::parent_access_is_suspended_by_a_live_child_reborrow`, `acceptance_contracts::an_immutable_binding_owning_an_exclusive_descriptor_can_mutate_its_referent` |
+| Parser depth guard | Parsing is bounded by a recursion-depth guard. Exceeding it produces a structured resource-limit diagnostic and exit 2 rather than a host stack failure or an internal defect. | Implemented; `frontend_cli_diagnostics::deep_parentheses_report_a_structured_resource_limit`, `frontend_parser_and_bindings::deeply_nested_parser_inputs_exit_two_without_aborting`, `frontend_bindings_and_types::deep_parser_inputs_are_rejected_without_host_stack_overflow` |
+| Frontend grammar and diagnostics | Closure parameter lists accept a trailing comma, and a block or control-flow statement may carry a trailing semicolon. Wildcard declarations require an initializer (`let _ = expr;` or `let @_ = expr;`). Unknown constructors and record types are source unknown-name errors. User diagnostics use source type names and never expose internal `TypeId`/`TypeVarId` values, and unknown dump modes are structured usage errors. | Implemented; `frontend_parser_and_bindings::closure_trailing_comma_and_bare_block_semicolon_are_accepted`, `frontend_bindings_and_types::closure_parameters_allow_trailing_comma_and_bare_block_statements`, `frontend_bindings_and_types::unknown_constructors_are_source_errors`, `frontend_bindings_and_types::user_diagnostics_do_not_expose_internal_type_ids`, `runtime_byte_views_and_argv::dump_mode_labels_and_usage_failures_are_structured` |
+| Runtime byte-sequence print/parse | `print` emits the exact bytes of the supplied byte view, including a shared `&[u8]`, an `Array<u8>` or inline `[u8; N]` view, and a bounded subslice, with no added newline and no retained hidden input loan. `parse_i64` reads exactly the supplied byte view under the frozen grammar and returns an ordinary `Result`; failure never aborts. | Implemented; `print_and_abort::print_emits_exact_bytes_without_a_newline`, `print_and_abort::shared_reference_prints_survive_earlier_prints`, `docs_conflicts::print_and_parse_accept_array_inline_and_subslice_byte_views`, `intrinsic_dispatch_runtime::source_level_parse_i64_runs_through_the_driver`, `intrinsic_dispatch_runtime::cli_parse_i64_out_of_range_invalid_and_empty_are_err` |
+| Loop temporary cleanup | Compiler-created temporaries in a loop body, including reused call destinations, are scoped to the iteration, use fixed prepared roles, and are cleared/cleaned on the backedge and on `break`/`continue` exits rather than leaking a stale value into the next iteration. | Implemented; `runtime_byte_views_and_argv::reused_compiler_temporary_call_destinations_are_cleared_in_loops`, `e2e::loop_body_reusing_temporaries_checks_and_runs`, `for_range_lowering::break_cleans_the_body_scope_and_targets_the_exit_block`, `iteration_lowering::break_and_continue_end_the_item_loan_each_iteration` |
+| Partial aggregate initialization and drop | A mutable binding may be initialized component by component. Present components are tracked independently, so partial cleanup skips vacant components, including inline array elements, while a partial error-path vacancy summary still reaches the caller for explicit repair. | Implemented; `runtime_byte_views_and_argv::componentwise_initialization_runs_and_partial_drop_skips_vacant_components`, `analysis_loops_closures_vacancy::vacant_partial_component_err_summaries_reach_the_caller` |
+| Box payload restoration through the vacated target | Moving a payload out through `*box` vacates the payload slot but keeps the allocation usable through the surviving handle. A later assignment through the same handle, an exclusive reference to it, a field, or an array element restores the payload at the same slot. A second payload move or use after the handle is moved or dropped is rejected. | Implemented; `analysis_matrix_box_generators::a_moved_box_payload_can_be_restored_by_assignment`, `analysis_loops_closures_vacancy::box_payload_can_be_restored_after_a_move`, `runtime_box_payload_restore::box_payload_restoration_through_references_and_fields_is_checked_and_runs`, `runtime_box_payload_restore::array_element_holes_remain_reinitializable_after_a_move` |
+| Matrix source and coverage witness | Each runtime matrix value has its own allocated source origin; equal construction sites do not make different matrices one source. Split/append/recombine require a matching source-instance witness. Fixed group-role coverage masks are tracked through loops and boundaries, while exact layout, bounds, membership, adjacency, and stale partial coverage remain runtime-validated. Runtime authority also keeps cross-domain append, unboxing a boxed matrix with a live view, and stale-coverage recombination as runtime errors rather than silently succeeding. | Implemented; `prelude_registry_identity::matrix_domains_use_allocated_origins_not_a_fabricated_zero`, `analysis_generator_cleanup::matrix_append_requires_a_source_instance_witness`, `analysis_mutation_soundness::f3_recombination_requires_a_source_instance_witness`, `runtime_byte_views_and_argv::cross_domain_matrix_append_remains_a_runtime_error`, `runtime_byte_views_and_argv::box_matrix_unbox_with_a_live_view_remains_a_runtime_error`, `runtime_byte_views_and_argv::stale_partial_coverage_recombine_remains_a_runtime_error`, `coverage_loops::partition_rows_loop_exports_exact_ab_coverage_and_recombines` |
+| External-yield frame relocation | Loans that target only caller/external storage do not pin an inline generator frame, even while a yielded item is live. A saved self-borrow into frame storage pins the suspended state even after the yielded item ends. A yielded reference into frame storage pins only while that item survives. A `Box` handle move leaves the payload address unchanged; unboxing follows payload address rules. | Implemented; `generator_mobility_precision::external_yield_allows_the_suspended_move_while_the_item_is_live`, `generator_mobility_precision::external_lender_only_frame_moves_between_yields`, `generator_mobility_precision::scratch_internal_borrow_blocks_inline_movement_after_item_drop` |
+| Generator frame instances and array-of-frame behavior | Each constructor call is a distinct frame instance, and resume/movement are refined per suspension state. Arrays of frames keep per-element state: resuming one element does not advance a sibling, pushing an external-lender sibling is allowed, moving the array handle preserves a suspended frame payload, and growth that would relocate a suspended self-borrowing frame is rejected. | Implemented; `analysis_false_rejects::interleaved_sibling_frames_from_one_body_are_distinct`, `analysis_false_rejects::frames_in_owned_arrays_resume_twice_and_push_siblings`, `analysis_callable_never_and_resume::generator_growth_and_reentry_with_a_live_child_are_rejected`, `generator_runtime::moving_an_array_handle_preserves_a_suspended_frame_payload`, `generator_runtime::array_growth_that_relocates_a_frame_with_an_internal_loan_is_rejected` |
+| `void` value binding | A block producing no value, a call such as `print("a")`, and an `if` whose continuing branches are `void` may initialize a `void` binding. Binding or materializing the value runs the expression normally and stores no payload. | Implemented; `frontend_void_and_abort::void_values_can_be_bound_and_stored` |
+| Immutable descriptor referent writes | An immutable binding may hold an exclusive reference and write through it because the referent, not the descriptor, is mutated. This includes an exclusive reference reached through an immutable field (`*q.r`), one stored in an immutable box (`*(*c)`), and a pattern-bound `split_at` half (`l[1]`). Reassigning the descriptor, taking `&mut` of an owned value, projected writes through owned storage, and `push` still require `@`. | Implemented; `frontend_void_and_abort::immutable_descriptors_can_write_through_their_referents`, `frontend_void_and_abort::owned_mutation_and_descriptor_reassignment_stay_rejected` |
+| Diverging initializer block | A `let` right-hand-side block that ends in `abort()` has type `never` and type-checks through the never-bottom rule. No store occurs on that path; execution aborts instead of leaving the binding with an unresolved type. | Implemented; `frontend_void_and_abort::abort_inside_a_let_rhs_terminates_instead_of_leaving_unresolved_types` |
+| Array element holes across boundaries | A moved element hole propagates through an exclusive `&mut` helper and through a returned array; a conditional restoration leaves the result may-be-vacant rather than full. The caller may repair, `push`, remove a different element, or call `len(&a[..])` because length does not read elements. Reading or removing the still-vacant element is `Bad`. | Implemented; `analysis_element_holes::helper_element_holes_reach_the_caller_and_can_be_repaired`, `analysis_element_holes::helper_element_holes_stay_rejected_when_read_directly`, `analysis_element_holes::returned_array_hole_conditional_restore_is_selected_by_the_call`, `analysis_element_holes::a_hole_survives_push_and_len_only_observes_the_length` |
+| Shared reborrow of disjoint split halves | Two `split_at` halves own disjoint targets, so a shared reborrow of each half (`&*l`, `&*r`) is independent and ends with its use or scope. Printing or reading both halves in turn retains no loan on the other half and does not consume the exclusive descriptor. | Implemented; `analysis_element_holes::shared_prints_of_disjoint_exclusive_halves_do_not_retain_loans` |
+
+### Generator frame-state partitioning (M6 precision update)
+
+The generator analysis partitions each caller-visible frame value by the body's
+static frame states instead of joining every suspension exit at a resume:
+
+- `Initial` is state 0, the constructor entry. Construction installs the frame's
+  presence/ownership facts and the persistent internal loan, but executes no body
+  operations and installs no suspension-derived self-loan. A constructor summary
+  therefore carries only the `Initial` partition.
+- Each `Suspend` terminator names a yield state. `FrameValueSchema` gives every
+  caller frame slot a fixed partition position labeled `Inactive`, `Initial`, the
+  unique yield states, and `Completed`. A resume reads the current label, walks
+  the static control flow from that state's continuation until the next
+  suspension or completion, and produces one `Some` successor per reachable yield
+  state plus a `None` completion alternative only when the walk can complete or
+  the frame is already completed.
+- A suspension exit is recorded against its state. Projection onto the caller
+  keeps that state's body-local self-borrows (as children of the persistent
+  internal loan), preserves external caller targets, removes the yielded item's
+  own child loans from the persistent summary, and installs only the selected
+  state's facts. Distinct yield states are not joined with each other; exits that
+  share one state are joined within that state.
+- Movement is decided per current partition. A suspended inline frame whose live
+  self-loans target its own storage or require its address cannot move. A
+  suspended inline frame holding only external caller loans can move, including
+  while a yielded item into caller storage is still live. The `can_write` or
+  `FrameCompleted` fact makes self-held loans movable (exempt from the address
+  requirement), so not-yet-externally-suspended and completed frames can move. A
+  Box handle move relocates the handle cell, not the payload; unboxing relocates
+  the payload and follows payload address rules.
+- Completion releases the frame and child loan holders, merges the body
+  completion state so loans the body keeps alive survive, records
+  `FrameCompleted`, and restores read/write access. Re-resuming an already
+  completed frame returns `None` without repeating cleanup or creating a loan.
+
+Remaining conservatism is explicit: unknown or ambiguous frame-target resolution
+is structured unsupported rather than guessed, and state summaries depend on the
+prepared frame roles. This is a local simulation argument backed by tests, not a
+machine-checked whole-frame proof. Dynamic-index distinctness, callable dispatch
+ambiguity, and matrix runtime layout remain conservative or runtime-authoritative
+as described below.
+
+## Remaining design and proof gaps
+
+- Dynamic-index distinctness is conservative. A nonconstant index remains one
+  family member, so two dynamic moves are rejected statically unless the keys are
+  constant-proven distinct. This is a precision loss, not a runtime-only safety
+  claim: constant-index children are precise, and the runtime still checks the
+  coarse residual cleanup case for early exit.
+- Coverage transport is implemented for the prepared fixed group-role masks,
+  including loop normalization and call-boundary projection. General
+  source-indexed rewriting beyond those prepared roles is not claimed.
+- Matrix static analysis tracks source/separation and fixed coverage masks where
+  group roles are known. Exact layout, bounds, and membership remain
+  runtime-authoritative per spec; the static model does not duplicate that exact
+  calculation and no complete static matrix proof is claimed.
+- Generator resumes use per-frame-state partitions (`Initial`, each yield,
+  `Completed`) and movement is decided from the active state's self-borrow
+  address requirements; distinct yield states are not joined with each other.
+  Unknown or ambiguous frame-target resolution is structured unsupported rather
+  than guessed. Recursive generator construction and iteration schemas remain
+  outside the supported subset. Frame preservation is argued locally and tested,
+  not machine-checked, and the runtime remains authoritative for body execution.
+  Dynamic-index distinctness, callable dispatch ambiguity, and matrix exact
+  layout/membership remain conservative or runtime-authoritative as noted above.
+- Heterogeneous callable families are implemented for prepared constant and
+  dynamic selections. A callable value with no reachable implementation, or an
+  ambiguous dispatch that cannot be resolved to the prepared alternatives, is
+  structured unsupported rather than guessed. A moved callable or a consumed
+  capture is an ordinary capability rejection on a later call, not an
+  implementation choice.
+- Vacancy forwarding through an ordinary reference is accepted only when the
+  enclosing function explicitly repairs the component before the ordinary loan
+  ends. Forwarding through `?` without repair is rejected. This is a local
+  repair contract, not automatic vacancy propagation.
+- Some statically conservative rejections are deliberate because the runtime
+  rejects the same operation: array-remove with a live sibling element loan, and
+  matrix-owner-view moves where the matrix owner or a containing aggregate moves
+  while a view of it is live. Ending the conflicting loan restores the accepted
+  shape, and exact matrix layout/bounds remain runtime validation.
+- Ownership and capability analysis uses `main` as its only capability root.
+  All bodies are type-checked, but a body not reachable from `main` does not
+  receive a capability summary, so it cannot contribute an unreachable
+  capability error to the executable check.
+- The entry file and its transitive imports share one fixed prelude and one
+  analysis. Each imported file contributes its declarations once.
+- Differential coverage is sampled by the corpus and generated suites, not
+  exhaustive.
+- All transfer contracts are local simulation arguments backed by tests. They are
+  not a machine-checked whole-program safety theorem.
+
+No open item may be marked complete merely because a placeholder test or a
+snapshot exists. The named executable contract must be present. D03, D04, D07,
+D09, and the former `parse_i64` grammar gate are closed by executable tests.

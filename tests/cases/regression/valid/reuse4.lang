@@ -1,0 +1,13 @@
+fn touch(r: &i64) -> void {}
+
+fn main() -> void {
+    let x: i64 = 1;
+    let y: i64 = 2;
+    let rx = &x;
+    let ry = &y;
+    touch(rx);
+    touch(rx);
+    touch(ry);
+    drop rx;
+    drop ry;
+}

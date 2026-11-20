@@ -1,0 +1,6 @@
+fn main() -> void {
+    let @m = matrix_from_values(1, 1, [1]);
+    let v = matrix_rows(&mut m);
+    drop v;
+    drop m;
+}

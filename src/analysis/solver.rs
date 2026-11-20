@@ -1,0 +1,4457 @@
+//! Deterministic abstract worklists for one-body and interprocedural analysis.
+//!
+//! [`analyze_body`] keeps the M1 single-body engine. [`analyze_program`]
+//! tabulates whole entry states for reached contexts: it interns immutable
+//! context keys, registers waiters, and drives calls, returns, status
+//! propagation, and recursion through one FIFO worklist. No analysis step uses
+//! host recursion.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::sync::OnceLock;
+
+use crate::analysis::boundary::{
+    apply_callable_exit, enter_call_with_suspended, enter_callable_call_with_suspended,
+};
+use crate::analysis::context::{ContextKey, ContextTable, ExitLabel, Waiter, WaiterTable};
+use crate::analysis::facts::{MayFact, MustFact};
+use crate::analysis::limits::{AnalysisIncomplete, AnalysisLimits};
+use crate::analysis::partitions::{ObservationLabel, PartitionKey};
+use crate::analysis::point_states::PointStates;
+use crate::analysis::prepare::{canonicalize_type_args, PrepareError, PreparedBodyShapeTable};
+use crate::analysis::shape::{ContextShape, FrameValueSchema, ResultExit};
+use crate::analysis::state::{AbstractState, BaseState};
+use crate::analysis::transfer::{
+    transfer_intrinsic_call, transfer_operation, transfer_operation_with_implementation,
+    transfer_terminator, FailureReason, FrameSuspension, IntrinsicCall, UnsupportedFeature,
+    UnsupportedOp,
+};
+use crate::ids::{
+    BlockId, BodyId, ContextId, FrameStateId, GenericParamId, IdCounter, ImplementationId,
+    ProgramPoint, SlotId, WaiterId,
+};
+use crate::mir::{AggregateKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
+use crate::types::definitions::Definitions;
+use crate::types::interner::TypeInterner;
+use crate::types::prelude::IntrinsicKind;
+
+mod destructors;
+mod container_drops;
+
+/// The complete result of tabulating one body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BodyAnalysis {
+    /// Joined input states at each reached program point, in point order.
+    pub node_states: PointStates,
+    /// States reaching an ordinary return, in first-discovery order.
+    pub return_states: Vec<AbstractState>,
+    /// Generator suspension exits keyed by prepared frame state.
+    pub suspension_states: BTreeMap<FrameStateId, FrameSuspension>,
+    /// The joined generator completion state, when completion is reachable.
+    pub generator_completed: Option<AbstractState>,
+    /// A required safety check failed somewhere in the body.
+    pub bad: bool,
+    /// Some reached operation or terminator may abort without continuing.
+    pub may_abort: bool,
+    /// Number of work items removed from the worklist and processed.
+    pub processed_items: u64,
+}
+
+/// A structured internal solver error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnalysisError {
+    message: String,
+    body: Option<BodyId>,
+    point: Option<ProgramPoint>,
+}
+
+impl AnalysisError {
+    /// Construct an internal solver error.
+    pub fn new(
+        message: impl Into<String>,
+        body: Option<BodyId>,
+        point: Option<ProgramPoint>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            body,
+            point,
+        }
+    }
+
+    /// The internal error message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The body being analyzed, when known.
+    pub const fn body(&self) -> Option<BodyId> {
+        self.body
+    }
+
+    /// The active program point, when known.
+    pub const fn point(&self) -> Option<ProgramPoint> {
+        self.point
+    }
+}
+
+impl fmt::Display for AnalysisError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)?;
+        if let Some(body) = self.body {
+            write!(f, " in {body}")?;
+        }
+        if let Some(point) = self.point {
+            write!(f, " at block {} operation {}", point.block, point.operation)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AnalysisError {}
+
+/// Why tabulation did not produce a complete result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AnalysisFailure {
+    /// A configured limit was exceeded.
+    Incomplete(AnalysisIncomplete),
+    /// A reachable transfer has no implementation in this milestone.
+    Unsupported(UnsupportedOp),
+    /// The solver found an inconsistent body or internal table.
+    Internal(AnalysisError),
+}
+
+impl fmt::Display for AnalysisFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete(error) => write!(f, "{error}"),
+            Self::Unsupported(error) => write!(f, "{error}"),
+            Self::Internal(error) => write!(f, "internal analysis error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AnalysisFailure {}
+
+/// The complete result of interprocedural tabulation.
+#[derive(Clone, Debug)]
+pub struct ProgramAnalysis {
+    /// Interned contexts in context-ID order.
+    pub contexts: ContextTable,
+    /// Registered waiters in waiter-ID order.
+    pub waiters: WaiterTable,
+    /// Requested root contexts in seeding order.
+    pub roots: Vec<ContextId>,
+    /// Number of work items removed from the worklist and processed.
+    pub processed_items: u64,
+    /// Any requested root context is unsafe top.
+    pub bad: bool,
+    /// Any requested root context may abort without a continuing exit.
+    pub may_abort: bool,
+}
+
+impl ProgramAnalysis {
+    /// The joined exit states of one context, when it exists.
+    pub fn exit(&self, context: ContextId, label: ExitLabel) -> Option<&AbstractState> {
+        self.contexts.get(context)?.exits.get(&label)
+    }
+}
+
+/// One deterministic interprocedural work item.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum WorkItem {
+    /// Visit a program point in a context.
+    Visit {
+        /// The context being visited.
+        context: ContextId,
+        /// The program point to transfer.
+        point: ProgramPoint,
+    },
+    /// Apply the current exits and status of a waiter's callee.
+    ApplyExit {
+        /// The waiter to reapply.
+        waiter: WaiterId,
+    },
+}
+
+/// One caller site that consumes a generator body's tabulated frame exits.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum GeneratorSite {
+    /// A generator constructor call point.
+    Constructor {
+        /// The caller context.
+        context: ContextId,
+        /// The constructor terminator point.
+        point: ProgramPoint,
+    },
+    /// A generator resume call point.
+    Resume {
+        /// The caller context.
+        context: ContextId,
+        /// The resume terminator point.
+        point: ProgramPoint,
+    },
+}
+
+/// Tabulate one typed body to a fixed point.
+pub fn analyze_body(
+    body: &TypedBody,
+    shape: &ContextShape,
+    limits: &AnalysisLimits,
+) -> Result<BodyAnalysis, AnalysisFailure> {
+    Solver::new(body, shape, limits).run()
+}
+
+struct Solver<'a> {
+    body: &'a TypedBody,
+    shape: &'a ContextShape,
+    limits: &'a AnalysisLimits,
+    node_states: PointStates,
+    return_states: Vec<AbstractState>,
+    suspension_states: BTreeMap<FrameStateId, FrameSuspension>,
+    generator_completed: Option<AbstractState>,
+    bad: bool,
+    may_abort: bool,
+    processed_items: u64,
+    fact_visits: usize,
+    worklist: VecDeque<ProgramPoint>,
+    queued: BTreeSet<ProgramPoint>,
+}
+
+impl<'a> Solver<'a> {
+    fn new(body: &'a TypedBody, shape: &'a ContextShape, limits: &'a AnalysisLimits) -> Self {
+        Self {
+            body,
+            shape,
+            limits,
+            node_states: PointStates::default(),
+            return_states: Vec::new(),
+            suspension_states: BTreeMap::new(),
+            generator_completed: None,
+            bad: false,
+            may_abort: false,
+            processed_items: 0,
+            fact_visits: 0,
+            worklist: VecDeque::new(),
+            queued: BTreeSet::new(),
+        }
+    }
+
+    fn run(mut self) -> Result<BodyAnalysis, AnalysisFailure> {
+        if self.body.block(self.body.entry).is_none() {
+            return Err(self.internal("entry block is missing", None));
+        }
+
+        let entry_point = ProgramPoint::new(self.body.entry, 0);
+        let entry_state = self.shape.entry_state().clone();
+        self.join_into(entry_point, entry_state)?;
+
+        while let Some(point) = self.worklist.pop_front() {
+            self.queued.remove(&point);
+            self.processed_items = self.processed_items.saturating_add(1);
+            self.process_point(point)?;
+        }
+
+        if !self.bad && !self.may_abort {
+            self.may_abort = (self.return_states.is_empty()
+                && self.suspension_states.is_empty()
+                && self.generator_completed.is_none())
+                || !closed_loop_blocks(self.body, self.shape, &self.node_states).is_empty();
+        }
+        Ok(BodyAnalysis {
+            node_states: self.node_states,
+            return_states: self.return_states,
+            suspension_states: self.suspension_states,
+            generator_completed: self.generator_completed,
+            bad: self.bad,
+            may_abort: self.may_abort,
+            processed_items: self.processed_items,
+        })
+    }
+
+    fn process_point(&mut self, point: ProgramPoint) -> Result<(), AnalysisFailure> {
+        let Some(input) = self.node_states.load(&point) else {
+            return Err(self.internal("work item has no joined state", Some(point)));
+        };
+        self.fact_visits = self.fact_visits.saturating_add(input.fact_count());
+        self.limits
+            .check(
+                super::limits::LimitKind::FactVisits,
+                self.fact_visits,
+                Some(self.body.id),
+                Some(point),
+            )
+            .map_err(AnalysisFailure::Incomplete)?;
+        let Some(block) = self.body.block(point.block) else {
+            return Err(self.internal("program point names a missing block", Some(point)));
+        };
+        let count = u32::try_from(block.operations.len())
+            .map_err(|_| self.internal("block operation count exceeds u32", Some(point)))?;
+        if point.operation > count {
+            return Err(self.internal("program point is past the terminator", Some(point)));
+        }
+
+        if point.operation == count {
+            self.process_terminator(point, input)
+        } else {
+            self.process_operation(point, input)
+        }
+    }
+
+    fn process_operation(
+        &mut self,
+        point: ProgramPoint,
+        input: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        let Some(operation) = self.body.operation_at(point) else {
+            return Err(self.internal("operation point has no operation", Some(point)));
+        };
+        let feature = unsupported_operation_feature(&operation.kind);
+        let step = transfer_operation(self.shape, self.body, point, &input);
+
+        if step.bad {
+            self.bad = true;
+            self.may_abort |= step.may_abort;
+            return Ok(());
+        }
+
+        self.may_abort |= step.may_abort;
+        match step.successor {
+            Some(successor) => {
+                let Some(next_operation) = point.operation.checked_add(1) else {
+                    return Err(self.internal("operation point overflows", Some(point)));
+                };
+                let next_point = ProgramPoint::new(point.block, next_operation);
+                self.join_into(next_point, successor)
+            }
+            None if step.may_abort => Ok(()),
+            None => Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                self.body.id,
+                point,
+                feature,
+            ))),
+        }
+    }
+
+    fn process_terminator(
+        &mut self,
+        point: ProgramPoint,
+        input: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        let Some(terminator) = self.body.terminator_at(point) else {
+            return Err(self.internal("terminator point has no terminator", Some(point)));
+        };
+        let is_return = matches!(&terminator.kind, TerminatorKind::Return);
+        if let TerminatorKind::Call {
+            target: CallTarget::Intrinsic(intrinsic),
+            arguments,
+            destination,
+            continuation,
+            ..
+        } = &terminator.kind
+        {
+            let kind = self
+                .shape
+                .intrinsic_kind(point)
+                .or_else(|| standard_intrinsic_kind(*intrinsic));
+            let Some(call) = intrinsic_call_for_kind(kind) else {
+                return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                    self.body.id,
+                    point,
+                    UnsupportedFeature::Call,
+                )));
+            };
+            let edges = transfer_intrinsic_call(
+                self.shape,
+                self.body,
+                point,
+                &input,
+                call,
+                arguments,
+                *destination,
+                *continuation,
+            );
+            if let Some(unsupported) = &edges.unsupported {
+                return Err(AnalysisFailure::Unsupported(unsupported.clone()));
+            }
+            self.bad |= edges.bad;
+            self.may_abort |= edges.may_abort;
+            if edges.bad {
+                return Ok(());
+            }
+            for (target, state) in edges.edges {
+                self.join_into(ProgramPoint::new(target, 0), state)?;
+            }
+            return Ok(());
+        }
+        let edges = transfer_terminator(self.shape, self.body, point, &input);
+
+        if let Some(unsupported) = &edges.unsupported {
+            return Err(AnalysisFailure::Unsupported(unsupported.clone()));
+        }
+
+        self.bad |= edges.bad;
+        self.may_abort |= edges.may_abort;
+        if edges.bad {
+            return Ok(());
+        }
+
+        if is_return && edges.edges.is_empty() && edges.generator_completed.is_none() {
+            self.add_return(point, input)?;
+        }
+        for (state, suspension) in edges.suspensions {
+            if let Some(existing) = self.suspension_states.get_mut(&state) {
+                existing.state = existing.state.join(&suspension.state);
+                if existing.yielded_slot.is_none() {
+                    existing.yielded_slot = suspension.yielded_slot;
+                }
+            } else {
+                self.suspension_states.insert(state, suspension);
+            }
+        }
+        if let Some(completed) = edges.generator_completed {
+            self.generator_completed = Some(match self.generator_completed.take() {
+                Some(existing) => existing.join(&completed),
+                None => completed,
+            });
+        }
+
+        for (target, state) in edges.edges {
+            self.join_into(ProgramPoint::new(target, 0), state)?;
+        }
+        Ok(())
+    }
+
+    fn join_into(
+        &mut self,
+        point: ProgramPoint,
+        incoming: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        let previous = self.node_states.load(&point);
+        let (joined, changed) = match previous {
+            Some(previous) => {
+                let joined = previous.join(&incoming);
+                let changed = !joined.leq(&previous);
+                (joined, changed)
+            }
+            None => (incoming, true),
+        };
+
+        self.node_states.insert(point, joined);
+        if changed && self.queued.insert(point) {
+            self.worklist.push_back(point);
+        }
+        self.check_limits(point)
+    }
+
+    fn add_return(
+        &mut self,
+        point: ProgramPoint,
+        state: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        if !self.return_states.contains(&state) {
+            self.return_states.push(state);
+        }
+        self.check_limits(point)
+    }
+
+    fn check_limits(&self, point: ProgramPoint) -> Result<(), AnalysisFailure> {
+        let facts = self.total_fact_count();
+        let entries = self.max_entry_count();
+        let processed = usize::try_from(self.processed_items).unwrap_or(usize::MAX);
+        let work_items = processed.saturating_add(self.worklist.len());
+        let body = Some(self.body.id);
+        let point = Some(point);
+
+        self.limits
+            .check_facts(facts, body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        self.limits
+            .check_partition_entries(entries, body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        self.limits
+            .check_work_items(work_items, body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        Ok(())
+    }
+
+    fn total_fact_count(&self) -> usize {
+        let nodes = self.node_states.fact_count();
+        let nodes = self.suspension_states.values().fold(nodes, |total, susp| {
+            total.saturating_add(susp.state.fact_count())
+        });
+        let nodes = nodes.saturating_add(
+            self.generator_completed
+                .as_ref()
+                .map(AbstractState::fact_count)
+                .unwrap_or(0),
+        );
+        self.return_states.iter().fold(nodes, |total, state| {
+            total.saturating_add(state.fact_count())
+        })
+    }
+
+    fn max_entry_count(&self) -> usize {
+        let mut max = self.node_states.max_entries();
+        for susp in self.suspension_states.values() {
+            max = max.max(susp.state.entry_count());
+        }
+        if let Some(completed) = &self.generator_completed {
+            max = max.max(completed.entry_count());
+        }
+        for state in &self.return_states {
+            max = max.max(state.entry_count());
+        }
+        max
+    }
+
+    fn internal(&self, message: &'static str, point: Option<ProgramPoint>) -> AnalysisFailure {
+        AnalysisFailure::Internal(AnalysisError::new(message, Some(self.body.id), point))
+    }
+}
+
+/// Tabulate a program starting from one root body.
+pub fn analyze_program(
+    entry: BodyId,
+    bodies: &BTreeMap<BodyId, TypedBody>,
+    prepared: &PreparedBodyShapeTable,
+    types: &mut TypeInterner,
+    definitions: &Definitions,
+    limits: &AnalysisLimits,
+) -> Result<ProgramAnalysis, AnalysisFailure> {
+    ProgramSolver::new(bodies, prepared, types, definitions, limits).run(entry)
+}
+
+/// Exact size of the stored abstract states. A join can remove must-facts.
+#[derive(Default)]
+struct StateUsage {
+    facts: usize,
+    partitions: BTreeMap<usize, usize>,
+}
+
+impl StateUsage {
+    fn replace(&mut self, previous: Option<(usize, usize)>, state: &AbstractState) {
+        self.facts = self.facts - previous.map_or(0, |(facts, _)| facts) + state.fact_count();
+        self.replace_entries(previous.map(|(_, entries)| entries), state.entry_count());
+    }
+
+    fn replace_entries(&mut self, previous: Option<usize>, entries: usize) {
+        if let Some(entries) = previous {
+            let count = self
+                .partitions
+                .get_mut(&entries)
+                .expect("stored state has a size record");
+            *count -= 1;
+            if *count == 0 {
+                self.partitions.remove(&entries);
+            }
+        }
+        *self.partitions.entry(entries).or_default() += 1;
+    }
+
+    fn size(state: &AbstractState) -> (usize, usize) {
+        (state.fact_count(), state.entry_count())
+    }
+}
+
+struct ProgramSolver<'a> {
+    usage: StateUsage,
+    bodies: &'a BTreeMap<BodyId, TypedBody>,
+    prepared: &'a PreparedBodyShapeTable,
+    definitions: &'a Definitions,
+    types: &'a mut TypeInterner,
+    limits: &'a AnalysisLimits,
+    contexts: ContextTable,
+    waiters: WaiterTable,
+    roots: Vec<ContextId>,
+    context_shapes: BTreeMap<ContextId, std::sync::Arc<ContextShape>>,
+    shape_cache: BTreeMap<(BodyId, Vec<crate::ids::TypeId>), ContextShape>,
+    field_schema: std::sync::Arc<ContextShape>,
+    implementations: BTreeMap<ImplementationId, (BodyId, Vec<crate::ids::TypeId>)>,
+    implementation_ids: BTreeMap<(BodyId, Vec<crate::ids::TypeId>), ImplementationId>,
+    implementation_bindings:
+        BTreeMap<ImplementationId, BTreeMap<GenericParamId, crate::ids::TypeId>>,
+    implementation_counter: IdCounter<ImplementationId>,
+    deferred_intrinsic: Option<UnsupportedOp>,
+    waiter_callables: BTreeMap<WaiterId, SlotId>,
+    generator_contexts: BTreeMap<BodyId, BTreeSet<ContextId>>,
+    generator_sites: BTreeMap<BodyId, BTreeSet<GeneratorSite>>,
+    worklist: VecDeque<WorkItem>,
+    pending: BTreeSet<WorkItem>,
+    destructor_sites: BTreeMap<ContextId, BTreeSet<(ContextId, ProgramPoint)>>,
+    processed_items: u64,
+    fact_visits: usize,
+}
+
+impl<'a> ProgramSolver<'a> {
+    fn new(
+        bodies: &'a BTreeMap<BodyId, TypedBody>,
+        prepared: &'a PreparedBodyShapeTable,
+        types: &'a mut TypeInterner,
+        definitions: &'a Definitions,
+        limits: &'a AnalysisLimits,
+    ) -> Self {
+        let mut field_schema = ContextShape::default();
+        for (_, prepared) in prepared.iter() {
+            field_schema.merge_foreign_field_schema(&prepared.shape);
+        }
+        Self {
+            bodies,
+            prepared,
+            definitions,
+            types,
+            limits,
+            contexts: ContextTable::new(),
+            usage: StateUsage::default(),
+            waiters: WaiterTable::new(),
+            roots: Vec::new(),
+            context_shapes: BTreeMap::new(),
+            shape_cache: BTreeMap::new(),
+            field_schema: field_schema.into(),
+            implementations: BTreeMap::new(),
+            implementation_ids: BTreeMap::new(),
+            implementation_bindings: BTreeMap::new(),
+            implementation_counter: IdCounter::new(),
+            deferred_intrinsic: None,
+            waiter_callables: BTreeMap::new(),
+            generator_contexts: BTreeMap::new(),
+            generator_sites: BTreeMap::new(),
+            worklist: VecDeque::new(),
+            pending: BTreeSet::new(),
+            destructor_sites: BTreeMap::new(),
+            processed_items: 0,
+            fact_visits: 0,
+        }
+    }
+
+    fn run(mut self, entry: BodyId) -> Result<ProgramAnalysis, AnalysisFailure> {
+        let root_body = self
+            .bodies
+            .get(&entry)
+            .ok_or_else(|| self.internal("root body is missing", entry, None))?;
+        let entry_block = root_body.entry;
+        if self.prepared.get(entry).is_none() {
+            return Err(self.internal("root body has no prepared shape", entry, None));
+        }
+        let shape = self.shape_for_body(entry, &[])?;
+        let entry_state = shape.entry_state().clone();
+        let key = ContextKey::new(entry, Vec::new(), entry_state.clone());
+        let (root, _) = self
+            .contexts
+            .intern(key)
+            .map_err(|error| self.internal(error.to_string(), entry, None))?;
+        self.usage.facts += entry_state.fact_count();
+        self.context_shapes.insert(root, shape.into());
+        self.roots.push(root);
+        let entry_point = ProgramPoint::new(entry_block, 0);
+        self.join_node(root, entry_point, entry_state)?;
+        self.check_limits(entry, entry_point)?;
+
+        self.drain_worklist()?;
+
+        // A reachable context with no exit, no pending suspension, and no
+        // generator completion can only run forever. That is a safe abort
+        // (D11): it neither fails a capability check nor claims the program
+        // always returns. Mark it before the root summaries are read.
+        let divergent: Vec<_> = self
+            .contexts
+            .iter()
+            .filter_map(|(id, data)| {
+                let silent = data.exits.is_empty()
+                    && data.suspensions.is_empty()
+                    && data.generator_completed.is_none();
+                if data.bad {
+                    return None;
+                }
+                let body = self.bodies.get(&data.key().body)?;
+                if data.may_abort && body.kind != crate::mir::BodyKind::Generator {
+                    return None;
+                }
+                let shape = self.context_shapes.get(&id)?;
+                let mut blocks = closed_loop_blocks(body, shape, &data.nodes);
+                if silent && blocks.is_empty() && !data.may_abort {
+                    blocks.insert(body.entry);
+                }
+                (!blocks.is_empty()).then_some((id, blocks))
+            })
+            .collect();
+        for (id, blocks) in divergent {
+            for block in blocks {
+                self.mark_may_abort(id, block);
+            }
+        }
+        self.drain_worklist()?;
+
+        let bad = self
+            .roots
+            .iter()
+            .filter_map(|root| self.contexts.get(*root))
+            .any(|context| context.bad);
+        let may_abort = self
+            .roots
+            .iter()
+            .filter_map(|root| self.contexts.get(*root))
+            .any(|context| context.may_abort);
+
+        // A deferred intrinsic is analyzed conservatively so that genuine
+        // capability failures elsewhere in the program remain observable. If
+        // no root is Bad the structured unsupported result is still reported;
+        // an unsupported feature never masks a real Bad root.
+        if !bad {
+            if let Some(unsupported) = self.deferred_intrinsic.take() {
+                return Err(AnalysisFailure::Unsupported(unsupported));
+            }
+        }
+
+        debug_assert_eq!(
+            self.usage.facts,
+            self.contexts.fact_count() + self.waiters.fact_count()
+        );
+        Ok(ProgramAnalysis {
+            contexts: self.contexts,
+            waiters: self.waiters,
+            roots: self.roots,
+            processed_items: self.processed_items,
+            bad,
+            may_abort,
+        })
+    }
+
+    /// Whether `holder` is an inline cell of a frame value whose root is itself
+    /// stored inside `target`. Such a frame is an internal holder of the region
+    /// being dropped, so its loans do not survive the drop.
+    fn holder_frame_is_in_subtree(shape: &ContextShape, holder: SlotId, target: SlotId) -> bool {
+        shape.frame_values().iter().any(|(frame, schema)| {
+            (*frame == holder || schema.child_slots.contains(&holder))
+                && shape.is_in_storage_subtree(*frame, target)
+        })
+    }
+
+    fn frame_child_lender_survives_drop(
+        shape: &ContextShape,
+        body: &TypedBody,
+        input: &AbstractState,
+        point: ProgramPoint,
+    ) -> bool {
+        let Some(operation) = body.operation_at(point) else {
+            return false;
+        };
+        let OperationKind::Drop { target, .. } = &operation.kind else {
+            return false;
+        };
+        let Some(place) = body.place(*target) else {
+            return false;
+        };
+        let Some(target_slot) = shape.slot_for_place(*target, place) else {
+            return false;
+        };
+        // A frame value or one of its inline cells is the cleanup subject itself;
+        // the ordinary frame release rules already cover it.
+        if shape.is_generator_frame_slot(target_slot)
+            || shape.frame_value_owner(target_slot).is_some()
+        {
+            return false;
+        }
+        let mut destroyed: BTreeSet<crate::ids::StorageRoleId> = BTreeSet::new();
+        for slot in std::iter::once(target_slot).chain(shape.field_descendants(target_slot)) {
+            destroyed.extend(shape.footprint(slot).iter().copied());
+        }
+        if destroyed.is_empty() {
+            return false;
+        }
+        let live: BTreeSet<crate::ids::LoanRoleId> = input
+            .iter()
+            .flat_map(|(_, base)| base.may().into_iter().flatten())
+            .filter_map(|fact| match fact {
+                MayFact::LiveLoan(loan) => Some(*loan),
+                _ => None,
+            })
+            .collect();
+        input.iter().any(|(_, base)| {
+            let Some(may) = base.may() else {
+                return false;
+            };
+            may.iter().any(|fact| match fact {
+                MayFact::NeedsAddress(loan, storage) if live.contains(loan) => {
+                    if !destroyed.contains(storage) {
+                        return false;
+                    }
+                    may.iter().any(|holder| match holder {
+                        MayFact::HeldBy(candidate, holder)
+                            if candidate == loan
+                                && shape.frame_value(*holder).is_none()
+                                && shape.frame_value_owner(*holder).is_some() =>
+                        {
+                            *holder != target_slot
+                                && !shape.is_in_storage_subtree(*holder, target_slot)
+                                && !Self::holder_frame_is_in_subtree(shape, *holder, target_slot)
+                        }
+                        _ => false,
+                    })
+                }
+                _ => false,
+            })
+        })
+    }
+
+    fn shape_for_body(
+        &mut self,
+        body: BodyId,
+        type_args: &[crate::ids::TypeId],
+    ) -> Result<ContextShape, AnalysisFailure> {
+        let canonical = canonicalize_type_args(type_args);
+        let key = (body, canonical.clone());
+        if let Some(shape) = self.shape_cache.get(&key) {
+            return Ok(shape.clone());
+        }
+        let prepared = self
+            .prepared
+            .get(body)
+            .cloned()
+            .ok_or_else(|| self.internal("body has no prepared shape", body, None))?;
+        let shape = prepared
+            .instantiate(&canonical, self.types, self.definitions)
+            .map_err(|error| prepare_failure(error, body))?;
+        let mut shape = shape;
+        shape.share_foreign_schema(self.field_schema.clone());
+        self.attach_frame_values(body, &mut shape);
+        self.shape_cache.insert(key, shape.clone());
+        Ok(shape)
+    }
+
+    /// Install frame-state observation positions and precise inline child
+    /// identities for every generator frame value in this body.
+    fn attach_frame_values(&self, body_id: BodyId, shape: &mut ContextShape) {
+        let Some(body) = self.bodies.get(&body_id) else {
+            return;
+        };
+        let direct_places: BTreeMap<crate::ids::LocalId, crate::ids::PlaceId> = body
+            .iter_places()
+            .filter(|(_, place)| place.projections.is_empty())
+            .map(|(place, path)| (path.base, place))
+            .collect();
+        let locals: Vec<(crate::ids::LocalId, crate::ids::TypeId)> = body
+            .iter_locals()
+            .map(|(local, declaration)| {
+                let ty = direct_places
+                    .get(&local)
+                    .and_then(|place| shape.place_value_type(*place))
+                    .unwrap_or(declaration.ty);
+                (local, ty)
+            })
+            .collect();
+        let mut candidates: Vec<(Option<crate::ids::LocalId>, SlotId, crate::ids::TypeId)> =
+            Vec::new();
+        for (local, ty) in locals {
+            let Some(slot) = shape.direct_local_slot(local) else {
+                continue;
+            };
+            candidates.push((Some(local), slot, ty));
+        }
+        for (slot, ty) in shape.field_value_types() {
+            candidates.push((None, *slot, *ty));
+        }
+        // Captures are positional children of the hidden environment. Their
+        // types come from the closure declaration, including in its caller.
+        let mut environments = Vec::new();
+        if let Some(env) = shape.env_parameter() {
+            environments.push((env, body_id));
+        }
+        for (_, slot, ty) in &candidates {
+            if let Some(crate::types::TypeKind::Closure { body, .. }) = self.types.get(*ty) {
+                environments.push((*slot, *body));
+            }
+        }
+        while let Some((env, closure)) = environments.pop() {
+            for (index, field) in shape.env_field_slots(env).iter().enumerate() {
+                let Some(ty) = self.definitions.closure_capture_type(closure, index as u32) else {
+                    continue;
+                };
+                candidates.push((None, *field, ty));
+                if let Some(crate::types::TypeKind::Closure { body, .. }) = self.types.get(ty) {
+                    environments.push((*field, *body));
+                }
+            }
+        }
+        for (local, slot, ty) in candidates {
+            if shape.frame_value(slot).is_some() {
+                continue;
+            }
+            let Some(generator) = self.generator_body_of_type(ty) else {
+                continue;
+            };
+            let Some(generator_body) = self.bodies.get(&generator) else {
+                continue;
+            };
+            let Some(prepared_generator) = self.prepared.get(generator) else {
+                continue;
+            };
+            let Some(internal) = prepared_generator.generator_internal_loan() else {
+                continue;
+            };
+            let (yields, completed) = generator_frame_states(generator_body);
+            let initial = FrameStateId::from_u32(0);
+            let mut states = vec![initial];
+            states.extend(yields.iter().copied());
+            states.push(completed);
+            states.sort_unstable();
+            states.dedup();
+            let labels = std::iter::once(ObservationLabel::Inactive)
+                .chain(states.iter().copied().map(ObservationLabel::FrameState))
+                .collect();
+            let (child_slots, child_storage) = callee_frame_role_sets(&prepared_generator.shape);
+            let schema = FrameValueSchema::new(
+                generator,
+                initial,
+                completed,
+                yields,
+                labels,
+                internal,
+                child_slots.into_iter().collect(),
+                child_storage.into_iter().collect(),
+            )
+            .with_self_borrowing(Self::generator_body_has_self_borrow(generator_body))
+            .with_yield_sequence(prepared_generator.shape.yield_sequence.as_deref());
+            shape.mark_generator_frame_slot(slot);
+            match local {
+                Some(local) => shape.add_frame_value(local, slot, schema),
+                None => shape.add_frame_value_slot(slot, schema),
+            }
+        }
+    }
+
+    fn generator_body_has_self_borrow(body: &TypedBody) -> bool {
+        body.iter_blocks().any(|(_, block)| {
+            block.operations.iter().any(|operation| {
+                let OperationKind::Borrow { source, .. } = operation.kind else {
+                    return false;
+                };
+                body.place(source).is_some_and(|place| {
+                    !matches!(
+                        place.projections.first(),
+                        Some(crate::mir::Projection::Dereference)
+                    )
+                })
+            })
+        })
+    }
+
+    fn generator_body_of_type(&self, ty: crate::ids::TypeId) -> Option<BodyId> {
+        match self.types.get(ty) {
+            Some(crate::types::TypeKind::GeneratorFrame { body, .. }) => Some(*body),
+            Some(crate::types::TypeKind::Nominal {
+                definition,
+                arguments,
+            }) if self
+                .definitions
+                .type_def(*definition)
+                .and_then(|definition| definition.builtin())
+                == Some(crate::types::definitions::BuiltinType::Box) =>
+            {
+                arguments
+                    .first()
+                    .and_then(|argument| self.generator_body_of_type(*argument))
+            }
+            _ => None,
+        }
+    }
+
+    fn implementation_for(
+        &mut self,
+        body: BodyId,
+        type_args: &[crate::ids::TypeId],
+        bindings: &BTreeMap<GenericParamId, crate::ids::TypeId>,
+    ) -> Result<ImplementationId, AnalysisFailure> {
+        let canonical = canonicalize_type_args(type_args);
+        let key = (body, canonical.clone());
+        if let Some(id) = self.implementation_ids.get(&key) {
+            self.implementation_bindings
+                .entry(*id)
+                .or_insert_with(|| bindings.clone());
+            return Ok(*id);
+        }
+        let id = self
+            .implementation_counter
+            .alloc()
+            .map_err(|error| self.internal(error.to_string(), body, None))?;
+        self.implementation_ids.insert(key, id);
+        self.implementations.insert(id, (body, canonical));
+        self.implementation_bindings.insert(id, bindings.clone());
+        Ok(id)
+    }
+
+    fn dispatch_type_args(
+        &self,
+        body: BodyId,
+        implementation: ImplementationId,
+        stored: &[crate::ids::TypeId],
+    ) -> Vec<crate::ids::TypeId> {
+        let Some(prepared) = self.prepared.get(body) else {
+            return stored.to_vec();
+        };
+        let Some(bindings) = self.implementation_bindings.get(&implementation) else {
+            return stored.to_vec();
+        };
+        let mut args: Vec<crate::ids::TypeId> = Vec::with_capacity(prepared.generic_params.len());
+        for parameter in &prepared.generic_params {
+            let Some(argument) = bindings.get(parameter).copied() else {
+                return stored.to_vec();
+            };
+            args.push(argument);
+        }
+        args
+    }
+
+    fn callable_plan_types_match(
+        &self,
+        callable_type: crate::ids::TypeId,
+        prepared: &crate::analysis::prepare::PreparedBodyShape,
+    ) -> bool {
+        let Some(crate::types::TypeKind::Function(signature_id)) = self.types.get(callable_type)
+        else {
+            return true;
+        };
+        let Some(signature) = self.types.callable(*signature_id) else {
+            return true;
+        };
+        if signature.parameters.len() != prepared.parameter_slots.len() {
+            return false;
+        }
+        // Unify the declared callable signature against the prepared body with
+        // a single substitution map. Parameters are contravariant and results
+        // are covariant, so an actual `never` result may satisfy any expected
+        // result and an expected `never` parameter accepts any argument. This
+        // also accepts nested generic results such as `fn(T) -> Result<T, E>`
+        // instead of comparing only the outer nominal constructor.
+        let mut bindings = BTreeMap::new();
+        for (parameter, slot) in signature
+            .parameters
+            .iter()
+            .zip(prepared.parameter_slots.iter().copied())
+        {
+            let Some(actual) = prepared.local_types.get(&slot).copied() else {
+                return false;
+            };
+            // The declared parameter is what callers supply; the callee's
+            // actual parameter must accept it.
+            if !crate::analysis::specialization::unify_subtype(
+                parameter.passing_type,
+                actual,
+                self.types,
+                &mut bindings,
+            ) {
+                return false;
+            }
+        }
+        let Some(result) = prepared.local_types.get(&prepared.return_slot).copied() else {
+            return false;
+        };
+        // The callee's actual result must satisfy the declared result.
+        crate::analysis::specialization::unify_subtype(
+            result,
+            signature.result,
+            self.types,
+            &mut bindings,
+        )
+    }
+
+    /// Whether every reachable base state still definitely owns a full value
+    /// at the callable slot. A vacant or moved callable is a resource error;
+    /// an owned but implementation-less slot remains genuinely unknown.
+    fn callable_slot_available(
+        &self,
+        shape: &ContextShape,
+        state: &AbstractState,
+        slot: SlotId,
+    ) -> bool {
+        let field = shape.is_field_slot(slot);
+        let mut reachable = false;
+        for (_, base) in state.iter() {
+            let Some(must) = base.must() else {
+                continue;
+            };
+            reachable = true;
+            if must.contains(&MustFact::vacant(slot))
+                || must.contains(&MustFact::field_vacant(slot))
+            {
+                return false;
+            }
+            let full = if field {
+                must.contains(&MustFact::field_full(slot))
+                    || must.contains(&MustFact::full(slot))
+                    || shape
+                        .field_base(slot)
+                        .is_some_and(|parent| must.contains(&MustFact::full(parent)))
+            } else {
+                must.contains(&MustFact::full(slot))
+            };
+            let owned = must.contains(&MustFact::owns(slot))
+                || must.contains(&MustFact::controls_package(slot))
+                || shape.field_base(slot).is_some_and(|base| {
+                    must.contains(&MustFact::owns(base))
+                        || must.contains(&MustFact::controls_package(base))
+                });
+            if !full || !owned {
+                return false;
+            }
+        }
+        reachable
+    }
+
+    fn implementations_on(
+        &self,
+        shape: &ContextShape,
+        state: &AbstractState,
+        slot: SlotId,
+    ) -> BTreeSet<ImplementationId> {
+        // A dynamic index selection keeps the aggregate family root as its
+        // callable slot, so expose the union of its members. A constant-index
+        // selection resolves to one prepared child and therefore exposes only
+        // that child's alternatives.
+        let family: BTreeSet<SlotId> = if shape.is_element_family_base(slot) {
+            std::iter::once(slot)
+                .chain(shape.field_descendants(slot))
+                .collect()
+        } else {
+            std::iter::once(slot).collect()
+        };
+        state
+            .iter()
+            .filter_map(|(_, base)| base.may())
+            .flat_map(|may| may.iter())
+            .filter_map(|fact| match fact {
+                MayFact::Implementation(candidate, implementation)
+                    if family.contains(candidate) =>
+                {
+                    Some(*implementation)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn body_of(&self, context: ContextId) -> Option<BodyId> {
+        self.contexts.get(context).map(|data| data.key().body)
+    }
+
+    fn process_visit(
+        &mut self,
+        context: ContextId,
+        point: ProgramPoint,
+    ) -> Result<(), AnalysisFailure> {
+        let Some(body_id) = self.body_of(context) else {
+            return Err(self.internal("work item names a missing context", None, Some(point)));
+        };
+        let Some(input) = self
+            .contexts
+            .get(context)
+            .and_then(|data| data.nodes.load(&point))
+        else {
+            return Err(self.internal("work item has no joined state", body_id, Some(point)));
+        };
+        self.fact_visits = self.fact_visits.saturating_add(input.fact_count());
+        self.limits
+            .check(
+                super::limits::LimitKind::FactVisits,
+                self.fact_visits,
+                Some(body_id),
+                Some(point),
+            )
+            .map_err(AnalysisFailure::Incomplete)?;
+        let Some(shape) = self.context_shapes.get(&context).cloned() else {
+            return Err(self.internal("context has no prepared shape", body_id, Some(point)));
+        };
+        let Some(body) = self.bodies.get(&body_id) else {
+            return Err(self.internal(
+                "body is missing from the program map",
+                body_id,
+                Some(point),
+            ));
+        };
+        let Some(block) = body.block(point.block) else {
+            return Err(self.internal("program point names a missing block", body_id, Some(point)));
+        };
+        let count = u32::try_from(block.operations.len()).map_err(|_| {
+            self.internal("block operation count exceeds u32", body_id, Some(point))
+        })?;
+        if point.operation > count {
+            return Err(self.internal(
+                "program point is past the terminator",
+                body_id,
+                Some(point),
+            ));
+        }
+        if point.operation == count {
+            self.process_terminator(context, body_id, point, input, &shape)?;
+        } else {
+            self.process_operation(context, body_id, point, input, &shape)?;
+        }
+        self.check_limits(body_id, point)
+    }
+
+    fn process_operation(
+        &mut self,
+        context: ContextId,
+        body_id: BodyId,
+        point: ProgramPoint,
+        input: AbstractState,
+        shape: &ContextShape,
+    ) -> Result<(), AnalysisFailure> {
+        let input = if self.prepared.destructors.is_empty() {
+            input
+        } else {
+            let owner = &self.bodies[&body_id];
+            let op = &owner.operation_at(point).expect("verified operation").kind;
+            if let Some(reason) = input.iter().find_map(|(_, base)|
+                super::transfer::destructor_access_failure(shape, owner, op, base)) {
+                self.mark_bad_at(context, point, reason);
+                return Ok(());
+            }
+            let state = self.apply_destructors(context, body_id, point, shape, input)?;
+            if state.is_unreachable() { return Ok(()); }
+            state
+        };
+        let closure_body = {
+            let body = self.bodies.get(&body_id).ok_or_else(|| {
+                self.internal("body is missing from the program map", body_id, Some(point))
+            })?;
+            body.operation_at(point)
+                .and_then(|operation| match &operation.kind {
+                    OperationKind::Construct {
+                        kind: AggregateKind::ClosureEnvironment { body },
+                        ..
+                    } => Some(*body),
+                    _ => None,
+                })
+        };
+        let implementation = match closure_body {
+            Some(closure_body) => {
+                let type_args = self
+                    .contexts
+                    .get(context)
+                    .map(|data| data.key().type_arguments.clone())
+                    .unwrap_or_default();
+                let generic_params = self
+                    .prepared
+                    .get(body_id)
+                    .map(|prepared| prepared.generic_params.clone())
+                    .unwrap_or_default();
+                let bindings: BTreeMap<GenericParamId, crate::ids::TypeId> = generic_params
+                    .into_iter()
+                    .zip(type_args.iter().copied())
+                    .collect();
+                Some(self.implementation_for(closure_body, &type_args, &bindings)?)
+            }
+            None => None,
+        };
+        let (step, feature, reason, foreign_frame_lender) = {
+            let body = self.bodies.get(&body_id).ok_or_else(|| {
+                self.internal("body is missing from the program map", body_id, Some(point))
+            })?;
+            let Some(operation) = body.operation_at(point) else {
+                return Err(self.internal(
+                    "operation point has no operation",
+                    body_id,
+                    Some(point),
+                ));
+            };
+            if let OperationKind::Copy { source, .. } = operation.kind {
+                let noncopyable = input.iter().any(|(_, state)| {
+                    let BaseState::Reachable { may, must } = state else {
+                        return false;
+                    };
+                    let Some((slot, _)) =
+                        super::transfer::place_slot(shape, body, may, must, source)
+                    else {
+                        return false;
+                    };
+                    let copied = super::transfer::subtree_slots(shape, slot);
+                    may.iter().any(|fact| match fact {
+                        MayFact::Implementation(slot, id) if copied.contains(slot) => {
+                            self.implementations.get(id).is_some_and(|(body, _)| {
+                                self.definitions.closure_copyable(*body) == Some(false)
+                            })
+                        }
+                        _ => false,
+                    })
+                });
+                if noncopyable {
+                    self.mark_bad_at(
+                        context,
+                        point,
+                        "move required for a noncopyable closure environment",
+                    );
+                    return Ok(());
+                }
+            }
+            (
+                transfer_operation_with_implementation(shape, body, point, &input, implementation),
+                unsupported_operation_feature(&operation.kind),
+                match operation.kind {
+                    OperationKind::Move { .. } => {
+                        "move requires an initialized value with no conflicting borrow"
+                    }
+                    OperationKind::Copy { .. } => "copy requires a readable value",
+                    OperationKind::Borrow { .. } => {
+                        "borrow conflicts with the current access permissions"
+                    }
+                    OperationKind::Drop { .. } | OperationKind::Cleanup { .. } => {
+                        "cannot destroy a value while its storage is required"
+                    }
+                    OperationKind::Store { .. } => {
+                        "assignment requires a writable destination and an available value"
+                    }
+                    _ => {
+                        "operation requires an available value with the required access permissions"
+                    }
+                }
+                .to_owned(),
+                body,
+            )
+        };
+
+        if Self::frame_child_lender_survives_drop(shape, foreign_frame_lender, &input, point) {
+            self.mark_bad_at(
+                context,
+                point,
+                "drop would destroy storage still borrowed by a suspended frame",
+            );
+            return Ok(());
+        }
+        let (step, feature, reason) = (step, feature, reason);
+        if step.bad {
+            let reason = step.reason.unwrap_or_else(|| reason.into());
+            self.mark_bad_at(context, point, reason);
+            if step.may_abort {
+                self.mark_may_abort(context, point.block);
+            }
+            return Ok(());
+        }
+        if step.may_abort {
+            self.mark_may_abort(context, point.block);
+        }
+
+        match step.successor {
+            Some(successor) => {
+                if !self.prepared.destructors.is_empty() {
+                    self.check_constructed_receiver(body_id, point, shape, &successor)?;
+                }
+                let Some(next_operation) = point.operation.checked_add(1) else {
+                    return Err(self.internal("operation point overflows", body_id, Some(point)));
+                };
+                self.join_node(
+                    context,
+                    ProgramPoint::new(point.block, next_operation),
+                    successor,
+                )
+            }
+            None if step.may_abort => Ok(()),
+            None => Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                body_id, point, feature,
+            ))),
+        }
+    }
+
+    fn process_terminator(
+        &mut self,
+        context: ContextId,
+        body_id: BodyId,
+        point: ProgramPoint,
+        input: AbstractState,
+        shape: &ContextShape,
+    ) -> Result<(), AnalysisFailure> {
+        let terminator = {
+            let body = self.bodies.get(&body_id).ok_or_else(|| {
+                self.internal("body is missing from the program map", body_id, Some(point))
+            })?;
+            body.terminator_at(point).cloned().ok_or_else(|| {
+                self.internal("terminator point has no terminator", body_id, Some(point))
+            })?
+        };
+
+        if matches!(terminator.kind, TerminatorKind::Call { .. }) {
+            return self.process_call(context, body_id, point, input, &terminator.kind);
+        }
+
+        let edges = {
+            let body = self.bodies.get(&body_id).ok_or_else(|| {
+                self.internal("body is missing from the program map", body_id, Some(point))
+            })?;
+            transfer_terminator(shape, body, point, &input)
+        };
+
+        if let Some(unsupported) = &edges.unsupported {
+            return Err(AnalysisFailure::Unsupported(unsupported.clone()));
+        }
+        if edges.bad {
+            self.mark_bad_at(
+                context,
+                point,
+                edges
+                    .reason
+                    .unwrap_or("control flow requires an available value"),
+            );
+            if edges.may_abort {
+                self.mark_may_abort(context, point.block);
+            }
+            return Ok(());
+        }
+        if edges.may_abort {
+            self.mark_may_abort(context, point.block);
+        }
+
+        for (state, suspension) in edges.suspensions {
+            self.add_suspension(context, state, suspension)?;
+        }
+        if let Some(completed) = edges.generator_completed {
+            self.add_generator_completion(context, completed)?;
+        }
+        if matches!(terminator.kind, TerminatorKind::Return) {
+            for (label, state) in edges.exits {
+                self.add_exit(context, label, state)?;
+            }
+        }
+
+        for (target, state) in edges.edges {
+            self.join_node(context, ProgramPoint::new(target, 0), state)?;
+        }
+        Ok(())
+    }
+
+    fn process_call(
+        &mut self,
+        context: ContextId,
+        caller_body: BodyId,
+        point: ProgramPoint,
+        input: AbstractState,
+        terminator: &TerminatorKind,
+    ) -> Result<(), AnalysisFailure> {
+        let TerminatorKind::Call {
+            site,
+            target,
+            arguments,
+            destination,
+            continuation,
+            type_arguments,
+        } = terminator
+        else {
+            return Err(self.internal(
+                "call point is not a call terminator",
+                caller_body,
+                Some(point),
+            ));
+        };
+        if let CallTarget::Intrinsic(intrinsic) = target {
+            return self.process_intrinsic(
+                context,
+                caller_body,
+                point,
+                input,
+                *intrinsic,
+                arguments,
+                *destination,
+                *continuation,
+            );
+        }
+        if let CallTarget::GeneratorConstructor(generator) = target {
+            return self.process_generator_constructor(
+                context,
+                caller_body,
+                point,
+                input,
+                arguments,
+                *destination,
+                *continuation,
+                *generator,
+                type_arguments,
+            );
+        }
+        if let CallTarget::GeneratorResume { frame } = target {
+            return self.process_generator_resume(
+                context,
+                caller_body,
+                point,
+                input,
+                *frame,
+                *destination,
+                *continuation,
+            );
+        }
+        let task_argument = if matches!(target, CallTarget::Spawn | CallTarget::Join) {
+            let local = arguments.first().and_then(|a| a.operand.as_local());
+            let place = self.bodies[&caller_body]
+                .iter_places()
+                .find(|(_, p)| p.is_direct() && Some(p.base) == local)
+                .map(|(id, _)| id);
+            Some(place.ok_or_else(|| {
+                self.internal("task operand has no place", caller_body, Some(point))
+            })?)
+        } else {
+            None
+        };
+        #[derive(Copy, Clone)]
+        enum DispatchKind {
+            Direct,
+            Callable(crate::ids::PlaceId),
+        }
+
+        struct CallPlan {
+            body: BodyId,
+            canonical_args: Vec<crate::ids::TypeId>,
+            implementation: Option<ImplementationId>,
+        }
+
+        let callable_target = task_argument.map(CallTarget::Callable);
+        let (kind, plans) = match callable_target.as_ref().unwrap_or(target) {
+            CallTarget::Direct(callee_body) => (
+                DispatchKind::Direct,
+                vec![CallPlan {
+                    body: *callee_body,
+                    canonical_args: canonicalize_type_args(type_arguments),
+                    implementation: None,
+                }],
+            ),
+            CallTarget::Callable(callable_place) => {
+                let Some(caller) = self.bodies.get(&caller_body) else {
+                    return Err(self.internal("caller body is missing", caller_body, Some(point)));
+                };
+                let Some(caller_shape) = self.context_shapes.get(&context) else {
+                    return Err(self.internal(
+                        "caller context has no prepared shape",
+                        caller_body,
+                        Some(point),
+                    ));
+                };
+                let Some(callable_slot) = caller
+                    .place(*callable_place)
+                    .and_then(|place| caller_shape.slot_for_place(*callable_place, place))
+                else {
+                    self.mark_bad_at(context, point, "callable place has no prepared slot");
+                    return Ok(());
+                };
+                let implementations = self.implementations_on(caller_shape, &input, callable_slot);
+                if !self.callable_slot_available(caller_shape, &input, callable_slot) {
+                    self.mark_bad_at(context, point, "callable value is vacant or not owned");
+                    return Ok(());
+                }
+                if implementations.is_empty() {
+                    // No implementation fact means the callable value is
+                    // genuinely unknown; this stays a structured unsupported
+                    // feature rather than a capability failure.
+                    return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                        caller_body,
+                        point,
+                        UnsupportedFeature::UnknownCallable,
+                    )));
+                }
+                let mut plans = Vec::with_capacity(implementations.len());
+                for implementation in implementations {
+                    let Some((body, type_args)) =
+                        self.implementations.get(&implementation).cloned()
+                    else {
+                        return Err(self.internal(
+                            "callable implementation is not in the table",
+                            caller_body,
+                            Some(point),
+                        ));
+                    };
+                    let Some(prepared) = self.prepared.get(body) else {
+                        return Err(self.internal(
+                            "callable body has no prepared shape",
+                            caller_body,
+                            Some(point),
+                        ));
+                    };
+                    if task_argument.is_none()
+                        && self.definitions.closure_mutates_environment(body) == Some(true)
+                        && caller
+                            .place(*callable_place)
+                            .and_then(|place| caller.local(place.base))
+                            .is_some_and(|decl| {
+                                matches!(
+                                    decl.role,
+                                    crate::mir::LocalRole::Binding
+                                        | crate::mir::LocalRole::Parameter
+                                ) && !decl.binding_mutability.is_mutable()
+                                    && !matches!(
+                                        self.types.get(decl.ty),
+                                        Some(crate::types::TypeKind::Reference {
+                                            mode: crate::types::RefMode::Exclusive,
+                                            ..
+                                        })
+                                    )
+                            })
+                    {
+                        self.mark_bad_at(
+                            context,
+                            point,
+                            "cannot call a mutating closure through an immutable binding",
+                        );
+                        return Ok(());
+                    }
+                    // Incompatible alternatives are rejected structurally: a
+                    // family may be heterogeneous in captures, but every member
+                    // must still fit the call's argument and generic shape.
+                    if arguments.len() != prepared.parameter_slots.len() + 1 {
+                        return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                            caller_body,
+                            point,
+                            UnsupportedFeature::Callable,
+                        )));
+                    }
+                    let expected = prepared.generic_params.len();
+                    let mut dispatch = self.dispatch_type_args(body, implementation, &type_args);
+                    if dispatch.len() != expected {
+                        dispatch = type_args;
+                    }
+                    if dispatch.len() != expected {
+                        return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                            caller_body,
+                            point,
+                            UnsupportedFeature::Callable,
+                        )));
+                    }
+                    if let Some(callable_type) = caller_shape.place_value_type(*callable_place) {
+                        if !self.callable_plan_types_match(callable_type, prepared) {
+                            return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                                caller_body,
+                                point,
+                                UnsupportedFeature::Callable,
+                            )));
+                        }
+                    }
+                    plans.push(CallPlan {
+                        body,
+                        canonical_args: canonicalize_type_args(&dispatch),
+                        implementation: Some(implementation),
+                    });
+                }
+                (DispatchKind::Callable(*callable_place), plans)
+            }
+            _ => {
+                return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                    caller_body,
+                    point,
+                    UnsupportedFeature::Call,
+                )))
+            }
+        };
+
+        // Dispatch every alternative through the same caller state. Each plan
+        // interns its own callee context keyed by its implementation binding and
+        // registers its own waiter, so exits are analyzed separately and joined
+        // back onto the caller continuation.
+        for plan in plans {
+            let instantiated = self.shape_for_body(plan.body, &plan.canonical_args)?;
+            let mut prepared = self.prepared.get(plan.body).cloned().ok_or_else(|| {
+                self.internal(
+                    "callee body has no prepared shape",
+                    caller_body,
+                    Some(point),
+                )
+            })?;
+            prepared.shape = instantiated;
+            let call = {
+                let Some(caller) = self.bodies.get(&caller_body) else {
+                    return Err(self.internal("caller body is missing", caller_body, Some(point)));
+                };
+                let callee_shape = &prepared;
+                let Some(caller_shape) = self.context_shapes.get(&context) else {
+                    return Err(self.internal(
+                        "caller context has no prepared shape",
+                        caller_body,
+                        Some(point),
+                    ));
+                };
+                match kind {
+                    DispatchKind::Callable(place) if task_argument.is_some() => {
+                        let slot = caller_shape
+                            .slot_for_place(place, &caller.places[place])
+                            .unwrap();
+                        super::boundary::enter_environment_call(
+                            &input,
+                            caller_shape,
+                            callee_shape,
+                            caller,
+                            point,
+                            slot,
+                            None,
+                            &[],
+                            &plan.canonical_args,
+                        )
+                        .map(|(entry, suspended, mapping, slot)| {
+                            ((entry, suspended, mapping), Some(slot))
+                        })
+                    }
+                    DispatchKind::Callable(callable_place) => enter_callable_call_with_suspended(
+                        &input,
+                        caller_shape,
+                        callee_shape,
+                        caller,
+                        point,
+                        callable_place,
+                        arguments,
+                        &plan.canonical_args,
+                    )
+                    .map(|(entry, suspended, mapping, slot)| {
+                        ((entry, suspended, mapping), Some(slot))
+                    }),
+                    DispatchKind::Direct => enter_call_with_suspended(
+                        &input,
+                        caller_shape,
+                        callee_shape,
+                        caller,
+                        point,
+                        arguments,
+                        &plan.canonical_args,
+                    )
+                    .map(|(entry, suspended, mapping)| ((entry, suspended, mapping), None)),
+                }
+            };
+
+            let ((callee_entry, suspended_caller, mapping), callable_slot) = match call {
+                Ok(call) => call,
+                Err(error) => {
+                    self.mark_bad_at(context, point, error.to_string());
+                    return Ok(());
+                }
+            };
+            let callee_shape = &prepared.shape;
+            let env_pair = callable_slot.zip(callee_shape.env_parameter());
+            let observations = super::boundary::frame_observation_pairs(
+                &self.context_shapes[&context],
+                callee_shape,
+                mapping.parameter_pairs.iter().copied().chain(env_pair),
+            );
+            let callee_entry = translate_partitions(
+                &callee_entry,
+                &callee_shape.entry_partition_key(),
+                &observations,
+            );
+            // The caller's frame-state (and other carrier) partitions are
+            // preserved until the callee returns. Collapsing them here would
+            // erase the suspended generator state before the continuation's
+            // movement and exit decisions. The return edge re-keys each callee
+            // exit component onto every saved caller partition instead.
+            let mut key =
+                ContextKey::new(plan.body, plan.canonical_args.clone(), callee_entry.clone());
+            key.shared_slices.clone_from(&mapping.shared_slices);
+            if let Some(implementation) = plan.implementation {
+                key = key.with_implementations(vec![implementation]);
+            }
+            let (callee_context, is_new) = self
+                .contexts
+                .intern(key)
+                .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
+            if !self.context_shapes.contains_key(&callee_context) {
+                let mut shape = self.shape_for_body(plan.body, &plan.canonical_args)?;
+                shape.shared_slices.clone_from(&mapping.shared_slices);
+                for (loan, mode) in &mapping.shared_loan_modes {
+                    shape.record_loan_mode(*loan, *mode);
+                }
+                self.context_shapes.insert(callee_context, shape.into());
+            }
+
+            let waiter = Waiter {
+                caller: context,
+                call_site: *site,
+                call_point: point,
+                callee: callee_context,
+                continuation: *continuation,
+                destination: *destination,
+                mapping,
+                suspended_caller,
+            };
+            let previous_waiter = self
+                .waiters
+                .id_for(&waiter)
+                .and_then(|id| self.waiters.get(id));
+            let previous_size = previous_waiter.map(|w| StateUsage::size(&w.suspended_caller));
+            let grew = match self.waiters.id_for(&waiter) {
+                Some(id) => self
+                    .waiters
+                    .get(id)
+                    .map(|existing| !waiter.suspended_caller.leq(&existing.suspended_caller))
+                    .unwrap_or(true),
+                None => true,
+            };
+            let (waiter_id, created) = self
+                .waiters
+                .insert_dedup(waiter)
+                .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
+            self.usage.replace(
+                previous_size,
+                &self.waiters.get(waiter_id).unwrap().suspended_caller,
+            );
+            if let Some(callable_slot) = callable_slot {
+                self.waiter_callables.insert(waiter_id, callable_slot);
+            }
+            if let Some(data) = self.contexts.get_mut(callee_context) {
+                data.waiters.insert(waiter_id);
+            }
+
+            if is_new {
+                self.usage.facts += callee_entry.fact_count();
+                let entry_block = self
+                    .bodies
+                    .get(&plan.body)
+                    .map(|body| body.entry)
+                    .ok_or_else(|| {
+                        self.internal("callee body is missing", caller_body, Some(point))
+                    })?;
+                self.join_node(
+                    callee_context,
+                    ProgramPoint::new(entry_block, 0),
+                    callee_entry,
+                )?;
+            }
+
+            let should_apply = created
+                || grew
+                || self
+                    .contexts
+                    .get(callee_context)
+                    .map(|data| data.bad || data.may_abort || !data.exits.is_empty())
+                    .unwrap_or(true);
+            if should_apply {
+                self.enqueue(WorkItem::ApplyExit { waiter: waiter_id });
+            }
+        }
+        if matches!(target, CallTarget::Spawn) {
+            let shape = &self.context_shapes[&context];
+            let body = &self.bodies[&caller_body];
+            match super::transfer::park_worker(
+                shape,
+                body,
+                &input,
+                point,
+                task_argument.unwrap(),
+                *destination,
+            ) {
+                Some(next) => self.join_node(context, ProgramPoint::new(*continuation, 0), next)?,
+                None => self.mark_bad_at(context, point, "cannot transfer this worker to a task"),
+            }
+            self.mark_may_abort(context, point.block);
+        }
+        self.check_limits(caller_body, point)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_generator_constructor(
+        &mut self,
+        context: ContextId,
+        caller_body: BodyId,
+        point: ProgramPoint,
+        input: AbstractState,
+        arguments: &[crate::mir::CallArgument],
+        destination: crate::ids::PlaceId,
+        continuation: BlockId,
+        generator: BodyId,
+        type_arguments: &[crate::ids::TypeId],
+    ) -> Result<(), AnalysisFailure> {
+        let Some(caller_shape) = self.context_shapes.get(&context).cloned() else {
+            return Err(self.internal(
+                "caller context has no prepared shape",
+                caller_body,
+                Some(point),
+            ));
+        };
+        let Some(callee) = self.prepared.get(generator).cloned() else {
+            return Err(self.internal(
+                "generator constructor has no prepared shape",
+                generator,
+                Some(point),
+            ));
+        };
+        let Some(internal) = callee.generator_internal_loan() else {
+            return Err(self.internal(
+                "generator body has no reserved internal loan",
+                generator,
+                Some(point),
+            ));
+        };
+        let Some(frame_schema) = callee.shape.generator_frame_schema().cloned() else {
+            return Err(self.internal(
+                "generator body has no prepared frame schema",
+                generator,
+                Some(point),
+            ));
+        };
+        let Some(body) = self.bodies.get(&caller_body) else {
+            return Err(self.internal("caller body is missing", caller_body, Some(point)));
+        };
+        let Some(destination_slot) = slot_for_place(&caller_shape, body, destination) else {
+            self.mark_bad_at(
+                context,
+                point,
+                "generator constructor destination has no slot",
+            );
+            return Ok(());
+        };
+        self.generator_sites
+            .entry(generator)
+            .or_default()
+            .insert(GeneratorSite::Constructor { context, point });
+
+        let (callee_entry, caller_suspended, _mapping) = match enter_call_with_suspended(
+            &input,
+            &caller_shape,
+            &callee,
+            body,
+            point,
+            arguments,
+            type_arguments,
+        ) {
+            Ok(call) => call,
+            Err(error) => {
+                self.mark_bad_at(
+                    context,
+                    point,
+                    format!("generator constructor boundary rejected its arguments: {error}"),
+                );
+                return Ok(());
+            }
+        };
+        let canonical_args = canonicalize_type_args(type_arguments);
+        let generator_shape = self.shape_for_body(generator, &canonical_args)?;
+        let callee_context = {
+            let key = ContextKey::new(generator, canonical_args, callee_entry.clone());
+            let (callee_context, created) = self
+                .contexts
+                .intern(key)
+                .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
+            self.context_shapes
+                .entry(callee_context)
+                .or_insert_with(|| generator_shape.clone().into());
+            let is_new_context = self
+                .generator_contexts
+                .entry(generator)
+                .or_default()
+                .insert(callee_context);
+            if created {
+                self.usage.facts += callee_entry.fact_count();
+            }
+            if created || is_new_context {
+                let entry_block = self
+                    .bodies
+                    .get(&generator)
+                    .map(|body| body.entry)
+                    .ok_or_else(|| {
+                        self.internal("generator body is missing", generator, Some(point))
+                    })?;
+                self.join_node(
+                    callee_context,
+                    ProgramPoint::new(entry_block, 0),
+                    callee_entry,
+                )?;
+                self.refresh_generator_sites(callee_context);
+            }
+            callee_context
+        };
+
+        let callee_data = self.contexts.get(callee_context).cloned().ok_or_else(|| {
+            self.internal(
+                "generator constructor lost its body context",
+                caller_body,
+                Some(point),
+            )
+        })?;
+        if callee_data.bad {
+            self.record_bad_at(context, point, None);
+            return Ok(());
+        }
+        let caller_frame = caller_shape.frame_value(destination_slot).cloned();
+        let (mut local_slots, local_storage) = callee_frame_role_sets(&generator_shape);
+        local_slots.extend(frame_schema.locals.values().copied());
+        let mut frame_may = BTreeSet::new();
+        frame_may.insert(MayFact::live_loan(internal));
+        frame_may.insert(MayFact::held_by(internal, destination_slot));
+        // The constructor executes no body operations. Only the parameter
+        // locals transferred by the call boundary are present, so no
+        // suspension-derived internal loan is installed yet.
+        let entry_may = frame_state_may(
+            &callee_data.key().entry,
+            &generator_shape,
+            None,
+            internal,
+            &local_slots,
+            &local_storage,
+            caller_frame.as_ref(),
+        );
+        frame_may.extend(entry_may);
+        let entry_must = frame_state_must(&callee_data.key().entry, &local_slots, &local_storage);
+        let child_slots: BTreeSet<SlotId> = caller_frame
+            .as_ref()
+            .map(|frame| frame.child_slots.iter().copied().collect())
+            .unwrap_or_default();
+        let child_storage: BTreeSet<crate::ids::StorageRoleId> = caller_frame
+            .as_ref()
+            .map(|frame| frame.child_storage.iter().copied().collect())
+            .unwrap_or_default();
+        let mut output = AbstractState::new();
+        for (key, base) in caller_suspended.iter() {
+            let BaseState::Reachable { may, must } = base else {
+                output.insert(key.clone(), base.clone());
+                continue;
+            };
+            let mut may = may.clone();
+            let mut must = must.clone();
+            may.extend(frame_may.iter().copied());
+            strip_frame_must(destination_slot, &child_slots, &child_storage, &mut must);
+            must.extend(entry_must.iter().copied());
+            must.remove(&MustFact::vacant(destination_slot));
+            must.remove(&MustFact::frame_completed(destination_slot));
+            must.insert(MustFact::full(destination_slot));
+            must.insert(MustFact::owns(destination_slot));
+            must.insert(MustFact::can_read(destination_slot));
+            must.insert(MustFact::can_write(destination_slot));
+            let key = caller_shape.canonical_partition_key(key);
+            let key = install_frame_state(
+                &caller_shape,
+                destination_slot,
+                key,
+                caller_frame.as_ref().map(|frame| frame.initial),
+            );
+            output.insert(key, BaseState::reachable(may, must));
+        }
+        self.join_node(context, ProgramPoint::new(continuation, 0), output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_generator_resume(
+        &mut self,
+        context: ContextId,
+        caller_body: BodyId,
+        point: ProgramPoint,
+        input: AbstractState,
+        frame: crate::ids::PlaceId,
+        destination: crate::ids::PlaceId,
+        continuation: BlockId,
+    ) -> Result<(), AnalysisFailure> {
+        let Some(caller_shape) = self.context_shapes.get(&context).cloned() else {
+            return Err(self.internal(
+                "caller context has no prepared shape",
+                caller_body,
+                Some(point),
+            ));
+        };
+        let Some(body) = self.bodies.get(&caller_body) else {
+            return Err(self.internal("caller body is missing", caller_body, Some(point)));
+        };
+        let Some(generator) = caller_shape.resume_generator(point) else {
+            return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                caller_body,
+                point,
+                UnsupportedFeature::Call,
+            )));
+        };
+        let Some(internal) = self.prepared.generator_internal_loan(generator) else {
+            return Err(self.internal(
+                "resumed generator has no reserved internal loan",
+                generator,
+                Some(point),
+            ));
+        };
+        let Some(yielded) = caller_shape.resume_loan(point) else {
+            return Err(self.internal(
+                "resume site has no reserved yielded loan",
+                caller_body,
+                Some(point),
+            ));
+        };
+        let Some(destination_slot) = slot_for_place(&caller_shape, body, destination) else {
+            self.mark_bad_at(context, point, "generator resume destination has no slot");
+            return Ok(());
+        };
+        let Some(base_slot) = slot_for_place(&caller_shape, body, frame) else {
+            self.mark_bad_at(context, point, "generator resume frame has no slot");
+            return Ok(());
+        };
+        // A boxed frame is resumed through the dereferenced payload place.
+        // The place resolves to a prepared generator-frame child slot rather
+        // than a local whose type is directly `GeneratorFrame`.
+        let direct_frame = place_is_generator_frame(self.types, body, frame)
+            || caller_shape.is_generator_frame_slot(base_slot);
+        let option_variants = body
+            .place(destination)
+            .and_then(|place| body.local_type(place.base))
+            .and_then(|ty| option_variants_for_type(self.types, self.definitions, *ty));
+        let option_position = caller_shape.variant_position_for_slot(destination_slot);
+        self.generator_sites
+            .entry(generator)
+            .or_default()
+            .insert(GeneratorSite::Resume { context, point });
+
+        // Resolve the unique frame target for every partition before mutating
+        // any state. An ambiguous target is a structured unsupported feature.
+        let mut resolutions: BTreeMap<PartitionKey, (SlotId, Option<SlotId>)> = BTreeMap::new();
+        for (key, base) in input.iter() {
+            let BaseState::Reachable { may, .. } = base else {
+                continue;
+            };
+            let targets = reference_targets(may, base_slot);
+            let resolution = match targets.len() {
+                1 => {
+                    let target = targets.into_iter().next().unwrap_or(base_slot);
+                    (target, Some(base_slot))
+                }
+                0 if direct_frame => (base_slot, None),
+                _ => {
+                    return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
+                        caller_body,
+                        point,
+                        UnsupportedFeature::Call,
+                    )))
+                }
+            };
+            resolutions.insert(key.clone(), resolution);
+        }
+
+        // The generator body is tabulated once per reached constructor entry.
+        // Every resume observes the joined frame exits of those contexts; a
+        // late suspension or completion refreshes this call point through the
+        // registered generator site below.
+        let body_contexts: Vec<ContextId> = self
+            .generator_contexts
+            .get(&generator)
+            .map(|contexts| contexts.iter().copied().collect())
+            .unwrap_or_default();
+        // A generic generator body has one context per type-argument vector.
+        // A resume site may only observe the instantiation named by its frame
+        // type; aggregating every instantiation would let one yield's loans
+        // and capabilities leak into another.
+        let resume_type_arguments = caller_shape
+            .resume_roles(point)
+            .map(|roles| roles.type_arguments.clone())
+            .unwrap_or_default();
+        let mut suspensions: Vec<(FrameStateId, FrameSuspension)> = Vec::new();
+        let mut completion: Option<AbstractState> = None;
+        let mut generator_bad = false;
+        let mut abort_blocks = BTreeSet::new();
+        let mut generator_shape: Option<ContextShape> = None;
+        for body_context in body_contexts {
+            let Some(data) = self.contexts.get(body_context) else {
+                continue;
+            };
+            if data.key().type_arguments != resume_type_arguments {
+                continue;
+            }
+            generator_bad |= data.bad;
+            abort_blocks.extend(&data.abort_blocks);
+            if generator_shape.is_none() {
+                generator_shape = self
+                    .context_shapes
+                    .get(&body_context)
+                    .map(|shape| (**shape).clone());
+            }
+            for (state, suspension) in &data.suspensions {
+                suspensions.push((*state, suspension.clone()));
+            }
+            if let Some(completed) = data.generator_completed.as_ref() {
+                completion = Some(match completion.take() {
+                    Some(existing) => existing.join(completed),
+                    None => completed.clone(),
+                });
+            }
+        }
+        if generator_bad {
+            self.record_bad_at(context, point, None);
+            return Ok(());
+        }
+        let Some(generator_shape) = generator_shape else {
+            // No constructor context has been reached yet. The registered site
+            // is refreshed as soon as one appears; do not fabricate exits.
+            return Ok(());
+        };
+        // Different constructor contexts can reach the same frame state with
+        // different entry capabilities. Join their suspension states instead
+        // of letting the last context overwrite the earlier one. The static
+        // yield site should agree; a disagreement is not a representable
+        // suspension and is rejected conservatively.
+        let mut suspensions_by_state: BTreeMap<FrameStateId, FrameSuspension> = BTreeMap::new();
+        let mut suspension_conflict = false;
+        for (state, suspension) in suspensions {
+            match suspensions_by_state.get_mut(&state) {
+                Some(previous) => {
+                    previous.state = previous.state.join(&suspension.state);
+                    previous.yielded_slot = match (previous.yielded_slot, suspension.yielded_slot) {
+                        (Some(left), Some(right)) if left == right => Some(left),
+                        (None, None) => None,
+                        _ => {
+                            suspension_conflict = true;
+                            None
+                        }
+                    };
+                }
+                None => {
+                    suspensions_by_state.insert(state, suspension);
+                }
+            }
+        }
+        if suspension_conflict {
+            self.mark_bad_at(
+                context,
+                point,
+                "the generator suspensions disagree on the yielded value",
+            );
+            return Ok(());
+        }
+        let generator_body = self.bodies.get(&generator);
+
+        let mut output = AbstractState::new();
+        for (key, base) in input.iter() {
+            let BaseState::Reachable { may, must } = base else {
+                output.insert(key.clone(), base.clone());
+                continue;
+            };
+            let Some((frame_slot, receiver)) = resolutions.get(key).copied() else {
+                continue;
+            };
+            let frame_schema = caller_shape
+                .frame_value(frame_slot)
+                .or_else(|| caller_shape.frame_value_owner(frame_slot))
+                .cloned();
+            // Body-local roles come from the prepared generator frame, not
+            // from the caller shape's merged foreign field schema. A foreign
+            // slot with the same identity is not a frame child and must not
+            // turn an external lender into a frame self-borrow.
+            let (local_slots, local_storage): (
+                BTreeSet<SlotId>,
+                BTreeSet<crate::ids::StorageRoleId>,
+            ) = match frame_schema.as_ref() {
+                Some(schema) => (
+                    schema.child_slots.iter().copied().collect(),
+                    schema.child_storage.iter().copied().collect(),
+                ),
+                None => callee_frame_role_sets(&generator_shape),
+            };
+            let frame_storage = caller_shape.frame_storage_roles(frame_slot).to_vec();
+            let frame_child_storage: Vec<crate::ids::StorageRoleId> = frame_schema
+                .as_ref()
+                .map(|schema| schema.child_storage.clone())
+                .unwrap_or_default();
+            let frame_child_slots: BTreeSet<SlotId> = frame_schema
+                .as_ref()
+                .map(|schema| schema.child_slots.iter().copied().collect())
+                .unwrap_or_default();
+            let mut frame_all_storage: BTreeSet<crate::ids::StorageRoleId> =
+                frame_storage.iter().copied().collect();
+            frame_all_storage.extend(frame_child_storage.iter().copied());
+            let frame_allocations: BTreeSet<crate::ids::AllocationRoleId> = frame_all_storage
+                .iter()
+                .filter_map(|storage| caller_shape.storage_allocation(*storage))
+                .collect();
+
+            let completed_label = frame_schema.as_ref().is_some_and(|schema| {
+                matches!(
+                    key.label_at(schema.position),
+                    ObservationLabel::FrameState(state) if state == schema.completed
+                )
+            });
+            let completed =
+                completed_label || must.contains(&MustFact::frame_completed(frame_slot));
+            let frame_slot_set = frame_slots_for_schema(&frame_schema, frame_slot);
+            if surviving_other_frame_loan(
+                &caller_shape,
+                may,
+                must,
+                frame_slot,
+                receiver,
+                internal,
+                &frame_all_storage,
+                &frame_slot_set,
+            ) || surviving_outward_child_loan(
+                may,
+                must,
+                frame_slot,
+                receiver,
+                internal,
+                &frame_allocations,
+                &frame_slot_set,
+            ) {
+                self.mark_bad_at(
+                    context,
+                    point,
+                    "resume while a yielded child loan still targets the frame",
+                );
+                return Ok(());
+            }
+
+            let mut released_may = may.clone();
+            let mut released_must = must.clone();
+            // Resuming proves the frame storage is initialized. A boxed frame
+            // was consumed into its handle at construction time, so its frame
+            // slot has no separate `Full` fact even though the live payload is
+            // present. Restoring presence here lets reads through a yielded
+            // reference require a concrete initialized target, as they do for
+            // an inline frame.
+            released_must.remove(&MustFact::vacant(frame_slot));
+            released_must.insert(MustFact::full(frame_slot));
+            if caller_shape.is_field_slot(frame_slot) {
+                released_must.remove(&MustFact::field_vacant(frame_slot));
+                released_must.insert(MustFact::field_full(frame_slot));
+            }
+            if let Some(receiver) = receiver {
+                // A boxed frame resumes directly through the handle's payload,
+                // so the receiver slot holds the generator's persistent
+                // internal self-loan rather than a temporary borrow loan.
+                // Releasing it here would make every later resume of the same
+                // frame look like an unresolvable receiver.
+                let receiver_holds_internal = may.iter().any(|fact| {
+                    matches!(
+                        fact,
+                        MayFact::HeldBy(loan, holder)
+                            if *holder == receiver && *loan == internal
+                    )
+                });
+                if receiver != frame_slot && !receiver_holds_internal {
+                    release_loan_holder(
+                        &caller_shape,
+                        &mut released_may,
+                        &mut released_must,
+                        receiver,
+                    );
+                    super::transfer::consume_slot_facts(
+                        &mut released_may,
+                        &mut released_must,
+                        receiver,
+                    );
+                    released_must.insert(MustFact::vacant(receiver));
+                }
+            }
+            if let Some(schema) = &frame_schema {
+                strip_frame_state_facts(
+                    &caller_shape,
+                    frame_slot,
+                    schema,
+                    &frame_child_slots,
+                    &frame_all_storage,
+                    &mut released_may,
+                );
+            }
+
+            let transition = if completed {
+                None
+            } else {
+                frame_schema.as_ref().and_then(|schema| {
+                    let start = match key.label_at(schema.position) {
+                        ObservationLabel::FrameState(state) => Some(state),
+                        _ => None,
+                    };
+                    start.map(|state| match generator_body {
+                        Some(body) => frame_transitions(body, schema, state),
+                        None => FrameTransitions::default(),
+                    })
+                })
+            };
+            if !completed
+                && transition
+                    .as_ref()
+                    .map_or(!abort_blocks.is_empty(), |active| {
+                        !active.blocks.is_disjoint(&abort_blocks)
+                    })
+            {
+                self.mark_may_abort(context, point.block);
+            }
+
+            let successor_ids: Vec<FrameStateId> = match &transition {
+                Some(transitions) => transitions.successors.iter().copied().collect(),
+                None if !completed => suspensions_by_state.keys().copied().collect(),
+                _ => Vec::new(),
+            };
+            let completes = match &transition {
+                Some(transitions) => transitions.completes,
+                None if !completed => completion.is_some(),
+                _ => false,
+            };
+
+            for successor in successor_ids {
+                let site = frame_schema
+                    .as_ref()
+                    .and_then(|schema| {
+                        schema
+                            .yield_sequence
+                            .iter()
+                            .flatten()
+                            .find_map(|(label, site)| (*label == successor).then_some(*site))
+                    })
+                    .unwrap_or(successor);
+                let Some(suspension) = suspensions_by_state.get(&site) else {
+                    continue;
+                };
+                let mut some_may = released_may.clone();
+                let mut frame_may = BTreeSet::new();
+                frame_may.insert(MayFact::live_loan(internal));
+                frame_may.insert(MayFact::held_by(internal, frame_slot));
+                frame_may.extend(frame_state_may(
+                    &suspension.state,
+                    &generator_shape,
+                    suspension.yielded_slot,
+                    internal,
+                    &local_slots,
+                    &local_storage,
+                    frame_schema.as_ref(),
+                ));
+                if caller_shape.is_owned_array_slot(frame_slot) {
+                    // A coarse array element has no frame-state position. Keep
+                    // its saved self-borrow on the array across later calls.
+                    let saved: BTreeSet<_> = frame_may
+                        .iter()
+                        .filter_map(|fact| match fact {
+                            MayFact::Parent(child, parent) if *parent == internal => Some(*child),
+                            _ => None,
+                        })
+                        .collect();
+                    for fact in &frame_may {
+                        if let MayFact::NeedsAddress(loan, storage) = fact {
+                            if saved.contains(loan) && local_storage.contains(storage) {
+                                some_may.insert(MayFact::depends(
+                                    frame_slot,
+                                    crate::analysis::facts::DependencyTarget::Cell(*storage),
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Every frame value is a distinct constructor instance. The
+                // body context table joins suspensions that reach the same
+                // static frame state from different constructor entries, so a
+                // sibling frame's external targets can leak into this frame's
+                // projected state. Keep only external-target loans that match
+                // the targets this frame value already carries.
+                let allowed_external_targets: BTreeSet<SlotId> = may
+                    .iter()
+                    .filter_map(|fact| match fact {
+                        MayFact::Targets(_, target)
+                            if *target != frame_slot
+                                && !frame_child_slots.contains(target)
+                                && !caller_shape.is_in_storage_subtree(*target, frame_slot) =>
+                        {
+                            Some(*target)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let external_loans: BTreeSet<crate::ids::LoanRoleId> = frame_may
+                    .iter()
+                    .filter_map(|fact| match fact {
+                        MayFact::Targets(loan, target)
+                            if *target != frame_slot
+                                && !frame_child_slots.contains(target)
+                                && !caller_shape.is_in_storage_subtree(*target, frame_slot) =>
+                        {
+                            Some(*loan)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for loan in external_loans {
+                    let targets: Vec<SlotId> = frame_may
+                        .iter()
+                        .filter_map(|fact| match fact {
+                            MayFact::Targets(candidate, target) if *candidate == loan => {
+                                Some(*target)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if targets.is_empty()
+                        || targets
+                            .iter()
+                            .all(|target| allowed_external_targets.contains(target))
+                    {
+                        continue;
+                    }
+                    frame_may.retain(|fact| loan_fact_id(fact) != Some(loan));
+                }
+                some_may.extend(frame_may);
+                let yielded_slice = [suspension.clone()];
+                let yielded_root_storage: Vec<crate::ids::StorageRoleId> =
+                    if caller_shape.is_box_slot(frame_slot) {
+                        Vec::new()
+                    } else {
+                        frame_storage.clone()
+                    };
+                let (yielded_facts, frame_dependency, yielded_has_loan) = yielded_dependency_facts(
+                    &yielded_slice,
+                    &generator_shape,
+                    yielded,
+                    destination_slot,
+                    frame_slot,
+                    &yielded_root_storage,
+                    &local_slots,
+                );
+                some_may.extend(yielded_facts);
+                // Only a yielded reference installs the caller-visible child
+                // loan. A plain value has no loan to carry across resumption.
+                if yielded_has_loan {
+                    some_may.insert(MayFact::live_loan(yielded));
+                    some_may.insert(MayFact::held_by(yielded, destination_slot));
+                    some_may.insert(MayFact::parent(yielded, internal));
+                    // Keep the frame instance identity on the yielded child so
+                    // a later resume of a sibling frame from the same body does
+                    // not mistake this child for its own.
+                    some_may.insert(MayFact::depends(
+                        frame_slot,
+                        crate::analysis::facts::DependencyTarget::Loan(yielded),
+                    ));
+                    // Only a yielded item that actually reaches frame storage
+                    // pins this frame instance. A reference into caller storage
+                    // may stay live across a later resume.
+                    if frame_dependency {
+                        for allocation in &frame_allocations {
+                            some_may.insert(MayFact::needs_lifetime(yielded, *allocation));
+                        }
+                    }
+                }
+                let mut some_must = released_must.clone();
+                let child_storage: BTreeSet<crate::ids::StorageRoleId> =
+                    frame_child_storage.iter().copied().collect();
+                strip_frame_must(
+                    frame_slot,
+                    &frame_child_slots,
+                    &child_storage,
+                    &mut some_must,
+                );
+                some_must.extend(frame_state_must(
+                    &suspension.state,
+                    &local_slots,
+                    &local_storage,
+                ));
+                if let Some(slot) = suspension.yielded_slot {
+                    super::transfer::consume_slot_facts(&mut some_may, &mut some_must, slot);
+                    some_must.insert(MustFact::vacant(slot));
+                }
+                some_must.remove(&MustFact::can_read(frame_slot));
+                some_must.remove(&MustFact::can_write(frame_slot));
+                install_option_destination(&caller_shape, &mut some_must, destination_slot, true);
+                let some_key =
+                    install_frame_state(&caller_shape, frame_slot, key.clone(), Some(successor));
+                insert_option_tagged(
+                    &mut output,
+                    some_key,
+                    BaseState::reachable(some_may, some_must),
+                    option_position,
+                    option_variants.map(|variants| variants.0),
+                );
+            }
+
+            if completed || (completes && completion.is_some()) {
+                let mut none_may = released_may.clone();
+                let mut none_must = released_must.clone();
+                if !completed {
+                    if let Some(completion_state) = completion.as_ref() {
+                        none_may.extend(frame_state_may(
+                            completion_state,
+                            &generator_shape,
+                            None,
+                            internal,
+                            &local_slots,
+                            &local_storage,
+                            frame_schema.as_ref(),
+                        ));
+                        let child_storage: BTreeSet<crate::ids::StorageRoleId> =
+                            frame_child_storage.iter().copied().collect();
+                        strip_frame_must(
+                            frame_slot,
+                            &frame_child_slots,
+                            &child_storage,
+                            &mut none_must,
+                        );
+                        none_must.extend(frame_state_must(
+                            completion_state,
+                            &local_slots,
+                            &local_storage,
+                        ));
+                    }
+                    release_frame_loans(
+                        &caller_shape,
+                        frame_slot,
+                        frame_schema.as_ref(),
+                        &local_slots,
+                        &mut none_may,
+                        &mut none_must,
+                    );
+                }
+                none_must.insert(MustFact::can_read(frame_slot));
+                none_must.insert(MustFact::can_write(frame_slot));
+                none_must.insert(MustFact::frame_completed(frame_slot));
+                install_option_destination(&caller_shape, &mut none_must, destination_slot, false);
+                let none_key = install_frame_state(
+                    &caller_shape,
+                    frame_slot,
+                    key.clone(),
+                    frame_schema.as_ref().map(|schema| schema.completed),
+                );
+                insert_option_tagged(
+                    &mut output,
+                    none_key,
+                    BaseState::reachable(none_may, none_must),
+                    option_position,
+                    option_variants.map(|variants| variants.1),
+                );
+            }
+        }
+
+        if output.is_unreachable() {
+            return Ok(());
+        }
+        self.join_node(context, ProgramPoint::new(continuation, 0), output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_intrinsic(
+        &mut self,
+        context: ContextId,
+        caller_body: BodyId,
+        point: ProgramPoint,
+        input: AbstractState,
+        intrinsic: crate::ids::IntrinsicId,
+        arguments: &[crate::mir::CallArgument],
+        destination: crate::ids::PlaceId,
+        continuation: BlockId,
+    ) -> Result<(), AnalysisFailure> {
+        let kind = self
+            .definitions
+            .intrinsic(intrinsic)
+            .map(|definition| definition.intrinsic_kind);
+        let input = self.container_intrinsic_input(context, caller_body, point, kind, arguments, input)?;
+        let Some(call) = intrinsic_call_for_kind(kind) else {
+            if self.deferred_intrinsic.is_none() {
+                self.deferred_intrinsic = Some(UnsupportedOp::new(
+                    caller_body,
+                    point,
+                    UnsupportedFeature::Call,
+                ));
+            }
+            // Continue with a conservative unknown-effect successor so that
+            // Bad roots in other contexts are not hidden behind this deferred
+            // feature. The deferred result is still returned below when no
+            // root is Bad.
+            let edges = {
+                let Some(shape) = self.context_shapes.get(&context) else {
+                    return Err(self.internal(
+                        "caller context has no prepared shape",
+                        caller_body,
+                        Some(point),
+                    ));
+                };
+                let Some(body) = self.bodies.get(&caller_body) else {
+                    return Err(self.internal(
+                        "intrinsic caller body is missing",
+                        caller_body,
+                        Some(point),
+                    ));
+                };
+                crate::analysis::transfer::transfer_deferred_intrinsic_call(
+                    shape,
+                    body,
+                    &input,
+                    arguments,
+                    destination,
+                    continuation,
+                )
+            };
+            if edges.bad {
+                self.mark_bad_at(
+                    context,
+                    point,
+                    "deferred intrinsic rejected its arguments".to_owned(),
+                );
+            }
+            for (target, state) in edges.edges {
+                self.join_node(context, ProgramPoint::new(target, 0), state)?;
+            }
+            return Ok(());
+        };
+        let edges = {
+            let Some(shape) = self.context_shapes.get(&context) else {
+                return Err(self.internal(
+                    "caller context has no prepared shape",
+                    caller_body,
+                    Some(point),
+                ));
+            };
+            let Some(body) = self.bodies.get(&caller_body) else {
+                return Err(self.internal(
+                    "intrinsic caller body is missing",
+                    caller_body,
+                    Some(point),
+                ));
+            };
+            transfer_intrinsic_call(
+                shape,
+                body,
+                point,
+                &input,
+                call,
+                arguments,
+                destination,
+                continuation,
+            )
+        };
+        if let Some(unsupported) = &edges.unsupported {
+            return Err(AnalysisFailure::Unsupported(unsupported.clone()));
+        }
+        if edges.bad {
+            self.mark_bad_at(
+                context,
+                point,
+                if call == IntrinsicCall::SharedPublish {
+                    "cannot publish: the payload must be full and all retained loans must satisfy the group's publication contract".to_owned()
+                } else {
+                    format!("intrinsic call {call:?} rejected its arguments")
+                },
+            );
+            if edges.may_abort {
+                self.mark_may_abort(context, point.block);
+            }
+            return Ok(());
+        }
+        if edges.may_abort {
+            self.mark_may_abort(context, point.block);
+        }
+        for (target, state) in edges.edges {
+            self.join_node(context, ProgramPoint::new(target, 0), state)?;
+        }
+        Ok(())
+    }
+
+    /// Detect a returned group whose caller-side coverage still names a group
+    /// that has already been released (dropped or consumed). The callee can only
+    /// transport the roles handed to it by arguments; a caller group that was
+    /// released before the call remains in the caller's coverage vocabulary and
+    /// makes the returned recombined view incomplete.
+    /// A slot whose only remaining cardinality alternative is `Zero`.
+    fn slot_proven_empty(may: &BTreeSet<MayFact>, slot: crate::ids::SlotId) -> bool {
+        let mut zero = false;
+        let mut present = false;
+        for fact in may {
+            if let MayFact::Cardinality(candidate, class) = fact {
+                if *candidate != slot {
+                    continue;
+                }
+                match class {
+                    crate::analysis::facts::CardinalityClass::Zero => zero = true,
+                    crate::analysis::facts::CardinalityClass::One
+                    | crate::analysis::facts::CardinalityClass::Many => present = true,
+                }
+            }
+        }
+        zero && !present
+    }
+
+    fn released_covered_group(
+        shape: &ContextShape,
+        state: &AbstractState,
+        destination: crate::ids::SlotId,
+        argument_slots: &[crate::ids::SlotId],
+    ) -> bool {
+        let carries_group = shape.group_role(destination).is_some()
+            || shape
+                .field_descendants(destination)
+                .iter()
+                .any(|slot| shape.group_role(*slot).is_some());
+        if !carries_group {
+            return false;
+        }
+        for (_, base) in state.iter() {
+            let BaseState::Reachable { may, must } = base else {
+                continue;
+            };
+            let covers: Vec<(crate::ids::DomainPortId, crate::analysis::facts::GroupMask)> = must
+                .iter()
+                .filter_map(|fact| match fact {
+                    MustFact::Covers(port, mask) => Some((*port, *mask)),
+                    _ => None,
+                })
+                .collect();
+            for (port, mask) in covers {
+                for fact in must.iter() {
+                    let MustFact::BelongsTo(slot, candidate) = fact else {
+                        continue;
+                    };
+                    if *candidate != port || *slot == destination || argument_slots.contains(slot) {
+                        continue;
+                    }
+                    let Some(role) = shape.group_role(*slot) else {
+                        continue;
+                    };
+                    if mask.contains(role.raw())
+                        && !must.contains(&MustFact::Full(*slot))
+                        && !must.contains(&MustFact::FieldFull(*slot))
+                        && !Self::slot_proven_empty(may, *slot)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn process_apply_exit(&mut self, waiter_id: WaiterId) -> Result<(), AnalysisFailure> {
+        let Some(waiter) = self.waiters.get(waiter_id).cloned() else {
+            return Err(self.internal("work item names a missing waiter", None, None));
+        };
+        let caller_body = self.body_of(waiter.caller);
+        let Some(callee_data) = self.contexts.get(waiter.callee).cloned() else {
+            return Err(self.internal(
+                "waiter names a missing callee context",
+                caller_body,
+                Some(waiter.call_point),
+            ));
+        };
+
+        if callee_data.bad {
+            self.record_bad_at(waiter.caller, waiter.call_point, None);
+            let Some(caller_body) = caller_body else {
+                return Err(self.internal(
+                    "waiter names a missing caller context",
+                    None,
+                    Some(waiter.call_point),
+                ));
+            };
+            self.check_limits(caller_body, waiter.call_point)?;
+            return Ok(());
+        }
+        if callee_data.may_abort {
+            self.mark_may_abort(waiter.caller, waiter.call_point.block);
+        }
+        let caller_is_bad = self
+            .contexts
+            .get(waiter.caller)
+            .map(|data| data.bad)
+            .unwrap_or(true);
+        let Some(caller_body_id) = caller_body else {
+            return Err(self.internal(
+                "waiter names a missing caller context",
+                None,
+                Some(waiter.call_point),
+            ));
+        };
+        let task_target = self.bodies[&caller_body_id]
+            .terminator_at(waiter.call_point)
+            .and_then(|t| match &t.kind {
+                TerminatorKind::Call { target, .. } => Some(target.clone()),
+                _ => None,
+            });
+        if caller_is_bad || callee_data.exits.is_empty() {
+            self.check_limits(caller_body_id, waiter.call_point)?;
+            return Ok(());
+        }
+
+        let mut callee_shape = self
+            .prepared
+            .get(callee_data.key().body)
+            .cloned()
+            .ok_or_else(|| {
+                self.internal(
+                    "callee body has no prepared shape",
+                    Some(caller_body_id),
+                    Some(waiter.call_point),
+                )
+            })?;
+        let Some(caller_shape) = self.context_shapes.get(&waiter.caller).cloned() else {
+            return Err(self.internal(
+                "caller context has no prepared shape",
+                Some(caller_body_id),
+                Some(waiter.call_point),
+            ));
+        };
+        callee_shape.shape = (*self.context_shapes[&waiter.callee]).clone();
+        // Check the caller-side return contract for each result alternative.
+        // Ordinary arguments always require a full caller target. On `Err`, a
+        // target reached only by an explicit `vacant` argument may instead be
+        // reported definitely vacant. Every other target still requires Full,
+        // so an ordinary ancestor or independently shared target is never
+        // weakened by a nested vacancy-permitting call.
+        let exits: Vec<(ExitLabel, AbstractState)> = callee_data
+            .exits
+            .iter()
+            .map(|(label, state)| (*label, state.clone()))
+            .collect();
+        for (label, exit) in &exits {
+            if missing_exit_target(exit, &waiter.mapping, &caller_shape, *label).is_some() {
+                self.mark_bad_at(
+                    waiter.caller,
+                    waiter.call_point,
+                    "the called function returned without restoring the borrowed target",
+                );
+                self.check_limits(caller_body_id, waiter.call_point)?;
+                return Ok(());
+            }
+        }
+        let continuation = ProgramPoint::new(waiter.continuation, 0);
+        let callable_slot = self.waiter_callables.get(&waiter_id).copied();
+        let roots = std::iter::once((
+            waiter.mapping.callee_return_slot,
+            waiter.mapping.caller_destination_slot,
+        ))
+        .chain(callee_shape.shape.env_parameter().zip(callable_slot));
+        let observations =
+            super::boundary::frame_observation_pairs(&callee_shape.shape, &caller_shape, roots);
+        for (label, exit) in exits {
+            // The callee exit is joined into one boundary component, but it is
+            // installed under each caller partition rather than collapsed to
+            // the caller's entry key. In particular a suspended generator
+            // frame must keep its `FrameState` label (and every other carrier
+            // label) across an ordinary call so the next movement, resume, or
+            // exit decision sees the real suspension state.
+            let suspended_keys: Vec<(PartitionKey, BaseState)> = waiter
+                .suspended_caller
+                .iter()
+                .map(|(key, base)| (key.clone(), base.clone()))
+                .collect();
+            let partitions = if suspended_keys.is_empty() {
+                vec![(
+                    caller_shape.entry_partition_key(),
+                    BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
+                )]
+            } else {
+                suspended_keys
+            };
+            for (caller_key, caller_base) in partitions {
+                if caller_base.is_unreachable() {
+                    continue;
+                }
+                let translated = translate_partitions(&exit, &caller_key, &observations);
+                for (key, base) in translated.iter() {
+                    let caller_suspended = AbstractState::single(key.clone(), caller_base.clone());
+                    let rekeyed_exit = AbstractState::single(key.clone(), base.clone());
+                    let result = match callable_slot {
+                        Some(callable_slot) => apply_callable_exit(
+                            &rekeyed_exit,
+                            &callee_shape,
+                            &waiter.mapping,
+                            &caller_suspended,
+                            &caller_shape,
+                            callable_slot,
+                            label,
+                        ),
+                        None => crate::analysis::boundary::apply_exit_labeled(
+                            &rekeyed_exit,
+                            &callee_shape,
+                            &waiter.mapping,
+                            &caller_suspended,
+                            &caller_shape,
+                            label,
+                        ),
+                    };
+                    // Preserve the result alternative on the caller's own
+                    // destination carrier. The following `SwitchTag` (for example
+                    // from `?`) then keeps the `Ok` and `Err` states separate
+                    // instead of joining away the initialization guarantee.
+                    let result = install_result_label(
+                        result,
+                        callee_shape.shape.result_exit(),
+                        &caller_shape,
+                        waiter.mapping.caller_destination_slot,
+                        label,
+                    );
+                    if Self::released_covered_group(
+                        &caller_shape,
+                        &result,
+                        waiter.mapping.caller_destination_slot,
+                        &waiter.mapping.argument_slots,
+                    ) {
+                        self.mark_bad_at(
+                            waiter.caller,
+                            waiter.call_point,
+                            "callee returned a group while a covered caller group was released"
+                                .to_owned(),
+                        );
+                        self.check_limits(caller_body_id, waiter.call_point)?;
+                        return Ok(());
+                    }
+                    let result =
+                        if matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn)) {
+                            let Some(result) = super::transfer::finish_worker(
+                                &caller_shape,
+                                &self.bodies[&caller_body_id],
+                                result,
+                                callable_slot.unwrap(),
+                            ) else {
+                                self.mark_bad_at(
+                                    waiter.caller,
+                                    waiter.call_point,
+                                    "worker cleanup would invalidate a live dependency",
+                                );
+                                return Ok(());
+                            };
+                            result
+                        } else {
+                            result
+                        };
+                    if task_target != Some(CallTarget::Spawn) {
+                        self.join_node(waiter.caller, continuation, result)?;
+                    }
+                }
+            }
+        }
+        self.check_limits(caller_body_id, waiter.call_point)
+    }
+
+    fn join_node(
+        &mut self,
+        context: ContextId,
+        point: ProgramPoint,
+        incoming: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        let body = self.body_of(context);
+        let Some(data) = self.contexts.get_mut(context) else {
+            return Err(self.internal("join names a missing context", body, Some(point)));
+        };
+        let previous = data.nodes.load(&point);
+        let (joined, changed) = match &previous {
+            Some(previous) => {
+                let joined = previous.join(&incoming);
+                let changed = !joined.leq(previous);
+                (joined, changed)
+            }
+            None => (incoming, true),
+        };
+        let old_facts = data.nodes.fact_count();
+        self.usage.replace_entries(
+            previous.as_ref().map(AbstractState::entry_count),
+            joined.entry_count(),
+        );
+        data.nodes.insert(point, joined);
+        self.usage.facts = self.usage.facts - old_facts + data.nodes.fact_count();
+        if changed {
+            self.enqueue(WorkItem::Visit { context, point });
+        }
+        Ok(())
+    }
+
+    fn add_exit(
+        &mut self,
+        context: ContextId,
+        label: ExitLabel,
+        state: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        let body = self.body_of(context);
+        let changed = {
+            let Some(data) = self.contexts.get_mut(context) else {
+                return Err(self.internal("return names a missing context", body, None));
+            };
+            match data.exits.get(&label) {
+                Some(previous) => {
+                    let joined = previous.join(&state);
+                    let changed = !joined.leq(previous);
+                    self.usage
+                        .replace(Some(StateUsage::size(previous)), &joined);
+                    data.exits.insert(label, joined);
+                    changed
+                }
+                None => {
+                    self.usage.replace(None, &state);
+                    data.exits.insert(label, state);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.notify_waiters(context);
+        }
+        Ok(())
+    }
+
+    fn add_suspension(
+        &mut self,
+        context: ContextId,
+        state: FrameStateId,
+        suspension: FrameSuspension,
+    ) -> Result<(), AnalysisFailure> {
+        let body = self.body_of(context);
+        let changed = {
+            let Some(data) = self.contexts.get_mut(context) else {
+                return Err(self.internal("suspension names a missing context", body, None));
+            };
+            match data.suspensions.get_mut(&state) {
+                Some(previous) => {
+                    let joined = previous.state.join(&suspension.state);
+                    let changed = !joined.leq(&previous.state)
+                        || (previous.yielded_slot.is_none() && suspension.yielded_slot.is_some());
+                    self.usage
+                        .replace(Some(StateUsage::size(&previous.state)), &joined);
+                    previous.state = joined;
+                    if previous.yielded_slot.is_none() {
+                        previous.yielded_slot = suspension.yielded_slot;
+                    }
+                    changed
+                }
+                None => {
+                    self.usage.replace(None, &suspension.state);
+                    data.suspensions.insert(state, suspension);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.refresh_generator_sites(context);
+            self.notify_waiters(context);
+        }
+        Ok(())
+    }
+
+    fn add_generator_completion(
+        &mut self,
+        context: ContextId,
+        completed: AbstractState,
+    ) -> Result<(), AnalysisFailure> {
+        let body = self.body_of(context);
+        let changed = {
+            let Some(data) = self.contexts.get_mut(context) else {
+                return Err(self.internal(
+                    "generator completion names a missing context",
+                    body,
+                    None,
+                ));
+            };
+            match data.generator_completed.as_ref() {
+                Some(previous) => {
+                    let joined = previous.join(&completed);
+                    let changed = !joined.leq(previous);
+                    self.usage
+                        .replace(Some(StateUsage::size(previous)), &joined);
+                    data.generator_completed = Some(joined);
+                    changed
+                }
+                None => {
+                    self.usage.replace(None, &completed);
+                    data.generator_completed = Some(completed);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.refresh_generator_sites(context);
+            self.notify_waiters(context);
+        }
+        Ok(())
+    }
+
+    fn refresh_generator_sites(&mut self, context: ContextId) {
+        let Some(body) = self.body_of(context) else {
+            return;
+        };
+        let sites = self.generator_sites.get(&body).cloned().unwrap_or_default();
+        for site in sites {
+            let (context, point) = match site {
+                GeneratorSite::Constructor { context, point }
+                | GeneratorSite::Resume { context, point } => (context, point),
+            };
+            self.enqueue(WorkItem::Visit { context, point });
+        }
+    }
+
+    fn mark_bad_at(
+        &mut self,
+        context: ContextId,
+        point: ProgramPoint,
+        reason: impl Into<FailureReason>,
+    ) {
+        self.record_bad_at(context, point, Some(reason.into()));
+    }
+
+    fn record_bad_at(
+        &mut self,
+        context: ContextId,
+        point: ProgramPoint,
+        reason: Option<FailureReason>,
+    ) {
+        let first = self
+            .contexts
+            .get_mut(context)
+            .map(|data| data.record_bad(point, reason))
+            .unwrap_or(false);
+        if first {
+            self.notify_waiters(context);
+            self.refresh_generator_sites(context);
+        }
+    }
+
+    fn mark_may_abort(&mut self, context: ContextId, block: BlockId) {
+        let Some(data) = self.contexts.get_mut(context) else {
+            return;
+        };
+        let first = !data.may_abort;
+        data.may_abort = true;
+        let new_block = data.abort_blocks.insert(block);
+        if first {
+            self.notify_waiters(context);
+        }
+        if new_block {
+            self.refresh_generator_sites(context);
+        }
+    }
+
+    fn notify_waiters(&mut self, context: ContextId) {
+        if let Some(sites) = self.destructor_sites.get(&context).cloned() {
+            for (caller, point) in sites {
+                self.enqueue(WorkItem::Visit { context: caller, point });
+            }
+        }
+        let waiters: Vec<WaiterId> = self
+            .contexts
+            .get(context)
+            .map(|data| data.waiters.iter().copied().collect())
+            .unwrap_or_default();
+        for waiter in waiters {
+            self.enqueue(WorkItem::ApplyExit { waiter });
+        }
+    }
+
+    fn enqueue(&mut self, item: WorkItem) {
+        if self.pending.insert(item) {
+            self.worklist.push_back(item);
+        }
+    }
+
+    fn drain_worklist(&mut self) -> Result<(), AnalysisFailure> {
+        while let Some(item) = self.worklist.pop_front() {
+            self.pending.remove(&item);
+            self.processed_items = self.processed_items.saturating_add(1);
+            match item {
+                WorkItem::Visit { context, point } => self.process_visit(context, point)?,
+                WorkItem::ApplyExit { waiter } => self.process_apply_exit(waiter)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn check_limits(&self, body: BodyId, point: ProgramPoint) -> Result<(), AnalysisFailure> {
+        let body = Some(body);
+        let point = Some(point);
+        self.limits
+            .check_contexts(self.contexts.len(), body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        self.limits
+            .check_waiters(self.waiters.len(), body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        self.limits
+            .check_facts(self.usage.facts, body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        let maximum = self
+            .usage
+            .partitions
+            .last_key_value()
+            .map_or(0, |(entries, _)| *entries);
+        self.limits
+            .check_partition_entries(maximum, body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        let processed = usize::try_from(self.processed_items).unwrap_or(usize::MAX);
+        let work_items = processed.saturating_add(self.worklist.len());
+        self.limits
+            .check_work_items(work_items, body, point)
+            .map_err(AnalysisFailure::Incomplete)?;
+        Ok(())
+    }
+
+    fn internal(
+        &self,
+        message: impl Into<String>,
+        body: impl Into<Option<BodyId>>,
+        point: Option<ProgramPoint>,
+    ) -> AnalysisFailure {
+        AnalysisFailure::Internal(AnalysisError::new(message, body.into(), point))
+    }
+}
+
+/// Project the loans held by a suspension's yielded value onto the caller's
+/// per-resume child loan and destination.
+///
+/// A yielded scalar carries no child loan. A reference produced from the
+/// generator's own frame storage maps its `Targets`/`NeedsAddress` facts onto
+/// the caller frame slot and storage. A reference into an external captured
+/// target keeps that caller target instead, so a later dereference remains
+/// authorized by the original loan. An aggregate yield can carry several
+/// distinct child loans; they stay distinct and all are held by the caller
+/// destination, matching the tuple/split field distribution rules.
+#[allow(clippy::too_many_arguments)]
+fn yielded_dependency_facts(
+    suspensions: &[FrameSuspension],
+    shape: &ContextShape,
+    yielded: crate::ids::LoanRoleId,
+    destination_slot: SlotId,
+    _frame_slot: SlotId,
+    frame_storage: &[crate::ids::StorageRoleId],
+    local_slots: &BTreeSet<SlotId>,
+) -> (BTreeSet<MayFact>, bool, bool) {
+    let mut output = BTreeSet::new();
+    let mut frame_dependency = false;
+    let mut has_loan = false;
+    for suspension in suspensions {
+        let Some(yielded_slot) = suspension.yielded_slot else {
+            continue;
+        };
+        let mut holders: BTreeSet<SlotId> = std::iter::once(yielded_slot).collect();
+        holders.extend(shape.field_descendants(yielded_slot));
+        let mut loans = BTreeSet::new();
+        for (_, base) in suspension.state.iter() {
+            let Some(may) = base.may() else {
+                continue;
+            };
+            for fact in may {
+                if let MayFact::HeldBy(loan, holder) = fact {
+                    if holders.contains(holder) {
+                        loans.insert(*loan);
+                    }
+                }
+            }
+        }
+        if !loans.is_empty() {
+            has_loan = true;
+        }
+        for loan in &loans {
+            output.insert(MayFact::live_loan(*loan));
+            output.insert(MayFact::held_by(*loan, destination_slot));
+        }
+        for (_, base) in suspension.state.iter() {
+            let Some(may) = base.may() else {
+                continue;
+            };
+            for fact in may {
+                match *fact {
+                    MayFact::Targets(loan, target) if loans.contains(&loan) => {
+                        // A body-local target names the frame's own inline
+                        // storage. Keep its precise child identity. An
+                        // external caller target remains external even when a
+                        // reborrow through a frame-resident reference records
+                        // that holder cell as an address dependency.
+                        if local_slots.contains(&target) && !shape.in_owned_array_payload(target) {
+                            frame_dependency = true;
+                        }
+                        output.insert(MayFact::targets(loan, target));
+                    }
+                    MayFact::NeedsAddress(loan, storage) if loans.contains(&loan) => {
+                        output.insert(MayFact::needs_address(loan, storage));
+                    }
+                    MayFact::NeedsLifetime(loan, allocation) if loans.contains(&loan) => {
+                        output.insert(MayFact::needs_lifetime(loan, allocation));
+                    }
+                    MayFact::Parent(loan, parent) if loans.contains(&loan) => {
+                        output.insert(MayFact::parent(loan, parent));
+                    }
+                    MayFact::RestoreOnEnd(loan, contract) if loans.contains(&loan) => {
+                        output.insert(MayFact::restore_on_end(loan, contract));
+                    }
+                    MayFact::DropGuard(loan, guard) if loans.contains(&loan) => {
+                        output.insert(MayFact::DropGuard(loan, guard));
+                    }
+                    MayFact::SuspendsExclusive(loan) if loans.contains(&loan) => {
+                        output.insert(MayFact::SuspendsExclusive(loan));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if frame_dependency {
+        // The caller-visible yielded loan names the frame's inline relocation
+        // region through address requirements. It does not target the frame
+        // root as an ordinary borrow: ending the item must not restore direct
+        // write authority to a still-suspended self-borrowing frame.
+        for mapped in frame_storage {
+            output.insert(MayFact::needs_address(yielded, *mapped));
+        }
+    }
+    (output, frame_dependency, has_loan)
+}
+
+/// Every static suspension state and the completed state of a generator body.
+///
+/// The initial state is `0` and each `Suspend` terminator names its yield
+/// state. Lowering allocates the single completed state lazily, so an early
+/// `return` can place it before a yield written later in the source. The
+/// completed state is therefore the first positive state not named by a
+/// `Suspend`, not simply one past the largest yield.
+fn generator_frame_states(body: &TypedBody) -> (Vec<FrameStateId>, FrameStateId) {
+    let mut yields: Vec<FrameStateId> = body
+        .iter_blocks()
+        .filter_map(|(_, block)| match &block.terminator.kind {
+            TerminatorKind::Suspend { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    yields.sort_unstable();
+    yields.dedup();
+    let mut raw = 1_u32;
+    while yields
+        .binary_search_by_key(&u64::from(raw), |state| state.raw_u64())
+        .is_ok()
+    {
+        let Some(next) = raw.checked_add(1) else {
+            break;
+        };
+        raw = next;
+    }
+    (yields, FrameStateId::from_u32(raw))
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrameTransitions {
+    blocks: BTreeSet<BlockId>,
+    successors: BTreeSet<FrameStateId>,
+    completes: bool,
+}
+
+fn frame_transitions(
+    body: &TypedBody,
+    schema: &FrameValueSchema,
+    state: FrameStateId,
+) -> FrameTransitions {
+    let Some(sequence) = &schema.yield_sequence else {
+        return generator_transitions(body, state);
+    };
+    let (offset, site) = if state == schema.initial {
+        (0, state)
+    } else if let Some(index) = sequence.iter().position(|(label, _)| *label == state) {
+        (index + 1, sequence[index].1)
+    } else {
+        return generator_transitions(body, state);
+    };
+    let mut result = generator_transitions(body, site);
+    result.successors = sequence
+        .get(offset)
+        .map(|(label, _)| *label)
+        .into_iter()
+        .collect();
+    result.completes = offset == sequence.len();
+    result
+}
+
+/// The static frame-state transitions reachable from one resume point.
+///
+/// Traversal stops at each suspension; its continuation belongs to the next
+/// resume transition, not this one.
+fn generator_transitions(body: &TypedBody, start: FrameStateId) -> FrameTransitions {
+    let start_block = if start == FrameStateId::from_u32(0) {
+        Some(body.entry)
+    } else {
+        body.iter_blocks()
+            .find_map(|(_, block)| match &block.terminator.kind {
+                TerminatorKind::Suspend {
+                    state,
+                    continuation,
+                    ..
+                } if *state == start => Some(*continuation),
+                _ => None,
+            })
+    };
+    let Some(start_block) = start_block else {
+        return FrameTransitions::default();
+    };
+    let mut result = FrameTransitions::default();
+    let mut stack = vec![start_block];
+    while let Some(block_id) = stack.pop() {
+        if !result.blocks.insert(block_id) {
+            continue;
+        }
+        let Some(block) = body.block(block_id) else {
+            continue;
+        };
+        match &block.terminator.kind {
+            TerminatorKind::Goto(target) => stack.push(*target),
+            TerminatorKind::Branch {
+                then_block,
+                else_block,
+                ..
+            } => {
+                stack.push(*then_block);
+                stack.push(*else_block);
+            }
+            TerminatorKind::SwitchTag { targets, .. } => {
+                stack.extend(targets.iter().map(|(_, target)| *target));
+            }
+            TerminatorKind::Call { continuation, .. } => stack.push(*continuation),
+            TerminatorKind::Suspend { state, .. } => {
+                result.successors.insert(*state);
+            }
+            TerminatorKind::Return | TerminatorKind::CompleteGenerator => {
+                result.completes = true;
+            }
+            TerminatorKind::Abort | TerminatorKind::Unreachable => {}
+        }
+    }
+    result
+}
+
+fn frame_slots_for_schema(
+    schema: &Option<FrameValueSchema>,
+    frame_slot: SlotId,
+) -> BTreeSet<SlotId> {
+    let mut slots: BTreeSet<SlotId> = std::iter::once(frame_slot).collect();
+    if let Some(schema) = schema {
+        slots.extend(schema.child_slots.iter().copied());
+    }
+    slots
+}
+
+fn install_frame_state(
+    shape: &ContextShape,
+    slot: SlotId,
+    key: PartitionKey,
+    state: Option<FrameStateId>,
+) -> PartitionKey {
+    let key = shape.canonical_partition_key(&key);
+    let Some(position) = shape
+        .frame_state_position(slot)
+        .or_else(|| shape.frame_value_owner(slot).map(|schema| schema.position))
+    else {
+        return key;
+    };
+    let label = state
+        .map(ObservationLabel::FrameState)
+        .unwrap_or(ObservationLabel::Inactive);
+    key.with_label_at(position, label)
+}
+
+/// Project one body suspension or completion state onto the caller frame.
+///
+/// Body-local slots and storage keep their prepared identities, so an internal
+/// saved self-borrow remains a child-cell dependency while an external loan
+/// keeps its external referent. The yielded payload's own child loans are
+/// represented by the per-resume caller loan and are not duplicated into the
+/// persistent frame state.
+#[allow(clippy::too_many_arguments)]
+fn frame_state_may(
+    state: &AbstractState,
+    generator_shape: &ContextShape,
+    yielded_slot: Option<SlotId>,
+    internal: crate::ids::LoanRoleId,
+    local_slots: &BTreeSet<SlotId>,
+    local_storage: &BTreeSet<crate::ids::StorageRoleId>,
+    frame_schema: Option<&FrameValueSchema>,
+) -> BTreeSet<MayFact> {
+    let mut yielded_slots = BTreeSet::new();
+    if let Some(slot) = yielded_slot {
+        yielded_slots.insert(slot);
+        yielded_slots.extend(generator_shape.field_descendants(slot));
+    }
+    let mut yielded_loans = BTreeSet::new();
+    for (_, base) in state.iter() {
+        let Some(may) = base.may() else {
+            continue;
+        };
+        for fact in may {
+            if let MayFact::HeldBy(loan, holder) = fact {
+                if yielded_slots.contains(holder) {
+                    yielded_loans.insert(*loan);
+                }
+            }
+        }
+    }
+
+    let frame_slots: BTreeSet<SlotId> = frame_schema
+        .map(|schema| schema.child_slots.iter().copied().collect())
+        .unwrap_or_default();
+    let frame_storage: BTreeSet<crate::ids::StorageRoleId> = frame_schema
+        .map(|schema| schema.child_storage.iter().copied().collect())
+        .unwrap_or_default();
+
+    let mut output = BTreeSet::new();
+    for (_, base) in state.iter() {
+        let Some(may) = base.may() else {
+            continue;
+        };
+        for fact in may {
+            if let Some(loan) = loan_fact_id(fact) {
+                if yielded_loans.contains(&loan) {
+                    continue;
+                }
+            }
+            output.insert(*fact);
+        }
+    }
+
+    for (_, base) in state.iter() {
+        let Some(may) = base.may() else {
+            continue;
+        };
+        for fact in may {
+            let MayFact::HeldBy(loan, holder) = fact else {
+                continue;
+            };
+            if *loan == internal
+                || yielded_loans.contains(loan)
+                || yielded_slots.contains(holder)
+                || !local_slots.contains(holder)
+            {
+                continue;
+            }
+            let targets_frame = may.iter().any(|candidate| match candidate {
+                MayFact::Targets(candidate, target) if candidate == loan => {
+                    if frame_schema.is_some() {
+                        frame_slots.contains(target)
+                    } else {
+                        local_slots.contains(target)
+                    }
+                }
+                MayFact::NeedsAddress(candidate, storage) if candidate == loan => {
+                    if frame_schema.is_some() {
+                        frame_storage.contains(storage)
+                    } else {
+                        local_storage.contains(storage)
+                    }
+                }
+                _ => false,
+            });
+            if targets_frame {
+                output.insert(MayFact::parent(*loan, internal));
+            }
+        }
+    }
+    output
+}
+
+/// Project the guaranteed initialization/access facts of a body frame state.
+///
+/// Only body-local slots and storage roles are projected; external caller
+/// facts keep their own state. Reached entries are intersected because a must
+/// fact is only guaranteed if every alternative carries it.
+fn frame_state_must(
+    state: &AbstractState,
+    local_slots: &BTreeSet<SlotId>,
+    local_storage: &BTreeSet<crate::ids::StorageRoleId>,
+) -> BTreeSet<MustFact> {
+    let mut result: Option<BTreeSet<MustFact>> = None;
+    for (_, base) in state.iter() {
+        let Some(must) = base.must() else {
+            continue;
+        };
+        let projected: BTreeSet<MustFact> = must
+            .iter()
+            .filter_map(|fact| match *fact {
+                MustFact::ValidStorage(storage) if local_storage.contains(&storage) => {
+                    Some(MustFact::ValidStorage(storage))
+                }
+                MustFact::Full(slot) if local_slots.contains(&slot) => Some(MustFact::Full(slot)),
+                MustFact::Vacant(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::Vacant(slot))
+                }
+                MustFact::FieldFull(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::FieldFull(slot))
+                }
+                MustFact::FieldVacant(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::FieldVacant(slot))
+                }
+                MustFact::FrameCompleted(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::FrameCompleted(slot))
+                }
+                MustFact::Owns(slot) if local_slots.contains(&slot) => Some(MustFact::Owns(slot)),
+                MustFact::ControlsPackage(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::ControlsPackage(slot))
+                }
+                MustFact::CanRead(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::CanRead(slot))
+                }
+                MustFact::CanWrite(slot) if local_slots.contains(&slot) => {
+                    Some(MustFact::CanWrite(slot))
+                }
+                MustFact::Separate(left, right)
+                    if local_slots.contains(&left) && local_slots.contains(&right) =>
+                {
+                    Some(MustFact::Separate(left, right))
+                }
+                MustFact::SameSource(left, right)
+                    if local_slots.contains(&left) && local_slots.contains(&right) =>
+                {
+                    Some(MustFact::SameSource(left, right))
+                }
+                MustFact::BelongsTo(slot, port) if local_slots.contains(&slot) => {
+                    Some(MustFact::BelongsTo(slot, port))
+                }
+                _ => None,
+            })
+            .collect();
+        result = Some(match result.take() {
+            Some(existing) => existing.intersection(&projected).copied().collect(),
+            None => projected,
+        });
+    }
+    result.unwrap_or_default()
+}
+
+fn strip_frame_must(
+    frame_slot: SlotId,
+    child_slots: &BTreeSet<SlotId>,
+    child_storage: &BTreeSet<crate::ids::StorageRoleId>,
+    must: &mut BTreeSet<MustFact>,
+) {
+    must.retain(|fact| match *fact {
+        MustFact::ValidStorage(storage) => !child_storage.contains(&storage),
+        MustFact::Full(slot)
+        | MustFact::BoolValue(slot, _)
+        | MustFact::Vacant(slot)
+        | MustFact::FieldFull(slot)
+        | MustFact::FieldVacant(slot)
+        | MustFact::FrameCompleted(slot)
+        | MustFact::Owns(slot)
+        | MustFact::ControlsPackage(slot)
+        | MustFact::CanRead(slot)
+        | MustFact::CanWrite(slot)
+        | MustFact::BelongsTo(slot, _) => slot == frame_slot || !child_slots.contains(&slot),
+        MustFact::Separate(left, right) | MustFact::SameSource(left, right) => {
+            (left == frame_slot || !child_slots.contains(&left))
+                && (right == frame_slot || !child_slots.contains(&right))
+        }
+        MustFact::Covers(_, _) => true,
+    });
+}
+
+fn loan_fact_id(fact: &MayFact) -> Option<crate::ids::LoanRoleId> {
+    match fact {
+        MayFact::LiveLoan(loan)
+        | MayFact::HeldBy(loan, _)
+        | MayFact::Targets(loan, _)
+        | MayFact::NeedsAddress(loan, _)
+        | MayFact::NeedsLifetime(loan, _)
+        | MayFact::RestoreOnEnd(loan, _)
+        | MayFact::SuspendsExclusive(loan)
+        | MayFact::DropGuard(loan, _)
+        | MayFact::Parent(loan, _) => Some(*loan),
+        _ => None,
+    }
+}
+
+/// Remove the frame's previous internal loans and structural child facts before
+/// installing a successor frame state. External loans held by the frame are
+/// preserved; they are not self-borrows.
+fn strip_frame_state_facts(
+    shape: &ContextShape,
+    frame_slot: SlotId,
+    schema: &FrameValueSchema,
+    child_slots: &BTreeSet<SlotId>,
+    frame_storage: &BTreeSet<crate::ids::StorageRoleId>,
+    may: &mut BTreeSet<MayFact>,
+) {
+    let mut frame_slots: BTreeSet<SlotId> = child_slots.clone();
+    frame_slots.insert(frame_slot);
+    let mut owned: BTreeSet<crate::ids::LoanRoleId> = BTreeSet::new();
+    if may.contains(&MayFact::live_loan(schema.internal)) {
+        owned.insert(schema.internal);
+    }
+    for fact in may.iter() {
+        if let MayFact::LiveLoan(loan) = fact {
+            let held_in_frame = may.iter().any(|candidate| {
+                matches!(candidate, MayFact::HeldBy(candidate, holder)
+                    if candidate == loan && frame_slots.contains(holder))
+            });
+            let targets_frame = may.iter().any(|candidate| match candidate {
+                MayFact::Targets(candidate, target) if candidate == loan => {
+                    frame_slots.contains(target)
+                }
+                MayFact::NeedsAddress(candidate, storage) if candidate == loan => {
+                    frame_storage.contains(storage)
+                }
+                _ => false,
+            });
+            if held_in_frame && targets_frame {
+                owned.insert(*loan);
+            }
+        }
+    }
+    loop {
+        let mut grew = false;
+        for fact in may.iter() {
+            let MayFact::Parent(child, parent) = fact else {
+                continue;
+            };
+            if !owned.contains(parent) || owned.contains(child) {
+                continue;
+            }
+            // The internal-loan role is shared by every frame instance of one
+            // generator body. A child loan belongs to this instance only when
+            // its holder is a frame cell or it records an explicit dependence
+            // on this frame value. Otherwise it is a sibling frame's yielded
+            // child and must survive this resume.
+            let child_in_frame = may.iter().any(|candidate| {
+                matches!(candidate, MayFact::HeldBy(loan, holder)
+                    if loan == child && frame_slots.contains(holder))
+            });
+            let child_depends_on_frame = may.iter().any(|candidate| {
+                matches!(candidate,
+                    MayFact::Depends(slot, crate::analysis::facts::DependencyTarget::Loan(loan))
+                        if *slot == frame_slot && loan == child)
+            });
+            if *parent == schema.internal && !child_in_frame && !child_depends_on_frame {
+                continue;
+            }
+            if owned.insert(*child) {
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let sibling_internal_holder = may.iter().any(|candidate| {
+        matches!(
+            candidate,
+            MayFact::HeldBy(held, holder)
+                if *held == schema.internal
+                    && !frame_slots.contains(holder)
+                    && shape.is_generator_frame_slot(*holder)
+        )
+    });
+    may.retain(|fact| {
+        // A generator body reserves one static internal-loan role, but every
+        // constructed frame is a distinct runtime instance. A sibling frame
+        // with the same body keeps its own `HeldBy(internal, frame)` anchor;
+        // stripping this frame's state must not erase that other instance.
+        if let MayFact::HeldBy(loan, holder) = fact {
+            if *loan == schema.internal
+                && !frame_slots.contains(holder)
+                && shape.is_generator_frame_slot(*holder)
+            {
+                return true;
+            }
+        }
+        if matches!(fact, MayFact::LiveLoan(loan) if *loan == schema.internal && sibling_internal_holder)
+        {
+            return true;
+        }
+        if let Some(loan) = loan_fact_id(fact) {
+            if owned.contains(&loan) {
+                return false;
+            }
+        }
+        match fact {
+            MayFact::Depends(slot, _)
+            | MayFact::Cardinality(slot, _)
+            | MayFact::Initialization(slot, _)
+            | MayFact::FieldInitialization(slot, _)
+            | MayFact::Outstanding(slot, _)
+            | MayFact::Implementation(slot, _)
+            | MayFact::FamilyMemberMoved(slot, _)
+            | MayFact::CursorMemberMoved(slot, _) => !frame_slots.contains(slot),
+            MayFact::MayAlias(left, right) => {
+                !frame_storage.contains(left) && !frame_storage.contains(right)
+            }
+            _ => true,
+        }
+    });
+    let _ = shape;
+}
+
+/// Release the completed activation's holders, including its parameters.
+fn release_frame_loans(
+    shape: &ContextShape,
+    frame_slot: SlotId,
+    schema: Option<&FrameValueSchema>,
+    child_slots: &BTreeSet<SlotId>,
+    may: &mut BTreeSet<MayFact>,
+    must: &mut BTreeSet<MustFact>,
+) {
+    if let Some(schema) = schema {
+        let frame_storage: BTreeSet<crate::ids::StorageRoleId> =
+            schema.child_storage.iter().copied().collect();
+        strip_frame_state_facts(shape, frame_slot, schema, child_slots, &frame_storage, may);
+    }
+    let mut slots: Vec<SlotId> = child_slots.iter().copied().collect();
+    slots.push(frame_slot);
+    slots.sort_unstable();
+    slots.dedup();
+    for slot in slots {
+        release_loan_holder(shape, may, must, slot);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn surviving_other_frame_loan(
+    shape: &ContextShape,
+    may: &BTreeSet<MayFact>,
+    must: &BTreeSet<MustFact>,
+    frame_slot: SlotId,
+    receiver: Option<SlotId>,
+    internal: crate::ids::LoanRoleId,
+    frame_storage: &BTreeSet<crate::ids::StorageRoleId>,
+    frame_slots: &BTreeSet<SlotId>,
+) -> bool {
+    let mut child_slots = frame_slots.clone();
+    child_slots.remove(&frame_slot);
+    let root_storage: BTreeSet<crate::ids::StorageRoleId> =
+        shape.footprint(frame_slot).iter().copied().collect();
+    let child_storage: BTreeSet<crate::ids::StorageRoleId> = frame_storage
+        .iter()
+        .copied()
+        .filter(|storage| !root_storage.contains(storage))
+        .collect();
+    may.iter().any(|fact| match fact {
+        MayFact::HeldBy(loan, holder) => {
+            let has_targets = may.iter().any(
+                |target| matches!(target, MayFact::Targets(candidate, _) if *candidate == *loan),
+            );
+            let target_in_frame = may.iter().any(|target| match target {
+                MayFact::Targets(candidate, slot) if *candidate == *loan => {
+                    *slot != frame_slot
+                        && (child_slots.contains(slot)
+                            || shape.is_in_storage_subtree(*slot, frame_slot))
+                }
+                _ => false,
+            });
+            let needs_in_frame = may.iter().any(|target| match target {
+                MayFact::NeedsAddress(candidate, storage) if *candidate == *loan => {
+                    child_storage.contains(storage)
+                }
+                _ => false,
+            });
+            // A loan whose only address dependency is an inline reference cell
+            // can target an external lender. Two frames of the same generator
+            // body share the static body-cell roles, so a `NeedsAddress` fact
+            // alone cannot identify which frame instance owns the loan. The
+            // concrete target must be inside this frame; only a loan with no
+            // target evidence at all falls back to the address role.
+            let targets_frame = if has_targets {
+                target_in_frame
+            } else {
+                needs_in_frame
+            };
+            *loan != internal
+                && Some(*holder) != receiver
+                && !frame_slots.contains(holder)
+                && (must.contains(&MustFact::full(*holder))
+                    || must.contains(&MustFact::field_full(*holder)))
+                && live_loan(may, *loan)
+                && targets_frame
+        }
+        _ => false,
+    })
+}
+
+/// A suspended frame may not resume while a yielded child loan from this
+/// frame instance still has an external holder. The child loan's allocation
+/// requirement names the frame instance, so sibling frames produced by the
+/// same generator body do not taint one another even though they share the
+/// static internal-loan role.
+fn surviving_outward_child_loan(
+    may: &BTreeSet<MayFact>,
+    must: &BTreeSet<MustFact>,
+    frame_slot: SlotId,
+    receiver: Option<SlotId>,
+    internal: crate::ids::LoanRoleId,
+    frame_allocations: &BTreeSet<crate::ids::AllocationRoleId>,
+    frame_slots: &BTreeSet<SlotId>,
+) -> bool {
+    let mut owned: BTreeSet<crate::ids::LoanRoleId> = BTreeSet::from([internal]);
+    loop {
+        let mut grew = false;
+        for fact in may {
+            if let MayFact::Parent(child, parent) = fact {
+                if owned.contains(parent) && owned.insert(*child) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // A frame's own input reference targets the same external slot as an
+    // external yielded child. Sibling frames of one generator body share the
+    // internal-loan role, so matching that target is what distinguishes this
+    // frame instance from a sibling whose child is still live.
+    let frame_targets: BTreeSet<SlotId> = may
+        .iter()
+        .filter_map(|fact| match fact {
+            MayFact::Targets(candidate, target) if owned.contains(candidate) => Some(*target),
+            _ => None,
+        })
+        .collect();
+    may.iter().any(|fact| {
+        let MayFact::HeldBy(loan, holder) = fact else {
+            return false;
+        };
+        if !owned.contains(loan) || *loan == internal {
+            return false;
+        }
+        if frame_slots.contains(holder) || Some(*holder) == receiver {
+            return false;
+        }
+        if !live_loan(may, *loan)
+            || !(must.contains(&MustFact::full(*holder))
+                || must.contains(&MustFact::field_full(*holder)))
+        {
+            return false;
+        }
+        let explicit_child = may.iter().any(|target| {
+            matches!(
+                target,
+                MayFact::Depends(slot, crate::analysis::facts::DependencyTarget::Loan(candidate))
+                    if *slot == frame_slot && *candidate == *loan
+            )
+        });
+        let belongs_to_frame = explicit_child
+            || may.iter().any(|target| match target {
+                MayFact::NeedsLifetime(candidate, allocation) => {
+                    *candidate == *loan && frame_allocations.contains(allocation)
+                }
+                MayFact::Targets(candidate, slot) => {
+                    *candidate == *loan && frame_targets.contains(slot)
+                }
+                _ => false,
+            });
+        if !belongs_to_frame {
+            return false;
+        }
+        // A loan whose target is the frame root itself is the structural
+        // outer borrow, not a yielded child.
+        !may.iter().any(|target| {
+            matches!(target, MayFact::Targets(candidate, slot)
+                if *candidate == *loan && *slot == frame_slot)
+        }) && !frame_slots.contains(holder)
+    })
+}
+
+/// Every prepared slot and storage role belonging to one callee body.
+fn callee_frame_role_sets(
+    shape: &ContextShape,
+) -> (BTreeSet<SlotId>, BTreeSet<crate::ids::StorageRoleId>) {
+    let mut slots: BTreeSet<SlotId> = shape.direct_locals().values().copied().collect();
+    for (base, children) in shape.field_children_map() {
+        slots.insert(*base);
+        slots.extend(children.iter().copied());
+    }
+    for slot in shape.element_slots().values() {
+        slots.insert(*slot);
+    }
+    for fields in shape.env_fields().values() {
+        slots.extend(fields.iter().copied());
+    }
+    let storage = slots
+        .iter()
+        .flat_map(|slot| shape.footprint(*slot).iter().copied())
+        .collect();
+    (slots, storage)
+}
+
+fn slot_for_place(
+    shape: &ContextShape,
+    body: &TypedBody,
+    place: crate::ids::PlaceId,
+) -> Option<SlotId> {
+    let place_data = body.place(place)?;
+    shape.slot_for_place(place, place_data)
+}
+
+fn place_is_generator_frame(
+    types: &TypeInterner,
+    body: &TypedBody,
+    place: crate::ids::PlaceId,
+) -> bool {
+    let Some(place_data) = body.place(place) else {
+        return false;
+    };
+    let Some(ty) = body.local_type(place_data.base) else {
+        return false;
+    };
+    matches!(
+        types.get(*ty),
+        Some(crate::types::TypeKind::GeneratorFrame { .. })
+    )
+}
+
+fn reference_targets(may: &BTreeSet<MayFact>, reference: SlotId) -> BTreeSet<SlotId> {
+    let mut loans = BTreeSet::new();
+    for fact in may {
+        if let MayFact::HeldBy(loan, holder) = fact {
+            if *holder == reference {
+                loans.insert(*loan);
+            }
+        }
+    }
+    let mut targets = BTreeSet::new();
+    for fact in may {
+        if let MayFact::Targets(loan, target) = fact {
+            if loans.contains(loan) {
+                targets.insert(*target);
+            }
+        }
+    }
+    targets
+}
+
+fn live_loan(may: &BTreeSet<MayFact>, loan: crate::ids::LoanRoleId) -> bool {
+    may.contains(&MayFact::live_loan(loan))
+}
+
+fn release_loan_holder(
+    shape: &ContextShape,
+    may: &mut BTreeSet<MayFact>,
+    must: &mut BTreeSet<MustFact>,
+    holder: SlotId,
+) {
+    let directly_held: BTreeSet<crate::ids::LoanRoleId> = may
+        .iter()
+        .filter_map(|fact| match fact {
+            MayFact::HeldBy(loan, candidate) if *candidate == holder => Some(*loan),
+            _ => None,
+        })
+        .collect();
+    let released: BTreeSet<crate::ids::LoanRoleId> = directly_held
+        .iter()
+        .copied()
+        .filter(|loan| {
+            may.iter().any(|fact| {
+                matches!(fact, MayFact::HeldBy(candidate, other) if candidate == loan && *other != holder)
+            })
+        })
+        .collect();
+    let mut ending: BTreeSet<crate::ids::LoanRoleId> =
+        directly_held.difference(&released).copied().collect();
+    loop {
+        let mut grew = false;
+        for fact in may.iter() {
+            if let MayFact::Parent(child, parent) = fact {
+                if ending.contains(parent) && ending.insert(*child) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let released: BTreeSet<crate::ids::LoanRoleId> =
+        released.difference(&ending).copied().collect();
+    for loan in &released {
+        may.remove(&MayFact::held_by(*loan, holder));
+    }
+
+    let mut targeted = BTreeSet::new();
+    for loan in &ending {
+        for fact in may.iter() {
+            if let MayFact::Targets(candidate, slot) = fact {
+                if candidate == loan {
+                    targeted.insert(*slot);
+                }
+            }
+        }
+    }
+    may.retain(|fact| !loan_fact_ends(fact, &ending));
+
+    super::transfer::restore_after_ending_loans(shape, may, must, &targeted);
+    for slot in targeted {
+        let still_targeted = may.iter().any(|fact| match fact {
+            MayFact::LiveLoan(loan) => {
+                let self_held = may.iter().any(|held| {
+                    matches!(held, MayFact::HeldBy(candidate, holder) if candidate == loan && *holder == slot)
+                });
+                !self_held
+                    && may.iter().any(|target_fact| {
+                        matches!(target_fact, MayFact::Targets(candidate, target) if candidate == loan && *target == slot)
+                    })
+            }
+            _ => false,
+        });
+        if !still_targeted {
+            must.insert(MustFact::can_read(slot));
+            must.insert(MustFact::can_write(slot));
+        }
+    }
+}
+
+fn loan_fact_ends(fact: &MayFact, ending: &BTreeSet<crate::ids::LoanRoleId>) -> bool {
+    match fact {
+        MayFact::LiveLoan(loan)
+        | MayFact::HeldBy(loan, _)
+        | MayFact::Targets(loan, _)
+        | MayFact::NeedsAddress(loan, _)
+        | MayFact::NeedsLifetime(loan, _)
+        | MayFact::SuspendsExclusive(loan)
+        | MayFact::DropGuard(loan, _)
+        | MayFact::RestoreOnEnd(loan, _) => ending.contains(loan),
+        MayFact::Parent(child, parent) => ending.contains(child) || ending.contains(parent),
+        MayFact::Depends(_, _)
+        | MayFact::Cardinality(_, _)
+        | MayFact::Initialization(_, _)
+        | MayFact::FieldInitialization(_, _)
+        | MayFact::MayAlias(_, _)
+        | MayFact::Outstanding(_, _)
+        | MayFact::Implementation(_, _)
+        | MayFact::FamilyMemberMoved(_, _)
+        | MayFact::CursorMemberMoved(_, _) => false,
+    }
+}
+
+/// The `Some` and `None` variants of the prelude `Option` type.
+fn option_variants_for_type(
+    types: &TypeInterner,
+    definitions: &Definitions,
+    ty: crate::ids::TypeId,
+) -> Option<(crate::ids::VariantId, crate::ids::VariantId)> {
+    let crate::types::TypeKind::Nominal { definition, .. } = types.get(ty)? else {
+        return None;
+    };
+    let option = definitions.prelude_type_ids()?.option;
+    if *definition != option {
+        return None;
+    }
+    let variants = definitions.type_def(*definition)?.variants()?;
+    let named = |name: &str| {
+        variants
+            .iter()
+            .find(|variant| definitions.symbol_name(variant.name) == Some(name))
+            .map(|variant| variant.id)
+    };
+    Some((named("Some")?, named("None")?))
+}
+
+fn insert_option_tagged(
+    output: &mut AbstractState,
+    key: PartitionKey,
+    base: BaseState,
+    position: Option<usize>,
+    variant: Option<crate::ids::VariantId>,
+) {
+    let key = match (position, variant) {
+        (Some(position), Some(variant)) => {
+            key.with_label_at(position, ObservationLabel::Tag(variant))
+        }
+        _ => key,
+    };
+    output.insert_join(key, base);
+}
+
+fn install_option_destination(
+    _shape: &ContextShape,
+    must: &mut BTreeSet<MustFact>,
+    destination: SlotId,
+    _some: bool,
+) {
+    must.remove(&MustFact::vacant(destination));
+    must.remove(&MustFact::frame_completed(destination));
+    must.remove(&MustFact::can_write(destination));
+    must.insert(MustFact::full(destination));
+    must.insert(MustFact::owns(destination));
+    must.insert(MustFact::can_read(destination));
+}
+
+/// Analysis kind for a single-body intrinsic call when no prepared shape kind is
+/// available. The standard registry is built from the explicit prelude
+/// definitions; this is not an ordinal `IntrinsicId` arithmetic fallback.
+fn standard_intrinsic_kind(id: crate::ids::IntrinsicId) -> Option<IntrinsicKind> {
+    static REGISTRY: OnceLock<BTreeMap<crate::ids::IntrinsicId, IntrinsicKind>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| {
+            let mut types = TypeInterner::new();
+            let prelude = crate::types::prelude::Prelude::new(&mut types);
+            prelude
+                .intrinsics
+                .iter()
+                .map(|definition| (definition.id, definition.intrinsic_kind))
+                .collect()
+        })
+        .get(&id)
+        .copied()
+}
+
+fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall> {
+    match kind? {
+        IntrinsicKind::Spawn | IntrinsicKind::Join => None,
+        IntrinsicKind::AtomicNew => Some(IntrinsicCall::AtomicNew),
+        IntrinsicKind::AtomicLoad => Some(IntrinsicCall::AtomicRead),
+        IntrinsicKind::AtomicStore
+        | IntrinsicKind::AtomicExchange
+        | IntrinsicKind::AtomicCompareExchange => Some(IntrinsicCall::AtomicWrite),
+        IntrinsicKind::AtomicFetchAdd | IntrinsicKind::AtomicFetchSub => {
+            Some(IntrinsicCall::AtomicArithmetic)
+        }
+        IntrinsicKind::RequestCancel => Some(IntrinsicCall::Cancel),
+        IntrinsicKind::CancelRequested => Some(IntrinsicCall::CancellationState),
+        IntrinsicKind::SharedNew => Some(IntrinsicCall::SharedNew),
+        IntrinsicKind::SharedRetain => Some(IntrinsicCall::SharedRetain),
+        IntrinsicKind::SharedTryClaim => Some(IntrinsicCall::SharedTryClaim),
+        IntrinsicKind::ClaimMut => Some(IntrinsicCall::ClaimMut),
+        IntrinsicKind::SharedPublish => Some(IntrinsicCall::SharedPublish),
+        IntrinsicKind::SharedRelease => Some(IntrinsicCall::SharedRelease),
+        IntrinsicKind::Array => Some(IntrinsicCall::Array),
+        IntrinsicKind::Len => Some(IntrinsicCall::Len),
+        IntrinsicKind::Push => Some(IntrinsicCall::Push),
+        IntrinsicKind::Remove => Some(IntrinsicCall::Remove),
+        IntrinsicKind::Clear => Some(IntrinsicCall::Clear),
+        IntrinsicKind::Boxed => Some(IntrinsicCall::Boxed),
+        IntrinsicKind::Unbox => Some(IntrinsicCall::Unbox),
+        IntrinsicKind::Print => Some(IntrinsicCall::Print),
+        IntrinsicKind::PrintI64 => Some(IntrinsicCall::PrintI64),
+        IntrinsicKind::ParseI64 => Some(IntrinsicCall::ParseI64),
+        IntrinsicKind::Abort => Some(IntrinsicCall::Abort),
+        IntrinsicKind::MatrixFromValues => Some(IntrinsicCall::MatrixFromValues),
+        IntrinsicKind::MatrixRows => Some(IntrinsicCall::MatrixRows),
+        IntrinsicKind::RowCount => Some(IntrinsicCall::RowCount),
+        IntrinsicKind::ColumnCount => Some(IntrinsicCall::ColumnCount),
+        IntrinsicKind::SplitRows => Some(IntrinsicCall::SplitRows),
+        IntrinsicKind::TakeRow => Some(IntrinsicCall::TakeRow),
+        IntrinsicKind::AppendRows => Some(IntrinsicCall::AppendRows),
+        IntrinsicKind::TryRowLayout => Some(IntrinsicCall::TryRowLayout),
+        IntrinsicKind::ElementMut => Some(IntrinsicCall::ElementMut),
+        IntrinsicKind::RecombineRows => Some(IntrinsicCall::RecombineRows),
+        IntrinsicKind::SplitAt => Some(IntrinsicCall::SplitAt),
+        IntrinsicKind::RecombineSlices => Some(IntrinsicCall::RecombineSlices),
+        _ => None,
+    }
+}
+
+/// A reached block outside the reverse closure of all exits cannot return.
+fn closed_loop_blocks(
+    body: &TypedBody,
+    shape: &ContextShape,
+    reached: &PointStates,
+) -> BTreeSet<BlockId> {
+    let mut predecessors = BTreeMap::<BlockId, Vec<BlockId>>::new();
+    let mut pending = Vec::new();
+    let mut reachable = BTreeSet::new();
+    for (id, block) in body.iter_blocks() {
+        let point = ProgramPoint::new(id, block.operations.len() as u32);
+        if !reached.contains_key(&point) {
+            continue;
+        }
+        reachable.insert(id);
+        let edges = match &block.terminator.kind {
+            TerminatorKind::Branch {
+                condition: crate::mir::Operand::Local(local),
+                then_block,
+                else_block,
+            } => match reached
+                .get(&point)
+                .and_then(|input| super::transfer::branch_value(shape, input, *local))
+            {
+                Some(true) => vec![*then_block],
+                Some(false) => vec![*else_block],
+                None => vec![*then_block, *else_block],
+            },
+            TerminatorKind::Suspend { .. } => {
+                pending.push(id);
+                continue;
+            }
+            other => crate::mir::successors(other),
+        };
+        if edges.is_empty() {
+            pending.push(id);
+        }
+        for next in edges {
+            predecessors.entry(next).or_default().push(id);
+            if !reached.contains_key(&ProgramPoint::new(next, 0)) {
+                pending.push(id);
+            }
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if reachable.remove(&id) {
+            pending.extend(predecessors.remove(&id).unwrap_or_default());
+        }
+    }
+    reachable
+}
+
+/// Find a caller target that does not satisfy its exit contract.
+fn missing_exit_target(
+    exit: &AbstractState,
+    mapping: &crate::analysis::boundary::CallMapping,
+    caller_shape: &ContextShape,
+    label: ExitLabel,
+) -> Option<SlotId> {
+    for target in &mapping.shared_targets {
+        if mapping.partial_shared_views.contains(target)
+            && !mapping.ordinary_targets.contains(target)
+            && !mapping.vacant_targets.contains(target)
+        {
+            continue;
+        }
+        let ordinary = mapping.ordinary_targets.contains(target);
+        let vacant = mapping.vacant_targets.contains(target) && !ordinary;
+        for (_, base) in exit.iter() {
+            let Some(must) = base.must() else {
+                continue;
+            };
+            let is_field = caller_shape.is_field_slot(*target);
+            if must.contains(&MustFact::full(*target))
+                || (is_field && must.contains(&MustFact::field_full(*target)))
+            {
+                continue;
+            }
+            if matches!(label, ExitLabel::Err)
+                && vacant
+                && (must.contains(&MustFact::vacant(*target))
+                    || (is_field && must.contains(&MustFact::field_vacant(*target))))
+            {
+                continue;
+            }
+            // The caller can repair or drop each field of a partially moved value.
+            if matches!(label, ExitLabel::Err)
+                && vacant
+                && super::boundary::fields_have_known_presence(base, caller_shape, *target)
+            {
+                continue;
+            }
+            return Some(*target);
+        }
+    }
+    None
+}
+
+/// Install the caller destination's `Ok`/`Err` tag for one callee exit.
+fn install_result_label(
+    state: AbstractState,
+    result_exit: Option<ResultExit>,
+    caller_shape: &ContextShape,
+    destination: SlotId,
+    label: ExitLabel,
+) -> AbstractState {
+    let (Some(result_exit), ExitLabel::Ok | ExitLabel::Err) = (result_exit, label) else {
+        return state;
+    };
+    let Some(position) = caller_shape.variant_position_for_slot(destination) else {
+        return state;
+    };
+    let variant = match label {
+        ExitLabel::Ok => result_exit.ok_variant,
+        ExitLabel::Err => result_exit.err_variant,
+        ExitLabel::Ordinary => return state,
+    };
+    let mut tagged = AbstractState::new();
+    for (key, base) in state.iter() {
+        tagged.insert_join(
+            key.with_label_at(position, ObservationLabel::Tag(variant)),
+            base.clone(),
+        );
+    }
+    tagged
+}
+
+fn translate_partitions(
+    state: &AbstractState,
+    destination: &PartitionKey,
+    positions: &[(usize, usize)],
+) -> AbstractState {
+    let mut translated = AbstractState::new();
+    for (source, base) in state.iter() {
+        let key = positions
+            .iter()
+            .fold(destination.clone(), |key, (from, to)| {
+                key.with_label_at(*to, source.label_at(*from))
+            });
+        translated.insert_join(key, base.clone());
+    }
+    translated
+}
+
+fn prepare_failure(error: PrepareError, body: BodyId) -> AnalysisFailure {
+    AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None))
+}
+
+fn unsupported_operation_feature(kind: &OperationKind) -> UnsupportedFeature {
+    match kind {
+        OperationKind::Cleanup { .. } => UnsupportedFeature::Cleanup,
+        OperationKind::Construct {
+            kind: AggregateKind::ClosureEnvironment { .. } | AggregateKind::CallableEnvironment(_),
+            ..
+        } => UnsupportedFeature::Callable,
+        OperationKind::Unary { .. }
+        | OperationKind::Binary { .. }
+        | OperationKind::Convert { .. } => UnsupportedFeature::Numeric,
+        _ => UnsupportedFeature::Operation,
+    }
+}

@@ -1,0 +1,5 @@
+struct Bad {
+    field: Missing;
+}
+
+fn main() -> void {}

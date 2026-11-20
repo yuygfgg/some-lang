@@ -1,0 +1,186 @@
+use some_lang::analysis::AnalysisLimits;
+use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
+use some_lang::driver::{check_main, compile_source};
+
+fn checked(text: &str) -> Result<(), Vec<Diagnostic>> {
+    let program = compile_source("drop_checks.lang", text)?;
+    check_main(program, &AnalysisLimits::default()).map(|_| ())
+}
+
+fn rejected(text: &str, message: &str) {
+    let errors = checked(text).expect_err("expected a rejected destructor access");
+    assert!(
+        errors
+            .iter()
+            .any(|error| matches!(error.code, DiagnosticCode::Capability(_))
+                && (error.message.contains(message)
+                    || error.notes.iter().any(|note| note.contains(message)))),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn moving_or_dropping_an_owned_field_would_leave_a_partial_receiver() {
+    for stmt in ["let v = move g.payload;", "drop g.payload;"] {
+        rejected(
+            &format!(
+                "struct G {{ payload: Box<i64>; }} drop(g: &mut G) {{}}
+             fn main() -> void {{ let g = G {{ payload: boxed(11) }}; {stmt} }}"
+            ),
+            "field of a value with a destructor",
+        );
+    }
+}
+
+#[test]
+fn generic_callee_cannot_vacate_a_borrowed_destructor_field_even_if_it_repairs_it() {
+    rejected(
+        "struct G { payload: Box<i64>; } drop(g: &mut G) {}
+        fn repair<T>(slot: &mut T) -> void { let v = move *slot; *slot = move v; }
+        fn main() -> void {
+            let @g = G { payload: boxed(7) }; repair(&mut g.payload);
+        }",
+        "field of a value with a destructor",
+    );
+}
+
+#[test]
+fn field_replacement_and_access_to_an_external_referent_are_allowed() {
+    checked(
+        "struct G { payload: Box<i64>; external: &mut i64; }
+        drop(g: &mut G) { (*g).payload = boxed(4); *(*g).external = 5; }
+        fn main() -> void {
+            let @n: i64 = 0;
+            let @g = G { payload: boxed(7), external: &mut n };
+            g.payload = boxed(12);
+            drop g;
+        }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn receiver_cannot_be_replaced_through_a_helper_but_another_value_can() {
+    let head = "struct G { n: i64; }
+        fn overwrite(g: &mut G) -> void { *g = G { n: 2 }; }";
+    rejected(
+        &format!(
+            "{head} drop(g: &mut G) {{ overwrite(g); }}
+        fn main() -> void {{ let g = G {{ n: 1 }}; }}"
+        ),
+        "active destructor receiver",
+    );
+    checked(&format!(
+        "{head} drop(g: &mut G) {{ (*g).n = 3; }}
+        fn main() -> void {{ let @g = G {{ n: 1 }}; overwrite(&mut g); }}"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn indirect_calls_cannot_destroy_the_receiver() {
+    rejected(
+        "struct G { n: i64; }
+        fn replace(g: &mut G) -> void { *g = G { n: 9 }; }
+        drop(g: &mut G) { let f: fn(&mut G) -> void = replace; f(&mut *g); }
+        fn main() -> void { let g = G { n: 1 }; }",
+        "active destructor receiver",
+    );
+}
+
+#[test]
+fn receiver_can_be_forwarded_to_a_helper_that_only_mutates_a_field() {
+    checked(
+        "struct G { n: i64; }
+        fn update(g: &mut G) -> void { (*g).n = 7; }
+        drop(g: &mut G) { update(g); }
+        fn main() -> void { let g = G { n: 1 }; }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn vacancy_marker_cannot_authorize_a_partial_move_out_of_a_destructor_type() {
+    rejected(
+        "struct G { payload: Box<i64>; } drop(g: &mut G) {}
+        fn take(vacant slot: &mut Box<i64>) -> Result<void, void> {
+            let lost = move *slot; Result::Err(())
+        }
+        fn main() -> void { let @g = G { payload: boxed(5) }; take(vacant &mut g.payload); }",
+        "field of a value with a destructor",
+    );
+}
+
+#[test]
+fn destructor_can_move_and_restore_a_referent_owned_elsewhere() {
+    checked(
+        "struct G { external: &mut Box<i64>; }
+        drop(g: &mut G) {
+            let x = move *(*g).external;
+            *(*g).external = move x;
+        }
+        fn main() -> void { let @n = boxed(12); let g = G { external: &mut n }; }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn moving_a_constructed_field_out_before_its_parent_is_complete_is_allowed() {
+    checked(
+        "struct G { a: Box<i64>; b: Box<i64>; } drop(g: &mut G) {}
+        fn main() -> void {
+            let @g: G; g.a = boxed(7); let a = move g.a; drop a;
+        }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn clearing_and_releasing_containers_follow_destructor_writes_to_an_external_flag() {
+    for setup in [
+        "let @a: Array<G> = [move g]; clear(&mut a);",
+        "let a = shared(move g); release(move a);",
+        "let a = boxed(move g); drop a;",
+    ] {
+        let source = format!(
+            "struct G {{ flag: &mut bool; }}
+            drop(g: &mut G) {{ *(*g).flag = true; }}
+            fn main() -> void {{
+                let @flag = false; let g = G {{ flag: &mut flag }};
+                {setup}
+                let x = boxed(0); drop x;
+                if (flag) {{ drop x; }}
+            }}"
+        );
+        let errors = checked(&source).expect_err(&source);
+        assert!(
+            errors
+                .iter()
+                .any(|err| matches!(err.code, DiagnosticCode::Capability(_))
+                    && err.primary.start as usize >= source.find("if (flag)").unwrap()),
+            "{source}\n{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_element_destructor_effects_cannot_keep_stale_callable_alternatives() {
+    let errors = checked(
+        "struct G { target: &mut fn() -> void; }
+        fn first() -> void {} fn second() -> void {}
+        drop(g: &mut G) { *(*g).target = second; }
+        fn main() -> void {
+            let @f: fn() -> void = first;
+            let @a = array::<G>(); push(&mut a, G { target: &mut f });
+            clear(&mut a);
+            f();
+        }",
+    )
+    .expect_err("summary must account for the replacement callable");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("destructor effects")),
+        "{errors:?}"
+    );
+}

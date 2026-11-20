@@ -1,0 +1,345 @@
+//! Runtime/CLI audit fixes for slice-backed byte intrinsics, non-UTF-8 argv,
+//! partial aggregate initialization, loop temporary destinations, and runtime
+//! authority over generator/matrix resource invariants.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use some_lang::analysis::limits::AnalysisLimits;
+use some_lang::driver::{
+    build_runtime_program, check_main, compile_source, execute_checked, run_cli, CheckedProgram,
+    CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
+};
+use some_lang::ids::BodyId;
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
+use some_lang::source::SourceMap;
+
+fn compile(text: &str) -> CompiledProgram {
+    compile_source("audit2_runtime_cli.lang", text)
+        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
+}
+
+fn checked(text: &str) -> CheckedProgram {
+    let program = compile(text);
+    check_main(program, &AnalysisLimits::default())
+        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
+}
+
+fn output_of(outcome: ExecutionOutcome) -> Vec<u8> {
+    match outcome {
+        ExecutionOutcome::Returned { output, .. } => output,
+        other => panic!("expected a normal return, got {other:?}"),
+    }
+}
+
+fn run_checked(text: &str) -> Vec<u8> {
+    output_of(execute_checked(
+        &checked(text),
+        ExecutionLimits::unlimited(),
+    ))
+}
+
+fn main_body(program: &CompiledProgram) -> BodyId {
+    let definition = program.definitions.value("main").expect("main").def_id;
+    *program.body_of.get(&definition).expect("main body")
+}
+
+/// Execute the compiled main without asking the static checker. This isolates
+/// concrete runtime behavior for programs whose analysis disposition is owned
+/// by another subsystem.
+fn run_unchecked(text: &str) -> ExecutionOutcome {
+    let program = compile(text);
+    let main = main_body(&program);
+    let runtime = build_runtime_program(&program);
+    Machine::new(&runtime, ExecutionLimits::unlimited()).execute(main)
+}
+
+fn assert_resource_violation(text: &str) {
+    let diagnostics = check_main(compile(text), &AnalysisLimits::default())
+        .expect_err("the capability checker must reject this operation");
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.code,
+            some_lang::diagnostic::DiagnosticCode::Capability(
+                some_lang::diagnostic::CapabilityCode::MissingPermission
+            )
+        )),
+        "{diagnostics:?}"
+    );
+    let outcome = run_unchecked(text);
+    assert!(
+        matches!(outcome, ExecutionOutcome::ResourceViolation { .. }),
+        "{outcome:?}"
+    );
+}
+
+struct TempSource {
+    path: PathBuf,
+}
+
+impl TempSource {
+    fn new(contents: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let ordinal = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "some-lang-audit2-{}-{ordinal}.lang",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temporary source");
+        Self { path }
+    }
+}
+
+impl Drop for TempSource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[test]
+fn print_and_parse_accept_array_inline_and_subslice_byte_views() {
+    assert_eq!(
+        run_checked("fn main() -> void { let a: Array<u8> = [65, 66]; print(&a[..]); }\n"),
+        b"AB"
+    );
+    assert_eq!(
+        run_checked("fn main() -> void { let a: [u8; 3] = [65, 66, 67]; print(&a[..]); }\n"),
+        b"ABC"
+    );
+    assert_eq!(
+        run_checked("fn main() -> void { let a: Array<u8> = [65, 66, 67]; print(&a[1..3]); }\n"),
+        b"BC"
+    );
+    assert_eq!(
+        run_checked(
+            "fn main() -> void {\n\
+                 let a: Array<u8> = [52, 50];\n\
+                 match (parse_i64(&a[..])) {\n\
+                     Result::Ok(v) => { print_i64(v); },\n\
+                     Result::Err(e) => { drop e; print_i64(-1); },\n\
+                 }\n\
+             }\n"
+        ),
+        b"42"
+    );
+    assert_eq!(
+        run_checked(
+            "fn main() -> void {\n\
+                 let a: [u8; 3] = [45, 52, 50];\n\
+                 match (parse_i64(&a[..])) {\n\
+                     Result::Ok(v) => { print_i64(v); },\n\
+                     Result::Err(e) => { drop e; print_i64(-1); },\n\
+                 }\n\
+             }\n"
+        ),
+        b"-42"
+    );
+    assert_eq!(
+        run_checked(
+            "fn main() -> void {\n\
+                 let a: Array<u8> = [52, 50];\n\
+                 let s = &a[..];\n\
+                 match (parse_i64(&s[..])) {\n\
+                     Result::Ok(v) => { print_i64(v); },\n\
+                     Result::Err(e) => { drop e; print_i64(-1); },\n\
+                 }\n\
+             }\n"
+        ),
+        b"42"
+    );
+}
+
+#[test]
+fn print_consumes_both_split_half_shared_views() {
+    let source = "fn main() -> void {\n\
+        let @a: Array<u8> = [65, 66, 67];\n\
+        let (l, r) = split_at(&mut a[..], 1);\n\
+        print(&*l);\n\
+        print(&*r);\n\
+    }\n";
+    assert_eq!(output_of(run_unchecked(source)), b"ABC");
+}
+
+#[test]
+fn non_utf8_argv_is_a_structured_exit_two_without_panicking() {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::process::Command;
+
+        let argument = OsString::from_vec(b"run\xff".to_vec());
+        let output = Command::new(env!("CARGO_BIN_EXE_some-lang"))
+            .arg(argument)
+            .output()
+            .expect("spawn some-lang with non-UTF-8 argument");
+        assert_eq!(output.status.code(), Some(EXIT_USAGE_IO_RESOURCE_LIMIT));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("not valid UTF-8"), "{stderr}");
+    }
+}
+
+#[test]
+fn componentwise_initialization_runs_and_partial_drop_skips_vacant_components() {
+    let full = "struct R { a: i64; b: i64; }\n\
+        fn main() -> void {\n\
+            let @r: R;\n\
+            r.a = 1;\n\
+            r.b = 2;\n\
+            drop r;\n\
+            print_i64(0);\n\
+        }\n";
+    assert_eq!(output_of(run_unchecked(full)), b"0");
+
+    let partial = "struct R { a: Box<i64>; b: Box<i64>; }\n\
+        fn main() -> void {\n\
+            let @r: R;\n\
+            r.a = boxed(1);\n\
+            drop r;\n\
+            print_i64(0);\n\
+        }\n";
+    assert_eq!(output_of(run_unchecked(partial)), b"0");
+
+    let inline = "fn main() -> void {\n\
+            let @a: [Box<i64>; 2];\n\
+            a[0] = boxed(1);\n\
+            a[1] = boxed(2);\n\
+            drop a;\n\
+            print_i64(0);\n\
+        }\n";
+    assert_eq!(output_of(run_unchecked(inline)), b"0");
+
+    let inline_partial = "fn main() -> void {\n\
+            let @a: [Box<i64>; 2];\n\
+            a[0] = boxed(1);\n\
+            drop a;\n\
+            print_i64(0);\n\
+        }\n";
+    assert_eq!(output_of(run_unchecked(inline_partial)), b"0");
+}
+
+#[test]
+fn reused_compiler_temporary_call_destinations_are_cleared_in_loops() {
+    assert_eq!(
+        run_checked(
+            "fn id(x: i64) -> i64 { x }\n\
+             fn main() -> void {\n\
+                 let @sum: i64 = 0;\n\
+                 for (i in 0..2) { sum += id(i); }\n\
+                 print_i64(sum);\n\
+             }\n"
+        ),
+        b"1"
+    );
+    assert_eq!(
+        run_checked(
+            "fn idb(x: bool) -> bool { x }\n\
+             fn main() -> void {\n\
+                 let @sum: i64 = 0;\n\
+                 for (i in 0..3) { if (idb(i < 2)) { sum += 1; } }\n\
+                 print_i64(sum);\n\
+             }\n"
+        ),
+        b"2"
+    );
+    assert_eq!(
+        run_checked(
+            "fn next(@x: &mut i64) -> i64 { *x += 1; *x }\n\
+             fn main() -> void {\n\
+                 let @i: i64 = 0;\n\
+                 let @sum: i64 = 0;\n\
+                 while (next(&mut i) < 3) { sum += 1; }\n\
+                 print_i64(sum);\n\
+                 print_i64(i);\n\
+             }\n"
+        ),
+        b"23"
+    );
+}
+
+#[test]
+fn dropping_a_generator_frame_with_a_live_yielded_item_is_blocked_at_runtime() {
+    let source = "gen each_mut(xs: &mut [i64; 3]) -> &mut i64 {\n\
+        let @i: usize = 0;\n\
+        while (i < 3) { yield &mut (*xs)[i]; i += 1; }\n\
+    }\n\
+    fn main() -> void {\n\
+        let @xs: [i64; 3] = [1, 2, 3];\n\
+        let @g = each_mut(&mut xs);\n\
+        let a = resume(&mut g);\n\
+        drop g;\n\
+        drop a;\n\
+    }\n";
+    assert_resource_violation(source);
+}
+
+#[test]
+fn box_matrix_unbox_with_a_live_view_remains_a_runtime_error() {
+    let source = "fn main() -> void {\n\
+        let @b = boxed(matrix_from_values(2, 1, [1,2]));\n\
+        let @v = matrix_rows(&mut *b);\n\
+        let @m = unbox(move b);\n\
+        drop v; drop m;\n\
+    }\n";
+    assert_resource_violation(source);
+}
+
+#[test]
+fn cross_domain_matrix_append_remains_a_runtime_error() {
+    let source = "fn make() -> Matrix<i64> { matrix_from_values(2, 1, [1,2]) }\n\
+        fn main() -> void {\n\
+            let @a = make();\n\
+            let @b = make();\n\
+            let @va = matrix_rows(&mut a);\n\
+            let @vb = matrix_rows(&mut b);\n\
+            let (@ea, @ra) = split_rows(move va, 1);\n\
+            append_rows(&mut vb, move ra);\n\
+            drop ea; drop vb;\n\
+        }\n";
+    assert_resource_violation(source);
+}
+
+#[test]
+fn stale_partial_coverage_recombine_remains_a_runtime_error() {
+    let source = "fn main() -> void {\n\
+        let @m = matrix_from_values(3, 1, [10,20,30]);\n\
+        let @v = matrix_rows(&mut m);\n\
+        let (@a, @r) = split_rows(move v, 0);\n\
+        match (take_row(&mut r)) { Option::Some(@x) => { append_rows(&mut a, move x); }, Option::None => { abort(); }, }\n\
+        match (take_row(&mut r)) { Option::Some(@x) => { drop x; }, Option::None => { abort(); }, }\n\
+        match (take_row(&mut r)) { Option::Some(@x) => { append_rows(&mut a, move x); }, Option::None => { abort(); }, }\n\
+        let @w = recombine_rows(move a, move r);\n\
+        drop w; drop m;\n\
+    }\n";
+    assert_resource_violation(source);
+}
+
+#[test]
+fn dump_mode_labels_and_usage_failures_are_structured() {
+    let mut sources = SourceMap::new();
+    let outcome = run_cli(
+        ["dump".to_owned(), "trace".to_owned(), "A".to_owned()].into_iter(),
+        &mut sources,
+    );
+    assert_eq!(outcome.code, EXIT_USAGE_IO_RESOURCE_LIMIT);
+    assert!(outcome
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("unknown dump mode")));
+    assert!(outcome.output.is_empty());
+
+    let source = TempSource::new("fn main() -> void { let x: i64 = true; }\n");
+    let mut sources = SourceMap::new();
+    let outcome = run_cli(
+        [
+            "dump".to_owned(),
+            "analysis".to_owned(),
+            source.path.to_string_lossy().into_owned(),
+        ]
+        .into_iter(),
+        &mut sources,
+    );
+    assert_eq!(outcome.code, EXIT_SOURCE_REJECTED);
+    assert_eq!(outcome.output, b"analysis rejected\n");
+}

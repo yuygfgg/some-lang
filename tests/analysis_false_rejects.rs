@@ -1,0 +1,463 @@
+//! Regression coverage for the remaining audit2 analysis false rejections.
+//!
+//! Each accepted program below was rejected by `check` but is valid under the
+//! documented owner-handle, external-loan, and returned-reborrow rules; the
+//! concrete runtime accepts and executes it. Invalid moved/dropped-storage
+//! programs remain rejected with C001, and the matrix-owner moves that the
+//! runtime itself rejects stay conservative.
+
+use some_lang::analysis::AnalysisLimits;
+use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+
+fn compile(name: &str, source: &str) -> CompiledProgram {
+    compile_source(name, source)
+        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
+}
+
+fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
+    let program = compile(name, source);
+    let checked = check_main(program, &AnalysisLimits::default())
+        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
+    match execute_checked(&checked, ExecutionLimits::unlimited()) {
+        ExecutionOutcome::Returned { output, .. } => output,
+        other => panic!("expected `{name}` to return normally, got {other:?}"),
+    }
+}
+
+fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
+    assert!(
+        diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.code,
+            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
+        )),
+        "expected `{name}` to fail with C001, got {diagnostics:?}"
+    );
+}
+
+fn rejects(name: &str, source: &str) {
+    let program = compile(name, source);
+    let diagnostics = check_main(program, &AnalysisLimits::default())
+        .expect_err(&format!("expected `{name}` to be rejected"));
+    assert_c001(name, &diagnostics);
+}
+
+#[test]
+fn boolean_values_follow_writes_and_calls() {
+    let program = |value: &str, call: &str| {
+        format!(
+            "fn id<T>(x: T) -> T {{ move x }}
+         fn set(p: &mut bool) -> void {{ *p = {value}; }}
+         fn main() -> void {{
+             let @x: i64; let @b = true;
+             {{ let r = &mut b; {call} }}
+             b = id(b);
+             if (b) {{ x = 7; }}
+             print_i64(x);
+         }}"
+        )
+    };
+    for write in ["*r = false;", "set(&mut *r);"] {
+        rejects("false_after_write.lang", &program("false", write));
+    }
+    assert_eq!(
+        accepts_and_runs("true_after_write.lang", &program("true", "*r = true;")),
+        b"7"
+    );
+
+    let loop_and_copy = "fn f(@b: bool) -> void {
+        let @i = 0; while (i < 2) { i += 1; }
+        let @x: i64; b = b; if (b) { x = 9; b = false; } print_i64(x);
+    } fn main() -> void { f(true); }";
+    assert_eq!(accepts_and_runs("loop_and_copy.lang", loop_and_copy), b"9");
+}
+
+#[test]
+fn enum_tag_changes_through_an_alias() {
+    rejects(
+        "changed_tag.lang",
+        "enum E { A, B }
+        fn main() -> void {
+            let @x: i64; let @e = E::A;
+            { let r = &mut e; *r = E::B; }
+            match (e) { E::A => { x = 1; }, E::B => {}, }
+            print_i64(x);
+        }",
+    );
+}
+
+#[test]
+fn copied_record_capture_keeps_its_lender_until_drop() {
+    let program = |operations| {
+        format!(
+            "struct S {{ r: &i64; }}
+        fn main() -> void {{
+            let @x = 1; let s = S {{ r: &x }};
+            let f = || *s.r; drop s; {operations}
+        }}"
+        )
+    };
+    assert_eq!(
+        accepts_and_runs(
+            "capture_drop.lang",
+            &program("print_i64(f()); drop f; x = 2; print_i64(x);")
+        ),
+        b"12"
+    );
+    rejects("capture_live.lang", &program("x = 2; print_i64(f());"));
+}
+
+#[test]
+fn nested_capture_preserves_both_reference_targets() {
+    let program = |operation| {
+        format!(
+            "
+        struct Pair {{ left: &i64; right: &i64; }}
+        struct Wrapper {{ pair: Pair; }}
+        fn main() -> void {{
+            let @x = 2; let @y = 5;
+            let s = Wrapper {{ pair: Pair {{ left: &x, right: &y }} }};
+            let f = || s.pair.right; drop s;
+            let selected = f(); drop f;
+            {operation}
+            print_i64(*selected);
+        }}"
+        )
+    };
+    assert_eq!(accepts_and_runs("sibling.lang", &program("x = 3;")), b"5");
+    rejects("target.lang", &program("y = 3;"));
+    let erased = |operation| {
+        program(operation).replace(
+            "let f =",
+            "let n = 0; let other = || n; drop other; let f: fn() -> &i64 =",
+        )
+    };
+    assert_eq!(
+        accepts_and_runs("erased_sibling.lang", &erased("x = 3;")),
+        b"5"
+    );
+    rejects("erased_target.lang", &erased("y = 3;"));
+}
+
+#[test]
+fn unused_bindings_end_their_loans_at_scope_exit() {
+    for scope in [
+        "{ let r = &mut x; }",
+        "if (true) { let r = &x; }",
+        "while (true) { let r = &mut x; break; }",
+        "match (true) { true => { let r = &x; }, false => {}, }",
+    ] {
+        let source = format!("fn main() -> void {{ let @x = 1; {scope} x = 2; print_i64(x); }}");
+        assert_eq!(
+            accepts_and_runs("unused_borrow.lang", &source),
+            b"2",
+            "{scope}"
+        );
+    }
+}
+
+#[test]
+fn interleaved_sibling_frames_from_one_body_are_distinct() {
+    accepts_and_runs(
+        "false_rejects_interleaved_sibling_frames.lang",
+        r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+fn main() -> void {
+    let @xs: [i64; 3] = [1, 2, 3];
+    let @ys: [i64; 3] = [4, 5, 6];
+    let @g = each_mut(&mut xs);
+    let @h = each_mut(&mut ys);
+    let a = resume(&mut g);
+    drop a;
+    let b = resume(&mut h);
+    drop b;
+    let c = resume(&mut g);
+    drop c;
+    drop h;
+    drop g;
+}
+"#,
+    );
+}
+
+#[test]
+fn frames_in_owned_arrays_resume_twice_and_push_siblings() {
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_array_resume_twice.lang",
+            r#"gen counter(n: i64) -> i64 { let @i: i64 = 0; while (i < n) { yield i; i += 1; } }
+fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
+fn main() -> void {
+    let @a = wrap(counter(2));
+    let x = resume(&mut a[0]);
+    match (move x) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }
+    let y = resume(&mut a[0]);
+    match (move y) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }
+    drop a;
+}
+"#,
+        ),
+        b"01"
+    );
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_array_push_after_resume.lang",
+            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
+fn main() -> void {
+    let @xs: [i64; 3] = [1, 2, 3];
+    let @ys: [i64; 3] = [4, 5, 6];
+    let @a = wrap(each_mut(&mut xs));
+    let x = resume(&mut a[0]);
+    drop x;
+    push(&mut a, each_mut(&mut ys));
+    drop a;
+    print_i64(1);
+}
+"#,
+        ),
+        b"1"
+    );
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_array_two_elements.lang",
+            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
+fn main() -> void {
+    let @xs: [i64; 3] = [1, 2, 3];
+    let @ys: [i64; 3] = [4, 5, 6];
+    let @a = wrap(each_mut(&mut xs));
+    push(&mut a, each_mut(&mut ys));
+    let x = resume(&mut a[0]);
+    match (move x) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    let y = resume(&mut a[1]);
+    match (move y) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    drop a;
+}
+"#,
+        ),
+        b"14"
+    );
+}
+
+#[test]
+fn external_live_items_allow_unbox_box_and_forward_moves() {
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_unbox_external_live_item.lang",
+            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+fn main() -> void {
+    let @xs: [i64; 3] = [1, 2, 3];
+    let @b = boxed(each_mut(&mut xs));
+    let a = resume(&mut *b);
+    let d = unbox(move b);
+    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    drop d;
+    print_i64(4);
+}
+"#,
+        ),
+        b"14"
+    );
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_box_external_live_item.lang",
+            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+fn main() -> void {
+    let @xs: [i64; 3] = [1, 2, 3];
+    let @g = each_mut(&mut xs);
+    let a = resume(&mut g);
+    let b = boxed(move g);
+    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    drop b;
+    print_i64(4);
+}
+"#,
+        ),
+        b"14"
+    );
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_forward_external_live_item.lang",
+            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+fn fwd<T>(g: T) -> T { move g }
+fn main() -> void {
+    let @xs: [i64; 3] = [1, 2, 3];
+    let @g = each_mut(&mut xs);
+    let a = resume(&mut g);
+    let @h = fwd(move g);
+    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    drop h;
+}
+"#,
+        ),
+        b"1"
+    );
+}
+
+#[test]
+fn owner_handle_moves_keep_element_loans_valid() {
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_array_handle_move_element_loan.lang",
+            r#"fn main() -> void {
+    let @a: Array<i64> = [1, 2, 3];
+    let r = &mut a[0];
+    let b = move a;
+    *r = 9;
+    drop r;
+    print_i64(b[0]);
+    drop b;
+}
+"#,
+        ),
+        b"9"
+    );
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_move_array_handle_element_loan.lang",
+            r#"fn main() -> void {
+    let @a: Array<i64> = [1, 2, 3];
+    let r = &mut a[1];
+    let b = move a;
+    *r = 9;
+    drop r;
+    print_i64(b[1]);
+    drop b;
+}
+"#,
+        ),
+        b"9"
+    );
+}
+
+#[test]
+fn returned_reborrow_pairs_rebase_to_the_surviving_owner() {
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_return_reborrow_param_pair.lang",
+            r#"fn f(r: &mut i64) -> (&mut i64, i64) { (&mut *r, 0) }
+fn main() -> void {
+    let @x: i64 = 1;
+    let r = &mut x;
+    let (c, n) = f(move r);
+    *c = 2;
+    drop c;
+    print_i64(n);
+    x = 3;
+    print_i64(x);
+}
+"#,
+        ),
+        b"03"
+    );
+}
+
+#[test]
+fn moved_and_double_dropped_storage_stays_rejected() {
+    rejects(
+        "false_rejects_double_drop_local.lang",
+        "fn main() -> void { let b = boxed(1); drop b; drop b; }\n",
+    );
+    rejects(
+        "false_rejects_double_drop_field.lang",
+        "struct R { a: Box<i64>; b: Box<i64>; }\n\
+         fn main() -> void { let @r = R { a: boxed(1), b: boxed(2) }; drop r.a; drop r.a; }\n",
+    );
+    rejects(
+        "false_rejects_conditional_drop_then_drop.lang",
+        "struct R { a: Box<i64>; b: Box<i64>; }\n\
+         fn main() -> void {\n\
+             let @r = R { a: boxed(1), b: boxed(2) };\n\
+             let c: bool = true;\n\
+             if (c) { drop r.a; }\n\
+             drop r.a;\n\
+         }\n",
+    );
+    rejects(
+        "false_rejects_drop_after_move.lang",
+        "fn main() -> void { let b = boxed(1); let c = move b; drop b; drop c; }\n",
+    );
+    // Moving `a[0]` leaves that element vacant. Removing a later index does
+    // not repair the hole, so the following read is a genuine use-after-move
+    // and the concrete runtime rejects it as well.
+    rejects(
+        "false_rejects_hole_remove_lower_safe.lang",
+        "fn main() -> void {\n\
+             let @a: Array<i64> = [1, 2, 3];\n\
+             let v = move a[0];\n\
+             let w = remove(&mut a, 2);\n\
+             print_i64(v + w);\n\
+             print_i64(a[0]);\n\
+             drop a;\n\
+         }\n",
+    );
+}
+
+#[test]
+fn valid_vacant_drop_noops_remain_accepted() {
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_vacant_local_drop_only.lang",
+            "fn main() -> void { let @x: i64; drop x; print_i64(0); }\n",
+        ),
+        b"0"
+    );
+    assert_eq!(
+        accepts_and_runs(
+            "false_rejects_vacant_struct_partial_drop.lang",
+            "struct R { a: Box<i64>; b: Box<i64>; }\n\
+             fn main() -> void { let @r: R; r.a = boxed(1); drop r; print_i64(0); }\n",
+        ),
+        b"0"
+    );
+}
+
+#[test]
+fn matrix_owner_moves_with_live_views_stay_conservative() {
+    // These look like owner-handle moves, but the concrete runtime also blocks
+    // them because the matrix payload itself must stay put. Keep the static
+    // rejection rather than accepting a program that exits 4.
+    rejects(
+        "false_rejects_matrix_move_owner_while_view.lang",
+        "fn main() -> void {\n\
+             let @m: Matrix<i64> = matrix_from_values(1, 1, [1]);\n\
+             let v = matrix_rows(&mut m);\n\
+             let n = move m;\n\
+             drop v;\n\
+             drop n;\n\
+         }\n",
+    );
+    rejects(
+        "false_rejects_struct_matrix_move_while_view.lang",
+        "struct S { m: Matrix<i64>; }\n\
+         fn main() -> void {\n\
+             let @s = S { m: matrix_from_values(1, 1, [1]) };\n\
+             let v = matrix_rows(&mut s.m);\n\
+             let t = move s;\n\
+             drop v;\n\
+             drop t;\n\
+         }\n",
+    );
+    rejects(
+        "false_rejects_tuple_matrix_move_while_view.lang",
+        "fn main() -> void {\n\
+             let @t = (matrix_from_values(1, 1, [1]),);\n\
+             let v = matrix_rows(&mut t.0);\n\
+             let u = move t;\n\
+             drop v;\n\
+             drop u;\n\
+         }\n",
+    );
+    rejects(
+        "false_rejects_array_matrix_move_element_while_view.lang",
+        "fn main() -> void {\n\
+             let @a: Array<Matrix<i64>> = [matrix_from_values(1, 1, [1])];\n\
+             let v = matrix_rows(&mut a[0]);\n\
+             let m = move a[0];\n\
+             drop v;\n\
+             drop m;\n\
+             drop a;\n\
+         }\n",
+    );
+}

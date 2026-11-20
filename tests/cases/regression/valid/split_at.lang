@@ -1,0 +1,5 @@
+fn main() -> void {
+    let @a: [i64; 3] = [1, 2, 3];
+    let pair = split_at(&mut a[..], 1);
+    drop pair;
+}

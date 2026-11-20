@@ -1,0 +1,23 @@
+enum MyError {
+    Bad,
+}
+
+fn get(ok: bool) -> Result<i64, MyError> {
+    if (ok) { Result::Ok(5) } else { Result::Err(MyError::Bad) }
+}
+
+fn use_it() -> Result<i64, MyError> {
+    let value = get(true)?;
+    Result::Ok(value + 1)
+}
+
+fn main() -> void {
+    let r = use_it();
+}
+
+fn compute() -> i64 {
+    match (use_it()) {
+        Result::Ok(n) => n,
+        Result::Err(MyError::Bad) => 0,
+    }
+}

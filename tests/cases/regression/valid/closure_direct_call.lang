@@ -1,0 +1,5 @@
+fn main() -> void {
+    let offset: i64 = 10;
+    let add = |v: i64| v + offset;
+    let y: i64 = add(2);
+}

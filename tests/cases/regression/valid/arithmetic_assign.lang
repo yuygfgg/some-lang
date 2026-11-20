@@ -1,0 +1,10 @@
+fn main() -> void {
+    let @x: i64 = 1;
+    x = x + 2;
+}
+
+fn compute() -> i64 {
+    let @x: i64 = 40;
+    x = x + 2;
+    x
+}

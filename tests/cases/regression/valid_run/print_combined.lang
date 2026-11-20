@@ -1,0 +1,5 @@
+fn main() -> void {
+    print("a");
+    print_i64(42);
+    print("\n");
+}

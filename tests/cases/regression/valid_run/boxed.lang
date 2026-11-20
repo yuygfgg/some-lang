@@ -1,0 +1,5 @@
+fn main() -> void {
+    let boxed_value = boxed(41);
+    let payload: i64 = unbox(move boxed_value);
+    print_i64(payload + 1);
+}

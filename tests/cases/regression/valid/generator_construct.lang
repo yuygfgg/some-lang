@@ -1,0 +1,7 @@
+gen values() -> i64 {
+    yield 1;
+}
+
+fn main() -> void {
+    let g = values();
+}

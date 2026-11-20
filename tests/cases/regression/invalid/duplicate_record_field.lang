@@ -1,0 +1,8 @@
+struct Pair {
+    left: i64;
+    right: i64;
+}
+
+fn main() -> void {
+    let p: Pair = Pair { left: 1, left: 2 };
+}

@@ -1,0 +1,3 @@
+fn main() -> void {
+    print("line1\nline2\ttab\\slash\"quote\r");
+}

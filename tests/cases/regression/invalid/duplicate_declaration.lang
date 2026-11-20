@@ -1,0 +1,5 @@
+fn duplicate() -> void {}
+
+fn duplicate() -> void {}
+
+fn main() -> void {}

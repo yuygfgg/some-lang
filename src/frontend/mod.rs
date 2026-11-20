@@ -1,0 +1,19 @@
+//! M2 source frontend: tokens, lexer, AST, parser, and lexical resolution.
+//!
+//! This module performs syntax and local-name resolution. It does not infer
+//! types or produce MIR. Diagnostics are structured values.
+
+pub mod ast;
+pub mod check;
+pub mod lexer;
+pub mod parser;
+pub mod resolve;
+pub mod token;
+
+pub use lexer::{lex, LexOutput};
+pub use parser::{parse_source, parse_tokens, ParseOutput};
+pub use resolve::{
+    let_mutability, pattern_binding_names, Binding, BindingId, BindingKind, BindingMutability,
+    CaptureUse, ClosureCaptures, ExplicitCaptureInput, LocalRef, PatternBindingName, Resolution,
+    ScopeStack,
+};

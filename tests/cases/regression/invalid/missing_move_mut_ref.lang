@@ -1,0 +1,8 @@
+fn set(p: &mut i64, v: i64) -> void { *p = v; }
+
+fn main() -> void {
+    let @x: i64 = 1;
+    let r = &mut x;
+    set(r, 5);
+    let y = x;
+}

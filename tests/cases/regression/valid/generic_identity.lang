@@ -1,0 +1,10 @@
+fn identity<T>(value: T) -> T { move value }
+
+fn main() -> void {
+    let x: i64 = 9;
+    let y: i64 = identity::<i64>(x);
+}
+
+fn compute() -> i64 {
+    identity::<i64>(42)
+}

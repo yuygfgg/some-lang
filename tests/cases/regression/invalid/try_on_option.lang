@@ -1,0 +1,10 @@
+fn maybe() -> Option<i64> {
+    Option::Some(1)
+}
+
+fn use_it() -> Result<i64, i64> {
+    let value = maybe()?;
+    Result::Ok(value)
+}
+
+fn main() -> void {}

@@ -1,0 +1,18 @@
+fn main() -> void {
+    let @total: i64 = 0;
+    let @index: i64 = 1;
+    while (index <= 5) {
+        total += index;
+        index += 1;
+    }
+}
+
+fn compute() -> i64 {
+    let @s: i64 = 0;
+    let @i: i64 = 1;
+    while (i <= 5) {
+        s += i;
+        i += 1;
+    }
+    s
+}

@@ -1,0 +1,157 @@
+// expect: ok
+
+struct Wrap<T> {
+    value: T;
+}
+
+enum Option2<T> {
+    Some(T),
+    None,
+}
+
+struct Pair<A, B> {
+    left: A;
+    right: B;
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn pair_of(value: i64) -> (i64, bool) {
+    (value, true)
+}
+
+fn single(value: i64) -> (i64,) {
+    (value,)
+}
+
+fn unit_type() -> () {
+    ()
+}
+
+fn callback(param: fn(i64, i64) -> i64, bytes: &[u8]) -> void {
+    param;
+    bytes;
+}
+
+fn make(value: i64) -> i64 {
+    value
+}
+
+fn apply(value: i64, flag: bool, bytes: &[u8]) -> i64 {
+    let nested = {
+        let inner = {
+            let product = value * 2;
+            product
+        };
+        inner + 1
+    };
+
+    let array: [i64; 3] = [1, 2, 3];
+    let (left, right) = (value, nested);
+    let one = (value,);
+    let unit = ();
+    let text = "line\n\t\"quoted\"\\";
+    let ratio = 1.5e2;
+    let bits = 0xFF | 0b1010_1010;
+    let shifted = left >> right;
+    let converted = -value as f64;
+    let divided = value as f64 / 2.0;
+    let shifted_cast = value as i64 >> 1;
+    let comparison = shifted < array[0];
+    let element = array[0];
+    let slice = &array[1..2];
+    let whole_slice = &array[..];
+    let record = Wrap { value: value };
+    let field = record.value;
+    let pair = (value, nested);
+    let first = pair.0;
+    let grouped = (value);
+    let Wrap { value: extracted } = move record;
+    let other = Wrap { value: value };
+    let Wrap { value } = move other;
+
+    let result = match (Option2::Some(value)) {
+        Option2::Some(@item) => item,
+        Option2::None => 0,
+    };
+    let selected = match (value) {
+        0 => 1,
+        1.5 => 2,
+        -2 => 3,
+        true => 4,
+        "text" => 5,
+        _ => 6,
+    };
+    let truth = if (Wrap { value: flag }.value) { 1 } else if (!flag) { 2 } else { 3 };
+    let closure = |x: i64| with (factor = value, state = &mut right) {
+        *state += x * factor;
+        x
+    };
+    let empty = || 1;
+    let both = |x: bool, y: bool| x || y;
+    let generic = id::<Array<Array<i64>>>(array::<Array<i64>>());
+    let generic_value = id::<i64>;
+    let tried = id::<i64>(value)?;
+    let deref = *(&mut right);
+    let bnot = ~value;
+    let lnot = !flag;
+    let pos = +value;
+    let reffed = &value;
+    let range = 0..value;
+
+    let @pending: i64;
+    pending = value;
+    pending += 1;
+
+    while (flag) {
+        break;
+    }
+    for ((x, y) in (0..value)) {
+        continue;
+    }
+    if (!flag) {
+        return 0;
+    }
+    {
+        drop reffed;
+    }
+    update_vacant(vacant &mut pending);
+    print(text);
+    print_bytes(bytes);
+    result
+}
+
+fn update_vacant(vacant slot: &mut i64) -> void {
+    drop slot;
+}
+
+fn print_bytes(bytes: &[u8]) -> void {
+    bytes;
+}
+
+fn nothing() -> void {
+    return;
+}
+
+fn ret() -> i64 {
+    return 1;
+}
+
+fn divergent() -> never {
+    abort();
+}
+
+gen counter(start: i64, count: usize) -> i64 {
+    let @index: usize = 0;
+    while (index < count) {
+        yield start + index as i64;
+        index += 1;
+    }
+    yield;
+}
+
+gen repeat<T>(value: T) -> T {
+    yield value;
+}

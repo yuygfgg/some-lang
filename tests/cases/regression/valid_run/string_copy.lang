@@ -1,0 +1,9 @@
+fn main() -> void {
+    let a = "left";
+    let b = a;
+    let @c: &[u8] = "middle";
+    c = "right";
+    print(a);
+    print(b);
+    print(c);
+}

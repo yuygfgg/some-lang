@@ -1,0 +1,1 @@
+fn main()->void { let a: [never;0] = []; let b = a; }

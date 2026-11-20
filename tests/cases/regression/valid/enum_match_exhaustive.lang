@@ -1,0 +1,20 @@
+enum Maybe {
+    Some(i64),
+    None,
+}
+
+fn main() -> void {
+    let v = Maybe::Some(1);
+    let x: i64 = match (move v) {
+        Maybe::Some(n) => n,
+        Maybe::None => 0,
+    };
+}
+
+fn compute() -> i64 {
+    let v = Maybe::Some(42);
+    match (move v) {
+        Maybe::Some(n) => n,
+        Maybe::None => 0,
+    }
+}

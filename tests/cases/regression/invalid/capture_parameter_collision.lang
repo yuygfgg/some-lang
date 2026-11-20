@@ -1,0 +1,4 @@
+fn main() -> void {
+    let x: i64 = 1;
+    let closure = |x: i64| with (x = 2) x;
+}

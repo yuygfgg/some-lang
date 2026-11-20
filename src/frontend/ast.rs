@@ -1,0 +1,540 @@
+//! Source AST with ordered children and a span on every node.
+//!
+//! The AST is deliberately untyped: it records syntax only. Declaration
+//! collection, name resolution, and type checking consume these nodes later.
+//! Lists preserve written order; nothing here is stored in a map.
+
+use crate::ids::Span;
+
+use super::token::{FloatLiteral, IntLiteral, PrimitiveType, StringLiteral};
+
+/// A parsed source file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct File {
+    pub imports: Vec<Import>,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Import {
+    pub path: String,
+    pub absolute: bool,
+    pub alias: Option<String>,
+    pub exported: bool,
+    pub span: Span,
+}
+
+/// A top-level declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub exported: bool,
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemKind {
+    Struct(StructDef),
+    Enum(EnumDef),
+    Fn(FnDef),
+    /// A compiler-invoked function. Its name cannot appear in source.
+    Destructor(FnDef),
+    Gen(GenDef),
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericParam {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDef {
+    pub name: String,
+    pub name_span: Span,
+    /// An opaque type declaration in the compiler-provided interface.
+    pub opaque: bool,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDef {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDef {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: String,
+    pub name_span: Span,
+    pub payload: VariantPayload,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantPayload {
+    Unit,
+    Tuple(Vec<Type>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parameter {
+    pub name: String,
+    pub name_span: Span,
+    pub mutable: bool,
+    pub vacant: bool,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDef {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Parameter>,
+    pub result: Type,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenDef {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Parameter>,
+    /// The declared yielded type, not the constructor's return type.
+    pub yielded: Type,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// A source type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Type {
+    pub kind: TypeKind,
+    pub span: Span,
+    /// Vacancy metadata on a callable parameter type, as in `fn(vacant &mut T)`.
+    pub vacant: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeKind {
+    Primitive(PrimitiveType),
+    Path(PathType),
+    Tuple(Vec<Type>),
+    InlineArray {
+        element: Box<Type>,
+        length: IntLiteral,
+        length_span: Span,
+    },
+    Slice(Box<Type>),
+    Reference {
+        mutable: bool,
+        target: Box<Type>,
+    },
+    Function {
+        params: Vec<Type>,
+        result: Box<Type>,
+    },
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathType {
+    pub segments: Vec<TypePathSegment>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypePathSegment {
+    pub name: String,
+    pub name_span: Span,
+    pub args: Vec<Type>,
+    pub args_span: Option<Span>,
+}
+
+/// A block of statements. The final expression, when present, is the last
+/// [`StmtKind::Expr`] with `semicolon == false`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+    /// True when parsing produced an error node or diagnostic in this block.
+    pub invalid: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    Let(LetStmt),
+    Assign(AssignStmt),
+    Drop(Expr),
+    Yield(Option<Expr>),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Expr { expr: Expr, semicolon: bool },
+    Block(Block),
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LetStmt {
+    pub pattern: Pattern,
+    pub ty: Option<Type>,
+    pub init: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignStmt {
+    pub target: Expr,
+    pub op: Option<CompoundOp>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// An expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Int(IntLiteral),
+    Float(FloatLiteral),
+    String(StringLiteral),
+    Bool(bool),
+    Path(PathExpr),
+    Tuple(Vec<Expr>),
+    Array(Vec<Expr>),
+    Record(RecordExpr),
+    Block(Block),
+    If(Box<IfExpr>),
+    Match(Box<MatchExpr>),
+    While(Box<WhileExpr>),
+    For(Box<ForExpr>),
+    Closure(Box<ClosureExpr>),
+    Unary(UnaryExpr),
+    Binary(BinaryExpr),
+    Call(CallExpr),
+    Field(FieldExpr),
+    Index(IndexExpr),
+    Slice(SliceExpr),
+    Generic(GenericExpr),
+    Cast(CastExpr),
+    Try(Box<Expr>),
+    Paren(Box<Expr>),
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathExpr {
+    pub segments: Vec<PathExprSegment>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathExprSegment {
+    pub name: String,
+    pub name_span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordExpr {
+    pub path: Box<Expr>,
+    pub fields: Vec<RecordField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordField {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfExpr {
+    pub condition: Box<Expr>,
+    pub then_branch: Block,
+    pub else_branch: Option<ElseBranch>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElseBranch {
+    Block(Block),
+    If(Box<IfExpr>),
+}
+
+impl ElseBranch {
+    pub fn span(&self) -> Span {
+        match self {
+            ElseBranch::Block(block) => block.span,
+            ElseBranch::If(if_expr) => if_expr.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchExpr {
+    pub operand: Box<Expr>,
+    pub arms: Vec<MatchArm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhileExpr {
+    pub condition: Box<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForExpr {
+    pub pattern: Pattern,
+    pub iter: Box<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub name: String,
+    pub name_span: Span,
+    pub mutable: bool,
+    pub vacant: bool,
+    pub ty: Option<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Capture {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: Option<Type>,
+    pub init: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureExpr {
+    pub params: Vec<ClosureParam>,
+    pub captures: Vec<Capture>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Move,
+    Ref,
+    RefMut,
+    Deref,
+    Not,
+    BitNot,
+    Neg,
+    Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnaryExpr {
+    pub op: UnaryOp,
+    pub op_span: Span,
+    pub expr: Box<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Mul,
+    Div,
+    Rem,
+    Add,
+    Sub,
+    Shl,
+    Shr,
+    BitAnd,
+    BitXor,
+    BitOr,
+    Range,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinaryExpr {
+    pub op: BinOp,
+    pub op_span: Span,
+    pub lhs: Box<Expr>,
+    pub rhs: Box<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArg {
+    pub vacant: bool,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallExpr {
+    pub callee: Box<Expr>,
+    pub args: Vec<CallArg>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldName {
+    Named { name: String, span: Span },
+    Index { index: u32, span: Span },
+}
+
+impl FieldName {
+    pub fn span(&self) -> Span {
+        match self {
+            FieldName::Named { span, .. } | FieldName::Index { span, .. } => *span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldExpr {
+    pub base: Box<Expr>,
+    pub field: FieldName,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexExpr {
+    pub base: Box<Expr>,
+    pub index: Box<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceExpr {
+    pub base: Box<Expr>,
+    pub start: Option<Box<Expr>>,
+    pub end: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericExpr {
+    pub base: Box<Expr>,
+    pub args: Vec<Type>,
+    pub args_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastExpr {
+    pub expr: Box<Expr>,
+    /// `None` when the token after `as` was not a numeric primitive type.
+    pub target: Option<PrimitiveType>,
+    pub target_span: Span,
+    pub span: Span,
+}
+
+/// A pattern. Every record field is explicit in written order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Binding {
+        name: String,
+        mutable: bool,
+        name_span: Span,
+    },
+    Literal(PatternLiteral),
+    Tuple(Vec<Pattern>),
+    Struct {
+        path: PathExpr,
+        fields: Vec<PatternField>,
+    },
+    Variant {
+        path: PathExpr,
+        payload: Option<Vec<Pattern>>,
+    },
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternLiteral {
+    Int {
+        negative: bool,
+        literal: IntLiteral,
+    },
+    Float {
+        negative: bool,
+        literal: FloatLiteral,
+    },
+    String(StringLiteral),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternField {
+    pub name: String,
+    pub name_span: Span,
+    pub pattern: Pattern,
+    pub span: Span,
+}

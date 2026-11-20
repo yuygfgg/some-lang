@@ -1,0 +1,8 @@
+fn touch(r: &i64) -> void {}
+
+fn main() -> void {
+    let @x: i64 = 1;
+    let r = &x;
+    touch(r);
+    drop r;
+}

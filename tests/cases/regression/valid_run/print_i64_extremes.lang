@@ -1,0 +1,6 @@
+fn main() -> void {
+    print_i64(-7);
+    print(" ");
+    let minimum: i64 = -9223372036854775808;
+    print_i64(minimum);
+}

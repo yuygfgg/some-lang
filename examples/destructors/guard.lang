@@ -1,0 +1,7 @@
+export struct Guard {
+    count: &mut i64;
+}
+
+drop(g: &mut Guard) {
+    *(*g).count += 1;
+}

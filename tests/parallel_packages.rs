@@ -1,0 +1,307 @@
+//! Source-level checks for scalar atomics and package handoff.
+
+use some_lang::analysis::limits::AnalysisLimits;
+use some_lang::driver::{build_runtime_program, check_main, compile_source, execute_checked};
+use some_lang::runtime::machine::TaskState;
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
+
+fn run(text: &str) -> ExecutionOutcome {
+    let program = compile_source("parallel.lang", text).expect("valid typed MIR");
+    let checked = check_main(program, &AnalysisLimits::default()).expect("valid capability flow");
+    execute_checked(&checked, ExecutionLimits::unlimited())
+}
+
+fn output(text: &str) -> Vec<u8> {
+    match run(text) {
+        ExecutionOutcome::Returned { output, .. } => output,
+        other => panic!("expected normal return, got {other:?}"),
+    }
+}
+
+#[test]
+fn cas_observes_old_values_on_both_paths() {
+    let source = r#"
+fn main() -> void {
+    let x: Atomic<i64> = atomic(2);
+    print_i64(atomic_exchange(&x, 3));
+    match (atomic_compare_exchange(&x, 3, 8)) {
+        Result::Ok(old) => { print_i64(old); },
+        Result::Err(_) => { abort(); },
+    }
+    match (atomic_compare_exchange(&x, 3, 9)) {
+        Result::Ok(_) => { abort(); },
+        Result::Err(old) => { print_i64(old); },
+    }
+    print_i64(atomic_fetch_sub(&x, 1));
+    print_i64(atomic_load(&x));
+    let flag = atomic(false);
+    atomic_store(&flag, true);
+    if (!atomic_load(&flag)) { abort(); }
+}"#;
+    assert_eq!(output(source), b"23887");
+}
+
+#[test]
+fn fetch_arithmetic_aborts_on_signed_overflow_and_unsigned_underflow() {
+    for (ty, initial, op) in [("i8", 127, "add"), ("u8", 0, "sub")] {
+        let source = format!("fn main() -> void {{ let n: Atomic<{ty}> = atomic({initial}); atomic_fetch_{op}(&n, 1); }}");
+        assert!(matches!(run(&source), ExecutionOutcome::Aborted { .. }));
+    }
+}
+
+#[test]
+fn publish_makes_the_updated_payload_available_to_another_handle() {
+    let src = r#"
+fn main() -> void {
+    let first = shared(4);
+    let other = retain(&first);
+    match (try_claim(&first)) {
+        Option::Some(@c) => {
+            match (try_claim(&other)) {
+                Option::Some(bad) => { publish(move bad); abort(); },
+                Option::None => {},
+            }
+            { let p = claim_mut(&mut c); *p = 7; }
+            publish(move c);
+        },
+        Option::None => { abort(); },
+    }
+    release(move first);
+    match (try_claim(&other)) {
+        Option::Some(@c) => {
+            { let p = claim_mut(&mut c); print_i64(*p); }
+            release(move other);
+            publish(move c);
+        },
+        Option::None => { abort(); },
+    }
+}"#;
+    assert_eq!(output(src), b"7");
+}
+
+#[test]
+fn a_self_borrowing_frame_can_be_published_and_resumed_in_place() {
+    let step = r#"
+    match (try_claim(&group)) {
+        Option::Some(@claim) => {
+            {
+                let frame = claim_mut(&mut claim);
+                match (resume(&mut *frame)) {
+                    Option::Some(value) => { print_i64(value); },
+                    Option::None => { abort(); },
+                }
+            }
+            publish(move claim);
+        },
+        Option::None => { abort(); },
+    }"#;
+    let source = format!(r#"
+gen counter() -> i64 {{
+    let @cell: i64 = 8;
+    let saved = &mut cell;
+    yield *saved;
+    *saved += 1;
+    yield *saved;
+}}
+fn main() -> void {{
+    let group = shared(counter());
+    {step}
+    {step}
+    release(move group);
+}}"#);
+    assert_eq!(output(&source), b"89");
+}
+
+#[test]
+fn a_live_yielded_loan_blocks_publication() {
+    let src = r#"
+gen scratch() -> &mut i64 {
+    let @cell: i64 = 8;
+    yield &mut cell;
+}
+fn main() -> void {
+    let group = shared(scratch());
+    match (try_claim(&group)) {
+        Option::Some(@claim) => {
+            let item = {
+                let frame = claim_mut(&mut claim);
+                match (resume(&mut *frame)) {
+                    Option::Some(r) => { move r },
+                    Option::None => { abort(); },
+                }
+            };
+            publish(move claim);
+            print_i64(*item);
+        },
+        Option::None => { abort(); },
+    }
+}"#;
+    let program = compile_source("yield.lang", src).unwrap();
+    let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
+    let runtime = build_runtime_program(&program);
+    let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert!(diagnostics.iter().any(|d| src.get(d.primary.start as usize..d.primary.end as usize)
+        == Some("publish(move claim)")), "{diagnostics:?}");
+    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
+    assert!(matches!(machine.execute(main), ExecutionOutcome::ResourceViolation { .. }));
+}
+
+#[test]
+fn parent_and_child_increment_the_same_cell() {
+    let src = r#"
+fn main() -> void {
+    let count: Atomic<i64> = atomic(0);
+    let task = spawn(|| with (p = &count) atomic_fetch_add(p, 1));
+    let first = atomic_fetch_add(&count, 1);
+    let second = join(move task);
+    print_i64(first + second);
+    print_i64(atomic_load(&count));
+}"#;
+    assert_eq!(output(src), b"12");
+
+    let mut compiled = compile_source("synthetic.lang", src).unwrap();
+    let synthetic = some_lang::ids::SourceRef::new(some_lang::ids::Span::synthetic());
+    for body in &mut compiled.bodies {
+        for (_, block) in body.blocks.iter_mut() {
+            for op in &mut block.operations {
+                op.source = synthetic;
+            }
+            block.terminator.source = synthetic;
+        }
+    }
+    let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
+    assert!(matches!(execute_checked(&checked, ExecutionLimits::unlimited()),
+        ExecutionOutcome::Returned { output, .. } if output == b"12"));
+}
+
+#[test]
+fn competing_frames_acquire_the_prior_publication_in_either_order() {
+    let src = r#"
+fn update(g: &Shared<i64>) -> i64 {
+    match (try_claim(g)) {
+        Option::Some(@c) => {
+            let old: i64 = { let p = claim_mut(&mut c); let n = *p; *p = n + 1; n };
+            publish(move c);
+            old
+        },
+        Option::None => { -1 },
+    }
+}
+
+fn main() -> void {
+    let g = shared(0);
+    let t = spawn(|| with (p = &g) update(p));
+    let parent = update(&g);
+    let child = join(move t);
+    print_i64(parent);
+    print_i64(child);
+}"#;
+    let program = compile_source("race.lang", src).unwrap();
+    let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+    let program = &checked.program;
+    let runtime = build_runtime_program(program);
+    let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
+    for (child_first, expected) in [(true, b"10"), (false, b"01")] {
+        let mut machine = Machine::new(&runtime, ExecutionLimits::default());
+        let mut saw_claim = false;
+        let outcome = machine.execute_with_scheduler(main, |m| {
+            let observation =
+                some_lang::validation::observe::observe(m, &checked.report.bodies_prepared);
+            for group in observation.packages.values() {
+                assert_eq!(group.controllers.len(), usize::from(group.claimed));
+                assert!(group.payload_live);
+                saw_claim |= group.claimed;
+            }
+            let mut ready = m
+                .tasks()
+                .filter(|t| t.1 == TaskState::Runnable)
+                .map(|t| t.0);
+            if child_first {
+                ready.last()
+            } else {
+                ready.next()
+            }
+        });
+        assert!(saw_claim);
+        match outcome {
+            ExecutionOutcome::Returned { output, .. } => assert_eq!(output, expected),
+            other => panic!("expected normal return, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn store_then_load_cannot_observe_two_zeroes() {
+    use some_lang::mir::{CallTarget, PointRef, TerminatorKind};
+    use some_lang::runtime::IntrinsicKind;
+    let src = r#"
+fn exchange_values(x: &Atomic<i64>, y: &Atomic<i64>) -> i64 {
+    atomic_store(x, 1);
+    atomic_load(y)
+}
+fn main() -> void {
+    let x = atomic(0);
+    let y = atomic(0);
+    let task = spawn(|| with (a = &x, b = &y) exchange_values(a, b));
+    let other = exchange_values(&y, &x);
+    print_i64(join(move task));
+    print_i64(other);
+}"#;
+    let checked = check_main(
+        compile_source("store_load.lang", src).unwrap(),
+        &AnalysisLimits::default(),
+    )
+    .unwrap();
+    let main = checked.program.body_of[&checked.program.definitions.value("main").unwrap().def_id];
+    let runtime = build_runtime_program(&checked.program);
+    // Each number chooses the parent (0) or child (1) for the next memory operation.
+    for order in [
+        [0, 0, 1, 1],
+        [0, 1, 0, 1],
+        [0, 1, 1, 0],
+        [1, 0, 0, 1],
+        [1, 0, 1, 0],
+        [1, 1, 0, 0],
+    ] {
+        let mut step = 0;
+        let mut machine = Machine::new(&runtime, ExecutionLimits::default());
+        let outcome = machine.execute_with_scheduler(main, |m| {
+            let mut tasks = m.tasks();
+            let parent = tasks.next()?;
+            let child = tasks.next()?;
+            let target = match order.get(step)? {
+                0 => parent,
+                _ => child,
+            };
+            let frame = target.2.last()?;
+            if let Some(PointRef::Terminator(term)) =
+                runtime.body(frame.body)?.point_ref(frame.point)
+            {
+                if let TerminatorKind::Call {
+                    target: CallTarget::Intrinsic(id),
+                    ..
+                } = term.kind
+                {
+                    if matches!(
+                        runtime.intrinsic_kind(id),
+                        Some(IntrinsicKind::AtomicLoad | IntrinsicKind::AtomicStore)
+                    ) {
+                        step += 1;
+                    }
+                }
+            }
+            Some(target.0)
+        });
+        assert_eq!(step, 4, "schedule {order:?}");
+        let ExecutionOutcome::Returned { output, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        // The child reads y after its own store to x. Its result is printed first.
+        let expected = match order {
+            [1, 1, 0, 0] => b"01",
+            [0, 0, 1, 1] => b"10",
+            _ => b"11",
+        };
+        assert_eq!(output, expected, "schedule {order:?}");
+    }
+}

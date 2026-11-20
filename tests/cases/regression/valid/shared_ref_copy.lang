@@ -1,0 +1,9 @@
+fn main() -> void {
+    let x: i64 = 1;
+    let r = &x;
+    let s = r;
+    let a = *r;
+    let b = *s;
+    drop s;
+    drop r;
+}
