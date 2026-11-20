@@ -1,0 +1,230 @@
+//! One module's LLVM builder and external declarations.
+use llvm_sys::{core::*, prelude::*, LLVMIntPredicate, LLVMLinkage};
+use std::{collections::BTreeMap, ffi::CString};
+pub(super) type Value = LLVMValueRef;
+pub(super) type Block = LLVMBasicBlockRef;
+#[derive(Copy, Clone)]
+pub(super) enum Abi {
+    Void,
+    I32,
+    I64,
+    Ptr,
+}
+
+pub(super) struct Ir {
+    pub builder: LLVMBuilderRef,
+    ctx: LLVMContextRef,
+    module: LLVMModuleRef,
+    externs: BTreeMap<&'static str, Value>,
+    bytes: BTreeMap<Vec<u8>, Value>,
+}
+impl Drop for Ir {
+    fn drop(&mut self) {
+        unsafe { LLVMDisposeBuilder(self.builder) }
+    }
+}
+impl Ir {
+    pub fn new(module: LLVMModuleRef) -> Self {
+        unsafe {
+            let ctx = LLVMGetModuleContext(module);
+            Self {
+                builder: LLVMCreateBuilderInContext(ctx),
+                ctx,
+                module,
+                externs: BTreeMap::new(),
+                bytes: BTreeMap::new(),
+            }
+        }
+    }
+    fn ty(&self, k: Abi) -> LLVMTypeRef {
+        unsafe {
+            match k {
+                Abi::Void => LLVMVoidTypeInContext(self.ctx),
+                Abi::I32 => LLVMInt32TypeInContext(self.ctx),
+                Abi::I64 => LLVMInt64TypeInContext(self.ctx),
+                Abi::Ptr => LLVMPointerTypeInContext(self.ctx, 0),
+            }
+        }
+    }
+    pub fn function(&self, name: &str, ret: Abi, args: &[Abi], internal: bool) -> Value {
+        let mut args: Vec<_> = args.iter().map(|a| self.ty(*a)).collect();
+        unsafe {
+            let ty = LLVMFunctionType(self.ty(ret), args.as_mut_ptr(), args.len() as u32, 0);
+            let f = LLVMAddFunction(self.module, CString::new(name).unwrap().as_ptr(), ty);
+            if internal {
+                LLVMSetLinkage(f, LLVMLinkage::LLVMInternalLinkage);
+            }
+            f
+        }
+    }
+    pub fn i32(&self, v: usize) -> Value {
+        unsafe { LLVMConstInt(self.ty(Abi::I32), v as u64, 0) }
+    }
+    pub fn i64(&self, v: u64) -> Value {
+        unsafe { LLVMConstInt(self.ty(Abi::I64), v, 0) }
+    }
+    pub fn null(&self) -> Value {
+        unsafe { LLVMConstNull(self.ty(Abi::Ptr)) }
+    }
+    pub fn param(&self, f: Value, n: u32) -> Value {
+        unsafe { LLVMGetParam(f, n) }
+    }
+    pub fn block(&self, f: Value, name: &str) -> Block {
+        unsafe { LLVMAppendBasicBlockInContext(self.ctx, f, CString::new(name).unwrap().as_ptr()) }
+    }
+    pub fn position(&self, b: Block) {
+        unsafe { LLVMPositionBuilderAtEnd(self.builder, b) }
+    }
+    /// Insert compiler-generated setup without attributing it to the MIR instruction.
+    pub fn setup_in<T>(&mut self, block: Block, emit: impl FnOnce(&mut Self) -> T) -> T {
+        unsafe {
+            let saved = LLVMGetInsertBlock(self.builder);
+            let location = LLVMGetCurrentDebugLocation2(self.builder);
+            LLVMSetCurrentDebugLocation2(self.builder, std::ptr::null_mut());
+            self.position(block);
+            let result = emit(self);
+            self.position(saved);
+            LLVMSetCurrentDebugLocation2(self.builder, location);
+            result
+        }
+    }
+    pub fn invoke(&self, f: Value, args: &[Value]) -> Value {
+        unsafe {
+            LLVMBuildCall2(
+                self.builder,
+                LLVMGlobalGetValueType(f),
+                f,
+                args.as_ptr().cast_mut(),
+                args.len() as u32,
+                c"".as_ptr(),
+            )
+        }
+    }
+    pub fn call(&mut self, name: &'static str, ret: Abi, args: &[Value]) -> Value {
+        let f = if let Some(&f) = self.externs.get(name) {
+            f
+        } else {
+            let mut args: Vec<_> = args.iter().map(|&v| unsafe { LLVMTypeOf(v) }).collect();
+            let f = unsafe {
+                let ty = LLVMFunctionType(self.ty(ret), args.as_mut_ptr(), args.len() as u32, 0);
+                LLVMAddFunction(self.module, CString::new(name).unwrap().as_ptr(), ty)
+            };
+            self.externs.insert(name, f);
+            f
+        };
+        self.invoke(f, args)
+    }
+    pub fn bytes(&mut self, bytes: &[u8]) -> Value {
+        if let Some(&v) = self.bytes.get(bytes) {
+            return v;
+        }
+        unsafe {
+            let initial =
+                LLVMConstStringInContext2(self.ctx, bytes.as_ptr().cast(), bytes.len(), 0);
+            let v = LLVMAddGlobal(
+                self.module,
+                LLVMTypeOf(initial),
+                CString::new(format!("sl_bytes_{}", self.bytes.len()))
+                    .unwrap()
+                    .as_ptr(),
+            );
+            LLVMSetInitializer(v, initial);
+            LLVMSetGlobalConstant(v, 1);
+            LLVMSetLinkage(v, LLVMLinkage::LLVMPrivateLinkage);
+            self.bytes.insert(bytes.to_vec(), v);
+            v
+        }
+    }
+    pub fn array_slot(&self, n: usize) -> Value {
+        unsafe {
+            LLVMBuildArrayAlloca(
+                self.builder,
+                self.ty(Abi::Ptr),
+                self.i64(n.max(1) as u64),
+                c"argv".as_ptr(),
+            )
+        }
+    }
+    fn ptr_at(&self, p: Value, n: usize) -> Value {
+        unsafe {
+            let mut index = self.i64(n as u64);
+            LLVMBuildGEP2(
+                self.builder,
+                self.ty(Abi::Ptr),
+                p,
+                &mut index,
+                1,
+                c"".as_ptr(),
+            )
+        }
+    }
+    pub fn array_get(&self, p: Value, n: usize) -> Value {
+        unsafe {
+            LLVMBuildLoad2(
+                self.builder,
+                self.ty(Abi::Ptr),
+                self.ptr_at(p, n),
+                c"".as_ptr(),
+            )
+        }
+    }
+    pub fn store_array(&self, p: Value, values: &[Value]) {
+        for (i, &v) in values.iter().enumerate() {
+            unsafe {
+                LLVMBuildStore(self.builder, v, self.ptr_at(p, i));
+            }
+        }
+    }
+    pub fn ret(&self, v: Option<Value>) {
+        unsafe {
+            match v {
+                Some(v) => LLVMBuildRet(self.builder, v),
+                None => LLVMBuildRetVoid(self.builder),
+            };
+        }
+    }
+    pub fn br(&self, b: Block) {
+        unsafe {
+            LLVMBuildBr(self.builder, b);
+        }
+    }
+    pub fn cond(&self, v: Value, t: Block, f: Block) {
+        unsafe {
+            let b = LLVMBuildICmp(
+                self.builder,
+                LLVMIntPredicate::LLVMIntNE,
+                v,
+                self.i64(0),
+                c"".as_ptr(),
+            );
+            LLVMBuildCondBr(self.builder, b, t, f);
+        }
+    }
+    pub fn switch(&self, v: Value, fallback: Block, cases: &[(usize, Block)]) {
+        unsafe {
+            let sw = LLVMBuildSwitch(self.builder, v, fallback, cases.len() as u32);
+            for &(tag, block) in cases {
+                LLVMAddCase(sw, self.i32(tag), block);
+            }
+        }
+    }
+    pub fn unreachable(&self) {
+        unsafe {
+            LLVMBuildUnreachable(self.builder);
+        }
+    }
+    pub fn extend32(&self, v: Value) -> Value {
+        unsafe { LLVMBuildZExt(self.builder, v, self.ty(Abi::I64), c"".as_ptr()) }
+    }
+    pub fn sign_extend_bits(&self, v: Value, width: u32) -> Value {
+        unsafe {
+            let narrow = LLVMBuildTrunc(
+                self.builder,
+                v,
+                LLVMIntTypeInContext(self.ctx, width),
+                c"".as_ptr(),
+            );
+            LLVMBuildSExt(self.builder, narrow, self.ty(Abi::I64), c"".as_ptr())
+        }
+    }
+}

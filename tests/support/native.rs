@@ -1,0 +1,60 @@
+use some_lang::driver::CheckedProgram;
+use some_lang::native::{build, BuildOptions};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+pub fn run(program: &CheckedProgram, optimize: bool) -> Result<Output, String> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let binary = directory.path().join("program");
+    build(
+        program,
+        &binary,
+        BuildOptions {
+            optimize,
+            ..BuildOptions::default()
+        },
+    )?;
+    run_binary(&binary)
+}
+
+pub fn run_binary(binary: &std::path::Path) -> Result<Output, String> {
+    run_command(&mut Command::new(binary))
+}
+
+pub fn run_command(command: &mut Command) -> Result<Output, String> {
+    let stdout = tempfile::tempfile().map_err(|error| error.to_string())?;
+    let stderr = tempfile::tempfile().map_err(|error| error.to_string())?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone().map_err(|error| error.to_string())?)
+        .stderr(stderr.try_clone().map_err(|error| error.to_string())?)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{command:?} exceeded the 20-second execution limit"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    fn read_output(mut file: std::fs::File) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Seek};
+        file.rewind().map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(bytes)
+    }
+    Ok(Output {
+        status,
+        stdout: read_output(stdout)?,
+        stderr: read_output(stderr)?,
+    })
+}

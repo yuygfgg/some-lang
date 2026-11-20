@@ -5,10 +5,31 @@ use some_lang::driver::{build_runtime_program, check_main, compile_source, execu
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
+#[cfg(feature = "native")]
+#[path = "support/native.rs"]
+mod native;
+
 fn run(text: &str) -> ExecutionOutcome {
     let program = compile_source("parallel.lang", text).expect("valid typed MIR");
     let checked = check_main(program, &AnalysisLimits::default()).expect("valid capability flow");
-    execute_checked(&checked, ExecutionLimits::unlimited())
+    let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
+    #[cfg(feature = "native")]
+    {
+        let output = native::run(&checked, false).unwrap();
+        let (status, bytes) = match &outcome {
+            ExecutionOutcome::Returned { output, .. } => (0, output),
+            ExecutionOutcome::Aborted { output, .. } => (3, output),
+            other => panic!("unexpected interpreter outcome: {other:?}"),
+        };
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(&output.stdout, bytes);
+    }
+    outcome
 }
 
 fn output(text: &str) -> Vec<u8> {
@@ -95,7 +116,8 @@ fn a_self_borrowing_frame_can_be_published_and_resumed_in_place() {
         },
         Option::None => { abort(); },
     }"#;
-    let source = format!(r#"
+    let source = format!(
+        r#"
 gen counter() -> i64 {{
     let @cell: i64 = 8;
     let saved = &mut cell;
@@ -108,7 +130,8 @@ fn main() -> void {{
     {step}
     {step}
     release(move group);
-}}"#);
+}}"#
+    );
     assert_eq!(output(&source), b"89");
 }
 
@@ -140,10 +163,18 @@ fn main() -> void {
     let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
     let runtime = build_runtime_program(&program);
     let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
-    assert!(diagnostics.iter().any(|d| src.get(d.primary.start as usize..d.primary.end as usize)
-        == Some("publish(move claim)")), "{diagnostics:?}");
+    assert!(
+        diagnostics.iter().any(
+            |d| src.get(d.primary.start as usize..d.primary.end as usize)
+                == Some("publish(move claim)")
+        ),
+        "{diagnostics:?}"
+    );
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-    assert!(matches!(machine.execute(main), ExecutionOutcome::ResourceViolation { .. }));
+    assert!(matches!(
+        machine.execute(main),
+        ExecutionOutcome::ResourceViolation { .. }
+    ));
 }
 
 #[test]
@@ -170,8 +201,10 @@ fn main() -> void {
         }
     }
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
-    assert!(matches!(execute_checked(&checked, ExecutionLimits::unlimited()),
-        ExecutionOutcome::Returned { output, .. } if output == b"12"));
+    assert!(
+        matches!(execute_checked(&checked, ExecutionLimits::unlimited()),
+        ExecutionOutcome::Returned { output, .. } if output == b"12")
+    );
 }
 
 #[test]

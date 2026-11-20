@@ -1253,7 +1253,11 @@ fn substitute_summary(
     }
 }
 
-fn summary_from_type(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> TypeSummary {
+pub(crate) fn summary_from_type(
+    types: &TypeInterner,
+    definitions: &Definitions,
+    ty: TypeId,
+) -> TypeSummary {
     summary_with_substitution(types, definitions, ty, &BTreeMap::new())
 }
 

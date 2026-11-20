@@ -1,0 +1,235 @@
+//! Lower each reachable MIR instance to an LLVM function using LLVM's C API.
+
+mod body;
+mod llvm;
+
+use super::debug::DebugInfo;
+use crate::analysis::specialization::{summary_from_type, TypeSummary};
+use crate::driver::CheckedProgram;
+use crate::ids::{BodyId, GenericParamId, TypeDefId, TypeId};
+use crate::mir::{BodyKind, TypedBody};
+use crate::types::TypeInterner;
+use llvm::{Abi::*, Ir, Value};
+use llvm_sys::prelude::*;
+use std::collections::{BTreeMap, VecDeque};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct InstanceKey {
+    body: BodyId,
+    bindings: Vec<(GenericParamId, TypeSummary)>,
+}
+
+struct PendingFunction {
+    body: BodyId,
+    bindings: Vec<(GenericParamId, TypeId)>,
+    function: Value,
+}
+
+struct Module<'a> {
+    checked: &'a CheckedProgram,
+    ir: Ir,
+    debug: &'a mut DebugInfo,
+    types: TypeInterner,
+    bodies: BTreeMap<BodyId, &'a TypedBody>,
+    functions: BTreeMap<InstanceKey, Value>,
+    pending: VecDeque<PendingFunction>,
+    hooks: BTreeMap<Value, Value>,
+    frame_cleanups: BTreeMap<BodyId, Value>,
+}
+
+pub(super) fn emit(
+    checked: &CheckedProgram,
+    raw: LLVMModuleRef,
+    debug: &mut DebugInfo,
+) -> Result<()> {
+    let program = &checked.program;
+    let mut module = Module {
+        checked,
+        debug,
+        ir: Ir::new(raw),
+        types: program.types.clone(),
+        bodies: program.bodies.iter().map(|body| (body.id, body)).collect(),
+        functions: BTreeMap::new(),
+        pending: VecDeque::new(),
+        hooks: BTreeMap::new(),
+        frame_cleanups: BTreeMap::new(),
+    };
+    let main = program.entry_main().ok_or("missing main")?;
+    let entry = module.instance(program.body_of[&main.def_id], Vec::new())?;
+    let f = module.ir.function("main", I32, &[], false);
+    let block = module.ir.block(f, "entry");
+    module.ir.position(block);
+    let ids = [
+        ("Option", "Some"),
+        ("Option", "None"),
+        ("Result", "Ok"),
+        ("Result", "Err"),
+        ("ParseError", "Invalid"),
+        ("LayoutError", "LayoutMismatch"),
+        ("LayoutError", "IncompleteCoverage"),
+    ]
+    .into_iter()
+    .map(|(ty, name)| {
+        program
+            .definitions
+            .type_def_id(ty)
+            .and_then(|id| program.definitions.variant_by_name(id, name))
+            .map(|v| module.ir.i32(v.id.index()))
+            .ok_or_else(|| format!("missing {ty}::{name}"))
+    })
+    .collect::<Result<Vec<_>>>()?;
+    module.ir.call("rt_variant_ids", Void, &ids);
+    let out = module.ir.call("rt_new", Ptr, &[]);
+    module
+        .ir
+        .invoke(entry, &[out, module.ir.null(), module.ir.null()]);
+    module.ir.call("rt_free", Void, &[out]);
+    module.ir.ret(Some(module.ir.i32(0)));
+    while let Some(instance) = module.pending.pop_front() {
+        let body = module.bodies[&instance.body];
+        body::Function::new(&mut module, body, &instance.bindings, instance.function).emit()?;
+    }
+    module.debug.clear(module.ir.builder);
+    for (&id, &function) in &module.frame_cleanups {
+        let body = module.bodies[&id];
+        let layout = &program.frame_layouts[&id];
+        let ir = &mut module.ir;
+        let entry = ir.block(function, "entry");
+        let done = ir.block(function, "done");
+        ir.position(entry);
+        let frame = ir.param(function, 0);
+        let state = ir.call("sl_frame_state", I32, &[frame]);
+        let states = layout
+            .states
+            .iter()
+            .enumerate()
+            .map(|(i, _)| (i, ir.block(function, &format!("state{i}"))))
+            .collect::<Vec<_>>();
+        ir.switch(state, done, &states);
+        for (index, block) in states {
+            ir.position(block);
+            let set = program
+                .cleanup_sets
+                .get(layout.states[index].cleanup_set)
+                .ok_or("missing frame cleanup set")?;
+            let roots = set
+                .roots
+                .iter()
+                .map(|id| {
+                    let place = &body.places[*id];
+                    debug_assert!(place.is_direct());
+                    ir.call("sl_frame_local", Ptr, &[frame, ir.i32(place.base.index())])
+                })
+                .collect::<Vec<_>>();
+            if !roots.is_empty() {
+                let argv = ir.array_slot(roots.len());
+                ir.store_array(argv, &roots);
+                // Dropping the frame destroys its live fields in layout order.
+                ir.call(
+                    "rt_cleanup_components",
+                    Void,
+                    &[ir.i64(roots.len() as u64), argv],
+                );
+            }
+            ir.br(done);
+        }
+        ir.position(done);
+        ir.ret(None);
+    }
+    for (&function, &hook) in &module.hooks {
+        let ir = &mut module.ir;
+        let block = ir.block(hook, "entry");
+        ir.position(block);
+        let reference = ir.call("rt_new", Ptr, &[]);
+        let owner = ir.param(hook, 0);
+        ir.call("rt_ref", Void, &[reference, owner]);
+        let args = ir.array_slot(1);
+        ir.store_array(args, &[reference]);
+        let ret = ir.call("rt_new", Ptr, &[]);
+        ir.invoke(function, &[ret, ir.null(), args]);
+        ir.call("rt_free", Void, &[reference]);
+        ir.call("rt_free", Void, &[ret]);
+        ir.ret(None);
+    }
+    Ok(())
+}
+
+impl Module<'_> {
+    fn frame_cleanup(&mut self, id: BodyId) -> Result<Value> {
+        if let Some(&f) = self.frame_cleanups.get(&id) {
+            return Ok(f);
+        }
+        let f = self
+            .ir
+            .function(&format!("sl_frame_drop_{}", id.index()), Void, &[Ptr], true);
+        self.frame_cleanups.insert(id, f);
+        Ok(f)
+    }
+    fn instance(&mut self, body: BodyId, bindings: Vec<(GenericParamId, TypeId)>) -> Result<Value> {
+        // Payload cells carry their own destruction and copy behavior. Passing
+        // Box<Box<T>> to a rigid parameter needs the same code as passing Box<T>.
+        // All callables use the same cell-array ABI. Their stored code pointer
+        // selects the body, which fixes the capture layout and copy behavior.
+        let key = InstanceKey {
+            body,
+            bindings: bindings
+                .iter()
+                .map(|&(param, ty)| {
+                    (
+                        param,
+                        summary_from_type(&self.types, &self.checked.program.definitions, ty),
+                    )
+                })
+                .collect(),
+        };
+        if let Some(f) = self.functions.get(&key) {
+            return Ok(*f);
+        }
+        let callee = self.bodies.get(&body).ok_or("missing MIR body")?;
+        let name = format!("sl_body_{}_{}", body.index(), self.functions.len());
+        let f = if callee.kind == BodyKind::Generator {
+            self.ir.function(&name, I32, &[Ptr, Ptr], true)
+        } else {
+            self.ir.function(&name, Void, &[Ptr, Ptr, Ptr], true)
+        };
+        self.pending.push_back(PendingFunction {
+            body,
+            bindings,
+            function: f,
+        });
+        self.functions.insert(key, f);
+        Ok(f)
+    }
+    fn direct(&mut self, body: BodyId, args: Vec<TypeId>) -> Result<Value> {
+        let callee = self.bodies.get(&body).ok_or("missing callee")?;
+        let sig = self
+            .checked
+            .program
+            .signatures
+            .get(callee.signature)
+            .ok_or("missing callee signature")?;
+        if args.len() != sig.generic_params.len() {
+            return Err(format!("wrong instantiation arity for body {body}"));
+        }
+        self.instance(body, sig.generic_params.iter().copied().zip(args).collect())
+    }
+    fn hook(&mut self, def: TypeDefId, args: Vec<TypeId>) -> Result<Value> {
+        let Some(hook) = self.checked.program.definitions.destructor(def) else {
+            return Ok(self.ir.null());
+        };
+        let f = self.direct(self.checked.program.body_of[&hook], args)?;
+        if let Some(wrapper) = self.hooks.get(&f) {
+            return Ok(*wrapper);
+        }
+        let wrapper = self.ir.function(
+            &format!("sl_destructor_{}", self.hooks.len()),
+            Void,
+            &[Ptr],
+            true,
+        );
+        self.hooks.insert(f, wrapper);
+        Ok(wrapper)
+    }
+}

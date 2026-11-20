@@ -11,6 +11,7 @@ pub mod dump;
 pub mod frontend;
 pub mod ids;
 pub mod mir;
+pub mod native;
 pub mod runtime;
 pub mod source;
 pub mod support;
