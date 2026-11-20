@@ -135,6 +135,91 @@ fn closures_use_expected_callable_results_and_payloads() {
 }
 
 #[test]
+fn callable_joins_preserve_covariant_results_in_both_orders() {
+    let functions = "fn stop() -> never { abort() } fn one() -> i64 { 1 }";
+    for (first, second, cond, index) in [("stop", "one", "false", 1), ("one", "stop", "true", 0)] {
+        let source = format!(
+            "{functions}
+            fn main() -> void {{
+                let f = if ({cond}) {{ {first} }} else {{ {second} }};
+                let g = match ({cond}) {{ true => {first}, false => {second} }};
+                let a = [{first}, {second}];
+                print_i64(f()); print_i64(g()); print_i64(a[{index}]());
+            }}"
+        );
+        runs("callable_joins.lang", &source, b"111");
+    }
+}
+
+#[test]
+fn closure_result_includes_only_reachable_tail_and_explicit_returns() {
+    for body in [
+        "return 3;",
+        "while (true) { return 3; }",
+        "if (true) { return 3; } abort()",
+    ] {
+        runs(
+            "return_in_closure.lang",
+            &format!("fn main() -> void {{ let f = || {{ {body} }}; print_i64(f()); }}"),
+            b"3",
+        );
+    }
+    rejects(
+        "reachable_void_tail.lang",
+        "fn main() -> void { let f = |b: bool| { while (true) { if (b) { break; } return 3; } }; }",
+    );
+}
+
+#[test]
+fn match_borrows_components_of_reference_values() {
+    runs(
+        "reference_match.lang",
+        "
+        fn view(x: &(i64, i64)) -> &(i64, i64) { x }
+        fn main() -> void {
+            let p = (2, 3);
+            let r = &p;
+            match (r) { (x, _) => print_i64(*x) };
+            match (view(r)) { (_, y) => print_i64(*y) };
+        }",
+        b"23",
+    );
+}
+
+#[test]
+fn invalid_match_patterns_do_not_lower_bodies_with_missing_bindings() {
+    for (pattern, error) in [
+        ("P { x: (_, _), x: (_, b) }", "duplicate field"),
+        ("P { x: (_, _), other: b }", "unknown field"),
+    ] {
+        let source = format!(
+            "struct P {{ x: (i64, i64); }}
+            fn main() -> void {{
+                let p = P {{ x: (1, 2) }};
+                match (p) {{ {pattern} => print_i64(b) }}
+            }}"
+        );
+        let diagnostics = diagnostics("bad_pattern.lang", &source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].message.contains(error), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn incompatible_numeric_patterns_point_to_the_pattern() {
+    for (value, pattern) in [("1", "1.0"), ("1.0", "1")] {
+        let source = format!(
+            "fn main() -> void {{ let x = {value}; match (x) {{ {pattern} => (), _ => () }} }}"
+        );
+        let errors = diagnostics("pattern_span.lang", &source);
+        let start = source.find(&format!("{pattern} =>")).unwrap();
+        for error in errors {
+            assert_eq!(error.primary.start as usize, start, "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn generic_closures_and_function_values_infer_their_error_and_type_arguments() {
     runs(
         "generic_error_closure.lang",

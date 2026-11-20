@@ -30,6 +30,115 @@ fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
+fn owned_arguments_preserve_active_variant_fields_and_callable_storage() {
+    accepts("owned_argument.lang", r#"
+struct P { f: fn() -> i64; }
+fn read(s: (Result<i64, i64>, P)) -> i64 {
+    let v = move s.0;
+    match (v) { Result::Ok(x) => x + (s.1.f)(), Result::Err(e) => e }
+}
+fn main() -> void {
+    let p = P { f: || 7 };
+    print_i64(read((Result::Ok(5), p)));
+    print_i64(read((Result::Err(3), p)));
+}
+"#);
+}
+
+#[test]
+fn recursion_keeps_the_original_grant_and_suspends_local_reborrow_holders() {
+    accepts("recursive_local.lang", r#"
+fn rec(n: i64, r: &mut i64) -> void {
+    if (n > 0) {
+        let q = &mut *r;
+        rec(n - 1, &mut *q);
+        *q = n;
+    }
+}
+fn main() -> void { let @x = 0; rec(3, &mut x); print_i64(x); }
+"#);
+}
+
+#[test]
+fn returned_references_keep_separate_targets() {
+    let pair = r#"
+fn pair(a: &mut i64, b: &mut i64) -> (&mut i64, &mut i64) { (move b, move a) }
+fn main() -> void {
+    let @x = 1; let @y = 2;
+    let (b, a) = pair(&mut x, &mut y);
+    *a = 10;
+    *b = 20;
+    drop a;
+    x = 30;
+    drop b;
+}"#;
+    accepts("pair.lang", pair);
+    rejects("pair_live_lender.lang", &pair.replace("x = 30;", "y = 30;"));
+}
+
+#[test]
+fn generic_value_transfers_preserve_callable_layouts() {
+    accepts("forward_callables.lang", r#"
+struct P { f: fn() -> i64; }
+fn id<T>(x: T) -> T { move x }
+fn main() -> void {
+    let n = 5;
+    let f = id(|| n + 1);
+    print_i64(f());
+    let p = id(P { f: || n + 2 });
+    print_i64((p.f)());
+    let @a: Array<fn() -> i64> = [|| 1, || 2];
+    let b = id(move a);
+    print_i64(b[0]());
+}
+"#);
+}
+
+#[test]
+fn nested_generic_calls_keep_capture_loans_until_the_result_is_dropped() {
+    let source = r#"
+struct P { f: fn() -> i64; }
+fn id<T>(x: T) -> T { move x }
+fn forward<T>(x: T) -> T { id(move x) }
+fn main() -> void {
+    let @n = 1;
+    let p = forward(P { f: || with (r = &n) { *r } });
+    print_i64((p.f)());
+    drop p;
+    n = 2;
+}"#;
+    accepts("nested_forward.lang", source);
+    rejects("nested_forward_lender.lang", &source.replace("drop p;", "n = 3; drop p;"));
+}
+
+#[test]
+fn concrete_generic_layout_exceeding_the_preparation_budget_is_incomplete() {
+    let source = "fn prepare<T>() -> void { let @x: T; } fn main() -> void { prepare::<[u8; 4097]>(); }";
+    let program = compile("oversized_generic_layout.lang", source);
+    let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert_eq!(errors[0].code, DiagnosticCode::ResourceLimit(
+        some_lang::diagnostic::ResourceLimitCode::Preparation));
+}
+
+#[test]
+fn consumed_capture_diagnostic_names_the_call_and_the_capture_use() {
+    let source = r#"
+struct G { n: i64; }
+drop(g: &mut G) { print_i64((*g).n); }
+fn consume(g: G) -> void { drop g; }
+fn main() -> void {
+    let @f = || with (a = G { n: 1 }) { consume(move a); };
+    f();
+    f();
+}"#;
+    let errors = rejects("consumed_capture.lang", source);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].primary.start as usize, source.rfind("f()").unwrap());
+    assert_eq!(errors[0].related.len(), 1);
+}
+
+
+#[test]
 fn h1_entry_assumption_survives_a_write_after_the_last_branch_use() {
     let late_write = r#"
 fn f(@b: bool) -> void {

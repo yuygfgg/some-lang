@@ -74,21 +74,7 @@ impl IntegerValue {
 
     /// Mathematical signed interpretation of the low bits.
     pub fn as_i128(self) -> i128 {
-        if self.ty.is_signed() {
-            let width = self.ty.width();
-            let sign = 1u64 << (width - 1);
-            if self.bits & sign != 0 {
-                if width >= 64 {
-                    (self.bits as i64) as i128
-                } else {
-                    ((self.bits | !mask(self.ty)) as i64) as i128
-                }
-            } else {
-                self.bits as i128
-            }
-        } else {
-            self.bits as i128
-        }
+        self.ty.decode_bits(self.bits as u128)
     }
 
     /// Mathematical unsigned interpretation of the low bits.
@@ -190,31 +176,7 @@ impl NumericValue {
     }
 }
 
-/// Width and signedness helpers for the frozen `IntType` vocabulary.
-pub trait IntTypeExt {
-    /// Width in bits. `usize` is the frozen 64-bit target width.
-    fn width(self) -> u32;
-    /// True for the signed integer types.
-    fn is_signed(&self) -> bool;
-}
-
-impl IntTypeExt for IntType {
-    fn width(self) -> u32 {
-        match self {
-            IntType::I8 | IntType::U8 => 8,
-            IntType::I16 | IntType::U16 => 16,
-            IntType::I32 | IntType::U32 => 32,
-            IntType::I64 | IntType::U64 | IntType::Usize => 64,
-        }
-    }
-
-    fn is_signed(&self) -> bool {
-        matches!(
-            *self,
-            IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64
-        )
-    }
-}
+pub use crate::types::IntTypeExt;
 
 fn mask(ty: IntType) -> u64 {
     let width = ty.width();

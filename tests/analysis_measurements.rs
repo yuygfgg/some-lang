@@ -218,7 +218,7 @@ fn generator_measurement_is_deterministic() {
             waiters: 0,
             partition_entries: 261,
             facts: 9306,
-            processed_items: 310,
+            processed_items: 308,
         },
     );
 }
@@ -234,7 +234,7 @@ fn recursion_measurement_is_deterministic() {
             waiters: 5,
             partition_entries: 155,
             facts: 1081,
-            processed_items: 182,
+            processed_items: 183,
         },
     );
 }

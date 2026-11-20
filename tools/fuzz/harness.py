@@ -378,12 +378,10 @@ def audit_program(
             findings.append(anomaly("wrong_run_result", "run", ran, expected=expected.run))
         elif ran["out"] != expected.stdout.encode():
             findings.append(anomaly("wrong_stdout", "run", ran, expected=short_bytes(expected.stdout)))
-    elif ran.get("rc") == EXIT_USAGE_IO_RESOURCE_LIMIT and (
-        b"instruction limit" in ((ran.get("err") or b"") + (ran.get("out") or b"")).lower()
+    elif ran.get("rc") == EXIT_USAGE_IO_RESOURCE_LIMIT and any(
+        line.startswith(b"error[R004]:") for line in (ran.get("err") or b"").splitlines()
     ):
-        # The CLI's finite instruction budget classifies nontermination as a
-        # structured incomplete result (exit 2). That is an expected outcome for
-        # a mutated program, not a soundness anomaly.
+        # Mutations can exhaust an execution budget after a successful check.
         pass
     elif ran.get("rc") != EXIT_SUCCESS and not (
         allow_source_abort and ran.get("rc") == EXIT_SOURCE_ABORT

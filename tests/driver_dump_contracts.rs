@@ -99,6 +99,48 @@ fn failed_analysis_dump_keeps_the_bare_rejection_notice() {
 }
 
 #[test]
+fn source_read_failure_labels_each_dump() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = directory.path().join("main.lang");
+    std::fs::write(&entry, "import ./lib; fn main() -> void {}").unwrap();
+    std::fs::create_dir(directory.path().join("lib.lang")).unwrap();
+    for file in [entry.as_path(), directory.path()] {
+        for (mode, marker) in [
+            ("analysis", "analysis incomplete\n"),
+            ("schema", "schema dump incomplete\n"),
+            ("mir", ""),
+        ] {
+            let outcome = run(&["dump", mode, file.to_str().unwrap()]);
+            assert_eq!(
+                outcome.code,
+                some_lang::driver::EXIT_USAGE_IO_RESOURCE_LIMIT
+            );
+            assert_eq!(outcome.output, marker.as_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_special_files_before_reading() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("input.lang");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    for path in [fifo.as_path(), std::path::Path::new("/dev/null")] {
+        let outcome = run(&["check", path.to_str().unwrap()]);
+        assert_eq!(
+            outcome.code,
+            some_lang::driver::EXIT_USAGE_IO_RESOURCE_LIMIT
+        );
+        assert!(outcome.diagnostics[0].message.contains("regular file"));
+    }
+}
+
+#[test]
 fn source_error_with_unsupported_result_is_a_rejection() {
     let source = TempSource::new(UNSUPPORTED);
     let outcome = run(&["dump", "analysis", &source.display()]);

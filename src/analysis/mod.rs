@@ -24,6 +24,7 @@ pub mod cleanup;
 pub mod context;
 pub mod facts;
 mod guarded_moves;
+mod integer_ranges;
 pub mod limits;
 pub mod partitions;
 pub mod point_states;

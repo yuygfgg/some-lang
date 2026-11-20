@@ -80,6 +80,45 @@ fn returned_output(outcome: &ExecutionOutcome) -> &[u8] {
     }
 }
 
+#[test]
+fn consumed_view_descriptors_and_layout_fields_have_bounded_storage() {
+    for body in [
+        "let @a: Array<i64> = []; while (i < LIMIT) {
+             let (l, r) = split_at(&mut a[..], 0);
+             match (recombine_slices(move l, move r)) {
+                 Result::Ok(view) => { drop view; }, Result::Err(pair) => { drop pair; },
+             } i += 1;
+         }",
+        "let @a = [1, 2]; while (i < LIMIT) {
+             let (l, r) = split_at(&mut a[..], 2); drop l; drop r; i += 1;
+         }",
+        "let @m = matrix_from_values(1, 1, [7]); while (i < LIMIT) {
+             let view = matrix_rows(&mut m);
+             match (try_row_layout(move view, RowLayout { first: i as usize, count: 1, step: 1 })) {
+                 Result::Ok(v) => { drop v; }, Result::Err(pair) => { drop pair; },
+             } i += 1;
+         }",
+    ] {
+        let live_cells = |limit: &str| {
+            let source = format!(
+                "fn main() -> void {{ let @i = 0; {} }}",
+                body.replace("LIMIT", limit)
+            );
+            let program = compile("repeated.lang", &source);
+            let runtime = build_runtime_program(&program);
+            let mut machine = Machine::without_trace(&runtime, ExecutionLimits::unlimited());
+            let outcome = machine.execute(body_id(&program, "main"));
+            returned_output(&outcome);
+            machine
+                .storage()
+                .iter_cells()
+                .filter(|(cell, _)| machine.storage().is_live(*cell))
+                .count()
+        };
+        assert_eq!(live_cells("2"), live_cells("64"), "{body}");
+    }
+}
+
 fn finish(builder: ProgramBuilder, layouts: RuntimeLayouts) -> RuntimeProgram {
     let program = builder.finish();
     RuntimeProgram::new(

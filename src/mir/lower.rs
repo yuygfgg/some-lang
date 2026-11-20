@@ -546,6 +546,7 @@ pub(crate) struct LoopTarget {
     break_block: BlockId,
     continue_block: BlockId,
     base_depth: usize,
+    has_break: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1131,12 +1132,11 @@ fn lower_closure_body<'d>(
 
     let return_place = context.direct_place(return_local);
     let value = context.lower_expr(&closure.body, return_ty.clone());
-    context.inference.equalize(
-        value.ty.clone(),
-        return_ty.clone(),
-        closure.body.span,
-        ExpectedSource::Contextual,
-    );
+    if !context.builder.terminated {
+        context
+            .inference
+            .return_value(value.ty.clone(), return_ty, closure.body.span);
+    }
     if !context.builder.terminated && !context.is_unit_term(&value.ty) {
         let source = context.value_place(&value, closure.body.span);
         context.builder.emit_concrete(
@@ -1848,7 +1848,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     // ------------------------------------------------------------------
 
     fn lower_place(&mut self, expression: &ast::Expr) -> Option<PlaceRef> {
-        if self.depth >= self.max_depth {
+        if self.depth > self.max_depth {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
                 "lowering recursion depth exceeded",
@@ -2791,7 +2791,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
 
     fn lower_expr(&mut self, expression: &ast::Expr, expected: TypeTerm) -> Value {
         self.builder.ensure_open(expression.span);
-        if self.depth >= self.max_depth {
+        if self.depth > self.max_depth {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
                 "lowering recursion depth exceeded",
@@ -5522,24 +5522,33 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         pattern: &ast::Pattern,
         source: &PlaceRef,
     ) -> (PatternMode, PlaceRef) {
-        if !matches!(
+        if matches!(
             pattern.kind,
             PatternKind::Wildcard | PatternKind::Binding { .. }
         ) {
-            if let Some(id) = self
-                .term_type_id(&source.ty)
-                .or_else(|| self.solved_type_id(&source.ty))
-            {
-                if let Some(TypeKind::Reference { mode, target }) = self.types.get(id).cloned() {
-                    return (
-                        PatternMode::ByRef(mode),
-                        PlaceRef {
-                            place: self.project_place_ref(source, Projection::Dereference),
-                            ty: TypeTerm::from_type(target, self.types),
-                        },
-                    );
-                }
+            return (PatternMode::ByValue, source.clone());
+        }
+        self.match_source(source)
+    }
+
+    fn match_source(&mut self, source: &PlaceRef) -> (PatternMode, PlaceRef) {
+        let mut ty = self.inference.resolve_term(&source.ty);
+        if matches!(ty, TypeTerm::Var(_)) {
+            if let Some(snapshot) = self.inference.solved_snapshot(self.types) {
+                ty = snapshot.resolve_term(&ty);
             }
+        }
+        if let TypeTerm::Resolved(id) = ty {
+            ty = TypeTerm::from_type(id, self.types);
+        }
+        if let TypeTerm::Reference { mode, target } = ty {
+            return (
+                PatternMode::ByRef(mode),
+                PlaceRef {
+                    place: self.project_place_ref(source, Projection::Dereference),
+                    ty: *target,
+                },
+            );
         }
         (PatternMode::ByValue, source.clone())
     }
@@ -5566,25 +5575,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .expect("match scope")
             .locals
             .push(local);
-        if let ast::ExprKind::Unary(unary) = &strip_parens(operand).kind {
-            let mode = match unary.op {
-                ast::UnaryOp::Ref => Some(RefMode::Shared),
-                ast::UnaryOp::RefMut => Some(RefMode::Exclusive),
-                _ => None,
-            };
-            if let Some(mode) = mode {
-                let ty = self.dereference_target(&value.ty, unary.op_span);
-                let place = self.project_place(place, Projection::Dereference);
-                return (PatternMode::ByRef(mode), PlaceRef { place, ty });
-            }
-        }
-        (
-            PatternMode::ByValue,
-            PlaceRef {
-                place,
-                ty: value.ty,
-            },
-        )
+        self.match_source(&PlaceRef {
+            place,
+            ty: value.ty,
+        })
     }
 
     fn lower_match(&mut self, match_expr: &ast::MatchExpr, expected: TypeTerm) -> Value {
@@ -5595,7 +5589,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.pop_scope_metadata();
             return self.stop_with_never(match_expr.span);
         }
-        self.validate_match_patterns(&match_expr.arms, match_expr.span, &source.ty);
+        if !self.validate_match_patterns(&match_expr.arms, match_expr.span, &source.ty) {
+            self.pop_scope_metadata();
+            return self.failed(expected, match_expr.span);
+        }
 
         let result_place = self.direct_place(result_local);
         let join_block = self.builder.alloc_block(match_expr.span);
@@ -5657,6 +5654,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 bindings.insert(name.name.clone(), binding.id);
             }
 
+            let before_pattern = self.diagnostics.len();
             self.lower_arm_pattern(
                 &arm.pattern,
                 &source,
@@ -5665,6 +5663,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 Some(next_arm),
                 failures.is_some(),
             );
+            if self.diagnostics.len() != before_pattern {
+                self.builder
+                    .terminate(arm.span, TerminatorKind::Goto(next_arm));
+                self.pop_scope_metadata();
+                continue;
+            }
 
             let value = self.lower_expr(&arm.body, expected.clone());
             if self.is_concrete_never_expectation(&expected) && !self.is_never_term(&value.ty) {
@@ -6904,6 +6908,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             break_block: exit_block,
             continue_block: condition_block,
             base_depth,
+            has_break: false,
         });
         let void_ty = TypeTerm::Resolved(self.types.void());
         self.lower_block_body(
@@ -6913,12 +6918,21 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             CleanupReason::ScopeExit,
             true,
         );
-        self.loops.pop();
+        let target = self.loops.pop().expect("active while loop");
         if !self.builder.terminated {
             self.builder
                 .terminate(while_expr.body.span, TerminatorKind::Goto(condition_block));
         }
         self.builder.start_block(exit_block);
+        if matches!(
+            strip_parens(&while_expr.condition).kind,
+            ast::ExprKind::Bool(true)
+        ) && !target.has_break
+        {
+            self.builder.blocks[condition_block].terminator.kind = TerminatorKind::Goto(body_block);
+            self.builder
+                .terminate(while_expr.span, TerminatorKind::Unreachable);
+        }
     }
 
     /// Lower `for (pattern in source) { body }`.
@@ -7055,6 +7069,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             break_block: exit_block,
             continue_block: increment_block,
             base_depth: body_scope_index,
+            has_break: false,
         });
 
         let (item_local, item_place) = self.new_temp(bound_ty.clone(), for_expr.pattern.span);
@@ -7337,6 +7352,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             break_block: exit_block,
             continue_block: resume_block,
             base_depth: iteration_scope_index,
+            has_break: false,
         });
         let void_ty = TypeTerm::Resolved(self.types.void());
         self.lower_block_contents(
@@ -7610,6 +7626,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             break_block: exit_block,
             continue_block: increment_block,
             base_depth: body_scope_index,
+            has_break: false,
         });
 
         let borrowed_base = match info.kind {
@@ -7729,7 +7746,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_block_value(&mut self, block: &ast::Block, expected: TypeTerm) -> Value {
-        if self.depth >= self.max_depth {
+        if self.depth > self.max_depth {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
                 "lowering recursion depth exceeded",
@@ -8395,7 +8412,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_break(&mut self, span: Span) {
-        let Some(target) = self.loops.last().copied() else {
+        let Some(target) = self.loops.last_mut() else {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::Mismatch),
                 "`break` is not inside a loop",
@@ -8403,6 +8420,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ));
             return;
         };
+        target.has_break = true;
+        let target = *target;
         for index in (target.base_depth..self.scopes.len()).rev() {
             self.emit_cleanup_frame(index, CleanupReason::Break, span);
         }

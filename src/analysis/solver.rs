@@ -38,6 +38,18 @@ use crate::types::prelude::IntrinsicKind;
 mod destructors;
 mod container_drops;
 
+fn charge_fact_visits(
+    total: &mut usize,
+    visits: usize,
+    limits: &AnalysisLimits,
+    body: BodyId,
+    point: ProgramPoint,
+) -> Result<(), AnalysisFailure> {
+    *total = total.saturating_add(visits);
+    limits.check(super::limits::LimitKind::FactVisits, *total, Some(body), Some(point))
+        .map_err(AnalysisFailure::Incomplete)
+}
+
 /// The complete result of tabulating one body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BodyAnalysis {
@@ -113,6 +125,8 @@ impl std::error::Error for AnalysisError {}
 /// Why tabulation did not produce a complete result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnalysisFailure {
+    /// The concrete type arguments exceed a prepared layout bound.
+    Preparation { body: BodyId, error: PrepareError },
     /// A configured limit was exceeded.
     Incomplete(AnalysisIncomplete),
     /// A reachable transfer has no implementation in this milestone.
@@ -124,6 +138,7 @@ pub enum AnalysisFailure {
 impl fmt::Display for AnalysisFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Preparation { error, .. } => write!(f, "{error}"),
             Self::Incomplete(error) => write!(f, "{error}"),
             Self::Unsupported(error) => write!(f, "{error}"),
             Self::Internal(error) => write!(f, "internal analysis error: {error}"),
@@ -270,18 +285,18 @@ impl<'a> Solver<'a> {
     }
 
     fn process_point(&mut self, point: ProgramPoint) -> Result<(), AnalysisFailure> {
+        if let Some((visits, may_abort)) = self.node_states.advance_scalar(self.shape, self.body, point) {
+            charge_fact_visits(&mut self.fact_visits, visits, self.limits, self.body.id, point)?;
+            self.may_abort |= may_abort;
+            let next = ProgramPoint::new(point.block, point.operation + 1);
+            self.queued.insert(next);
+            self.worklist.push_back(next);
+            return self.check_limits(next);
+        }
         let Some(input) = self.node_states.load(&point) else {
             return Err(self.internal("work item has no joined state", Some(point)));
         };
-        self.fact_visits = self.fact_visits.saturating_add(input.fact_count());
-        self.limits
-            .check(
-                super::limits::LimitKind::FactVisits,
-                self.fact_visits,
-                Some(self.body.id),
-                Some(point),
-            )
-            .map_err(AnalysisFailure::Incomplete)?;
+        charge_fact_visits(&mut self.fact_visits, input.fact_count(), self.limits, self.body.id, point)?;
         let Some(block) = self.body.block(point.block) else {
             return Err(self.internal("program point names a missing block", Some(point)));
         };
@@ -566,6 +581,7 @@ struct ProgramSolver<'a> {
     roots: Vec<ContextId>,
     context_shapes: BTreeMap<ContextId, std::sync::Arc<ContextShape>>,
     shape_cache: BTreeMap<(BodyId, Vec<crate::ids::TypeId>), ContextShape>,
+    field_allocator: super::prepare::RoleAllocator,
     field_schema: std::sync::Arc<ContextShape>,
     implementations: BTreeMap<ImplementationId, (BodyId, Vec<crate::ids::TypeId>)>,
     implementation_ids: BTreeMap<(BodyId, Vec<crate::ids::TypeId>), ImplementationId>,
@@ -607,6 +623,7 @@ impl<'a> ProgramSolver<'a> {
             roots: Vec::new(),
             context_shapes: BTreeMap::new(),
             shape_cache: BTreeMap::new(),
+            field_allocator: prepared.field_allocator.clone(),
             field_schema: field_schema.into(),
             implementations: BTreeMap::new(),
             implementation_ids: BTreeMap::new(),
@@ -810,7 +827,10 @@ impl<'a> ProgramSolver<'a> {
             .cloned()
             .ok_or_else(|| self.internal("body has no prepared shape", body, None))?;
         let shape = prepared
-            .instantiate(&canonical, self.types, self.definitions)
+            .instantiate_with_fields(
+                &canonical, self.types, self.definitions, prepared.shape.env_capacity(),
+                &mut self.field_allocator,
+            )
             .map_err(|error| prepare_failure(error, body))?;
         let mut shape = shape;
         shape.share_foreign_schema(self.field_schema.clone());
@@ -910,7 +930,6 @@ impl<'a> ProgramSolver<'a> {
                 child_slots.into_iter().collect(),
                 child_storage.into_iter().collect(),
             )
-            .with_self_borrowing(Self::generator_body_has_self_borrow(generator_body))
             .with_yield_sequence(prepared_generator.shape.yield_sequence.as_deref());
             shape.mark_generator_frame_slot(slot);
             match local {
@@ -918,22 +937,6 @@ impl<'a> ProgramSolver<'a> {
                 None => shape.add_frame_value_slot(slot, schema),
             }
         }
-    }
-
-    fn generator_body_has_self_borrow(body: &TypedBody) -> bool {
-        body.iter_blocks().any(|(_, block)| {
-            block.operations.iter().any(|operation| {
-                let OperationKind::Borrow { source, .. } = operation.kind else {
-                    return false;
-                };
-                body.place(source).is_some_and(|place| {
-                    !matches!(
-                        place.projections.first(),
-                        Some(crate::mir::Projection::Dereference)
-                    )
-                })
-            })
-        })
     }
 
     fn generator_body_of_type(&self, ty: crate::ids::TypeId) -> Option<BodyId> {
@@ -1090,6 +1093,9 @@ impl<'a> ProgramSolver<'a> {
                 || shape.field_base(slot).is_some_and(|base| {
                     must.contains(&MustFact::owns(base))
                         || must.contains(&MustFact::controls_package(base))
+                        || (shape.slot_convention(base)
+                            == Some(super::shape::OwnershipConvention::OrdinaryValue)
+                            && must.contains(&MustFact::field_full(slot)))
                 });
             if !full || !owned {
                 return false;
@@ -1142,6 +1148,22 @@ impl<'a> ProgramSolver<'a> {
         let Some(body_id) = self.body_of(context) else {
             return Err(self.internal("work item names a missing context", None, Some(point)));
         };
+        let Some(shape) = self.context_shapes.get(&context).cloned() else {
+            return Err(self.internal("context has no prepared shape", body_id, Some(point)));
+        };
+        if !shape.scalar_locals.is_empty() {
+            let nodes = &mut self.contexts.get_mut(context).expect("known context").nodes;
+            let old_facts = nodes.fact_count();
+            if let Some((visits, may_abort)) = nodes.advance_scalar(&shape, &self.bodies[&body_id], point) {
+                self.usage.facts = self.usage.facts - old_facts + nodes.fact_count();
+                self.usage.replace_entries(None, 1);
+                charge_fact_visits(&mut self.fact_visits, visits, self.limits, body_id, point)?;
+                if may_abort { self.mark_may_abort(context, point.block); }
+                let next = ProgramPoint::new(point.block, point.operation + 1);
+                self.enqueue(WorkItem::Visit { context, point: next });
+                return self.check_limits(body_id, next);
+            }
+        }
         let Some(input) = self
             .contexts
             .get(context)
@@ -1149,18 +1171,7 @@ impl<'a> ProgramSolver<'a> {
         else {
             return Err(self.internal("work item has no joined state", body_id, Some(point)));
         };
-        self.fact_visits = self.fact_visits.saturating_add(input.fact_count());
-        self.limits
-            .check(
-                super::limits::LimitKind::FactVisits,
-                self.fact_visits,
-                Some(body_id),
-                Some(point),
-            )
-            .map_err(AnalysisFailure::Incomplete)?;
-        let Some(shape) = self.context_shapes.get(&context).cloned() else {
-            return Err(self.internal("context has no prepared shape", body_id, Some(point)));
-        };
+        charge_fact_visits(&mut self.fact_visits, input.fact_count(), self.limits, body_id, point)?;
         let Some(body) = self.bodies.get(&body_id) else {
             return Err(self.internal(
                 "body is missing from the program map",
@@ -1453,6 +1464,13 @@ impl<'a> ProgramSolver<'a> {
                 *continuation,
             );
         }
+        let caller = self.contexts.get(context).expect("active context").key();
+        let bindings = crate::types::TypeSubstitution::from_pairs(
+            self.prepared.get(caller_body).expect("prepared caller").generic_params.iter()
+                .copied().zip(caller.type_arguments.iter().copied())
+        );
+        let call_args: Vec<_> = type_arguments.iter()
+            .map(|argument| self.types.substitute(*argument, &bindings)).collect();
         if let CallTarget::GeneratorConstructor(generator) = target {
             return self.process_generator_constructor(
                 context,
@@ -1463,7 +1481,7 @@ impl<'a> ProgramSolver<'a> {
                 *destination,
                 *continuation,
                 *generator,
-                type_arguments,
+                &call_args,
             );
         }
         if let CallTarget::GeneratorResume { frame } = target {
@@ -1507,7 +1525,7 @@ impl<'a> ProgramSolver<'a> {
                 DispatchKind::Direct,
                 vec![CallPlan {
                     body: *callee_body,
-                    canonical_args: canonicalize_type_args(type_arguments),
+                    canonical_args: call_args,
                     implementation: None,
                 }],
             ),
@@ -2392,9 +2410,8 @@ impl<'a> ProgramSolver<'a> {
                     &local_storage,
                     frame_schema.as_ref(),
                 ));
-                if caller_shape.is_owned_array_slot(frame_slot) {
-                    // A coarse array element has no frame-state position. Keep
-                    // its saved self-borrow on the array across later calls.
+                if caller_shape.is_owned_array_slot(frame_slot) || caller_shape.is_element_slot(frame_slot) {
+                    // Retain only addresses that remain saved after yielding.
                     let saved: BTreeSet<_> = frame_may
                         .iter()
                         .filter_map(|fact| match fact {
@@ -4439,7 +4456,11 @@ fn translate_partitions(
 }
 
 fn prepare_failure(error: PrepareError, body: BodyId) -> AnalysisFailure {
-    AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None))
+    match error {
+        PrepareError::IdOverflow { .. } | PrepareError::InlineArrayTooLarge { .. }
+        | PrepareError::EnvironmentTooLarge => AnalysisFailure::Preparation { body, error },
+        _ => AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None)),
+    }
 }
 
 fn unsupported_operation_feature(kind: &OperationKind) -> UnsupportedFeature {

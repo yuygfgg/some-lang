@@ -212,6 +212,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     ) -> bool {
         let scrutinee_ty = self
             .term_type_id(scrutinee)
+            .or_else(|| self.solved_type_id(scrutinee))
             .filter(|ty| self.is_matchable_scrutinee(*ty));
         if let Some(ty) = scrutinee_ty {
             return self.validate_match_patterns_concrete(arms, span, ty);

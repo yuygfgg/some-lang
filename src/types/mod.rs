@@ -84,6 +84,43 @@ pub enum IntType {
     Usize,
 }
 
+/// Width and signedness of a source integer on the frozen target.
+pub trait IntTypeExt {
+    fn width(self) -> u32;
+    fn is_signed(&self) -> bool;
+}
+
+impl IntTypeExt for IntType {
+    fn width(self) -> u32 {
+        match self {
+            IntType::I8 | IntType::U8 => 8,
+            IntType::I16 | IntType::U16 => 16,
+            IntType::I32 | IntType::U32 => 32,
+            IntType::I64 | IntType::U64 | IntType::Usize => 64,
+        }
+    }
+
+    fn is_signed(&self) -> bool {
+        matches!(
+            self,
+            IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64
+        )
+    }
+}
+
+impl IntType {
+    /// Interpret the low bits of a source integer as a mathematical value.
+    pub fn decode_bits(self, bits: u128) -> i128 {
+        let modulus = 1i128 << self.width();
+        let value = (bits & (modulus - 1) as u128) as i128;
+        if self.is_signed() && value >= modulus / 2 {
+            value - modulus
+        } else {
+            value
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FloatType {
     F32,

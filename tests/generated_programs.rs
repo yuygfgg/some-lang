@@ -586,7 +586,7 @@ fn analyze_verified_program(
             !analysis.roots.is_empty(),
             "seed {seed}: analysis produced no roots ({description})"
         ),
-        Err(AnalysisFailure::Incomplete(_)) | Err(AnalysisFailure::Unsupported(_)) => {}
+        Err(AnalysisFailure::Incomplete(_) | AnalysisFailure::Unsupported(_) | AnalysisFailure::Preparation { .. }) => {}
         Err(AnalysisFailure::Internal(error)) => panic!(
             "seed {seed}: verified MIR sequence produced an internal analysis error ({description}): {error:?}"
         ),

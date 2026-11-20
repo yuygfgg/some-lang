@@ -65,10 +65,10 @@ The compiler's frozen classes are the ones documented in
 | `3` | deliberate source abort (`abort()`) |
 | `4` | internal defect (invariant/resource violation or malformed MIR) |
 
-`run_variants.py` treats `check == 0` followed by `run` `0` or `3` as normal.
-A `run` exit of `1`, `2`, `4`, a signal, or a timeout after a successful check is
-an anomaly.  Compiler exits `101`, `134`, `137`, and negative signal statuses are
-reported as crashes.
+After a successful check, a mutation can return normally, abort, or exhaust an
+execution budget. The last case produces exit `2` and diagnostic `R004`.
+`run_variants.py` reports other failures, signals, and timeouts as anomalies.
+Cases with a specified outcome must still match their expected exit and output.
 
 Harness scripts exit `0` when their suite is clean, `1` when they detect a real
 finding or expectation mismatch, and `2` for usage/setup errors.
@@ -91,7 +91,7 @@ finding or expectation mismatch, and `2` for usage/setup errors.
   `mutate3.py` strategies.  Select with `--strategy classic|structural|mixed`.
   Writes `<out>/variants` and `<out>/variants_manifest.json`.
 * `run_variants.py` — check/run/dump a corpus.  Reports check timeouts,
-  compiler crashes and exit-4 defects, hangs, `check == 0 && run != 0`, dump
+  compiler crashes and exit-4 defects, hangs, unexpected runtime outcomes, dump
   failures, and nondeterministic dumps/runs (two executions each).  Writes
   `<out>/anomalies.jsonl` and `<out>/run_variants_summary.json`.
 * `determinism.py` — standalone two-run comparison of `mir`, `schema`, and

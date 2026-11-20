@@ -265,6 +265,8 @@ pub struct Machine<'a> {
     byte_constants: BTreeMap<ConstantId, ProgramConstant>,
     matrix_locations: BTreeMap<DomainInstanceId, MatrixLocation>,
     source_cell_loans: BTreeMap<LoanInstanceId, SourceCellLoan>,
+    /// Empty split views own a descriptor until their last descendant loan ends.
+    slice_descriptors: BTreeMap<LoanInstanceId, CellId>,
     /// Incoming values held across user calls that destroy a Store destination.
     staged_stores: BTreeMap<ActivationId, RuntimeValue>,
     instructions: u64,
@@ -298,6 +300,7 @@ impl<'a> Machine<'a> {
             byte_constants: BTreeMap::new(),
             matrix_locations: BTreeMap::new(),
             source_cell_loans: BTreeMap::new(),
+            slice_descriptors: BTreeMap::new(),
             staged_stores: BTreeMap::new(),
             instructions: 0,
         }
@@ -3520,6 +3523,9 @@ impl<'a> Machine<'a> {
     fn revoke_loan(&mut self, loan: LoanInstanceId) {
         self.permissions.revoke(loan);
         self.source_cell_loans.remove(&loan);
+        if let Some(cell) = self.slice_descriptors.remove(&loan) {
+            self.storage.release_cell(cell);
+        }
     }
 
     fn end_reference(&mut self, holder: ValueOccurrenceId, loans: &[LoanInstanceId]) {
@@ -3593,10 +3599,13 @@ impl<'a> Machine<'a> {
         argument: &crate::mir::CallArgument,
         span: Span,
     ) -> ExecResult<u64> {
-        let value = self.take_intrinsic_argument(index, argument, span)?;
+        self.consume_intrinsic_argument(index, argument, span, Self::sequence_length)
+    }
+
+    fn sequence_length(&self, value: &RuntimeValue) -> ExecResult<u64> {
         match value {
             RuntimeValue::Reference(reference) => {
-                self.validate_reference(&reference)?;
+                self.validate_reference(reference)?;
                 let length = match reference.length {
                     Some(length) => length,
                     None => match self.storage.value(reference.target.cell)? {
@@ -3614,7 +3623,6 @@ impl<'a> Machine<'a> {
                         }
                     },
                 };
-                self.end_reference(reference.holder, &reference.loans);
                 Ok(length)
             }
             RuntimeValue::Array(handle) => Ok(handle.elements.len() as u64),
@@ -5363,6 +5371,9 @@ impl<'a> Machine<'a> {
             parents: parents.iter().copied().collect(),
         });
         self.record_loan_site(loan, output);
+        if cells.is_empty() {
+            self.slice_descriptors.insert(loan, target_cell);
+        }
         Ok(ReferenceValue {
             target: ReferenceTarget::new(target_cell, taken.target_allocation, target_cells),
             mode: RefMode::Exclusive,
@@ -5971,69 +5982,30 @@ impl<'a> Machine<'a> {
         argument: &crate::mir::CallArgument,
         span: Span,
     ) -> ExecResult<(u64, u64, u64)> {
-        let value = self.take_intrinsic_argument(index, argument, span)?;
+        self.consume_intrinsic_argument(index, argument, span, Self::row_layout_fields)
+    }
+
+    fn row_layout_fields(&self, value: &RuntimeValue) -> ExecResult<(u64, u64, u64)> {
         let RuntimeValue::Aggregate(aggregate) = value else {
             return Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
                 "try_row_layout expects a RowLayout record",
             )));
         };
-        let (first_position, count_position, step_position) =
-            if let Some(layout) = self.program.prelude().row_layout {
-                let AggregateShape::Record { definition, fields } = &aggregate.shape else {
-                    return Err(InterpreterError::Runtime(RuntimeError::new(
-                        RuntimeErrorKind::InvalidLayout,
-                        "try_row_layout expects the registered RowLayout record",
-                    )));
-                };
-                if *definition != layout.definition {
-                    return Err(InterpreterError::Runtime(RuntimeError::new(
-                        RuntimeErrorKind::InvalidLayout,
-                        "try_row_layout record is not the registered RowLayout definition",
-                    )));
-                }
-                let first = fields
-                    .iter()
-                    .position(|(field, _)| *field == layout.first)
-                    .ok_or_else(|| {
-                        InterpreterError::Runtime(RuntimeError::new(
-                            RuntimeErrorKind::InvalidLayout,
-                            "RowLayout is missing its first field",
-                        ))
-                    })?;
-                let count = fields
-                    .iter()
-                    .position(|(field, _)| *field == layout.count)
-                    .ok_or_else(|| {
-                        InterpreterError::Runtime(RuntimeError::new(
-                            RuntimeErrorKind::InvalidLayout,
-                            "RowLayout is missing its count field",
-                        ))
-                    })?;
-                let step = fields
-                    .iter()
-                    .position(|(field, _)| *field == layout.step)
-                    .ok_or_else(|| {
-                        InterpreterError::Runtime(RuntimeError::new(
-                            RuntimeErrorKind::InvalidLayout,
-                            "RowLayout is missing its step field",
-                        ))
-                    })?;
-                (first, count, step)
-            } else {
-                return Err(InterpreterError::Runtime(RuntimeError::new(
-                    RuntimeErrorKind::InvalidLayout,
-                    "runtime prelude is missing the registered RowLayout definition",
-                )));
-            };
-        let mut fields = Vec::with_capacity(3);
-        for position in [first_position, count_position, step_position] {
-            let cell = aggregate.components.get(position).ok_or_else(|| {
-                InterpreterError::Runtime(RuntimeError::new(
-                    RuntimeErrorKind::InvalidLayout,
-                    "RowLayout field index is outside the record components",
-                ))
-            })?;
+        let invalid = |message| RuntimeError::new(RuntimeErrorKind::InvalidLayout, message);
+        let layout = self.program.prelude().row_layout.ok_or_else(|| {
+            invalid("runtime prelude is missing the registered RowLayout definition")
+        })?;
+        let AggregateShape::Record { definition, fields } = &aggregate.shape else {
+            return Err(invalid("try_row_layout expects the registered RowLayout record").into());
+        };
+        if *definition != layout.definition {
+            return Err(invalid("try_row_layout record is not the registered RowLayout definition").into());
+        }
+        let read = |id| -> ExecResult<u64> {
+            let cell = fields.iter().position(|(field, _)| *field == id)
+                .and_then(|index| aggregate.components.get(index))
+                .ok_or_else(|| invalid("RowLayout is missing a registered field"))?;
             let value = self.storage.value(*cell)?;
             let RuntimeValue::Integer(integer) = value else {
                 return Err(InterpreterError::Runtime(RuntimeError::new(
@@ -6047,15 +6019,14 @@ impl<'a> Machine<'a> {
                     "RowLayout fields cannot be negative",
                 )));
             }
-            let field = u64::try_from(integer.as_u128()).map_err(|_| {
+            u64::try_from(integer.as_u128()).map_err(|_| {
                 InterpreterError::Runtime(RuntimeError::new(
                     RuntimeErrorKind::TypeMismatch,
                     "RowLayout field exceeds the target size",
                 ))
-            })?;
-            fields.push(field);
-        }
-        Ok((fields[0], fields[1], fields[2]))
+            })
+        };
+        Ok((read(layout.first)?, read(layout.count)?, read(layout.step)?))
     }
 
     fn recombine_rows_intrinsic(
@@ -6414,6 +6385,33 @@ impl<'a> Machine<'a> {
                         ))
                     })?;
                 self.take_operand_value(index, argument.operand, allocation, span)
+            }
+        }
+    }
+
+    /// Read an argument in place when the intrinsic needs only its metadata.
+    /// The caller's temporary owns the value and releases its components.
+    fn consume_intrinsic_argument<T>(
+        &mut self,
+        index: usize,
+        argument: &crate::mir::CallArgument,
+        span: Span,
+        read: impl FnOnce(&Self, &RuntimeValue) -> ExecResult<T>,
+    ) -> ExecResult<T> {
+        match argument.operand {
+            crate::mir::Operand::Constant(id) => {
+                let value = self.constant_value(id)?;
+                let result = read(self, &value);
+                if let RuntimeValue::Reference(reference) = value {
+                    self.end_reference(reference.holder, &reference.loans);
+                }
+                result
+            }
+            crate::mir::Operand::Local(local) => {
+                let cell = self.local_cell(index, local)?;
+                let result = read(self, self.storage.value(cell)?)?;
+                self.cleanup_cell(cell, CleanupReason::Temporary, false, false, &BTreeSet::new(), span)?;
+                Ok(result)
             }
         }
     }

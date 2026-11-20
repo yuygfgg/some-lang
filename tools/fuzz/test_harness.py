@@ -7,6 +7,15 @@ import harness
 
 
 class HarnessTests(unittest.TestCase):
+    def test_runtime_budget_class_uses_the_stderr_diagnostic(self):
+        success = {"rc": 0, "out": b"", "err": b"", "timeout": False}
+        for err, expected in [(b"error[R004]: runtime capacity limit reached", []),
+                              (b"error[I002]: cannot read file", ["accepted_run_nonzero"])]:
+            limited = dict(success, rc=2, err=err, out=b"error[R004]: user output")
+            with self.subTest(err=err), patch.object(harness, "run_cmd", side_effect=[success, limited]):
+                record = harness.audit_program(Path("compiler"), Path("input.lang"), 1, dumps=False)
+                self.assertEqual([item["kind"] for item in record["anomalies"]], expected)
+
     def test_fixed_probe_reports_wrong_semantics(self):
         success = {"rc": 0, "out": b"", "err": b"", "timeout": False}
         for expected, kind in [

@@ -396,7 +396,8 @@ pub fn transfer_operation_with_implementation(
         return CheckedStep::unsupported();
     }
 
-    let may_abort = operation_may_abort(shape, body, &operation.kind);
+    let may_abort = operation_may_abort(shape, body, &operation.kind)
+        && !shape.safe_arithmetic.contains(&point);
     // Group input entries by the output key they produce. Applying the base
     // transfer to each pre-join state and then merging can lose definite facts
     // because the transfer is monotone but not necessarily distributive. The
@@ -735,7 +736,6 @@ pub fn transfer_intrinsic_call(
             shape,
             body,
             point,
-            &key,
             call,
             arguments,
             destination,
@@ -775,6 +775,26 @@ pub fn transfer_intrinsic_call(
                 }
             }
             continue;
+        }
+        if call == IntrinsicCall::TakeRow {
+            if let Some(slot) = slot_for_place(shape, body, destination) {
+                if let (Some(position), Some(none)) =
+                    (shape.variant_position_for_slot(slot), shape.take_none_variant(slot))
+                {
+                    let present = BaseState::reachable(may, must);
+                    for &label in shape.variant_labels(position) {
+                        if let ObservationLabel::Tag(variant) = label {
+                            let state = if variant == none {
+                                refine_take_none(shape, slot, &present)
+                            } else {
+                                present.clone()
+                            };
+                            output.insert_join(key.with_label_at(position, label), state.normalized());
+                        }
+                    }
+                    continue;
+                }
+            }
         }
         if call == IntrinsicCall::RecombineSlices {
             if let Some(result) = slot_for_place(shape, body, destination) {
@@ -890,7 +910,6 @@ fn apply_intrinsic(
     shape: &ContextShape,
     body: &TypedBody,
     point: ProgramPoint,
-    key: &PartitionKey,
     call: IntrinsicCall,
     arguments: &[CallArgument],
     destination: PlaceId,
@@ -967,7 +986,7 @@ fn apply_intrinsic(
             let Some(array) = single_reference_target(&reference) else {
                 return false;
             };
-            if array_elements_pinned(shape, may, key, array, &reference) {
+            if array_elements_pinned(shape, may, array, &reference) {
                 return false;
             }
             let Some(item) = inspect_value_argument(shape, &arguments[1], must) else {
@@ -990,6 +1009,7 @@ fn apply_intrinsic(
                 transfer_holder_facts(may, item, package);
                 transfer_env_fields(shape, item, package, may, must, true);
                 if let Some(slot) = element {
+                    move_field_tree(shape, may, must, item, slot);
                     install_field_full(must, slot);
                     install_field_storage(shape, must, slot);
                 }
@@ -1032,7 +1052,7 @@ fn apply_intrinsic(
             let Some(array) = single_reference_target(&reference) else {
                 return false;
             };
-            if array_elements_pinned(shape, may, key, array, &reference) {
+            if array_elements_pinned(shape, may, array, &reference) {
                 return false;
             }
             let Some(index) = inspect_value_argument(shape, &arguments[1], must) else {
@@ -1177,7 +1197,7 @@ fn apply_intrinsic(
             {
                 return false;
             }
-            if array_elements_pinned(shape, may, key, array, &reference) {
+            if array_elements_pinned(shape, may, array, &reference) {
                 return false;
             }
             // End loans held by the array's element package. Loans that other
@@ -1239,6 +1259,7 @@ fn apply_intrinsic(
                 }
                 transfer_holder_facts(may, source, result);
                 transfer_subtree_holder_facts(shape, may, source, result);
+                transfer_env_fields(shape, source, result, may, must, true);
                 move_field_tree(shape, may, must, source, result);
                 // Boxing and unboxing move the whole value, including any
                 // per-element holes recorded on its family. Carry that history
@@ -1461,7 +1482,6 @@ pub(crate) fn transfer_deferred_intrinsic_call(
 fn array_elements_pinned(
     shape: &ContextShape,
     may: &MaySet,
-    key: &PartitionKey,
     array: SlotId,
     reference: &ReferenceArgument,
 ) -> bool {
@@ -1479,25 +1499,11 @@ fn array_elements_pinned(
     if live_loan_needs_address_except(may, &subtree_footprint(shape, array), &exempt_relocated) {
         return true;
     }
-    // A suspended self-borrowing frame already stored in this array
-    // keeps an address into its own inline storage. Growing the array
-    // relocates that storage, so reject the push even when the address
-    // requirement is not visible in the caller summary yet.
-    let existing_self_borrowing_frame = shape.frame_values().values().any(|frame| {
-        frame.self_borrowing
-            && matches!(key.label_at(frame.position), ObservationLabel::FrameState(state) if frame.yields.contains(&state))
-            && may.contains(&MayFact::live_loan(frame.internal))
-            && may.iter().any(|fact| match fact {
-                MayFact::HeldBy(loan, holder) if *loan == frame.internal => {
-                    *holder == array || shape.is_in_storage_subtree(*holder, array)
-                }
-                _ => false,
-            })
-    });
-    let pins_array_element = may.iter().any(|fact| matches!(fact,
+    // Only a saved address or a surviving yielded item pins a suspended frame.
+    may.iter().any(|fact| matches!(fact,
         MayFact::Depends(slot, crate::analysis::facts::DependencyTarget::Cell(storage))
-            if *slot == array && shape.frame_values().values().any(|frame| frame.child_storage.contains(storage))));
-    existing_self_borrowing_frame || pins_array_element
+            if (*slot == array || shape.is_in_storage_subtree(*slot, array))
+                && shape.frame_values().values().any(|frame| frame.child_storage.contains(storage))))
 }
 
 /// One inspected reference argument.
@@ -4005,7 +4011,8 @@ fn read_authorized(
     };
     for loan in holder_loans(shape, may, holder) {
         if may.iter().any(|target_fact| {
-            matches!(target_fact, MayFact::Targets(candidate, slot) if *candidate == loan && *slot == target)
+            matches!(target_fact, MayFact::Targets(candidate, slot)
+                if *candidate == loan && slot_is_in_subtree(shape, target, *slot))
         }) {
             return true;
         }
@@ -4949,18 +4956,16 @@ fn strengthen_returned_loan_addresses(
         if returned_loans.is_empty() {
             continue;
         }
-        let targets: Vec<SlotId> = may
+        let targets: Vec<_> = may
             .iter()
             .filter_map(|fact| match fact {
-                MayFact::Targets(loan, target) if returned_loans.contains(loan) => Some(*target),
+                MayFact::Targets(loan, target) if returned_loans.contains(loan) => Some((*loan, *target)),
                 _ => None,
             })
             .collect();
-        for target in targets {
-            for loan in &returned_loans {
-                for storage in shape.footprint(target) {
-                    may.insert(MayFact::needs_address(*loan, *storage));
-                }
+        for (loan, target) in targets {
+            for storage in shape.footprint(target) {
+                may.insert(MayFact::needs_address(loan, *storage));
             }
         }
     }
@@ -8641,9 +8646,13 @@ fn construct_aggregate_fields(
                 {
                     return false;
                 }
+                // The family still carries implementations when every closure
+                // has an empty environment and the array length is erased.
                 if !shape.env_field_slots(destination).is_empty() {
                     copy_holder_facts(may, source, destination);
                     transfer_env_fields(shape, source, destination, may, must, false);
+                } else if shape.env_fields().contains_key(&destination) {
+                    copy_family_implementations(shape, may, source, destination);
                 }
                 transfer_holder_facts(may, source, child);
                 transfer_aggregate_domain_facts(shape, must, source, child);
@@ -9456,42 +9465,6 @@ fn drop_place(
                 }
             }
         }
-        // Destroying a covered row selection loses that source occurrence
-        // unless an append folded the role into a destination first. Record it
-        // as a may fact on the corresponding take residual so a later
-        // recombination cannot hide the dropped row behind a joined state.
-        if let Some(role) = shape.group_role(target) {
-            let is_take_selection = shape
-                .matrix_roles_map()
-                .values()
-                .any(|roles| roles.groups.take_selected == role);
-            let ports: BTreeSet<crate::ids::DomainPortId> = if is_take_selection {
-                must.iter()
-                    .filter_map(|fact| match fact {
-                        MustFact::BelongsTo(slot, port) if *slot == target => Some(*port),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-            for port in ports {
-                if !cover_mask(must, port).is_some_and(|mask| mask.contains(role.raw())) {
-                    continue;
-                }
-                let key = coverage_loss_key(port);
-                let mut marked = false;
-                for residual in shape.take_residual_slots().values().copied() {
-                    if port_of(must, residual) == Some(port) {
-                        may.insert(MayFact::FamilyMemberMoved(residual, key));
-                        marked = true;
-                    }
-                }
-                if !marked {
-                    may.insert(MayFact::FamilyMemberMoved(target, key));
-                }
-            }
-        }
     }
     if slot_initialized(shape, must, target) && frame_outward_loan_survives_drop(shape, may, target)
     {
@@ -10019,6 +9992,25 @@ fn drop_slot(
         return false;
     }
     let target_initialized = slot_initialized(shape, must, target);
+    // The selection loan follows its row into fields and closure captures.
+    // Destroying a selection invalidates the coverage of every surviving
+    // group of the same source, including groups passed to another body.
+    for loan in held_loans(may, target) {
+        if !shape.is_selected_row_loan(loan) {
+            continue;
+        }
+        for matrix in loan_targets(may, &[loan]) {
+            if let Some(port) = port_of(must, matrix) {
+                for fact in must.iter() {
+                    if let MustFact::BelongsTo(slot, candidate) = fact {
+                        if *candidate == port {
+                            may.insert(MayFact::family_member_moved(*slot, coverage_loss_key(port)));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if shape.slot_convention(target) != Some(crate::analysis::shape::OwnershipConvention::Reference)
     {
         for &field in shape.env_field_slots(target) {
@@ -10370,6 +10362,21 @@ pub(super) fn place_slot(
     place: PlaceId,
 ) -> Option<(SlotId, Option<SlotId>)> {
     let place_data = body.place(place)?;
+    // Indexing reads each containing handle, including on an overwrite.
+    // The selected element itself can be vacant and accept a replacement.
+    for (position, step) in place_data.projections.iter().enumerate() {
+        if matches!(step, Projection::Index(_) | Projection::IndexCursor(_) | Projection::Subslice { .. }) {
+            let prefix = crate::mir::Place::new(place_data.base, place_data.projections[..position].to_vec());
+            if let Some(slot) = resolve_place_path_slot(shape, may, must, &prefix) {
+                if shape.is_owned_array_slot(slot)
+                    && !slot_initialized(shape, must, slot)
+                    && !(shape.is_field_slot(slot) && field_is_full(shape, must, slot))
+                {
+                    return None;
+                }
+            }
+        }
+    }
     if let Some(field) = shape.capture_field_slot(place) {
         return Some((field, None));
     }

@@ -181,7 +181,7 @@ impl CompileFailure {
             matches!(
                 diagnostic.code,
                 DiagnosticCode::ResourceLimit(_)
-                    | DiagnosticCode::Internal(InternalCode::NotImplemented)
+                    | DiagnosticCode::Internal(InternalCode::NotImplemented | InternalCode::Io)
             )
         })
     }
@@ -453,6 +453,16 @@ pub fn analyze_main(
                 span,
             )]);
         }
+        Err(AnalysisFailure::Preparation { body, error }) => {
+            let span = bodies.get(&body)
+                .and_then(|owner| point_source(owner, ProgramPoint::new(owner.entry, 0)))
+                .unwrap_or(value.span);
+            return Err(vec![Diagnostic::new(
+                DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
+                error.to_string(),
+                span,
+            )]);
+        }
         Err(AnalysisFailure::Incomplete(incomplete)) => {
             return Err(vec![Diagnostic::new(
                 DiagnosticCode::ResourceLimit(resource_limit_code(incomplete.kind)),
@@ -491,8 +501,31 @@ pub fn analyze_main(
                 let span = owner
                     .and_then(|body| point_source(body, *point))
                     .unwrap_or(value.span);
+                let capture = owner.and_then(|body| {
+                    let source = match body.operation_at(*point)?.kind {
+                        crate::mir::OperationKind::Copy { source, .. }
+                        | crate::mir::OperationKind::Move { source, .. }
+                        | crate::mir::OperationKind::Borrow { source, .. } => source,
+                        _ => return None,
+                    };
+                    prepared.get(body.id)?.shape.capture_field_slot(source)
+                });
+                if capture.is_some_and(|slot| data.key().entry.iter().any(|(_, base)|
+                    base.must().is_some_and(|must|
+                        must.contains(&crate::analysis::MustFact::vacant(slot))
+                        || must.contains(&crate::analysis::MustFact::field_vacant(slot))))) {
+                    for id in &data.waiters {
+                        let Some(waiter) = analysis.waiters.get(*id) else { continue };
+                        let caller = analysis.contexts.get(waiter.caller).and_then(|caller| bodies.get(&caller.key().body));
+                        if let Some(call) = caller.and_then(|body| point_source(body, waiter.call_point)) {
+                            failures.entry((call, "this call requires a capture that has already been consumed"))
+                                .or_insert_with(BTreeSet::new).insert((span, "the closure uses the capture here"));
+                        }
+                    }
+                    if !data.waiters.is_empty() { continue; }
+                }
                 failures
-                    .entry((span, &reason.message))
+                    .entry((span, reason.message.as_str()))
                     .or_insert_with(BTreeSet::new)
                     .extend(reason.origin);
             }
@@ -1384,9 +1417,6 @@ fn run_dump_command(
 
     let compiled = match compile_path(sources, Path::new(path), std_root) {
         Ok(compiled) => compiled,
-        Err(failure) if failure.stage == CompileStage::Source => {
-            return rejected(failure.diagnostics)
-        }
         Err(failure) => {
             let notice = match mode {
                 DumpMode::Analysis => Some(crate::dump::analysis_failure_notice_for(&failure)),
@@ -1577,9 +1607,23 @@ fn load_file(sources: &mut SourceMap, path: &Path) -> Result<FileId, Diagnostic>
             Span::synthetic(),
         )
     };
-    let file = std::fs::File::open(path).map_err(io_error)?;
-    let length = file.metadata().map_err(io_error)?.len();
-    if !crate::source::source_length_fits(length) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO can block in open(), before its file type is available.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(io_error(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        )));
+    }
+    if !crate::source::source_length_fits(metadata.len()) {
         return Err(load_error(crate::source::SourceError::TooLarge));
     }
     let mut bytes = Vec::new();

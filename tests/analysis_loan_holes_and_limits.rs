@@ -334,6 +334,46 @@ fn l4_safe_nontermination_reports_may_abort() {
 }
 
 #[test]
+fn loop_status_distinguishes_bounded_and_overflowing_counters() {
+    for (body, may_abort) in [
+        ("let @i = 0; while (i < 5) { i += 1; }", false),
+        ("for (i in 0..3) { print_i64(i); }", false),
+        ("let @i: i8 = 126; while (i < 127) { i += 2; }", true),
+        (
+            "let @i: u64 = 18446744073709551613; while (i < 18446744073709551615) { i += 1; }",
+            false,
+        ),
+        (
+            "let @i: i64 = -9223372036854775807; while (i > -9223372036854775808) { i -= 1; }",
+            false,
+        ),
+        ("let @i: u8 = 1; while (i > 0) { i -= 2; }", true),
+        ("let @i: i8 = 0; while (i < 2) { i = 127; i += 1; }", true),
+        ("let @i: i8 = 126; while (i <= 127) { i += 1; }", true),
+    ] {
+        let program = compile("counter.lang", &format!("fn main() -> void {{ {body} }}"));
+        let report = analyze_main(&program, &AnalysisLimits::default()).unwrap();
+        assert_eq!(report.analysis.may_abort, may_abort, "{body}");
+    }
+    for (guard, step, may_abort) in [
+        ("i < n", "i += 1", false),
+        ("n < i", "i -= 1", false),
+        ("i < n", "i += 2", true),
+    ] {
+        let source = format!(
+            "fn step(@i: i64, n: i64) -> void {{ while ({guard}) {{ {step}; }} }}
+            fn main() -> void {{ step(0, 3); }}"
+        );
+        let report = analyze_main(
+            &compile("counter_param.lang", &source),
+            &AnalysisLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.analysis.may_abort, may_abort, "{source}");
+    }
+}
+
+#[test]
 fn l5_partition_key_contains_handles_unsorted_positional_keys() {
     let one = ObservationLabel::Tag(VariantId::from_u32(1));
     let two = ObservationLabel::Tag(VariantId::from_u32(2));

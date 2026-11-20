@@ -104,6 +104,16 @@ impl<'a> Binder<'a> {
             let remaining = segments.len() - index;
             if remaining > 1 {
                 if let Some(modules) = names.get(Namespace::Module, name) {
+                    if let Some(types) = names.get(Namespace::Type, name) {
+                        let mut error = name_error(span, format!("ambiguous qualifier `{name}`"));
+                        for &declaration in types.values() {
+                            error = error.with_related(declaration, "type declared here");
+                        }
+                        for &alias in modules.values() {
+                            error = error.with_related(alias, "module alias declared here");
+                        }
+                        return Err(error.with_note("use a distinct module alias"));
+                    }
                     if segment.has_arguments() {
                         return Err(name_error(
                             span,

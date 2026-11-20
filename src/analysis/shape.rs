@@ -369,10 +369,6 @@ pub struct FrameValueSchema {
     pub child_slots: Vec<SlotId>,
     /// Every body storage role stored in the frame.
     pub child_storage: Vec<StorageRoleId>,
-    /// Whether the generator body takes an address into its own frame storage.
-    /// Growing an array that already contains such a suspended frame would
-    /// relocate an address that the body still requires.
-    pub self_borrowing: bool,
 }
 
 impl FrameValueSchema {
@@ -400,14 +396,7 @@ impl FrameValueSchema {
             internal,
             child_slots,
             child_storage,
-            self_borrowing: false,
         }
-    }
-
-    /// Mark whether the generator body takes an address into its own storage.
-    pub fn with_self_borrowing(mut self, self_borrowing: bool) -> Self {
-        self.self_borrowing = self_borrowing;
-        self
     }
 
     pub(super) fn with_yield_sequence(mut self, sites: Option<&[FrameStateId]>) -> Self {
@@ -804,7 +793,10 @@ pub struct ContextShape {
     /// Addressable roles of other bodies. Local instantiated types take precedence.
     foreign_schema: Option<std::sync::Arc<ContextShape>>,
     pub(super) array_payload_borrows: BTreeMap<LoanRoleId, Option<u64>>,
+    pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
+    pub(super) safe_arithmetic: BTreeSet<ProgramPoint>,
+    pub(super) scalar_locals: BTreeSet<LocalId>,
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
     place_copyable: BTreeMap<PlaceId, bool>,
@@ -1218,6 +1210,7 @@ impl ContextShape {
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
         self.boolean_slots.extend(&other.boolean_slots);
+        self.selected_row_loans.extend(&other.selected_row_loans);
         self.array_payload_borrows.extend(
             other
                 .array_payload_borrows
@@ -1480,6 +1473,11 @@ impl ContextShape {
                     .get(&loan)
             })
             .copied()
+    }
+
+    pub(super) fn is_selected_row_loan(&self, loan: LoanRoleId) -> bool {
+        self.selected_row_loans.contains(&loan)
+            || self.foreign_schema.as_ref().is_some_and(|schema| schema.selected_row_loans.contains(&loan))
     }
 
     /// All prepared loan-role origins in role order.
@@ -2171,6 +2169,8 @@ pub struct ContextShapeBuilder {
     pub(super) construction_locals: BTreeSet<LocalId>,
     pub(super) drop_access: BTreeMap<PlaceId, DropAccess>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
+    pub(super) safe_arithmetic: BTreeSet<ProgramPoint>,
+    pub(super) scalar_locals: BTreeSet<LocalId>,
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
     place_copyable: BTreeMap<PlaceId, bool>,
@@ -2777,6 +2777,7 @@ impl ContextShapeBuilder {
         ContextShape {
             foreign_schema: None,
             array_payload_borrows: BTreeMap::new(),
+            selected_row_loans: BTreeSet::new(),
             place_slots: self.place_slots,
             place_value_types: self.place_value_types,
             place_copyable: self.place_copyable,
@@ -2831,6 +2832,8 @@ impl ContextShapeBuilder {
             boolean_literals: self.boolean_literals,
             branch_constants: self.branch_constants,
             guarded_moves: self.guarded_moves,
+            safe_arithmetic: self.safe_arithmetic,
+            scalar_locals: self.scalar_locals,
             drop_access: self.drop_access,
             construction_locals: self.construction_locals,
             yield_sequence: None,

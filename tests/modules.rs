@@ -189,6 +189,44 @@ fn visibility_and_reserved_names_apply_to_each_module() {
 }
 
 #[test]
+fn qualified_paths_report_both_alias_and_type_candidates() {
+    let p = Project::new(&[
+        ("main.lang", ""),
+        ("model.lang", "export enum E { F(i64) }"),
+        ("lib.lang", "export fn F(x: i64) -> i64 { 100 + x }"),
+    ]);
+    for declaration in ["enum E { F(i64) }", "import model;"] {
+        p.write(
+            "main.lang",
+            &format!(
+                "import lib as E; {declaration}
+            fn main() -> void {{ let x = E::F(3); }}"
+            ),
+        );
+        p.rejected_at("main.lang", "ambiguous qualifier `E`");
+        let (outcome, _) = p.invoke(&["check"]);
+        assert_eq!(outcome.diagnostics[0].related.len(), 2);
+    }
+}
+
+#[test]
+fn import_errors_escape_controls_in_paths() {
+    let p = Project::new(&[("main.lang", "import missing;")]);
+    let dir = p.0.path().join("line\nbreak\u{1b}");
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("main.lang");
+    for import in ["missing", "main"] {
+        fs::write(&entry, format!("import {import};")).unwrap();
+        let mut sources = SourceMap::new();
+        let args = ["check".into(), entry.to_string_lossy().into_owned()];
+        let outcome = SomeLangDriver::new(&mut sources, args.into_iter()).run();
+        assert_eq!(outcome.code, EXIT_SOURCE_REJECTED);
+        let message = &outcome.diagnostics[0].message;
+        assert!(message.contains("line\\nbreak\\u{1b}"), "{message:?}");
+    }
+}
+
+#[test]
 fn dependency_errors_and_aborts_keep_their_file_ids() {
     let p = Project::new(&[
         ("main.lang", "import lib; fn main() -> void { do_it(); }"),

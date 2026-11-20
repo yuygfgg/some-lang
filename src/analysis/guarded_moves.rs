@@ -190,7 +190,8 @@ impl Proof<'_> {
                 continue;
             }
             let block = self.body.block(id).expect("verified block");
-            let Some(left) = budget.checked_sub(block.operations.len() + 1) else {
+            let Some(left) = budget.checked_sub(block.operations.len() + state.values.len() + 1)
+            else {
                 *budget = 0;
                 return false;
             };

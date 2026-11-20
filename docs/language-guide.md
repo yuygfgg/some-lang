@@ -90,6 +90,8 @@ fn main() -> void { print_i64(math::answer()); }
 - A bare name with two distinct visible declarations in the same namespace is
   ambiguous at its point of use. Use an alias to select one. Multiple routes to
   the same declaration are valid. Local bindings can shadow imported values.
+- A qualifier in a path such as `E::F` must identify a single type or module.
+  If both a type and a module alias are named `E`, choose another module alias.
 - Import paths omit the `.lang` suffix. A leading slash starts at the entry
   file's directory by default. For example, `some-lang --std-root sdk run main.lang`
   resolves `import /std/io;` to `sdk/std/io.lang`.
@@ -1426,9 +1428,7 @@ fn main() -> void {
 Running `check` reports an ownership error. The important part is:
 
 ```text
-error[C001]: capability check rejected `main`
-  ...
-  = related: ... transfer rejected operation Copy ...
+error[C001]: copy requires a readable value
 ```
 
 The process exits `1`, and no program runs. The later use of `x` is rejected
@@ -1538,8 +1538,9 @@ start writing a larger program are these:
   before the ordinary loan ends. Forwarding through `?` without repair is
   rejected, and ignoring a call that permits error-path vacancy loses the
   caller's initialization guarantee.
-- Deeply nested source syntax is bounded by a parser depth guard; exceeding it
-  is reported as a structured resource-limit diagnostic.
+- The parser limits syntax nesting and accepts up to 256 consecutive infix or
+  postfix operators in one chain. Exceeding either limit produces a resource
+  diagnostic.
 
 Within those limits, the important behaviors are checked before execution:
 moved values cannot be reused, borrows cannot conflict, you cannot write through

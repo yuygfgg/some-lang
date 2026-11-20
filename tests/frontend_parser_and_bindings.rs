@@ -135,6 +135,32 @@ fn deep_else_if_and_flat_chains_report_r001_without_stack_overflow() {
 }
 
 #[test]
+fn flat_chains_accept_the_operator_limit_and_reject_the_next_operator() {
+    for operator in [" as i64", " + 1"] {
+        let source = |n| chain("fn main() -> void { let x = 0", operator, n, "; }");
+        accepts("chain_at_limit.lang", &source(256));
+        assert_resource_limit("chain_over_limit.lang", &source(257));
+    }
+}
+
+#[test]
+fn tuple_index_syntax_and_overflow_have_distinct_diagnostics() {
+    for (index, diagnostic) in [
+        ("4294967296", "maximum of 4294967295"),
+        ("0xff", "decimal integer"),
+    ] {
+        let source = format!("fn main() -> void {{ let p = (1, 2); let x = p.{index}; }}");
+        let errors = rejects("tuple_index.lang", &source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains(diagnostic)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
 fn sixty_four_nested_parentheses_are_safely_accepted() {
     let depth = 64;
     let source = format!(

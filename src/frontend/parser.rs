@@ -1522,7 +1522,7 @@ impl Parser {
                 break;
             }
             chain += 1;
-            if chain >= MAX_EXPRESSION_CHAIN {
+            if chain > MAX_EXPRESSION_CHAIN {
                 self.abort_limit("expression chain exceeds the syntax tree depth limit");
                 return Expr {
                     kind: ExprKind::Invalid,
@@ -1751,7 +1751,7 @@ impl Parser {
                 && expr_is_path_like(&expr.kind))
             {
                 chain += 1;
-                if chain >= MAX_EXPRESSION_CHAIN {
+                if chain > MAX_EXPRESSION_CHAIN {
                     self.abort_limit("expression chain exceeds the syntax tree depth limit");
                     return Expr {
                         kind: ExprKind::Invalid,
@@ -1836,15 +1836,21 @@ impl Parser {
             }
             TokenKind::Int(literal) => {
                 let span = self.bump().span;
-                match literal.value.and_then(|value| u32::try_from(value).ok()) {
-                    Some(index) if literal.base == IntBase::Decimal => {
-                        FieldName::Index { index, span }
-                    }
-                    _ => {
-                        self.error_malformed("tuple field index must be a decimal integer", span);
-                        FieldName::Index { index: 0, span }
-                    }
-                }
+                let index = if literal.base != IntBase::Decimal {
+                    self.error_malformed("tuple field index must be a decimal integer", span);
+                    0
+                } else if let Some(index) =
+                    literal.value.and_then(|value| u32::try_from(value).ok())
+                {
+                    index
+                } else {
+                    self.error_malformed(
+                        "tuple field index exceeds the maximum of 4294967295",
+                        span,
+                    );
+                    0
+                };
+                FieldName::Index { index, span }
             }
             _ => {
                 self.expected("a field name or tuple index");

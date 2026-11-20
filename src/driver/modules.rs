@@ -9,7 +9,7 @@ use super::{load_file, CompileFailure, CompileStage};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::{ast, parse_source};
 use crate::ids::{FileId, Span};
-use crate::source::SourceMap;
+use crate::source::{display_name, SourceMap};
 use crate::types::prelude::Prelude;
 
 /// The file identity distinguishes different declarations with the same spelling.
@@ -142,7 +142,10 @@ pub(super) fn load(
                     CompileStage::Collect,
                     vec![name_error(
                         import.span,
-                        format!("cannot resolve import '{}': {err}", requested.display()),
+                        format!(
+                            "cannot resolve import '{}': {err}",
+                            display_name(&requested.to_string_lossy())
+                        ),
                     )],
                 )
             })?;
@@ -150,7 +153,10 @@ pub(super) fn load(
                 if !exports.contains_key(&target) {
                     let mut error = name_error(
                         import.span,
-                        format!("import cycle through '{}'", requested.display()),
+                        format!(
+                            "import cycle through '{}'",
+                            display_name(&requested.to_string_lossy())
+                        ),
                     );
                     for ancestor in stack[..stack.len() - 1]
                         .iter()

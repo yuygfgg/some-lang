@@ -6,8 +6,11 @@ use std::sync::OnceLock;
 
 use super::facts::{MayFact, MustFact};
 use super::partitions::PartitionKey;
+use super::shape::ContextShape;
 use super::state::{AbstractState, BaseState};
+use super::transfer::transfer_operation;
 use crate::ids::ProgramPoint;
+use crate::mir::{Operand, OperationKind, TypedBody};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Change {
@@ -96,6 +99,8 @@ pub struct PointStates {
     records: BTreeMap<ProgramPoint, Record>,
     latest: Option<(ProgramPoint, AbstractState)>,
     delta_facts: usize,
+    scalar_cursor: bool,
+    max_entries: usize,
 }
 
 impl PartialEq for PointStates {
@@ -109,6 +114,112 @@ impl PartialEq for PointStates {
 impl Eq for PointStates {}
 
 impl PointStates {
+    /// Append the ordinary transfer delta for independent scalar locals. With
+    /// no loans, aggregate fields, or partitions, all other facts are invariant.
+    /// Joins and operations with a wider footprint use the full transfer.
+    pub(super) fn advance_scalar(
+        &mut self,
+        shape: &ContextShape,
+        body: &TypedBody,
+        point: ProgramPoint,
+    ) -> Option<(usize, bool)> {
+        if !self.scalar_cursor {
+            return None;
+        }
+        let next = ProgramPoint::new(point.block, point.operation.checked_add(1)?);
+        let (cursor, state) = self.latest.as_mut()?;
+        if *cursor != point || self.records.contains_key(&next) {
+            return None;
+        }
+        let op = &body.operation_at(point)?.kind;
+        let mut locals = Vec::new();
+        match op {
+            OperationKind::StorageLive(local)
+            | OperationKind::StorageDead(local)
+            | OperationKind::Store {
+                destination: local, ..
+            } => locals.push(Some(*local)),
+            OperationKind::Constant { .. }
+            | OperationKind::Copy { .. }
+            | OperationKind::Move { .. }
+            | OperationKind::Drop { .. }
+            | OperationKind::Unary { .. }
+            | OperationKind::Binary { .. }
+            | OperationKind::Convert { .. }
+            | OperationKind::CheckPlace(_) => {}
+            _ => return None,
+        }
+        crate::mir::visit_places(op, &mut |p| {
+            locals.push(body.place(p).filter(|p| p.is_direct()).map(|p| p.base));
+        });
+        crate::mir::visit_operands(op, &mut |operand| {
+            if let Operand::Local(local) = operand {
+                locals.push(Some(*local));
+            }
+        });
+        let key = PartitionKey::empty();
+        let BaseState::Reachable { may, must } = state.get(&key)? else {
+            return None;
+        };
+        let mut selected_must = BTreeSet::new();
+        let mut selected_may = BTreeSet::new();
+        for local in locals {
+            let local = local.filter(|id| shape.scalar_locals.contains(id))?;
+            let slot = shape.direct_local_slot(local)?;
+            selected_must.extend(
+                scalar_facts(slot)
+                    .into_iter()
+                    .chain(
+                        shape
+                            .footprint(slot)
+                            .iter()
+                            .copied()
+                            .map(MustFact::valid_storage),
+                    )
+                    .filter(|f| must.contains(f)),
+            );
+            for alternative in [
+                super::facts::InitAlternative::Full,
+                super::facts::InitAlternative::Vacant,
+            ] {
+                for fact in [
+                    MayFact::initialization(slot, alternative),
+                    MayFact::field_initialization(slot, alternative),
+                ] {
+                    if may.contains(&fact) {
+                        selected_may.insert(fact);
+                    }
+                }
+            }
+        }
+        let before = AbstractState::single(
+            key,
+            BaseState::Reachable {
+                may: selected_may,
+                must: selected_must,
+            },
+        );
+        let step = transfer_operation(shape, body, point, &before);
+        let after = step.successor?;
+        if !scalar_state(&after) {
+            return None;
+        }
+        let changes = Change::between(&before, &after);
+        for change in &changes {
+            change.apply(state);
+            self.delta_facts += change.facts();
+        }
+        self.records.insert(
+            next,
+            Record {
+                changes,
+                entries: 1,
+                expanded: OnceLock::new(),
+            },
+        );
+        *cursor = next;
+        Some((before.fact_count(), step.may_abort))
+    }
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -193,6 +304,7 @@ impl PointStates {
             self.record(p, &state, &next_state);
         }
         self.record(point, &previous, &state);
+        self.scalar_cursor = scalar_state(&state);
         self.latest = Some((point, state));
     }
 
@@ -204,9 +316,14 @@ impl PointStates {
             entries: after.entry_count(),
             expanded: OnceLock::new(),
         };
+        let entries = record.entries;
         if let Some(old) = self.records.insert(point, record) {
             self.delta_facts -= old.changes.iter().map(Change::facts).sum::<usize>();
+            if entries < old.entries && old.entries == self.max_entries {
+                self.max_entries = self.records.values().map(|r| r.entries).max().unwrap_or(0);
+            }
         }
+        self.max_entries = self.max_entries.max(entries);
     }
 
     pub(crate) fn fact_count(&self) -> usize {
@@ -218,8 +335,49 @@ impl PointStates {
     }
 
     pub(crate) fn max_entries(&self) -> usize {
-        self.records.values().map(|r| r.entries).max().unwrap_or(0)
+        self.max_entries
     }
+}
+
+fn scalar_facts(slot: crate::ids::SlotId) -> [MustFact; 9] {
+    [
+        MustFact::Full(slot),
+        MustFact::Vacant(slot),
+        MustFact::Owns(slot),
+        MustFact::FieldFull(slot),
+        MustFact::FieldVacant(slot),
+        MustFact::CanRead(slot),
+        MustFact::CanWrite(slot),
+        MustFact::BoolValue(slot, false),
+        MustFact::BoolValue(slot, true),
+    ]
+}
+
+fn scalar_state(state: &AbstractState) -> bool {
+    let Some(BaseState::Reachable { may, must }) = state.get(&PartitionKey::empty()) else {
+        return false;
+    };
+    state.entry_count() == 1
+        && may.iter().all(|f| {
+            matches!(
+                f,
+                MayFact::Initialization(..) | MayFact::FieldInitialization(..)
+            )
+        })
+        && must.iter().all(|f| {
+            matches!(
+                f,
+                MustFact::ValidStorage(_)
+                    | MustFact::Full(_)
+                    | MustFact::Vacant(_)
+                    | MustFact::FieldFull(_)
+                    | MustFact::FieldVacant(_)
+                    | MustFact::Owns(_)
+                    | MustFact::CanRead(_)
+                    | MustFact::CanWrite(_)
+                    | MustFact::BoolValue(..)
+            )
+        })
 }
 
 impl Index<&ProgramPoint> for PointStates {
@@ -241,6 +399,36 @@ impl<'a> IntoIterator for &'a PointStates {
 mod tests {
     use super::*;
     use crate::ids::{BlockId, SlotId};
+
+    #[test]
+    fn scalar_deltas_match_full_transfers_at_every_point() {
+        use crate::analysis::{analyze_body, prepare_body_shape, AnalysisLimits, RoleAllocator};
+        for statements in [
+            "let @s = 0; while (s < 4) { s += 1; } let pair = (s, s); drop pair;",
+            "let x = 7; let y = move x; print_i64(x);",
+            "let @x = 1; { let p = &mut x; *p = 3; } let y = x;",
+        ] {
+            let source = format!("fn main() -> void {{ {statements} }}");
+            let program = crate::driver::compile_source("delta.lang", &source).unwrap();
+            let body = &program.bodies[0];
+            let mut shape = prepare_body_shape(
+                body,
+                &program.types,
+                &program.definitions,
+                &mut RoleAllocator::new(),
+            )
+            .unwrap()
+            .shape;
+            let limits = AnalysisLimits::default();
+            let delta = analyze_body(body, &shape, &limits);
+            shape.scalar_locals.clear();
+            assert_eq!(
+                delta.unwrap(),
+                analyze_body(body, &shape, &limits).unwrap(),
+                "{statements}"
+            );
+        }
+    }
 
     #[test]
     fn replacing_a_point_preserves_other_states_and_cached_reads() {

@@ -386,6 +386,7 @@ version = "0.1.0"
 dependencies = [
  "ariadne",
  "insta",
+ "libc",
  "proptest",
  "tempfile",
  "unicode-width",

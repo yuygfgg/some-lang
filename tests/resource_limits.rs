@@ -17,7 +17,7 @@ use some_lang::analysis::{
 use some_lang::diagnostic::{DiagnosticCode, InternalCode, ResourceLimitCode};
 use some_lang::driver::{
     analyze_main, check_main, check_specializations, compile_source, CompiledProgram,
-    SomeLangDriver, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    SomeLangDriver, EXIT_SOURCE_REJECTED,
 };
 use some_lang::dump::{analysis_failure_notice, dump_program, dump_schema, DumpMode};
 use some_lang::frontend::parse_source;
@@ -72,23 +72,28 @@ fn linear_code_stores_changes_between_points() {
 }
 
 #[test]
-fn cli_bounds_fact_visits_for_large_straight_line_programs() {
-    let body = (0..4000)
-        .map(|n| format!("let x{n}: i64 = {n};\n"))
-        .collect::<String>();
-    let source = TempSource::new(&format!("fn main() -> void {{\n{body}}}"));
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_some-lang"))
-        .arg("check")
-        .arg(&source.path)
-        .output()
-        .expect("run compiler");
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(EXIT_USAGE_IO_RESOURCE_LIMIT),
-        "{diagnostic}"
-    );
-    assert!(diagnostic.contains("fact visits"), "{diagnostic}");
+fn independent_scalar_operations_fit_a_linear_fact_visit_budget() {
+    for size in [256, 1024] {
+        let assignments = (0..size)
+            .map(|n| format!("s += {n};\n"))
+            .collect::<String>();
+        let locals = (0..size)
+            .map(|n| format!("let x{n}: i64 = {n};\n"))
+            .collect::<String>();
+        for body in [assignments, locals] {
+            let program = compile(
+                "scalar.lang",
+                &format!(
+                    "fn main() -> void {{ let @s = 0; {body} let pair = (s, s); drop pair; }}"
+                ),
+            );
+            let limits = AnalysisLimits {
+                max_fact_visits: 128 * size,
+                ..AnalysisLimits::default()
+            };
+            analyze_main(&program, &limits).expect("each transfer visits only its operands");
+        }
+    }
 }
 
 fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {

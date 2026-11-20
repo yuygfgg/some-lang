@@ -1105,14 +1105,11 @@ fn callee_role_sets(
     BTreeSet<LoanRoleId>,
     BTreeSet<AllocationRoleId>,
 ) {
-    let mut slots: BTreeSet<SlotId> = callee.local_types.keys().copied().collect();
-    slots.extend(callee.parameter_slots.iter().copied());
-    slots.insert(callee.return_slot);
-    let env_fields: Vec<SlotId> = slots
-        .iter()
-        .flat_map(|slot| callee.shape.env_field_slots(*slot).iter().copied())
+    let slots: BTreeSet<SlotId> = callee.local_slots.values().copied()
+        .chain(callee.parameter_slots.iter().copied())
+        .chain(std::iter::once(callee.return_slot))
+        .flat_map(|root| super::transfer::subtree_slots(&callee.shape, root))
         .collect();
-    slots.extend(env_fields);
     let mut storage: BTreeSet<StorageRoleId> = callee
         .shape
         .slot_footprints()
@@ -1142,6 +1139,13 @@ fn callee_role_sets(
         loans.insert(roles.prefix_loan);
         loans.insert(roles.suffix_loan);
         allocations.insert(roles.allocation);
+    }
+    // The prepared role for a literal names program-lifetime storage.
+    for literal in callee.shape.borrows().values().filter(|roles| roles.static_target.is_some()) {
+        for role in &literal.storage {
+            storage.remove(role);
+        }
+        allocations.remove(&literal.allocation);
     }
     (slots, storage, loans, allocations)
 }
@@ -1364,8 +1368,17 @@ pub fn enter_call_with_suspended(
                 // path may not have propagated every child field fact, so seed
                 // the callee's declared inline fields from the callee shape.
                 for field in callee.shape.field_descendants(parameter) {
+                    // Only the active variant has payload storage. The argument
+                    // component below supplies presence for its active payload.
+                    if callee.shape.field_path(field).is_some_and(|path|
+                        path.steps.iter().any(|step| step.variant().is_some())) {
+                        continue;
+                    }
                     base.insert_must(MustFact::field_full(field));
                     base.insert_must(MustFact::can_read(field));
+                    for storage in callee.shape.footprint(field) {
+                        base.insert_must(MustFact::valid_storage(*storage));
+                    }
                 }
             }
         }
@@ -1672,10 +1685,23 @@ pub fn enter_call_with_suspended(
                     if overlaps_activation && !callee_loans.contains(&root) {
                         // The parent holders belong to earlier activations. The
                         // callee sees the grant passed through this argument.
+                        let requirements: Vec<_> = component.may.iter().filter_map(|fact| match fact {
+                            MayFact::NeedsAddress(loan, role) if *loan == root =>
+                                Some(MayFact::needs_address(*child, *role)),
+                            MayFact::NeedsLifetime(loan, role) if *loan == root =>
+                                Some(MayFact::needs_lifetime(*child, *role)),
+                            _ => None,
+                        }).collect();
                         component
                             .may
-                            .retain(|f| !fact_mentions_loans(f, &ancestors));
-                        component.loans.retain(|l| !ancestors.contains(l));
+                            .retain(|f| !fact_mentions_loans(f, &ancestors)
+                                && !matches!(f, MayFact::NeedsAddress(loan, _) | MayFact::NeedsLifetime(loan, _) if loan == child));
+                        component.may.extend(requirements);
+                        // Recompute reachability after removing the parent
+                        // chain. Its local holders belong to the suspended call.
+                        component = collect_component(
+                            &BaseState::reachable(component.may, component.must),
+                            caller_shape, None, &seed_slots, &seed_loans);
                         suspended_ancestors.extend(ancestors);
                         entry_rename.insert(*child, root);
                         entry_loan_aliases.insert(root, *child);
@@ -1735,9 +1761,8 @@ pub fn enter_call_with_suspended(
         let shared_binding = matches!(argument.convention.reference_mode(), Some(RefMode::Shared))
             && !caller_shape.slot_is_temporary(argument_slot);
         if !shared_binding {
-            let mut remove_slots: BTreeSet<SlotId> = std::iter::once(argument_slot).collect();
-            remove_slots.extend(caller_shape.env_field_slots(argument_slot).iter().copied());
-            remove_slots.extend(caller_shape.field_descendants(argument_slot));
+            let mut remove_slots: BTreeSet<SlotId> =
+                super::transfer::subtree_slots(caller_shape, argument_slot).into_iter().collect();
             if reference_mode.is_none() {
                 remove_slots.extend(caller_shape.frame_storage_subtree_slots(argument_slot));
             }
@@ -3042,16 +3067,8 @@ pub fn apply_exit_labeled(
     // this distinction an ordinary `fn f(a: &mut T, b: &mut U)` helper leaves
     // its argument loans on the caller's dead temporary slots and poisons every
     // later borrow of the targets.
-    let mut callee_preserved: BTreeSet<SlotId> =
-        std::iter::once(mapping.callee_return_slot).collect();
-    callee_preserved.extend(callee.shape.field_descendants(mapping.callee_return_slot));
-    callee_preserved.extend(
-        callee
-            .shape
-            .env_field_slots(mapping.callee_return_slot)
-            .iter()
-            .copied(),
-    );
+    let callee_preserved: BTreeSet<SlotId> =
+        super::transfer::subtree_slots(&callee.shape, mapping.callee_return_slot).into_iter().collect();
     let mut callee_removed: BTreeSet<SlotId> = mapping
         .callee_local_roles
         .difference(&callee_preserved)
@@ -3219,8 +3236,7 @@ pub fn apply_exit_labeled(
             rename_component_with_roles(&component, &slot_map, &storage_map, &allocation_map);
         let (preserve_slots, preserve_storage, mut preserve_allocations) = preserve_sets(
             caller_shape,
-            std::iter::once(mapping.caller_destination_slot)
-                .chain(caller_shape.field_descendants(mapping.caller_destination_slot))
+            super::transfer::subtree_slots(caller_shape, mapping.caller_destination_slot).into_iter()
                 .chain(mapping.shared_targets.iter().copied()),
         );
         // A returned view keeps its domain allocation alive across the call.

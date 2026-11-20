@@ -44,6 +44,96 @@ fn rejects(name: &str, source: &str) {
 }
 
 #[test]
+fn indexed_writes_require_a_present_array_handle() {
+    for source in [
+        "let @a: Array<i64>; a[0] = 7;",
+        "let @a: Array<i64> = [1]; let b = move a; let @i: usize = 0; a[i] = 7; drop b;",
+        "let @a: Array<Array<i64>> = [[1]]; let b = move a; a[0] = [7]; drop b;",
+    ] {
+        rejects("vacant_array.lang", &format!("fn main() -> void {{ {source} }}"));
+    }
+    assert_eq!(accepts_and_runs("restore_member.lang", "fn main() -> void {
+        let @a: Array<i64> = [1, 2]; let x = move a[0]; a[0] = 7; print_i64(a[0]); }"), b"7");
+}
+
+#[test]
+fn split_results_from_a_helper_keep_the_owner_alive() {
+    let program = |cleanup| format!("
+        fn cut(s: &mut [i64]) -> (&mut [i64], &mut [i64]) {{ split_at(s, 1) }}
+        fn main() -> void {{
+            let @a: Array<i64> = [1, 2]; let (l, r) = cut(&mut a[..]); {cleanup}
+        }}");
+    rejects("drop_split_owner.lang", &program("drop l; let _ = move a;"));
+    accepts_and_runs("end_split_views.lang", &program("drop l; drop r; drop a;"));
+}
+
+#[test]
+fn dropping_a_selected_row_through_an_aggregate_loses_coverage() {
+    for discard in [
+        "let selected = take_row(&mut tail); drop selected;",
+        "match (take_row(&mut tail)) { Option::Some(row) => { drop row; }, Option::None => {} }",
+        "let selected = (7, take_row(&mut tail)); drop selected;",
+        "let selected = take_row(&mut tail); let f = || with (r = move selected) { 0 }; drop f;",
+        "let selected = take_row(&mut tail); discard(move selected);",
+    ] {
+        rejects("dropped_row.lang", &format!("
+            fn discard<T>(x: T) -> void {{ drop x; }}
+            fn merge(a: RowView<i64>, b: RowView<i64>) -> RowView<i64> {{
+                recombine_rows(move a, move b)
+            }}
+            fn main() -> void {{
+                let @m: Matrix<i64> = matrix_from_values(3, 1, [1, 2, 3]);
+                let v = matrix_rows(&mut m);
+                let (@head, @tail) = split_rows(move v, 0);
+                {discard}
+                let merged = merge(move head, move tail); drop merged;
+            }}"));
+    }
+}
+
+#[test]
+fn dropping_the_yielded_borrow_allows_frame_array_growth() {
+    let program = |drop_item| format!("
+        gen frame() -> &mut i64 {{ let @a = [7]; yield &mut a[0]; }}
+        fn main() -> void {{
+            let @a = [frame(), frame()]; let item = resume(&mut a[0]);
+            {drop_item} push(&mut a, frame()); print_i64(7);
+        }}");
+    assert_eq!(accepts_and_runs("unpinned_frame.lang", &program("drop item;")), b"7");
+    rejects("held_frame_item.lang", &program(""));
+    rejects("saved_frame_reference.lang", "
+        gen frame() -> i64 {
+            let @a: [i64; 1] = [7]; let r = &mut a[0]; yield *r; *r += 1; yield *r;
+        }
+        fn main() -> void {
+            let @a = [frame(), frame()]; let item = resume(&mut a[0]); drop item; push(&mut a, frame());
+        }");
+}
+
+#[test]
+fn closures_keep_their_environment_when_boxed_and_unboxed() {
+    assert_eq!(accepts_and_runs("boxed_closure.lang", "fn main() -> void {
+        let n = 5; let b = boxed(|| with (m = n) { m + 1 });
+        print_i64((*b)()); let f = unbox(move b); print_i64(f());
+    }"), b"66");
+    assert_eq!(accepts_and_runs("returned_boxed_closure.lang", "
+        fn make() -> Box<fn() -> i64> { let n = 5; boxed(|| n + 1) }
+        fn main() -> void { let b = make(); print_i64((*b)()); }
+    "), b"6");
+}
+
+#[test]
+fn growing_an_array_preserves_destructor_receivers() {
+    assert_eq!(accepts_and_runs("push_destructible.lang", "
+        struct E { n: i64; }
+        drop(e: &mut E) { print_i64((*e).n); }
+        fn main() -> void {
+            let @a: Array<E> = [E { n: 1 }];
+            push(&mut a, E { n: 2 }); drop a;
+        }"), b"12");
+}
+
+#[test]
 fn boolean_values_follow_writes_and_calls() {
     let program = |value: &str, call: &str| {
         format!(

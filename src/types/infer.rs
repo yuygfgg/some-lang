@@ -1855,6 +1855,29 @@ impl<'d> TypeInference<'d> {
                 Ok(())
             }
             (TypeTerm::Var(left), right) => self.bind_var(left, right, span, source),
+            (
+                TypeTerm::Function {
+                    parameters,
+                    vacancies,
+                    result,
+                },
+                TypeTerm::Var(expected),
+            ) if self.is_never_term(&result) => {
+                // A callable result is covariant. Keep its upper bound open
+                // until other values at this sink have supplied their results.
+                let result = TypeTerm::Var(self.fresh_var(span, "callable result"));
+                self.bottom_default(result.clone(), span, Vec::new());
+                self.bind_var(
+                    expected,
+                    TypeTerm::Function {
+                        parameters,
+                        vacancies,
+                        result: Box::new(result),
+                    },
+                    span,
+                    source,
+                )
+            }
             (left, TypeTerm::Var(right)) => self.bind_var(right, left, span, source),
             (TypeTerm::Resolved(left), TypeTerm::Resolved(right)) => {
                 if left == right {
@@ -2379,19 +2402,9 @@ impl<'d> TypeInference<'d> {
     ) -> Result<(), InferenceError> {
         let actual = self.resolve_term(&actual);
         let expected = self.resolve_term(&expected);
-        if matches!(actual, TypeTerm::Var(_)) || matches!(expected, TypeTerm::Var(_)) {
-            return self.unify(actual, expected, span, source);
-        }
-        if self.is_never_term(&actual) && !self.is_never_term(&expected) {
+        if self.is_never_term(&actual) && matches!(expected, TypeTerm::Var(_)) {
+            self.bottom_default(expected, span, Vec::new());
             return Ok(());
-        }
-        if self.is_never_term(&expected) && !self.is_never_term(&actual) {
-            return Err(InferenceError::Mismatch {
-                span,
-                expected: source,
-                left: actual,
-                right: expected,
-            });
         }
         self.unify(actual, expected, span, source)
     }
@@ -2496,7 +2509,7 @@ impl<'d> TypeInference<'d> {
         };
         if let Some(kind) = kind {
             if let TypeTerm::Var(variable) = self.resolve_term(&term) {
-                self.literal_vars.insert(variable, kind);
+                self.literal_vars.entry(variable).or_insert(kind);
             }
         }
         self.schedule(Constraint::LiteralFit {
