@@ -14,7 +14,7 @@ the output shown is what it prints.
 
 ## 1. First steps
 
-The default build needs LLVM 23.1 and its development libraries. Put
+The default build needs LLVM 23.1, its development libraries, and Clang 23. Put
 `llvm-config` on `PATH`, or set `LLVM_SYS_231_PREFIX` to the LLVM installation
 directory. Build the compiler with this command.
 
@@ -70,10 +70,12 @@ heap-allocated UTF-8 string object.
 
 ### Build a native executable
 
-`build` applies the same whole-program checks as `run`. LLVM compiles the
-reachable functions for the host. Clang compiles the embedded C runtime and
-links it with the program. The runtime uses POSIX threads. Put `clang` on
-`PATH`, or set `SOME_LANG_CLANG` to its executable path.
+`build` applies the same whole-program checks as `run`. Cargo embeds the
+runtime as LLVM bitcode when it builds the compiler. For each program, LLVM
+links this bitcode with the reachable language functions, removes unused
+runtime code, and emits a host object. Clang links the object with the system
+libraries, including POSIX threads. Put `clang` on `PATH`, or set
+`SOME_LANG_CLANG` to the executable to use for this final link.
 
 ```sh
 some-lang build hello.lang -O2 -o hello
@@ -82,7 +84,8 @@ some-lang build hello.lang -O2 -o hello
 
 The default output is next to the entry file, with the source extension removed
 on Unix. The default optimization level is `-O0`. Use `--emit-llvm` to write
-the verified LLVM module to a `.ll` file. This option stops before linking.
+the verified LLVM module, including the reachable runtime, to a `.ll` file.
+This option stops before the system link.
 
 Use `-g` for source file names, function names, and line tables. On macOS,
 `dsymutil` must be on `PATH`. Keep the generated `.dSYM` bundle next to the

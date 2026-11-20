@@ -11,7 +11,7 @@ enum number { BOOL, I8, I16, I32, I64, U8, U16, U32, U64, USIZE, F32, F64 };
 enum binary { ADD, SUB, MUL, DIV, REM, AND, XOR, OR, SHL, SHR, EQ, NE, LT, LE, GT, GE };
 
 static int width(int kind) {
-    static const int widths[] = {1, 8, 16, 32, 64, 8, 16, 32, 64, sizeof(uintptr_t) * 8};
+    static const int widths[] = {1, 8, 16, 32, 64, 8, 16, 32, 64, 64};
     if (kind < BOOL || kind > USIZE)
         rt_abort("invalid numeric type");
     return widths[kind];
@@ -72,7 +72,9 @@ static uint64_t f64_bits(double value) {
     case GE:                                                                                       \
         return (a) >= (b)
 
-uint64_t rt_binary(int op, int kind, uint64_t left, uint64_t right) {
+// MIR supplies constant operation and type codes. Inlining exposes only the
+// selected arithmetic and its safety checks to the module optimizer.
+__attribute__((always_inline)) uint64_t rt_binary(int op, int kind, uint64_t left, uint64_t right) {
     if (kind == F32) {
         float a = as_f32(left), b = as_f32(right);
         switch (op) {
@@ -114,16 +116,31 @@ uint64_t rt_binary(int op, int kind, uint64_t left, uint64_t right) {
         result = a - b;
         break;
     case MUL:
-        if (__builtin_mul_overflow(a, b, &result))
-            rt_abort("integer overflow");
+        if (signed_type(kind)) {
+            int64_t product;
+            if (__builtin_mul_overflow((int64_t)a, (int64_t)b, &product))
+                rt_abort("integer overflow");
+            result = product;
+        } else {
+            uint64_t product;
+            if (__builtin_mul_overflow((uint64_t)a, (uint64_t)b, &product))
+                rt_abort("integer overflow");
+            result = product;
+        }
         break;
     case DIV:
     case REM:
         if (!b)
             rt_abort("division by zero");
-        if (signed_type(kind) && a == -((wide_int)1 << (n - 1)) && b == -1)
-            rt_abort("integer overflow");
-        result = op == DIV ? a / b : a % b;
+        if (signed_type(kind)) {
+            if (a == -((wide_int)1 << (n - 1)) && b == -1)
+                rt_abort("integer overflow");
+            int64_t x = (int64_t)a, y = (int64_t)b;
+            result = op == DIV ? x / y : x % y;
+        } else {
+            uint64_t x = (uint64_t)a, y = (uint64_t)b;
+            result = op == DIV ? x / y : x % y;
+        }
         break;
     case AND:
         result = a & b;
@@ -146,7 +163,7 @@ uint64_t rt_binary(int op, int kind, uint64_t left, uint64_t right) {
     return pack(kind, result, "integer overflow");
 }
 
-uint64_t rt_unary(int op, int kind, uint64_t bits) {
+__attribute__((always_inline)) uint64_t rt_unary(int op, int kind, uint64_t bits) {
     if (op == 3)
         return bits;
     if (op == 0)
@@ -160,7 +177,7 @@ uint64_t rt_unary(int op, int kind, uint64_t bits) {
     return pack(kind, -unpack(kind, bits), "integer overflow");
 }
 
-uint64_t rt_cast(int from, int to, uint64_t bits) {
+__attribute__((always_inline)) uint64_t rt_cast(int from, int to, uint64_t bits) {
     if (from == to)
         return bits;
     if (from == F32 || from == F64) {

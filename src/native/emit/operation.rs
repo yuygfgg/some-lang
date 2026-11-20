@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{FloatType, IntType};
+use crate::native::emit::scalar::numeric;
 
 impl Function<'_, '_> {
     pub(super) fn operand(&mut self, op: Operand) -> Result<Value> {
@@ -239,27 +239,5 @@ impl Function<'_, '_> {
             }
         }
         Ok(())
-    }
-}
-
-fn numeric(kind: &TypeKind) -> Result<usize> {
-    match kind {
-        TypeKind::Bool => Ok(0),
-        TypeKind::Integer(i) => Ok(match i {
-            IntType::I8 => 1,
-            IntType::I16 => 2,
-            IntType::I32 => 3,
-            IntType::I64 => 4,
-            IntType::U8 => 5,
-            IntType::U16 => 6,
-            IntType::U32 => 7,
-            IntType::U64 => 8,
-            IntType::Usize => 9,
-        }),
-        TypeKind::Float(FloatType::F32) => Ok(10),
-        TypeKind::Float(FloatType::F64) => Ok(11),
-        _ => Err(format!(
-            "native arithmetic needs a concrete scalar, got {kind:?}"
-        )),
     }
 }

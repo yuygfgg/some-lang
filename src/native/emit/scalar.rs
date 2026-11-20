@@ -1,0 +1,465 @@
+//! Checked scalar MIR has no observable storage identity or destruction. Its
+//! locals can use ordinary LLVM slots, which mem2reg promotes across branches.
+use super::{
+    llvm::{Abi, Ir, Value},
+    Module, Result,
+};
+use crate::driver::CheckedProgram;
+use crate::ids::{BodyId, ConstantId, LocalId, TypeId};
+use crate::mir::*;
+use crate::types::{FloatType, IntType, IntTypeExt, TypeKind};
+use llvm_sys::core::*;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scalar {
+    Unit,
+    Bool,
+    Int(IntType),
+    Float(FloatType),
+}
+
+impl Scalar {
+    fn of(kind: &TypeKind) -> Option<Self> {
+        match *kind {
+            TypeKind::Void => Some(Self::Unit),
+            TypeKind::Bool => Some(Self::Bool),
+            TypeKind::Integer(t) => Some(Self::Int(t)),
+            TypeKind::Float(t) => Some(Self::Float(t)),
+            _ => None,
+        }
+    }
+
+    fn width(self) -> u32 {
+        match self {
+            Self::Unit | Self::Bool => 1,
+            Self::Int(t) => t.width(),
+            Self::Float(FloatType::F32) => 32,
+            Self::Float(FloatType::F64) => 64,
+        }
+    }
+
+    fn abi(self) -> Abi {
+        match self {
+            Self::Float(FloatType::F32) => Abi::Float,
+            Self::Float(FloatType::F64) => Abi::Double,
+            _ => Abi::Int(self.width()),
+        }
+    }
+
+    // The shared numeric runtime takes the low bits at the operand's width.
+    // Conversions between these carriers are bit casts, including for NaNs.
+    fn from_bits(self, ir: &Ir, bits: Value) -> Value {
+        unsafe {
+            let narrow = LLVMBuildIntCast2(
+                ir.builder,
+                bits,
+                ir.ty(Abi::Int(self.width())),
+                0,
+                c"".as_ptr(),
+            );
+            LLVMBuildBitCast(ir.builder, narrow, ir.ty(self.abi()), c"".as_ptr())
+        }
+    }
+
+    fn bits(self, ir: &Ir, value: Value) -> Value {
+        unsafe {
+            let integer = LLVMBuildBitCast(
+                ir.builder,
+                value,
+                ir.ty(Abi::Int(self.width())),
+                c"".as_ptr(),
+            );
+            LLVMBuildIntCast2(ir.builder, integer, ir.ty(Abi::I64), 0, c"".as_ptr())
+        }
+    }
+
+    fn number(self) -> usize {
+        match self {
+            Self::Bool => 0,
+            Self::Int(i) => 1 + i as usize,
+            Self::Float(FloatType::F32) => 10,
+            Self::Float(FloatType::F64) => 11,
+            Self::Unit => unreachable!("unit has no numeric operations"),
+        }
+    }
+}
+
+pub(super) fn numeric(kind: &TypeKind) -> Result<usize> {
+    Scalar::of(kind)
+        .filter(|s| *s != Scalar::Unit)
+        .map(Scalar::number)
+        .ok_or_else(|| format!("native arithmetic needs a concrete scalar, got {kind:?}"))
+}
+
+/// A recursive call group can keep its scalar ABI if every member qualifies.
+/// Propagate each ineligible body to its direct callers once.
+pub(super) fn candidates(
+    checked: &CheckedProgram,
+    bodies: &BTreeMap<BodyId, &TypedBody>,
+) -> BTreeMap<BodyId, Option<Value>> {
+    let p = &checked.program;
+    let mut result = BTreeMap::new();
+    let mut callers: BTreeMap<BodyId, Vec<BodyId>> = BTreeMap::new();
+    let mut excluded = Vec::new();
+    for b in bodies.values().copied() {
+        let eligible = b.kind == BodyKind::Function
+            && p.signatures
+                .get(b.signature)
+                .is_some_and(|sig| sig.generic_params.is_empty())
+            && b.iter_locals()
+                .all(|(_, l)| Scalar::of(p.types.resolve(l.ty)).is_some())
+            && b.places.iter().all(|(_, place)| place.is_direct())
+            && b.iter_blocks().all(|(_, block)| {
+                use OperationKind::*;
+                if block.operations.iter().any(|op| {
+                    !matches!(
+                        op.kind,
+                        StorageLive(_)
+                            | StorageDead(_)
+                            | CheckPlace(_)
+                            | Constant { .. }
+                            | Copy { .. }
+                            | Move { .. }
+                            | Unary { .. }
+                            | Binary { .. }
+                            | Convert { .. }
+                            | Store { .. }
+                            | Drop { .. }
+                            | Cleanup { .. }
+                    )
+                }) {
+                    return false;
+                }
+                match &block.terminator.kind {
+                    TerminatorKind::Call {
+                        target: CallTarget::Direct(callee),
+                        type_arguments,
+                        ..
+                    } if type_arguments.is_empty() => {
+                        callers.entry(*callee).or_default().push(b.id);
+                        true
+                    }
+                    TerminatorKind::Call {
+                        target: CallTarget::Intrinsic(id),
+                        ..
+                    } => p.definitions.intrinsic(*id).is_some_and(|i| {
+                        i.intrinsic_kind == crate::types::prelude::IntrinsicKind::PrintI64
+                    }),
+                    TerminatorKind::Goto(_)
+                    | TerminatorKind::Branch { .. }
+                    | TerminatorKind::Return
+                    | TerminatorKind::Abort
+                    | TerminatorKind::Unreachable => true,
+                    _ => false,
+                }
+            });
+        if eligible {
+            result.insert(b.id, None);
+        } else {
+            excluded.push(b.id);
+        }
+    }
+    while let Some(callee) = excluded.pop() {
+        for caller in callers.remove(&callee).into_iter().flatten() {
+            if result.remove(&caller).is_some() {
+                excluded.push(caller);
+            }
+        }
+    }
+    result
+}
+
+fn scalar_type(module: &Module<'_>, ty: TypeId) -> Scalar {
+    Scalar::of(module.types.resolve(ty)).expect("scalar body has only scalar locals")
+}
+
+pub(super) fn declare(module: &mut Module<'_>, body: &TypedBody) -> Value {
+    if let Some(f) = module.scalars[&body.id] {
+        return f;
+    }
+    let params = body
+        .iter_locals()
+        .filter(|(_, l)| l.role == LocalRole::Parameter)
+        .map(|(_, l)| scalar_type(module, l.ty).abi())
+        .collect::<Vec<_>>();
+    let result = scalar_type(module, body.locals[body.return_local].ty);
+    let abi = if result == Scalar::Unit {
+        Abi::Void
+    } else {
+        result.abi()
+    };
+    let f = module.ir.function(
+        &format!("sl_scalar_{}", body.id.index()),
+        abi,
+        &params,
+        true,
+    );
+    module.scalars.insert(body.id, Some(f));
+    f
+}
+
+pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) -> Result<()> {
+    let function = declare(module, body);
+    let result = scalar_type(module, body.locals[body.return_local].ty);
+    module.debug.clear(module.ir.builder);
+    module.ir.position(module.ir.block(wrapper, "entry"));
+    let mut args = Vec::new();
+    for (_, local) in body
+        .iter_locals()
+        .filter(|(_, l)| l.role == LocalRole::Parameter)
+    {
+        let cell = module.ir.array_get(module.ir.param(wrapper, 2), args.len());
+        let ty = scalar_type(module, local.ty);
+        let bits = if ty == Scalar::Unit {
+            module.ir.i64(0)
+        } else {
+            module.ir.call("rt_bits", Abi::I64, &[cell])
+        };
+        args.push(ty.from_bits(&module.ir, bits));
+        module.ir.call("rt_drop", Abi::Void, &[cell]);
+    }
+    let ret = module.ir.invoke(function, &args);
+    let bits = if result == Scalar::Unit {
+        module.ir.i64(0)
+    } else {
+        result.bits(&module.ir, ret)
+    };
+    module
+        .ir
+        .call("rt_scalar", Abi::Void, &[module.ir.param(wrapper, 0), bits]);
+    module.ir.ret(None);
+
+    module.debug.function(function, body.id, module.checked);
+    module.ir.position(module.ir.block(function, "entry"));
+    let mut slots = Vec::new();
+    let mut param = 0;
+    for (_, local) in body.iter_locals() {
+        let ty = scalar_type(module, local.ty);
+        let slot =
+            unsafe { LLVMBuildAlloca(module.ir.builder, module.ir.ty(ty.abi()), c"".as_ptr()) };
+        if local.role == LocalRole::Parameter {
+            unsafe {
+                LLVMBuildStore(module.ir.builder, module.ir.param(function, param), slot);
+            }
+            param += 1;
+        }
+        slots.push((ty, slot));
+    }
+    let blocks = body
+        .iter_blocks()
+        .map(|(id, _)| module.ir.block(function, &format!("bb{}", id.index())))
+        .collect::<Vec<_>>();
+    module.ir.br(blocks[body.entry.index()]);
+    let mut frame = Frame {
+        module,
+        body,
+        slots,
+    };
+    for (id, block) in body.iter_blocks() {
+        frame.module.ir.position(blocks[id.index()]);
+        for op in &block.operations {
+            frame.module.debug.location(
+                frame.module.ir.builder,
+                op.source.primary,
+                frame.module.checked,
+            );
+            frame.operation(&op.kind)?;
+        }
+        frame.module.debug.location(
+            frame.module.ir.builder,
+            block.terminator.source.primary,
+            frame.module.checked,
+        );
+        match &block.terminator.kind {
+            TerminatorKind::Goto(b) => frame.module.ir.br(blocks[b.index()]),
+            TerminatorKind::Branch {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                let (_, cond) = frame.operand(*condition)?;
+                unsafe {
+                    LLVMBuildCondBr(
+                        frame.module.ir.builder,
+                        cond,
+                        blocks[then_block.index()],
+                        blocks[else_block.index()],
+                    );
+                }
+            }
+            TerminatorKind::Call {
+                target,
+                arguments,
+                destination,
+                continuation,
+                ..
+            } => {
+                let args = arguments
+                    .iter()
+                    .map(|a| frame.operand(a.operand).map(|(_, v)| v))
+                    .collect::<Result<Vec<_>>>()?;
+                let ret = match target {
+                    CallTarget::Direct(id) => {
+                        frame.module.instance(*id, vec![])?;
+                        let callee = declare(frame.module, frame.module.bodies[id]);
+                        frame.module.ir.invoke(callee, &args)
+                    }
+                    CallTarget::Intrinsic(_) => {
+                        frame.module.ir.runtime_call("rt_print_i64", &args)?
+                    }
+                    _ => unreachable!("unsupported scalar call"),
+                };
+                let local = body.places[*destination].base;
+                if frame.slots[local.index()].0 != Scalar::Unit {
+                    frame.store(local, ret);
+                }
+                frame.module.ir.br(blocks[continuation.index()]);
+            }
+            TerminatorKind::Return => {
+                let v = (result != Scalar::Unit).then(|| frame.load(body.return_local).1);
+                frame.module.ir.ret(v);
+            }
+            TerminatorKind::Abort => {
+                let reason = frame.module.ir.bytes(b"source abort");
+                frame.module.ir.call("rt_abort", Abi::Void, &[reason]);
+                frame.module.ir.unreachable();
+            }
+            TerminatorKind::Unreachable => frame.module.ir.unreachable(),
+            _ => unreachable!("unsupported scalar terminator"),
+        }
+    }
+    Ok(())
+}
+
+struct Frame<'a, 'm> {
+    module: &'a mut Module<'m>,
+    body: &'a TypedBody,
+    slots: Vec<(Scalar, Value)>,
+}
+
+impl Frame<'_, '_> {
+    fn constant(&self, id: ConstantId) -> Result<(Scalar, Value)> {
+        let constant = self
+            .module
+            .checked
+            .program
+            .constants
+            .get(id)
+            .ok_or("missing scalar constant")?;
+        let bits = match constant {
+            Constant::Unit => 0,
+            Constant::Bool(b) => *b as u64,
+            Constant::Int { bits, .. } => *bits as u64,
+            Constant::Float32Bits(bits) => *bits as u64,
+            Constant::Float64Bits(bits) => *bits,
+            Constant::ByteString { .. } => return Err("invalid scalar constant".into()),
+        };
+        let ty = scalar_type(
+            self.module,
+            constant
+                .type_id(&self.module.types)
+                .ok_or("untyped scalar constant")?,
+        );
+        Ok((ty, ty.from_bits(&self.module.ir, self.module.ir.i64(bits))))
+    }
+    fn load(&self, id: LocalId) -> (Scalar, Value) {
+        let (ty, slot) = self.slots[id.index()];
+        let ir = &self.module.ir;
+        if ty == Scalar::Unit {
+            return (ty, ty.from_bits(ir, ir.i64(0)));
+        }
+        (ty, unsafe {
+            LLVMBuildLoad2(ir.builder, ir.ty(ty.abi()), slot, c"".as_ptr())
+        })
+    }
+    fn store(&self, id: LocalId, value: Value) {
+        unsafe {
+            LLVMBuildStore(self.module.ir.builder, value, self.slots[id.index()].1);
+        }
+    }
+    fn operand(&self, op: Operand) -> Result<(Scalar, Value)> {
+        match op {
+            Operand::Constant(id) => self.constant(id),
+            Operand::Local(id) => Ok(self.load(id)),
+        }
+    }
+    fn operation(&mut self, op: &OperationKind) -> Result<()> {
+        use OperationKind::*;
+        let (dst, value) = match *op {
+            StorageLive(_) | StorageDead(_) | CheckPlace(_) | Drop { .. } | Cleanup { .. } => {
+                return Ok(())
+            }
+            Store {
+                destination,
+                incoming,
+            } => {
+                self.store(destination, self.operand(incoming)?.1);
+                return Ok(());
+            }
+            Constant { value, destination } => (destination, self.constant(value)?.1),
+            Copy {
+                source,
+                destination,
+            }
+            | Move {
+                source,
+                destination,
+            } => (destination, self.load(self.body.places[source].base).1),
+            Unary {
+                op,
+                argument,
+                destination,
+            } => {
+                let (ty, v) = self.operand(argument)?;
+                let ir = &mut self.module.ir;
+                let n = ir.call(
+                    "rt_unary",
+                    Abi::I64,
+                    &[ir.i32(op as usize), ir.i32(ty.number()), ty.bits(ir, v)],
+                );
+                (destination, ty.from_bits(ir, n))
+            }
+            Binary {
+                op,
+                left,
+                right,
+                destination,
+            } => {
+                let (ty, a) = self.operand(left)?;
+                let (_, b) = self.operand(right)?;
+                let result = self.slots[self.body.places[destination].base.index()].0;
+                let ir = &mut self.module.ir;
+                let n = ir.call(
+                    "rt_binary",
+                    Abi::I64,
+                    &[
+                        ir.i32(op as usize),
+                        ir.i32(ty.number()),
+                        ty.bits(ir, a),
+                        ty.bits(ir, b),
+                    ],
+                );
+                (destination, result.from_bits(ir, n))
+            }
+            Convert {
+                argument,
+                destination,
+                ..
+            } => {
+                let (from, v) = self.operand(argument)?;
+                let to = self.slots[self.body.places[destination].base.index()].0;
+                let ir = &mut self.module.ir;
+                let n = ir.call(
+                    "rt_cast",
+                    Abi::I64,
+                    &[ir.i32(from.number()), ir.i32(to.number()), from.bits(ir, v)],
+                );
+                (destination, to.from_bits(ir, n))
+            }
+            _ => unreachable!("unsupported scalar operation"),
+        };
+        self.store(self.body.places[dst].base, value);
+        Ok(())
+    }
+}

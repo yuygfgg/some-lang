@@ -1,0 +1,13 @@
+fn step(value: i64) -> i64 { value * 48271 % 2147483647 }
+
+fn iterate(seed: i64, count: i64) -> i64 {
+    let @value = seed;
+    let @i: i64 = 0;
+    while (i < count) {
+        value = step(value);
+        i = i + 1;
+    }
+    value
+}
+
+fn main() -> void { print_i64(iterate(1, 4000000)); }

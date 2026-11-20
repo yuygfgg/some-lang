@@ -8,6 +8,9 @@ pub(super) enum Abi {
     Void,
     I32,
     I64,
+    Int(u32),
+    Float,
+    Double,
     Ptr,
 }
 
@@ -15,6 +18,7 @@ pub(super) struct Ir {
     pub builder: LLVMBuilderRef,
     ctx: LLVMContextRef,
     module: LLVMModuleRef,
+    cell: LLVMTypeRef,
     externs: BTreeMap<&'static str, Value>,
     bytes: BTreeMap<Vec<u8>, Value>,
 }
@@ -24,24 +28,40 @@ impl Drop for Ir {
     }
 }
 impl Ir {
-    pub fn new(module: LLVMModuleRef) -> Self {
+    pub fn new(module: LLVMModuleRef) -> Result<Self, String> {
         unsafe {
             let ctx = LLVMGetModuleContext(module);
-            Self {
+            let cell = LLVMGetTypeByName2(ctx, c"struct.rt_cell".as_ptr());
+            if cell.is_null() || LLVMTypeIsSized(cell) == 0 {
+                return Err("runtime bitcode does not define the layout of struct rt_cell".into());
+            }
+            Ok(Self {
                 builder: LLVMCreateBuilderInContext(ctx),
                 ctx,
                 module,
+                cell,
                 externs: BTreeMap::new(),
                 bytes: BTreeMap::new(),
-            }
+            })
         }
     }
-    fn ty(&self, k: Abi) -> LLVMTypeRef {
+    /// Allocate one vacant cell in the current activation's entry block.
+    pub fn cell_slot(&self) -> Value {
+        unsafe {
+            let slot = LLVMBuildAlloca(self.builder, self.cell, c"cell".as_ptr());
+            LLVMBuildStore(self.builder, LLVMConstNull(self.cell), slot);
+            slot
+        }
+    }
+    pub(super) fn ty(&self, k: Abi) -> LLVMTypeRef {
         unsafe {
             match k {
                 Abi::Void => LLVMVoidTypeInContext(self.ctx),
                 Abi::I32 => LLVMInt32TypeInContext(self.ctx),
                 Abi::I64 => LLVMInt64TypeInContext(self.ctx),
+                Abi::Int(width) => LLVMIntTypeInContext(self.ctx, width),
+                Abi::Float => LLVMFloatTypeInContext(self.ctx),
+                Abi::Double => LLVMDoubleTypeInContext(self.ctx),
                 Abi::Ptr => LLVMPointerTypeInContext(self.ctx, 0),
             }
         }
@@ -51,6 +71,20 @@ impl Ir {
         unsafe {
             let ty = LLVMFunctionType(self.ty(ret), args.as_mut_ptr(), args.len() as u32, 0);
             let f = LLVMAddFunction(self.module, CString::new(name).unwrap().as_ptr(), ty);
+            // The scalar runtime is inlined into these bodies. Keep the target
+            // attributes consistent with the Clang bitcode used in this module.
+            let runtime = LLVMGetNamedFunction(self.module, c"rt_bits".as_ptr());
+            for key in [c"target-cpu", c"target-features", c"tune-cpu"] {
+                let attr = LLVMGetStringAttributeAtIndex(
+                    runtime,
+                    llvm_sys::LLVMAttributeFunctionIndex,
+                    key.as_ptr(),
+                    key.to_bytes().len() as u32,
+                );
+                if !attr.is_null() {
+                    LLVMAddAttributeAtIndex(f, llvm_sys::LLVMAttributeFunctionIndex, attr);
+                }
+            }
             if internal {
                 LLVMSetLinkage(f, LLVMLinkage::LLVMInternalLinkage);
             }
@@ -100,15 +134,40 @@ impl Ir {
             )
         }
     }
+    pub fn runtime_call(&self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let symbol = CString::new(name).map_err(|_| "invalid runtime symbol")?;
+        unsafe {
+            let f = LLVMGetNamedFunction(self.module, symbol.as_ptr());
+            if f.is_null() || LLVMIsDeclaration(f) != 0 {
+                return Err(format!("runtime bitcode does not define '{name}'"));
+            }
+            if LLVMCountParams(f) as usize != args.len()
+                || args
+                    .iter()
+                    .enumerate()
+                    .any(|(i, arg)| LLVMTypeOf(*arg) != LLVMTypeOf(LLVMGetParam(f, i as u32)))
+            {
+                return Err(format!(
+                    "runtime function '{name}' has incompatible parameters"
+                ));
+            }
+            Ok(self.invoke(f, args))
+        }
+    }
     pub fn call(&mut self, name: &'static str, ret: Abi, args: &[Value]) -> Value {
         let f = if let Some(&f) = self.externs.get(name) {
             f
         } else {
-            let mut args: Vec<_> = args.iter().map(|&v| unsafe { LLVMTypeOf(v) }).collect();
-            let f = unsafe {
-                let ty = LLVMFunctionType(self.ty(ret), args.as_mut_ptr(), args.len() as u32, 0);
-                LLVMAddFunction(self.module, CString::new(name).unwrap().as_ptr(), ty)
-            };
+            let name_c = CString::new(name).unwrap();
+            let mut f = unsafe { LLVMGetNamedFunction(self.module, name_c.as_ptr()) };
+            if f.is_null() {
+                let mut args: Vec<_> = args.iter().map(|&v| unsafe { LLVMTypeOf(v) }).collect();
+                f = unsafe {
+                    let ty =
+                        LLVMFunctionType(self.ty(ret), args.as_mut_ptr(), args.len() as u32, 0);
+                    LLVMAddFunction(self.module, name_c.as_ptr(), ty)
+                };
+            }
             self.externs.insert(name, f);
             f
         };

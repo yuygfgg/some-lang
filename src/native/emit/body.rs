@@ -34,6 +34,7 @@ impl<'m, 'a> Function<'m, 'a> {
         bindings: &[(GenericParamId, TypeId)],
         func: Value,
     ) -> Self {
+        module.debug.clear(module.ir.builder);
         let ir = &module.ir;
         let entry = ir.block(func, "entry");
         ir.position(entry);
@@ -82,10 +83,7 @@ impl<'m, 'a> Function<'m, 'a> {
         let index = self.next_scratch;
         self.next_scratch += 1;
         if index == self.scratch.len() {
-            let cell = self
-                .module
-                .ir
-                .setup_in(self.entry, |ir| ir.call("rt_new", Ptr, &[]));
+            let cell = self.module.ir.setup_in(self.entry, |ir| ir.cell_slot());
             self.scratch.push(cell);
         }
         self.scratch[index]
@@ -98,7 +96,6 @@ impl<'m, 'a> Function<'m, 'a> {
         self.args
     }
     pub fn emit(mut self) -> Result<()> {
-        self.module.debug.clear(self.module.ir.builder);
         self.module
             .debug
             .function(self.func, self.body.id, self.module.checked);
@@ -113,7 +110,7 @@ impl<'m, 'a> Function<'m, 'a> {
                     &[ir.param(self.func, 0), ir.i32(id.index())],
                 )
             } else {
-                let cell = ir.call("rt_new", Ptr, &[]);
+                let cell = ir.cell_slot();
                 match decl.role {
                     LocalRole::Environment => {
                         ir.call("rt_ref", Void, &[cell, ir.param(self.func, 1)]);
@@ -153,11 +150,11 @@ impl<'m, 'a> Function<'m, 'a> {
             let Some(block) = block else { continue };
             self.module.ir.position(block);
             for &cell in &self.scratch {
-                self.module.ir.call("rt_free", Void, &[cell]);
+                self.module.ir.call("rt_drop", Void, &[cell]);
             }
             if self.suspended.is_none() {
                 for &cell in self.locals.iter().rev() {
-                    self.module.ir.call("rt_free", Void, &[cell]);
+                    self.module.ir.call("rt_drop", Void, &[cell]);
                 }
                 self.module.ir.ret(None);
             } else {
@@ -292,29 +289,18 @@ impl<'m, 'a> Function<'m, 'a> {
                                 self.module.ir.call("rt_scalar", Void, &[dest, v]);
                             }
                             name => {
-                                let (width, signed) = types
-                                    .first()
-                                    .and_then(|ty| match self.module.types.resolve(*ty) {
-                                        TypeKind::Integer(i) => Some(integer_width(*i)),
-                                        TypeKind::Bool => Some((1, false)),
-                                        _ => None,
-                                    })
-                                    .unwrap_or((64, false));
-                                let argv = self.argv(&args);
+                                let mut inputs = vec![dest];
+                                inputs.extend_from_slice(&args);
                                 let ir = &mut self.module.ir;
-                                let name = ir.bytes(name.as_bytes());
-                                ir.call(
-                                    "rt_prim",
-                                    Void,
-                                    &[
-                                        name,
-                                        dest,
-                                        argv,
-                                        ir.i64(args.len() as u64),
-                                        ir.i32(width),
-                                        ir.i32(signed.into()),
-                                    ],
-                                );
+                                if matches!(name, "atomic_fetch_add" | "atomic_fetch_sub") {
+                                    let ty = *types.first().ok_or("missing atomic operand type")?;
+                                    let TypeKind::Integer(i) = self.module.types.resolve(ty) else {
+                                        return Err("atomic arithmetic requires an integer".into());
+                                    };
+                                    let (width, signed) = integer_width(*i);
+                                    inputs.extend([ir.i32(width), ir.i32(signed.into())]);
+                                }
+                                ir.runtime_call(&format!("prelude_{name}"), &inputs)?;
                             }
                         }
                     }
@@ -355,18 +341,8 @@ impl<'m, 'a> Function<'m, 'a> {
 }
 
 fn integer_width(i: crate::types::IntType) -> (usize, bool) {
-    use crate::types::IntType::*;
-    match i {
-        I8 => (8, true),
-        I16 => (16, true),
-        I32 => (32, true),
-        I64 => (64, true),
-        U8 => (8, false),
-        U16 => (16, false),
-        U32 => (32, false),
-        U64 => (64, false),
-        Usize => (usize::BITS as usize, false),
-    }
+    use crate::types::IntTypeExt;
+    (i.width() as usize, i.is_signed())
 }
 
 /// All calls finish before the next MIR instruction uses the argument array.

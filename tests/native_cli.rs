@@ -25,6 +25,89 @@ fn success(output: Output) -> Vec<u8> {
 }
 
 #[test]
+fn debug_locations_do_not_cross_from_scalar_code_to_a_cell_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/regression/valid/reuse2.lang");
+    let ir = dir.path().join("reuse2.ll");
+    success(build(
+        dir.path(),
+        &[
+            "--emit-llvm",
+            "-g",
+            "-O0",
+            source.to_str().unwrap(),
+            "-o",
+            ir.to_str().unwrap(),
+        ],
+    ));
+    let ir = fs::read_to_string(ir).unwrap();
+    assert!(ir.contains("!DILocation"));
+}
+
+#[test]
+fn unborrowed_scalar_fields_do_not_allocate_aggregate_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.lang"),
+        r#"
+        struct Point { x: i64; y: i64; }
+        fn measure(x: i64) -> i64 {
+            let p = Point { x: x, y: x + 1 };
+            let copy = p;
+            let coords = (copy.y, p.x);
+            coords.0 * coords.1
+        }
+        fn main() -> void { print_i64(measure(3)); }
+    "#,
+    )
+    .unwrap();
+    success(build(dir.path(), &["main.lang", "--emit-llvm", "-O0"]));
+    let ir = fs::read_to_string(dir.path().join("main.ll")).unwrap();
+    let bodies = ir
+        .split("\ndefine ")
+        .filter_map(|f| {
+            let (sig, rest) = f.split_once('\n')?;
+            sig.contains("@sl_")
+                .then(|| rest.split_once("\n}").unwrap().0)
+        })
+        .collect::<Vec<_>>();
+    assert!(!bodies.is_empty());
+    for body in bodies {
+        assert!(!body.contains("call void @rt_agg("), "{body}");
+    }
+    success(build(dir.path(), &["main.lang", "-O2"]));
+    assert_eq!(
+        success(Command::new(dir.path().join("main")).output().unwrap()),
+        b"12"
+    );
+}
+
+#[test]
+fn returned_records_and_field_borrows_keep_their_storage_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.lang"),
+        r#"
+        struct Point { x: i64; y: i64; }
+        fn point(n: i64) -> Point { Point { x: n, y: n + 1 } }
+        fn field(p: &mut Point) -> &mut i64 { &mut (*p).y }
+        fn main() -> void {
+            let @p = point(4);
+            { let r = field(&mut p); *r += 3; }
+            print_i64(p.y);
+        }
+    "#,
+    )
+    .unwrap();
+    success(build(dir.path(), &["main.lang", "-O2"]));
+    assert_eq!(
+        success(Command::new(dir.path().join("main")).output().unwrap()),
+        b"8"
+    );
+}
+
+#[test]
 fn llvm_dump_uses_the_checked_multifile_program() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -4,12 +4,15 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
+use llvm_sys::bit_reader::LLVMParseBitcodeInContext2;
 use llvm_sys::core::*;
 use llvm_sys::error::*;
+use llvm_sys::linker::LLVMLinkModules2;
 use llvm_sys::prelude::*;
 use llvm_sys::target::*;
 use llvm_sys::target_machine::*;
 use llvm_sys::transforms::pass_builder::*;
+use llvm_sys::LLVMLinkage;
 
 use super::{debug::DebugInfo, emit, BuildOptions};
 use crate::driver::CheckedProgram;
@@ -25,7 +28,9 @@ impl Drop for Module {
         unsafe {
             LLVMDisposeModule(self.module);
             LLVMContextDispose(self.context);
-            LLVMDisposeTargetMachine(self.target);
+            if !self.target.is_null() {
+                LLVMDisposeTargetMachine(self.target);
+            }
         }
     }
 }
@@ -40,6 +45,64 @@ unsafe fn message(raw: *mut std::ffi::c_char) -> String {
 }
 
 impl Module {
+    unsafe fn link_runtime(&self) -> Result<(), String> {
+        let runtime: &[(&CStr, &[u8])] = &[
+            (c"rt", include_bytes!(concat!(env!("OUT_DIR"), "/rt.bc"))),
+            (
+                c"calls",
+                include_bytes!(concat!(env!("OUT_DIR"), "/calls.bc")),
+            ),
+            (
+                c"numeric",
+                include_bytes!(concat!(env!("OUT_DIR"), "/numeric.bc")),
+            ),
+        ];
+        for (index, &(name, bytes)) in runtime.iter().enumerate() {
+            let buffer = LLVMCreateMemoryBufferWithMemoryRange(
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                name.as_ptr(),
+                0,
+            );
+            let mut lib = null_mut();
+            let failed = LLVMParseBitcodeInContext2(self.context, buffer, &mut lib);
+            LLVMDisposeMemoryBuffer(buffer);
+            if failed != 0 {
+                return Err(format!("cannot read {:?} runtime bitcode", name));
+            }
+            // Clang's target triple includes the deployment version and its
+            // data layout is the ABI of the C values in the generated module.
+            if index == 0 {
+                LLVMSetTarget(self.module, LLVMGetTarget(lib));
+                LLVMSetDataLayout(self.module, LLVMGetDataLayoutStr(lib));
+            }
+            if LLVMLinkModules2(self.module, lib) != 0 {
+                return Err(format!("cannot link {:?} runtime bitcode", name));
+            }
+        }
+        let mut function = LLVMGetFirstFunction(self.module);
+        while !function.is_null() {
+            if LLVMIsDeclaration(function) == 0 {
+                LLVMSetLinkage(function, LLVMLinkage::LLVMInternalLinkage);
+            }
+            function = LLVMGetNextFunction(function);
+        }
+        Ok(())
+    }
+
+    unsafe fn run_passes(&self, pipeline: &CStr) -> Result<(), String> {
+        let passes = LLVMCreatePassBuilderOptions();
+        let err = LLVMRunPasses(self.module, pipeline.as_ptr(), self.target, passes);
+        LLVMDisposePassBuilderOptions(passes);
+        if !err.is_null() {
+            let raw = LLVMGetErrorMessage(err);
+            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            LLVMDisposeErrorMessage(raw);
+            return Err(text);
+        }
+        Ok(())
+    }
+
     unsafe fn new(optimized: bool) -> Result<Self, String> {
         static INITIALIZED: OnceLock<bool> = OnceLock::new();
         if !*INITIALIZED.get_or_init(|| {
@@ -47,11 +110,17 @@ impl Module {
         }) {
             return Err("LLVM cannot initialize the host target".into());
         }
-        let triple = LLVMGetDefaultTargetTriple();
+        let context = LLVMContextCreate();
+        let mut result = Self {
+            context,
+            module: LLVMModuleCreateWithNameInContext(c"some-lang".as_ptr(), context),
+            target: null_mut(),
+        };
+        result.link_runtime()?;
+        let triple = LLVMGetTarget(result.module);
         let mut target = null_mut();
         let mut err = null_mut();
         if LLVMGetTargetFromTriple(triple, &mut target, &mut err) != 0 {
-            LLVMDisposeMessage(triple);
             return Err(message(err));
         }
         let level = if optimized {
@@ -59,7 +128,7 @@ impl Module {
         } else {
             LLVMCodeGenOptLevel::LLVMCodeGenLevelNone
         };
-        let machine = LLVMCreateTargetMachine(
+        result.target = LLVMCreateTargetMachine(
             target,
             triple,
             c"generic".as_ptr(),
@@ -68,22 +137,10 @@ impl Module {
             LLVMRelocMode::LLVMRelocPIC,
             LLVMCodeModel::LLVMCodeModelDefault,
         );
-        if machine.is_null() {
-            LLVMDisposeMessage(triple);
+        if result.target.is_null() {
             return Err("LLVM cannot create a host target machine".into());
         }
-        let context = LLVMContextCreate();
-        let module = LLVMModuleCreateWithNameInContext(c"some-lang".as_ptr(), context);
-        LLVMSetTarget(module, triple);
-        LLVMDisposeMessage(triple);
-        let layout = LLVMCreateTargetDataLayout(machine);
-        LLVMSetModuleDataLayout(module, layout);
-        LLVMDisposeTargetData(layout);
-        Ok(Self {
-            context,
-            module,
-            target: machine,
-        })
+        Ok(result)
     }
 
     unsafe fn verify(&self) -> Result<(), String> {
@@ -114,18 +171,12 @@ pub(super) fn write(
         emit::emit(checked, m.module, &mut debug)?;
         drop(debug);
         m.verify()?;
-        if options.optimize {
-            let passes = LLVMCreatePassBuilderOptions();
-            let err = LLVMRunPasses(m.module, c"default<O2>".as_ptr(), m.target, passes);
-            LLVMDisposePassBuilderOptions(passes);
-            if !err.is_null() {
-                let raw = LLVMGetErrorMessage(err);
-                let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
-                LLVMDisposeErrorMessage(raw);
-                return Err(text);
-            }
-            m.verify()?;
-        }
+        m.run_passes(if options.optimize {
+            c"globaldce,default<O2>"
+        } else {
+            c"globaldce"
+        })?;
+        m.verify()?;
         let mut err = null_mut();
         let failed = if options.emit_llvm {
             LLVMPrintModuleToFile(m.module, filename.as_ptr(), &mut err)

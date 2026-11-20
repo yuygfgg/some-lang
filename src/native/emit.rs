@@ -2,6 +2,8 @@
 
 mod body;
 mod llvm;
+mod products;
+mod scalar;
 
 use super::debug::DebugInfo;
 use crate::analysis::specialization::{summary_from_type, TypeSummary};
@@ -37,6 +39,7 @@ struct Module<'a> {
     pending: VecDeque<PendingFunction>,
     hooks: BTreeMap<Value, Value>,
     frame_cleanups: BTreeMap<BodyId, Value>,
+    scalars: BTreeMap<BodyId, Option<Value>>,
 }
 
 pub(super) fn emit(
@@ -45,19 +48,33 @@ pub(super) fn emit(
     debug: &mut DebugInfo,
 ) -> Result<()> {
     let program = &checked.program;
+    let mut replacements = BTreeMap::new();
+    for body in &program.bodies {
+        if let Some(lowered) = products::replace(program, body)? {
+            replacements.insert(body.id, lowered);
+        }
+    }
+    let bodies = program
+        .bodies
+        .iter()
+        .map(|b| (b.id, replacements.get(&b.id).unwrap_or(b)))
+        .collect();
+    let scalars = scalar::candidates(checked, &bodies);
     let mut module = Module {
         checked,
         debug,
-        ir: Ir::new(raw),
+        ir: Ir::new(raw)?,
         types: program.types.clone(),
-        bodies: program.bodies.iter().map(|body| (body.id, body)).collect(),
+        bodies,
         functions: BTreeMap::new(),
         pending: VecDeque::new(),
         hooks: BTreeMap::new(),
         frame_cleanups: BTreeMap::new(),
+        scalars,
     };
     let main = program.entry_main().ok_or("missing main")?;
-    let entry = module.instance(program.body_of[&main.def_id], Vec::new())?;
+    let main_id = program.body_of[&main.def_id];
+    let entry = module.instance(main_id, Vec::new())?;
     let f = module.ir.function("main", I32, &[], false);
     let block = module.ir.block(f, "entry");
     module.ir.position(block);
@@ -81,15 +98,23 @@ pub(super) fn emit(
     })
     .collect::<Result<Vec<_>>>()?;
     module.ir.call("rt_variant_ids", Void, &ids);
-    let out = module.ir.call("rt_new", Ptr, &[]);
-    module
-        .ir
-        .invoke(entry, &[out, module.ir.null(), module.ir.null()]);
-    module.ir.call("rt_free", Void, &[out]);
+    if module.scalars.contains_key(&main_id) {
+        let main_body = module.bodies[&main_id];
+        let scalar_entry = scalar::declare(&mut module, main_body);
+        module.ir.invoke(scalar_entry, &[]);
+    } else {
+        let out = module.ir.cell_slot();
+        module.ir.invoke(entry, &[out, module.ir.null(), module.ir.null()]);
+        module.ir.call("rt_drop", Void, &[out]);
+    }
     module.ir.ret(Some(module.ir.i32(0)));
     while let Some(instance) = module.pending.pop_front() {
         let body = module.bodies[&instance.body];
-        body::Function::new(&mut module, body, &instance.bindings, instance.function).emit()?;
+        if module.scalars.contains_key(&body.id) {
+            scalar::emit(&mut module, body, instance.function)?;
+        } else {
+            body::Function::new(&mut module, body, &instance.bindings, instance.function).emit()?;
+        }
     }
     module.debug.clear(module.ir.builder);
     for (&id, &function) in &module.frame_cleanups {
@@ -142,15 +167,15 @@ pub(super) fn emit(
         let ir = &mut module.ir;
         let block = ir.block(hook, "entry");
         ir.position(block);
-        let reference = ir.call("rt_new", Ptr, &[]);
+        let reference = ir.cell_slot();
         let owner = ir.param(hook, 0);
         ir.call("rt_ref", Void, &[reference, owner]);
         let args = ir.array_slot(1);
         ir.store_array(args, &[reference]);
-        let ret = ir.call("rt_new", Ptr, &[]);
+        let ret = ir.cell_slot();
         ir.invoke(function, &[ret, ir.null(), args]);
-        ir.call("rt_free", Void, &[reference]);
-        ir.call("rt_free", Void, &[ret]);
+        ir.call("rt_drop", Void, &[reference]);
+        ir.call("rt_drop", Void, &[ret]);
         ir.ret(None);
     }
     Ok(())

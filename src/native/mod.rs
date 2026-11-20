@@ -101,25 +101,14 @@ pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> 
     let artifact = if options.emit_llvm {
         module
     } else {
-        for (name, text) in RUNTIME_FILES {
-            fs::write(temp.path().join(name), text).map_err(|e| e.to_string())?;
-        }
         let bin_dir = temp.path().join("bin");
         fs::create_dir(&bin_dir).map_err(|e| e.to_string())?;
         let executable = bin_dir.join(output.file_name().ok_or("missing output file name")?);
         let mut clang =
             Command::new(std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into()));
-        clang.arg(if options.optimize { "-O2" } else { "-O0" });
         clang
-            .arg("-std=c11")
             .arg("-pthread")
             .arg(&module)
-            .args(
-                RUNTIME_FILES
-                    .iter()
-                    .filter(|(name, _)| name.ends_with(".c"))
-                    .map(|(name, _)| temp.path().join(name)),
-            )
             .arg("-lm")
             .arg("-o")
             .arg(&executable);
@@ -156,12 +145,3 @@ fn run_tool(command: &mut Command, step: &str) -> Result<(), String> {
         ))
     }
 }
-
-#[cfg(feature = "native")]
-const RUNTIME_FILES: &[(&str, &str)] = &[
-    ("rt.h", include_str!("rt.h")),
-    ("rt.c", include_str!("rt.c")),
-    ("calls.h", include_str!("calls.h")),
-    ("calls.c", include_str!("calls.c")),
-    ("numeric.c", include_str!("numeric.c")),
-];
