@@ -13,5 +13,5 @@ build, use `cargo build --release --no-default-features`.
 
 - [Language guide and CLI](docs/language-guide.md)
 - [Syntax](docs/syntax.md) and [capability semantics](docs/semantics.md)
-- [Parallel MIR and atomic operations](docs/parallel-mir.md)
+- [Tasks](docs/semantics.md#611-task-operations) and [atomics](docs/semantics.md#610-scalar-atomics)
 - [Transfer rules](docs/semantics.md#118-transfer-contracts-and-monotonicity) and [conformance tests](docs/conformance-map.md)
