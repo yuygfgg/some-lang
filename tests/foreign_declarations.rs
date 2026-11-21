@@ -1,4 +1,5 @@
-use some_lang::driver::{compile_file, compile_source};
+use some_lang::analysis::AnalysisLimits;
+use some_lang::driver::{check_main, compile_file, compile_source};
 use some_lang::source::SourceMap;
 use some_lang::types::{is_copyable_shape, type_requires_cleanup, TypeDefKind};
 
@@ -79,6 +80,23 @@ fn external_call_requires_a_direct_unsafe_site() {
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn model_unknown_uses_the_lexical_model_scope() {
+    let model = r#"
+        extern "C" fn coin() -> bool model {
+            let sample = || model_unknown::<bool>();
+            sample()
+        }
+        fn main() -> void { unsafe { coin(); } }
+    "#;
+    let program = compile_source("model_closure.lang", model).unwrap();
+    check_main(program, &AnalysisLimits::default()).unwrap();
+    rejected(
+        "fn main() -> void { return; let x = model_unknown::<bool>(); }",
+        "only available",
+    );
 }
 
 #[test]

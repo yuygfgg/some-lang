@@ -217,7 +217,6 @@ fn compile_shims(
         fs::create_dir(&include_dir).map_err(|e| e.to_string())?;
         write("include/some_lang_ffi.h", &adapters.header)?;
         write("rt.h", include_str!("rt.h"))?;
-        write("calls.h", include_str!("calls.h"))?;
         let source = write("adapters.c", &adapters.source)?;
         let bc = dir.join("adapters.bc");
         run_tool(
@@ -242,10 +241,12 @@ fn compile_shims(
     };
     let mut objects = Vec::new();
     for (index, source) in inputs.c_shims.iter().enumerate() {
-        let source = source
-            .canonicalize()
-            .map_err(|e| format!("cannot read C shim '{}': {e}", source.display()))?;
+        // Keep the supplied directory for the shim's quoted includes, even
+        // when the input is a symlink. An absolute path also handles "-*.c".
+        let source = std::path::absolute(source)
+            .map_err(|e| format!("cannot locate C shim '{}': {e}", source.display()))?;
         let mut cmd = compiler();
+        cmd.args(["-x", "c"]);
         if bitcode.is_some() {
             cmd.arg("-I").arg(&include_dir).arg("-include").arg(&header);
         }

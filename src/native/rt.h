@@ -1,5 +1,4 @@
-#ifndef SOME_LANG_RT_H
-#define SOME_LANG_RT_H
+#pragma once
 #include <stdint.h>
 #include <stddef.h>
 
@@ -82,4 +81,3 @@ _Noreturn void rt_abort(const char *reason);
 uint64_t rt_unary(int op, int kind, uint64_t bits);
 uint64_t rt_binary(int op, int kind, uint64_t left, uint64_t right);
 uint64_t rt_cast(int from, int to, uint64_t bits);
-#endif

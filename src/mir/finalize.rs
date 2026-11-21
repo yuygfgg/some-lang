@@ -171,7 +171,6 @@ pub fn finalize_program(
 ) -> FinalizeOutput {
     let DraftProgram {
         bodies,
-        body_of,
         saved_assignments,
         signatures,
         mut constants,
@@ -187,11 +186,6 @@ pub fn finalize_program(
     let mut diagnostics = DiagnosticRecorder::default();
     let mut recovery = RecoveryReport::default();
     let mut typed_bodies = Vec::with_capacity(bodies.len());
-    let foreign_bodies: BTreeSet<_> = definitions
-        .values()
-        .filter(|f| f.foreign_symbol.is_some())
-        .filter_map(|f| body_of.get(&f.def_id).copied())
-        .collect();
 
     for body in bodies {
         let id = body.id;
@@ -204,13 +198,7 @@ pub fn finalize_program(
             &mut diagnostics,
             &mut recovery,
         );
-        check_ffi_intrinsics(
-            &finalized,
-            foreign_bodies.contains(&id),
-            definitions,
-            types,
-            &mut diagnostics,
-        );
+        check_ffi_intrinsics(&finalized, definitions, types, &mut diagnostics);
         typed_bodies.push(finalized);
     }
 
@@ -259,7 +247,6 @@ pub fn finalize_program(
 
 fn check_ffi_intrinsics(
     body: &TypedBody,
-    model: bool,
     definitions: &Definitions,
     types: &TypeInterner,
     diagnostics: &mut DiagnosticRecorder,
@@ -287,9 +274,6 @@ fn check_ffi_intrinsics(
             .first()
             .and_then(|ty| ForeignValue::from_type(*ty, types, definitions));
         let message = match kind {
-            Some(IntrinsicKind::ModelUnknown) if !model => {
-                "model_unknown is only available in the model of an extern function"
-            }
             Some(IntrinsicKind::ModelUnknown) if ty.is_none() => {
                 "model_unknown requires a scalar or an opaque C handle"
             }

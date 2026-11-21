@@ -17,7 +17,7 @@ pub(super) fn adapter_name(body: BodyId) -> String {
 
 pub(super) fn adapters(checked: &CheckedProgram) -> Result<Option<AdapterSource>, String> {
     let program = &checked.program;
-    let mut header = String::from("#ifndef SOME_LANG_FFI_H\n#define SOME_LANG_FFI_H\n#include <stdint.h>\n#include <stddef.h>\n");
+    let mut header = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n");
     let mut source =
         String::from("#include \"some_lang_ffi.h\"\n#include \"rt.h\"\n#include <stdlib.h>\n");
     let mut empty = true;
@@ -26,7 +26,6 @@ pub(super) fn adapters(checked: &CheckedProgram) -> Result<Option<AdapterSource>
         generate(&mut header, &mut source, &adapter_name(body), symbol, &sig);
         empty = false;
     }
-    header.push_str("#endif\n");
     Ok((!empty).then_some(AdapterSource { header, source }))
 }
 

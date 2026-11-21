@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::ids::Span;
-use crate::types::definitions::Definitions;
+use crate::types::definitions::{Definitions, ValueDef};
+use crate::types::prelude::IntrinsicKind;
 use crate::types::BuiltinType;
 
 use super::ast::{self, ExprKind, PatternKind, StmtKind};
@@ -29,14 +30,19 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
         capture_boundary: 0,
         depth: 0,
         unsafe_allowed: false,
+        in_foreign_model: false,
     };
     for item in &file.items {
         match &item.kind {
             ast::ItemKind::Fn(function) | ast::ItemKind::Destructor(function) => {
-                checker.check_body(&function.params, &function.body);
+                checker.check_body(
+                    &function.params,
+                    &function.body,
+                    function.foreign_symbol.is_some(),
+                );
             }
             ast::ItemKind::Gen(generator) => {
-                checker.check_body(&generator.params, &generator.body);
+                checker.check_body(&generator.params, &generator.body, false);
             }
             ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Invalid => {}
         }
@@ -70,10 +76,12 @@ struct SourceChecker<'a> {
     capture_boundary: usize,
     depth: usize,
     unsafe_allowed: bool,
+    in_foreign_model: bool,
 }
 
 impl SourceChecker<'_> {
-    fn check_body(&mut self, params: &[ast::Parameter], body: &ast::Block) {
+    fn check_body(&mut self, params: &[ast::Parameter], body: &ast::Block, in_foreign_model: bool) {
+        self.in_foreign_model = in_foreign_model;
         let mut scope = BTreeMap::new();
         for parameter in params.iter().filter(|param| param.name != "_") {
             scope.insert(
@@ -349,13 +357,7 @@ impl SourceChecker<'_> {
                     _ => None,
                 };
                 if let Some(path) = direct_path {
-                    if self.is_foreign_function(path) && !self.unsafe_allowed {
-                        self.diagnostics.push(Diagnostic::new(
-                            DiagnosticCode::Type(TypeCode::Mismatch),
-                            "calling an external C function requires an `unsafe` block",
-                            path.span,
-                        ));
-                    }
+                    self.check_direct_call(path);
                 } else {
                     self.walk_expr(&call.callee);
                 }
@@ -398,7 +400,10 @@ impl SourceChecker<'_> {
             ExprKind::Paren(inner) => self.walk_expr(inner),
             ExprKind::Path(path) => {
                 self.check_value_path(path);
-                if self.is_foreign_function(path) {
+                if self
+                    .global_value(path)
+                    .is_some_and(|value| value.foreign_symbol.is_some())
+                {
                     self.diagnostics.push(Diagnostic::new(
                         DiagnosticCode::Type(TypeCode::Mismatch),
                         "an external C function requires a direct call inside an `unsafe` block",
@@ -663,15 +668,37 @@ impl SourceChecker<'_> {
         );
     }
 
-    fn is_foreign_function(&self, path: &ast::PathExpr) -> bool {
+    fn global_value(&self, path: &ast::PathExpr) -> Option<&ValueDef> {
         let [segment] = path.segments.as_slice() else {
-            return false;
+            return None;
         };
-        !self.scope_contains(&segment.name)
-            && self
-                .definitions
-                .value(&segment.name)
-                .is_some_and(|value| value.foreign_symbol.is_some())
+        if self.scope_contains(&segment.name) {
+            return None;
+        }
+        self.definitions.value(&segment.name)
+    }
+
+    fn check_direct_call(&mut self, path: &ast::PathExpr) {
+        let Some(value) = self.global_value(path) else {
+            return;
+        };
+        let intrinsic = value
+            .intrinsic
+            .and_then(|id| self.definitions.intrinsic(id));
+        let message = if value.foreign_symbol.is_some() && !self.unsafe_allowed {
+            "calling an external C function requires an `unsafe` block"
+        } else if !self.in_foreign_model
+            && intrinsic.is_some_and(|def| def.intrinsic_kind == IntrinsicKind::ModelUnknown)
+        {
+            "model_unknown is only available in the model of an extern function"
+        } else {
+            return;
+        };
+        self.diagnostics.push(Diagnostic::new(
+            DiagnosticCode::Type(TypeCode::Mismatch),
+            message,
+            path.span,
+        ));
     }
 
     fn check_value_path(&mut self, path: &ast::PathExpr) {

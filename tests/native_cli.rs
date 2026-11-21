@@ -25,6 +25,47 @@ fn success(output: Output) -> Vec<u8> {
 }
 
 #[test]
+fn llvm_output_checks_c_shims_without_a_c_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.lang"), "fn main() -> void {}").unwrap();
+    fs::write(dir.path().join("shim"), "#error invalid shim\n").unwrap();
+    let result = build(
+        dir.path(),
+        &["main.lang", "--emit-llvm", "--c-shim", "shim"],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("error: invalid shim"));
+    assert!(!dir.path().join("main.ll").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_shim_resolves_headers_relative_to_its_input_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("common");
+    fs::create_dir(&common).unwrap();
+    fs::write(common.join("config.h"), "#define VALUE 23\n").unwrap();
+    fs::write(
+        common.join("binding.c"),
+        "#include \"config.h\"\nint32_t configured(void) { return VALUE; }\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(common.join("binding.c"), dir.path().join("shim.c")).unwrap();
+    fs::write(dir.path().join("config.h"), "#define VALUE 17\n").unwrap();
+    fs::write(
+        dir.path().join("main.lang"),
+        r#"extern "C" fn configured() -> i32 model { model_unknown() }
+           fn main() -> void { print_i64(unsafe { configured() } as i64); }"#,
+    )
+    .unwrap();
+    success(build(dir.path(), &["main.lang", "--c-shim", "shim.c"]));
+    assert_eq!(
+        success(Command::new(dir.path().join("main")).output().unwrap()),
+        b"17"
+    );
+}
+
+#[test]
 fn debug_locations_do_not_cross_from_scalar_code_to_a_cell_function() {
     let dir = tempfile::tempdir().unwrap();
     let source =

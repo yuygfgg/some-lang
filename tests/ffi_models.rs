@@ -131,7 +131,9 @@ fn main() -> void { print_i64(1); unsafe { print_status(); } }"#;
 fn foreign_handles_are_thread_bound_through_captures_results_and_borrows() {
     let binding = r#"extern "C" type Db;
 extern "C" fn acquire() -> Db model { model_unknown() }
+extern "C" fn index() -> usize model { model_unknown() }
 struct Conn { db: Db; }
+struct Handles { items: Array<Db>; }
 fn id<T>(value: T) -> T { move value }
 "#;
     for main in [
@@ -139,6 +141,13 @@ fn id<T>(value: T) -> T { move value }
         "let db = unsafe { acquire() }; let t = spawn(|| with (db = &db) { ffi_is_null(*db) }); join(move t);",
         "let conn = id(Conn { db: unsafe { acquire() } }); let t = spawn(|| with (conn = move conn) { ffi_is_null(conn.db) }); join(move t);",
         "let db = unsafe { acquire() }; let vals = [db]; let t = spawn(|| with (vals = move vals) { ffi_is_null(vals[0]) }); join(move t);",
+        "let vals: Array<Db> = [unsafe { acquire() }]; let db = vals[unsafe { index() }]; let t = spawn(|| with (db = db) { ffi_is_null(db) }); join(move t);",
+        "let vals: Array<Db> = [unsafe { acquire() }]; let view = &vals[..]; let db = view[unsafe { index() }]; let t = spawn(|| with (db = db) { ffi_is_null(db) }); join(move t);",
+        "let vals = Handles { items: [unsafe { acquire() }] }; let db = vals.items[unsafe { index() }]; let t = spawn(|| with (db = db) { ffi_is_null(db) }); join(move t);",
+        "let vals = [Option::None, Option::Some(unsafe { acquire() })]; let view = &vals[1..]; let item = view[0]; let t = spawn(|| with (v = move item) { drop v; }); join(move t);",
+        "let vals: Array<Db> = [unsafe { acquire() }]; let group = shared(move vals); let alias = retain(&group); let t = spawn(|| with (alias = move alias) { release(move alias); }); join(move t);",
+        "let db = unsafe { acquire() }; let f = || with (db = db) { ffi_is_null(db) }; let group = shared(move f); let alias = retain(&group); let t = spawn(|| with (alias = move alias) { release(move alias); }); join(move t);",
+        "let @db: Option<Db> = Option::None; let t = spawn(|| with (dst = &mut db) { *dst = Option::Some(unsafe { acquire() }); }); join(move t);",
         "let db = unsafe { acquire() }; let handle = shared(db); let t = spawn(|| with (handle = move handle) { release(move handle); }); join(move t);",
         "let work = || { unsafe { acquire() } }; let t = spawn(move work); let db = join(move t);",
     ] {
@@ -150,6 +159,10 @@ fn id<T>(value: T) -> T { move value }
     for main in [
         "let db = unsafe { acquire() }; let t = spawn(|| 1); join(move t); ffi_is_null(db);",
         "let t = spawn(|| { let db = unsafe { acquire() }; ffi_is_null(db) }); join(move t);",
+        "let vals: Array<Db> = [unsafe { acquire() }]; let flag = ffi_is_null(vals[unsafe { index() }]); let t = spawn(|| with (f = flag) { f }); join(move t);",
+        "let @n = 0; let t = spawn(|| with (dst = &mut n) { let db = unsafe { acquire() }; *dst = if (ffi_is_null(db)) { 0 } else { 1 }; }); join(move t);",
+        "let vals: Array<i64> = [0]; let t = spawn(|| with (view = &vals[..]) { view[unsafe { index() }] }); join(move t);",
+        "let vals = [Option::Some(unsafe { acquire() }), Option::None]; let view = &vals[1..]; let item = view[0]; let t = spawn(|| with (v = move item) { drop v; }); join(move t);",
     ] {
         let source = format!("{binding} fn main() -> void {{ {main} }}");
         let program = compile_source("ffi_threads_local.lang", &source).unwrap();

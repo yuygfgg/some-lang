@@ -1150,7 +1150,7 @@ fn apply_intrinsic(
                 }
             } else {
                 copy_holder_facts(may, array, result);
-                copy_family_implementations(shape, may, array, result);
+                copy_family_value_facts(shape, may, array, result);
                 copy_family_env_fields(shape, may, must, array, result);
             }
             finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
@@ -1727,6 +1727,21 @@ fn finish_reference_argument(
     }
 }
 
+fn receiver_requires_current_thread(
+    shape: &ContextShape,
+    may: &MaySet,
+    must: &MustSet,
+    slot: SlotId,
+) -> bool {
+    if !may.iter().any(MayFact::requires_current_thread) {
+        return false;
+    }
+    let base = BaseState::reachable(may.clone(), must.clone());
+    super::boundary::receiver_component(&base, shape, slot)
+        .may()
+        .is_some_and(|facts| facts.iter().any(MayFact::requires_current_thread))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shared_operation(
     shape: &ContextShape,
@@ -1756,6 +1771,14 @@ fn shared_operation(
                     })
                 {
                     return false;
+                }
+                // A retained handle shares the entire package, including any
+                // closures and borrowed values reachable through its payload.
+                if receiver_requires_current_thread(shape, may, must, source) {
+                    may.insert(MayFact::depends(
+                        result,
+                        super::facts::DependencyTarget::CurrentThread,
+                    ));
                 }
                 transfer_subtree_holder_facts(shape, may, source, result);
                 transfer_holder_facts(may, source, result);
@@ -1828,15 +1851,8 @@ fn shared_operation(
                     return false;
                 };
                 // Other retained handles can already belong to another thread.
-                if may.iter().any(MayFact::requires_current_thread) {
-                    let base = BaseState::reachable(may.clone(), must.clone());
-                    let component = super::boundary::receiver_component(&base, shape, *payload);
-                    if component
-                        .may()
-                        .is_some_and(|facts| facts.iter().any(MayFact::requires_current_thread))
-                    {
-                        return false;
-                    }
+                if receiver_requires_current_thread(shape, may, must, *payload) {
+                    return false;
                 }
                 let admitted = loans_held_by(may, slot);
                 let members: BTreeSet<_> = subtree_slots(shape, *payload).into_iter().collect();
@@ -3697,9 +3713,7 @@ fn apply_recombine_rows(
     true
 }
 
-/// Duplicate the possible package of `source` onto `destination` without
-/// consuming the source. Used for the conservative removed-element result.
-/// Rehome loan holders carried inside a whole aggregate subtree.
+/// Rehome loans and dependencies carried inside a whole aggregate subtree.
 ///
 /// A coarse `boxed`/`unbox` move transfers the whole slot package, but a
 /// reference field inside the payload may itself hold a loan. Move those
@@ -3715,28 +3729,25 @@ fn transfer_subtree_holder_facts(
     if source == destination {
         return;
     }
-    let members: BTreeSet<SlotId> = std::iter::once(source)
-        .chain(shape.field_descendants(source))
-        .collect();
     let facts: Vec<MayFact> = may.iter().copied().collect();
     for fact in facts {
-        let MayFact::HeldBy(loan, holder) = fact else {
+        let holder = match fact {
+            MayFact::HeldBy(_, holder) | MayFact::Depends(holder, _) => holder,
+            _ => continue,
+        };
+        let Some(steps) = shape.relative_field_steps(source, holder) else {
             continue;
         };
-        if !members.contains(&holder) {
-            continue;
-        }
-        let target = if holder == source {
-            destination
-        } else {
-            shape
-                .field_path(holder)
-                .filter(|path| path.base == source)
-                .and_then(|path| shape.field_slot(destination, &path.steps))
-                .unwrap_or(destination)
+        let target = shape
+            .field_slot_relative(destination, &steps)
+            .unwrap_or(destination);
+        let mapped = match fact {
+            MayFact::Depends(_, dependency) => MayFact::depends(target, dependency),
+            MayFact::HeldBy(loan, _) => MayFact::held_by(loan, target),
+            _ => unreachable!(),
         };
         may.remove(&fact);
-        may.insert(MayFact::held_by(loan, target));
+        may.insert(mapped);
     }
 }
 
@@ -3773,11 +3784,11 @@ fn copy_holder_facts(may: &mut MaySet, source: SlotId, destination: SlotId) {
     }
 }
 
-/// Join every alternative implementation below an aggregate family root onto
+/// Join possible dependencies and implementations below a family root onto
 /// one selected slot. Constant-index selections resolve to a prepared child and
 /// therefore expose only that child's alternatives; a dynamic index keeps the
 /// family root and conservatively exposes the union of its members.
-fn copy_family_implementations(
+fn copy_family_value_facts(
     shape: &ContextShape,
     may: &mut MaySet,
     root: SlotId,
@@ -3786,18 +3797,19 @@ fn copy_family_implementations(
     let family: BTreeSet<SlotId> = std::iter::once(root)
         .chain(shape.field_descendants(root))
         .collect();
-    let implementations: BTreeSet<ImplementationId> = may
+    let selected: Vec<_> = may
         .iter()
         .filter_map(|fact| match fact {
             MayFact::Implementation(slot, implementation) if family.contains(slot) => {
-                Some(*implementation)
+                Some(MayFact::implementation(destination, *implementation))
+            }
+            MayFact::Depends(slot, dependency) if family.contains(slot) => {
+                Some(MayFact::depends(destination, *dependency))
             }
             _ => None,
         })
         .collect();
-    for implementation in implementations {
-        may.insert(MayFact::implementation(destination, implementation));
-    }
+    may.extend(selected);
 }
 
 /// Copy the environment fields of every possible family member onto a selected
@@ -6043,13 +6055,17 @@ fn copy(
         must.insert(MustFact::can_write(destination));
     }
     transfer_env_fields(shape, source, destination, may, must, false);
-    if shape
-        .element_place(source_place)
-        .is_some_and(|element| element.index.is_none())
-        && !shape.is_field_slot(source)
-    {
-        copy_family_implementations(shape, may, source, destination);
-        copy_family_env_fields(shape, may, must, source, destination);
+    if let Some(element) = shape.element_place(source_place).filter(|_| source == conflict_base) {
+        let offset = indexed_place_view_offset(shape, body, may, must, source_place);
+        let selected = match (element.index, offset) {
+            (Some(index), Some(ViewOffset::Known(offset))) => index
+                .checked_add(offset)
+                .and_then(|absolute| shape.element_child(source, absolute)),
+            _ => None,
+        };
+        let member = selected.unwrap_or(source);
+        copy_family_value_facts(shape, may, member, destination);
+        copy_family_env_fields(shape, may, must, member, destination);
     }
     if source_is_field {
         inherit_parent_loan(shape, may, source, destination);
@@ -8106,7 +8122,7 @@ fn move_element(
     // the aggregate representation. It does not transfer ownership of the base
     // slot itself.
     copy_holder_facts(may, source, destination);
-    copy_family_implementations(shape, may, source, destination);
+    copy_family_value_facts(shape, may, source, destination);
     copy_family_env_fields(shape, may, must, source, destination);
 
     if destination_child {
@@ -8679,7 +8695,7 @@ fn construct_aggregate_fields(
                     copy_holder_facts(may, source, destination);
                     transfer_env_fields(shape, source, destination, may, must, false);
                 } else if shape.env_fields().contains_key(&destination) {
-                    copy_family_implementations(shape, may, source, destination);
+                    copy_family_value_facts(shape, may, source, destination);
                 }
                 transfer_holder_facts(may, source, child);
                 transfer_aggregate_domain_facts(shape, must, source, child);
@@ -10406,6 +10422,23 @@ pub(super) fn place_slot(
         }
     }
     if let Some(field) = shape.capture_field_slot(place) {
+        // Preparation resolves structural fields inside a capture. A further
+        // dereference needs the target of the captured loan at this point.
+        if let [Projection::Dereference, Projection::TupleField(_), tail @ ..] =
+            place_data.projections.as_slice()
+        {
+            if tail.contains(&Projection::Dereference) {
+                // The family operations select the element relative to the
+                // view, including its offset when the view is a subslice.
+                if let Some((Projection::Index(_) | Projection::IndexCursor(_), prefix)) =
+                    place_data.projections.split_last()
+                {
+                    let family = crate::mir::Place::new(place_data.base, prefix.to_vec());
+                    return resolve_place_path(shape, may, must, &family);
+                }
+                return resolve_place_path(shape, may, must, place_data);
+            }
+        }
         return Some((field, None));
     }
     let base = shape.slot_for_place(place, place_data)?;
