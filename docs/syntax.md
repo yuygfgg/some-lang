@@ -21,8 +21,8 @@ and non-nesting `/* ... */` for block comments.
 Reserved words:
 
 ```text
-as break continue drop else enum export false fn for gen if import in let match move mut
-return struct true vacant while with yield
+as break continue drop else enum export extern false fn for gen if import in let match move mut
+return struct true unsafe vacant while with yield
 ```
 
 Primitive type names are also reserved:
@@ -48,7 +48,7 @@ Double-quoted strings contain UTF-8 bytes and support `\n`, `\r`, `\t`, `\0`,
 strings in the PoC. A string literal produces `&[u8]` backed by immutable
 program-lifetime storage. Owned UTF-8 text uses the prelude type `String`.
 
-A file contains module imports and `struct`, `enum`, `fn`, `gen`, and `drop` declarations.
+A file contains module imports and `struct`, `enum`, `fn`, `gen`, `drop`, and `extern` declarations.
 Declaration order does not matter. Use `export` to expose a declaration or
 forward an import. Each file has access to the fixed prelude. Executable
 statements belong inside a body. Execution starts at `fn main() -> void` in
@@ -388,6 +388,36 @@ are covariant, and `never` is bottom. A function returning `never` can satisfy a
 expected callable with any result type, and a function accepting an ordinary
 value can satisfy an expected callable with a `never` parameter. The reverse
 directions are rejected.
+
+### C bindings
+
+`extern "C" type Name;` declares a nominal opaque handle. A direct call to an
+imported C function must occur inside an `unsafe` block. A declaration has the
+form `extern "C" fn name(parameters) -> ResultType model { ... }`. The C
+symbol has the spelling of the source function name before module resolution.
+An imported function has one declaration in the program. The compiler generates
+a C prototype for the shim with the following parameter and result types.
+
+| some-lang type | C type |
+| --- | --- |
+| `i8` through `i64`, `u8` through `u64` | Corresponding `intN_t` or `uintN_t` |
+| `usize`, `bool`, `f32`, `f64` | `size_t`, `_Bool`, `float`, `double` respectively |
+| Opaque handle | `void *` |
+| `void` result | `void` |
+| `&[u8]` parameter | `const uint8_t *` and `size_t` length |
+| `&mut [u8]` parameter | `uint8_t *` and `size_t` length |
+| `fn(A, B) -> R` parameter | `R (*)(void *, A, B)` and `void *` context |
+
+The shim receives each parameter in declaration order. A callback accepts
+scalars and handles. It returns a scalar, handle or `void`. Pass the supplied
+context as the callback's first argument. The binding model specifies how
+often the shim can call the callback.
+
+The adapter copies the contents of each byte slice to a contiguous buffer.
+It copies the entire mutable buffer back on normal return. The shim must
+respect the supplied length even for an empty slice. Both the buffer and
+callback context expire when the call returns. To keep bytes after return,
+the shim must make its own copy. See the [model rules](semantics.md#44-summaries-as-interfaces).
 
 ## 6. Structs, Enums, and Patterns
 

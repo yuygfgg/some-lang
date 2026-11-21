@@ -28,6 +28,7 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
         scopes: Vec::new(),
         capture_boundary: 0,
         depth: 0,
+        unsafe_allowed: false,
     };
     for item in &file.items {
         match &item.kind {
@@ -68,6 +69,7 @@ struct SourceChecker<'a> {
     scopes: Vec<BTreeMap<String, BindingInfo>>,
     capture_boundary: usize,
     depth: usize,
+    unsafe_allowed: bool,
 }
 
 impl SourceChecker<'_> {
@@ -262,6 +264,12 @@ impl SourceChecker<'_> {
                 Some(Shape::Plain)
             }
             ExprKind::Block(block) => self.walk_block(block),
+            ExprKind::UnsafeBlock(block) => {
+                let previous = std::mem::replace(&mut self.unsafe_allowed, true);
+                let shape = self.walk_block(block);
+                self.unsafe_allowed = previous;
+                shape
+            }
             ExprKind::If(if_expr) => self.walk_if(if_expr),
             ExprKind::Match(match_expr) => {
                 self.walk_expr(&match_expr.operand);
@@ -333,13 +341,22 @@ impl SourceChecker<'_> {
                 // established call diagnostics.
                 let callee = strip_parens(&call.callee);
                 let direct_path = match &callee.kind {
-                    ExprKind::Path(_) => true,
-                    ExprKind::Generic(generic) => {
-                        matches!(strip_parens(&generic.base).kind, ExprKind::Path(_))
-                    }
-                    _ => false,
+                    ExprKind::Path(path) => Some(path),
+                    ExprKind::Generic(generic) => match &strip_parens(&generic.base).kind {
+                        ExprKind::Path(path) => Some(path),
+                        _ => None,
+                    },
+                    _ => None,
                 };
-                if !direct_path {
+                if let Some(path) = direct_path {
+                    if self.is_foreign_function(path) && !self.unsafe_allowed {
+                        self.diagnostics.push(Diagnostic::new(
+                            DiagnosticCode::Type(TypeCode::Mismatch),
+                            "calling an external C function requires an `unsafe` block",
+                            path.span,
+                        ));
+                    }
+                } else {
                     self.walk_expr(&call.callee);
                 }
                 for argument in &call.args {
@@ -381,6 +398,13 @@ impl SourceChecker<'_> {
             ExprKind::Paren(inner) => self.walk_expr(inner),
             ExprKind::Path(path) => {
                 self.check_value_path(path);
+                if self.is_foreign_function(path) {
+                    self.diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::Type(TypeCode::Mismatch),
+                        "an external C function requires a direct call inside an `unsafe` block",
+                        path.span,
+                    ).with_note("use a some-lang wrapper to expose a checked callable"));
+                }
                 match path.segments.as_slice() {
                     [segment] => self.lookup(&segment.name),
                     _ => Some(Shape::Plain),
@@ -639,6 +663,17 @@ impl SourceChecker<'_> {
         );
     }
 
+    fn is_foreign_function(&self, path: &ast::PathExpr) -> bool {
+        let [segment] = path.segments.as_slice() else {
+            return false;
+        };
+        !self.scope_contains(&segment.name)
+            && self
+                .definitions
+                .value(&segment.name)
+                .is_some_and(|value| value.foreign_symbol.is_some())
+    }
+
     fn check_value_path(&mut self, path: &ast::PathExpr) {
         let Some(first) = path.segments.first() else {
             return;
@@ -694,7 +729,15 @@ impl SourceChecker<'_> {
         let Some(first) = path.segments.first() else {
             return;
         };
-        if self.definitions.type_def_id(&first.name).is_none() {
+        if let Some(definition) = self.definitions.type_by_name(&first.name) {
+            if matches!(definition.kind, crate::types::TypeDefKind::ForeignHandle) {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::Type(TypeCode::Mismatch),
+                    "an opaque C handle cannot be constructed as a record",
+                    span,
+                ));
+            }
+        } else {
             self.diagnostics.push(
                 Diagnostic::new(
                     DiagnosticCode::Type(TypeCode::UnknownName),
@@ -703,7 +746,6 @@ impl SourceChecker<'_> {
                 )
                 .with_note("record construction requires a declared struct or enum type"),
             );
-            let _ = span;
         }
     }
 

@@ -13,7 +13,7 @@ use crate::mir::{BodyKind, TypedBody};
 use crate::types::TypeInterner;
 use llvm::{Abi::*, Ir, Value};
 use llvm_sys::prelude::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -39,6 +39,7 @@ struct Module<'a> {
     pending: VecDeque<PendingFunction>,
     hooks: BTreeMap<Value, Value>,
     frame_cleanups: BTreeMap<BodyId, Value>,
+    foreign: BTreeSet<BodyId>,
     scalars: BTreeMap<BodyId, Option<Value>>,
 }
 
@@ -48,8 +49,9 @@ pub(super) fn emit(
     debug: &mut DebugInfo,
 ) -> Result<()> {
     let program = &checked.program;
+    let foreign: BTreeSet<_> = program.foreign_functions().map(|(id, _, _)| id).collect();
     let mut replacements = BTreeMap::new();
-    for body in &program.bodies {
+    for body in program.bodies.iter().filter(|b| !foreign.contains(&b.id)) {
         if let Some(lowered) = products::replace(program, body)? {
             replacements.insert(body.id, lowered);
         }
@@ -59,7 +61,7 @@ pub(super) fn emit(
         .iter()
         .map(|b| (b.id, replacements.get(&b.id).unwrap_or(b)))
         .collect();
-    let scalars = scalar::candidates(checked, &bodies);
+    let scalars = scalar::candidates(checked, &bodies, &foreign);
     let mut module = Module {
         checked,
         debug,
@@ -70,6 +72,7 @@ pub(super) fn emit(
         pending: VecDeque::new(),
         hooks: BTreeMap::new(),
         frame_cleanups: BTreeMap::new(),
+        foreign,
         scalars,
     };
     let main = program.entry_main().ok_or("missing main")?;
@@ -104,7 +107,9 @@ pub(super) fn emit(
         module.ir.invoke(scalar_entry, &[]);
     } else {
         let out = module.ir.cell_slot();
-        module.ir.invoke(entry, &[out, module.ir.null(), module.ir.null()]);
+        module
+            .ir
+            .invoke(entry, &[out, module.ir.null(), module.ir.null()]);
         module.ir.call("rt_drop", Void, &[out]);
     }
     module.ir.ret(Some(module.ir.i32(0)));
@@ -193,6 +198,9 @@ impl Module<'_> {
         Ok(f)
     }
     fn instance(&mut self, body: BodyId, bindings: Vec<(GenericParamId, TypeId)>) -> Result<Value> {
+        if self.foreign.contains(&body) {
+            return self.ir.defined_function(&super::ffi::adapter_name(body));
+        }
         // Payload cells carry their own destruction and copy behavior. Passing
         // Box<Box<T>> to a rigid parameter needs the same code as passing Box<T>.
         // All callables use the same cell-array ABI. Their stored code pointer

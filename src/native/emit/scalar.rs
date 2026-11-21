@@ -9,7 +9,7 @@ use crate::ids::{BodyId, ConstantId, LocalId, TypeId};
 use crate::mir::*;
 use crate::types::{FloatType, IntType, IntTypeExt, TypeKind};
 use llvm_sys::core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scalar {
@@ -97,13 +97,15 @@ pub(super) fn numeric(kind: &TypeKind) -> Result<usize> {
 pub(super) fn candidates(
     checked: &CheckedProgram,
     bodies: &BTreeMap<BodyId, &TypedBody>,
+    foreign: &BTreeSet<BodyId>,
 ) -> BTreeMap<BodyId, Option<Value>> {
     let p = &checked.program;
     let mut result = BTreeMap::new();
     let mut callers: BTreeMap<BodyId, Vec<BodyId>> = BTreeMap::new();
     let mut excluded = Vec::new();
     for b in bodies.values().copied() {
-        let eligible = b.kind == BodyKind::Function
+        let eligible = !foreign.contains(&b.id)
+            && b.kind == BodyKind::Function
             && p.signatures
                 .get(b.signature)
                 .is_some_and(|sig| sig.generic_params.is_empty())

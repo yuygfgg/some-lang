@@ -54,7 +54,7 @@ pub struct GenericParam {
 pub struct StructDef {
     pub name: String,
     pub name_span: Span,
-    /// An opaque type declaration in the compiler-provided interface.
+    /// An opaque prelude type or a source-declared C handle.
     pub opaque: bool,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDef>,
@@ -105,6 +105,8 @@ pub struct Parameter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
     pub name: String,
+    /// The C symbol before module binding qualifies the source name.
+    pub foreign_symbol: Option<String>,
     pub name_span: Span,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Parameter>,
@@ -248,6 +250,7 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     Record(RecordExpr),
     Block(Block),
+    UnsafeBlock(Block),
     If(Box<IfExpr>),
     Match(Box<MatchExpr>),
     While(Box<WhileExpr>),

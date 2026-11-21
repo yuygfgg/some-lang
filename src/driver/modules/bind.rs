@@ -321,7 +321,7 @@ impl<'a> Binder<'a> {
                     self.expr(part);
                 }
             }
-            ExprKind::Block(block) => self.block(block),
+            ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => self.block(block),
             ExprKind::If(expr) => self.if_expr(expr),
             ExprKind::Match(expr) => {
                 self.expr(&mut expr.operand);

@@ -2854,7 +2854,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ast::ExprKind::Tuple(elements) => self.lower_tuple(elements, expression.span, expected),
             ast::ExprKind::Array(elements) => self.lower_array(elements, expression.span, expected),
             ast::ExprKind::Record(record) => self.lower_record(record, expected),
-            ast::ExprKind::Block(block) => self.lower_block_value(block, expected),
+            ast::ExprKind::Block(block) | ast::ExprKind::UnsafeBlock(block) => {
+                self.lower_block_value(block, expected)
+            }
             ast::ExprKind::If(if_expr) => self.lower_if(if_expr, expected),
             ast::ExprKind::Match(match_expr) => self.lower_match(match_expr, expected),
             ast::ExprKind::While(while_expr) => {
@@ -7944,6 +7946,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     ast::ExprKind::Match(_)
                         | ast::ExprKind::If(_)
                         | ast::ExprKind::Block(_)
+                        | ast::ExprKind::UnsafeBlock(_)
                         | ast::ExprKind::While(_)
                         | ast::ExprKind::For(_)
                 );

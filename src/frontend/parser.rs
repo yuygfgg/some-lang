@@ -327,6 +327,7 @@ impl Parser {
                 self.current().kind,
                 TokenKind::Keyword(
                     Keyword::Struct
+                        | Keyword::Extern
                         | Keyword::Enum
                         | Keyword::Fn
                         | Keyword::Gen
@@ -348,13 +349,14 @@ impl Parser {
     fn parse_item(&mut self) -> Item {
         let start = self.current().span;
         match self.current().kind {
+            TokenKind::Keyword(Keyword::Extern) => self.parse_foreign_item(),
             TokenKind::Keyword(Keyword::Struct) => self.parse_struct(),
             TokenKind::Keyword(Keyword::Enum) => self.parse_enum(),
             TokenKind::Keyword(keyword @ (Keyword::Fn | Keyword::Gen | Keyword::Drop)) => {
-                self.parse_fn(keyword)
+                self.parse_fn(keyword, false)
             }
             _ => {
-                self.unexpected("expected a struct, enum, fn, gen, or drop declaration");
+                self.unexpected("expected a struct, enum, fn, gen, drop, or extern declaration");
                 self.recover_to_item();
                 Item {
                     exported: false,
@@ -518,7 +520,47 @@ impl Parser {
         }
     }
 
-    fn parse_fn(&mut self, keyword: Keyword) -> Item {
+    fn parse_foreign_item(&mut self) -> Item {
+        let start = self.bump().span;
+        if matches!(&self.current().kind, TokenKind::Str(abi) if abi.value == b"C") {
+            self.bump();
+        } else {
+            self.unexpected("expected the C ABI string after `extern`");
+            if matches!(self.current().kind, TokenKind::Str(_)) {
+                self.bump();
+            }
+        }
+        if self.at_keyword(Keyword::Fn) {
+            return self.parse_fn(Keyword::Fn, true);
+        }
+        if matches!(&self.current().kind, TokenKind::Ident(word) if word == "type") {
+            self.bump();
+            let (name, name_span) = self.expect_ident("an opaque handle type name");
+            self.expect(&TokenKind::Semi, "`;` after the opaque handle type name");
+            let span = Span::new(self.file, start.start, self.consumed_end());
+            return Item {
+                kind: ItemKind::Struct(StructDef {
+                    name,
+                    name_span,
+                    opaque: true,
+                    generics: Vec::new(),
+                    fields: Vec::new(),
+                    span,
+                }),
+                span,
+                exported: false,
+            };
+        }
+        self.unexpected("expected `fn` or `type` in an external declaration");
+        self.recover_to_item();
+        Item {
+            kind: ItemKind::Invalid,
+            span: start,
+            exported: false,
+        }
+    }
+
+    fn parse_fn(&mut self, keyword: Keyword, foreign: bool) -> Item {
         let start = self.bump().span;
         let (name, name_span) = match keyword {
             Keyword::Drop => (
@@ -549,6 +591,13 @@ impl Parser {
                 invalid: false,
             }
         } else {
+            if foreign {
+                if matches!(&self.current().kind, TokenKind::Ident(word) if word == "model") {
+                    self.bump();
+                } else {
+                    self.unexpected("an external function requires a `model` block");
+                }
+            }
             self.parse_block()
         };
         let span = Span::new(self.file, start.start, body.span.end);
@@ -564,6 +613,7 @@ impl Parser {
             })
         } else {
             let function = FnDef {
+                foreign_symbol: foreign.then(|| name.clone()),
                 name,
                 name_span,
                 generics,
@@ -1095,7 +1145,7 @@ impl Parser {
         // token already belongs to the next statement.
         let block_like_stmt = self.starts_block_like_stmt();
         let expr = if block_like_stmt {
-            self.parse_block_like_stmt_expr()
+            self.parse_primary()
         } else {
             self.parse_expr()
         };
@@ -1151,61 +1201,12 @@ impl Parser {
         matches!(
             self.current().kind,
             TokenKind::LBrace
+                | TokenKind::Keyword(Keyword::Unsafe)
                 | TokenKind::Keyword(Keyword::If)
                 | TokenKind::Keyword(Keyword::Match)
                 | TokenKind::Keyword(Keyword::While)
                 | TokenKind::Keyword(Keyword::For)
         )
-    }
-
-    fn parse_block_like_stmt_expr(&mut self) -> Expr {
-        let start = self.current().span;
-        match self.current().kind.clone() {
-            TokenKind::LBrace => {
-                let block = self.parse_block();
-                let span = block.span;
-                Expr {
-                    kind: ExprKind::Block(block),
-                    span,
-                }
-            }
-            TokenKind::Keyword(Keyword::If) => {
-                let if_expr = self.parse_if();
-                let span = if_expr.span;
-                Expr {
-                    kind: ExprKind::If(Box::new(if_expr)),
-                    span,
-                }
-            }
-            TokenKind::Keyword(Keyword::Match) => {
-                let match_expr = self.parse_match();
-                let span = match_expr.span;
-                Expr {
-                    kind: ExprKind::Match(Box::new(match_expr)),
-                    span,
-                }
-            }
-            TokenKind::Keyword(Keyword::While) => {
-                let while_expr = self.parse_while();
-                let span = while_expr.span;
-                Expr {
-                    kind: ExprKind::While(Box::new(while_expr)),
-                    span,
-                }
-            }
-            TokenKind::Keyword(Keyword::For) => {
-                let for_expr = self.parse_for();
-                let span = for_expr.span;
-                Expr {
-                    kind: ExprKind::For(Box::new(for_expr)),
-                    span,
-                }
-            }
-            _ => {
-                let _ = start;
-                self.parse_expr()
-            }
-        }
     }
 
     // ------------------------------------------------------------------
@@ -2014,6 +2015,15 @@ impl Parser {
                 }
             }
             TokenKind::LParen => self.parse_tuple_or_paren_expr(start),
+            TokenKind::Keyword(Keyword::Unsafe) => {
+                self.bump();
+                let block = self.parse_block();
+                let span = Span::new(self.file, start.start, block.span.end);
+                Expr {
+                    kind: ExprKind::UnsafeBlock(block),
+                    span,
+                }
+            }
             TokenKind::LBracket => self.parse_array_expr(start),
             TokenKind::LBrace => {
                 let block = self.parse_block();
@@ -2290,6 +2300,7 @@ fn is_block_like(kind: &ExprKind) -> bool {
     matches!(
         kind,
         ExprKind::Block(_)
+            | ExprKind::UnsafeBlock(_)
             | ExprKind::If(_)
             | ExprKind::Match(_)
             | ExprKind::While(_)

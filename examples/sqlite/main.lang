@@ -1,0 +1,11 @@
+import ./sqlite as sqlite;
+
+fn main() -> void {
+    let input: [u8; 5] = [17, 65, 0, 66, 18];
+    let @out: [u8; 5] = [91, 1, 2, 3, 93];
+    let size = sqlite::query_blob("SELECT ?1", &input[1..4], &mut out[1..4]);
+    print_i64(size as i64);
+    print(" ");
+    print(&out[..]);
+    print("\n");
+}

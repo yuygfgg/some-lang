@@ -538,6 +538,8 @@ fn keyword_or_ident(word: &str) -> TokenKind {
     let keyword = match word {
         "as" => Some(Keyword::As),
         "export" => Some(Keyword::Export),
+        "extern" => Some(Keyword::Extern),
+        "unsafe" => Some(Keyword::Unsafe),
         "import" => Some(Keyword::Import),
         "break" => Some(Keyword::Break),
         "continue" => Some(Keyword::Continue),

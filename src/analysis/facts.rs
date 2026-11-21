@@ -33,6 +33,8 @@ pub enum DependencyTarget {
     Loan(LoanRoleId),
     /// A formal input-capability port.
     Input(BoundaryPortId),
+    /// A foreign value is valid only on the thread on which it was obtained.
+    CurrentThread,
 }
 
 impl fmt::Display for DependencyTarget {
@@ -42,6 +44,7 @@ impl fmt::Display for DependencyTarget {
             DependencyTarget::Allocation(role) => write!(f, "Allocation({role})"),
             DependencyTarget::Loan(role) => write!(f, "Loan({role})"),
             DependencyTarget::Input(port) => write!(f, "Input({port})"),
+            DependencyTarget::CurrentThread => f.write_str("CurrentThread"),
         }
     }
 }
@@ -443,6 +446,10 @@ pub enum MayFact {
 }
 
 impl MayFact {
+    pub(super) fn requires_current_thread(&self) -> bool {
+        matches!(self, Self::Depends(_, DependencyTarget::CurrentThread))
+    }
+
     /// Construct a dependency fact.
     pub const fn depends(slot: SlotId, target: DependencyTarget) -> Self {
         Self::Depends(slot, target)

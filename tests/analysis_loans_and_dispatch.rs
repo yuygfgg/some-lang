@@ -187,6 +187,8 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("claim_mut", IntrinsicKind::ClaimMut),
         ("publish", IntrinsicKind::SharedPublish),
         ("release", IntrinsicKind::SharedRelease),
+        ("model_unknown", IntrinsicKind::ModelUnknown),
+        ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ];
     assert_eq!(prelude.intrinsics.len(), expected.len());
     for (name, kind) in expected {

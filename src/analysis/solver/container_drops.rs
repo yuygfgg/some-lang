@@ -31,7 +31,7 @@ impl ProgramSolver<'_> {
                             TypeDefKind::Enum { variants } => {
                                 pending.extend(variants.iter().flat_map(|v| &v.payload))
                             }
-                            TypeDefKind::Builtin(_) => {}
+                            TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {}
                         }
                     }
                 }

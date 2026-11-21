@@ -273,6 +273,8 @@ pub enum UnsupportedFeature {
     GeneratorOption,
     /// Compiler-known intrinsic dispatch.
     Intrinsic,
+    /// Entering a C binding requires the native backend.
+    ForeignCall,
     /// An unsupported call argument convention.
     CallArgument,
     /// An unsupported projection or aggregate.
@@ -299,6 +301,7 @@ impl UnsupportedFeature {
                 "generator resume needs prelude Option variant metadata"
             }
             UnsupportedFeature::Intrinsic => "intrinsic dispatch is not implemented",
+            UnsupportedFeature::ForeignCall => "a C function was called; use the native backend",
             UnsupportedFeature::CallArgument => "this call argument convention is not implemented",
             UnsupportedFeature::Projection => "this projection is not implemented",
             UnsupportedFeature::Constant => "this constant form is not implemented",

@@ -171,6 +171,7 @@ pub fn finalize_program(
 ) -> FinalizeOutput {
     let DraftProgram {
         bodies,
+        body_of,
         saved_assignments,
         signatures,
         mut constants,
@@ -186,6 +187,11 @@ pub fn finalize_program(
     let mut diagnostics = DiagnosticRecorder::default();
     let mut recovery = RecoveryReport::default();
     let mut typed_bodies = Vec::with_capacity(bodies.len());
+    let foreign_bodies: BTreeSet<_> = definitions
+        .values()
+        .filter(|f| f.foreign_symbol.is_some())
+        .filter_map(|f| body_of.get(&f.def_id).copied())
+        .collect();
 
     for body in bodies {
         let id = body.id;
@@ -197,6 +203,13 @@ pub fn finalize_program(
             &mut constants,
             &mut diagnostics,
             &mut recovery,
+        );
+        check_ffi_intrinsics(
+            &finalized,
+            foreign_bodies.contains(&id),
+            definitions,
+            types,
+            &mut diagnostics,
         );
         typed_bodies.push(finalized);
     }
@@ -241,6 +254,55 @@ pub fn finalize_program(
         diagnostic_origins,
         recovery,
         verification,
+    }
+}
+
+fn check_ffi_intrinsics(
+    body: &TypedBody,
+    model: bool,
+    definitions: &Definitions,
+    types: &TypeInterner,
+    diagnostics: &mut DiagnosticRecorder,
+) {
+    use crate::mir::CallTarget;
+    use crate::types::ffi::ForeignValue;
+    use crate::types::prelude::IntrinsicKind;
+    for (_, block) in body.iter_blocks() {
+        let TerminatorKind::Call {
+            target: CallTarget::Intrinsic(id),
+            type_arguments,
+            ..
+        } = &block.terminator.kind
+        else {
+            continue;
+        };
+        let kind = definitions.intrinsic(*id).map(|def| def.intrinsic_kind);
+        if !matches!(
+            kind,
+            Some(IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull)
+        ) {
+            continue;
+        }
+        let ty = type_arguments
+            .first()
+            .and_then(|ty| ForeignValue::from_type(*ty, types, definitions));
+        let message = match kind {
+            Some(IntrinsicKind::ModelUnknown) if !model => {
+                "model_unknown is only available in the model of an extern function"
+            }
+            Some(IntrinsicKind::ModelUnknown) if ty.is_none() => {
+                "model_unknown requires a scalar or an opaque C handle"
+            }
+            Some(IntrinsicKind::FfiIsNull) if ty != Some(ForeignValue::Handle) => {
+                "ffi_is_null requires an opaque C handle"
+            }
+            _ => continue,
+        };
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::Type(TypeCode::Mismatch),
+            message,
+            block.terminator.source.primary,
+        ));
     }
 }
 

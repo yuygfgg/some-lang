@@ -69,6 +69,8 @@ pub struct StringLiteral {
 /// Reserved words. Primitive type names are tracked separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Keyword {
+    Extern,
+    Unsafe,
     Export,
     Import,
     As,
@@ -99,6 +101,8 @@ pub enum Keyword {
 impl Keyword {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Keyword::Extern => "extern",
+            Keyword::Unsafe => "unsafe",
             Keyword::As => "as",
             Keyword::Export => "export",
             Keyword::Import => "import",

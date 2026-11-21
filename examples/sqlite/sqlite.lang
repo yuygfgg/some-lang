@@ -1,0 +1,39 @@
+extern "C" type Db;
+extern "C" type Stmt;
+
+extern "C" fn dbshim_open() -> Db model { model_unknown::<Db>() }
+extern "C" fn dbshim_close(db: Db) -> void model {}
+extern "C" fn dbshim_prepare(db: Db, sql: &[u8]) -> Stmt model { model_unknown::<Stmt>() }
+extern "C" fn dbshim_finalize(stmt: Stmt) -> void model {}
+extern "C" fn dbshim_bind(stmt: Stmt, bytes: &[u8]) -> i32 model { model_unknown::<i32>() }
+extern "C" fn dbshim_step_row(stmt: Stmt) -> bool model { model_unknown::<bool>() }
+extern "C" fn dbshim_read(stmt: Stmt, dst: &mut [u8]) -> i32 model {
+    let @i: usize = 0;
+    while (i < len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+        i += 1;
+    }
+    model_unknown::<i32>()
+}
+
+struct Connection { raw: Db; }
+struct Statement { raw: Stmt; }
+
+drop(db: &mut Connection) { unsafe { dbshim_close((*db).raw); } }
+drop(stmt: &mut Statement) { unsafe { dbshim_finalize((*stmt).raw); } }
+
+// Execute a one-parameter query on a private in-memory database.
+// Return the byte count of the first column, or -1 on error.
+export fn query_blob(sql: &[u8], input: &[u8], dst: &mut [u8]) -> i32 {
+    let raw = unsafe { dbshim_open() };
+    if (ffi_is_null(raw)) { return -1; }
+    let db = Connection { raw: raw };
+
+    let prepared = unsafe { dbshim_prepare(db.raw, sql) };
+    if (ffi_is_null(prepared)) { return -1; }
+    let stmt = Statement { raw: prepared };
+    if (unsafe { dbshim_bind(stmt.raw, input) } != 0) { return -1; }
+    if (!unsafe { dbshim_step_row(stmt.raw) }) { return -1; }
+    unsafe { dbshim_read(stmt.raw, dst) }
+}

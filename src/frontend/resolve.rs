@@ -880,7 +880,9 @@ impl ScopeStack {
                 }
                 Ok(())
             }
-            ast::ExprKind::Block(block) => self.resolve_block_expr(block),
+            ast::ExprKind::Block(block) | ast::ExprKind::UnsafeBlock(block) => {
+                self.resolve_block_expr(block)
+            }
             ast::ExprKind::If(if_expr) => {
                 self.resolve_expr(&if_expr.condition)?;
                 self.resolve_block_expr(&if_expr.then_branch)?;

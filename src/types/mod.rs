@@ -1,6 +1,7 @@
 //! Type representation and deterministic interning.
 
 pub mod definitions;
+pub mod ffi;
 pub mod infer;
 pub mod interner;
 #[path = "../prelude/mod.rs"]

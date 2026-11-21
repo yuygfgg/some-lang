@@ -100,6 +100,7 @@ pub struct VariantDef {
 /// The declaration shape of a nominal type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeDefKind {
+    ForeignHandle,
     Struct { fields: Vec<FieldDef> },
     Enum { variants: Vec<VariantDef> },
     Builtin(BuiltinType),
@@ -198,6 +199,8 @@ pub struct ParamDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueDef {
     pub name: SymbolId,
+    /// Original unmangled symbol of a trusted C wrapper.
+    pub foreign_symbol: Option<String>,
     pub def_id: DefId,
     pub generics: Vec<GenericParam>,
     pub params: Vec<ParamDef>,
@@ -796,6 +799,7 @@ impl Definitions {
                 .collect::<Vec<_>>();
             let value = ValueDef {
                 name,
+                foreign_symbol: None,
                 def_id: intrinsic.def_id,
                 generics,
                 params,
@@ -867,7 +871,11 @@ impl Definitions {
                     let Some(id) = self.alloc_type_id(diagnostics) else {
                         continue;
                     };
-                    let kind = TypeDefKind::Struct { fields: Vec::new() };
+                    let kind = if definition.opaque {
+                        TypeDefKind::ForeignHandle
+                    } else {
+                        TypeDefKind::Struct { fields: Vec::new() }
+                    };
                     let header = TypeDef {
                         id,
                         name,
@@ -878,7 +886,9 @@ impl Definitions {
                     debug_assert_eq!(header.id.index(), self.types.len());
                     self.types.push(header);
                     self.type_names.insert(name, id);
-                    struct_headers.push((id, definition));
+                    if !definition.opaque {
+                        struct_headers.push((id, definition));
+                    }
                 }
                 ast::ItemKind::Enum(definition) => {
                     let Some(name) = self.declare_name(
@@ -933,6 +943,7 @@ impl Definitions {
                         name,
                         ValueDef {
                             name,
+                            foreign_symbol: definition.foreign_symbol.clone(),
                             def_id,
                             generics: generics.clone(),
                             params: Vec::new(),
@@ -973,6 +984,7 @@ impl Definitions {
                         name,
                         ValueDef {
                             name,
+                            foreign_symbol: None,
                             def_id,
                             generics: generics.clone(),
                             params: Vec::new(),
@@ -1086,6 +1098,7 @@ impl Definitions {
         }
 
         // Phase 2b: resolve callable parameters and result/yielded types.
+        let mut foreign_symbols = BTreeMap::new();
         for header in value_headers {
             let scope = self.generic_scope(&header.generics);
             let mut params = Vec::with_capacity(header.params.len());
@@ -1156,6 +1169,34 @@ impl Definitions {
             value.result = result;
             value.yielded = yielded;
             let value = value.clone();
+            if let Some(symbol) = &value.foreign_symbol {
+                if reserved_c_symbol(symbol) {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::Type(TypeCode::Mismatch),
+                        format!("reserved C symbol `{symbol}`"),
+                        value.span,
+                    ));
+                }
+                if let Some(first) = foreign_symbols.insert(symbol.clone(), value.span) {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCode::Type(TypeCode::Mismatch),
+                            format!("duplicate C symbol `{symbol}`"),
+                            value.span,
+                        )
+                        .with_related(first, "previous declaration of this C symbol"),
+                    );
+                }
+                if let Err(message) =
+                    crate::types::ffi::ForeignSignature::from_value(types, self, &value)
+                {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::Type(TypeCode::Mismatch),
+                        message,
+                        value.span,
+                    ));
+                }
+            }
             self.signatures.insert(DeclaredSignature {
                 id: header.signature_id,
                 def_id: header.def_id,
@@ -1214,7 +1255,10 @@ impl Definitions {
             ));
         };
         let nominal = self.type_def(*definition).expect("resolved nominal type");
-        if nominal.span.is_synthetic() || nominal.span.file != span.file {
+        if nominal.span.is_synthetic()
+            || nominal.span.file != span.file
+            || matches!(nominal.kind, TypeDefKind::ForeignHandle)
+        {
             return Err(reject(
                 "a destructor requires a struct or enum declared in this module",
             ));
@@ -1401,6 +1445,53 @@ impl Definitions {
         let signature = alloc_or_report(&mut self.signature_counter, diagnostics)?;
         Some((def, signature))
     }
+}
+
+fn reserved_c_symbol(name: &str) -> bool {
+    // Source identifiers already use the C identifier alphabet. Exclude C11
+    // keywords, implementation-reserved names, and compiler-generated symbols.
+    name.starts_with('_')
+        || ["rt_", "sl_", "prelude_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "main"
+                | "auto"
+                | "break"
+                | "case"
+                | "char"
+                | "const"
+                | "continue"
+                | "default"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "extern"
+                | "float"
+                | "for"
+                | "goto"
+                | "if"
+                | "inline"
+                | "int"
+                | "long"
+                | "register"
+                | "restrict"
+                | "return"
+                | "short"
+                | "signed"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "typedef"
+                | "union"
+                | "unsigned"
+                | "void"
+                | "volatile"
+                | "while"
+        )
 }
 
 struct ValueHeader<'a> {

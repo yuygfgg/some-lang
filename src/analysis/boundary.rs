@@ -406,7 +406,7 @@ fn target_selected(target: DependencyTarget, sets: &Component) -> bool {
         DependencyTarget::Cell(storage) => sets.storage.contains(&storage),
         DependencyTarget::Allocation(allocation) => sets.allocations.contains(&allocation),
         DependencyTarget::Loan(loan) => sets.loans.contains(&loan),
-        DependencyTarget::Input(_) => false,
+        DependencyTarget::Input(_) | DependencyTarget::CurrentThread => false,
     }
 }
 
@@ -453,7 +453,7 @@ fn add_may_roles(fact: &MayFact, sets: &mut Component) {
                 DependencyTarget::Loan(loan) => {
                     sets.loans.insert(*loan);
                 }
-                DependencyTarget::Input(_) => {}
+                DependencyTarget::Input(_) | DependencyTarget::CurrentThread => {}
             }
         }
         MayFact::LiveLoan(loan)
@@ -697,6 +697,7 @@ fn rename_component_with_roles(
         DependencyTarget::Allocation(role) => DependencyTarget::Allocation(rename_allocation(role)),
         DependencyTarget::Loan(role) => DependencyTarget::Loan(role),
         DependencyTarget::Input(port) => DependencyTarget::Input(port),
+        DependencyTarget::CurrentThread => DependencyTarget::CurrentThread,
     };
     let may = component
         .may
@@ -799,7 +800,7 @@ fn may_mentions(
                     DependencyTarget::Cell(role) => storage.contains(role),
                     DependencyTarget::Allocation(role) => allocations.contains(role),
                     DependencyTarget::Loan(role) => loans.contains(role),
-                    DependencyTarget::Input(_) => false,
+                    DependencyTarget::Input(_) | DependencyTarget::CurrentThread => false,
                 }
         }
         MayFact::LiveLoan(loan)
@@ -2406,7 +2407,9 @@ fn field_may_fact(
     let maps_target = |target: DependencyTarget| match target {
         DependencyTarget::Cell(role) => storage.contains_key(&role),
         DependencyTarget::Allocation(role) => allocations.contains_key(&role),
-        DependencyTarget::Loan(_) | DependencyTarget::Input(_) => false,
+        DependencyTarget::Loan(_) | DependencyTarget::Input(_) | DependencyTarget::CurrentThread => {
+            false
+        }
     };
     let mentions = match fact {
         MayFact::Depends(slot, target) => slots.contains_key(slot) || maps_target(*target),

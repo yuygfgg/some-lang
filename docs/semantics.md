@@ -486,6 +486,23 @@ or the conservative interpretation of existing parameter contracts at a trusted
 foreign boundary. Section 8.6 specifies the opaque generator defaults and the
 obligations of foreign implementations.
 
+A source `extern "C" fn` supplies a `model` block. Analysis treats the block as
+the function body, including calls through callback parameters, branches,
+scope exits and drops. A reachable `model_unknown::<T>()` supplies an unknown
+value of the given scalar or foreign handle type. Each evaluation can give a
+different value. For example, a model that calls a callback while a fresh
+unknown Boolean is true represents zero or more calls. A model that calls it
+once promises a single call on that path. A constant success code promises
+that callers can discard the failure branch.
+
+The binding author must cover every behavior of the C implementation that
+the resource checker can observe. The checker verifies the model and its use
+at each call. It trusts the correspondence between the model and the C
+implementation. A synchronous callback runs on the calling thread before
+the foreign call returns. One invocation must return before the shim enters
+the same callback again. The shim must not store the callback or its context
+past the call, unwind through the adapter or use a nonlocal exit across it.
+
 Higher-order and recursive summaries can call summary parameters. Section 9
 defines their control-flow checks.
 

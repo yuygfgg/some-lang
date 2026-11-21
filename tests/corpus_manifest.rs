@@ -1242,7 +1242,7 @@ fn runtime_for(program: CompiledProgram) -> RuntimeProgram {
                     layouts.add_variant(VariantLayout::new(variant.id, variant.payload.clone()));
                 }
             }
-            TypeDefKind::Builtin(_) => {}
+            TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {}
         }
     }
     let prelude = RuntimePrelude {

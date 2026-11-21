@@ -1,6 +1,7 @@
 #ifndef SOME_LANG_RT_H
 #define SOME_LANG_RT_H
 #include <stdint.h>
+#include <stddef.h>
 
 typedef struct rt_cell rt_cell;
 typedef void (*rt_hook)(rt_cell *);
@@ -30,6 +31,9 @@ void rt_ensure(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook)
 int32_t rt_tag(rt_cell *);
 void rt_scalar(rt_cell *, uint64_t bits);
 uint64_t rt_bits(rt_cell *);
+uint8_t *rt_ffi_read_bytes(rt_cell *view, size_t *len);
+void rt_ffi_write_bytes(rt_cell *view, const uint8_t *bytes);
+uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result);
 void rt_bytes(rt_cell *, const unsigned char *, uint64_t len);
 void rt_external_set(rt_cell *, void *, const rt_ops *);
 void *rt_external_get(rt_cell *, const rt_ops *);

@@ -236,6 +236,7 @@ pub struct RuntimeProgram {
     /// Bodies in identity order.
     pub bodies: BTreeMap<BodyId, TypedBody>,
     intrinsics: BTreeMap<IntrinsicId, IntrinsicKind>,
+    foreign_bodies: std::collections::BTreeSet<BodyId>,
     destructors: BTreeMap<TypeDefId, BodyId>,
     variant_destructors: BTreeMap<VariantId, BodyId>,
     prelude: RuntimePrelude,
@@ -265,6 +266,7 @@ impl RuntimeProgram {
             cleanup_sets,
             bodies,
             intrinsics: BTreeMap::new(),
+            foreign_bodies: Default::default(),
             destructors: BTreeMap::new(),
             variant_destructors: BTreeMap::new(),
             prelude: RuntimePrelude::default(),
@@ -276,6 +278,15 @@ impl RuntimeProgram {
         self.frame_layouts = frame_layouts;
         self.rebuild_cleanup_sets();
         self
+    }
+
+    pub(crate) fn with_foreign_bodies(mut self, bodies: impl Iterator<Item = BodyId>) -> Self {
+        self.foreign_bodies.extend(bodies);
+        self
+    }
+
+    pub(super) fn is_foreign_body(&self, body: BodyId) -> bool {
+        self.foreign_bodies.contains(&body)
     }
 
     pub(crate) fn register_destructor(

@@ -148,6 +148,10 @@ pub enum IntrinsicKind {
     ClaimMut,
     SharedPublish,
     SharedRelease,
+    /// Inspect an opaque C handle without dereferencing it.
+    FfiIsNull,
+    /// Produce an unconstrained scalar or handle in a foreign analysis model.
+    ModelUnknown,
     /// A registered intrinsic without an analysis-specific kind yet.
     Other,
 }
@@ -197,6 +201,8 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("claim_mut", IntrinsicKind::ClaimMut),
     ("publish", IntrinsicKind::SharedPublish),
     ("release", IntrinsicKind::SharedRelease),
+    ("ffi_is_null", IntrinsicKind::FfiIsNull),
+    ("model_unknown", IntrinsicKind::ModelUnknown),
 ];
 
 impl IntrinsicKind {

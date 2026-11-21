@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "rt.h"
+#include "calls.h"
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -344,6 +344,34 @@ static void put_slice(rt_cell *dst, slice s, loan *provenance) {
     rt_cell value = {.kind = SLICE, .provenance = provenance, .v.slice = s};
     retain_sequence(s.seq);
     rt_move(dst, &value);
+}
+uint8_t *rt_ffi_read_bytes(rt_cell *source, size_t *len) {
+    slice s = view(source);
+    *len = s.len;
+    uint8_t *bytes = allocate(s.len ? s.len : 1, sizeof(*bytes));
+    for (size_t i = 0; i < s.len; ++i)
+        bytes[i] = (uint8_t)rt_bits(s.seq->items[s.start + i]);
+    return bytes;
+}
+void rt_ffi_write_bytes(rt_cell *destination, const uint8_t *bytes) {
+    slice s = view(destination);
+    for (size_t i = 0; i < s.len; ++i)
+        rt_scalar(s.seq->items[s.start + i], bytes[i]);
+}
+uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result) {
+    // The generated trampoline fixes count to its number of scalar parameters.
+    rt_cell inputs[count ? count : 1], *args[count ? count : 1], result = {0};
+    for (size_t i = 0; i < count; ++i) {
+        inputs[i] = (rt_cell){.kind = SCALAR, .v.bits = bits[i]};
+        args[i] = &inputs[i];
+    }
+    sl_call(&result, closure, args);
+    uint64_t returned = has_result ? rt_bits(&result) : 0;
+    rt_drop(&result);
+    return returned;
+}
+void prelude_ffi_is_null(rt_cell *dst, rt_cell *handle) {
+    rt_scalar(dst, rt_bits(handle) == 0);
 }
 void rt_borrow(rt_cell *dst, rt_cell *target, rt_cell *parent, int32_t is_slice) {
     loan *p = parent ? parent->provenance : NULL;

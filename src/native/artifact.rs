@@ -45,7 +45,7 @@ unsafe fn message(raw: *mut std::ffi::c_char) -> String {
 }
 
 impl Module {
-    unsafe fn link_runtime(&self) -> Result<(), String> {
+    unsafe fn link_runtime(&self, adapters: Option<&[u8]>) -> Result<(), String> {
         let runtime: &[(&CStr, &[u8])] = &[
             (c"rt", include_bytes!(concat!(env!("OUT_DIR"), "/rt.bc"))),
             (
@@ -57,7 +57,11 @@ impl Module {
                 include_bytes!(concat!(env!("OUT_DIR"), "/numeric.bc")),
             ),
         ];
-        for (index, &(name, bytes)) in runtime.iter().enumerate() {
+        let modules = runtime
+            .iter()
+            .copied()
+            .chain(adapters.map(|bytes| (c"ffi", bytes)));
+        for (index, (name, bytes)) in modules.enumerate() {
             let buffer = LLVMCreateMemoryBufferWithMemoryRange(
                 bytes.as_ptr().cast(),
                 bytes.len(),
@@ -103,7 +107,7 @@ impl Module {
         Ok(())
     }
 
-    unsafe fn new(optimized: bool) -> Result<Self, String> {
+    unsafe fn new(optimized: bool, adapters: Option<&[u8]>) -> Result<Self, String> {
         static INITIALIZED: OnceLock<bool> = OnceLock::new();
         if !*INITIALIZED.get_or_init(|| {
             LLVM_InitializeNativeTarget() == 0 && LLVM_InitializeNativeAsmPrinter() == 0
@@ -116,7 +120,7 @@ impl Module {
             module: LLVMModuleCreateWithNameInContext(c"some-lang".as_ptr(), context),
             target: null_mut(),
         };
-        result.link_runtime()?;
+        result.link_runtime(adapters)?;
         let triple = LLVMGetTarget(result.module);
         let mut target = null_mut();
         let mut err = null_mut();
@@ -162,11 +166,12 @@ pub(super) fn write(
     checked: &CheckedProgram,
     options: BuildOptions,
     output: &Path,
+    adapters: Option<&[u8]>,
 ) -> Result<(), String> {
     let filename =
         CString::new(output.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     unsafe {
-        let m = Module::new(options.optimize)?;
+        let m = Module::new(options.optimize, adapters)?;
         let mut debug = DebugInfo::new(m.module, checked, options.debug, options.optimize);
         emit::emit(checked, m.module, &mut debug)?;
         drop(debug);

@@ -32,11 +32,19 @@ use crate::ids::{
 };
 use crate::mir::{AggregateKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
 use crate::types::definitions::Definitions;
+use crate::types::ffi::ForeignValue;
 use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
 
-mod destructors;
+fn contains_thread_bound_value(state: &AbstractState) -> bool {
+    state
+        .iter()
+        .filter_map(|(_, base)| base.may())
+        .any(|may| may.iter().any(MayFact::requires_current_thread))
+}
+
 mod container_drops;
+mod destructors;
 
 fn charge_fact_visits(
     total: &mut usize,
@@ -1736,6 +1744,14 @@ impl<'a> ProgramSolver<'a> {
                     return Ok(());
                 }
             };
+            if *target == CallTarget::Spawn && contains_thread_bound_value(&callee_entry) {
+                self.mark_bad_at(
+                    context,
+                    point,
+                    "a worker cannot capture a thread-bound C handle",
+                );
+                return Ok(());
+            }
             let callee_shape = &prepared.shape;
             let env_pair = callable_slot.zip(callee_shape.env_parameter());
             let observations = super::boundary::frame_observation_pairs(
@@ -2698,6 +2714,16 @@ impl<'a> ProgramSolver<'a> {
                     Some(point),
                 ));
             };
+            let call = if kind == Some(IntrinsicKind::ModelUnknown)
+                && shape
+                    .place_value_type(destination)
+                    .and_then(|ty| ForeignValue::from_type(ty, self.types, self.definitions))
+                    == Some(ForeignValue::Handle)
+            {
+                IntrinsicCall::ForeignHandle
+            } else {
+                call
+            };
             transfer_intrinsic_call(
                 shape,
                 body,
@@ -2891,6 +2917,16 @@ impl<'a> ProgramSolver<'a> {
             .map(|(label, state)| (*label, state.clone()))
             .collect();
         for (label, exit) in &exits {
+            if matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn))
+                && contains_thread_bound_value(exit)
+            {
+                self.mark_bad_at(
+                    waiter.caller,
+                    waiter.call_point,
+                    "a worker cannot return a thread-bound C handle to its caller",
+                );
+                return Ok(());
+            }
             if missing_exit_target(exit, &waiter.mapping, &caller_shape, *label).is_some() {
                 self.mark_bad_at(
                     waiter.caller,
@@ -4297,6 +4333,7 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::PrintI64 => Some(IntrinsicCall::PrintI64),
         IntrinsicKind::ParseI64 => Some(IntrinsicCall::ParseI64),
         IntrinsicKind::Abort => Some(IntrinsicCall::Abort),
+        IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull => Some(IntrinsicCall::OpaqueValue),
         IntrinsicKind::MatrixFromValues => Some(IntrinsicCall::MatrixFromValues),
         IntrinsicKind::MatrixRows => Some(IntrinsicCall::MatrixRows),
         IntrinsicKind::RowCount => Some(IntrinsicCall::RowCount),

@@ -604,6 +604,10 @@ fn place_index_may_abort(body: &TypedBody, place: PlaceId) -> bool {
 /// The compiler-known intrinsic call shapes the analysis models.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum IntrinsicCall {
+    /// An unconstrained scalar or opaque foreign pointer, with no tracked loans.
+    OpaqueValue,
+    /// A model produces an opaque pointer tied to the active thread.
+    ForeignHandle,
     /// Concurrency operations whose observable result carries only scalar data.
     AtomicNew,
     AtomicRead,
@@ -918,6 +922,17 @@ fn apply_intrinsic(
 ) -> bool {
     match call {
         IntrinsicCall::Abort => false,
+        IntrinsicCall::ForeignHandle => {
+            let Some(slot) = slot_for_place(shape, body, destination) else {
+                return false;
+            };
+            install_reserved_slot(must, slot, false);
+            may.insert(MayFact::depends(
+                slot,
+                super::facts::DependencyTarget::CurrentThread,
+            ));
+            true
+        }
         IntrinsicCall::SharedNew
         | IntrinsicCall::SharedRetain
         | IntrinsicCall::SharedTryClaim
@@ -926,7 +941,8 @@ fn apply_intrinsic(
         | IntrinsicCall::SharedRelease => {
             shared_operation(shape, body, point, call, arguments, destination, may, must)
         }
-        IntrinsicCall::AtomicNew
+        IntrinsicCall::OpaqueValue
+        | IntrinsicCall::AtomicNew
         | IntrinsicCall::AtomicRead
         | IntrinsicCall::AtomicWrite
         | IntrinsicCall::AtomicArithmetic
@@ -1811,6 +1827,17 @@ fn shared_operation(
                 let [payload] = shape.field_children(slot) else {
                     return false;
                 };
+                // Other retained handles can already belong to another thread.
+                if may.iter().any(MayFact::requires_current_thread) {
+                    let base = BaseState::reachable(may.clone(), must.clone());
+                    let component = super::boundary::receiver_component(&base, shape, *payload);
+                    if component
+                        .may()
+                        .is_some_and(|facts| facts.iter().any(MayFact::requires_current_thread))
+                    {
+                        return false;
+                    }
+                }
                 let admitted = loans_held_by(may, slot);
                 let members: BTreeSet<_> = subtree_slots(shape, *payload).into_iter().collect();
                 for &child in &members {
@@ -10334,7 +10361,8 @@ fn prune_destroyed_loan_facts(
                 crate::analysis::facts::DependencyTarget::Allocation(allocation) => {
                     !destroyed_allocations.contains(&allocation)
                 }
-                crate::analysis::facts::DependencyTarget::Input(_) => true,
+                crate::analysis::facts::DependencyTarget::Input(_)
+                | crate::analysis::facts::DependencyTarget::CurrentThread => true,
             }
         }
         _ => true,

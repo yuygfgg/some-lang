@@ -6,6 +6,8 @@ mod artifact;
 mod debug;
 #[cfg(feature = "native")]
 mod emit;
+#[cfg(feature = "native")]
+mod ffi;
 
 #[cfg(feature = "native")]
 use std::fs;
@@ -22,17 +24,50 @@ pub struct BuildOptions {
     pub optimize: bool,
 }
 
-pub(crate) fn arguments(args: &[String]) -> Result<(&Path, PathBuf, BuildOptions), String> {
+#[derive(Debug, Default)]
+pub struct LinkInputs {
+    pub c_shims: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub library_dirs: Vec<PathBuf>,
+    pub libraries: Vec<String>,
+}
+
+pub(crate) fn arguments(
+    args: &[String],
+) -> Result<(&Path, PathBuf, BuildOptions, LinkInputs), String> {
     let mut args = args.iter().map(String::as_str);
     let mut entry = None;
     let mut output = None;
     let mut options = BuildOptions::default();
+    let mut inputs = LinkInputs::default();
     while let Some(arg) = args.next() {
         match arg {
             "-g" => options.debug = true,
             "-O0" => options.optimize = false,
             "-O2" => options.optimize = true,
             "--emit-llvm" => options.emit_llvm = true,
+            "--c-shim" => inputs.c_shims.push(
+                args.next()
+                    .ok_or("--c-shim requires a C source path")?
+                    .into(),
+            ),
+            flag if ["-I", "-L", "-l"]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix)) =>
+            {
+                let (kind, attached) = flag.split_at(2);
+                let value = if attached.is_empty() {
+                    args.next()
+                        .ok_or_else(|| format!("{kind} requires an argument"))?
+                } else {
+                    attached
+                };
+                match kind {
+                    "-I" => inputs.include_dirs.push(value.into()),
+                    "-L" => inputs.library_dirs.push(value.into()),
+                    _ => inputs.libraries.push(value.to_owned()),
+                }
+            }
             "-o" if output.is_none() => {
                 output = Some(PathBuf::from(
                     args.next().ok_or("-o requires an output path")?,
@@ -53,16 +88,30 @@ pub(crate) fn arguments(args: &[String]) -> Result<(&Path, PathBuf, BuildOptions
             std::env::consts::EXE_EXTENSION
         })
     });
-    Ok((entry, output, options))
+    Ok((entry, output, options, inputs))
+}
+
+pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> Result<(), String> {
+    build_with_inputs(checked, output, options, &LinkInputs::default())
 }
 
 #[cfg(not(feature = "native"))]
-pub fn build(_: &CheckedProgram, _: &Path, _: BuildOptions) -> Result<(), String> {
+pub fn build_with_inputs(
+    _: &CheckedProgram,
+    _: &Path,
+    _: BuildOptions,
+    _: &LinkInputs,
+) -> Result<(), String> {
     Err("native compilation requires the native Cargo feature".into())
 }
 
 #[cfg(feature = "native")]
-pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> Result<(), String> {
+pub fn build_with_inputs(
+    checked: &CheckedProgram,
+    output: &Path,
+    options: BuildOptions,
+    inputs: &LinkInputs,
+) -> Result<(), String> {
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -75,7 +124,9 @@ pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> 
             .program
             .sources
             .iter_files()
-            .any(|(_, file)| Path::new(file.name()).canonicalize().ok().as_ref() == Some(&existing))
+            .map(|(_, file)| Path::new(file.name()))
+            .chain(inputs.c_shims.iter().map(PathBuf::as_path))
+            .any(|path| path.canonicalize().ok().as_ref() == Some(&existing))
         {
             return Err(format!(
                 "output would overwrite source file '{}'",
@@ -97,7 +148,9 @@ pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> 
     } else {
         "program.o"
     });
-    artifact::write(checked, options, &module)?;
+    let adapters = ffi::adapters(checked)?;
+    let (bitcode, objects) = compile_shims(temp.path(), adapters, options, inputs)?;
+    artifact::write(checked, options, &module, bitcode.as_deref())?;
     let artifact = if options.emit_llvm {
         module
     } else {
@@ -106,12 +159,14 @@ pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> 
         let executable = bin_dir.join(output.file_name().ok_or("missing output file name")?);
         let mut clang =
             Command::new(std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into()));
-        clang
-            .arg("-pthread")
-            .arg(&module)
-            .arg("-lm")
-            .arg("-o")
-            .arg(&executable);
+        clang.arg("-pthread").arg(&module).args(objects);
+        for dir in &inputs.library_dirs {
+            clang.arg("-L").arg(dir);
+        }
+        for lib in &inputs.libraries {
+            clang.arg(format!("-l{lib}"));
+        }
+        clang.arg("-lm").arg("-o").arg(&executable);
         run_tool(&mut clang, "native link")?;
         #[cfg(target_os = "macos")]
         if options.debug {
@@ -128,6 +183,89 @@ pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> 
         executable
     };
     fs::rename(artifact, output).map_err(|e| format!("cannot install '{}': {e}", output.display()))
+}
+
+#[cfg(feature = "native")]
+fn compile_shims(
+    dir: &Path,
+    adapters: Option<ffi::AdapterSource>,
+    options: BuildOptions,
+    inputs: &LinkInputs,
+) -> Result<(Option<Vec<u8>>, Vec<PathBuf>), String> {
+    let write = |name: &str, contents: &str| {
+        let path = dir.join(name);
+        fs::write(&path, contents)
+            .map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+        Ok::<_, String>(path)
+    };
+    let compiler = || {
+        let mut cmd = Command::new(
+            std::env::var_os("SOME_LANG_BITCODE_CLANG")
+                .unwrap_or_else(|| env!("SOME_LANG_BITCODE_CLANG").into()),
+        );
+        cmd.args([
+            "-target",
+            env!("SOME_LANG_HOST_TARGET"),
+            "-std=c11",
+            "-fPIC",
+        ]);
+        cmd
+    };
+    let include_dir = dir.join("include");
+    let header = include_dir.join("some_lang_ffi.h");
+    let bitcode = if let Some(adapters) = adapters {
+        fs::create_dir(&include_dir).map_err(|e| e.to_string())?;
+        write("include/some_lang_ffi.h", &adapters.header)?;
+        write("rt.h", include_str!("rt.h"))?;
+        write("calls.h", include_str!("calls.h"))?;
+        let source = write("adapters.c", &adapters.source)?;
+        let bc = dir.join("adapters.bc");
+        run_tool(
+            compiler()
+                .args([
+                    "-O1",
+                    "-Xclang",
+                    "-disable-llvm-passes",
+                    "-emit-llvm",
+                    "-c",
+                    "-I",
+                ])
+                .arg(&include_dir)
+                .arg(&source)
+                .arg("-o")
+                .arg(&bc),
+            "compile FFI adapters",
+        )?;
+        Some(fs::read(bc).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let mut objects = Vec::new();
+    for (index, source) in inputs.c_shims.iter().enumerate() {
+        let source = source
+            .canonicalize()
+            .map_err(|e| format!("cannot read C shim '{}': {e}", source.display()))?;
+        let mut cmd = compiler();
+        if bitcode.is_some() {
+            cmd.arg("-I").arg(&include_dir).arg("-include").arg(&header);
+        }
+        for include in &inputs.include_dirs {
+            cmd.arg("-I").arg(include);
+        }
+        if options.debug {
+            cmd.arg("-g");
+        }
+        cmd.arg(if options.optimize { "-O2" } else { "-O0" });
+        if options.emit_llvm {
+            cmd.arg("-fsyntax-only");
+        } else {
+            let object = dir.join(format!("shim-{index}.o"));
+            cmd.arg("-c").arg("-o").arg(&object);
+            objects.push(object);
+        }
+        run_tool(cmd.arg(&source), "compile C shim")?;
+    }
+    Ok((bitcode, objects))
 }
 
 #[cfg(feature = "native")]

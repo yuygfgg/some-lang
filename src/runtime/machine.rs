@@ -475,6 +475,9 @@ impl<'a> Machine<'a> {
     }
 
     fn make_activation(&mut self, body_id: BodyId) -> ExecResult<Activation> {
+        if self.program.is_foreign_body(body_id) {
+            return Err(InterpreterError::Unsupported(UnsupportedFeature::ForeignCall));
+        }
         if let Some(limit) = self.limits.max_activations {
             if (self.activations.len() + self.tasks.parked_activations()) as u64 >= limit {
                 return Err(InterpreterError::Limit(ExecutionLimit::Activations));

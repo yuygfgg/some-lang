@@ -134,13 +134,19 @@ impl Ir {
             )
         }
     }
-    pub fn runtime_call(&self, name: &str, args: &[Value]) -> Result<Value, String> {
+    pub fn defined_function(&self, name: &str) -> Result<Value, String> {
         let symbol = CString::new(name).map_err(|_| "invalid runtime symbol")?;
         unsafe {
             let f = LLVMGetNamedFunction(self.module, symbol.as_ptr());
             if f.is_null() || LLVMIsDeclaration(f) != 0 {
                 return Err(format!("runtime bitcode does not define '{name}'"));
             }
+            Ok(f)
+        }
+    }
+    pub fn runtime_call(&self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let f = self.defined_function(name)?;
+        unsafe {
             if LLVMCountParams(f) as usize != args.len()
                 || args
                     .iter()

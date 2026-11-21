@@ -121,7 +121,7 @@ fn lexes_every_operator_with_longest_match() {
 
 #[test]
 fn lexes_reserved_words_and_primitive_types() {
-    let reserved = "as break continue drop else enum false fn for gen if in let match move mut return struct true vacant while with yield";
+    let reserved = "as break continue drop else enum extern false fn for gen if in let match move mut return struct true unsafe vacant while with yield";
     let (kinds, diagnostics) = lex_kinds(reserved);
     assert!(diagnostics.is_empty());
     let keywords = [
@@ -131,6 +131,7 @@ fn lexes_reserved_words_and_primitive_types() {
         Keyword::Drop,
         Keyword::Else,
         Keyword::Enum,
+        Keyword::Extern,
         Keyword::False,
         Keyword::Fn,
         Keyword::For,
@@ -144,6 +145,7 @@ fn lexes_reserved_words_and_primitive_types() {
         Keyword::Return,
         Keyword::Struct,
         Keyword::True,
+        Keyword::Unsafe,
         Keyword::Vacant,
         Keyword::While,
         Keyword::With,
@@ -1061,6 +1063,10 @@ fn collect_expr(expr: &Expr, tags: &mut Tags) {
         }
         ExprKind::Block(block) => {
             tags.add("expr.block");
+            collect_block(block, tags);
+        }
+        ExprKind::UnsafeBlock(block) => {
+            tags.add("expr.unsafe");
             collect_block(block, tags);
         }
         ExprKind::If(if_expr) => {

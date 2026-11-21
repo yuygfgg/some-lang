@@ -53,8 +53,16 @@ fn main() -> Result<(), String> {
     let config = env::var_os("DEP_LLVM_23_CONFIG_PATH")
         .ok_or("llvm-sys did not supply its llvm-config path")?;
     let clang = clang_for(Path::new(&config))?;
+    println!(
+        "cargo:rustc-env=SOME_LANG_BITCODE_CLANG={}",
+        clang.display()
+    );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var_os("TARGET").unwrap();
+    println!(
+        "cargo:rustc-env=SOME_LANG_HOST_TARGET={}",
+        target.to_string_lossy()
+    );
     for var in ["PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={var}");
     }

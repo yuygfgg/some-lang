@@ -28,10 +28,11 @@ compiler. The command-line tool is `target/release/some-lang`. Its commands are
 ```sh
 some-lang check <file>
 some-lang run <file>
-some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2]
+some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang dump mir|schema|analysis <file>
 ```
 
+`--c-shim`, `-I`, `-L`, and `-l` are for C bindings. See Section 14.
 `some-lang --help` prints the same summary. `check` parses, type-checks, and
 analyzes a program. On success it prints
 nothing and exits with status `0`. `run` does the same work and then executes
@@ -387,13 +388,6 @@ Moving a field out of a complete instance would leave its destructor without
 a complete receiver. Move the whole instance instead. If construction stops
 before the instance becomes complete, cleanup destroys only the fields that
 were initialized.
-
-The checker can track writes through a destructor's receiver into caller
-storage. Some containers summarize many elements as one group. If an
-element destructor could replace an external resource, reference, or
-callable through that group and the checker cannot recover its effects,
-`check` reports an incomplete analysis. Writes to a borrowed Boolean in
-such a group make subsequent checks consider both Boolean values.
 
 ## 4. Ownership, moves, and borrows
 
@@ -1506,73 +1500,266 @@ and an unknown dump mode is a usage error. These dumps are useful when you want
 to see what the compiler prepared, but you do not need them for ordinary
 development.
 
-## 14. Current limits
+## 14. C FFI, unsafe calls, and shadow functions
 
-The capability checker counts the input facts it processes at each MIR
-operation and terminator. The default budget is 8,000,000 fact visits per
-analysis. Exceeding the budget reports an incomplete analysis with exit code 2.
+The C FFI lets a some-lang program call C functions. A native build links those
+calls to C symbols. The interpreter can check and analyze the program, but it
+reports an unsupported operation if execution reaches a C call.
 
-some-lang is intentionally small. The most important limits to know before you
-start writing a larger program are these:
+### Declarations and C shims
 
-- There are no methods or receiver-call sugar. Index and slice bases dereference
-  one reference level automatically, so `view[i]` works for a sequence view;
-  field access still needs `(*view).field`. An exclusive-reference parameter is
-  reborrowed when passed to another exclusive-reference parameter, while a local
-  that holds an exclusive reference still needs `move` or `&mut *local`.
-- `move` takes a place such as a local, field, element, or dereference, not an
-  arbitrary expression.
-- There are no traits, protocols, inheritance, or user-defined interfaces, and
-  no operator overloading, macros, default arguments, or variadic functions.
-- Enum variants use tuple-style payloads; struct-like variant syntax is not
-  available.
-- `String` has no construction or manipulation API yet. Use string literals and
-  `&[u8]` operations.
-- Collections are limited to `Array<T>`, `Matrix<T>`, and `RowView<T>`. There
-  are no general iterator adapters or collection algorithms beyond the prelude
-  operations.
-- `abort()` terminates execution immediately. Exceptions and stack unwinding
-  are outside the current implementation.
-- Tasks run in the MIR interpreter. Native code generation, async syntax,
-  raw pointers, FFI, and unsafe blocks are outside the current implementation.
-- `?` is only for `Result` and is not available in generator bodies. There is no
-  `Option` propagation.
-- A dynamic array index is treated conservatively for moves: two unproven
-  dynamic-index moves from the same array family are rejected even if the
-  runtime indices might differ. Constant indices are precise.
-- References have no last-use inference. If a later access conflicts with a
-  reference that is still in scope, drop the reference explicitly.
-- Callable dispatch must resolve to known function or closure implementations.
-  A callable with no reachable implementation, or an ambiguous one, is an
-  unsupported feature rather than a guess. Copyable closures copy by ordinary
-  value rules; a consumed capture or moved callable cannot be called again.
-- Generators are supported for the prepared body shapes. Recursive generator
-  construction or iteration schemas, and frame targets that cannot be resolved
-  to exactly one place, are rejected rather than guessed.
-- Matrix and row operations are conservative about how rows are regrouped.
-  Exact layout, bounds, adjacency, and membership are validated at run time, so
-  use the split/take/append/recombine workflow rather than assuming an arbitrary
-  numeric row descriptor is accepted. Different source instances are never
-  merged, and recombination requires complete group coverage.
-- Some programs that look safe are rejected conservatively because the runtime
-  rejects the same operation. For example, removing a different array element
-  while one element is borrowed, or moving a matrix owner while a view of it is
-  live, stays rejected. End the borrows and keep the documented group workflow.
-- Every function body is type-checked, but ownership and capability analysis
-  starts from `main`. A function that is not reachable from `main` is not part of
-  the executable capability analysis.
-- Vacancy is deliberately explicit. A forwarded vacant component through an
-  ordinary reference is accepted only when the enclosing function repairs it
-  before the ordinary loan ends. Forwarding through `?` without repair is
-  rejected, and ignoring a call that permits error-path vacancy loses the
-  caller's initialization guarantee.
-- The parser limits syntax nesting and accepts up to 256 consecutive infix or
-  postfix operators in one chain. Exceeding either limit produces a resource
-  diagnostic.
+Declare an opaque C handle with `extern "C" type`. Declare each C function
+with its C symbol name and a `model` block:
 
-Within those limits, the important behaviors are checked before execution:
-moved values cannot be reused, borrows cannot conflict, you cannot write through
-a shared reference, a value cannot be dropped while a child borrow survives, and
-a generator cannot be moved in a way that would invalidate a reference into its
-own storage. Runtime checks still cover bounds, integer arithmetic, conversions,
-slice recombination, matrix layout, and the instruction budget.
+```text
+extern "C" type Database;
+
+extern "C" fn dbshim_open() -> Database model {
+    model_unknown::<Database>()
+}
+
+extern "C" fn dbshim_close(db: Database) -> void model {}
+```
+
+The handle is a nullable, typed C pointer. Use `ffi_is_null(handle)` to test
+it. A handle is copyable and names the same C object after each copy. Keep
+handles private inside an owning some-lang type, and use that type's destructor
+to release the C resource. Handles belong to the thread where the C function
+returns them. The checker rejects moving a handle between tasks or publishing it
+through shared storage.
+
+The FFI supports scalar values, opaque handles, byte slices, and
+synchronous callbacks. It does not expose C struct layout in some-lang. Use a C
+shim to read or write C structs, adapt platform-specific C types, or manage a C
+object that must keep its address. The some-lang wrapper can then provide the
+public API and own the returned handle.
+
+The compiler generates a C prototype header from the declarations. It includes
+that header when it compiles each `--c-shim` source file. Clang reports a
+signature mismatch during the build.
+
+| some-lang type | C parameters and results |
+| --- | --- |
+| `i8` through `i64`, `u8` through `u64` | Corresponding `intN_t` or `uintN_t` |
+| `usize`, `bool`, `f32`, `f64` | `size_t`, `_Bool`, `float`, `double` |
+| Opaque handle | `void *` |
+| `void` result | `void` |
+| `&[u8]` parameter | `const uint8_t *` and `size_t` length |
+| `&mut [u8]` parameter | `uint8_t *` and `size_t` length |
+| `fn(A, B) -> R` parameter | Callback pointer and a separate `void *` context |
+
+Callback arguments and results must be scalars or opaque handles. A callback
+may also return `void`.
+
+The adapter copies a byte slice into contiguous storage before the C call.
+It copies a mutable slice back after a normal return. The C function and any
+callback must stop using those addresses before the call returns.
+
+Pass C sources with `--c-shim`. Use `-I` for C header directories, `-L` for
+library directories, and `-l` for libraries. These paths are relative to the
+working directory. FFI compilation uses the Clang selected when building
+some-lang. Set `SOME_LANG_BITCODE_CLANG` if that Clang moves. The final link
+uses `SOME_LANG_CLANG` or `clang` from `PATH`.
+
+With the SQLite development headers and library installed, run this command
+from the repository root:
+
+```sh
+some-lang build examples/sqlite/main.lang --c-shim examples/sqlite/shim.c -lsqlite3 -O2 -o sqlite-demo
+./sqlite-demo
+```
+
+The [some-lang wrapper](../examples/sqlite/sqlite.lang), [C shim](../examples/sqlite/shim.c),
+and [integration tests](../tests/ffi_sqlite.rs) show its error and buffer cases.
+
+### Unsafe calls
+
+Inside a function, call an imported C function directly inside an `unsafe`
+block:
+
+```text
+fn main() -> void {
+    let database = unsafe { dbshim_open() };
+    if (!ffi_is_null(database)) {
+        unsafe { dbshim_close(database); }
+    }
+}
+```
+
+An imported function cannot be stored as a callable value. Write a some-lang
+wrapper when callers need a checked callable API. An `unsafe` block permits
+the C call; it does not check whether the C function obeys its declaration.
+The binding author must verify the symbol, C signature, ownership, thread use,
+and pointer lifetime.
+
+### Shadow functions
+
+The `model` block is an analysis-only body for one C function. The checker
+uses it as the function body when it checks a call. A native executable calls
+the C symbol and does not execute the model. The interpreter stops at the C
+call.
+
+Write a model by translating the C function's externally visible behavior into
+some-lang statements. The model must show every possible result, every write
+through a mutable byte slice, and every callback call. It does not need to
+describe C operations that cannot affect some-lang ownership, borrowing,
+cleanup, callbacks, or mutable byte slices. It cannot express that C retains a
+slice pointer or callback context. Those addresses expire when the C call
+returns. If C needs data later, copy it into C-owned storage and return an
+opaque handle.
+
+#### Match a C function
+
+This C function writes one byte when the destination is non-empty. It returns
+`-1` for an empty destination and `1` after writing:
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+
+int32_t write_first(uint8_t *dst, size_t len) {
+    if (len == 0) return -1;
+    dst[0] = 42;
+    return 1;
+}
+```
+
+Declare the same ABI in some-lang and put the behavior in `model`:
+
+```text
+extern "C" fn write_first(dst: &mut [u8]) -> i32 model {
+    if (len(&*dst) == 0) { return -1; }
+    dst[0] = 42;
+    1
+}
+```
+
+The empty-slice branch returns before writing. The other path writes exactly
+`dst[0]` and returns `1`. If the model only returned `model_unknown::<i32>()`,
+it would omit the write. The native C call could then change a byte that the
+checker believes C leaves unchanged.
+
+Use this procedure for each declaration:
+
+1. List each possible C return value and the condition for that result.
+2. List each byte range C can write on that path.
+3. List each callback call, including how many times it can occur and in what
+   order.
+4. Write branches and effects in the same order as the C function.
+5. Compare every model path with the C implementation.
+
+The model may allow behavior that the C function cannot produce. That is
+conservative, but it can make callers fail analysis. The model must not omit a
+behavior that C can produce. The checker validates the some-lang model. It
+cannot prove that the C implementation follows it.
+
+#### Represent a C-side choice
+
+`model_unknown::<T>()` means that the model can receive any value of type `T`
+at that point. It is a nondeterministic value written by the model author. It
+does not read a value from C, call C, or run in the native executable. Use it
+when C's choice is not determined by the model's parameters or earlier model
+state. It supports scalar types and opaque C handles. Each evaluation can
+produce a different value.
+
+For example, C calls a helper that makes a choice from C-owned state:
+
+```c
+#include <stdlib.h>
+#include <stdint.h>
+
+_Bool c_side_condition(void) {
+    return (rand() & 1) != 0;
+}
+
+int32_t choose(int32_t left, int32_t right) {
+    return c_side_condition() ? left : right;
+}
+```
+
+Give the helper its own binding. Its `model_unknown` represents the `_Bool`
+returned by that C function. The `choose` model calls the helper model and
+uses the returned value to select a branch:
+
+```text
+extern "C" fn c_side_condition() -> bool model {
+    model_unknown::<bool>()
+}
+
+extern "C" fn choose(left: i32, right: i32) -> i32 model {
+    if (unsafe { c_side_condition() }) { left } else { right }
+}
+```
+
+The unknown `bool` stands for the result of the C helper call. The true branch
+represents C returning `left`. The false branch represents C returning
+`right`. The model author chooses this correspondence after reading the C
+implementation. `model_unknown` does not discover or verify it. If the helper
+has no some-lang binding, put `model_unknown::<bool>()` directly in the
+`choose` model instead.
+
+Use the same parameter or expression when the C result depends on modeled
+inputs. Use a literal when the C contract fixes a constant result. Use
+`model_unknown::<T>()` only when C can return a value that the model cannot
+derive from its inputs or state. An unknown handle can be null or non-null. A
+model that returns a fixed success code promises that C cannot return an error
+on that path.
+
+#### Compose another binding
+
+A model can call another declared C function. The call must use `unsafe`, and
+the checker applies the called function's model. The `choose` model above
+reuses the `c_side_condition` binding at the point where its C implementation
+calls that helper. At runtime, the executable calls the C `choose` symbol, and
+the C implementation calls its C helper. The model call only affects analysis.
+
+#### Model callback counts
+
+Model callback calls with ordinary control flow. A direct call means exactly
+one call. An `if` means zero or one call. A `while` means zero or more calls:
+
+```text
+extern "C" fn visit(@callback: fn(i64) -> void) -> void model {
+    while (model_unknown::<bool>()) {
+        callback(model_unknown::<i64>());
+    }
+}
+```
+
+Each loop condition is a fresh C-side choice. It may stop the loop before the
+first callback or after any later callback. Each callback argument is also
+unknown. Use a direct call if C calls exactly once. Use `if` if C calls zero or
+one time. The checker analyzes every possible callback path. If C can call
+more than once, the model must preserve that possibility so the checker can
+reject callbacks that consume a capture on the first call and cannot run again.
+
+An empty model is a promise that C has no effects visible to the checker. It
+does not permit C to write through a byte slice or call a callback. A function
+that only releases a C resource can have an empty model because the opaque
+handle's C-side resource state is not tracked by the checker.
+
+### Callback rules
+
+A callback parameter has a fixed C ABI. The generated adapter passes a C
+function pointer and a context pointer to the shim. The shim passes that context
+as the callback's first argument. The callback runs on the calling thread,
+before the C function returns. The shim can call it zero or more times when
+the model permits those calls. Calls must run one at a time.
+
+The shim must serialize callback calls. It must not re-enter the same callback
+before the active invocation returns, retain the callback or its context after
+the C call, or unwind through the adapter with an exception or nonlocal jump.
+The model and the C shim must describe the same callback count and ordering.
+
+## 15. Current limits
+
+The language does not yet support:
+
+- Methods, receiver-call syntax, traits, interfaces, operator overloading,
+  macros, default arguments, or variadic functions.
+- Struct-like enum variants. Enum payloads use tuple-style syntax.
+- A `String` construction or manipulation API. Use byte slices for text.
+- General iterator adapters. The available collections are `Array<T>`,
+  `Matrix<T>`, and `RowView<T>`.
+- Async/await syntax, general source-level raw pointers, exceptions, or stack unwinding.
+  Tasks use `spawn` and `join`. The C FFI boundary is described in Section 14.

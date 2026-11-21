@@ -28,6 +28,7 @@ pub(crate) fn invariant_parameters(
             };
             let mut pending = Vec::new();
             match &def.kind {
+                TypeDefKind::ForeignHandle => {}
                 TypeDefKind::Builtin(kind) => {
                     if kind.owns_allocation() || *kind == BuiltinType::Atomic {
                         invariant.extend(def.generics.iter().map(|p| p.id));

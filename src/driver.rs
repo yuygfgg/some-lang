@@ -67,7 +67,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 pub const USAGE: &str = concat!(
     "usage: some-lang check <file>\n",
     "       some-lang run <file>\n",
-    "       some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2]\n",
+    "       some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump mir|schema|analysis <file>\n",
     "       some-lang --help\n",
     "       prefix a command with --std-root DIR to resolve /path under DIR\n",
@@ -90,6 +90,15 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    /// Pair each foreign model body with its C symbol and source declaration.
+    pub(crate) fn foreign_functions(
+        &self,
+    ) -> impl Iterator<Item = (BodyId, &str, &crate::types::ValueDef)> {
+        self.definitions.values().filter_map(|value| {
+            let symbol = value.foreign_symbol.as_deref()?;
+            Some((self.body_of[&value.def_id], symbol, value))
+        })
+    }
     /// The `main` declaration in the entry module, if present.
     pub fn entry_main(&self) -> Option<&crate::types::definitions::ValueDef> {
         self.definitions.values().find(|value| {
@@ -455,7 +464,8 @@ pub fn analyze_main(
             )]);
         }
         Err(AnalysisFailure::Preparation { body, error }) => {
-            let span = bodies.get(&body)
+            let span = bodies
+                .get(&body)
                 .and_then(|owner| point_source(owner, ProgramPoint::new(owner.entry, 0)))
                 .unwrap_or(value.span);
             return Err(vec![Diagnostic::new(
@@ -511,19 +521,37 @@ pub fn analyze_main(
                     };
                     prepared.get(body.id)?.shape.capture_field_slot(source)
                 });
-                if capture.is_some_and(|slot| data.key().entry.iter().any(|(_, base)|
-                    base.must().is_some_and(|must|
-                        must.contains(&crate::analysis::MustFact::vacant(slot))
-                        || must.contains(&crate::analysis::MustFact::field_vacant(slot))))) {
+                if capture.is_some_and(|slot| {
+                    data.key().entry.iter().any(|(_, base)| {
+                        base.must().is_some_and(|must| {
+                            must.contains(&crate::analysis::MustFact::vacant(slot))
+                                || must.contains(&crate::analysis::MustFact::field_vacant(slot))
+                        })
+                    })
+                }) {
                     for id in &data.waiters {
-                        let Some(waiter) = analysis.waiters.get(*id) else { continue };
-                        let caller = analysis.contexts.get(waiter.caller).and_then(|caller| bodies.get(&caller.key().body));
-                        if let Some(call) = caller.and_then(|body| point_source(body, waiter.call_point)) {
-                            failures.entry((call, "this call requires a capture that has already been consumed"))
-                                .or_insert_with(BTreeSet::new).insert((span, "the closure uses the capture here"));
+                        let Some(waiter) = analysis.waiters.get(*id) else {
+                            continue;
+                        };
+                        let caller = analysis
+                            .contexts
+                            .get(waiter.caller)
+                            .and_then(|caller| bodies.get(&caller.key().body));
+                        if let Some(call) =
+                            caller.and_then(|body| point_source(body, waiter.call_point))
+                        {
+                            failures
+                                .entry((
+                                    call,
+                                    "this call requires a capture that has already been consumed",
+                                ))
+                                .or_insert_with(BTreeSet::new)
+                                .insert((span, "the closure uses the capture here"));
                         }
                     }
-                    if !data.waiters.is_empty() { continue; }
+                    if !data.waiters.is_empty() {
+                        continue;
+                    }
                 }
                 failures
                     .entry((span, reason.message.as_str()))
@@ -827,6 +855,7 @@ pub fn build_runtime_program(program: &CompiledProgram) -> RuntimeProgram {
         program.bodies.iter().cloned(),
     )
     .with_intrinsics(intrinsics)
+    .with_foreign_bodies(program.foreign_functions().map(|(id, _, _)| id))
     .with_prelude(prelude)
     .with_frame_layouts(program.frame_layouts.clone())
     .with_cleanup_sets(program.cleanup_sets.clone());
@@ -1053,7 +1082,7 @@ fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> RuntimeLayo
                     layouts.add_variant(VariantLayout::new(variant.id, variant.payload.clone()));
                 }
             }
-            crate::types::TypeDefKind::Builtin(_) => {}
+            crate::types::TypeDefKind::Builtin(_) | crate::types::TypeDefKind::ForeignHandle => {}
         }
     }
 
@@ -1246,7 +1275,7 @@ fn run_build_command(
     args: &[String],
     std_root: Option<&Path>,
 ) -> CliOutcome {
-    let (entry, output, options) = match crate::native::arguments(args) {
+    let (entry, output, options, inputs) = match crate::native::arguments(args) {
         Ok(args) => args,
         Err(message) => return CliOutcome::usage_error(message),
     };
@@ -1254,7 +1283,7 @@ fn run_build_command(
         Ok(checked) => checked,
         Err(errors) => return rejected(errors),
     };
-    match crate::native::build(&checked, &output, options) {
+    match crate::native::build_with_inputs(&checked, &output, options, &inputs) {
         Ok(()) => CliOutcome::success(Vec::new()),
         Err(message) => CliOutcome::command_error(Diagnostic::new(
             DiagnosticCode::Internal(InternalCode::Io),

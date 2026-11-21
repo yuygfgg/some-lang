@@ -513,7 +513,8 @@ pub fn check_inline_layout(
                             .flat_map(|variant| variant.payload.iter().rev())
                             .map(|ty| child(*ty)),
                     ),
-                    crate::types::TypeDefKind::Builtin(_) => {}
+                    crate::types::TypeDefKind::Builtin(_)
+                    | crate::types::TypeDefKind::ForeignHandle => {}
                 }
             }
             Visit::Enter(_) => {}
