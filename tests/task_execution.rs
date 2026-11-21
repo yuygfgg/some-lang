@@ -1,7 +1,7 @@
 //! Execute typed task MIR independently of the capability checker.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_source, execute_checked};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, execute_checked};
 use some_lang::ids::ActivationId;
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
@@ -10,7 +10,7 @@ fn scheduled(
     source: &str,
     select: impl FnMut(&Machine<'_>) -> Option<ActivationId>,
 ) -> ExecutionOutcome {
-    let compiled = compile_source("task_execution.lang", source)
+    let compiled = compile_mir_test_source("task_execution.lang", source)
         .unwrap_or_else(|errors| panic!("failed to compile fixture: {errors:#?}"));
     let main = compiled.body_of[&compiled.definitions.value("main").unwrap().def_id];
     let runtime = build_runtime_program(&compiled);
@@ -129,7 +129,7 @@ fn child_abort_is_process_wide() {
 }
 
 fn assert_checked_schedules(source: &str, output: &str) {
-    let compiled = compile_source("checked_tasks.lang", source).unwrap();
+    let compiled = compile_mir_test_source("checked_tasks.lang", source).unwrap();
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
     assert_prints(
         execute_checked(&checked, ExecutionLimits::default()),
@@ -216,7 +216,7 @@ fn child_loan_blocks_early_access_and_remains_live_in_the_joined_result() {
             {access}
         }}"
         );
-        let compiled = compile_source("conflicting_tasks.lang", &source).unwrap();
+        let compiled = compile_mir_test_source("conflicting_tasks.lang", &source).unwrap();
         assert!(check_main(compiled, &AnalysisLimits::default()).is_err());
         assert!(matches!(
             run(&source, false).0,
@@ -234,7 +234,7 @@ fn returning_a_reference_to_worker_storage_fails_at_completion() {
             print_i64(*p);
         }
     "#;
-    let compiled = compile_source("expired_task_result.lang", source).unwrap();
+    let compiled = compile_mir_test_source("expired_task_result.lang", source).unwrap();
     assert!(check_main(compiled, &AnalysisLimits::default()).is_err());
     assert!(matches!(
         run(source, false).0,
@@ -268,7 +268,7 @@ fn joining_the_same_handle_twice_fails_even_for_an_empty_worker() {
             join(move t);
         }
     "#;
-    let compiled = compile_source("duplicate_join.lang", source).unwrap();
+    let compiled = compile_mir_test_source("duplicate_join.lang", source).unwrap();
     assert!(check_main(compiled, &AnalysisLimits::default()).is_err());
     assert!(matches!(
         run(source, true).0,

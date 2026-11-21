@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, dump_analysis, dump_program, execute_checked,
+    analyze_main, check_main, compile_mir_test_source, dump_analysis, dump_program, execute_checked,
     run_cli, CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::dump::DumpMode;
@@ -19,7 +19,7 @@ use some_lang::source::SourceMap;
 use some_lang::types::IntType;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("e2e.lang", text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source("e2e.lang", text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }
@@ -230,7 +230,7 @@ fn use_after_move_cli_is_a_source_rejection() {
 
 #[test]
 fn mismatched_types_are_rejected() {
-    let diagnostics = compile_source(
+    let diagnostics = compile_mir_test_source(
         "mismatch.lang",
         "fn main() -> void { let x: i64 = true; }\n",
     )
@@ -242,7 +242,7 @@ fn mismatched_types_are_rejected() {
 
 #[test]
 fn unreachable_body_type_error_is_rejected() {
-    let diagnostics = compile_source(
+    let diagnostics = compile_mir_test_source(
         "unreachable.lang",
         "fn main() -> void {}\nfn bad() -> i64 { true }\n",
     )
@@ -254,7 +254,7 @@ fn unreachable_body_type_error_is_rejected() {
 
 #[test]
 fn noncopyable_implicit_read_is_rejected() {
-    let diagnostics = compile_source(
+    let diagnostics = compile_mir_test_source(
         "noncopyable.lang",
         "fn main() -> void {\n\
              let @x: i64 = 1;\n\
@@ -372,7 +372,7 @@ fn compiled_program_does_not_retain_the_ast() {
 #[test]
 fn missing_main_is_reported_by_the_check_pipeline() {
     let diagnostics =
-        compile_source("no-main.lang", "fn other() -> void {}\n").expect("source itself compiles");
+        compile_mir_test_source("no-main.lang", "fn other() -> void {}\n").expect("source itself compiles");
     let diagnostics = check_main(diagnostics, &AnalysisLimits::default())
         .expect_err("missing main must be rejected");
     assert!(diagnostics
@@ -433,7 +433,7 @@ fn cli_exit_codes_cover_check_and_dump() {
 
     assert_eq!(run(&["dump", "mir", &path]).0.code, 0);
     assert_eq!(run(&["dump", "schema", &path]).0.code, 0);
-    assert_eq!(run(&["run", &path]).0.code, 0);
+    assert_eq!(run(&["run", "--test-output", &path]).0.code, 0);
 }
 
 #[test]
@@ -448,7 +448,7 @@ fn cli_unknown_and_missing_arguments_are_usage_errors() {
 
 #[test]
 fn calling_an_integer_reports_a_type_error() {
-    let diagnostics = compile_source(
+    let diagnostics = compile_mir_test_source(
         "deferred.lang",
         "fn main() -> void { let f: i64 = 1; f(); }\n",
     )

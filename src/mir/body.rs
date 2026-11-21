@@ -63,6 +63,9 @@ pub enum LocalRole {
 pub enum BindingMutability {
     /// The binding cannot be assigned after initialization.
     Immutable,
+    /// Source assignments are forbidden. Interface dispatch can temporarily
+    /// reborrow the erased reference stored in this binding.
+    Reborrowable,
     /// The binding can be assigned after initialization.
     Mutable,
     /// The binding is mutable but may currently be vacant.

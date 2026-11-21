@@ -1,0 +1,819 @@
+//! A closed program can represent a borrowed interface as a tagged reference.
+//! Constructing a variant stores the original loan. Dispatch matches that tag
+//! before applying the selected implementation to its own receiver.
+
+use super::build::{argument, binding, call, path, unary};
+use super::registry::{same_type, substitute, type_key, Bindings, Registry};
+use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
+use crate::frontend::ast::*;
+use crate::ids::Span;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(crate) struct DynamicViews {
+    views: Vec<View>,
+    indices: BTreeMap<String, usize>,
+    layouts: BTreeMap<String, Layout>,
+    conversions: BTreeSet<(usize, usize)>,
+}
+
+// All instantiations of an interface share the enum and its variant numbers.
+// Only receivers erased to a particular instantiation can reach its methods.
+struct Layout {
+    span: Span,
+    mutable: bool,
+    parameters: Vec<GenericParam>,
+    receivers: Vec<Type>,
+}
+
+impl Layout {
+    fn member(&mut self, ty: &Type) -> usize {
+        if let Some(id) = self.receivers.iter().position(|r| same_type(r, ty)) {
+            return id;
+        }
+        self.receivers.push(ty.clone());
+        self.receivers.len() - 1
+    }
+}
+
+struct View {
+    name: String,
+    erased: Type,
+    syntax: Type,
+    interface: String,
+    arguments: Vec<Type>,
+    mutable: bool,
+    operations: Vec<(String, Vec<Type>)>,
+    members: BTreeSet<usize>,
+    methods: BTreeMap<usize, FnDef>,
+    abstract_erasure: bool,
+    parameters: Vec<GenericParam>,
+}
+
+impl View {
+    fn match_members(&self, operand: Expr, mut arms: Vec<MatchArm>, layout: &Layout) -> Block {
+        if !arms.is_empty() && self.members.len() < layout.receivers.len() {
+            let span = operand.span;
+            arms.push(MatchArm {
+                pattern: Pattern {
+                    kind: PatternKind::Wildcard,
+                    span,
+                },
+                body: call(var("abort", span), vec![], span),
+                span,
+            });
+        }
+        match_body(operand, arms)
+    }
+
+    // Restore the exclusive reference after the implementation's reborrow.
+    // A second call can then use the same view. The ordinary loan checker
+    // validates the returned value together with the restored reference.
+    fn restore_after_dispatch(&self, id: usize, f: &FnDef, invoke: Expr) -> Expr {
+        let span = invoke.span;
+        let returns_value = !matches!(
+            f.result.kind,
+            TypeKind::Primitive(crate::frontend::token::PrimitiveType::Void)
+        );
+        let first = if returns_value {
+            StmtKind::Let(LetStmt {
+                pattern: binding("<result>", span),
+                ty: None,
+                init: Some(invoke),
+                span,
+            })
+        } else {
+            StmtKind::Expr {
+                expr: invoke,
+                semicolon: true,
+            }
+        };
+        let restore = StmtKind::Assign(AssignStmt {
+            target: unary(UnaryOp::Deref, var(&f.params[0].name, span)),
+            op: None,
+            value: self.construct(id, unary(UnaryOp::Move, var("<receiver>", span))),
+            span,
+        });
+        let mut stmts = vec![
+            Stmt { kind: first, span },
+            Stmt {
+                kind: restore,
+                span,
+            },
+        ];
+        if returns_value {
+            stmts.push(Stmt {
+                kind: StmtKind::Expr {
+                    expr: unary(UnaryOp::Move, var("<result>", span)),
+                    semicolon: false,
+                },
+                span,
+            });
+        }
+        Expr {
+            kind: ExprKind::Block(Block {
+                stmts,
+                span,
+                invalid: false,
+            }),
+            span,
+        }
+    }
+
+    fn construct(&self, id: usize, value: Expr) -> Expr {
+        let span = value.span;
+        let callee = Expr {
+            kind: ExprKind::Path(path(&[&self.name, &format!("R{id}")], span)),
+            span,
+        };
+        let TypeKind::Path(layout) = &self.erased.kind else {
+            unreachable!()
+        };
+        let callee = super::apply_type_arguments(callee, layout.segments[0].args.clone(), span);
+        call(callee, vec![argument(value, false)], span)
+    }
+
+    fn arm(&self, id: usize, body: Expr) -> MatchArm {
+        let span = body.span;
+        let payload = binding("<receiver>", span);
+        let pattern = Pattern {
+            kind: PatternKind::Variant {
+                path: path(&[&self.name, &format!("R{id}")], span),
+                payload: Some(vec![payload]),
+            },
+            span,
+        };
+        MatchArm {
+            pattern,
+            body,
+            span,
+        }
+    }
+}
+
+fn match_body(operand: Expr, arms: Vec<MatchArm>) -> Block {
+    let span = operand.span;
+    // The view is uninhabited if the program has no erasure sites for it.
+    let expr = if arms.is_empty() {
+        call(var("abort", span), vec![], span)
+    } else {
+        Expr {
+            kind: ExprKind::Match(Box::new(MatchExpr {
+                operand: Box::new(operand),
+                arms,
+                span,
+            })),
+            span,
+        }
+    };
+    Block {
+        stmts: vec![Stmt {
+            kind: StmtKind::Expr {
+                expr,
+                semicolon: false,
+            },
+            span,
+        }],
+        span,
+        invalid: false,
+    }
+}
+
+fn error(span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(DiagnosticCode::Type(TypeCode::Mismatch), message, span)
+}
+
+fn ident_type(name: &str, span: Span) -> Type {
+    super::named(name, vec![], span)
+}
+
+fn reference(mutable: bool, target: Type, span: Span) -> Type {
+    Type {
+        kind: TypeKind::Reference {
+            mutable,
+            target: Box::new(target),
+        },
+        span,
+        vacant: false,
+    }
+}
+
+fn var(name: &str, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Path(path(&[name], span)),
+        span,
+    }
+}
+
+fn view_syntax(ty: &Type) -> Option<(bool, &PathType)> {
+    let TypeKind::Reference { mutable, target } = &ty.kind else {
+        return None;
+    };
+    let TypeKind::Dyn(view) = &target.kind else {
+        return None;
+    };
+    Some((*mutable, view))
+}
+
+fn contains_param(ty: &Type, param: &str) -> bool {
+    let mut bindings = Bindings::new();
+    bindings.insert(param.into(), ident_type("<erased receiver>", ty.span));
+    !same_type(ty, &substitute(ty, &bindings))
+}
+
+fn conversion_parameters(from: &View, to: &View) -> Vec<GenericParam> {
+    let mut names = BTreeSet::new();
+    from.parameters
+        .iter()
+        .chain(&to.parameters)
+        .filter(|param| names.insert(&param.name))
+        .cloned()
+        .collect()
+}
+
+impl DynamicViews {
+    fn index(&self, ty: &Type) -> Option<usize> {
+        self.indices.get(&type_key(ty)).copied()
+    }
+
+    fn register(
+        &mut self,
+        ty: &Type,
+        assumptions: &[GenericParam],
+        reg: &Registry,
+    ) -> Result<Option<usize>, Diagnostic> {
+        if let Some(index) = self.index(ty) {
+            return Ok(Some(index));
+        }
+        let Some((mutable, path)) = view_syntax(ty) else {
+            return Ok(None);
+        };
+        let last = path
+            .segments
+            .last()
+            .ok_or_else(|| error(ty.span, "missing interface name"))?;
+        let interface = path
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let operations = reg.view(&interface, &last.args, ty.span)?;
+        for (name, _) in &operations {
+            let f = reg
+                .operation(name)
+                .ok_or_else(|| error(ty.span, "missing interface operation"))?;
+            let receiver = &f.generics[0].name;
+            for hidden in super::generics_with_hidden(&f.generics)
+                .iter()
+                .skip(f.generics.len())
+            {
+                if f.params.iter().any(|p| contains_param(&p.ty, &hidden.name))
+                    || contains_param(&f.result, &hidden.name)
+                {
+                    return Err(error(ty.span,format!("dynamic operation `{name}` uses hidden type `{}` in its signature; expose that type as an interface argument",hidden.name)));
+                }
+            }
+            let Some(first) = f.params.first() else {
+                return Err(error(
+                    ty.span,
+                    format!("dynamic operation `{name}` needs a borrowed receiver"),
+                ));
+            };
+            let TypeKind::Reference {
+                mutable: exclusive,
+                target,
+            } = &first.ty.kind
+            else {
+                return Err(error(
+                    ty.span,
+                    format!("dynamic operation `{name}` needs a borrowed receiver"),
+                ));
+            };
+            if !same_type(target, &ident_type(receiver, ty.span))
+                || f.params
+                    .iter()
+                    .skip(1)
+                    .any(|p| contains_param(&p.ty, receiver))
+                || contains_param(&f.result, receiver)
+            {
+                return Err(error(ty.span, format!("dynamic operation `{name}` must use its erased type only in the receiver parameter")));
+            }
+            if *exclusive && !mutable {
+                return Err(error(
+                    ty.span,
+                    format!("dynamic operation `{name}` requires a mutable interface reference"),
+                ));
+            }
+        }
+        let mode = if mutable { "mut" } else { "ref" };
+        let name = format!("<dyn:{mode}:{interface}>");
+        let parameters = super::generics_with_hidden(assumptions)
+            .into_iter()
+            .filter(|p| contains_param(ty, &p.name))
+            .collect();
+        let mut specializes = false;
+        let arguments = last
+            .args
+            .iter()
+            .map(|arg| self.lower_type(arg, assumptions, reg, &mut specializes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let erased = super::named(&name, arguments, ty.span);
+        self.layouts.entry(name.clone()).or_insert_with(|| Layout {
+            span: ty.span,
+            mutable,
+            parameters: (0..last.args.len())
+                .map(|i| GenericParam {
+                    name: format!("<type:{i}>"),
+                    bounds: vec![],
+                    span: ty.span,
+                })
+                .collect(),
+            receivers: vec![],
+        });
+        let index = self.views.len();
+        self.indices.insert(type_key(ty), index);
+        self.indices.insert(type_key(&erased), index);
+        self.views.push(View {
+            name,
+            erased,
+            syntax: ty.clone(),
+            interface,
+            arguments: last.args.clone(),
+            mutable,
+            operations,
+            members: BTreeSet::new(),
+            methods: BTreeMap::new(),
+            abstract_erasure: false,
+            parameters,
+        });
+        Ok(Some(index))
+    }
+
+    pub(crate) fn lower_type(
+        &mut self,
+        ty: &Type,
+        assumptions: &[GenericParam],
+        reg: &Registry,
+        specializes: &mut bool,
+    ) -> Result<Type, Diagnostic> {
+        if let Some(index) = self.register(ty, assumptions, reg)? {
+            *specializes |= !self.views[index].parameters.is_empty();
+            let mut lowered = self.views[index].erased.clone();
+            lowered.vacant = ty.vacant;
+            return Ok(lowered);
+        }
+        let mut result = ty.clone();
+        let mut lower = |component: &mut Type| -> Result<(), Diagnostic> {
+            *component = self.lower_type(component, assumptions, reg, specializes)?;
+            Ok(())
+        };
+        match &mut result.kind {
+            TypeKind::Dyn(_) => {
+                return Err(error(ty.span, "a dynamic interface requires a reference"))
+            }
+            TypeKind::Path(p) => {
+                for arg in p.segments.iter_mut().flat_map(|s| &mut s.args) {
+                    lower(arg)?;
+                }
+            }
+            TypeKind::Reference { target, .. }
+            | TypeKind::Slice(target)
+            | TypeKind::InlineArray {
+                element: target, ..
+            } => lower(target)?,
+            TypeKind::Function { params, result } => {
+                for p in params {
+                    lower(p)?;
+                }
+                lower(result)?;
+            }
+            TypeKind::Tuple(items) => {
+                for item in items {
+                    lower(item)?;
+                }
+            }
+            TypeKind::GeneratorFrame {
+                arguments, yielded, ..
+            } => {
+                for arg in arguments {
+                    lower(arg)?;
+                }
+                lower(yielded)?;
+            }
+            TypeKind::Primitive(_) | TypeKind::Invalid => {}
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn coerce(
+        &mut self,
+        expr: &mut Expr,
+        actual: &Type,
+        expected: &Type,
+        assumptions: &[GenericParam],
+        reg: &Registry,
+    ) -> Result<bool, Diagnostic> {
+        if matches!(
+            actual.kind,
+            TypeKind::Primitive(crate::frontend::token::PrimitiveType::Never)
+        ) {
+            return Ok(false);
+        }
+        let Some(index) = self.register(expected, assumptions, reg)? else {
+            return Ok(false);
+        };
+        if let Some(source) = self.register(actual, assumptions, reg)? {
+            if source == index {
+                return Ok(false);
+            }
+            let (src, dst) = (&self.views[source], &self.views[index]);
+            if dst.mutable && !src.mutable {
+                return Err(error(
+                    expr.span,
+                    "a shared reference cannot provide a mutable interface view",
+                ));
+            }
+            if !reg.view_contains(
+                (&src.interface, &src.arguments),
+                (&dst.interface, &dst.arguments),
+                expr.span,
+            )? {
+                return Err(error(
+                    expr.span,
+                    "the source interface does not guarantee the requested interface view",
+                ));
+            }
+            self.conversions.insert((source, index));
+            let span = expr.span;
+            let value = std::mem::replace(
+                expr,
+                Expr {
+                    kind: ExprKind::Invalid,
+                    span,
+                },
+            );
+            *expr = call(
+                var(&format!("<dyn:{source}:as:{index}>"), span),
+                vec![argument(value, false)],
+                span,
+            );
+            return Ok(true);
+        }
+        let view = &mut self.views[index];
+        let TypeKind::Reference { mutable, target } = &actual.kind else {
+            return Err(error(
+                expr.span,
+                "borrow the receiver before converting it to an interface view",
+            ));
+        };
+        if view.mutable && !mutable {
+            return Err(error(
+                expr.span,
+                "a shared reference cannot provide a mutable interface view",
+            ));
+        }
+        reg.check_view_in(
+            &view.interface,
+            &view.arguments,
+            target,
+            assumptions,
+            expr.span,
+        )?;
+        let abstract_receiver = !view.parameters.is_empty()
+            || super::generics_with_hidden(assumptions)
+                .iter()
+                .any(|p| contains_param(target, &p.name));
+        let span = expr.span;
+        let mut value = std::mem::replace(
+            expr,
+            Expr {
+                kind: ExprKind::Invalid,
+                span,
+            },
+        );
+        if *mutable && !view.mutable {
+            value = unary(UnaryOp::Ref, unary(UnaryOp::Deref, value));
+        }
+        if abstract_receiver {
+            view.abstract_erasure = true;
+            *expr = call(
+                var(&format!("<dyn:{index}:erase>"), span),
+                vec![argument(value, false)],
+                span,
+            );
+        } else {
+            let id = self.layouts.get_mut(&view.name).unwrap().member(target);
+            view.members.insert(id);
+            *expr = view.construct(id, value);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        explicit: &[Type],
+        assumptions: &[GenericParam],
+        reg: &Registry,
+    ) -> Result<Option<FnDef>, Diagnostic> {
+        let Some(index) = self.register(receiver, assumptions, reg)? else {
+            return Ok(None);
+        };
+        let view = &mut self.views[index];
+        let mut candidates = view
+            .operations
+            .iter()
+            .enumerate()
+            .filter(|(_, (op, args))| {
+                op == name
+                    && args.len() >= explicit.len()
+                    && args.iter().zip(explicit).all(|(t, u)| same_type(t, u))
+            });
+        let Some((slot, (_, args))) = candidates.next() else {
+            return Err(error(
+                receiver.span,
+                format!("operation `{name}` is absent from the dynamic interface"),
+            ));
+        };
+        if candidates.next().is_some() {
+            return Err(error(receiver.span, format!("supply type arguments to select an instantiation of dynamic operation `{name}`")));
+        }
+        if let Some(f) = view.methods.get(&slot) {
+            return Ok(Some(f.clone()));
+        }
+        let mut f = reg.operation(name).unwrap().clone();
+        let bindings: Bindings = f
+            .generics
+            .iter()
+            .skip(1)
+            .zip(args)
+            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .collect();
+        f.generics = view.parameters.clone();
+        f.selector = None;
+        f.name = format!("<dyn:{index}:call:{slot}>");
+        f.span = view.syntax.span;
+        f.result = substitute(&f.result, &bindings);
+        for (i, p) in f.params.iter_mut().enumerate() {
+            p.name = format!("<arg:{i}>");
+            p.ty = substitute(&p.ty, &bindings);
+        }
+        let erased = view.erased.clone();
+        f.params[0].ty = if view.mutable {
+            reference(true, erased, receiver.span)
+        } else {
+            erased
+        };
+        view.methods.insert(slot, f.clone());
+        Ok(Some(f))
+    }
+
+    pub(crate) fn adapt_dispatch_receiver(&self, receiver: &Type, call: &mut Expr) {
+        if !self.index(receiver).is_some_and(|i| self.views[i].mutable) {
+            return;
+        }
+        let ExprKind::Call(c) = &mut call.kind else {
+            unreachable!()
+        };
+        let expr = &mut c.args[0].expr;
+        let span = expr.span;
+        let value = std::mem::replace(expr, var("<view>", span));
+        if crate::frontend::check::is_place_expr(&value) {
+            *expr = unary(UnaryOp::ReborrowView, value);
+            return;
+        }
+        *expr = unary(UnaryOp::ReborrowView, var("<view>", span));
+        let init = StmtKind::Let(LetStmt {
+            pattern: binding("<view>", span),
+            ty: None,
+            init: Some(value),
+            span,
+        });
+        let call_span = call.span;
+        let dispatch = std::mem::replace(
+            call,
+            Expr {
+                kind: ExprKind::Invalid,
+                span: call_span,
+            },
+        );
+        call.kind = ExprKind::Block(Block {
+            stmts: vec![
+                Stmt { kind: init, span },
+                Stmt {
+                    kind: StmtKind::Expr {
+                        expr: dispatch,
+                        semicolon: false,
+                    },
+                    span: call_span,
+                },
+            ],
+            span: call_span,
+            invalid: false,
+        });
+    }
+
+    pub(crate) fn finish(&mut self, reg: &Registry) -> Result<Vec<Item>, Diagnostic> {
+        let mut items = Vec::new();
+        // A concrete receiver can reach a narrower view through a chain of
+        // conversions. Keep tag ordinals stable as new members are discovered.
+        loop {
+            let mut changed = false;
+            for &(src, dst) in &self.conversions {
+                let source = &self.views[src];
+                let receivers: Vec<_> = source
+                    .members
+                    .iter()
+                    .map(|&id| self.layouts[&source.name].receivers[id].clone())
+                    .collect();
+                let target = &mut self.views[dst];
+                let layout = self.layouts.get_mut(&target.name).unwrap();
+                for ty in &receivers {
+                    changed |= target.members.insert(layout.member(ty));
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &(src, dst) in &self.conversions {
+            let (from, to) = (&self.views[src], &self.views[dst]);
+            let span = to.syntax.span;
+            let layout = &self.layouts[&from.name];
+            let target = &self.layouts[&to.name];
+            let arms = from
+                .members
+                .iter()
+                .map(|&id| {
+                    let ty = &layout.receivers[id];
+                    let target_id = target
+                        .receivers
+                        .iter()
+                        .position(|r| same_type(r, ty))
+                        .unwrap();
+                    let mut v = var("<receiver>", span);
+                    if from.mutable {
+                        v = if to.mutable {
+                            unary(UnaryOp::Move, v)
+                        } else {
+                            unary(UnaryOp::Ref, unary(UnaryOp::Deref, v))
+                        };
+                    }
+                    from.arm(id, to.construct(target_id, v))
+                })
+                .collect();
+            let name = "<source>";
+            let f = FnDef {
+                name: format!("<dyn:{src}:as:{dst}>"),
+                selector: None,
+                foreign_symbol: None,
+                name_span: span,
+                generics: conversion_parameters(from, to),
+                params: vec![Parameter {
+                    name: name.into(),
+                    name_span: span,
+                    mutable: false,
+                    vacant: false,
+                    ty: from.erased.clone(),
+                    span,
+                }],
+                result: to.erased.clone(),
+                body: from.match_members(unary(UnaryOp::Move, var(name, span)), arms, layout),
+                span,
+            };
+            items.push(Item {
+                kind: ItemKind::Fn(f),
+                span,
+                exported: false,
+            });
+        }
+        for (name, layout) in &self.layouts {
+            let span = layout.span;
+            let variants = layout
+                .receivers
+                .iter()
+                .enumerate()
+                .map(|(id, ty)| EnumVariant {
+                    name: format!("R{id}"),
+                    name_span: span,
+                    span,
+                    payload: VariantPayload::Tuple(vec![reference(
+                        layout.mutable,
+                        ty.clone(),
+                        span,
+                    )]),
+                })
+                .collect();
+            items.push(Item {
+                kind: ItemKind::Enum(EnumDef {
+                    name: name.clone(),
+                    name_span: span,
+                    generics: layout.parameters.clone(),
+                    variants,
+                    span,
+                }),
+                exported: false,
+                span,
+            });
+        }
+        for (index, view) in self.views.iter().enumerate() {
+            let span = view.syntax.span;
+            let layout = &self.layouts[&view.name];
+            if view.abstract_erasure {
+                // The generic checker needs only the signature. Reachable
+                // instantiations construct concrete tagged values instead.
+                let ty_name = "<input>";
+                let mut parameters = view.parameters.clone();
+                parameters.push(GenericParam {
+                    name: ty_name.into(),
+                    bounds: vec![],
+                    span,
+                });
+                items.push(super::fn_item(FnDef {
+                    name: format!("<dyn:{index}:erase>"),
+                    name_span: span,
+                    span,
+                    selector: None,
+                    foreign_symbol: None,
+                    generics: parameters,
+                    params: vec![Parameter {
+                        name: "<source>".into(),
+                        name_span: span,
+                        mutable: false,
+                        vacant: false,
+                        ty: ident_type(ty_name, span),
+                        span,
+                    }],
+                    result: view.erased.clone(),
+                    body: match_body(var("<source>", span), vec![]),
+                }));
+            }
+            for (&slot, signature) in &view.methods {
+                let mut f = signature.clone();
+                let (operation, args) = &view.operations[slot];
+                let mut arms = Vec::new();
+                for &id in &view.members {
+                    let ty = &layout.receivers[id];
+                    let arguments = std::iter::once(ty)
+                        .chain(args)
+                        .cloned()
+                        .map(Some)
+                        .collect::<Vec<_>>();
+                    let selected = reg.select(operation, &arguments, span)?;
+                    let mut callee = var(&selected.function, span);
+                    if !selected.generics.is_empty() {
+                        callee = Expr {
+                            kind: ExprKind::Generic(GenericExpr {
+                                base: Box::new(callee),
+                                args: selected.generics,
+                                args_span: span,
+                                span,
+                            }),
+                            span,
+                        };
+                    }
+                    let mut recv = var("<receiver>", span);
+                    if view.mutable {
+                        let exclusive = matches!(
+                            reg.operation(operation).unwrap().params[0].ty.kind,
+                            TypeKind::Reference { mutable: true, .. }
+                        );
+                        recv = unary(
+                            if exclusive {
+                                UnaryOp::RefMut
+                            } else {
+                                UnaryOp::Ref
+                            },
+                            unary(UnaryOp::Deref, recv),
+                        );
+                    }
+                    let mut actuals = vec![argument(recv, f.params[0].vacant)];
+                    for p in f.params.iter().skip(1) {
+                        let val = var(&p.name, span);
+                        actuals.push(argument(unary(UnaryOp::Move, val), p.vacant));
+                    }
+                    let invoke = call(callee, actuals, span);
+                    let body = if view.mutable {
+                        view.restore_after_dispatch(id, &f, invoke)
+                    } else {
+                        invoke
+                    };
+                    arms.push(view.arm(id, body));
+                }
+                let mut operand = var(&f.params[0].name, span);
+                if view.mutable {
+                    operand = unary(UnaryOp::Move, unary(UnaryOp::Deref, operand));
+                }
+                f.body = view.match_members(operand, arms, layout);
+                items.push(Item {
+                    kind: ItemKind::Fn(f),
+                    exported: false,
+                    span,
+                });
+            }
+        }
+        Ok(items)
+    }
+}

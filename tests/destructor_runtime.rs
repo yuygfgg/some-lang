@@ -1,8 +1,8 @@
-use some_lang::driver::{build_runtime_program, compile_source};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
 fn execute(source: &str) -> ExecutionOutcome {
-    let program = compile_source("destructor.lang", source).expect("typed program");
+    let program = compile_mir_test_source("destructor.lang", source).expect("typed program");
     let main = program.body_of[&program.entry_main().unwrap().def_id];
     Machine::new(
         &build_runtime_program(&program),

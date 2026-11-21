@@ -460,6 +460,7 @@ impl PreparedBodyShape {
         builder.guarded_moves.clone_from(&self.shape.guarded_moves);
         builder.safe_arithmetic.clone_from(&self.shape.safe_arithmetic);
         builder.scalar_locals.clone_from(&self.shape.scalar_locals);
+        builder.inline_lengths.clone_from(&self.shape.inline_lengths);
         for (place, slot) in self.shape.places() {
             builder = builder.place(*place, *slot);
         }
@@ -1368,11 +1369,48 @@ enum PathWrite {
     Other,
 }
 
+type ArrayPathLengths = BTreeMap<Vec<FieldStep>, u64>;
+
+impl PathWrite {
+    fn lengths(
+        &self,
+        definitions: &Definitions,
+        locals: &BTreeMap<LocalId, ArrayPathLengths>,
+    ) -> ArrayPathLengths {
+        let (kind, fields) = match self {
+            Self::Construct(kind, fields) => (kind, fields),
+            Self::Transfer(source) => return locals.get(source).cloned().unwrap_or_default(),
+            Self::Other => return ArrayPathLengths::new(),
+        };
+        let mut lengths = ArrayPathLengths::new();
+        if matches!(kind, AggregateKind::Array { .. } | AggregateKind::InlineArray { .. }) {
+            lengths.insert(Vec::new(), fields.len() as u64);
+        }
+        let steps = construct_field_steps(definitions, kind, fields.len()).unwrap_or_default();
+        for (step, operand) in steps.into_iter().zip(fields) {
+            let Some(paths) = operand.as_local().and_then(|source| locals.get(&source)) else {
+                continue;
+            };
+            for (path, length) in paths {
+                if path.len() < MAX_FIELD_DEPTH {
+                    let child = std::iter::once(step).chain(path.iter().copied()).collect();
+                    lengths.insert(child, *length);
+                }
+            }
+        }
+        lengths
+    }
+}
+
 fn construct_field_steps(
     definitions: &Definitions,
     kind: &AggregateKind,
+    arity: usize,
 ) -> Option<Vec<FieldStep>> {
     match kind {
+        AggregateKind::Array { .. } | AggregateKind::InlineArray { .. } => {
+            Some((0..arity as u64).map(FieldStep::Element).collect())
+        }
         AggregateKind::Tuple(elements) => Some(
             (0..elements.len())
                 .map(|index| FieldStep::Tuple(u32::try_from(index).unwrap_or(u32::MAX)))
@@ -1399,9 +1437,8 @@ fn construct_field_steps(
 
 /// Compute provably known array lengths below local aggregate paths.
 ///
-/// This complements the direct-local length analysis: an array literal stored
-/// into a record field or tuple component keeps its length through structural
-/// construction and store/copy/move chains.
+/// Keep a length at a structural path only if every write agrees on it.
+/// Each array element has its own path, so rows can have different lengths.
 fn analyze_array_path_lengths(
     body: &TypedBody,
     definitions: &Definitions,
@@ -1480,112 +1517,25 @@ fn analyze_array_path_lengths(
         }
     }
 
-    let mut maps: BTreeMap<LocalId, BTreeMap<Vec<FieldStep>, u64>> = BTreeMap::new();
-    let mut poisoned: BTreeSet<LocalId> = BTreeSet::new();
+    let mutated = mutated_array_roots(body, definitions);
+    let mut maps = BTreeMap::new();
     loop {
         let mut changed = false;
         for (local, local_writes) in &writes {
-            if poisoned.contains(local) {
+            if mutated.contains(local) {
                 continue;
             }
-            if local_writes
+            let candidate = local_writes
                 .iter()
-                .any(|write| matches!(write, PathWrite::Other))
-            {
-                poisoned.insert(*local);
-                if maps.remove(local).is_some() {
-                    changed = true;
-                }
-                continue;
-            }
-            let mut candidate: BTreeMap<Vec<FieldStep>, u64> = BTreeMap::new();
-            let mut conflict = false;
-            let mut unknown = false;
-            for write in local_writes {
-                let contribution = match write {
-                    PathWrite::Transfer(source) => {
-                        // A transfer from a local whose paths are unknown (for
-                        // example a parameter, an uninitialized binding, or a
-                        // poisoned join) makes this local's paths unknown too.
-                        // Treating the missing map as an empty contribution
-                        // would let a literal on another path win.
-                        if poisoned.contains(source) || !writes.contains_key(source) {
-                            unknown = true;
-                            BTreeMap::new()
-                        } else {
-                            maps.get(source).cloned().unwrap_or_default()
-                        }
-                    }
-                    PathWrite::Construct(kind, fields) => {
-                        let mut result = BTreeMap::new();
-                        match kind {
-                            AggregateKind::Array { .. } => {
-                                result.insert(Vec::new(), fields.len() as u64);
-                            }
-                            AggregateKind::InlineArray { length, .. } => {
-                                result.insert(Vec::new(), *length);
-                            }
-                            _ => {
-                                let Some(steps) = construct_field_steps(definitions, kind) else {
-                                    unknown = true;
-                                    continue;
-                                };
-                                if steps.len() != fields.len() {
-                                    unknown = true;
-                                    continue;
-                                }
-                                for (step, operand) in steps.into_iter().zip(fields) {
-                                    let crate::mir::Operand::Local(source) = operand else {
-                                        continue;
-                                    };
-                                    // A source without a known path map (a
-                                    // parameter, an uninitialized binding, or
-                                    // a poisoned join) must poison the whole
-                                    // construction rather than contributing an
-                                    // empty map that lets another arm's
-                                    // literal win.
-                                    let Some(source_paths) = maps.get(source) else {
-                                        unknown = true;
-                                        continue;
-                                    };
-                                    for (path, length) in source_paths {
-                                        let mut path = path.clone();
-                                        path.insert(0, step);
-                                        result.insert(path, *length);
-                                    }
-                                }
-                            }
-                        }
-                        result
-                    }
-                    PathWrite::Other => BTreeMap::new(),
-                };
-                for (path, length) in contribution {
-                    match candidate.get(&path).copied() {
-                        Some(existing) if existing != length => conflict = true,
-                        Some(_) => {}
-                        None => {
-                            candidate.insert(path, length);
-                        }
-                    }
-                }
-            }
-            if conflict || unknown {
-                poisoned.insert(*local);
-                if maps.remove(local).is_some() {
-                    changed = true;
-                }
-                continue;
-            }
-            if maps.get(local) != Some(&candidate) {
-                if candidate.is_empty() {
-                    if maps.remove(local).is_some() {
-                        changed = true;
-                    }
-                } else {
-                    maps.insert(*local, candidate);
-                    changed = true;
-                }
+                .map(|write| write.lengths(definitions, &maps))
+                .reduce(|mut common, next| {
+                    common.retain(|path, length| next.get(path) == Some(length));
+                    common
+                })
+                .unwrap_or_default();
+            if !candidate.is_empty() && maps.get(local) != Some(&candidate) {
+                maps.insert(*local, candidate);
+                changed = true;
             }
         }
         if !changed {
@@ -1593,8 +1543,6 @@ fn analyze_array_path_lengths(
         }
     }
 
-    let mutated = mutated_array_roots(body, definitions);
-    maps.retain(|local, _| !mutated.contains(local));
     maps.into_iter()
         .filter_map(|(local, paths)| {
             local_slots.get(&local).map(|slot| {
@@ -2246,6 +2194,9 @@ fn allocate_field_schema(
             }
         }
         Some(TypeKind::InlineArray { element, length }) => {
+            if parent_type == layout_type {
+                builder.inline_lengths.insert(parent, *length);
+            }
             *array_elements = array_elements.saturating_add(*length);
             if *array_elements > DEFAULT_MAX_INLINE_ARRAY_ELEMENTS as u64 {
                 return Err(PrepareError::InlineArrayTooLarge {
@@ -3406,6 +3357,7 @@ pub fn prepare_body_shape_with_constants(
         let copyable =
             crate::types::properties::is_copyable_shape(definitions, types, declaration.ty);
         let writable = declaration.binding_mutability.is_mutable()
+            || declaration.binding_mutability == crate::mir::BindingMutability::Reborrowable
             || matches!(declaration.role, LocalRole::Temporary);
 
         builder = builder

@@ -11,7 +11,7 @@ fn generic_callbacks_across_two_yields_preserve_frame_drop_order() {
     use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
     let source = include_str!("support/higher_order_generator.lang");
-    let program = compile_source("higher_order_generator.lang", source).unwrap();
+    let program = some_lang::driver::compile_mir_test_source("higher_order_generator.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let expected = b"12|a34|a5b6|a17b29c..";
     assert!(matches!(
@@ -128,7 +128,7 @@ fn closures_and_generator_frames_keep_the_construction_type_arguments() {
         fn relay<T>(x: T) -> T {
             let pass = |v: T| move v;
             let @g = once(pass(move x));
-            match (resume(&mut g)) {
+            match (next(&mut g)) {
                 Option::Some(item) => move item,
                 Option::None => abort(),
             }

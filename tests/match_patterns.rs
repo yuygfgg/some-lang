@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::frontend::parse_source;
 use some_lang::ids::{BodyId, DefId};
 use some_lang::mir::body::{
@@ -131,7 +131,7 @@ impl Finalized {
 }
 
 fn diagnostics(text: &str) -> Vec<some_lang::diagnostic::Diagnostic> {
-    match compile_source("match.lang", text) {
+    match compile_mir_test_source("match.lang", text) {
         Ok(_) => Vec::new(),
         Err(diagnostics) => diagnostics,
     }
@@ -199,7 +199,7 @@ fn integer(value: &ObservedValue, expected: u64) -> bool {
 
 #[test]
 fn record_construction_field_read_and_assignment_run() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "record.lang",
         "struct Pair { left: i64; right: i64; }\n\
          fn main() -> void {}\n\
@@ -308,7 +308,7 @@ fn record_fields_evaluate_in_written_order() {
 
 #[test]
 fn enum_unit_and_tuple_construction_and_match_run() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "enum.lang",
         "enum Maybe { Some(i64), None }\n\
          fn main() -> void {}\n\
@@ -386,7 +386,7 @@ fn enum_match_dispatches_once_and_preserves_payload_order() {
         fn compute() -> i64 { f(E::A(0)) + f(E::A(7)) + f(E::B) + f(E::C) }
         fn main() -> void {}
     "#;
-    let compiled = compile_source("ordered_payloads.lang", source).unwrap();
+    let compiled = compile_mir_test_source("ordered_payloads.lang", source).unwrap();
     assert!(integer(&compute_value(compiled, "compute"), 13));
     let mir = finalized(source);
     let body = mir.body("f");
@@ -471,7 +471,7 @@ fn bool_match_variants_and_wildcards_are_exhaustive() {
         "{duplicate:?}"
     );
 
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "bool_match.lang",
         "fn main() -> void {}\n\
          fn compute() -> i64 {\n\
@@ -513,7 +513,7 @@ fn integer_match_requires_a_wildcard_and_detects_duplicates() {
         "{duplicate:?}"
     );
 
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "int_match.lang",
         "fn main() -> void {}\n\
          fn compute() -> i64 {\n\
@@ -553,7 +553,7 @@ fn a_single_variant_with_irrefutable_payloads_can_bind_in_let_and_for() {
             for (Item::Number(i) in move values) { print_i64(i); }
         }
     "#;
-    let program = compile_source("single_variant_bindings.lang", source).expect("compile");
+    let program = compile_mir_test_source("single_variant_bindings.lang", source).expect("compile");
     let checked = check_main(program, &AnalysisLimits::default()).expect("check");
     assert!(matches!(
         execute_checked(&checked, ExecutionLimits::unlimited()),
@@ -619,7 +619,7 @@ fn struct_patterns_destructure_ignore_fields_and_reject_duplicates() {
 
 #[test]
 fn nested_enum_patterns_match_payload_components() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "nested.lang",
         "enum Bad { Bad }\n\
          fn main() -> void {}\n\
@@ -639,7 +639,7 @@ fn nested_enum_patterns_match_payload_components() {
 
 #[test]
 fn borrowed_match_binds_shared_references_and_reads_through_deref() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "borrowed.lang",
         "struct Pair { left: i64; right: i64; }\n\
          fn main() -> void {}\n\
@@ -681,7 +681,7 @@ fn borrowed_match_binds_shared_references_and_reads_through_deref() {
 
 #[test]
 fn nested_borrowed_pattern_binds_component_references() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "borrowed_nested.lang",
         "enum Maybe { Some(i64), None }\n\
          fn main() -> void {}\n\
@@ -700,7 +700,7 @@ fn nested_borrowed_pattern_binds_component_references() {
 
 #[test]
 fn match_evaluates_operand_once_and_effectful_arm_runs_once() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "effects.lang",
         "fn main() -> void {}\n\
          fn compute() -> i64 {\n\
@@ -738,7 +738,7 @@ fn match_evaluates_operand_once_and_effectful_arm_runs_once() {
 
 #[test]
 fn analysis_supports_tag_switches_for_source_matches() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "checked.lang",
         "enum Maybe { Some(i64), None }\n\
          fn main() -> void {\n\
@@ -759,7 +759,7 @@ fn analysis_supports_tag_switches_for_source_matches() {
 
 #[test]
 fn generic_record_and_enum_arguments_are_inferred() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "generic.lang",
         "struct Pair<A, B> { left: A; right: B; }\n\
          enum Choice<T> { Yes(T), No }\n\

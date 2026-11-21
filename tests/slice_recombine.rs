@@ -9,7 +9,7 @@ mod native;
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ObservedValue};
 use some_lang::types::prelude::IntrinsicKind;
@@ -17,7 +17,7 @@ use some_lang::types::prelude::IntrinsicKind;
 use support::prelude::intrinsic_kind;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }

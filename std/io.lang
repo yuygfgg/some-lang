@@ -1,0 +1,66 @@
+import io_bytes as bytes;
+export import io_error;
+
+// The reference keeps the file borrowed until the last copy of its Fd expires.
+export struct Fd { private raw: i32; private owner: Option<&File>; }
+export struct File { private raw: i32; }
+
+extern "C" fn some_fd_open(path: &[u8], mode: i32) -> i32 model { model_unknown::<i32>() }
+extern "C" fn some_fd_close(fd: i32) -> i32 model { model_unknown::<i32>() }
+extern "C" fn some_fd_read(fd: i32, dst: &mut [u8]) -> i64 model {
+    let @n: usize = 0;
+    while (n < len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[n] = model_unknown::<u8>();
+        n += 1;
+    }
+    model_unknown::<i64>()
+}
+
+export fn stdin() -> Fd { Fd { raw: 0, owner: Option::None } }
+export fn stdout() -> Fd { Fd { raw: 1, owner: Option::None } }
+export fn stderr() -> Fd { Fd { raw: 2, owner: Option::None } }
+
+fn open_mode(path: &[u8], mode: i32) -> Result<File, IoError> {
+    let raw = unsafe { some_fd_open(path, mode) };
+    if (raw < 0) { return Result::Err(IoError::Os(-raw)); }
+    Result::Ok(File { raw: raw })
+}
+
+export fn open_read(path: &[u8]) -> Result<File, IoError> { open_mode(path, 0) }
+export fn create(path: &[u8]) -> Result<File, IoError> { open_mode(path, 1) }
+export fn append(path: &[u8]) -> Result<File, IoError> { open_mode(path, 2) }
+
+export fn descriptor(file: &File) -> Fd { Fd { raw: (*file).raw, owner: Option::Some(file) } }
+
+fn close_file(file: &mut File) -> i32 {
+    let fd = (*file).raw;
+    (*file).raw = -1;
+    if (fd < 0) { return 0; }
+    unsafe { some_fd_close(fd) }
+}
+
+drop(file: &mut File) { close_file(file); }
+
+export fn close(@file: File) -> Result<void, IoError> {
+    let code = close_file(&mut file);
+    if (code < 0) { return Result::Err(IoError::Os(-code)); }
+    Result::Ok(())
+}
+
+// A short read leaves the rest of dst intact. Zero means EOF for a nonempty dst.
+export fn read(fd: Fd, dst: &mut [u8]) -> Result<usize, IoError> {
+    bytes::count(unsafe { some_fd_read(fd.raw, dst) })
+}
+
+fn write_raw(raw: i32, src: &[u8]) -> Result<usize, IoError> {
+    bytes::count(unsafe { bytes::some_fd_write(raw, src) })
+}
+
+export fn write(fd: Fd, src: &[u8]) -> Result<usize, IoError> {
+    write_raw(fd.raw, src)
+}
+
+export fn write_all(fd: Fd, src: &[u8]) -> Result<void, IoError> {
+    bytes::write_all_with(src, |part: &[u8]| with (raw = fd.raw) { write_raw(raw, part) })
+}

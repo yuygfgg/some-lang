@@ -1,11 +1,11 @@
 //! Runtime regressions for generator loan-survivor guards.
 
-use some_lang::driver::{build_runtime_program, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ResourceErrorKind};
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -38,11 +38,11 @@ fn main() -> void {
     let x: i64 = 5;
     let r = &x;
     let @g = one(r);
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { print_i64(*v); drop v; },
         Option::None => { abort(); },
     }
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { drop v; print_i64(-1); },
         Option::None => { print_i64(-1); },
     }
@@ -57,7 +57,7 @@ fn main() -> void {
     let x: i64 = 5;
     let r = &x;
     let @g = one(r);
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { drop v; },
         Option::None => { abort(); },
     }
@@ -75,11 +75,11 @@ gen scratch() -> &mut i64 {
 fn main() -> void {
     let @g = scratch();
     let @item: &mut i64;
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { item = move v; },
         Option::None => { return; },
     }
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { drop v; },
         Option::None => { print_i64(1); },
     }
@@ -92,7 +92,7 @@ fn main() -> void {
 fn dropping_a_yielded_row_view_leaves_its_frame_sibling_internal() {
     for finish in [
         "drop frame;",
-        "match (resume(&mut frame)) { Option::None => {}, Option::Some(_) => { abort(); }, }",
+        "match (next(&mut frame)) { Option::None => {}, Option::Some(_) => { abort(); }, }",
     ] {
         let source = format!(
             r#"
@@ -104,7 +104,7 @@ fn dropping_a_yielded_row_view_leaves_its_frame_sibling_internal() {
             }}
             fn main() -> void {{
                 let @frame = halves();
-                match (resume(&mut frame)) {{
+                match (next(&mut frame)) {{
                     Option::Some(a) => {{ drop a; }},
                     Option::None => {{ abort(); }},
                 }}

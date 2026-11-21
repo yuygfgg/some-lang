@@ -9,12 +9,12 @@ mod support;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    analyze_main, check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -66,15 +66,15 @@ fn forwarded_frame_resumes_at_its_saved_state() {
             if (n > 0) { let saved = &mut x; yield *saved; }
         }
         fn main() -> void {
-            let @g = mixed(1); let a = resume(&mut g); drop a;
-            let @h = id(move g); let b = resume(&mut h); drop b;
+            let @g = mixed(1); let a = next(&mut g); drop a;
+            let @h = id(move g); let b = next(&mut h); drop b;
             let v = move h; drop v;
         }
     "#;
     reject("forward_suspended.lang", source);
     let completed = source.replace(
         "let v = move h;",
-        "let c = resume(&mut h); drop c; let v = move h;",
+        "let c = next(&mut h); drop c; let v = move h;",
     );
     run("forward_completed.lang", &completed);
     let abort = source.replace("let saved = &mut x; yield *saved;", "abort();");
@@ -101,10 +101,10 @@ fn yielded_loan_survives_forwarding_and_handle_moves() {
         fn main() -> void {{
             let @xs: [i64; 2] = [4, 5];
             let @a = array(); push(&mut a, elements(&mut xs));
-            let @b = id(move a); let x = resume(&mut b[0]); let @c = move b;"#
+            let @b = id(move a); let x = next(&mut b[0]); let @c = move b;"#
     );
     for operation in [
-        "let y = resume(&mut c[0]); drop y;",
+        "let y = next(&mut c[0]); drop y;",
         "clear(&mut c);",
         "drop c;",
     ] {
@@ -115,9 +115,9 @@ fn yielded_loan_survives_forwarding_and_handle_moves() {
     }
     run(
         "end_array_item.lang",
-        &format!("{prefix} drop x; let y = resume(&mut c[0]); drop y; drop c; }}"),
+        &format!("{prefix} drop x; let y = next(&mut c[0]); drop y; drop c; }}"),
     );
-    let source = format!("{SCRATCH} fn main() -> void {{ let @a = array(); push(&mut a, scratch_mut()); let item = resume(&mut a[0]); drop item; let @b = move a; let next = resume(&mut b[0]); drop next; drop b; }}");
+    let source = format!("{SCRATCH} fn main() -> void {{ let @a = array(); push(&mut a, scratch_mut()); let item = next(&mut a[0]); drop item; let @b = move a; let next = next(&mut b[0]); drop next; drop b; }}");
     run("suspended_array_handle.lang", &source);
 }
 
@@ -126,7 +126,7 @@ fn captured_frames_retain_their_lenders() {
     let prefix = format!(
         r#"{EXTERNAL} fn main() -> void {{
         let @xs: [i64; 2] = [4, 5]; let g = elements(&mut xs);
-        let @f = || with (frame = move g) {{ resume(&mut frame) }};
+        let @f = || with (frame = move g) {{ next(&mut frame) }};
         let a = f();"#
     );
     reject(
@@ -138,7 +138,7 @@ fn captured_frames_retain_their_lenders() {
         &format!("{prefix} drop f; drop a; }}"),
     );
     run("captured_end.lang", &format!("{prefix} drop a; drop f; }}"));
-    let pinned = format!("{SCRATCH} fn main() -> void {{ let g = scratch_mut(); let @f = || with (frame = move g) {{ let a = resume(&mut frame); drop a; }}; f(); let h = move f; drop h; }}");
+    let pinned = format!("{SCRATCH} fn main() -> void {{ let g = scratch_mut(); let @f = || with (frame = move g) {{ let a = next(&mut frame); drop a; }}; f(); let h = move f; drop h; }}");
     reject("captured_pin.lang", &pinned);
 }
 
@@ -163,7 +163,7 @@ fn scratch_internal_borrow_blocks_inline_movement_after_item_drop() {
         "{SCRATCH}\
          fn main() -> void {{\n\
              let @g = scratch_mut();\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
              let @h = move g;\n\
              drop h;\n\
@@ -178,7 +178,7 @@ fn scratch_box_handle_move_and_unbox_follow_payload_addresses() {
         "{SCRATCH}\
          fn main() -> void {{\n\
              let @b = boxed(scratch_mut());\n\
-             let a = resume(&mut *b);\n\
+             let a = next(&mut *b);\n\
              drop a;\n\
              let @c = move b;\n\
              drop c;\n\
@@ -190,7 +190,7 @@ fn scratch_box_handle_move_and_unbox_follow_payload_addresses() {
         "{SCRATCH}\
          fn main() -> void {{\n\
              let @b = boxed(scratch_mut());\n\
-             let a = resume(&mut *b);\n\
+             let a = next(&mut *b);\n\
              drop a;\n\
              let h = unbox(move b);\n\
              drop h;\n\
@@ -205,9 +205,9 @@ fn scratch_completed_inline_frame_moves_and_runs() {
         "{SCRATCH}\
          fn main() -> void {{\n\
              let @g = scratch_mut();\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
-             let b = resume(&mut g);\n\
+             let b = next(&mut g);\n\
              drop b;\n\
              let @h = move g;\n\
              drop h;\n\
@@ -232,12 +232,12 @@ fn external_lender_only_frame_moves_between_yields() {
          fn main() -> void {{\n\
              let @values: [u8; 3] = [1, 2, 3];\n\
              let @g = each_mut(&mut values[..]);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              match (move a) {{ Option::Some(v) => {{ print_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
              let @h = move g;\n\
-             let b = resume(&mut h);\n\
+             let b = next(&mut h);\n\
              match (move b) {{ Option::Some(v) => {{ print_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
-             let c = resume(&mut h);\n\
+             let c = next(&mut h);\n\
              match (move c) {{ Option::Some(v) => {{ print_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
              drop h;\n\
              print_i64((values[0] as i64) + (values[1] as i64) + (values[2] as i64));\n\
@@ -253,11 +253,11 @@ fn external_lender_box_handle_and_unbox_are_allowed_while_suspended() {
          fn main() -> void {{\n\
              let @values: [u8; 3] = [4, 5, 6];\n\
              let @b = boxed(each_mut(&mut values[..]));\n\
-             let a = resume(&mut *b);\n\
+             let a = next(&mut *b);\n\
              drop a;\n\
              let @c = move b;\n\
              let @d = unbox(move c);\n\
-             let e = resume(&mut d);\n\
+             let e = next(&mut d);\n\
              match (move e) {{ Option::Some(v) => {{ print_i64((*v) as i64); }}, Option::None => {{}} }}\n\
              drop d;\n\
          }}\n"
@@ -280,13 +280,13 @@ fn mixed_generator_moves_in_states_without_a_self_borrow() {
         "{MIXED}\
          fn main() -> void {{\n\
              let @g = mixed(1);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              match (move a) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{}} }}\n\
              let @h = move g;\n\
-             let b = resume(&mut h);\n\
+             let b = next(&mut h);\n\
              match (move b) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{}} }}\n\
              drop b;\n\
-             let c = resume(&mut h);\n\
+             let c = next(&mut h);\n\
              drop c;\n\
              let @i = move h;\n\
              drop i;\n\
@@ -301,9 +301,9 @@ fn mixed_generator_rejects_a_move_from_the_self_borrowing_yield_state() {
         "{MIXED}\
          fn main() -> void {{\n\
              let @g = mixed(1);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
-             let b = resume(&mut g);\n\
+             let b = next(&mut g);\n\
              drop b;\n\
              let @h = move g;\n\
              drop h;\n\
@@ -318,10 +318,10 @@ fn mixed_generator_completion_cleanup_is_observable_once() {
         "{MIXED}\
          fn main() -> void {{\n\
              let @g = mixed(1);\n\
-             let a0 = resume(&mut g);\n\
-             let a1 = resume(&mut g);\n\
-             let a2 = resume(&mut g);\n\
-             let a3 = resume(&mut g);\n\
+             let a0 = next(&mut g);\n\
+             let a1 = next(&mut g);\n\
+             let a2 = next(&mut g);\n\
+             let a3 = next(&mut g);\n\
              match (move a2) {{ Option::Some(v) => {{ print_i64(v + 100); }}, Option::None => {{ print_i64(-1); }} }}\n\
              match (move a3) {{ Option::Some(v) => {{ print_i64(v + 100); }}, Option::None => {{ print_i64(-1); }} }}\n\
              drop a0;\n\
@@ -340,10 +340,10 @@ fn generator_mobility_analysis_is_deterministic_and_limited() {
          fn main() -> void {{\n\
              let @values: [u8; 3] = [1, 2, 3];\n\
              let @g = each_mut(&mut values[..]);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
              let @h = move g;\n\
-             let b = resume(&mut h);\n\
+             let b = next(&mut h);\n\
              drop b;\n\
              drop h;\n\
          }}\n"
@@ -383,7 +383,7 @@ fn external_yield_allows_the_suspended_move_while_the_item_is_live() {
          fn main() -> void {{\n\
              let @values: [u8; 3] = [1, 2, 3];\n\
              let @g = each_mut(&mut values[..]);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              let @h = move g;\n\
              drop a;\n\
              drop h;\n\
@@ -399,10 +399,10 @@ fn external_yield_allows_reentry_after_the_item_is_dropped() {
          fn main() -> void {{\n\
              let @values: [u8; 3] = [7, 8, 9];\n\
              let @g = each_mut(&mut values[..]);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
              let @h = move g;\n\
-             let b = resume(&mut h);\n\
+             let b = next(&mut h);\n\
              match (move b) {{ Option::Some(v) => {{ print_i64((*v) as i64); }}, Option::None => {{}} }}\n\
              drop h;\n\
          }}\n"
@@ -418,8 +418,8 @@ fn early_return_before_a_later_yield_completes_once() {
     }\n\
     fn main() -> void {\n\
         let @g = early(true);\n\
-        let a = resume(&mut g);\n\
-        let b = resume(&mut g);\n\
+        let a = next(&mut g);\n\
+        let b = next(&mut g);\n\
         match (move a) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
         match (move b) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
         let @h = move g;\n\
@@ -430,7 +430,7 @@ fn early_return_before_a_later_yield_completes_once() {
 #[test]
 fn a_completed_counted_loop_releases_its_self_borrow() {
     for count in 0..=3 {
-        let resumes = "{ let r = resume(&mut frame); drop r; }".repeat(count + 1);
+        let resumes = "{ let r = next(&mut frame); drop r; }".repeat(count + 1);
         let source = format!(
             "gen counter() -> i64 {{
                 let @a: [i64; 1] = [7];

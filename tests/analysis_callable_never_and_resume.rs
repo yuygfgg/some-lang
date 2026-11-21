@@ -8,11 +8,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -47,12 +47,12 @@ fn immutable_generator_frame_resume_is_rejected() {
     let source = "gen c(n: i64) -> i64 { yield n; }\n\
         fn main() -> void {\n\
             let g = c(2);\n\
-            match (resume(&mut g)) {\n\
+            match (next(&mut g)) {\n\
                 Option::Some(v) => print_i64(v),\n\
                 Option::None => {}\n\
             }\n\
         }\n";
-    let diagnostics = compile_source("stability_immutable_frame.lang", source)
+    let diagnostics = compile_mir_test_source("stability_immutable_frame.lang", source)
         .expect_err("an exclusive resume borrow requires a mutable binding");
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
@@ -65,7 +65,7 @@ fn immutable_generator_frame_resume_is_rejected() {
     let mutable = "gen c(n: i64) -> i64 { yield n; }\n\
         fn main() -> void {\n\
             let @g = c(2);\n\
-            match (resume(&mut g)) {\n\
+            match (next(&mut g)) {\n\
                 Option::Some(v) => print_i64(v),\n\
                 Option::None => {}\n\
             }\n\
@@ -81,10 +81,10 @@ fn immutable_boxed_frame_resume_is_rejected() {
     let source = "gen c(n: i64) -> i64 { yield n; }\n\
         fn main() -> void {\n\
             let source = boxed(c(2));\n\
-            let a = resume(&mut *source);\n\
+            let a = next(&mut *source);\n\
             drop a;\n\
         }\n";
-    let diagnostics = compile_source("stability_immutable_boxed_frame.lang", source)
+    let diagnostics = compile_mir_test_source("stability_immutable_boxed_frame.lang", source)
         .expect_err("an exclusive borrow through an immutable box requires `@`");
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
@@ -137,7 +137,7 @@ fn documented_conservatism_stays_rejected_because_the_runtime_rejects_it() {
         fn main() -> void {\n\
             let f = g();\n\
             let @h = move f;\n\
-            let item = match (resume(&mut h)) { Option::Some(v) => move v, Option::None => abort() };\n\
+            let item = match (next(&mut h)) { Option::Some(v) => move v, Option::None => abort() };\n\
             let i = move h;\n\
             *item = 5;\n\
             drop i;\n\
@@ -177,7 +177,7 @@ fn generator_growth_and_reentry_with_a_live_child_are_rejected() {
         fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }\n\
         fn main() -> void {\n\
             let @a = wrap(scratch_mut());\n\
-            let x = resume(&mut a[0]);\n\
+            let x = next(&mut a[0]);\n\
             drop x;\n\
             push(&mut a, scratch_mut());\n\
             drop a;\n\
@@ -196,8 +196,8 @@ fn generator_growth_and_reentry_with_a_live_child_are_rejected() {
         fn main() -> void {\n\
             let @xs: [i64; 3] = [1, 2, 3];\n\
             let @g = each_mut(&mut xs);\n\
-            let a = resume(&mut g);\n\
-            let b = resume(&mut g);\n\
+            let a = next(&mut g);\n\
+            let b = next(&mut g);\n\
             drop a;\n\
             drop b;\n\
         }\n",

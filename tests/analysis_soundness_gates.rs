@@ -8,13 +8,13 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    check_main, compile_source, dump_analysis, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, dump_analysis, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::ids::{SlotId, StorageRoleId};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -33,7 +33,7 @@ fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_source(name, source) {
+    let program = match compile_mir_test_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);
@@ -63,7 +63,7 @@ fn analysis_text(checked: &CheckedProgram) -> String {
 }
 
 fn assert_no_accepted_resource_violation(name: &str, source: &str) -> Option<ExecutionOutcome> {
-    let program = match compile_source(name, source) {
+    let program = match compile_mir_test_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);
@@ -382,7 +382,7 @@ fn may_abort_covers_aborting_intrinsics_and_dump() {
         "soundness_abort_parse_i64_err.lang",
         "fn main() -> void {\n\
              match (parse_i64(\"12\")) {\n\
-                 Result::Ok(v) => { print_i64(v); },\n\
+                 Result::Ok(v) => { drop v; },\n\
                  Result::Err(e) => { drop e; },\n\
              }\n\
          }\n",

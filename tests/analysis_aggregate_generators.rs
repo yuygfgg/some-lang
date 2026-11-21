@@ -9,12 +9,12 @@ mod support;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -43,7 +43,7 @@ fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
 }
 
 fn rejects(name: &str, source: &str) {
-    let program = match compile_source(name, source) {
+    let program = match compile_mir_test_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);
@@ -162,7 +162,7 @@ fn generator_frames_keep_loans_and_instance_identity() {
          gen scratch_mut() -> &mut i64 { let @scratch: [i64; 1] = [0]; let saved = &mut scratch; yield &mut (*saved)[0]; }\n\
          fn main() -> void {\n\
              let @h = Holder { g: scratch_mut(), n: 5 };\n\
-             let a = resume(&mut h.g);\n\
+             let a = next(&mut h.g);\n\
              drop a;\n\
              let @x = move h;\n\
              drop x;\n\
@@ -174,7 +174,7 @@ fn generator_frames_keep_loans_and_instance_identity() {
          fn main() -> void {\n\
              let @xs: [i64; 3] = [1, 2, 3];\n\
              let @g = each_mut(&mut xs);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop g;\n\
              drop a;\n\
          }\n",
@@ -187,8 +187,8 @@ fn generator_frames_keep_loans_and_instance_identity() {
              let @ys: [i64; 3] = [4, 5, 6];\n\
              let @g = each_mut(&mut xs);\n\
              let @h = each_mut(&mut ys);\n\
-             let a = resume(&mut g);\n\
-             let b = resume(&mut h);\n\
+             let a = next(&mut g);\n\
+             let b = next(&mut h);\n\
              drop a;\n\
              drop b;\n\
              drop h;\n\

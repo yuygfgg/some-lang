@@ -13,7 +13,7 @@ use some_lang::analysis::{
     ProgramAnalysis, RoleAllocator,
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{analyze_main, check_main, compile_source, dump_analysis, CompiledProgram};
+use some_lang::driver::{analyze_main, check_main, compile_mir_test_source, dump_analysis, CompiledProgram};
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{BodyKind, CallArgument, CallTarget, Operand, TypedBody};
 use some_lang::runtime::{
@@ -24,7 +24,7 @@ use some_lang::types::{IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }

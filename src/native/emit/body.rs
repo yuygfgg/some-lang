@@ -280,6 +280,9 @@ impl<'m, 'a> Function<'m, 'a> {
                             .intrinsic(*id)
                             .ok_or("unregistered intrinsic")?;
                         match intrinsic.name {
+                            "test_emit" => {
+                                return Err("test output requires the MIR interpreter".into());
+                            }
                             "request_cancel" => {
                                 self.module.ir.call("sl_request_cancel", Void, &[args[0]]);
                             }

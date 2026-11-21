@@ -7,6 +7,7 @@ use super::{
 use crate::driver::CheckedProgram;
 use crate::ids::{BodyId, ConstantId, LocalId, TypeId};
 use crate::mir::*;
+use crate::types::prelude::IntrinsicKind;
 use crate::types::{FloatType, IntType, IntTypeExt, TypeKind};
 use llvm_sys::core::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,7 +147,10 @@ pub(super) fn candidates(
                         target: CallTarget::Intrinsic(id),
                         ..
                     } => p.definitions.intrinsic(*id).is_some_and(|i| {
-                        i.intrinsic_kind == crate::types::prelude::IntrinsicKind::PrintI64
+                        matches!(
+                            i.intrinsic_kind,
+                            IntrinsicKind::BitCast
+                        )
                     }),
                     TerminatorKind::Goto(_)
                     | TerminatorKind::Branch { .. }
@@ -301,19 +305,37 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
                     .iter()
                     .map(|a| frame.operand(a.operand).map(|(_, v)| v))
                     .collect::<Result<Vec<_>>>()?;
+                let local = body.places[*destination].base;
+                let result_type = frame.slots[local.index()].0;
                 let ret = match target {
                     CallTarget::Direct(id) => {
                         frame.module.instance(*id, vec![])?;
                         let callee = declare(frame.module, frame.module.bodies[id]);
                         frame.module.ir.invoke(callee, &args)
                     }
-                    CallTarget::Intrinsic(_) => {
-                        frame.module.ir.runtime_call("rt_print_i64", &args)?
-                    }
+                    CallTarget::Intrinsic(id) => match frame
+                        .module
+                        .checked
+                        .program
+                        .definitions
+                        .intrinsic(*id)
+                        .expect("registered scalar intrinsic")
+                        .intrinsic_kind
+                    {
+                        IntrinsicKind::BitCast => unsafe {
+                            let ir = &frame.module.ir;
+                            LLVMBuildBitCast(
+                                ir.builder,
+                                args[0],
+                                ir.ty(result_type.abi()),
+                                c"".as_ptr(),
+                            )
+                        },
+                        _ => unreachable!("unsupported scalar intrinsic"),
+                    },
                     _ => unreachable!("unsupported scalar call"),
                 };
-                let local = body.places[*destination].base;
-                if frame.slots[local.index()].0 != Scalar::Unit {
+                if result_type != Scalar::Unit {
                     frame.store(local, ret);
                 }
                 frame.module.ir.br(blocks[continuation.index()]);

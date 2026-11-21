@@ -6,7 +6,9 @@
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{build_runtime_program, check_main, compile_source, CompiledProgram};
+use some_lang::driver::{
+    build_runtime_program, check_main, compile_mir_test_source, CompiledProgram,
+};
 use some_lang::ids::BodyId;
 use some_lang::mir::body::{BodyKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
 use some_lang::mir::Projection;
@@ -23,7 +25,7 @@ const COUNTER: &str = "gen counter(start: i64, count: i64) -> i64 {\n\
 }\n";
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("resume_places.lang", text)
+    compile_mir_test_source("resume_places.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -145,26 +147,6 @@ fn assert_place_is_exclusive_frame_reference(
     }
 }
 
-fn assert_place_is_frame(
-    program: &CompiledProgram,
-    body: &TypedBody,
-    frame: some_lang::ids::PlaceId,
-) {
-    let place = body.place(frame).expect("frame place");
-    let ty = body
-        .local_type(place.base)
-        .copied()
-        .expect("frame base type");
-    match program.types.get(ty) {
-        Some(TypeKind::GeneratorFrame {
-            body: generator, ..
-        }) => {
-            assert_eq!(*generator, generator_body(program));
-        }
-        other => panic!("resume frame is not a generator frame: {other:?}"),
-    }
-}
-
 fn checked_output(program: CompiledProgram) -> (ExecutionOutcome, Vec<u8>) {
     let main = body_id(&program, "main");
     let checked = check_main(program, &AnalysisLimits::default())
@@ -182,7 +164,7 @@ fn boxed_frame_resumes_through_dereferenced_box_place() {
         "{COUNTER}\
          fn main() -> void {{\n\
              let @source = boxed(counter(1, 2));\n\
-             let a = resume(&mut *source);\n\
+             let a = next(&mut *source);\n\
              drop a;\n\
          }}\n"
     );
@@ -214,13 +196,13 @@ fn boxed_counter_checks_and_runs_after_handle_move() {
         "{COUNTER}\
          fn main() -> void {{\n\
              let @source = boxed(counter(1, 3));\n\
-             match (resume(&mut *source)) {{\n\
+             match (next(&mut *source)) {{\n\
                  Option::Some(item) => {{ print_i64(item); }},\n\
                  Option::None => {{ print_i64(-1); }},\n\
              }}\n\
              let @relocated = move source;\n\
              while (true) {{\n\
-                 match (resume(&mut *relocated)) {{\n\
+                 match (next(&mut *relocated)) {{\n\
                      Option::Some(item) => {{ print_i64(item); }},\n\
                      Option::None => {{ break; }},\n\
                  }}\n\
@@ -254,12 +236,12 @@ fn boxed_counter_checks_and_runs_after_handle_move() {
 }
 
 #[test]
-fn unboxed_frame_is_moved_into_resume() {
+fn moved_frame_can_be_advanced_at_its_new_place() {
     let text = format!(
         "{COUNTER}\
          fn main() -> void {{\n\
              let g = counter(1, 2);\n\
-             let a = resume(move g);\n\
+             let @relocated = move g; let a = relocated.next();\n\
              drop a;\n\
          }}\n"
     );
@@ -269,7 +251,7 @@ fn unboxed_frame_is_moved_into_resume() {
     assert_eq!(calls.len(), 1);
     let (frame, arguments) = calls[0];
     assert_eq!(arguments, 1);
-    assert_place_is_frame(&program, main, frame);
+    assert_place_is_exclusive_frame_reference(&program, main, frame);
     assert!(main.iter_blocks().any(|(_, block)| block
         .operations
         .iter()
@@ -289,16 +271,16 @@ fn owned_frame_resume_without_an_explicit_move_is_rejected() {
         "{COUNTER}\
          fn main() -> void {{\n\
              let g = counter(1, 2);\n\
-             let a = resume(g);\n\
+             let a = next(g);\n\
              drop a;\n\
          }}\n"
     );
-    let diagnostics = compile_source("resume_places.lang", &text)
-        .expect_err("an owned frame resume requires an explicit `move`");
+    let diagnostics = compile_mir_test_source("resume_places.lang", &text)
+        .expect_err("next requires an exclusive borrow");
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.message.contains("move required")),
+            .any(|diagnostic| diagnostic.message.contains("receiver type")),
         "{diagnostics:?}"
     );
     assert!(
@@ -316,7 +298,7 @@ fn resume_through_a_mutable_frame_reference_reborrows_the_frame() {
          fn main() -> void {{\n\
              let @g = counter(1, 2);\n\
              let frame_ref = &mut g;\n\
-             let a = resume(&mut *frame_ref);\n\
+             let a = next(&mut *frame_ref);\n\
              drop a;\n\
          }}\n"
     );
@@ -345,7 +327,7 @@ fn closure_parameter_resume_move_frame_lowers_and_checks() {
          }}\n\
          fn main() -> void {{\n\
              let @g = counter(1, 2);\n\
-             let a = apply(&mut g, |frame| resume(move frame));\n\
+             let a = apply(&mut g, |frame| next(move frame));\n\
              match (move a) {{\n\
                  Option::Some(item) => {{ print_i64(item); }},\n\
                  Option::None => {{ print_i64(-1); }},\n\
@@ -379,15 +361,15 @@ fn shared_frame_reference_is_rejected_precisely() {
          fn main() -> void {{\n\
              let g = counter(1, 2);\n\
              let shared = &g;\n\
-             let a = resume(shared);\n\
+             let a = next(shared);\n\
          }}\n"
     );
-    let diagnostics = compile_source("resume_places.lang", &text)
+    let diagnostics = compile_mir_test_source("resume_places.lang", &text)
         .expect_err("shared frame references cannot resume");
     assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("requires an exclusive reference to a generator frame")),
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("receiver type does not match")),
         "{diagnostics:?}"
     );
 }
@@ -396,14 +378,14 @@ fn shared_frame_reference_is_rejected_precisely() {
 fn non_generator_resume_argument_is_rejected_precisely() {
     let text = "fn main() -> void {\n\
         let @value: i64 = 1;\n\
-        let result = resume(&mut value);\n\
+        let result = next(&mut value);\n\
     }\n";
-    let diagnostics = compile_source("resume_places.lang", text)
+    let diagnostics = compile_mir_test_source("resume_places.lang", text)
         .expect_err("resume of a non-generator must be rejected");
     assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("`resume` requires a generator frame")),
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("no matching impl")),
         "{diagnostics:?}"
     );
     assert!(
@@ -420,7 +402,7 @@ fn resume_borrow_targets_the_box_payload_generator() {
         "{COUNTER}\
          fn main() -> void {{\n\
              let @source = boxed(counter(1, 2));\n\
-             let a = resume(&mut *source);\n\
+             let a = next(&mut *source);\n\
              drop a;\n\
          }}\n"
     );
@@ -433,22 +415,20 @@ fn resume_borrow_targets_the_box_payload_generator() {
     assert_borrow_source_is_boxed_frame(&program, main, borrows[0]);
 }
 #[test]
-fn resume_inside_a_generator_body_is_rejected() {
+fn next_inside_a_generator_body_advances_its_child() {
     let text = format!(
         "{COUNTER}\
          gen outer() -> i64 {{\n\
-             let g = counter(1, 2);\n\
-             let a = resume(&mut g);\n\
-             yield 0;\n\
+             let @g = counter(1, 2);\n\
+             let a = next(&mut g);\n\
+             match (move a) {{ Option::Some(n) => {{ yield n; }}, Option::None => {{ abort(); }}, }}\n\
          }}\n\
-         fn main() -> void {{}}\n"
+         fn main() -> void {{ let @it = outer(); for (n in &mut it) {{ print_i64(n); }} }}\n"
     );
-    let diagnostics = compile_source("resume_places.lang", &text)
-        .expect_err("generator bodies cannot resume other frames");
+    let (outcome, output) = checked_output(compile(&text));
     assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("`resume` can only be used in a function or closure body")),
-        "{diagnostics:?}"
+        matches!(outcome, ExecutionOutcome::Returned { .. }),
+        "{outcome:?}"
     );
+    assert_eq!(output, b"1");
 }

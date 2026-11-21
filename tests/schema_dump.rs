@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use some_lang::driver::{compile_source, dump_schema, run_cli, EXIT_SUCCESS};
+use some_lang::driver::{compile_mir_test_source, dump_schema, run_cli, EXIT_SUCCESS};
 use some_lang::source::SourceMap;
 
 const BORROW_PROGRAM: &str = "fn use_ref(r: &i64) -> i64 { *r }\n\
@@ -41,7 +41,7 @@ const ROLES_PROGRAM: &str = "struct Pair { a: i64; b: i64; }\n\
      }\n";
 
 fn render_schema_of(name: &str, source: &str) -> String {
-    let program = compile_source(name, source)
+    let program = compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
     let mut text = String::new();
     dump_schema(&program, &mut text)
@@ -144,7 +144,7 @@ fn schema_dump_exposes_field_element_row_origins_and_cleanup() {
 
 #[test]
 fn schema_dump_contains_reserved_domain_and_element_roles() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "schema_matrix.lang",
         "fn main() -> void {\n\
              let @m = matrix_from_values(2, 2, [1, 2, 3, 4]);\n\

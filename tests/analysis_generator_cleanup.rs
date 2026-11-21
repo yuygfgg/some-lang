@@ -17,7 +17,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::ids::{
     AllocationRoleId, BlockId, BodyId, CleanupSetId, FieldId, FrameStateId, IntrinsicId,
@@ -31,7 +31,7 @@ use some_lang::types::IntType;
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -50,7 +50,7 @@ fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_source(name, source) {
+    let program = match compile_mir_test_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);
@@ -101,11 +101,11 @@ fn generator_frame_state_survives_an_ordinary_call() {
     fn touch(@x: i64) -> i64 { x }\n\
     fn main() -> void {\n\
         let @g = counter(1, 2);\n\
-        let a0 = resume(&mut g);\n\
+        let a0 = next(&mut g);\n\
         drop a0;\n\
         let z = touch(7);\n\
         drop z;\n\
-        let a1 = resume(&mut g);\n\
+        let a1 = next(&mut g);\n\
         drop a1;\n\
         let @h = move g;\n\
         let @i = move g;\n\
@@ -126,11 +126,11 @@ fn generator_frame_state_survives_an_ordinary_call() {
     fn touch(@x: i64) -> i64 { x }\n\
     fn main() -> void {\n\
         let @g = counter(9, 1);\n\
-        let a0 = resume(&mut g);\n\
+        let a0 = next(&mut g);\n\
         drop a0;\n\
         let z = touch(7);\n\
         print_i64(z);\n\
-        let a1 = resume(&mut g);\n\
+        let a1 = next(&mut g);\n\
         drop a1;\n\
         drop g;\n\
     }\n";
@@ -373,7 +373,7 @@ fn nested_aggregate_array_box_and_frame_cleanup_is_accepted() {
         fn main() -> void {\n\
             let @outer = Outer { inner: Inner { xs: [1, 2] }, boxed: boxed(3) };\n\
             let @it = g();\n\
-            let v = resume(&mut it);\n\
+            let v = next(&mut it);\n\
             drop v;\n\
             drop it;\n\
             drop outer;\n\

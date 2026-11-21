@@ -1,18 +1,18 @@
 //! Adversarial type-system and lowering regressions.
 //!
 //! These tests drive the source pipeline directly. Cases that only exercise
-//! inference/lowering/finalization use `compile_source`; executable cases also
+//! inference/lowering/finalization use `compile_mir_test_source`; executable cases also
 //! run the checked MIR. A few callable cases are lowered correctly but remain
 //! blocked by the abstract capability pass, so they intentionally assert only
 //! the type/lowering portion.
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::{DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
         panic!("expected `{name}` to compile, got {diagnostics:?}");
     })
 }
@@ -28,7 +28,7 @@ fn run(name: &str, source: &str) -> Vec<u8> {
 }
 
 fn assert_type_rejection(name: &str, source: &str, needle: &str) {
-    let diagnostics = compile_source(name, source).expect_err("expected a type rejection");
+    let diagnostics = compile_mir_test_source(name, source).expect_err("expected a type rejection");
     assert!(
         diagnostics.iter().any(|diagnostic| {
             matches!(diagnostic.code, DiagnosticCode::Type(TypeCode::Mismatch))
@@ -504,12 +504,12 @@ fn unbox_preserves_the_generator_frame_for_resume() {
              }\n\
              fn main() -> void {\n\
                  let @b = boxed(counter(3));\n\
-                 match (resume(&mut *b)) {\n\
+                 match (next(&mut *b)) {\n\
                      Option::Some(v) => { print_i64(v); },\n\
                      Option::None => { return; },\n\
                  }\n\
                  let @f = unbox(move b);\n\
-                 match (resume(&mut f)) {\n\
+                 match (next(&mut f)) {\n\
                      Option::Some(v) => { print_i64(v); },\n\
                      Option::None => { },\n\
                  }\n\

@@ -13,7 +13,7 @@ use some_lang::analysis::prepare::prepare_body_shape_with_constants;
 use some_lang::analysis::{
     analyze_program, AnalysisFailure, PreparedBodyShapeTable, ProgramAnalysis, RoleAllocator,
 };
-use some_lang::driver::{check_main, compile_source, CheckedProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, CheckedProgram};
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{
     AggregateKind, ArgumentConvention, BindingMutability, BodyKind, CallArgument, CallTarget,
@@ -24,7 +24,7 @@ use some_lang::types::{InternalType, ParameterContract};
 use support::mir_builder::{BodyBuilder, ProgramBuilder, TestProgram};
 
 fn checked_source(name: &str, text: &str) -> CheckedProgram {
-    let program = compile_source(name, text)
+    let program = compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected source to compile, got {diagnostics:?}"));
     check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected source to check, got {diagnostics:?}"))

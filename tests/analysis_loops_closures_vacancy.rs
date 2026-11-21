@@ -8,11 +8,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -361,7 +361,7 @@ fn main() -> void {
 fn main() -> void {
     let f = g();
     let @h = move f;
-    let item = match (resume(&mut h)) { Option::Some(v) => move v, Option::None => abort() };
+    let item = match (next(&mut h)) { Option::Some(v) => move v, Option::None => abort() };
     let i = move h;
     *item = 5;
     drop i;
@@ -379,7 +379,7 @@ fn main() -> void {
 }
 fn main() -> void {
     let @f = g();
-    let item = match (resume(&mut f)) { Option::Some(v) => move v, Option::None => abort() };
+    let item = match (next(&mut f)) { Option::Some(v) => move v, Option::None => abort() };
     drop f;
     drop item;
     print_i64(0);
@@ -588,7 +588,7 @@ fn captured_generator_reference_can_resume_and_release_the_frame() {
 gen counter(n: i64) -> i64 { let @i: i64 = 0; while (i < n) { yield i; i += 1; } }
 fn main() -> void {
     let @g = counter(3);
-    let @c = || with (fp = &mut g) { let r = resume(&mut *fp); drop r; };
+    let @c = || with (fp = &mut g) { let r = next(&mut *fp); drop r; };
     c();
     drop c;
     for (v in &mut g) { print_i64(v); }

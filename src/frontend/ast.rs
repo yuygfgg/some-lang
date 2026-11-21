@@ -35,6 +35,9 @@ pub struct Item {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemKind {
+    Interface(InterfaceDef),
+    InterfaceAlias(InterfaceAlias),
+    Impl(ImplDef),
     Struct(StructDef),
     Enum(EnumDef),
     Fn(FnDef),
@@ -46,6 +49,60 @@ pub enum ItemKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenericParam {
+    pub name: String,
+    pub bounds: Vec<ConstraintTerm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintKind {
+    Require,
+    Remove,
+    Exclude,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstraintTerm {
+    pub kind: ConstraintKind,
+    pub path: PathExpr,
+    pub args: Vec<ConstraintArg>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstraintArg {
+    Type(Type),
+    Hidden(GenericParam),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceDef {
+    pub function: FnDef,
+    /// Index of the first parameter to the right of the dependency arrow.
+    pub determined_from: Option<usize>,
+    pub unsafe_: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceAlias {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub terms: Vec<ConstraintTerm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDef {
+    pub interface: PathExpr,
+    pub arguments: Vec<Type>,
+    pub function: FnDef,
+    pub unsafe_: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiverSelector {
+    pub parameter: usize,
     pub name: String,
     pub span: Span,
 }
@@ -63,6 +120,7 @@ pub struct StructDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDef {
+    pub private: bool,
     pub name: String,
     pub name_span: Span,
     pub ty: Type,
@@ -105,6 +163,7 @@ pub struct Parameter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
     pub name: String,
+    pub selector: Option<ReceiverSelector>,
     /// The C symbol before module binding qualifies the source name.
     pub foreign_symbol: Option<String>,
     pub name_span: Span,
@@ -118,6 +177,7 @@ pub struct FnDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenDef {
     pub name: String,
+    pub selector: Option<ReceiverSelector>,
     pub name_span: Span,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Parameter>,
@@ -139,6 +199,15 @@ pub struct Type {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeKind {
     Primitive(PrimitiveType),
+    Dyn(PathType),
+    /// Resolved generator identity and yield type, inferred or named with Frame<G>.
+    GeneratorFrame {
+        /// Source identity survives monomorphization of a constrained generator.
+        identity: Box<Type>,
+        generator: String,
+        arguments: Vec<Type>,
+        yielded: Box<Type>,
+    },
     Path(PathType),
     Tuple(Vec<Type>),
     InlineArray {
@@ -380,6 +449,8 @@ pub enum UnaryOp {
     Move,
     Ref,
     RefMut,
+    /// Reborrow a lowered exclusive interface view during method dispatch.
+    ReborrowView,
     Deref,
     Not,
     BitNot,
@@ -457,6 +528,10 @@ impl FieldName {
 pub struct FieldExpr {
     pub base: Box<Expr>,
     pub field: FieldName,
+    pub qualifier: Vec<PathExprSegment>,
+    /// Module-visible callable declarations that expose this selector.
+    /// Single-file programs use all declarations in the file.
+    pub candidates: Option<Vec<String>>,
     pub span: Span,
 }
 

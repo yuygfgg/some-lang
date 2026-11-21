@@ -1,0 +1,14 @@
+import /fmt as fmt;
+
+struct Point { x: i64; y: i64; }
+
+impl fmt::format(p: &Point, out: &mut fmt::Formatter) -> void {
+    fmt::write_fmt(out, "({}, {})", &[&(*p).x, &(*p).y]);
+}
+
+fn main() -> void {
+    let count: i64 = 3;
+    let point = Point { x: 10, y: 20 };
+    fmt::println("count={}, point={}", &[&count, &point]);
+    fmt::println("ready", &[]);
+}

@@ -11,7 +11,7 @@ mod support;
 use std::collections::BTreeMap;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::ids::{BodyId, CallSiteId, IntrinsicId, LocalId, TypeDefId, TypeId, VariantId};
 use some_lang::mir::{
     AggregateKind, ArgumentConvention, BodyKind, CallArgument, CallTarget, CleanupReason, Operand,
@@ -1240,7 +1240,7 @@ fn boxed_and_unbox_round_trip_a_value() {
 }
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("regression_arrays_runtime.lang", text)
+    compile_mir_test_source("regression_arrays_runtime.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 

@@ -2,10 +2,10 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -273,7 +273,7 @@ gen each_mut(xs: &mut [i64; 3]) -> &mut i64 {
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
-    let a = { resume(&mut g) };
+    let a = { next(&mut g) };
     drop a;
     drop g;
 }
@@ -304,10 +304,10 @@ fn main() -> void {
     let @ys: [i64; 3] = [4, 5, 6];
     let @g = each_mut(&mut xs);
     let @h = each_mut(&mut ys);
-    let a = resume(&mut g);
-    let b = resume(&mut h);
+    let a = next(&mut g);
+    let b = next(&mut h);
     drop b;
-    let d = resume(&mut g);
+    let d = next(&mut g);
     drop d;
     drop a;
     drop h;

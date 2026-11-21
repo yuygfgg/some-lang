@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use some_lang::driver::{build_runtime_program, compile_source};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source};
 use some_lang::ids::{AllocationId, DomainInstanceId, GroupInstanceId};
 use some_lang::runtime::{
     recombine_membership, validate_stride, AbortReasonKind, ExecutionLimits, ExecutionOutcome,
@@ -28,12 +28,12 @@ struct Run {
 }
 
 fn compile(text: &str) {
-    compile_source("regression_matrix_runtime.lang", text)
+    compile_mir_test_source("regression_matrix_runtime.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
 }
 
 fn execute(source: &str) -> Run {
-    let compiled = compile_source("regression_matrix_runtime.lang", source)
+    let compiled = compile_mir_test_source("regression_matrix_runtime.lang", source)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
     let runtime = build_runtime_program(&compiled);
     let main = compiled

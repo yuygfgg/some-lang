@@ -2,11 +2,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_source, execute_checked};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn rejects(name: &str, source: &str) {
-    let diagnostics = compile_source(name, source).expect_err("expected a source rejection");
+    let diagnostics = compile_mir_test_source(name, source).expect_err("expected a source rejection");
     assert!(
         diagnostics
             .iter()
@@ -16,14 +16,14 @@ fn rejects(name: &str, source: &str) {
 }
 
 fn accepts(name: &str, source: &str) {
-    let program = compile_source(name, source)
+    let program = compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"));
     check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
 }
 
 fn run_main(name: &str, source: &str) -> Vec<u8> {
-    let program = compile_source(name, source)
+    let program = compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"));
     let checked = check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));

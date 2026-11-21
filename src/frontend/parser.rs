@@ -17,6 +17,7 @@ use super::ast::{
     VariantPayload, WhileExpr,
 };
 use super::lexer;
+mod interfaces;
 use super::token::{IntBase, IntLiteral, Keyword, Token, TokenKind};
 
 const BP_OR: u8 = 4;
@@ -170,6 +171,12 @@ impl Parser {
                 imports.push(self.parse_import(exported));
             } else {
                 let mut item = self.parse_item();
+                if exported && matches!(item.kind, ItemKind::Impl(_)) {
+                    self.unexpected_at(
+                        item.span,
+                        "an impl participates in the whole program and cannot be exported",
+                    );
+                }
                 item.exported = exported;
                 items.push(item);
             }
@@ -327,6 +334,9 @@ impl Parser {
                 self.current().kind,
                 TokenKind::Keyword(
                     Keyword::Struct
+                        | Keyword::Interface
+                        | Keyword::Impl
+                        | Keyword::Unsafe
                         | Keyword::Extern
                         | Keyword::Enum
                         | Keyword::Fn
@@ -349,6 +359,9 @@ impl Parser {
     fn parse_item(&mut self) -> Item {
         let start = self.current().span;
         match self.current().kind {
+            TokenKind::Keyword(Keyword::Interface | Keyword::Impl | Keyword::Unsafe) => {
+                self.parse_interface_item()
+            }
             TokenKind::Keyword(Keyword::Extern) => self.parse_foreign_item(),
             TokenKind::Keyword(Keyword::Struct) => self.parse_struct(),
             TokenKind::Keyword(Keyword::Enum) => self.parse_enum(),
@@ -356,7 +369,7 @@ impl Parser {
                 self.parse_fn(keyword, false)
             }
             _ => {
-                self.unexpected("expected a struct, enum, fn, gen, drop, or extern declaration");
+                self.unexpected("expected a struct, enum, fn, gen, drop, extern, interface, or impl declaration");
                 self.recover_to_item();
                 Item {
                     exported: false,
@@ -391,28 +404,7 @@ impl Parser {
     }
 
     fn parse_generics(&mut self) -> Vec<GenericParam> {
-        let mut generics = Vec::new();
-        if !self.eat(&TokenKind::Lt) {
-            return generics;
-        }
-        if self.at(&TokenKind::Gt) {
-            self.expected("a generic parameter name");
-            self.bump();
-            return generics;
-        }
-        loop {
-            let (name, span) = self.expect_ident("a generic parameter name");
-            generics.push(GenericParam { name, span });
-            if self.eat(&TokenKind::Comma) {
-                if self.eat(&TokenKind::Gt) {
-                    break;
-                }
-                continue;
-            }
-            self.expect(&TokenKind::Gt, "`>`");
-            break;
-        }
-        generics
+        self.generic_parameters(false).0
     }
 
     fn parse_struct(&mut self) -> Item {
@@ -424,6 +416,8 @@ impl Parser {
         if !opaque && self.expect(&TokenKind::LBrace, "`{`") {
             while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
                 let field_start = self.current().span;
+                let private = self.peek(1).kind.is_ident()
+                    && self.eat(&TokenKind::Ident("private".into()));
                 let (field_name, field_name_span) = self.expect_ident("a field name");
                 self.expect(&TokenKind::Colon, "`:`");
                 let ty = self.parse_type();
@@ -432,6 +426,7 @@ impl Parser {
                     self.recover_statement_separator();
                 }
                 fields.push(FieldDef {
+                    private,
                     name: field_name,
                     name_span: field_name_span,
                     ty,
@@ -582,6 +577,11 @@ impl Parser {
             self.expect(&TokenKind::Arrow, "`->`");
             self.parse_type()
         };
+        let selector = if matches!(keyword, Keyword::Fn | Keyword::Gen) && !foreign {
+            self.parse_receiver_selector(&params)
+        } else {
+            None
+        };
         let body = if self.prelude {
             let span = self.current().span;
             self.expect(&TokenKind::Semi, "`;` after an intrinsic signature");
@@ -604,6 +604,7 @@ impl Parser {
         let kind = if keyword == Keyword::Gen {
             ItemKind::Gen(GenDef {
                 name,
+                selector,
                 name_span,
                 generics,
                 params,
@@ -613,6 +614,7 @@ impl Parser {
             })
         } else {
             let function = FnDef {
+                selector,
                 foreign_symbol: foreign.then(|| name.clone()),
                 name,
                 name_span,
@@ -775,6 +777,16 @@ impl Parser {
                 }
             }
             TokenKind::LParen => self.parse_tuple_type(start),
+            TokenKind::Keyword(Keyword::Dyn) => {
+                self.bump();
+                let mut ty = self.parse_path_type();
+                let TypeKind::Path(path) = ty.kind else {
+                    unreachable!()
+                };
+                ty.kind = TypeKind::Dyn(path);
+                ty.span.start = start.start;
+                ty
+            }
             TokenKind::Keyword(Keyword::Fn) => self.parse_function_type(start),
             TokenKind::Primitive(primitive) => {
                 self.bump();
@@ -1781,6 +1793,11 @@ impl Parser {
                 TokenKind::ColonColon if matches!(self.peek(1).kind, TokenKind::Lt) => {
                     self.bump();
                     let (args, args_span) = self.parse_type_args();
+                    if matches!(&expr.kind, ExprKind::Field(field) if !field.qualifier.is_empty())
+                        && !self.at(&TokenKind::LParen)
+                    {
+                        self.expected("a qualified selector call");
+                    }
                     let span = Span::new(self.file, expr.span.start, self.consumed_end());
                     expr = Expr {
                         kind: ExprKind::Generic(GenericExpr {
@@ -1830,9 +1847,24 @@ impl Parser {
 
     fn parse_field(&mut self, base: Expr) -> Expr {
         let dot = self.bump().span;
+        let mut qualifier = Vec::new();
         let field = match self.current().kind.clone() {
             TokenKind::Ident(_) => {
-                let (name, span) = self.expect_ident("a field name");
+                let (mut name, mut span) = self.expect_ident("a field name");
+                while self.at(&TokenKind::ColonColon) && self.peek(1).kind.is_ident() {
+                    qualifier.push(PathExprSegment {
+                        name,
+                        name_span: span,
+                    });
+                    self.bump();
+                    (name, span) = self.expect_ident("a selector name");
+                }
+                if !qualifier.is_empty()
+                    && !self.at(&TokenKind::LParen)
+                    && !(self.at(&TokenKind::ColonColon) && self.peek(1).kind == TokenKind::Lt)
+                {
+                    self.expected("a qualified selector call");
+                }
                 FieldName::Named { name, span }
             }
             TokenKind::Int(literal) => {
@@ -1866,6 +1898,8 @@ impl Parser {
             kind: ExprKind::Field(FieldExpr {
                 base: Box::new(base),
                 field,
+                qualifier,
+                candidates: None,
                 span,
             }),
             span,

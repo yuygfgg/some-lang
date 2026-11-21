@@ -7,7 +7,7 @@
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_source, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
 use some_lang::frontend::parse_source;
 use some_lang::ids::{BlockId, TypeVarId};
 use some_lang::mir::body::{AggregateKind, OperationKind, Terminator, TerminatorKind, TypedBody};
@@ -111,7 +111,7 @@ fn iteration_items_check_the_whole_pattern() {
             "gen pairs() -> ((i64, i64), i64) {{ yield ((1, 2), 3); }}
              fn main() -> void {{ {setup} for ({pattern} in {iter}) {{}} }}"
         );
-        let errors = compile_source("items.lang", &source).expect_err("incompatible item shape");
+        let errors = compile_mir_test_source("items.lang", &source).expect_err("incompatible item shape");
         assert!(
             has_message(&errors, "tuple pattern does not match"),
             "{source}: {errors:?}"
@@ -129,8 +129,8 @@ fn inferred_destructuring_constrains_tuple_arity() {
         }}"
         )
     };
-    compile_source("pair.lang", &source("(1, 2)")).expect("exact pair");
-    let errors = compile_source("triple.lang", &source("(1, 2, 3)")).expect_err("wrong arity");
+    compile_mir_test_source("pair.lang", &source("(1, 2)")).expect("exact pair");
+    let errors = compile_mir_test_source("triple.lang", &source("(1, 2, 3)")).expect_err("wrong arity");
     assert!(
         errors
             .iter()
@@ -156,13 +156,13 @@ fn a_read_of_never_has_no_normal_successor() {
              fn f(x: never, s: S) -> i64 {{ {expr} }}
              fn main() -> void {{}}"
         );
-        compile_source("never_read.lang", &source)
+        compile_mir_test_source("never_read.lang", &source)
             .unwrap_or_else(|errors| panic!("{expr}: {errors:?}"));
     }
     for range in ["abort()..1", "0..abort()"] {
         let source =
             format!("fn f() -> never {{ for (_ in {range}) {{}} }} fn main() -> void {{}}");
-        compile_source("range.lang", &source).expect("diverging range bound");
+        compile_mir_test_source("range.lang", &source).expect("diverging range bound");
     }
 }
 
@@ -175,7 +175,7 @@ fn refutable_closure_match_payload_is_not_exhaustive() {
                  Maybe::None => 0,\n\
              };\n\
          }\n";
-    let diagnostics = compile_source("audit.lang", source)
+    let diagnostics = compile_mir_test_source("audit.lang", source)
         .expect_err("Some(5) does not cover every Some payload");
     assert!(
         has_message(&diagnostics, "non-exhaustive match"),
@@ -189,7 +189,7 @@ fn refutable_closure_match_payload_is_not_exhaustive() {
                  Maybe::None => 0,\n\
              };\n\
          }\n";
-    let diagnostics = compile_source("audit.lang", annotated)
+    let diagnostics = compile_mir_test_source("audit.lang", annotated)
         .expect_err("the full usefulness matrix rejects a refutable payload");
     assert!(
         has_message(&diagnostics, "non-exhaustive match"),
@@ -206,7 +206,7 @@ fn irrefutable_closure_match_payloads_still_prove_coverage() {
                  Maybe::None => 0,\n\
              };\n\
          }\n";
-    compile_source("audit.lang", wildcard)
+    compile_mir_test_source("audit.lang", wildcard)
         .unwrap_or_else(|diagnostics| panic!("payload wildcard is exhaustive: {diagnostics:?}"));
 
     let finite = "enum E { A(bool), B }\n\
@@ -217,7 +217,7 @@ fn irrefutable_closure_match_payloads_still_prove_coverage() {
                  E::B => 0,\n\
              };\n\
          }\n";
-    compile_source("audit.lang", finite)
+    compile_mir_test_source("audit.lang", finite)
         .unwrap_or_else(|diagnostics| panic!("full bool coverage is exhaustive: {diagnostics:?}"));
 }
 
@@ -228,7 +228,7 @@ fn zero_capture_closure_read_uses_the_ordinary_copy_path() {
              let g = f;\n\
              let x = g();\n\
          }\n";
-    let program = compile_source("audit.lang", source)
+    let program = compile_mir_test_source("audit.lang", source)
         .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
     let main = body_by_name(&program, "main");
     let constructs = main
@@ -265,7 +265,7 @@ fn explicit_move_then_reuse_of_a_zero_capture_closure_is_rejected() {
              drop g;\n\
              drop h;\n\
          }\n";
-    let program = compile_source("audit.lang", source)
+    let program = compile_mir_test_source("audit.lang", source)
         .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err("reading f after `move f` must violate the affine move rule");
@@ -278,30 +278,30 @@ fn explicit_move_then_reuse_of_a_zero_capture_closure_is_rejected() {
 }
 
 #[test]
-fn bare_owned_frame_resume_requires_a_move_and_boxed_resume_borrows() {
+fn next_requires_an_exclusive_borrow_and_accepts_boxed_frames() {
     let counter = "gen counter() -> i64 { yield 1; }\n";
     let bare = format!(
         "{counter}fn main() -> void {{\n\
              let g = counter();\n\
-             let a = resume(g);\n\
+             let a = next(g);\n\
              drop a;\n\
          }}\n"
     );
-    let diagnostics = compile_source("audit.lang", &bare)
+    let diagnostics = compile_mir_test_source("audit.lang", &bare)
         .expect_err("bare owned-frame resume must not hide an implicit move");
     assert!(
-        has_message(&diagnostics, "move required"),
+        has_message(&diagnostics, "receiver type"),
         "{diagnostics:?}"
     );
 
     let boxed = format!(
         "{counter}fn main() -> void {{\n\
              let @source = boxed(counter());\n\
-             let a = resume(&mut *source);\n\
+             let a = next(&mut *source);\n\
              drop a;\n\
          }}\n"
     );
-    let program = compile_source("audit.lang", &boxed)
+    let program = compile_mir_test_source("audit.lang", &boxed)
         .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
     let main = body_by_name(&program, "main");
     let borrows: Vec<_> = main

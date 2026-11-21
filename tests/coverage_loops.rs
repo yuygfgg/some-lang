@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use some_lang::analysis::{AbstractState, AnalysisLimits, BaseState, GroupMask, MustFact};
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, execute_checked, AnalysisReport, CheckedProgram,
+    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
     CompiledProgram,
 };
 use some_lang::ids::{BodyId, DomainPortId, ProgramPoint};
@@ -29,7 +29,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::prelude::IntrinsicKind;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 

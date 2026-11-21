@@ -10,7 +10,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{DiagnosticCode, ResourceLimitCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, dump_analysis, execute_checked, AnalysisReport,
+    analyze_main, check_main, compile_mir_test_source, dump_analysis, execute_checked, AnalysisReport,
     CompiledProgram,
 };
 use some_lang::ids::{BodyId, CallSiteId};
@@ -23,7 +23,7 @@ use some_lang::types::{IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("interprocedural.lang", text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source("interprocedural.lang", text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }
@@ -50,7 +50,7 @@ fn a_constant_comparison_loop_has_the_same_status_in_both_solvers() {
 #[test]
 fn a_generator_abort_is_observed_only_on_the_resume_that_reaches_it() {
     for count in 0..=2 {
-        let resume = "{ let item = resume(&mut frame); drop item; }".repeat(count);
+        let resume = "{ let item = next(&mut frame); drop item; }".repeat(count);
         let program = compile(&format!(
             "gen g() -> i64 {{ yield 1; abort(); }}
              fn main() -> void {{ let @frame = g(); {resume} }}"
@@ -727,7 +727,7 @@ fn generic_identity_creates_one_context_per_type_argument() {
     arguments.dedup();
     assert_eq!(arguments.len(), 2);
 
-    let diagnostics = compile_source(
+    let diagnostics = compile_mir_test_source(
         "move.lang",
         "fn identity<T>(value: T) -> T { move value }\n\
          fn main() -> void {\n\

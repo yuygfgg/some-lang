@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_source, execute_checked, run_cli, CheckedProgram,
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked, run_cli, CheckedProgram,
     CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::ids::BodyId;
@@ -15,7 +15,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 use some_lang::source::SourceMap;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("audit2_runtime_cli.lang", text)
+    compile_mir_test_source("audit2_runtime_cli.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -161,6 +161,49 @@ fn print_consumes_both_split_half_shared_views() {
 }
 
 #[test]
+fn shared_array_literals_evaluate_once_and_drop_call_owners_on_return() {
+    let source = r#"
+        fn log(x: i64) -> i64 { print_i64(x); x }
+        fn pair(a: &[i64], b: &[i64]) -> void { print_i64(a[0] + b[0]); }
+        fn count(xs: &[i64]) -> i64 { len(xs) as i64 }
+        fn read(xs: &[&i64]) -> void { print_i64(*xs[0]); }
+        fn main() -> void {
+            pair(&[log(1)], &[log(2)]);
+            print_i64(count(&[]));
+            print(&[65, 66]);
+            let @x = 4;
+            read(&[&x]);
+            x = 5;
+            print_i64(x);
+        }
+    "#;
+    assert_eq!(run_checked(source), b"1230AB45");
+}
+
+#[test]
+fn call_cannot_return_a_slice_backed_by_its_argument_temporary() {
+    let source = r#"
+        fn id(xs: &[i64]) -> &[i64] { xs }
+        fn main() -> void { let xs = id(&[1, 2]); print_i64(xs[0]); }
+    "#;
+    assert_resource_violation(source);
+}
+
+#[test]
+fn borrowed_literal_argument_does_not_shorten_another_argument_loan() {
+    let source = r#"
+        struct Counter { n: i64; }
+        fn counter() -> Counter { Counter { n: 6 } }
+        fn first(n: &i64, bytes: &[u8]) -> &i64 { print(bytes); n }
+        fn main() -> void {
+            let r = first(&counter().n, &[65]);
+            print_i64(*r);
+        }
+    "#;
+    assert_eq!(run_checked(source), b"A6");
+}
+
+#[test]
 fn non_utf8_argv_is_a_structured_exit_two_without_panicking() {
     #[cfg(unix)]
     {
@@ -245,11 +288,11 @@ fn reused_compiler_temporary_call_destinations_are_cleared_in_loops() {
     );
     assert_eq!(
         run_checked(
-            "fn next(@x: &mut i64) -> i64 { *x += 1; *x }\n\
+            "fn increment(@x: &mut i64) -> i64 { *x += 1; *x }\n\
              fn main() -> void {\n\
                  let @i: i64 = 0;\n\
                  let @sum: i64 = 0;\n\
-                 while (next(&mut i) < 3) { sum += 1; }\n\
+                 while (increment(&mut i) < 3) { sum += 1; }\n\
                  print_i64(sum);\n\
                  print_i64(i);\n\
              }\n"
@@ -267,7 +310,7 @@ fn dropping_a_generator_frame_with_a_live_yielded_item_is_blocked_at_runtime() {
     fn main() -> void {\n\
         let @xs: [i64; 3] = [1, 2, 3];\n\
         let @g = each_mut(&mut xs);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop g;\n\
         drop a;\n\
     }\n";

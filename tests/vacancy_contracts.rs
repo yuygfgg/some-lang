@@ -7,10 +7,10 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
         panic!("expected `{name}` to compile, got {diagnostics:?}");
     })
 }
@@ -290,7 +290,7 @@ fn vacancy_marker_requires_a_vacancy_permitting_parameter() {
              }}\n\
          }}\n"
     );
-    let diagnostics = compile_source("vacancy_marker_unpermitted.lang", &source)
+    let diagnostics = compile_mir_test_source("vacancy_marker_unpermitted.lang", &source)
         .expect_err("the vacant marker needs a vacancy-permitting parameter");
     assert!(
         diagnostics.iter().any(|diagnostic| {

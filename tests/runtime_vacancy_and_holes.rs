@@ -7,13 +7,13 @@
 //! vacated array element is a concrete hole: container operations must skip it,
 //! while accessing the hole itself must still violate initialization.
 
-use some_lang::driver::{build_runtime_program, compile_source};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source};
 use some_lang::runtime::{
     AbortReasonKind, ExecutionLimit, ExecutionLimits, ExecutionOutcome, Machine, ResourceErrorKind,
 };
 
 fn execute(name: &str, source: &str) -> ExecutionOutcome {
-    let compiled = compile_source(name, source).unwrap_or_else(|diagnostics| {
+    let compiled = compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
         panic!("expected `{name}` to produce typed MIR, got {diagnostics:?}")
     });
     let runtime = build_runtime_program(&compiled);

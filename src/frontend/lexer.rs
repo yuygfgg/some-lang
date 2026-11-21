@@ -536,6 +536,9 @@ impl<'a> Lexer<'a> {
 
 fn keyword_or_ident(word: &str) -> TokenKind {
     let keyword = match word {
+        "interface" => Some(Keyword::Interface),
+        "impl" => Some(Keyword::Impl),
+        "dyn" => Some(Keyword::Dyn),
         "as" => Some(Keyword::As),
         "export" => Some(Keyword::Export),
         "extern" => Some(Keyword::Extern),

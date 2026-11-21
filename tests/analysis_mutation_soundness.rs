@@ -15,7 +15,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::ids::{BlockId, ImplementationId, LocalId, ProgramPoint, SlotId, StorageRoleId};
 use some_lang::mir::{BodyKind, CleanupReason, TypedBody};
@@ -25,7 +25,7 @@ use some_lang::types::IntType;
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -44,7 +44,7 @@ fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_source(name, source) {
+    let program = match compile_mir_test_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);
@@ -261,11 +261,11 @@ fn generic_generator_instantiations_do_not_share_suspensions() {
             "gen identity<T>(value: T) -> T { yield move value; }\n\
              fn use_i64() -> void {\n\
                  let @g = identity(7);\n\
-                 match (resume(&mut g)) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+                 match (next(&mut g)) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
              }\n\
              fn use_bool() -> void {\n\
                  let @g = identity(true);\n\
-                 match (resume(&mut g)) { Option::Some(v) => { if (v) { print_i64(1); } else { print_i64(0); } }, Option::None => { print_i64(-1); } }\n\
+                 match (next(&mut g)) { Option::Some(v) => { if (v) { print_i64(1); } else { print_i64(0); } }, Option::None => { print_i64(-1); } }\n\
              }\n\
              fn main() -> void { use_i64(); use_bool(); }\n",
         ),

@@ -1,10 +1,10 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -39,7 +39,7 @@ fn runs(name: &str, source: &str, expected: &[u8]) {
 }
 
 fn diagnostics(name: &str, source: &str) -> Vec<Diagnostic> {
-    match compile_source(name, source) {
+    match compile_mir_test_source(name, source) {
         Err(diagnostics) => diagnostics,
         Ok(program) => match check_main(program, &AnalysisLimits::default()) {
             Ok(_) => panic!("expected `{name}` to be rejected"),
@@ -154,7 +154,7 @@ fn user_diagnostics_do_not_expose_internal_type_ids() {
         rendered.contains("i8") && rendered.contains("i16"),
         "{rendered}"
     );
-    let frame = compile_source(
+    let frame = compile_mir_test_source(
         "frame.lang",
         "gen g() -> i64 { yield 1; } fn main() -> void { let x: i64 = g(); }",
     )
@@ -171,7 +171,7 @@ fn user_diagnostics_do_not_expose_internal_type_ids() {
 fn sequence_ranges_only_support_borrowing() {
     for operation in ["drop (a[..]);", "move a[0..0];", "a[..1] = a[..];"] {
         let source = format!("fn main() -> void {{ let @a: [i64; 1] = [2]; {operation} }}");
-        let errors = compile_source("slice_place.lang", &source).unwrap_err();
+        let errors = compile_mir_test_source("slice_place.lang", &source).unwrap_err();
         assert!(
             errors
                 .iter()
@@ -183,7 +183,7 @@ fn sequence_ranges_only_support_borrowing() {
         let source = format!(
             "fn main() -> void {{ let @a: [i64; 1] = [2]; let view = &mut a[..]; {operation} }}"
         );
-        let errors = compile_source("slice_reference.lang", &source).unwrap_err();
+        let errors = compile_mir_test_source("slice_reference.lang", &source).unwrap_err();
         assert!(
             errors.iter().any(|d| d.message.contains("slice place")),
             "{errors:?}"

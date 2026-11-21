@@ -198,7 +198,7 @@ pub fn finalize_program(
             &mut diagnostics,
             &mut recovery,
         );
-        check_ffi_intrinsics(&finalized, definitions, types, &mut diagnostics);
+        check_intrinsic_types(&finalized, definitions, types, &mut diagnostics);
         typed_bodies.push(finalized);
     }
 
@@ -245,7 +245,7 @@ pub fn finalize_program(
     }
 }
 
-fn check_ffi_intrinsics(
+fn check_intrinsic_types(
     body: &TypedBody,
     definitions: &Definitions,
     types: &TypeInterner,
@@ -264,20 +264,27 @@ fn check_ffi_intrinsics(
             continue;
         };
         let kind = definitions.intrinsic(*id).map(|def| def.intrinsic_kind);
-        if !matches!(
-            kind,
-            Some(IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull)
-        ) {
-            continue;
-        }
-        let ty = type_arguments
-            .first()
-            .and_then(|ty| ForeignValue::from_type(*ty, types, definitions));
+        let foreign_type = || {
+            type_arguments
+                .first()
+                .and_then(|ty| ForeignValue::from_type(*ty, types, definitions))
+        };
         let message = match kind {
-            Some(IntrinsicKind::ModelUnknown) if ty.is_none() => {
+            Some(IntrinsicKind::BitCast) => {
+                if let [from, to] = type_arguments.as_slice() {
+                    if crate::types::as_numeric(types, *from)
+                        .zip(crate::types::as_numeric(types, *to))
+                        .is_some_and(|(a, b)| a.width() == b.width())
+                    {
+                        continue;
+                    }
+                }
+                "bit_cast requires integer or floating-point types of the same width"
+            }
+            Some(IntrinsicKind::ModelUnknown) if foreign_type().is_none() => {
                 "model_unknown requires a scalar or an opaque C handle"
             }
-            Some(IntrinsicKind::FfiIsNull) if ty != Some(ForeignValue::Handle) => {
+            Some(IntrinsicKind::FfiIsNull) if foreign_type() != Some(ForeignValue::Handle) => {
                 "ffi_is_null requires an opaque C handle"
             }
             _ => continue,

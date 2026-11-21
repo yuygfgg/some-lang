@@ -92,8 +92,8 @@ fn print_i64(value: i64) -> void;
 fn abort() -> never;
 ```
 
-`resume` uses the generated frame's known yielded type, as specified in the
-language document. The two `|frame| resume(move frame)` closures obtain their
+`next` uses the generated frame's known yielded type, as specified in the
+language document. The two `|frame| next(move frame)` closures obtain their
 parameter types from zip's callable parameters and the concrete child frames.
 Zip uses those supplied operations; it requires no generator protocol syntax or
 additional trusted primitive.

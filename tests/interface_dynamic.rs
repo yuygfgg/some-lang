@@ -1,0 +1,415 @@
+use some_lang::analysis::AnalysisLimits;
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+
+#[cfg(feature = "native")]
+#[path = "support/native.rs"]
+mod native;
+
+fn expect_output(source: &str, expected: &[u8]) {
+    let program = compile_mir_test_source("views.lang", source).unwrap();
+    let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+    let outcome = execute_checked(&checked, ExecutionLimits::default());
+    assert!(
+        matches!(&outcome, ExecutionOutcome::Returned { output, .. } if output == expected),
+        "{outcome:?}"
+    );
+    #[cfg(feature = "native")]
+    for optimize in [false, true] {
+        let output = native::run(&checked, optimize).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected);
+    }
+}
+
+const MEASURE: &str = r#"
+    interface<T> fn measure(value: &T) -> i64;
+    struct Point { x: i64; }
+    impl measure(value: &i64) -> i64 { *value }
+    impl measure(value: &Point) -> i64 { (*value).x }
+"#;
+
+#[test]
+fn generic_aggregate_fields_preserve_dynamic_arguments() {
+    expect_output(
+        r#"
+        interface<T, U> fn op(v:&T, other:U)->i64;
+        impl op<i64>(v:&i64, n:i64)->i64 { *v+n }
+        impl op<bool>(v:&bool, n:bool)->i64 { if (*v && n) { 1 } else { 0 } }
+        interface Both<U> = op<U>;
+        struct Holder<U> { view:&dyn op<U>; }
+        enum Choice<U> { Held(Holder<U>), Direct(&dyn op<U>) }
+        fn make<U,T:op<U>>(x:&T)->Holder<U> {
+            let wide:&dyn Both<U> = x;
+            Holder { view:wide }
+        }
+        fn run<U>(choice:Choice<U>, other:U)->i64 {
+            match (move choice) {
+                Choice::Held(h) => op(h.view,move other),
+                Choice::Direct(v) => op(v,move other)
+            }
+        }
+        fn main()->void {
+            let n:i64=4; let flag=true;
+            let h:Holder<i64> = Holder { view:&n };
+            let a:Choice<i64> = Choice::Held(h);
+            let b:Choice<bool> = Choice::Direct(&flag);
+            print_i64(run(move a,3)); print_i64(run(move b,true));
+            let other=make::<bool,bool>(&flag);
+            print_i64(op(other.view,false));
+        }
+        "#,
+        b"710",
+    );
+}
+
+#[test]
+fn moved_reference_is_erased_after_the_move() {
+    expect_output(
+        r#"
+        interface<T> fn bump(v:&mut T)->void;
+        impl bump(v:&mut i64)->void { *v+=1; }
+        fn main()->void {
+            let @n:i64=0;
+            { let x=&mut n; let v:&mut dyn bump=move x; bump(v); }
+            print_i64(n);
+        }
+        "#,
+        b"1",
+    );
+}
+
+#[test]
+fn mutable_dispatch_evaluates_a_temporary_receiver_once() {
+    expect_output(
+        r#"
+        interface<T> fn bump(v:&mut T)->&mut i64;
+        impl bump(v:&mut i64)->&mut i64 { *v+=1; &mut *v }
+        fn erase(v:&mut i64)->&mut dyn bump { print_i64(9); &mut *v }
+        fn main()->void {
+            let @n:i64=0;
+            { let borrowed=bump(erase(&mut n)); *borrowed+=2; }
+            print_i64(n);
+        }
+        "#,
+        b"93",
+    );
+}
+
+#[test]
+fn generic_erasure_selects_the_callers_concrete_implementation() {
+    expect_output(
+        &format!(
+            r#"{MEASURE}
+        fn erase<T:measure>(x:&T)->&dyn measure {{ x }}
+        fn forward<T:measure>(x:&T)->i64 {{ measure(erase(x)) }}
+        fn main()->void {{
+            let n:i64=3; let p=Point{{x:5}};
+            print_i64(forward(&n)); print_i64(forward(&p));
+        }}"#
+        ),
+        b"35",
+    );
+}
+
+#[test]
+fn an_enclosing_type_parameter_fixes_a_dynamic_slot() {
+    expect_output(
+        r#"
+        interface<T, U> fn add_to(value:&T, more:U)->i64;
+        impl add_to<i64>(v:&i64,n:i64)->i64 { *v+n }
+        fn run<U>(v:&dyn add_to<U>, more:U)->i64 { add_to(v,move more) }
+        fn main()->void {
+            let n:i64=3;
+            print_i64(run::<i64>(&n,4));
+        }
+    "#,
+        b"7",
+    );
+}
+
+#[test]
+fn a_dynamic_result_cannot_expose_a_type_hidden_by_its_receiver() {
+    let source = r#"
+        interface<I -> O> fn project(x:&I)->O;
+        interface<I:project<Output = _>> fn derived(x:&I)->Output;
+        fn invalid(x:&dyn derived)->void {}
+        fn main()->void {}
+    "#;
+    let errors = compile_mir_test_source("hidden.lang", source).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("uses hidden type `Output`")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn immutable_dynamic_parameter_cannot_be_reassigned() {
+    let source = r#"
+        interface<T> fn bump(value: &mut T) -> void;
+        impl bump(value:&mut i64)->void { *value+=1; }
+        fn invalid(x:&mut dyn bump, y:&mut dyn bump)->void { x=move y; }
+        fn main()->void {}
+    "#;
+    let diagnostics = compile_mir_test_source("immutable.lang", source).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("immutable binding")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn heterogeneous_dynamic_slice_dispatches_to_the_selected_receiver() {
+    expect_output(
+        &format!(
+            r#"{MEASURE}
+        interface Measure = measure;
+        fn total(values: &[&dyn Measure]) -> i64 {{
+            let @i: usize = 0;
+            let @sum: i64 = 0;
+            while (i < len(values)) {{
+                sum += measure(values[i]);
+                i += 1;
+            }}
+            sum
+        }}
+        fn main() -> void {{
+            let n: i64 = 4;
+            let p = Point {{ x: 8 }};
+            let args: [&dyn Measure; 3] = [&p, &n, &p];
+            print_i64(total(&args[..]));
+        }}
+    "#
+        ),
+        b"20",
+    );
+}
+
+#[test]
+fn erased_reference_keeps_its_lender_alive() {
+    let source = format!(
+        r#"{MEASURE}
+        fn main() -> void {{
+            let @n: i64 = 3;
+            let view: &dyn measure = &n;
+            n = 4;
+            print_i64(measure(view));
+        }}
+    "#
+    );
+    let program = compile_mir_test_source("loan.lang", &source).unwrap();
+    let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| matches!(d.code, some_lang::diagnostic::DiagnosticCode::Capability(_))),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn mutable_dynamic_view_can_dispatch_twice() {
+    expect_output(
+        r#"
+        interface<T> fn bump(value: &mut T) -> void;
+        impl bump(value: &mut i64) -> void { *value += 1; }
+        fn twice(v: &mut dyn bump) -> void { bump(v); bump(v); }
+        fn main() -> void {
+            let @n: i64 = 0;
+            twice(&mut n);
+            print_i64(n);
+        }
+    "#,
+        b"2",
+    );
+}
+
+#[test]
+fn dynamic_dispatch_forwards_owned_and_vacant_arguments() {
+    expect_output(
+        r#"
+        interface<T> fn replace(value:&T, input:Box<i64>, vacant slot:&mut i64)->Result<void,void>;
+        impl replace(value:&i64, input:Box<i64>, vacant slot:&mut i64)->Result<void,void> {
+            *slot=unbox(move input)+*value;
+            Result::Ok(())
+        }
+        fn main()->void {
+            let n:i64=2; let v:&dyn replace=&n;
+            let @slot:i64=0; let owned=boxed(5);
+            match (replace(v,move owned,vacant &mut slot)) {
+                Result::Ok(())=>print_i64(slot), Result::Err(())=>{}
+            }
+        }
+    "#,
+        b"7",
+    );
+}
+
+const VIEWS: &str = r#"
+    interface<T> fn read_val(value: &T) -> i64;
+    interface<T> fn is_zero(value: &T) -> bool;
+    interface Both = read_val + is_zero;
+    interface ReadOnly = Both - is_zero;
+    interface NoZero = read_val + !is_zero;
+    impl read_val(value: &i64) -> i64 { *value }
+    impl is_zero(value: &i64) -> bool { *value == 0 }
+"#;
+
+#[test]
+fn narrower_view_preserves_the_receiver_and_its_borrow() {
+    expect_output(
+        &format!(
+            r#"{VIEWS}
+        fn narrow(v: &dyn Both) -> &dyn ReadOnly {{ v }}
+        fn main() -> void {{
+            let n: i64 = 9;
+            let wide: &dyn Both = &n;
+            print_i64(read_val(narrow(wide)));
+        }}"#
+        ),
+        b"9",
+    );
+}
+
+#[test]
+fn narrowing_cannot_introduce_negative_facts_or_recover_removed_operations() {
+    for (function, message) in [
+        (
+            "fn bad(v: &dyn ReadOnly) -> bool { is_zero(v) }",
+            "absent from the dynamic interface",
+        ),
+        (
+            "fn bad(v: &dyn ReadOnly) -> &dyn NoZero { v }",
+            "does not guarantee",
+        ),
+        (
+            "fn bad(v: &dyn ReadOnly) -> &dyn Both { v }",
+            "does not guarantee",
+        ),
+    ] {
+        let source = format!("{VIEWS} {function} fn main() -> void {{}}");
+        let diagnostics = compile_mir_test_source("views.lang", &source).unwrap_err();
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(message)),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn returning_a_shared_reference_keeps_the_original_field_live() {
+    expect_output(
+        r#"
+        struct Point { x: i64; }
+        interface<T> fn coordinate(point: &T) -> &i64;
+        impl coordinate(point: &Point) -> &i64 { &(*point).x }
+        fn main() -> void {
+            let p = Point {x: 7};
+            let borrowed: &i64 = { let view: &dyn coordinate = &p; coordinate(view) };
+            print_i64(*borrowed);
+        }
+    "#,
+        b"7",
+    );
+}
+
+#[test]
+fn dynamic_exclusive_operation_can_return_a_field_loan() {
+    expect_output(
+        r#"
+        struct Point { x: i64; }
+        interface<T> fn coordinate(point: &mut T) -> &mut i64;
+        impl coordinate(point: &mut Point) -> &mut i64 { &mut (*point).x }
+        fn main() -> void {
+            let @p = Point {x: 7};
+            { let @v: &mut dyn coordinate = &mut p;
+              { let x = coordinate(v); *x += 1; }
+              { let x = coordinate(v); *x += 2; }
+            }
+            print_i64(p.x);
+        }
+    "#,
+        b"10",
+    );
+}
+
+#[test]
+fn a_view_may_expose_only_one_receiver_from_a_larger_dispatch_table() {
+    expect_output(
+        &format!(
+            r#"{MEASURE}
+        fn keep(p: &Point) -> &dyn measure {{ p }}
+        fn main() -> void {{
+            let a:i64=4; let b:i64=5;
+            let v:[&dyn measure;2]=[&a,&b];
+            let @i:usize=0;
+            while (i<2) {{ print_i64(measure(v[i])); i+=1; }}
+        }}"#
+        ),
+        b"45",
+    );
+}
+
+#[test]
+fn dynamic_slot_preserves_its_type_arguments() {
+    let declaration = r#"
+        interface<T,U> fn operate(value: &T, other: U) -> i64;
+        impl operate<bool>(value: &i64, other: bool) -> i64 { if (other) { *value } else { 0 } }
+        impl operate<u8>(value: &i64, other: u8) -> i64 { *value + (other as i64) }
+        interface Both = operate<bool> + operate<u8>;
+    "#;
+    expect_output(
+        &format!(
+            r#"{declaration}
+        fn main() -> void {{
+            let n:i64=3; let d: &dyn Both=&n;
+            print_i64(operate::<bool>(d, true));
+            print_i64(operate::<u8>(d, 1));
+        }}"#
+        ),
+        b"34",
+    );
+    let source=format!("{declaration} fn bad(v: &dyn operate<u8>) -> i64 {{ operate::<bool>(v, 1) }} fn main()->void {{}}");
+    let diagnostics = compile_mir_test_source("views.lang", &source).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("absent")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_copy_of_an_indexed_enum_owns_its_payload_loan() {
+    let program = compile_mir_test_source(
+        "indexed.lang",
+        r#"
+        enum Ref { N(&i64), P(&i64) }
+        fn main() -> void {
+            let @n:i64=5;
+            let @k:usize=0;
+            let selected = {
+                let refs:[Ref;2]=[Ref::N(&n), Ref::P(&n)];
+                if (n==5) { k=1; }
+                refs[k]
+            };
+            n=9;
+            match (selected) { Ref::N(x)=>print_i64(*x), Ref::P(x)=>print_i64(*x) }
+        }
+    "#,
+    )
+    .unwrap();
+    let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| matches!(d.code, some_lang::diagnostic::DiagnosticCode::Capability(_))),
+        "{diagnostics:?}"
+    );
+}

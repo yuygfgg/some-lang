@@ -5,12 +5,12 @@
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
         panic!("expected `{name}` to compile, got {diagnostics:?}");
     })
 }
@@ -247,7 +247,7 @@ fn try_consumes_its_operand() {
 
 #[test]
 fn missing_move_and_wrong_source_recombination_stay_rejected() {
-    let missing_move = compile_source(
+    let missing_move = compile_mir_test_source(
         "missing_move.lang",
         "fn set(p: &mut i64, v: i64) -> void { *p = v; }\n\
          fn main() -> void {\n\

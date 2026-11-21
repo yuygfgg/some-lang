@@ -2,11 +2,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -636,7 +636,7 @@ fn suspended_element_can_be_replaced_after_its_yield_is_dropped() {
         "gen scratch() -> &mut i64 { let @s: [i64; 1] = [1]; let r = &mut s; yield &mut (*r)[0]; }";
     let wrap =
         "fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }";
-    let prefix = format!("{generator} {wrap} fn main() -> void {{ let @a = wrap(scratch()); let x = resume(&mut a[0]);");
+    let prefix = format!("{generator} {wrap} fn main() -> void {{ let @a = wrap(scratch()); let x = next(&mut a[0]);");
     for operation in ["clear(&mut a);", "let e = remove(&mut a, 0); drop e;"] {
         rejects(
             "pinned_element.lang",
@@ -647,13 +647,13 @@ fn suspended_element_can_be_replaced_after_its_yield_is_dropped() {
         "live_element_yield.lang",
         &format!("{prefix} a[0] = scratch(); drop x; }}"),
     );
-    assert_eq!(accepts_and_runs("replace_element.lang", &format!("{prefix} drop x; a[0] = scratch(); let y = resume(&mut a[0]); match (move y) {{ Option::Some(v) => {{ print_i64(*v); }}, Option::None => {{}}, }} }}")), b"1");
+    assert_eq!(accepts_and_runs("replace_element.lang", &format!("{prefix} drop x; a[0] = scratch(); let y = next(&mut a[0]); match (move y) {{ Option::Some(v) => {{ print_i64(*v); }}, Option::None => {{}}, }} }}")), b"1");
 }
 
 #[test]
 fn counted_generator_releases_parameters_only_on_completion() {
     let prefix = "gen each(xs: &mut [i64; 3]) -> i64 { let @i: usize = 0; while (i < 3) { yield (*xs)[i]; i += 1; } } fn main() -> void { let @xs: [i64; 3] = [1, 2, 3]; let @g = each(&mut xs);";
-    let resume = "{ let x = resume(&mut g); drop x; }";
+    let resume = "{ let x = next(&mut g); drop x; }";
     let suffix = "print_i64(xs[0]); drop g; }";
     rejects(
         "generator_still_suspended.lang",

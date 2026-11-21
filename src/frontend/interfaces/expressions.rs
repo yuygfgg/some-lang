@@ -1,0 +1,583 @@
+use super::*;
+
+pub(super) fn element_type(value: &Type) -> Option<Type> {
+    match &value.kind {
+        TypeKind::Reference { target, .. } => element_type(target),
+        TypeKind::InlineArray { element, .. } | TypeKind::Slice(element) => {
+            Some((**element).clone())
+        }
+        TypeKind::Path(p)
+            if p.segments
+                .last()
+                .is_some_and(|s| matches!(s.name.as_str(), "Array" | "Range")) =>
+        {
+            p.segments.last()?.args.first().cloned()
+        }
+        _ => None,
+    }
+}
+
+fn iteration_item(source: &Type) -> Option<Type> {
+    match &source.kind {
+        TypeKind::Reference { mutable, target } => match &target.kind {
+            TypeKind::GeneratorFrame { yielded, .. } if *mutable => Some((**yielded).clone()),
+            _ => element_type(target).map(|t| reference(*mutable, t)),
+        },
+        _ => element_type(source),
+    }
+}
+
+fn merge_branch_types(first: Option<Type>, next: Option<Type>) -> Option<Type> {
+    match first {
+        Some(t) if is_never(&t) => next.or(Some(t)),
+        _ => first.or(next),
+    }
+}
+
+fn is_never(t: &Type) -> bool {
+    matches!(t.kind, TypeKind::Primitive(PrimitiveType::Never))
+}
+
+fn discarded_type(value: Option<&Type>, span: Span) -> Type {
+    value
+        .filter(|t| is_never(t))
+        .cloned()
+        .unwrap_or_else(|| primitive(PrimitiveType::Void, span))
+}
+
+impl Elaborator {
+    pub(super) fn fields_env(&self, t: &Type) -> Bindings {
+        let TypeKind::Path(p) = &t.kind else {
+            return Bindings::new();
+        };
+        let Some(s) = p.segments.last() else {
+            return Bindings::new();
+        };
+        let params = self
+            .records
+            .get(&s.name)
+            .map(|r| &r.generics)
+            .or_else(|| self.enums.get(&s.name).map(|r| &r.generics));
+        let Some(params) = params else {
+            return Bindings::new();
+        };
+        params
+            .iter()
+            .zip(&s.args)
+            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .collect()
+    }
+    pub(super) fn field_type(&self, t: &Type, field: &FieldName, scope: &Scope) -> Option<Type> {
+        match (&t.kind, field) {
+            (TypeKind::Tuple(ts), FieldName::Index { index, .. }) => {
+                ts.get(*index as usize).cloned()
+            }
+            (TypeKind::Path(p), FieldName::Named { name, .. }) => {
+                let r = self.records.get(&p.segments.last()?.name)?;
+                let mut env = self.fields_env(t);
+                self.registry
+                    .check_bounds_in(&r.generics, &mut env, &scope.assumptions, t.span)
+                    .ok()?;
+                let f = r.fields.iter().find(|f| f.name == *name)?;
+                Some(substitute(&f.ty, &env))
+            }
+            _ => None,
+        }
+    }
+    pub(super) fn bind_pattern(&mut self, p: &mut Pattern, value: Option<Type>, scope: &mut Scope) -> Outcome<()> {
+        match &mut p.kind {
+            PatternKind::Binding { name, .. } => {
+                scope.locals.remove(name);
+                if let Some(t) = value {
+                    scope.locals.insert(name.clone(), t);
+                }
+            }
+            PatternKind::Tuple(parts) => {
+                for (i, p) in parts.iter_mut().enumerate() {
+                    let t = value.as_ref().and_then(|t| {
+                        if let TypeKind::Tuple(ts) = &t.kind {
+                            ts.get(i).cloned()
+                        } else {
+                            None
+                        }
+                    });
+                    self.bind_pattern(p, t, scope)?;
+                }
+            }
+            PatternKind::Struct { fields, path } => {
+                self.lower_pattern_path(path, value.as_ref(), scope)?;
+                for f in fields {
+                    let t = value.as_ref().and_then(|t| {
+                        self.field_type(
+                            t,
+                            &FieldName::Named {
+                                name: f.name.clone(),
+                                span: f.span,
+                            },
+                            scope,
+                        )
+                    });
+                    self.bind_pattern(&mut f.pattern, t, scope)?;
+                }
+            }
+            PatternKind::Variant {
+                path,
+                payload,
+            } => {
+                let view = value.as_ref().and_then(|t| {
+                    if let TypeKind::Reference { mutable, target } = &t.kind {
+                        Some((*mutable, &**target))
+                    } else {
+                        None
+                    }
+                });
+                let base = view.map(|v| v.1).or(value.as_ref());
+                let mut env = base.map(|t| self.fields_env(t)).unwrap_or_default();
+                if let Some(en) = path.segments.first().and_then(|p| self.enums.get(&p.name)) {
+                    self.registry
+                        .check_bounds_in(&en.generics, &mut env, &scope.assumptions, p.span)
+                        .ok();
+                }
+                let variant = path
+                    .segments
+                    .first()
+                    .and_then(|s| self.enums.get(&s.name))
+                    .and_then(|e| {
+                        e.variants
+                            .iter()
+                            .find(|v| Some(&v.name) == path.segments.last().map(|s| &s.name))
+                    }).cloned();
+                self.lower_pattern_path(path, base, scope)?;
+                for (i, p) in payload.iter_mut().flatten().enumerate() {
+                    let t = variant
+                        .as_ref()
+                        .and_then(|v| {
+                            if let VariantPayload::Tuple(ts) = &v.payload {
+                                ts.get(i)
+                            } else {
+                                None
+                            }
+                        })
+                        .map(|t| substitute(t, &env));
+                    let t = if let Some((m, _)) = view {
+                        t.map(|t| reference(m, t))
+                    } else {
+                        t
+                    };
+                    self.bind_pattern(p, t, scope)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub(super) fn block(
+        &mut self,
+        block: &mut Block,
+        parent: &mut Scope,
+        expected: Option<&Type>,
+    ) -> Outcome<Option<Type>> {
+        let mut scope = parent.clone();
+        let mut tail = Some(primitive(PrimitiveType::Void, block.span));
+        let last = block.stmts.len().saturating_sub(1);
+        for (index, stmt) in block.stmts.iter_mut().enumerate() {
+            let hint = if index == last { expected } else { None };
+            tail = match &mut stmt.kind {
+                StmtKind::Let(s) => {
+                    let hint = s.ty.as_ref().map(|t| substitute(t, &scope.substitutions));
+                    let value = if let Some(e) = &mut s.init {
+                        self.expr(e, &mut scope, hint.as_ref())?
+                    } else {
+                        None
+                    };
+                    let effect = discarded_type(value.as_ref(), stmt.span);
+                    self.bind_pattern(&mut s.pattern, hint.or(value), &mut scope)?;
+                    if let Some(t) = &mut s.ty {
+                        *t = self.lower_ty(t, &scope)?;
+                    }
+                    Some(effect)
+                }
+                StmtKind::Assign(s) => {
+                    let t = self.expr(&mut s.target, &mut scope, None)?;
+                    let value = self.expr(&mut s.value, &mut scope, t.as_ref())?;
+                    Some(discarded_type(value.as_ref(), stmt.span))
+                }
+                StmtKind::Return(value) => {
+                    if let Some(e) = value {
+                        let hint = scope.result.clone();
+                        self.expr(e, &mut scope, hint.as_ref())?;
+                    }
+                    Some(primitive(PrimitiveType::Never, stmt.span))
+                }
+                StmtKind::Yield(Some(e)) => {
+                    let hint = scope.yielded.clone();
+                    let value = self.expr(e, &mut scope, hint.as_ref())?;
+                    Some(discarded_type(value.as_ref(), stmt.span))
+                }
+                StmtKind::Drop(e) => {
+                    let value = self.expr(e, &mut scope, None)?;
+                    Some(discarded_type(value.as_ref(), stmt.span))
+                }
+                StmtKind::Expr { expr, semicolon } => {
+                    let value =
+                        self.expr(expr, &mut scope, if *semicolon { None } else { hint })?;
+                    if *semicolon {
+                        Some(discarded_type(value.as_ref(), stmt.span))
+                    } else {
+                        value
+                    }
+                }
+                StmtKind::Block(b) => self.block(b, &mut scope, hint)?,
+                StmtKind::Break | StmtKind::Continue => {
+                    Some(primitive(PrimitiveType::Never, stmt.span))
+                }
+                StmtKind::Yield(None) => Some(primitive(PrimitiveType::Void, stmt.span)),
+                StmtKind::Invalid => None,
+            };
+        }
+        Ok(tail)
+    }
+    fn if_expr(
+        &mut self,
+        i: &mut IfExpr,
+        s: &mut Scope,
+        expected: Option<&Type>,
+    ) -> Outcome<Option<Type>> {
+        let condition = self.expr(&mut i.condition, s, None)?;
+        let left = self.block(&mut i.then_branch, s, expected)?;
+        let right = match &mut i.else_branch {
+            Some(ElseBranch::Block(b)) => self.block(b, s, expected)?,
+            Some(ElseBranch::If(i)) => self.if_expr(i, s, expected)?,
+            None => return Ok(Some(discarded_type(condition.as_ref(), i.span))),
+        };
+        Ok(condition
+            .filter(is_never)
+            .or_else(|| merge_branch_types(left, right)))
+    }
+    pub(super) fn expr(
+        &mut self,
+        e: &mut Expr,
+        s: &mut Scope,
+        expected: Option<&Type>,
+    ) -> Outcome<Option<Type>> {
+        let span = e.span;
+        let t = match &mut e.kind {
+            ExprKind::Int(_) => Some(
+                expected
+                    .filter(|t| matches!(t.kind,TypeKind::Primitive(p) if p.is_numeric()))
+                    .cloned()
+                    .unwrap_or_else(|| primitive(PrimitiveType::I64, span)),
+            ),
+            ExprKind::Float(_) => Some(
+                expected
+                    .filter(|t| {
+                        matches!(
+                            t.kind,
+                            TypeKind::Primitive(PrimitiveType::F32 | PrimitiveType::F64)
+                        )
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| primitive(PrimitiveType::F64, span)),
+            ),
+            ExprKind::Bool(_) => Some(primitive(PrimitiveType::Bool, span)),
+            ExprKind::String(_) => Some(reference(
+                false,
+                ty(
+                    TypeKind::Slice(Box::new(primitive(PrimitiveType::U8, span))),
+                    span,
+                ),
+            )),
+            ExprKind::Path(_) | ExprKind::Generic(_) => {
+                let unit_enum = expr_name(e).and_then(|p| match p.segments.as_slice() {
+                    [n, v] => self
+                        .enums
+                        .get(&n.name)
+                        .filter(|en| {
+                            (!en.generics.is_empty())
+                                && en.variants.iter().any(|var| {
+                                    var.name == v.name
+                                        && matches!(var.payload, VariantPayload::Unit)
+                                })
+                        })
+                        .cloned(),
+                    _ => None,
+                });
+                if let Some(en) = unit_enum {
+                    let explicit = match &e.kind {
+                        ExprKind::Generic(g) => g
+                            .args
+                            .iter()
+                            .map(|t| substitute(t, &s.substitutions))
+                            .collect::<Vec<_>>(),
+                        _ => vec![],
+                    };
+                    let constructor = constructors::Constructor::new(
+                        &en.name,
+                        &en.generics,
+                        &explicit,
+                        expected,
+                        span,
+                    )?;
+                    constructor.finish(self, s, e, span)?
+                } else {
+                    self.named_value(e, s, expected)?
+                }
+            }
+            ExprKind::Paren(inner) => self.expr(inner, s, expected)?,
+            ExprKind::Tuple(parts) if parts.is_empty() => {
+                Some(primitive(PrimitiveType::Void, span))
+            }
+            ExprKind::Tuple(parts) => {
+                let mut ts = Vec::new();
+                for (i, part) in parts.iter_mut().enumerate() {
+                    let hint = expected.and_then(|t| {
+                        if let TypeKind::Tuple(ts) = &t.kind {
+                            ts.get(i)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(t) = self.expr(part, s, hint)? {
+                        ts.push(t);
+                    }
+                }
+                (ts.len() == parts.len()).then(|| ty(TypeKind::Tuple(ts), span))
+            }
+            ExprKind::Array(parts) => {
+                let mut element = expected.and_then(element_type);
+                for part in parts {
+                    let actual = self.expr(part, s, element.as_ref())?;
+                    if element.is_none() {
+                        element = actual;
+                    }
+                }
+                expected
+                    .cloned()
+                    .or_else(|| element.map(|t| named("Array", vec![t], span)))
+            }
+            ExprKind::Record(r) => {
+                let name = expr_name(&r.path)
+                    .and_then(|p| p.segments.first())
+                    .map(|p| p.name.clone());
+                let explicit = if let ExprKind::Generic(g) = &r.path.kind {
+                    g.args
+                        .iter()
+                        .map(|t| substitute(t, &s.substitutions))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![]
+                };
+                if let Some(def) = name.and_then(|n| self.records.get(&n).cloned()) {
+                    let mut constructor = constructors::Constructor::new(
+                        &def.name,
+                        &def.generics,
+                        &explicit,
+                        expected,
+                        span,
+                    )?;
+                    for field in &mut r.fields {
+                        let declared = def
+                            .fields
+                            .iter()
+                            .find(|d| d.name == field.name)
+                            .map(|d| &d.ty);
+                        constructor.field(self, &mut field.value, declared, s)?;
+                    }
+                    let result = constructor.finish(self, s, &mut r.path, span)?;
+                    result.or_else(|| expected.cloned())
+                } else {
+                    for field in &mut r.fields {
+                        self.expr(&mut field.value, s, None)?;
+                    }
+                    None
+                }
+            }
+            ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => self.block(b, s, expected)?,
+            ExprKind::If(i) => self.if_expr(i, s, expected)?,
+            ExprKind::Match(m) => {
+                let ot = self.expr(&mut m.operand, s, None)?;
+                let mut result = None;
+                for a in &mut m.arms {
+                    let mut sc = s.clone();
+                    self.bind_pattern(&mut a.pattern, ot.clone(), &mut sc)?;
+                    let t = self.expr(&mut a.body, &mut sc, expected)?;
+                    result = merge_branch_types(result, t);
+                }
+                ot.filter(is_never).or(result).or_else(|| expected.cloned())
+            }
+            ExprKind::While(w) => {
+                self.expr(&mut w.condition, s, None)?;
+                self.block(&mut w.body, s, None)?;
+                Some(primitive(PrimitiveType::Void, span))
+            }
+            ExprKind::For(f) => {
+                let source = self.expr(&mut f.iter, s, None)?;
+                let item = source.as_ref().and_then(iteration_item);
+                if let Some(cursor) = source.filter(|t| {
+                    item.is_none() && matches!(t.kind, TypeKind::Reference { mutable: true, .. })
+                }) {
+                    e.kind = ExprKind::Block(self.cursor_loop(f, cursor, s)?);
+                    return Ok(Some(primitive(PrimitiveType::Void, span)));
+                }
+                let mut sc = s.clone();
+                self.bind_pattern(&mut f.pattern, item, &mut sc)?;
+                self.block(&mut f.body, &mut sc, None)?;
+                Some(primitive(PrimitiveType::Void, span))
+            }
+            ExprKind::Closure(c) => {
+                let mut sc = s.clone();
+                for cap in &mut c.captures {
+                    let hint = cap.ty.as_ref().map(|t| substitute(t, &s.substitutions));
+                    let actual = self.expr(&mut cap.init, s, hint.as_ref())?;
+                    if let Some(t) = hint.or(actual) {
+                        sc.locals.insert(cap.name.clone(), t);
+                    }
+                    if let Some(t) = &mut cap.ty {
+                        *t = self.lower_ty(t, s)?;
+                    }
+                }
+                let signature = expected.and_then(|t| {
+                    if let TypeKind::Function { params, result } = &t.kind {
+                        Some((params, &**result))
+                    } else {
+                        None
+                    }
+                });
+                let mut params = Vec::new();
+                for (i, p) in c.params.iter_mut().enumerate() {
+                    let t =
+                        p.ty.as_ref()
+                            .map(|t| substitute(t, &s.substitutions))
+                            .or_else(|| signature.and_then(|(ps, _)| ps.get(i).cloned()));
+                    if let Some(t) = t {
+                        sc.locals.insert(p.name.clone(), t.clone());
+                        params.push(t);
+                    }
+                    if let Some(t) = &mut p.ty {
+                        *t = self.lower_ty(t, s)?;
+                    }
+                }
+                sc.result = signature
+                    .filter(|(_, t)| !matches!(t.kind, TypeKind::Invalid))
+                    .map(|(_, t)| t.clone());
+                let hint = sc.result.clone();
+                let ret = self.expr(&mut c.body, &mut sc, hint.as_ref())?;
+                ret.filter(|_| params.len() == c.params.len()).map(|r| {
+                    ty(
+                        TypeKind::Function {
+                            params,
+                            result: Box::new(r),
+                        },
+                        span,
+                    )
+                })
+            }
+            ExprKind::Unary(u) => {
+                let mut operand = &*u.expr;
+                while let ExprKind::Paren(inner) = &operand.kind {
+                    operand = inner;
+                }
+                let borrowed_literal =
+                    u.op == UnaryOp::Ref && matches!(operand.kind, ExprKind::Array(_));
+                let hint = match u.op {
+                    UnaryOp::Ref | UnaryOp::RefMut => expected.and_then(|t| match &t.kind {
+                        TypeKind::Reference { target, .. }
+                            if !matches!(target.kind, TypeKind::Dyn(_)) =>
+                        {
+                            Some(&**target)
+                        }
+                        _ => None,
+                    }),
+                    UnaryOp::Neg | UnaryOp::Pos => expected,
+                    _ => None,
+                };
+                let inner = self.expr(&mut u.expr, s, hint)?;
+                match u.op {
+                    UnaryOp::Ref if borrowed_literal => inner
+                        .as_ref()
+                        .and_then(element_type)
+                        .map(|t| reference(false, ty(TypeKind::Slice(Box::new(t)), span))),
+                    UnaryOp::Ref | UnaryOp::RefMut => {
+                        inner.map(|t| reference(u.op == UnaryOp::RefMut, t))
+                    }
+                    UnaryOp::Deref => inner.and_then(|t| match t.kind {
+                        TypeKind::Reference { target, .. } => Some(*target),
+                        TypeKind::Path(p) if p.segments[0].name == "Box" => {
+                            p.segments[0].args.first().cloned()
+                        }
+                        _ => None,
+                    }),
+                    UnaryOp::Not => Some(primitive(PrimitiveType::Bool, span)),
+                    _ => inner,
+                }
+            }
+            ExprKind::Binary(b) => {
+                let left = self.expr(&mut b.lhs, s, None)?;
+                self.expr(&mut b.rhs, s, left.as_ref())?;
+                match b.op {
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or => Some(primitive(PrimitiveType::Bool, span)),
+                    BinOp::Range => left.map(|t| named("Range", vec![t], span)),
+                    _ => left,
+                }
+            }
+            ExprKind::Call(_) => self.call(e, s, expected)?,
+            ExprKind::Field(f) => {
+                let t = self.expr(&mut f.base, s, None)?;
+                t.as_ref().and_then(|t| self.field_type(t, &f.field, s))
+            }
+            ExprKind::Index(i) => {
+                let t = self.expr(&mut i.base, s, None)?;
+                self.expr(&mut i.index, s, None)?;
+                t.as_ref().and_then(element_type)
+            }
+            ExprKind::Slice(i) => {
+                let t = self.expr(&mut i.base, s, None)?;
+                for e in [&mut i.start, &mut i.end].into_iter().flatten() {
+                    self.expr(e, s, None)?;
+                }
+                t.as_ref()
+                    .and_then(element_type)
+                    .map(|e| ty(TypeKind::Slice(Box::new(e)), span))
+            }
+            ExprKind::Cast(c) => {
+                self.expr(&mut c.expr, s, None)?;
+                c.target.map(|p| primitive(p, span))
+            }
+            ExprKind::Try(inner) => self.expr(inner, s, None)?.and_then(|t| {
+                if let TypeKind::Path(p) = t.kind {
+                    p.segments[0].args.first().cloned()
+                } else {
+                    None
+                }
+            }),
+            ExprKind::Invalid => None,
+        };
+        let mut t = t;
+        if let Some(t) = &mut t {
+            self.resolve_frames(t, s)?;
+        }
+        if let (Some(actual), Some(expected)) = (&t, expected) {
+            if self
+                .views
+                .coerce(e, actual, expected, &s.assumptions, &self.registry)?
+            {
+                self.specializations.require_current();
+                return Ok(Some(expected.clone()));
+            }
+        }
+        Ok(t)
+    }
+}
+
+pub(super) fn unbound(t: &Type, vars: &BTreeSet<String>, env: &Bindings) -> bool {
+    let mut names = BTreeSet::new();
+    registry::names_in(t, &mut names);
+    names.intersection(vars).any(|name| !env.contains_key(name))
+}

@@ -1,0 +1,16 @@
+// Implicit prelude functions for programs that use bare print or print_i64.
+import io_bytes as bytes;
+import digits as digits;
+
+export fn print(text: &[u8]) -> void {
+    match (bytes::stdout_write_all(text)) {
+        Result::Ok(()) => {},
+        Result::Err(_) => abort(),
+    }
+}
+
+export fn print_i64(value: i64) -> void {
+    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::signed(value, &mut buf[..]);
+    print(&buf[start..]);
+}

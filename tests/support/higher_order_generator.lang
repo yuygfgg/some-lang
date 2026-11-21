@@ -17,20 +17,20 @@ fn main() -> void {
     drop a;
     print("|");
     let @b = pipe(identity::<Token>, token(3), token(4));
-    let b1 = resume(&mut b);
+    let b1 = next(&mut b);
     drop b1;
     drop b;
     print("|");
     let @c = pipe(identity::<Token>, token(5), token(6));
-    let c1 = resume(&mut c);
+    let c1 = next(&mut c);
     drop c1;
-    let c2 = resume(&mut c);
+    let c2 = next(&mut c);
     drop c2;
     drop c;
     print("|");
     let @d = pipe(make_callback::<i64>(), 17, 29);
     for (i in 0..4) {
-        match (resume(&mut d)) {
+        match (next(&mut d)) {
             Option::Some(x) => { print_i64(x); },
             Option::None => { print("."); },
         }

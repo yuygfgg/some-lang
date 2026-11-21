@@ -16,7 +16,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{DiagnosticCode, InternalCode, ResourceLimitCode};
 use some_lang::driver::{
-    analyze_main, check_main, check_specializations, compile_source, CompiledProgram,
+    analyze_main, check_main, check_specializations, compile_mir_test_source, CompiledProgram,
     SomeLangDriver, EXIT_SOURCE_REJECTED,
 };
 use some_lang::dump::{analysis_failure_notice, dump_program, dump_schema, DumpMode};
@@ -48,7 +48,7 @@ const LOOP_MAIN: &str = "fn main() -> void {\n\
     }\n";
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("{name} must compile, got {diagnostics:?}"))
 }
 

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, intrinsic_registry, CheckedProgram,
+    check_main, compile_mir_test_source, execute_checked, intrinsic_registry, CheckedProgram,
     CompiledProgram, EXIT_SUCCESS,
 };
 use some_lang::ids::{BodyId, CallSiteId, IntrinsicId, TypeDefId};
@@ -32,7 +32,7 @@ use support::prelude::{intrinsic_id, unregistered_intrinsic_id};
 type Registry = BTreeMap<IntrinsicId, IntrinsicKind>;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("regression_runtime_intrinsics.lang", text)
+    compile_mir_test_source("regression_runtime_intrinsics.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -75,7 +75,7 @@ impl Drop for TempSource {
 fn run_cli_source(contents: &str) -> Output {
     let source = TempSource::new(contents);
     Command::new(env!("CARGO_BIN_EXE_some-lang"))
-        .arg("run")
+        .args(["run", "--test-output"])
         .arg(&source.path)
         .output()
         .expect("spawn some-lang run")
@@ -196,53 +196,36 @@ fn unsupported(output: ExecutionOutcome) -> Vec<u8> {
 }
 
 #[test]
-fn print_and_print_i64_dispatch_by_id_not_destination_shape() {
+fn test_output_dispatches_by_id_with_a_never_destination() {
     let program = compile("fn main() -> void {}\n");
-    let print = intrinsic_id(&program.definitions, "print");
-    let print_i64 = intrinsic_id(&program.definitions, "print_i64");
-
-    // Both calls use a `never` destination. A destination-type heuristic would
-    // classify these as `abort`.
+    let print = intrinsic_id(&program.definitions, "test_emit");
     let print_outcome = run_intrinsic_call(
         print,
-        registry(&[(print, IntrinsicKind::Print)]),
+        registry(&[(print, IntrinsicKind::TestEmit)]),
         true,
         |builder| Some(Operand::Constant(builder.byte_string_constant(b"hello"))),
     );
     assert_eq!(output_of(print_outcome), b"hello");
 
-    let i64_outcome = run_intrinsic_call(
-        print_i64,
-        registry(&[(print_i64, IntrinsicKind::PrintI64)]),
-        true,
-        |builder| {
-            let i64_ty = builder.integer_type(IntType::I64);
-            Some(Operand::Constant(builder.int_constant(i64_ty, 42)))
-        },
-    );
-    assert_eq!(output_of(i64_outcome), b"42");
 }
 
 #[test]
 fn explicit_registry_kind_wins_over_prelude_metadata() {
     let program = compile("fn main() -> void {}\n");
-    let print = intrinsic_id(&program.definitions, "print");
-    let print_i64 = intrinsic_id(&program.definitions, "print_i64");
+    let print = intrinsic_id(&program.definitions, "test_emit");
+    let abort = intrinsic_id(&program.definitions, "abort");
 
-    let as_i64 = run_intrinsic_call(
+    let stopped = run_intrinsic_call(
         print,
-        registry(&[(print, IntrinsicKind::PrintI64)]),
+        registry(&[(print, IntrinsicKind::Abort)]),
         true,
-        |builder| {
-            let i64_ty = builder.integer_type(IntType::I64);
-            Some(Operand::Constant(builder.int_constant(i64_ty, 9)))
-        },
+        |_| None,
     );
-    assert_eq!(output_of(as_i64), b"9");
+    assert!(matches!(stopped, ExecutionOutcome::Aborted { .. }));
 
     let as_text = run_intrinsic_call(
-        print_i64,
-        registry(&[(print_i64, IntrinsicKind::Print)]),
+        abort,
+        registry(&[(abort, IntrinsicKind::TestEmit)]),
         true,
         |builder| Some(Operand::Constant(builder.byte_string_constant(b"text"))),
     );
@@ -252,14 +235,14 @@ fn explicit_registry_kind_wins_over_prelude_metadata() {
 #[test]
 fn unregistered_and_deferred_intrinsic_ids_are_structured_unsupported() {
     let program = compile("fn main() -> void {}\n");
-    let print = intrinsic_id(&program.definitions, "print");
-    let print_i64 = intrinsic_id(&program.definitions, "print_i64");
+    let print = intrinsic_id(&program.definitions, "test_emit");
+    let abort = intrinsic_id(&program.definitions, "abort");
     let unknown = unregistered_intrinsic_id(&program.definitions);
 
     // A byte-string argument would make the old shape heuristic print.
     let unknown_output = unsupported(run_intrinsic_call(
         unknown,
-        registry(&[(print, IntrinsicKind::Print)]),
+        registry(&[(print, IntrinsicKind::TestEmit)]),
         false,
         |builder| {
             Some(Operand::Constant(
@@ -273,7 +256,7 @@ fn unregistered_and_deferred_intrinsic_ids_are_structured_unsupported() {
     // unregistered for that runtime.
     let strict_output = unsupported(run_intrinsic_call(
         print,
-        registry(&[(print_i64, IntrinsicKind::PrintI64)]),
+        registry(&[(abort, IntrinsicKind::Abort)]),
         true,
         |builder| {
             Some(Operand::Constant(
@@ -380,7 +363,7 @@ fn cli_parse_i64_out_of_range_invalid_and_empty_are_err() {
 #[test]
 fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup() {
     let definitions = compile("fn main() -> void {}\n").definitions;
-    let print = intrinsic_id(&definitions, "print");
+    let print = intrinsic_id(&definitions, "test_emit");
     let abort = intrinsic_id(&definitions, "abort");
 
     let mut builder = ProgramBuilder::new();
@@ -438,7 +421,7 @@ fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup()
         program.bodies,
     )
     .with_intrinsics(registry(&[
-        (print, IntrinsicKind::Print),
+        (print, IntrinsicKind::TestEmit),
         (abort, IntrinsicKind::Abort),
     ]))
     .with_prelude(RuntimePrelude {
@@ -477,8 +460,7 @@ fn driver_registry_covers_every_registered_intrinsic_and_is_deterministic() {
     }
 
     for (name, kind) in [
-        ("print", IntrinsicKind::Print),
-        ("print_i64", IntrinsicKind::PrintI64),
+        ("test_emit", IntrinsicKind::TestEmit),
         ("abort", IntrinsicKind::Abort),
         ("array", IntrinsicKind::Array),
         ("parse_i64", IntrinsicKind::ParseI64),

@@ -5,11 +5,11 @@
 use some_lang::analysis::partitions::{ObservationLabel, PartitionKey};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode, ResourceLimitCode};
-use some_lang::driver::{analyze_main, check_main, compile_source, CompiledProgram};
+use some_lang::driver::{analyze_main, check_main, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::VariantId;
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -354,7 +354,7 @@ fn safe_nontermination_reports_may_abort() {
 fn loop_status_distinguishes_bounded_and_overflowing_counters() {
     for (body, may_abort) in [
         ("let @i = 0; while (i < 5) { i += 1; }", false),
-        ("for (i in 0..3) { print_i64(i); }", false),
+        ("for (i in 0..3) { let seen = i; }", false),
         ("let @i: i8 = 126; while (i < 127) { i += 2; }", true),
         (
             "let @i: u64 = 18446744073709551613; while (i < 18446744073709551615) { i += 1; }",

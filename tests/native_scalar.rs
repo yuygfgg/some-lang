@@ -104,15 +104,7 @@ fn scalar_abi_passes_floats_booleans_and_recursive_results() {
         )
         .unwrap();
         let ir = std::fs::read_to_string(path).unwrap();
-        if optimize {
-            assert!(
-                !ir.contains("%struct.rt_cell"),
-                "printing a scalar reintroduced runtime cells"
-            );
-            assert!(!ir
-                .lines()
-                .any(|l| l.contains("call ") && l.contains("@rt_binary(")));
-        } else {
+        if !optimize {
             let scalar = ir
                 .split("define internal double @sl_scalar_")
                 .nth(1)

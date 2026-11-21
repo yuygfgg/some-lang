@@ -4,7 +4,7 @@ mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::mir::body::BodyKind;
 use some_lang::mir::{BinaryOp, Operand};
@@ -12,7 +12,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program: {diagnostics:?}"))
 }
 
@@ -27,7 +27,7 @@ fn run(name: &str, text: &str) -> Vec<u8> {
 }
 
 fn errors(name: &str, text: &str) -> Vec<String> {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .err()
         .expect("expected source diagnostics")
         .into_iter()

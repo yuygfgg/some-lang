@@ -1,9 +1,9 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source};
+use some_lang::driver::{check_main, compile_mir_test_source};
 
 fn checked(text: &str) -> Result<(), Vec<Diagnostic>> {
-    let program = compile_source("drop_checks.lang", text)?;
+    let program = compile_mir_test_source("drop_checks.lang", text)?;
     check_main(program, &AnalysisLimits::default()).map(|_| ())
 }
 

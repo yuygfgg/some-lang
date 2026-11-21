@@ -786,6 +786,7 @@ pub(super) struct DropAccess {
 /// Immutable prepared shape for one abstract context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextShape {
+    pub(super) inline_lengths: BTreeMap<SlotId, u64>,
     pub(super) construction_locals: BTreeSet<LocalId>,
     pub(super) drop_access: BTreeMap<PlaceId, DropAccess>,
     /// A proven sequence of repeated suspension sites for a finite generator.
@@ -1209,6 +1210,7 @@ impl ContextShape {
     }
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
+        self.inline_lengths.extend(&other.inline_lengths);
         self.boolean_slots.extend(&other.boolean_slots);
         self.selected_row_loans.extend(&other.selected_row_loans);
         self.array_payload_borrows.extend(
@@ -1803,6 +1805,13 @@ impl ContextShape {
                 .is_some_and(|schema| schema.owned_array_slots.contains(&slot))
     }
 
+    pub(super) fn inline_length(&self, slot: SlotId) -> Option<u64> {
+        self.inline_lengths
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.inline_lengths.get(&slot))
+            .copied()
+    }
+
     /// Whether moving the enclosing value leaves this field in an array allocation.
     pub fn in_owned_array_payload(&self, mut slot: SlotId) -> bool {
         while let Some(parent) = self.field_parent(slot) {
@@ -2166,6 +2175,7 @@ impl ContextShape {
 /// Test-friendly builder for [`ContextShape`].
 #[derive(Clone, Debug, Default)]
 pub struct ContextShapeBuilder {
+    pub(super) inline_lengths: BTreeMap<SlotId, u64>,
     pub(super) construction_locals: BTreeSet<LocalId>,
     pub(super) drop_access: BTreeMap<PlaceId, DropAccess>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
@@ -2775,6 +2785,7 @@ impl ContextShapeBuilder {
             AbstractState::single(entry_key, BaseState::reachable(BTreeSet::new(), must));
 
         ContextShape {
+            inline_lengths: self.inline_lengths,
             foreign_schema: None,
             array_payload_borrows: BTreeMap::new(),
             selected_row_loans: BTreeSet::new(),

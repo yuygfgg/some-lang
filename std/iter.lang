@@ -1,0 +1,29 @@
+// Each adapter owns its source. Calling next advances the source on demand.
+export gen map<I: Iterator<Item = _>, U>(@source: I, @transform: fn(Item) -> U) -> U = .map {
+    while (true) {
+        match (next(&mut source)) {
+            Option::Some(item) => { yield transform(move item); },
+            Option::None => { break; },
+        }
+    }
+}
+
+export gen take<I: Iterator<Item = _>>(@source: I, @count: usize) -> Item = .take {
+    while (count > 0) {
+        match (next(&mut source)) {
+            Option::Some(item) => { yield move item; },
+            Option::None => { break; },
+        }
+        count -= 1;
+    }
+}
+
+export fn fold<I: Iterator<Item = _>, A>(@source: I, @acc: A, @combine: fn(A, Item) -> A) -> A = .fold {
+    while (true) {
+        match (next(&mut source)) {
+            Option::Some(item) => { acc = combine(move acc, move item); },
+            Option::None => { break; },
+        }
+    }
+    move acc
+}

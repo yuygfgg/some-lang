@@ -8,12 +8,12 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, TypeCode};
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -166,7 +166,7 @@ fn copyable_shared_capture_closure_copies_dispatch() {
 
 #[test]
 fn copying_a_noncopyable_closure_capture_stays_a_type_error() {
-    let diagnostics = compile_source(
+    let diagnostics = compile_mir_test_source(
         "clo2_e04_closure_copy_noncopy.lang",
         "fn main() -> void {\n\
              let a: Array<i64> = [1];\n\

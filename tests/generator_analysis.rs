@@ -27,7 +27,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, execute_checked, AnalysisReport, CheckedProgram,
+    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
     CompiledProgram,
 };
 use some_lang::ids::{BodyId, LoanRoleId, ProgramPoint, SignatureId, SlotId, StorageRoleId};
@@ -38,7 +38,7 @@ use some_lang::types::IntType;
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -125,13 +125,13 @@ fn counter_explicit() -> String {
         "{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
-             let a0 = resume(&mut g);\n\
+             let a0 = next(&mut g);\n\
              match (move a0) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
-             let a1 = resume(&mut g);\n\
+             let a1 = next(&mut g);\n\
              match (move a1) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
-             let a2 = resume(&mut g);\n\
+             let a2 = next(&mut g);\n\
              match (move a2) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
-             let a3 = resume(&mut g);\n\
+             let a3 = next(&mut g);\n\
              match (move a3) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
          }}\n"
     )
@@ -168,7 +168,7 @@ fn early_break_ends_the_yielded_loan_without_completing() {
                  if (value == 1) {{ break; }}\n\
                  print_i64(value);\n\
              }}\n\
-             let r = resume(&mut g);\n\
+             let r = next(&mut g);\n\
              match (move r) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
              drop g;\n\
          }}\n"
@@ -199,7 +199,7 @@ fn second_loop_after_completion_resumes_to_none() {
          fn main() -> void {{\n\
              let @g = counter(2);\n\
              for (value in &mut g) {{ print_i64(value); }}\n\
-             let r = resume(&mut g);\n\
+             let r = next(&mut g);\n\
              match (move r) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
              for (value in &mut g) {{ print_i64(value + 10); }}\n\
              drop g;\n\
@@ -254,7 +254,7 @@ fn moving_a_suspended_self_borrowing_frame_inline_is_rejected() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
         let @h = move g;\n\
         drop h;\n\
@@ -359,8 +359,8 @@ fn resuming_while_a_yielded_item_survives_is_rejected() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
-        let b = resume(&mut g);\n\
+        let a = next(&mut g);\n\
+        let b = next(&mut g);\n\
         drop b;\n\
         drop a;\n\
     }\n";
@@ -376,9 +376,9 @@ fn resuming_after_the_yielded_item_is_dropped_is_accepted() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
-        let b = resume(&mut g);\n\
+        let b = next(&mut g);\n\
         drop b;\n\
         drop g;\n\
     }\n";

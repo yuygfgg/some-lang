@@ -3279,34 +3279,46 @@ impl<'a> Machine<'a> {
                     span,
                 })
             }
-            IntrinsicKind::Print => {
+            IntrinsicKind::TestEmit => {
                 let argument = arguments.first().ok_or_else(|| {
                     InterpreterError::Runtime(RuntimeError::new(
                         RuntimeErrorKind::TypeMismatch,
-                        "print expects one argument",
+                        "test_emit expects one byte view",
                     ))
                 })?;
                 let bytes = self.take_intrinsic_bytes(caller_index, argument, span)?;
                 self.output.extend_from_slice(&bytes);
             }
-            IntrinsicKind::PrintI64 => {
-                let argument = arguments.first().ok_or_else(|| {
+            IntrinsicKind::BitCast => {
+                let invalid = || {
                     InterpreterError::Runtime(RuntimeError::new(
                         RuntimeErrorKind::TypeMismatch,
-                        "print_i64 expects one argument",
+                        "invalid numeric bit_cast",
                     ))
-                })?;
-                let value = self.take_intrinsic_argument(caller_index, argument, span)?;
-                let text = match value {
-                    RuntimeValue::Integer(value) => value.as_i128().to_string(),
-                    _ => {
-                        return Err(InterpreterError::Runtime(RuntimeError::new(
-                            RuntimeErrorKind::TypeMismatch,
-                            "print_i64 argument is not an integer",
-                        )))
-                    }
                 };
-                self.output.extend_from_slice(text.as_bytes());
+                let ([arg], [_, target]) = (arguments, type_arguments) else {
+                    return Err(invalid());
+                };
+                let bits = match self.take_intrinsic_argument(caller_index, arg, span)? {
+                    RuntimeValue::Float(v) => v.bits(),
+                    RuntimeValue::Integer(v) => v.bits(),
+                    _ => return Err(invalid()),
+                };
+                let result = match self.program.types.get(*target) {
+                    Some(TypeKind::Integer(i)) => {
+                        RuntimeValue::Integer(IntegerValue::from_bits(*i, bits.into()))
+                    }
+                    Some(TypeKind::Float(crate::types::FloatType::F32)) => {
+                        RuntimeValue::Float(FloatValue::from_f32_bits(bits as u32))
+                    }
+                    Some(TypeKind::Float(crate::types::FloatType::F64)) => {
+                        RuntimeValue::Float(FloatValue::from_f64_bits(bits))
+                    }
+                    _ => return Err(invalid()),
+                };
+                let destination = self.resolve_place(body, caller_index, destination)?;
+                self.clear_intrinsic_result(&destination);
+                self.install_simple(&destination, result, span)?;
             }
             IntrinsicKind::Array => {
                 let element = self

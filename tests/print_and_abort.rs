@@ -12,7 +12,7 @@ use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::dump_program;
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, run_cli, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, run_cli, CheckedProgram, CompiledProgram,
 };
 use some_lang::dump::DumpMode;
 use some_lang::ids::BodyId;
@@ -24,7 +24,7 @@ use some_lang::runtime::{
 use some_lang::source::SourceMap;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("regression_intrinsics.lang", text)
+    compile_mir_test_source("regression_intrinsics.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -213,7 +213,7 @@ fn main_example_checks_runs_with_exit_zero_and_exact_output() {
     assert_eq!(output_of(outcome), b"a42\n");
 
     let temp = TempSource::new(source);
-    let outcome = run_cli_args(&["run", &temp.display()]);
+    let outcome = run_cli_args(&["run", "--test-output", &temp.display()]);
     assert_eq!(outcome.code, some_lang::driver::EXIT_SUCCESS);
     assert_eq!(outcome.output, b"a42\n");
 }
@@ -244,7 +244,7 @@ fn abort_returns_exit_three_without_source_cleanup() {
     assert_eq!(machine.trace().count(TraceEventKind::StorageDead), 0);
 
     let temp = TempSource::new(source);
-    let outcome = run_cli_args(&["run", &temp.display()]);
+    let outcome = run_cli_args(&["run", "--test-output", &temp.display()]);
     assert_eq!(outcome.code, some_lang::driver::EXIT_SOURCE_ABORT);
     assert_eq!(outcome.output, b"before abort");
 }

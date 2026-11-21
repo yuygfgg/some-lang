@@ -8,7 +8,7 @@ mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    analyze_main, build_runtime_program, check_main, compile_source, execute_checked,
+    analyze_main, build_runtime_program, check_main, compile_mir_test_source, execute_checked,
     CompiledProgram,
 };
 use some_lang::ids::{BodyId, CleanupSetId, FieldId, TypeDefId, TypeId};
@@ -25,7 +25,7 @@ use some_lang::types::{IntType, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 

@@ -121,7 +121,7 @@ fn lexes_every_operator_with_longest_match() {
 
 #[test]
 fn lexes_reserved_words_and_primitive_types() {
-    let reserved = "as break continue drop else enum extern false fn for gen if in let match move mut return struct true unsafe vacant while with yield";
+    let reserved = "as break continue drop dyn else enum extern false fn for gen if impl in interface let match move mut return struct true unsafe vacant while with yield";
     let (kinds, diagnostics) = lex_kinds(reserved);
     assert!(diagnostics.is_empty());
     let keywords = [
@@ -129,6 +129,7 @@ fn lexes_reserved_words_and_primitive_types() {
         Keyword::Break,
         Keyword::Continue,
         Keyword::Drop,
+        Keyword::Dyn,
         Keyword::Else,
         Keyword::Enum,
         Keyword::Extern,
@@ -137,7 +138,9 @@ fn lexes_reserved_words_and_primitive_types() {
         Keyword::For,
         Keyword::Gen,
         Keyword::If,
+        Keyword::Impl,
         Keyword::In,
+        Keyword::Interface,
         Keyword::Let,
         Keyword::Match,
         Keyword::Move,
@@ -859,6 +862,9 @@ fn collect_file(file: &File, tags: &mut Tags) {
 
 fn collect_item(item: &Item, tags: &mut Tags) {
     match &item.kind {
+        ItemKind::Interface(_) => tags.add("item.interface"),
+        ItemKind::InterfaceAlias(_) => tags.add("item.interface_alias"),
+        ItemKind::Impl(_) => tags.add("item.impl"),
         ItemKind::Struct(item) => {
             tags.add("item.struct");
             collect_generics(&item.generics, tags);
@@ -926,6 +932,8 @@ fn collect_parameters(parameters: &[some_lang::frontend::ast::Parameter], tags: 
 fn collect_type(ty: &Type, tags: &mut Tags) {
     match &ty.kind {
         TypeKind::Primitive(_) => tags.add("type.primitive"),
+        TypeKind::Dyn(_) => tags.add("type.dyn"),
+        TypeKind::GeneratorFrame { .. } => panic!("a generator frame has no source type syntax"),
         TypeKind::Path(path) => {
             tags.add("type.path");
             for segment in &path.segments {
@@ -1256,6 +1264,7 @@ fn unary_tag(op: UnaryOp) -> &'static str {
         UnaryOp::Move => "unary.move",
         UnaryOp::Ref => "unary.ref",
         UnaryOp::RefMut => "unary.ref_mut",
+        UnaryOp::ReborrowView => panic!("interface elaboration cannot run during parsing"),
         UnaryOp::Deref => "unary.deref",
         UnaryOp::Not => "unary.not",
         UnaryOp::BitNot => "unary.bit_not",

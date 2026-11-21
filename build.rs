@@ -66,7 +66,7 @@ fn main() -> Result<(), String> {
     for var in ["PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    for file in ["rt.h", "calls.h", "rt.c", "calls.c", "numeric.c"] {
+    for file in ["rt.h", "calls.h", "rt.c", "calls.c", "numeric.c", "io.c"] {
         let path = Path::new("src/native").join(file);
         println!("cargo:rerun-if-changed={}", path.display());
         if path.extension() == Some(OsStr::new("c")) {

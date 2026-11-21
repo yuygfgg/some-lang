@@ -5,7 +5,7 @@ mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_source, execute_checked, CompiledProgram,
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CompiledProgram,
     DEFAULT_CLI_INSTRUCTION_LIMIT,
 };
 use some_lang::ids::BodyId;
@@ -19,7 +19,7 @@ use some_lang::types::{IntType, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -151,7 +151,7 @@ gen mg() -> i64 {
 }
 fn main() -> void {
     let @g = mg();
-    let a = resume(&mut g);
+    let a = next(&mut g);
     drop a;
     drop g;
     print_i64(7);
@@ -182,11 +182,11 @@ fn suspended_generator_frame_drops_matrix_and_row_view_cleanly() {
 }
 
 const CALL_LOOP: &str = "\
-fn next(@x: &mut i64) -> i64 { *x += 1; *x }
+fn increment(@x: &mut i64) -> i64 { *x += 1; *x }
 fn main() -> void {
     let @i: i64 = 0;
     let @s: i64 = 0;
-    while (i < 5000) { i = next(&mut i); s += 1; }
+    while (i < 5000) { i = increment(&mut i); s += 1; }
     print_i64(s);
 }
 ";
@@ -245,10 +245,10 @@ fn release_is_proportional_to_one_call_allocation() {
 #[test]
 fn runaway_call_loop_is_an_instruction_limit_not_a_resource_violation() {
     let source = "\
-fn next(@x: &mut i64) -> i64 { *x += 1; *x }
+fn increment(@x: &mut i64) -> i64 { *x += 1; *x }
 fn main() -> void {
     let @i: i64 = 0;
-    while (true) { i = next(&mut i); }
+    while (true) { i = increment(&mut i); }
 }
 ";
     let (outcome, _) = run_checked(
@@ -399,11 +399,11 @@ fn main() -> void {
     let @ys: [i64; 3] = [4, 5, 6];
     let @g = each_mut(&mut xs);
     let @h = each_mut(&mut ys);
-    let a = resume(&mut g);
+    let a = next(&mut g);
     drop a;
-    let b = resume(&mut h);
+    let b = next(&mut h);
     drop b;
-    let c = resume(&mut g);
+    let c = next(&mut g);
     drop c;
     drop h;
     drop g;
@@ -429,11 +429,11 @@ fn main() -> void {
     let x: i64 = 5;
     let r = &x;
     let @g = one(r);
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { print_i64(*v); drop v; },
         Option::None => { abort(); },
     }
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { drop v; print_i64(-1); },
         Option::None => { print_i64(-1); },
     }
@@ -460,11 +460,11 @@ gen scratch() -> &mut i64 {
 fn main() -> void {
     let @g = scratch();
     let @item: &mut i64;
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { item = move v; },
         Option::None => { return; },
     }
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { drop v; },
         Option::None => { print_i64(1); },
     }

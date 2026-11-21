@@ -1754,7 +1754,7 @@ impl<'a> ProgramSolver<'a> {
             }
             let callee_shape = &prepared.shape;
             let env_pair = callable_slot.zip(callee_shape.env_parameter());
-            let observations = super::boundary::frame_observation_pairs(
+            let observations = super::boundary::observation_pairs(
                 &self.context_shapes[&context],
                 callee_shape,
                 mapping.parameter_pairs.iter().copied().chain(env_pair),
@@ -2945,7 +2945,7 @@ impl<'a> ProgramSolver<'a> {
         ))
         .chain(callee_shape.shape.env_parameter().zip(callable_slot));
         let observations =
-            super::boundary::frame_observation_pairs(&callee_shape.shape, &caller_shape, roots);
+            super::boundary::observation_pairs(&callee_shape.shape, &caller_shape, roots);
         for (label, exit) in exits {
             // The callee exit is joined into one boundary component, but it is
             // installed under each caller partition rather than collapsed to
@@ -3053,6 +3053,9 @@ impl<'a> ProgramSolver<'a> {
         point: ProgramPoint,
         incoming: AbstractState,
     ) -> Result<(), AnalysisFailure> {
+        if incoming.is_unreachable() {
+            return Ok(());
+        }
         let body = self.body_of(context);
         let Some(data) = self.contexts.get_mut(context) else {
             return Err(self.internal("join names a missing context", body, Some(point)));
@@ -4329,11 +4332,12 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::Clear => Some(IntrinsicCall::Clear),
         IntrinsicKind::Boxed => Some(IntrinsicCall::Boxed),
         IntrinsicKind::Unbox => Some(IntrinsicCall::Unbox),
-        IntrinsicKind::Print => Some(IntrinsicCall::Print),
-        IntrinsicKind::PrintI64 => Some(IntrinsicCall::PrintI64),
+        IntrinsicKind::TestEmit => Some(IntrinsicCall::TestEmit),
         IntrinsicKind::ParseI64 => Some(IntrinsicCall::ParseI64),
         IntrinsicKind::Abort => Some(IntrinsicCall::Abort),
-        IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull => Some(IntrinsicCall::OpaqueValue),
+        IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull | IntrinsicKind::BitCast => {
+            Some(IntrinsicCall::OpaqueValue)
+        }
         IntrinsicKind::MatrixFromValues => Some(IntrinsicCall::MatrixFromValues),
         IntrinsicKind::MatrixRows => Some(IntrinsicCall::MatrixRows),
         IntrinsicKind::RowCount => Some(IntrinsicCall::RowCount),

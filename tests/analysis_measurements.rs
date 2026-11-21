@@ -7,7 +7,7 @@
 use some_lang::analysis::context::{table_counts, TableCounts};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::Diagnostic;
-use some_lang::driver::{analyze_main, compile_source, dump_analysis, CompiledProgram};
+use some_lang::driver::{analyze_main, compile_mir_test_source, dump_analysis, CompiledProgram};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Measurement {
@@ -75,7 +75,7 @@ fn measure(program: &CompiledProgram) -> Result<Measurement, Vec<Diagnostic>> {
 }
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("{name} must compile, got {diagnostics:?}"))
 }
 
@@ -131,8 +131,8 @@ const ARITHMETIC_LOOP: &str = "fn main() -> void {\n\
 const CLOSURES: &str = "fn main() -> void {\n\
         let offset: i64 = 10;\n\
         let f = |v: i64| v + offset;\n\
-        print_i64(f(2));\n\
-        print_i64(f(3));\n\
+        f(2);\n\
+        f(3);\n\
     }\n";
 
 const GENERATORS: &str = "gen counter(n: i64) -> i64 {\n\
@@ -141,14 +141,14 @@ const GENERATORS: &str = "gen counter(n: i64) -> i64 {\n\
     }\n\
     fn main() -> void {\n\
         let @g = counter(3);\n\
-        let a0 = resume(&mut g);\n\
-        match (move a0) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-        let a1 = resume(&mut g);\n\
-        match (move a1) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-        let a2 = resume(&mut g);\n\
-        match (move a2) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-        let a3 = resume(&mut g);\n\
-        match (move a3) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+        let a0 = next(&mut g);\n\
+        match (move a0) { Option::Some(v) => { drop v; }, Option::None => {} }\n\
+        let a1 = next(&mut g);\n\
+        match (move a1) { Option::Some(v) => { drop v; }, Option::None => {} }\n\
+        let a2 = next(&mut g);\n\
+        match (move a2) { Option::Some(v) => { drop v; }, Option::None => {} }\n\
+        let a3 = next(&mut g);\n\
+        match (move a3) { Option::Some(v) => { drop v; }, Option::None => {} }\n\
     }\n";
 
 const RECURSION: &str = "fn factorial(n: i64) -> i64 {\n\
@@ -200,9 +200,9 @@ fn closure_measurement_is_deterministic() {
         MeasurementCounts {
             contexts: 3,
             waiters: 2,
-            partition_entries: 81,
-            facts: 742,
-            processed_items: 79,
+            partition_entries: 79,
+            facts: 625,
+            processed_items: 77,
         },
     );
 }
@@ -216,9 +216,9 @@ fn generator_measurement_is_deterministic() {
         MeasurementCounts {
             contexts: 2,
             waiters: 0,
-            partition_entries: 261,
-            facts: 9306,
-            processed_items: 308,
+            partition_entries: 225,
+            facts: 6498,
+            processed_items: 263,
         },
     );
 }

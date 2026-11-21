@@ -419,7 +419,18 @@ pub fn transfer_operation_with_implementation(
         let fallback =
             match apply_operation(shape, body, point, &operation.kind, &base, implementation) {
                 Applied::Continue(next) => {
-                    output.insert_join(key, next);
+                    if let Some((position, tags)) =
+                        indexed_copy_tags(shape, body, &operation.kind, &base)
+                    {
+                        for tag in tags {
+                            output.insert_join(
+                                key.with_label_at(position, ObservationLabel::Tag(tag)),
+                                next.clone(),
+                            );
+                        }
+                    } else {
+                        output.insert_join(key, next);
+                    }
                     continue;
                 }
                 Applied::Bad => None,
@@ -636,9 +647,7 @@ pub enum IntrinsicCall {
     /// Move the payload out of a box.
     Unbox,
     /// Append the exact bytes of a `&[u8]` argument.
-    Print,
-    /// Append the canonical decimal spelling of an `i64` argument.
-    PrintI64,
+    TestEmit,
     /// Parse an `i64` from a byte string.
     ParseI64,
     /// Stop with a source abort and no successor.
@@ -694,8 +703,7 @@ impl IntrinsicCall {
 
 /// Transfer one checked intrinsic call.
 ///
-/// `print` and `print_i64` keep their historical consume-only behavior.
-/// `parse_i64` and `len` do not retain an incoming input loan. The intrinsic
+/// `test_emit`, `parse_i64` and `len` release the input loan after the call. The intrinsic
 /// array operations still move whole element packages into or out of one base
 /// array slot: they use the coarse aggregate, while explicit `Index` places use
 /// the prepared element-family approximation (one family per base, with D10
@@ -948,14 +956,10 @@ fn apply_intrinsic(
         | IntrinsicCall::AtomicArithmetic
         | IntrinsicCall::Cancel
         | IntrinsicCall::CancellationState
-        | IntrinsicCall::Print
-        | IntrinsicCall::PrintI64 => {
+        | IntrinsicCall::TestEmit => {
             for argument in arguments {
                 if let Some(mode) = argument.convention.reference_mode() {
-                    // Printing observes the argument for the duration of the
-                    // call only. Release the reborrow loan afterwards so a
-                    // shared read of one disjoint half does not keep the other
-                    // half suspended. The reference binding itself survives.
+                    // These operations borrow their inputs only for the call.
                     let Some(reference) =
                         inspect_reference_argument(shape, may, must, argument, mode)
                     else {
@@ -5598,6 +5602,53 @@ fn clear_carrier_label(
     install_carrier_label(shape, body, place, key, ObservationLabel::Inactive)
 }
 
+/// A fixed inline array can expose fewer tags than its element type declares.
+/// Use its definite active payloads to restrict the resulting switch. An
+/// unknown tag (including a payloadless variant) keeps every switch edge.
+fn indexed_copy_tags(
+    shape: &ContextShape,
+    body: &TypedBody,
+    kind: &OperationKind,
+    base: &BaseState,
+) -> Option<(usize, BTreeSet<crate::ids::VariantId>)> {
+    let OperationKind::Copy { source, destination } = *kind else {
+        return None;
+    };
+    let position = direct_carrier_position(shape, body, destination)?;
+    let element = shape.element_place(source)?;
+    let may = base.may()?;
+    let must = base.must()?;
+    let root = element_family_base(shape, body, may, must, source)?;
+    let length = shape.inline_length(root)?;
+    let children = shape.field_children(root);
+    if children.len() as u64 != length {
+        return None;
+    }
+    let selected = indexed_child(shape, body, may, must, root, source, element.index);
+    let candidates = selected.as_ref().map(std::slice::from_ref).unwrap_or(children);
+    let tags = candidates
+        .iter()
+        .map(|c| active_field_variant(shape, must, *c))
+        .collect::<Option<_>>()?;
+    Some((position, tags))
+}
+
+fn indexed_child(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    root: SlotId,
+    source: PlaceId,
+    index: Option<u64>,
+) -> Option<SlotId> {
+    let index = index?;
+    let ViewOffset::Known(offset) = indexed_place_view_offset(shape, body, may, must, source)? else {
+        return None;
+    };
+    shape.element_child(root, offset.checked_add(index)?)
+}
+
 /// Update the carrier labels carried by one operation's successor key.
 ///
 /// The base environment state and the key are separate, but a carrier tag is
@@ -5854,6 +5905,42 @@ fn indirect_value_place(shape: &ContextShape, body: &TypedBody, id: PlaceId) -> 
     })
 }
 
+/// Reading a scalar transfers no loans to the destination. A reference with
+/// several possible targets can be read when every target is readable.
+fn copy_aliased_scalar(
+    shape: &ContextShape,
+    body: &TypedBody,
+    source: PlaceId,
+    destination: PlaceId,
+    may: &MaySet,
+    must: &mut MustSet,
+) -> Option<bool> {
+    let output = body.place(destination)?;
+    if !output.is_direct() || !shape.scalar_locals.contains(&output.base) {
+        return None;
+    }
+    let input = body.place(source)?;
+    if input.projections.as_slice() != [Projection::Dereference] {
+        return None;
+    }
+    let holder = shape.direct_local_slot(input.base)?;
+    let loans = holder_loans(shape, may, holder);
+    let targets = loan_targets(may, &loans.into_iter().collect::<Vec<_>>());
+    if targets.len() < 2 {
+        return None;
+    }
+    let readable = targets.iter().all(|&target| {
+        if slot_is_field(shape, must, target) {
+            field_is_full(shape, must, target)
+                && field_read_authorized(shape, may, must, target, Some(holder))
+        } else {
+            must.contains(&MustFact::full(target))
+                && read_authorized(shape, may, must, target, Some(holder))
+        }
+    });
+    Some(readable && constant(shape, body, destination, must))
+}
+
 fn copy(
     shape: &ContextShape,
     body: &TypedBody,
@@ -5870,6 +5957,9 @@ fn copy(
     let source_place = source;
     let destination_place = destination;
     let destination_write_through = indirect_value_place(shape, body, destination);
+    if let Some(copied) = copy_aliased_scalar(shape, body, source, destination, may, must) {
+        return copied;
+    }
     let (source_slot, destination_slot) = (
         place_slot(shape, body, may, must, source),
         place_slot(shape, body, may, must, destination),
@@ -6056,16 +6146,22 @@ fn copy(
     }
     transfer_env_fields(shape, source, destination, may, must, false);
     if let Some(element) = shape.element_place(source_place).filter(|_| source == conflict_base) {
-        let offset = indexed_place_view_offset(shape, body, may, must, source_place);
-        let selected = match (element.index, offset) {
-            (Some(index), Some(ViewOffset::Known(offset))) => index
-                .checked_add(offset)
-                .and_then(|absolute| shape.element_child(source, absolute)),
-            _ => None,
-        };
+        let selected = indexed_child(shape, body, may, must, source, source_place, element.index);
         let member = selected.unwrap_or(source);
         copy_family_value_facts(shape, may, member, destination);
         copy_family_env_fields(shape, may, must, member, destination);
+        // An indexed aggregate keeps loans in its payload fields. A dynamic
+        // index can select any prepared member. Copy each possible holder to
+        // its matching field without adding definite initialization facts.
+        if !shape.field_children(destination).is_empty() {
+            let candidates = selected.as_ref().map(std::slice::from_ref)
+                .unwrap_or_else(|| shape.field_children(source));
+            for &item in candidates {
+                for (from, to) in shape.field_pairs(item, destination) {
+                    copy_holder_facts(may, from, to);
+                }
+            }
+        }
     }
     if source_is_field {
         inherit_parent_loan(shape, may, source, destination);

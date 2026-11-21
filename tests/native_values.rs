@@ -1,13 +1,13 @@
 #![cfg(feature = "native")]
 
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_source, execute_checked};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 #[path = "support/native.rs"]
 mod native;
 
 fn expect(source: &str, status: i32, stdout: &[u8]) {
-    let compiled = compile_source("values.lang", source).unwrap();
+    let compiled = compile_mir_test_source("values.lang", source).unwrap();
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
     let (interpreted_status, interpreted_stdout) =
         match execute_checked(&checked, ExecutionLimits::with_instruction_limit(10_000)) {

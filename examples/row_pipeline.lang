@@ -69,7 +69,7 @@ fn make_input(count: usize) -> Array<i64> {
     let @values = array::<i64>();
     let @source = boxed(counter(1, count));
 
-    match (resume(&mut *source)) {
+    match (next(&mut *source)) {
         Option::Some(item) => { push(&mut values, *item); },
         Option::None => { return move values; },
     }
@@ -77,7 +77,7 @@ fn make_input(count: usize) -> Array<i64> {
     // The frame has an internal loan. Moving the Box preserves its address.
     let @relocated = move source;
     while (true) {
-        match (resume(&mut *relocated)) {
+        match (next(&mut *relocated)) {
             Option::Some(item) => { push(&mut values, *item); },
             Option::None => { break; },
         }
@@ -241,8 +241,8 @@ fn transform_groups(
         let @paired = zip(
             &mut left,
             &mut right,
-            |frame| resume(move frame),
-            |frame| resume(move frame),
+            |frame| next(move frame),
+            |frame| next(move frame),
         );
         let @column: usize = 0;
 

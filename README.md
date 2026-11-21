@@ -5,13 +5,16 @@ can interpret checked MIR or compile it to a native executable with LLVM.
 
 ```sh
 cargo build --release
-target/release/some-lang run examples/row_pipeline.lang
+target/release/some-lang build examples/row_pipeline.lang -o row_pipeline
+./row_pipeline
 ```
 
 The default build requires LLVM 23.1 and Clang 23. For an interpreter-only
 build, use `cargo build --release --no-default-features`.
 
 - [Language guide and CLI](docs/language-guide.md)
+- [Implementing interfaces, generic bounds, and dynamic dispatch](docs/language-guide.md#15-interfaces-and-receiver-calls)
+- [Formatting with borrowed dynamic interfaces](examples/println.lang) and [the formatting library](std/fmt.lang)
 - [C FFI, unsafe calls, shadow functions, and SQLite example](docs/language-guide.md#14-c-ffi-unsafe-calls-and-shadow-functions)
 - [Syntax](docs/syntax.md) and [capability semantics](docs/semantics.md)
 - [Tasks](docs/semantics.md#611-task-operations) and [atomics](docs/semantics.md#610-scalar-atomics)

@@ -972,12 +972,6 @@ impl<'a> VerifyContext<'a> {
                 self.check_place_id(body, *place, source, issues);
             }
             CallTarget::GeneratorResume { frame: place } => {
-                if body.kind == BodyKind::Generator {
-                    issues.push(Issue::new(
-                        source,
-                        "generator resume is not allowed in a generator body",
-                    ));
-                }
                 self.check_place_id(body, *place, source, issues);
                 self.check_resume_frame_type(body, *place, source, issues);
             }

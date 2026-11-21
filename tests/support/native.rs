@@ -4,6 +4,24 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub fn run(program: &CheckedProgram, optimize: bool) -> Result<Output, String> {
+    // Compile the same fixture against the production library for the native run.
+    let production;
+    let program = if program
+        .program
+        .definitions
+        .intrinsics()
+        .iter()
+        .any(|i| i.name == "test_emit")
+    {
+        let entry = program.program.sources.file(program.program.file).unwrap();
+        let compiled = some_lang::driver::compile_source(entry.name(), entry.text())
+            .map_err(|errors| format!("native fixture compilation: {errors:?}"))?;
+        production = some_lang::driver::check_main(compiled, &Default::default())
+            .map_err(|errors| format!("native fixture analysis: {errors:?}"))?;
+        &production
+    } else {
+        program
+    };
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let binary = directory.path().join("program");
     build(

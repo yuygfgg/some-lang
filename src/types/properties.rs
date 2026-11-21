@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::ids::{BodyId, CallableSignatureId, FieldId, SymbolId, TypeDefId, TypeId, VariantId};
 use crate::types::definitions::{BuiltinType, Definitions, TypeDef, TypeDefKind};
 use crate::types::interner::{CallableSignature, TypeInterner, TypeSubstitution};
-use crate::types::{FloatType, IntType, RefMode, TypeKind};
+use crate::types::{FloatType, IntType, IntTypeExt, RefMode, TypeKind};
 
 /// Parameters used in writable storage or callable inputs cannot be widened.
 /// Propagate the constraint through nominal fields until recursive definitions agree.
@@ -207,6 +207,14 @@ pub enum NumericCategory {
     },
 }
 
+impl NumericCategory {
+    pub fn width(self) -> u8 {
+        match self {
+            Self::Integer { width, .. } | Self::Float { width, .. } => width,
+        }
+    }
+}
+
 /// Iterator source classification from `docs/syntax.md` Section 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IteratorKind {
@@ -397,7 +405,11 @@ pub fn generic_arity(definitions: &Definitions, definition: TypeDefId) -> Option
 /// Classify a numeric primitive type.
 pub fn as_numeric(types: &TypeInterner, ty: TypeId) -> Option<NumericCategory> {
     match types.get(ty)? {
-        TypeKind::Integer(kind) => Some(integer_category(*kind)),
+        TypeKind::Integer(kind) => Some(NumericCategory::Integer {
+            kind: *kind,
+            width: kind.width() as u8,
+            signed: kind.is_signed(),
+        }),
         TypeKind::Float(kind) => Some(match kind {
             FloatType::F32 => NumericCategory::Float {
                 kind: FloatType::F32,
@@ -409,25 +421,6 @@ pub fn as_numeric(types: &TypeInterner, ty: TypeId) -> Option<NumericCategory> {
             },
         }),
         _ => None,
-    }
-}
-
-fn integer_category(kind: IntType) -> NumericCategory {
-    let (width, signed) = match kind {
-        IntType::I8 => (8, true),
-        IntType::I16 => (16, true),
-        IntType::I32 => (32, true),
-        IntType::I64 => (64, true),
-        IntType::U8 => (8, false),
-        IntType::U16 => (16, false),
-        IntType::U32 => (32, false),
-        IntType::U64 => (64, false),
-        IntType::Usize => (64, false),
-    };
-    NumericCategory::Integer {
-        kind,
-        width,
-        signed,
     }
 }
 

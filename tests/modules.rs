@@ -77,7 +77,158 @@ fn exported_guard_runs_its_destructor_at_explicit_drop_and_scope_exit() {
         ),
     ]);
     p.success(&["check"]);
-    assert_eq!(p.success(&["run"]), b"1 2\n");
+    assert_eq!(p.success(&["run", "--test-output"]), b"1 2\n");
+}
+
+#[test]
+fn receiver_selectors_follow_import_visibility_and_preserve_call_order() {
+    let p = Project::new(&[
+        (
+            "ops.lang",
+            "export fn choose(x: i64, value: i64) -> i64 = value.choose { value + x }
+                      fn private(value: i64) -> i64 = .hidden { value }",
+        ),
+        ("api.lang", "export import ops as ops;"),
+        (
+            "main.lang",
+            r#"
+            import api as api;
+            fn log(x: i64) -> i64 { print_i64(x); x }
+            fn main() -> void { print_i64(log(2).api::ops::choose(log(1))); }
+        "#,
+        ),
+    ]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"123");
+    p.write(
+        "main.lang",
+        "import ops as lib; fn main() -> void { let x = 1; x.lib::hidden(); }",
+    );
+    p.rejected_at("main.lang", "does not export selector");
+    p.write(
+        "main.lang",
+        "import ops as lib; fn main() -> void { let x = 1; x.choose(7); }",
+    );
+    assert_eq!(p.invoke(&["check"]).0.code, EXIT_SOURCE_REJECTED);
+}
+
+#[test]
+fn selector_ambiguity_is_local_to_a_use_across_imports() {
+    let p = Project::new(&[
+        (
+            "a.lang",
+            "export fn first(value: i64) -> i64 = .label { 1 }",
+        ),
+        (
+            "b.lang",
+            "export fn second(value: i64) -> i64 = .label { 2 }",
+        ),
+        ("main.lang", "import a; import b; fn main() -> void {}"),
+    ]);
+    p.success(&["check"]);
+    p.write(
+        "main.lang",
+        "import a; import b; fn main() -> void { let x = 1; x.label(); }",
+    );
+    p.rejected_at("main.lang", "ambiguous receiver selector");
+}
+
+#[test]
+fn selectors_borrow_places_and_callable_fields_keep_their_call_syntax() {
+    let p = Project::new(&[(
+        "main.lang",
+        r#"
+        struct Counter { n: i64; count: fn() -> i64; }
+        fn add(c: &mut Counter) -> void = .increment { (*c).n += 1; }
+        fn current(c: &Counter) -> i64 = .count { (*c).n }
+        fn one() -> i64 { 1 }
+        fn use_ref(c: &mut Counter) -> void { c.increment(); }
+        fn main() -> void {
+            let @c = Counter { n: 3, count: one };
+            c.increment();
+            use_ref(&mut c);
+            print_i64(c.count());
+            print_i64(current(&c));
+        }
+    "#,
+    )]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"15");
+    p.write(
+        "main.lang",
+        "fn add(c: &mut i64) -> void = .increment { *c += 1; }
+         fn main() -> void { let c = 1; c.increment(); }",
+    );
+    p.rejected_at("main.lang", "immutable binding");
+    p.write(
+        "main.lang",
+        "fn one(c: i64) -> void = .take {}
+         fn two(c: &i64) -> void = .take {}
+         fn main() -> void {}",
+    );
+    p.rejected_at("main.lang", "overlapping receiver selector");
+}
+
+#[test]
+fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
+    let p = Project::new(&[(
+        "main.lang",
+        r#"
+        struct Count { value: i64; }
+        interface<C -> Item> fn read(c: &C) -> Item = .read;
+        interface Reader<Item> = read<Item>;
+        impl read<i64>(c: &Count) { (*c).value }
+        fn doubled(n: &i64) -> i64 = .twice { *n + *n }
+        fn forward<G, C: Reader<Item = _>>(g: G, c: &C) -> G {
+            let _ = c.read();
+            move g
+        }
+        gen once<C: Reader<Item = _>>(c: &C) -> Item { yield c.read(); }
+        gen unchanged<T>(x: T) -> T { yield move x; }
+        fn main() -> void {
+            let c = Count { value: 7 };
+            let @g = once(&c);
+            match (next(&mut g)) {
+                Option::Some(x) => print_i64(x.twice()),
+                Option::None => abort(),
+            }
+            let @another = forward(once(&c), &c);
+            for (x in &mut another) { print_i64(x.twice()); }
+            let @third = forward(unchanged(3), &c);
+            for (x in &mut third) { print_i64(x.twice()); }
+        }
+    "#,
+    )]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"14146");
+    p.write("main.lang", "gen numbers() -> i64 { yield 1; }
+        fn doubled(n: &i64) -> i64 = .twice { *n + *n }
+        fn main() -> void { let g = numbers(); print_i64(g.twice()); }");
+    p.rejected_at("main.lang", "no selector `twice` accepts this receiver");
+}
+
+#[test]
+fn shared_and_exclusive_receiver_selectors_dispatch_through_a_mutable_view() {
+    let p = Project::new(&[(
+        "main.lang",
+        r#"
+        interface<T> fn get(n: &T) -> i64 = .get;
+        interface<T> fn add(n: &mut T) -> void = .add;
+        interface Counter = get + add;
+        impl get(n: &i64) -> i64 { *n }
+        impl add(n: &mut i64) -> void { *n += 1; }
+        fn show(v: &dyn get) -> void { print_i64(v.get()); }
+        fn main() -> void {
+            let @n: i64 = 5;
+            n.add();
+            show(&n);
+            {
+                let view: &mut dyn Counter = &mut n;
+                view.add();
+                print_i64(view.get());
+            }
+            print_i64(n);
+        }
+    "#,
+    )]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"677");
 }
 
 #[test]
@@ -108,7 +259,7 @@ fn qualified_types_constructors_patterns_generics_and_entry_main() {
             fn helper() -> i64 { 999 }",
         ),
     ]);
-    assert_eq!(p.success(&["run"]), b"42");
+    assert_eq!(p.success(&["run", "--test-output"]), b"42");
     p.success(&["check"]);
     for mode in ["mir", "schema", "analysis"] {
         assert!(!p.success(&["dump", mode]).is_empty(), "{mode}");
@@ -134,10 +285,10 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
         ),
         ("common.lang", "export fn shared_value() -> i64 { 8 }"),
     ]);
-    assert_eq!(p.success(&["run"]), b"8");
+    assert_eq!(p.success(&["run", "--test-output"]), b"8");
     let (outcome, sources) = p.invoke(&["check"]);
     assert_eq!(outcome.code, EXIT_SUCCESS);
-    assert_eq!(sources.file_count(), 5);
+    assert_eq!(sources.iter_files().filter(|(_, f)| f.name().ends_with("/common.lang")).count(), 1);
     p.write(
         "main.lang",
         "import left; import right; fn main() -> void { collide(); }",
@@ -153,7 +304,7 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
         "import left; import right; fn main() -> void {
         let collide = |n: i64| n + 1; print_i64(collide(8)); }",
     );
-    assert_eq!(p.success(&["run"]), b"9");
+    assert_eq!(p.success(&["run", "--test-output"]), b"9");
 }
 
 #[test]
@@ -322,10 +473,10 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
             "export fn emit() -> void { print(\"sdk\"); }",
         ),
     ]);
-    assert_eq!(p.success(&["run"]), b"default");
+    assert_eq!(p.success(&["run", "--test-output"]), b"default");
     let sdk = p.0.path().join("sdk");
     assert_eq!(
-        p.success(&["--std-root", sdk.to_str().unwrap(), "run"]),
+        p.success(&["--std-root", sdk.to_str().unwrap(), "run", "--test-output"]),
         b"sdk"
     );
     let entry = p.0.path().join("unsaved.lang");
@@ -338,14 +489,14 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
     let program =
         some_lang::compile_file(&mut sources, &p.0.path().join("main.lang"), Some(&sdk)).unwrap();
     assert_eq!(program.entry_main().unwrap().span.file, program.file);
-    assert_eq!(sources.file_count(), 3);
+    assert!(sources.iter_files().any(|(_, f)| f.name().ends_with("/sdk/std/output.lang")));
 }
 
 #[test]
 fn splitting_the_row_pipeline_preserves_its_output() {
     let original = include_str!("../examples/row_pipeline.lang");
     let p = Project::new(&[("main.lang", original)]);
-    let expected = p.success(&["run"]);
+    let expected = p.success(&["run", "--test-output"]);
 
     let (library, main) = original.split_once("fn main()").unwrap();
     let (types, processing) = library.split_once("fn expect(").unwrap();
@@ -359,5 +510,5 @@ fn splitting_the_row_pipeline_preserves_its_output() {
     p.write("types.lang", &types);
     p.write("processing.lang", &processing);
     p.write("main.lang", &format!("import processing;\nfn main(){main}"));
-    assert_eq!(p.success(&["run"]), expected);
+    assert_eq!(p.success(&["run", "--test-output"]), expected);
 }

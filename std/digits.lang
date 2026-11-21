@@ -1,0 +1,22 @@
+// Decimal digits shared by the integer and floating-point formatters.
+export fn unsigned(value: u64, digits: &mut [u8]) -> usize {
+    let @n = value;
+    let @pos = len(&digits[..]);
+    while (true) {
+        pos -= 1;
+        digits[pos] = (48 + n % 10) as u8;
+        n /= 10;
+        if (n == 0) { break; }
+    }
+    pos
+}
+
+// Write a signed decimal number into a buffer of at least 20 bytes.
+// Return the offset of the first byte. The last digit ends the buffer.
+export fn signed(value: i64, digits: &mut [u8]) -> usize {
+    if (value >= 0) { return unsigned(value as u64, digits); }
+    let magnitude = (-(value + 1)) as u64 + 1;
+    let start = unsigned(magnitude, &mut *digits) - 1;
+    digits[start] = 45;
+    start
+}

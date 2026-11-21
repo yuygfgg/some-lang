@@ -7,11 +7,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -64,7 +64,7 @@ fn tuple_external_suspended_move_with_a_live_item_is_accepted() {
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
-    let a = resume(&mut g);
+    let a = next(&mut g);
     let f = move g;
     let t = (move f, 7);
     let @h = move t;

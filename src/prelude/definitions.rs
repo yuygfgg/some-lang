@@ -120,9 +120,8 @@ pub enum IntrinsicKind {
     /// Recombine two row views.
     RecombineRows,
     /// Append the exact bytes of a byte string.
-    Print,
-    /// Append the canonical decimal spelling of an `i64`.
-    PrintI64,
+    TestEmit,
+    BitCast,
     /// Parse an `i64` from a byte string.
     ParseI64,
     /// Stop execution without returning.
@@ -175,8 +174,7 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("try_row_layout", IntrinsicKind::TryRowLayout),
     ("element_mut", IntrinsicKind::ElementMut),
     ("recombine_rows", IntrinsicKind::RecombineRows),
-    ("print", IntrinsicKind::Print),
-    ("print_i64", IntrinsicKind::PrintI64),
+    ("bit_cast", IntrinsicKind::BitCast),
     ("parse_i64", IntrinsicKind::ParseI64),
     ("abort", IntrinsicKind::Abort),
     ("split_at", IntrinsicKind::SplitAt),
@@ -204,6 +202,13 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ("model_unknown", IntrinsicKind::ModelUnknown),
 ];
+
+pub(super) const TEST_OUTPUT: &[(&str, IntrinsicKind)] = &[
+    ("test_emit", IntrinsicKind::TestEmit),
+];
+
+pub const OUTPUT_NAMES: [&str; 2] = ["print", "print_i64"];
+pub(crate) const OUTPUT_MODULE: &str = "<prelude-output>";
 
 impl IntrinsicKind {
     /// Atomic operations use either the integer subset or the full scalar set.
@@ -241,7 +246,7 @@ impl IntrinsicKind {
     /// use [`Prelude::kind`] or [`Prelude::kind_by_name`].
     pub fn from_registered_name(name: &str) -> Self {
         INTRINSIC_REGISTRY
-            .iter()
+            .iter().chain(TEST_OUTPUT)
             .find_map(|(candidate, kind)| (*candidate == name).then_some(*kind))
             .unwrap_or(Self::Other)
     }
@@ -319,7 +324,11 @@ impl Prelude {
     /// Type and intrinsic shapes are interned before any source declaration is
     /// resolved, so `TypeId`s returned here stay stable in the same interner.
     pub fn new(types: &mut TypeInterner) -> Self {
-        super::interface::resolve(types)
+        super::interface::resolve(types, false)
+    }
+
+    pub fn for_mir_tests(types: &mut TypeInterner) -> Self {
+        super::interface::resolve(types, true)
     }
 
     pub fn intrinsic_by_name(&self, name: &str) -> Option<&IntrinsicDef> {

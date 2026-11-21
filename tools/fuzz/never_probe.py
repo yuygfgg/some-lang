@@ -43,7 +43,7 @@ PROGRAMS = {
     "matrix_count": (harness.ABORTS, "fn main() -> void { let m = matrix_from_values(abort(), 2, [1,2]); }"),
     "matrix_row": (harness.ABORTS, "fn main() -> void { let @m = matrix_from_values(2,2,[1,2,3,4]); let @v = matrix_rows(&mut m); let c = element_mut(&mut v, abort(), 0); }"),
     "return_never": (harness.ABORTS, "fn f() -> i64 { return abort(); } fn main() -> void { print_i64(f()); }"),
-    "gen_yield": (harness.ABORTS, "gen g() -> i64 { yield abort(); } fn main() -> void { let @g=g(); let x=resume(&mut g); }"),
+    "gen_yield": (harness.ABORTS, "gen g() -> i64 { yield abort(); } fn main() -> void { let @g=g(); let x=next(&mut g); }"),
     "closure": (harness.Expected(), "fn main() -> void { let f: fn()->i64 = || abort(); }"),
     "index_assign": (harness.ABORTS, "fn main() -> void { let @a:[i64;2]=[1,2]; a[abort()] = 5; }"),
     "slice_method": (harness.ABORTS, "fn main() -> void { let @a:[i64;2]=[1,2]; let (l,r)=split_at(&mut a[..], abort()); }"),

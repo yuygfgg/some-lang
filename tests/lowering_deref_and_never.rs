@@ -3,14 +3,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, run_cli, CheckedProgram, CliOutcome,
+    check_main, compile_mir_test_source, execute_checked, run_cli, CheckedProgram, CliOutcome,
     CompiledProgram, EXIT_SOURCE_ABORT, EXIT_SOURCE_REJECTED,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::source::SourceMap;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("fix2_lower.lang", text)
+    compile_mir_test_source("fix2_lower.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -28,7 +28,7 @@ fn run_main(text: &str) -> Vec<u8> {
 }
 
 fn diagnostics_of(text: &str) -> Vec<some_lang::diagnostic::Diagnostic> {
-    match compile_source("fix2_lower.lang", text) {
+    match compile_mir_test_source("fix2_lower.lang", text) {
         Ok(_) => Vec::new(),
         Err(diagnostics) => diagnostics,
     }
@@ -369,7 +369,7 @@ gen each_mut(xs: &mut [i64; 3]) -> &mut i64 {
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
-    let a = { resume(&mut g) };
+    let a = { next(&mut g) };
     drop a;
     drop g;
 }

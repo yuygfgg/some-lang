@@ -8,11 +8,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -96,7 +96,7 @@ fn dropping_the_yielded_borrow_allows_frame_array_growth() {
     let program = |drop_item| format!("
         gen frame() -> &mut i64 {{ let @a = [7]; yield &mut a[0]; }}
         fn main() -> void {{
-            let @a = [frame(), frame()]; let item = resume(&mut a[0]);
+            let @a = [frame(), frame()]; let item = next(&mut a[0]);
             {drop_item} push(&mut a, frame()); print_i64(7);
         }}");
     assert_eq!(accepts_and_runs("unpinned_frame.lang", &program("drop item;")), b"7");
@@ -106,7 +106,7 @@ fn dropping_the_yielded_borrow_allows_frame_array_growth() {
             let @a: [i64; 1] = [7]; let r = &mut a[0]; yield *r; *r += 1; yield *r;
         }
         fn main() -> void {
-            let @a = [frame(), frame()]; let item = resume(&mut a[0]); drop item; push(&mut a, frame());
+            let @a = [frame(), frame()]; let item = next(&mut a[0]); drop item; push(&mut a, frame());
         }");
 }
 
@@ -257,11 +257,11 @@ fn main() -> void {
     let @ys: [i64; 3] = [4, 5, 6];
     let @g = each_mut(&mut xs);
     let @h = each_mut(&mut ys);
-    let a = resume(&mut g);
+    let a = next(&mut g);
     drop a;
-    let b = resume(&mut h);
+    let b = next(&mut h);
     drop b;
-    let c = resume(&mut g);
+    let c = next(&mut g);
     drop c;
     drop h;
     drop g;
@@ -279,9 +279,9 @@ fn frames_in_owned_arrays_resume_twice_and_push_siblings() {
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @a = wrap(counter(2));
-    let x = resume(&mut a[0]);
+    let x = next(&mut a[0]);
     match (move x) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }
-    let y = resume(&mut a[0]);
+    let y = next(&mut a[0]);
     match (move y) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }
     drop a;
 }
@@ -298,7 +298,7 @@ fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @ys: [i64; 3] = [4, 5, 6];
     let @a = wrap(each_mut(&mut xs));
-    let x = resume(&mut a[0]);
+    let x = next(&mut a[0]);
     drop x;
     push(&mut a, each_mut(&mut ys));
     drop a;
@@ -318,9 +318,9 @@ fn main() -> void {
     let @ys: [i64; 3] = [4, 5, 6];
     let @a = wrap(each_mut(&mut xs));
     push(&mut a, each_mut(&mut ys));
-    let x = resume(&mut a[0]);
+    let x = next(&mut a[0]);
     match (move x) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
-    let y = resume(&mut a[1]);
+    let y = next(&mut a[1]);
     match (move y) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
     drop a;
 }
@@ -339,7 +339,7 @@ fn external_live_items_allow_unbox_box_and_forward_moves() {
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @b = boxed(each_mut(&mut xs));
-    let a = resume(&mut *b);
+    let a = next(&mut *b);
     let d = unbox(move b);
     match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
     drop d;
@@ -356,7 +356,7 @@ fn main() -> void {
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
-    let a = resume(&mut g);
+    let a = next(&mut g);
     let b = boxed(move g);
     match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
     drop b;
@@ -374,7 +374,7 @@ fn fwd<T>(g: T) -> T { move g }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
-    let a = resume(&mut g);
+    let a = next(&mut g);
     let @h = fwd(move g);
     match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
     drop h;

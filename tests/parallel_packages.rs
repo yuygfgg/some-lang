@@ -1,7 +1,7 @@
 //! Source-level checks for scalar atomics and package handoff.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_source, execute_checked};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
@@ -10,7 +10,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 mod native;
 
 fn run(text: &str) -> ExecutionOutcome {
-    let program = compile_source("parallel.lang", text).expect("valid typed MIR");
+    let program = compile_mir_test_source("parallel.lang", text).expect("valid typed MIR");
     let checked = check_main(program, &AnalysisLimits::default()).expect("valid capability flow");
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
     #[cfg(feature = "native")]
@@ -107,7 +107,7 @@ fn a_self_borrowing_frame_can_be_published_and_resumed_in_place() {
         Option::Some(@claim) => {
             {
                 let frame = claim_mut(&mut claim);
-                match (resume(&mut *frame)) {
+                match (next(&mut *frame)) {
                     Option::Some(value) => { print_i64(value); },
                     Option::None => { abort(); },
                 }
@@ -148,7 +148,7 @@ fn main() -> void {
         Option::Some(@claim) => {
             let item = {
                 let frame = claim_mut(&mut claim);
-                match (resume(&mut *frame)) {
+                match (next(&mut *frame)) {
                     Option::Some(r) => { move r },
                     Option::None => { abort(); },
                 }
@@ -159,7 +159,7 @@ fn main() -> void {
         Option::None => { abort(); },
     }
 }"#;
-    let program = compile_source("yield.lang", src).unwrap();
+    let program = compile_mir_test_source("yield.lang", src).unwrap();
     let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
     let runtime = build_runtime_program(&program);
     let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
@@ -190,7 +190,7 @@ fn main() -> void {
 }"#;
     assert_eq!(output(src), b"12");
 
-    let mut compiled = compile_source("synthetic.lang", src).unwrap();
+    let mut compiled = compile_mir_test_source("synthetic.lang", src).unwrap();
     let synthetic = some_lang::ids::SourceRef::new(some_lang::ids::Span::synthetic());
     for body in &mut compiled.bodies {
         for (_, block) in body.blocks.iter_mut() {
@@ -229,7 +229,7 @@ fn main() -> void {
     print_i64(parent);
     print_i64(child);
 }"#;
-    let program = compile_source("race.lang", src).unwrap();
+    let program = compile_mir_test_source("race.lang", src).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let program = &checked.program;
     let runtime = build_runtime_program(program);
@@ -281,7 +281,7 @@ fn main() -> void {
     print_i64(other);
 }"#;
     let checked = check_main(
-        compile_source("store_load.lang", src).unwrap(),
+        compile_mir_test_source("store_load.lang", src).unwrap(),
         &AnalysisLimits::default(),
     )
     .unwrap();

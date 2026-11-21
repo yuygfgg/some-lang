@@ -1,7 +1,7 @@
 //! Full runtime acceptance for `examples/row_pipeline.lang` plus focused
 //! element-projection coverage.
 //!
-//! These tests compile through `driver::compile_source`, which performs
+//! These tests compile through `driver::compile_mir_test_source`, which performs
 //! parsing, typing, lowering, and MIR verification. They then build a
 //! `RuntimeProgram` directly and execute `main` through `Machine`, bypassing
 //! the abstract capability worklist. The concrete loan, layout, and source
@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use some_lang::driver::{build_runtime_program, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{AllocationId, BodyId, CellId, FieldId, LoanOriginId, TypeDefId};
 use some_lang::mir::BodyKind;
 use some_lang::runtime::{
@@ -57,7 +57,7 @@ fn execute_compiled(compiled: &CompiledProgram) -> Run {
 }
 
 fn execute(source: &str) -> Run {
-    let compiled = compile_source("regression_matrix_full_runtime.lang", source)
+    let compiled = compile_mir_test_source("regression_matrix_full_runtime.lang", source)
         .unwrap_or_else(|diagnostics| panic!("expected compiled MIR, got {diagnostics:?}"));
     execute_compiled(&compiled)
 }
@@ -327,7 +327,7 @@ fn element_borrows(trace: &TraceSink) -> Vec<ElementBorrow> {
 
 #[test]
 fn full_row_pipeline_executes_through_the_runtime_bypassing_the_checker() {
-    let compiled = compile_source(
+    let compiled = compile_mir_test_source(
         "row_pipeline.lang",
         include_str!("../examples/row_pipeline.lang"),
     )

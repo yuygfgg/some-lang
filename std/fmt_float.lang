@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Cassio Neri's Teju Jagua (2021-2025), teju/src/teju.h.
+// See fmt_float.LICENSE. Both source precisions use 64-bit integer arithmetic.
+import fmt_powers as powers;
+import fmt_sink as sink;
+import fmt_decimal as decimal;
+
+// Compute the high and low words of the full 128-bit product.
+fn product(a: u64, b: u64) -> (u64, u64) {
+    let mask: u64 = 0xffffffff;
+    let a0 = a & mask;
+    let a1 = a >> 32;
+    let b0 = b & mask;
+    let b1 = b >> 32;
+    let p = a0 * b0;
+    let t = a1 * b0 + (p >> 32);
+    let u = a0 * b1 + (t & mask);
+    (a1 * b1 + (t >> 32) + (u >> 32), ((u & mask) << 32) | (p & mask))
+}
+
+// Return the top word of n * (hi * 2^64 + lo).
+fn scaled(n: u64, hi: u64, lo: u64) -> u64 {
+    let (upper, middle) = product(n, hi);
+    let (carry_word, _) = product(n, lo);
+    if (carry_word > 0xffffffffffffffff - middle) { upper + 1 } else { upper }
+}
+
+fn tie(power: i64, value: u64) -> bool {
+    // 5^28 exceeds u64. Only exact multiples of 5^power can tie.
+    if (power < 0 || power > 27) { return false; }
+    let @remaining = power;
+    let @n = value;
+    while (remaining > 0) {
+        if (n % 5 != 0) { return false; }
+        n /= 5;
+        remaining -= 1;
+    }
+    true
+}
+
+fn trimmed(coefficient: u64, power: i64) -> (u64, i64) {
+    let @n = coefficient;
+    let @e = power;
+    while (n % 10 == 0) { n /= 10; e += 1; }
+    (n, e)
+}
+
+fn nearest(twice: u64, power: i64) -> u64 {
+    let n = twice / 2;
+    if (twice % 2 == 0 || (n % 2 == 0 && tie(-power, twice))) { n } else { n + 1 }
+}
+
+fn shortest(m: u64, exponent: i64, narrow_left: bool) -> (u64, i64) {
+    if (exponent <= 0 && exponent > -64) {
+        let shift = (-exponent) as u64;
+        if (((m >> shift) << shift) == m) { return trimmed(m >> shift, 0); }
+    }
+    // 1292913987 approximates 2^32 * log10(2). The high word gives
+    // floor(log10(2^exponent)) throughout both IEEE exponent ranges.
+    let log = 1292913987 * exponent;
+    let power = log >> 32;
+    let residual = ((log & 0xffffffff) / 1292913987) as u64;
+    let (hi, lo) = powers::multiplier((power + 324) as usize);
+    // Scale the two rounding boundaries. Above the smallest normal,
+    // an exact power of two has half the usual spacing on the left.
+    let left = if (narrow_left) { (4 * m - 1) << residual } else { (2 * m - 1) << residual };
+    let right = (2 * m + 1) << residual;
+    let upper = scaled(right, hi, lo);
+    let raw_lower = scaled(left, hi, lo);
+    let lower = if (narrow_left) { raw_lower / 2 } else { raw_lower };
+    let left_tie = (!narrow_left || left % 5 == 0) && tie(power, left);
+    if (narrow_left && lower == upper) {
+        if (left_tie) { return trimmed(lower, power); }
+        let twice = scaled((40 * m) << residual, hi, lo);
+        return (nearest(twice, power), power - 1);
+    }
+    let q = upper / 10;
+    let s = q * 10;
+    let even = m % 2 == 0;
+    if (s > lower && (s < upper || even || !tie(power, right))) {
+        return trimmed(q, power + 1);
+    }
+    if (s == lower && even && left_tie) { return trimmed(q, power + 1); }
+    let twice = scaled((4 * m) << residual, hi, lo);
+    if (narrow_left && twice / 2 == lower && !left_tie) { return (lower + 1, power); }
+    (nearest(twice, power), power)
+}
+
+export fn write_float(out: &mut sink::Formatter, bits: u64, fraction_width: u64, exponent_width: u64) -> void {
+    let unit: u64 = 1 << fraction_width;
+    let fraction = bits & (unit - 1);
+    let exp_mask: u64 = (1 << exponent_width) - 1;
+    let field = (bits >> fraction_width) & exp_mask;
+    if (field == exp_mask && fraction != 0) { sink::write_bytes(out, "NaN"); return; }
+    if (bits >> (fraction_width + exponent_width) != 0) { sink::write_bytes(out, "-"); }
+    if (field == exp_mask) { sink::write_bytes(out, "inf"); return; }
+    if (field == 0 && fraction == 0) { sink::write_bytes(out, "0.0"); return; }
+    let bias = (exp_mask / 2) as i64;
+    let e = if (field == 0) { 1 } else { field as i64 };
+    let m = if (field == 0) { fraction } else { fraction + unit };
+    let (coefficient, power) = shortest(m, e - bias - (fraction_width as i64), fraction == 0 && field > 1);
+    decimal::write_decimal(out, coefficient, power);
+}

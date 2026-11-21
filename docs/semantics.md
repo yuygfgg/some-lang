@@ -506,6 +506,58 @@ past the call, unwind through the adapter or use a nonlocal exit across it.
 Higher-order and recursive summaries can call summary parameters. Section 9
 defines their control-flow checks.
 
+#### Source interfaces
+
+A source interface names one operation. Its first generic parameter is the
+receiver type. An implementation supplies an ordinary function body for a
+tuple of interface arguments that includes the receiver. A concrete call
+checks the selected body's summary with the actual arguments and their
+current resource state. Two calls with the same receiver type can therefore
+have different move and borrow permissions. An `unsafe interface` requires an
+`unsafe impl` to attest to its contract. It does not grant the implementation
+any additional permissions over its arguments.
+
+The compiler collects implementations from the entry module and its transitive
+imports. A generic implementation applies when its type pattern matches and
+the substituted bounds all hold. A use must select one implementation.
+An unsatisfied bound eliminates a candidate. Ambiguity and a cycle in an
+obligation are errors. Missing evidence in a generic declaration cannot
+establish a negative bound on a still-unknown type.
+
+In `interface<F, In -> Out>`, the pair `(F, In)` determines `Out`. Two
+implementations whose input patterns unify must agree on their output under
+that unification. The compiler checks this property before checking calls.
+A positive bound can introduce a type name such as `Item = _` in an output
+position. This name is local to the enclosing generic declaration. A use of
+the declaration supplies the explicit parameters. The compiler infers the
+hidden parameters from the positive bounds and checks their own bounds.
+
+An interface alias can combine operations or remove members from a view.
+
+```text
+interface Both = read + seek;
+interface ReadView = Both - seek;
+interface Unseekable = read + !seek;
+```
+
+`ReadView` exposes `read`. The receiver can also implement `seek`.
+`Unseekable` requires an implementation of `read` and the absence of an
+applicable implementation of `seek` in the whole program. Adding an
+imported implementation can invalidate this negative bound.
+
+Taking an interface operation as a function value uses the expected function
+type to select the implementation. For example, assigning `read` to a variable
+of type `fn(&File) -> i64` selects the implementation for `File`. Each call
+through that variable applies the selected implementation's summary. Taking a
+bounded generic function as a value checks its bounds at the point of use.
+
+Erasing a reference to a dynamic interface preserves the receiver's loan.
+Each dispatch uses the implementation that belongs to the selected receiver.
+The current compiler represents a view as an enum. Each variant stores a
+borrow of one concrete receiver type used in the program. A generated match
+selects the implementation. Both backends use the same MIR for this call.
+The representation is private to the compiled program and has no public C ABI.
+
 ### 4.5 Required Precision
 
 Conservative control-flow analysis must retain the following structural facts:
@@ -1457,7 +1509,7 @@ let @g = scratch_mut();
 
 while (has_more_events()) {
     if (cond_A) {
-        let _ = resume(&mut g);
+        let _ = next(&mut g);
     }
     if (cond_B) {
         clear_frame(&mut g);
@@ -1498,75 +1550,43 @@ variant and check cleanup on each returning path.
 
 ### 8.1 Lending Interface
 
-A generator interface fixes an operation shape and its reference contracts.
-For a frame type `G` yielding `&mut T`, the operation shape is:
+The prelude declares the operation and its frame implementation in source.
 
 ```text
-fn resume<G, T>(frame: &mut G) -> Option<&mut T>;
+struct Frame<G>;
+interface<I -> Item> fn next(it: &mut I) -> Option<Item> = .next;
+interface Iterator<Item> = next<Item>;
+impl<G, Item> next<Item>(it: &mut Frame<G>);
 ```
 
-`Option<&mut T>` contains an ordinary exclusive reference governed by the
-capability rules. Each implementation supplies its resume summary or an explicit
-foreign operation contract. This describes an interface obligation without
-requiring user-defined protocol syntax in the first PoC.
+A generator declaration and its type arguments identify its frame type. Its
+yield type determines `Item`. A call to the frame implementation emits MIR
+`GeneratorResume`. A call to a user implementation executes its checked body.
+Both operation summaries record the receiver state on each result variant.
+A frame that has completed returns `None` on every subsequent call.
 
-On a yielded result, the output retains the receiver loan required by the lending
-contract. The caller cannot resume or destroy that receiver until the projection
-ends. Under this contract, the outward loan also prevents relocating the receiver
-it retains, even when the yielded data is in an external buffer.
-
-The resume summary records changes to stored capability state for each result
-variant. If `None` guarantees cleanup, matching it exposes that fact; `Some`
-retains its own restrictions. These facts describe the receiver at that call's
-return and are updated or invalidated by later mutations.
+A yielded reference keeps its target alive. A reference into frame storage can
+prevent relocation of the frame. A loan on caller-owned storage can outlive a
+move of the frame when no dependency requires its old address. The checker
+also tracks references retained inside the suspended frame.
 
 ### 8.2 Dynamic Dispatch with Retained Capability Flow
 
-Let `DynMutGenerator<T>` name the abstract erased-receiver shape for this semantic
-extension. Its runtime representation and operation contract are supplied together.
-The static form passes its concrete resume operation as an ordinary callable:
+A bound selects the implementation for a concrete iterator type. A borrowed
+dynamic view can select among several implementations at run time.
 
 ```text
-fn consume_static<T, G>(
-    g: &mut G,
-    @step: fn(&mut G) -> Option<&mut T>,
-) -> void;
-fn consume_dynamic<T>(g: &mut DynMutGenerator<T>) -> void;
+fn static_step<I: Iterator<Item = _>>(it: &mut I) -> Option<Item> {
+    next(&mut *it)
+}
+fn dynamic_step(@it: &mut dyn Iterator<i64>) -> Option<i64> {
+    it.next()
+}
 ```
 
-Both functions borrow an existing frame. The static form uses `step`; the erased
-form dispatches `resume` through its operation table. The erased interface uses
-the frame's address while the caller retains ownership of the storage.
-
-The visible body of `consume_dynamic` has a summary parameter for `resume(&mut *g)`.
-At a call site, the checker substitutes the method summary associated with the
-actual value of `g`. It checks the surrounding operations with that substitution,
-just as it does for a generic function. The backend can use one function body for
-the same ordinary calling convention while the frontend checks different
-capability states and method summaries.
-
-A branch can introduce several implementations:
-
-```text
-let @g: Box<DynMutGenerator<u8>> = if (cond) {
-    erase_generator(box(each_mut(&mut arr)))
-} else {
-    erase_generator(box(scratch_mut()))
-};
-```
-
-The `erase_generator` operation transfers the owning handle and preserves the
-payload allocation and its dependencies. Its contract retains the concrete
-operation summaries. The resulting value retains both possible receiver states
-and their associated resume summaries. A call applies each effect to its
-corresponding state and joins the outcomes conservatively.
-
-An `Array<Box<DynMutGenerator<u8>>>` joins this information in its element slot
-on insertion. Unknown-index selection uses the applicable common guarantees and
-possible effects. Generated calls continue to use virtual dispatch.
-
-The borrowed interface retains its lender dependencies. An owning erased value
-also needs storage capable of holding the unknown frame size.
+The caller owns the cursor in both examples. The dynamic view holds an
+exclusive reference to the concrete cursor. Dispatch reborrows the receiver
+and applies the selected operation's checked effects.
 
 ### 8.3 Composition
 
@@ -1620,6 +1640,10 @@ A factory can return a fresh frame through an ordinary return. A factory that
 resumes the frame before returning must also satisfy the resulting move check.
 
 ### 8.5 Recursive Suspension
+
+Generators can advance a child frame and yield its items. The checker currently
+rejects a recursive generator that retains an inline child of its own type and
+iterates over that child across a yield.
 
 A recursive generator keeps ancestor state while a child is suspended. An inline
 child of the same frame type would require unbounded storage:
@@ -2493,7 +2517,7 @@ Mutations update every affected partition; a later match must not restore an old
 snapshot of receiver state. Alias-mediated writes require the same update or a
 conservative loss of the affected correlation.
 
-For `resume`, the `None` entry can establish internal-loan cleanup when its summary
+For `next`, the `None` entry can establish internal-loan cleanup when its summary
 proves that effect. The `Some` entry retains its outward loan and applicable
 internal dependencies. A second mutation of the receiver changes both entries
 as specified by that mutation.

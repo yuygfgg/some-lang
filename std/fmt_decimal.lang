@@ -1,0 +1,43 @@
+import digits as digits;
+import fmt_sink as sink;
+
+export fn write_unsigned(out: &mut sink::Formatter, value: u64) -> void {
+    let @digits: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::unsigned(value, &mut digits[..]);
+    sink::write_bytes(out, &digits[start..]);
+}
+
+export fn write_signed(out: &mut sink::Formatter, value: i64) -> void {
+    let @digits: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::signed(value, &mut digits[..]);
+    sink::write_bytes(out, &digits[start..]);
+}
+
+// The represented magnitude is coefficient * 10^power.
+export fn write_decimal(out: &mut sink::Formatter, coefficient: u64, power: i64) -> void {
+    let @digits: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::unsigned(coefficient, &mut digits[..]);
+    let count = (20 - start) as i64;
+    let point = count + power;
+    if (point <= -5 || point > 16) {
+        sink::write_bytes(out, &digits[start..start+1]);
+        if (count > 1) { sink::write_bytes(out, "."); sink::write_bytes(out, &digits[start+1..]); }
+        sink::write_bytes(out, "e");
+        write_signed(out, point - 1);
+    } else if (point <= 0) {
+        sink::write_bytes(out, "0.");
+        let zeros = "00000";
+        sink::write_bytes(out, &zeros[..(-point as usize)]);
+        sink::write_bytes(out, &digits[start..]);
+    } else if (power >= 0) {
+        sink::write_bytes(out, &digits[start..]);
+        let zeros = "0000000000000000";
+        sink::write_bytes(out, &zeros[..(power as usize)]);
+        sink::write_bytes(out, ".0");
+    } else {
+        let split = start + (point as usize);
+        sink::write_bytes(out, &digits[start..split]);
+        sink::write_bytes(out, ".");
+        sink::write_bytes(out, &digits[split..]);
+    }
+}

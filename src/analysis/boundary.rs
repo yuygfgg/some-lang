@@ -2331,9 +2331,9 @@ fn field_pairs_between(
     result
 }
 
-/// Match frame observations using the same field and capture layout as the
+/// Match enum and frame observations using the same field and capture layout as the
 /// values that contain them. Observation positions belong to one context.
-pub(super) fn frame_observation_pairs(
+pub(super) fn observation_pairs(
     source: &ContextShape,
     destination: &ContextShape,
     roots: impl IntoIterator<Item = (SlotId, SlotId)>,
@@ -2349,6 +2349,16 @@ pub(super) fn frame_observation_pairs(
             if let (Some(a), Some(b)) = (source.frame_value(left), destination.frame_value(right)) {
                 if a.body == b.body {
                     pairs.push((a.position, b.position));
+                }
+            } else if let (Some(a), Some(b)) = (
+                source.variant_position_for_slot(left),
+                destination.variant_position_for_slot(right),
+            ) {
+                let labels = source.variant_labels(a);
+                if labels.iter().any(|l| matches!(l, super::partitions::ObservationLabel::Tag(_)))
+                    && labels == destination.variant_labels(b)
+                {
+                    pairs.push((a, b));
                 }
             }
             pending.extend(

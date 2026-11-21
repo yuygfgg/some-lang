@@ -1,0 +1,27 @@
+import io as io;
+
+// Keep the first write error across nested format implementations.
+export struct Formatter { private fd: io::Fd; private error: Option<io::IoError>; }
+
+export fn formatter(fd: io::Fd) -> Formatter {
+    Formatter { fd: fd, error: Option::None }
+}
+
+export fn status(out: &Formatter) -> Result<void, io::IoError> {
+    match ((*out).error) {
+        Option::Some(err) => Result::Err(err),
+        Option::None => Result::Ok(()),
+    }
+}
+
+export fn write_bytes(out: &mut Formatter, text: &[u8]) -> void {
+    match ((*out).error) {
+        Option::Some(_) => {},
+        Option::None => {
+            match (io::write_all((*out).fd, text)) {
+                Result::Ok(()) => {},
+                Result::Err(err) => { (*out).error = Option::Some(err); },
+            }
+        },
+    }
+}

@@ -1,6 +1,6 @@
 # PoC Surface Syntax
 
-This document defines the source language for the first sequential PoC. Types
+This document defines the source language. Types
 specify value shape. The compiler derives dependency, permission, initialization,
 and cleanup effects from typed bodies using the capability ledger described in
 [the semantic design](semantics.md).
@@ -9,7 +9,7 @@ The language uses braces, semicolons, postfix type annotations, and explicit
 ownership operations. References are ordinary values. Function summaries record
 whether a call retains an input reference. The source has no lifetime parameters.
 Examples can be function-body fragments with typed surrounding values and helper
-functions in scope. Library operations come from the prelude.
+functions in scope. Library operations come from the prelude and imported modules.
 
 ## 1. Lexical Rules and File Structure
 
@@ -21,8 +21,8 @@ and non-nesting `/* ... */` for block comments.
 Reserved words:
 
 ```text
-as break continue drop else enum export extern false fn for gen if import in let match move mut
-return struct true unsafe vacant while with yield
+as break continue drop dyn else enum export extern false fn for gen if impl import in
+interface let match move mut return struct true unsafe vacant while with yield
 ```
 
 Primitive type names are also reserved:
@@ -48,7 +48,8 @@ Double-quoted strings contain UTF-8 bytes and support `\n`, `\r`, `\t`, `\0`,
 strings in the PoC. A string literal produces `&[u8]` backed by immutable
 program-lifetime storage. Owned UTF-8 text uses the prelude type `String`.
 
-A file contains module imports and `struct`, `enum`, `fn`, `gen`, `drop`, and `extern` declarations.
+A file contains imports and declarations for types, functions, generators,
+destructors, interfaces, implementations, and external C bindings.
 Declaration order does not matter. Use `export` to expose a declaration or
 forward an import. Each file has access to the fixed prelude. Executable
 statements belong inside a body. Execution starts at `fn main() -> void` in
@@ -80,6 +81,7 @@ Destructors apply to all instances of the target type.
 | `Array<T>`, `Box<T>`, `String` | Owners of growable array storage, a separate `T` allocation, and UTF-8 text. |
 | `&T`, `&mut T` | A shared reference or exclusive reference to a `T`. |
 | `&[T]`, `&mut [T]` | A shared or exclusive sequence view. |
+| `&dyn I<A>`, `&mut dyn I<A>` | A borrowed interface view. The receiver type is erased and the other type arguments are fixed. |
 | `Option<T>`, `Result<T, E>` | Ordinary prelude enums. |
 | `fn(A, B) -> R` | A callable shape whose concrete implementations retain their flow summaries. |
 
@@ -104,6 +106,11 @@ expression still runs, and the binding stores no payload.
 `[1, 2, 3]` constructs an `Array<i64>` unless an expected inline-array type selects
 `[T; N]`; that case requires exactly `N` elements. Empty literals need an element
 type from context. `array::<T>()` constructs an empty owned array.
+
+`&[a, b]` produces a shared slice backed by a temporary inline array.
+The compiler evaluates the elements in source order. A direct call argument
+keeps its temporary until the call returns. A local initialized with a
+borrowed literal keeps the temporary in its enclosing scope.
 
 Scalars, shared references, function items, and aggregates whose components are
 all copyable can copy implicitly. Copying preserves reference dependencies.
@@ -284,6 +291,17 @@ operations return `Err` for the cases where the corresponding `as` would abort.
 cannot reinterpret storage or create permission. Reference reborrowing and
 checked view construction use their existing operations.
 
+Use `bit_cast<From, To>(value: From) -> To` to reinterpret numeric bits.
+At the call site, both types must resolve to concrete integer or floating-point
+types of the same width. The result preserves every bit, including the sign of
+zero and the payload of a NaN. The expected result type can supply `To`.
+
+```text
+let n: i32 = -1;
+let unsigned: u32 = bit_cast(n);              // 4294967295
+let negative_zero = bit_cast::<u32, f32>(0x80000000);
+```
+
 Numeric binary operations require matching operand types after literal inference.
 `%` and bitwise operations require integers. Shift counts must be nonnegative and
 less than the operand width; invalid counts abort. Unsigned right shift is logical;
@@ -344,8 +362,9 @@ fn main() -> void {
 
 Named functions declare parameter and result types. A parameter is `name: Type`;
 `@name: Type` permits mutation of its owned local value. Parameters receive values.
-Passing an existing noncopyable local value requires `move`; borrowing is an
-explicit argument expression. There is no implicit address-taking. An
+Passing an existing noncopyable local value requires `move`. An ordinary
+call uses an explicit borrow. A receiver selector can supply the borrow
+on its designated parameter. An
 exclusive-reference parameter is reborrowed when it is passed directly as an
 exclusive-reference argument, including a reference parameter of a prelude
 operation, so `set(slot, value)` does not need `move slot` inside a function
@@ -388,6 +407,67 @@ are covariant, and `never` is bottom. A function returning `never` can satisfy a
 expected callable with any result type, and a function accepting an ordinary
 value can satisfy an expected callable with a `never` parameter. The reverse
 directions are rejected.
+
+### Interfaces, implementations, and receiver selectors
+
+A bound `T: I` requires the type argument for `T` to satisfy interface
+`I`. The constraint can name an operation or an alias. For example,
+with `import /fmt as fmt;`, `T: fmt::Format` requires an implementation
+of `fmt::format` for `T`. Write `impl fmt::format` to supply the operation.
+The bound leaves the type of each value intact. A parameter declared
+`&dyn fmt::Format` instead accepts a borrowed interface view and selects
+the implementation for that value at run time.
+
+```text
+interface<I -> Item> fn read(i: &I) -> Item = .read;
+interface Reader<A> = read<A>;
+impl read<i64>(i: &Counter) { (*i).value }
+fn get<I: Reader<Item = _>>(i: &I) -> Item { i.read() }
+```
+
+The first interface type parameter denotes the receiver type. Written type
+arguments in bounds, calls, and implementations fill subsequent type
+parameters. An `impl` can declare generic parameters before the operation
+name. It must match the operation's parameter and result types after
+substitution. Omitting its result annotation uses the substituted result
+type. Every use requires a unique applicable implementation in the program.
+
+An arrow in an interface parameter list declares a functional dependency.
+In `<F, Input -> Output>` the same pair of `F` and `Input` always determines
+the same `Output`. A positive bound can bind a determined type with
+`Item = _`, including a nested bound such as `Item = _: format`. The name
+is available throughout the declaration. It adds no argument to the
+caller-visible generic parameter list.
+
+`interface Name<A> = ...;` assigns a name to an expression of interface
+constraints. Use `A + B` to require both, `A - B` to remove the requirements
+of `B` from `A`, and `A + !B` to require `A` and exclude `B`. Absence
+requires an unambiguous answer for each excluded operation. An
+`unsafe interface` requires each implementation to write `unsafe impl`.
+Using the operation or a bound in safe code needs no `unsafe` block.
+
+`= .name` attaches a selector to the first parameter of a generator, an ordinary function
+or interface operation. Use `= parameter.name` to designate another parameter.
+The receiver fills that parameter slot. Remaining arguments fill the other
+slots from left to right. All expressions execute in the resulting ordinary
+call order. A selector first accepts the receiver as written. If its parameter
+expects `&T` or `&mut T`, the compiler can borrow an addressable `T` under
+the ordinary borrow rules. This conversion applies only to the receiver.
+
+An unqualified callable field takes precedence over a selector. Selectors
+follow the import and export visibility of their declarations. Use
+`value.alias::name(args)` through an import alias. Declarations in the same
+module cannot share a selector for overlapping receiver types, including
+reference variations. Across imports the compiler reports ambiguity at the
+call. A selector alone does not denote a function value.
+
+Use `&dyn I<A>` or `&mut dyn I<A>` to borrow a receiver with a runtime
+choice of implementation. Supply all non-receiver interface arguments. Each
+operation in the view requires a first parameter of type `&T` or `&mut T`,
+where `T` is the erased receiver type. The erased type may appear only in
+that parameter. A view containing an exclusive receiver operation requires
+`&mut dyn`. Converting a concrete borrow preserves its loan. The
+[guide](language-guide.md#15-interfaces-and-receiver-calls) has runnable examples.
 
 ### C bindings
 
@@ -513,7 +593,7 @@ types; `a >= b` produces no items. There is no C-style or inclusive-range loop.
 | A shared array or sequence reference | Lend shared element references. |
 | An exclusive array or sequence reference | Lend exclusive element references. |
 | An owned `Array<T>` | Transfer each element once; use `move` for an existing owner. |
-| An exclusive generator reference | Resume repeatedly and expose the declared yielded value. |
+| An exclusive generator or custom iterator reference | Call the prelude operation `next`, bind the payload of each `Some`, and stop at the first `None`. |
 
 Borrowed iteration keeps its source storage valid. Each item loan must end before
 the next iteration; owned items can transfer outward. Consuming array iteration
@@ -688,7 +768,7 @@ gen scratch_mut() -> &mut u8 {
 
 fn inspect_generator() -> void {
     let @g = scratch_mut();
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(item) => { *item = 7; },
         Option::None => { return; },
     }
@@ -704,7 +784,14 @@ ordinary value rules, including `yield move value;` and reference expressions.
 `return;` or normal body completion ends the generator. There is no separate
 completion payload in the PoC.
 
-`resume(&mut frame)` returns `Option<Y>`. Its summary records retained loans and
+`Frame<name>` names the constructor's result type. Include the generator's
+type arguments inside the frame argument, as in `Frame<once<i64>>`.
+The prelude declares `next` with an exclusive receiver and the selector
+`.next`. Each frame implements `Iterator<Y>` for its declared yield type.
+An ordinary struct can implement the same operation. Only the frame
+implementation lowers to MIR `GeneratorResume`.
+
+`next(&mut frame)` and `frame.next()` return `Option<Y>`. The frame summary records retained loans and
 variant-conditioned frame changes. A yielded loan must end before conflicting
 re-entry. The state machine defines the active fields, initialization, internal
 loans, and cleanup for each suspension position.
@@ -733,10 +820,9 @@ clearing, checked access, boxing, unboxing, replacement, partition, and compatib
 recombination. Section 12 also requires dense matrices, row views, and checked row
 layout conversion. Prelude operations have checked bodies or explicit contracts;
 `partition_rows` must have a checked ordinary body. These operations add no
-statement forms. Calls use free functions and explicit operands; receiver-call
-sugar is outside the first PoC.
+statement forms. Calls refer to the operation by its declared function name.
 
-Representative interfaces are:
+Representative prelude signatures are:
 
 ```text
 fn array<T>() -> Array<T>;
@@ -749,8 +835,8 @@ fn parse_i64(text: &[u8]) -> Result<i64, ParseError>;
 fn abort() -> never;
 ```
 
-These declarations illustrate compiler-provided interfaces; ordinary source
-functions require bodies. Allocation, indexing, and invalid partition bounds
+`print` and `print_i64` have ordinary library bodies in `std/output.lang`.
+The other signatures above bind compiler operations. Allocation, indexing, and invalid partition bounds
 abort in the PoC. Indices accept integer values and check sign and range; explicit
 function parameters still require their declared numeric types. Fallible library
 alternatives return `Option` or `Result`. `print` and `parse_i64` accept any
@@ -930,13 +1016,11 @@ recursive summaries, first-class references, closures, and generated lending
 frames. It also includes the matrix-routing acceptance case in Section 12. Every
 function body is type-checked; the executable capability analysis is rooted at
 `main`, so bodies unreachable from `main` do not receive capability summaries.
-It excludes inheritance, user-defined protocols, user-defined
-type-erasure interfaces, raw pointers, operator overloading, macros, async
-syntax, and native threads. It also excludes default
-arguments, variadics, comprehensions, method lookup, automatic dereference beyond
-the index/slice base rule, and automatic reborrow beyond exclusive-reference
-parameter forwarding. Callable annotations still retain the known body
-alternatives and their associated states in the checker.
+The implementation excludes inheritance, automatic interface derivation, raw
+pointers, operator overloading, macros, async syntax, default arguments,
+variadics, and comprehensions. Receiver calls use the explicit selector rules
+in Section 5. Callable annotations retain the known body alternatives and
+their associated states in the checker.
 
 Matrix support is limited to row routing, contiguous columns, index-table views,
 and positive row-stride views. Arbitrary multidimensional layouts, automatic
@@ -953,5 +1037,4 @@ and targets. Checker tests must cover
 reference capture and escape, capture initialization versus invocation, ordinary
 and vacancy-permitting error returns, recursive summaries, family loops, and
 frame movement before suspension, during internal borrowing, and after cleanup.
-Matrix checks must cover every case in Section 12.4. Threads and dynamic generator
-interfaces remain deferred; row routing is part of the required implementation.
+Matrix checks must cover every case in Section 12.4.

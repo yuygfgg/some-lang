@@ -4,11 +4,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -335,7 +335,7 @@ fn suspended_frame_unbox_rules() {
          }\n\
          fn main() -> void {\n\
              let @b = boxed(scratch());\n\
-             let a = resume(&mut *b);\n\
+             let a = next(&mut *b);\n\
              let f = unbox(move b);\n\
              drop a;\n\
              drop f;\n\
@@ -349,10 +349,10 @@ fn suspended_frame_unbox_rules() {
          }\n\
          fn main() -> void {\n\
              let @b = boxed(counter(1));\n\
-             let a = resume(&mut *b);\n\
+             let a = next(&mut *b);\n\
              drop a;\n\
              let @f = unbox(move b);\n\
-             let r = resume(&mut f);\n\
+             let r = next(&mut f);\n\
              drop r;\n\
              drop f;\n\
          }\n",
@@ -370,7 +370,7 @@ fn generator_yielded_items_must_not_escape_while_the_frame_is_dropped() {
          fn main() -> void {\n\
              let @g = scratch();\n\
              let @item: &mut i64;\n\
-             match (resume(&mut g)) {\n\
+             match (next(&mut g)) {\n\
                  Option::Some(v) => { item = move v; },\n\
                  Option::None => { return; },\n\
              }\n\
@@ -518,7 +518,7 @@ fn moving_a_frame_preserves_a_yielded_heap_array_element() {
 }
 fn main() -> void {
     let @g = lend();
-    let x = resume(&mut g);
+    let x = next(&mut g);
     let @h = move g;
     match (move x) {
         Option::Some(r) => { print_i64(*r); },

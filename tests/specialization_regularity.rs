@@ -15,14 +15,14 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{DiagnosticCode, InternalCode, ResourceLimitCode};
 use some_lang::driver::{
-    check_main, check_specializations, compile_source, CompiledProgram, SomeLangDriver,
+    check_main, check_specializations, compile_mir_test_source, CompiledProgram, SomeLangDriver,
     EXIT_SOURCE_REJECTED,
 };
 use some_lang::ids::BodyId;
 use some_lang::source::SourceMap;
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
         panic!("expected source to lower and finalize, got {diagnostics:?}")
     })
 }
@@ -41,6 +41,39 @@ fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
 
 fn main_body(program: &CompiledProgram) -> BodyId {
     body_id(program, "main")
+}
+
+#[test]
+fn a_mir_signature_can_share_an_id_with_an_unrelated_declaration() {
+    // Prelude functions have declaration signatures but no MIR bodies.
+    let offset = compile("empty.lang", "").definitions.signatures().len();
+    let mut source = String::from("fn ordinary() -> i64 { 42 }\n");
+    for n in 1..offset {
+        source.push_str(&format!("fn filler_{n}() -> void {{}}\n"));
+    }
+    source.push_str(
+        "fn id<T>(x: T) -> T { move x }\nfn main() -> void { print_i64(id(ordinary())); }",
+    );
+    let program = compile("signatures.lang", &source);
+    let def = program.definitions.value("ordinary").unwrap().def_id;
+    let ordinary = program.definitions.signature_for(def).unwrap();
+    let generic = program
+        .bodies
+        .iter()
+        .find(|b| b.id == body_id(&program, "id"))
+        .unwrap();
+    assert_eq!(ordinary.id, generic.signature);
+    assert!(ordinary.generics.is_empty());
+    assert_eq!(
+        program
+            .signatures
+            .get(generic.signature)
+            .unwrap()
+            .generic_params
+            .len(),
+        1
+    );
+    check_main(program, &AnalysisLimits::default()).unwrap();
 }
 
 fn prepare(

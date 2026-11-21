@@ -1,10 +1,10 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_source};
+use some_lang::driver::{check_main, compile_mir_test_source};
 
 #[test]
 fn destructor_instantiation_must_be_finite() {
-    let program = compile_source(
+    let program = compile_mir_test_source(
         "grow.lang",
         "
         struct G<T> {}
@@ -38,7 +38,7 @@ fn a_destructor_write_can_enable_a_branch_with_a_loan_conflict() {
                 print_i64(*p);
             }
         }";
-    let program = compile_source("effect.lang", source).unwrap();
+    let program = compile_mir_test_source("effect.lang", source).unwrap();
     let errors =
         check_main(program, &AnalysisLimits::default()).expect_err("reachable loan conflict");
     assert!(
@@ -66,7 +66,7 @@ fn a_helper_write_through_a_reference_field_updates_the_callers_boolean() {
                 print_i64(*p);
             }
         }";
-    let program = compile_source("helper.lang", source).unwrap();
+    let program = compile_mir_test_source("helper.lang", source).unwrap();
     let errors =
         check_main(program, &AnalysisLimits::default()).expect_err("reachable loan conflict");
     assert!(
@@ -76,6 +76,6 @@ fn a_helper_write_through_a_reference_field_updates_the_callers_boolean() {
         "{errors:?}"
     );
     let dead_branch = source.replace("if (flag)", "if (!flag)");
-    let program = compile_source("helper.lang", &dead_branch).unwrap();
+    let program = compile_mir_test_source("helper.lang", &dead_branch).unwrap();
     check_main(program, &AnalysisLimits::default()).expect("the helper set the flag to true");
 }

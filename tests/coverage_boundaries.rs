@@ -22,14 +22,14 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, execute_checked, AnalysisReport, CheckedProgram,
+    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
     CompiledProgram,
 };
 use some_lang::ids::{BodyId, DomainPortId, ProgramPoint, SignatureId, SlotId, TypeId};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 

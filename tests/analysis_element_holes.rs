@@ -7,7 +7,7 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 #[test]
@@ -73,6 +73,38 @@ fn repeated_push_keeps_old_holes_and_preserves_intact_records() {
 }
 
 #[test]
+fn nested_owned_array_writes_restore_only_the_selected_element() {
+    let source = r#"
+        fn main() -> void {
+            let @a: Array<Array<i64>> = [[1, 2], [3, 4]];
+            let x = move a[0][1];
+            a[0][1] = 9;
+            print_i64(x); print(" "); print_i64(a[0][1]); print("\n");
+        }"#;
+    assert_eq!(accepts_and_runs("nested_owned_array.lang", source), b"2 9\n");
+    for other in ["a[0][0]", "a[1][1]"] {
+        rejects(
+            "nested_owned_array_wrong_cell.lang",
+            &source.replace("a[0][1] = 9", &format!("{other} = 9")),
+        );
+    }
+}
+
+#[test]
+fn array_length_joins_keep_only_the_rows_that_agree() {
+    let source = r#"
+        fn run(flag: bool) -> i64 {
+            let @a: Array<Array<i64>> = if (flag) { [[1], [2, 3, 4]] }
+                                        else { [[5, 6], [7, 8, 9]] };
+            let x = move a[1][2];
+            a[1][2] = 10;
+            x + a[1][2]
+        }
+        fn main() -> void { print_i64(run(true)); print_i64(run(false)); }"#;
+    assert_eq!(accepts_and_runs("joined_row_lengths.lang", source), b"1419");
+}
+
+#[test]
 fn reading_a_repaired_element_requires_the_loop_to_execute() {
     let source = "fn main() -> void {
         let @a: Array<i64> = [1, 2]; let x = move a[1]; let @i = 0;
@@ -84,7 +116,7 @@ fn reading_a_repaired_element_requires_the_loop_to_execute() {
 }
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 

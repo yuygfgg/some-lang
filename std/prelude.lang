@@ -16,8 +16,7 @@ struct Matrix<T>;
 // A RowView holds an exclusive loan on a set of rows in its source matrix.
 struct RowView<T>;
 
-// A generator resume produces Some(item) at yield and None on completion.
-// The compiler infers the item type from the frame and lowers resume directly.
+// An iterator returns Some(item) for each item. None ends a for loop.
 enum Option<T> { Some(T), None }
 // The ? operator extracts Ok and returns early on Err.
 enum Result<T, E> { Ok(T), Err(E) }
@@ -32,6 +31,15 @@ enum LayoutError { SourceMismatch, LayoutMismatch, IncompleteCoverage }
 enum ParseError { Invalid }
 // The expression start..end constructs a half-open range.
 struct Range<T>;
+
+// Frame<G> names the state of a generator declaration. For example,
+// Frame<counter> and Frame<once<i64>> preserve their generator identities.
+struct Frame<G>;
+interface<I -> Item> fn next(it: &mut I) -> Option<Item> = .next;
+interface Iterator<Item> = next<Item>;
+// G determines Item from its yield type. The compiler binds this impl
+// to MIR GeneratorResume. Each completed frame continues to return None.
+impl<G, Item> next<Item>(it: &mut Frame<G>);
 
 // Atomic supports bool and integer scalars. A shared reference permits atomic
 // access to the cell. All operations use sequential consistency.
@@ -77,12 +85,15 @@ fn element_mut<T>(view: &mut RowView<T>, row: usize, column: usize) -> &mut T;
 // Consume complementary views and restore a view of the complete matrix.
 fn recombine_rows<T>(a: RowView<T>, b: RowView<T>) -> RowView<T>;
 
+// Numeric representation
+
+// Preserve every bit of value, including a NaN payload. Both types must
+// be concrete integer or floating-point types with the same bit width.
+fn bit_cast<From, To>(value: From) -> To;
+
 // Byte I/O and termination
 
-// Write the exact bytes of text. The caller supplies any newline.
-fn print(text: &[u8]) -> void;
-// Write a signed decimal integer. The caller supplies any newline.
-fn print_i64(value: i64) -> void;
+// Ordinary print and print_i64 functions are defined in output.lang.
 // Accept an optional sign followed by ASCII decimal digits. Invalid input
 // or overflow returns Err(ParseError::Invalid).
 fn parse_i64(text: &[u8]) -> Result<i64, ParseError>;

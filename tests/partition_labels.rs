@@ -13,7 +13,7 @@ use some_lang::analysis::{
     ObservationLabel, PartitionKey,
 };
 use some_lang::analysis::{AnalysisLimits, LimitKind, MayFact, MustFact};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::ids::{
     BlockId, BodyId, LoanRoleId, LocalId, ProgramPoint, SlotId, StorageRoleId, VariantId,
 };
@@ -115,7 +115,7 @@ fn body(program: &TestProgram, id: BodyId) -> &TypedBody {
 }
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 

@@ -1,6 +1,6 @@
 //! Concrete generator frame execution regressions.
 //!
-//! Source programs are compiled with `compile_source`, assembled with
+//! Source programs are compiled with `compile_mir_test_source`, assembled with
 //! driver-produced frame layouts, and executed directly. Generator analysis
 //! remains deliberately unsupported, so these tests bypass `check_main`.
 
@@ -8,7 +8,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use some_lang::driver::{build_runtime_program, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{
     BlockId, BodyId, CallSiteId, CleanupSetId, FrameStateId, IntrinsicId, ScopeId, TypeId,
     VariantId,
@@ -25,7 +25,7 @@ use some_lang::types::{IntType, RefMode};
 use support::mir_builder::{frame_layout, value_argument, ProgramBuilder};
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("generators_runtime.lang", text)
+    compile_mir_test_source("generators_runtime.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -84,15 +84,15 @@ const COUNTER: &str = "gen counter(n: i64) -> i64 {\n\
 }\n\
 fn main() -> void {\n\
     let @g = counter(3);\n\
-    let a0 = resume(&mut g);\n\
+    let a0 = next(&mut g);\n\
     match (move a0) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-    let a1 = resume(&mut g);\n\
+    let a1 = next(&mut g);\n\
     match (move a1) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-    let a2 = resume(&mut g);\n\
+    let a2 = next(&mut g);\n\
     match (move a2) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-    let a3 = resume(&mut g);\n\
+    let a3 = next(&mut g);\n\
     match (move a3) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-    let a4 = resume(&mut g);\n\
+    let a4 = next(&mut g);\n\
     match (move a4) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
 }\n";
 
@@ -116,15 +116,15 @@ const SCRATCH_MUT: &str = "gen scratch_mut() -> &mut i64 {\n\
 }\n\
 fn main() -> void {\n\
     let @g = scratch_mut();\n\
-    match (resume(&mut g)) {\n\
+    match (next(&mut g)) {\n\
         Option::Some(item) => { *item = 5; print_i64(*item); },\n\
         Option::None => { print_i64(-1); },\n\
     }\n\
-    match (resume(&mut g)) {\n\
+    match (next(&mut g)) {\n\
         Option::Some(item) => { *item = 9; print_i64(*item); },\n\
         Option::None => { print_i64(-1); },\n\
     }\n\
-    match (resume(&mut g)) {\n\
+    match (next(&mut g)) {\n\
         Option::Some(item) => { print_i64(*item); },\n\
         Option::None => { print_i64(-1); },\n\
     }\n\
@@ -145,8 +145,8 @@ const SURVIVING_YIELD_LOAN: &str = "gen scratch_mut() -> &mut i64 {\n\
 }\n\
 fn main() -> void {\n\
     let @g = scratch_mut();\n\
-    let a = resume(&mut g);\n\
-    let b = resume(&mut g);\n\
+    let a = next(&mut g);\n\
+    let b = next(&mut g);\n\
     drop b;\n\
     drop a;\n\
 }\n";
@@ -171,7 +171,7 @@ fn dropping_a_frame_with_a_surviving_yielded_loan_is_a_resource_violation() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop g;\n\
         drop a;\n\
     }\n";
@@ -192,7 +192,7 @@ fn dropping_a_suspended_frame_cleans_active_locals_once() {
     }\n\
     fn main() -> void {\n\
         let @g = counter(4);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
         drop g;\n\
     }\n";
@@ -213,10 +213,10 @@ fn moving_a_suspended_frame_without_address_requirements_is_allowed() {
     }\n\
     fn main() -> void {\n\
         let @g = counter(3);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
         let @h = move g;\n\
-        match (resume(&mut h)) {\n\
+        match (next(&mut h)) {\n\
             Option::Some(v) => { print_i64(v); },\n\
             Option::None => { print_i64(-1); },\n\
         }\n\
@@ -235,7 +235,7 @@ fn moving_a_suspended_frame_with_an_internal_self_borrow_is_rejected() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        match (resume(&mut g)) {\n\
+        match (next(&mut g)) {\n\
             Option::Some(item) => { *item = 1; },\n\
             Option::None => {}\n\
         }\n\

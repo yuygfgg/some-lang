@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 
 use some_lang::analysis::{AbstractState, AnalysisLimits, BaseState, MustFact, ObservationLabel};
-use some_lang::driver::{build_runtime_program, check_main, compile_source, CheckedProgram};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CheckedProgram};
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, Machine};
 use some_lang::validation::{check_observation, observe, MismatchKind};
 
 fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile_source(name, text)
+    let program = compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
     check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
@@ -34,9 +34,9 @@ fn suspended_generator_frame_children_are_projected() {
          }\n\
          fn main() -> void {\n\
              let @g = counter(2);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
-             let b = resume(&mut g);\n\
+             let b = next(&mut g);\n\
              drop b;\n\
              drop g;\n\
          }\n",

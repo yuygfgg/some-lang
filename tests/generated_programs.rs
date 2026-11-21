@@ -15,7 +15,7 @@ use some_lang::analysis::{
     analyze_program, prepare_body_shape, AnalysisFailure, PreparedBodyShapeTable, RoleAllocator,
 };
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, dump_program, execute_checked, run_cli};
+use some_lang::driver::{check_main, compile_mir_test_source, dump_program, execute_checked, run_cli};
 use some_lang::dump::DumpMode;
 use some_lang::ids::BodyId;
 use some_lang::mir::{BodyKind, CleanupReason, Operand, TypedBody};
@@ -75,7 +75,7 @@ fn execution_limits() -> ExecutionLimits {
 }
 
 fn pipeline(name: &str, text: &str, seed: u64) -> (String, ExecutionOutcome) {
-    let program = compile_source(name, text).unwrap_or_else(|diagnostics| {
+    let program = compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
         panic!("seed {seed}: generated program failed to compile\n{text}\n{diagnostics:#?}")
     });
     let mut dump = String::new();
@@ -291,7 +291,7 @@ fn diagnostic_class(code: DiagnosticCode) -> &'static str {
 }
 
 fn reject(kind: usize, name: &str, text: &str, seed: u64) -> Vec<Diagnostic> {
-    let diagnostics = match compile_source(name, text) {
+    let diagnostics = match compile_mir_test_source(name, text) {
         Ok(program) => match check_main(program, &AnalysisLimits::default()) {
             Ok(_) => panic!("seed {seed}: invalid program (kind {kind}) was accepted\n{text}"),
             Err(diagnostics) => diagnostics,
@@ -882,7 +882,7 @@ fn repro_generated_seed_6840227780730312343_shared_drop_then_exclusive() {
                 drop p;\n\
                 }\n";
     let program =
-        compile_source(&format!("repro_{seed}.lang"), text).unwrap_or_else(|diagnostics| {
+        compile_mir_test_source(&format!("repro_{seed}.lang"), text).unwrap_or_else(|diagnostics| {
             panic!("seed {seed}: source failed to compile: {diagnostics:#?}")
         });
     match check_main(program, &AnalysisLimits::default()) {

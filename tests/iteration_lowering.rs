@@ -1,6 +1,6 @@
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_source, execute_checked, CompiledProgram,
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CompiledProgram,
 };
 use some_lang::frontend::parse_source;
 use some_lang::ids::{BodyId, LocalId};
@@ -61,7 +61,7 @@ fn lower(text: &str) -> Lowered {
 }
 
 fn compiled(text: &str) -> CompiledProgram {
-    compile_source("iteration.lang", text)
+    compile_mir_test_source("iteration.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compilation, got {diagnostics:?}"))
 }
 
@@ -428,7 +428,7 @@ fn nested_slice_loops_produce_the_cartesian_sum() {
 
 #[test]
 fn non_iterable_source_is_rejected() {
-    let diagnostics = compile_source("iteration.lang", "fn main() -> void { for (x in 5) { } }\n")
+    let diagnostics = compile_mir_test_source("iteration.lang", "fn main() -> void { for (x in 5) { } }\n")
         .expect_err("integer source is not iterable");
     assert!(
         diagnostics

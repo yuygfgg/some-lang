@@ -1568,7 +1568,7 @@ impl<'d> TypeInference<'d> {
                 span,
                 definition: *definition,
             })?;
-        let field_def = def.field(field).ok_or(InferenceError::UnknownField {
+        let field_def = def.field(field).filter(|field| field.visible_at(span)).ok_or(InferenceError::UnknownField {
             span,
             definition: *definition,
             field,
@@ -1604,7 +1604,7 @@ impl<'d> TypeInference<'d> {
                 definition: *definition,
             })?;
         let field_def =
-            def.field_by_symbol(name)
+            def.field_by_symbol(name).filter(|field| field.visible_at(span))
                 .ok_or_else(|| InferenceError::UnknownFieldName {
                     span,
                     definition: *definition,

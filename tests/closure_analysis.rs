@@ -15,7 +15,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, InternalCode};
 use some_lang::driver::{
-    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{
@@ -27,7 +27,7 @@ use some_lang::types::{InternalType, ParameterContract};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("regression_closures_analysis.lang", text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source("regression_closures_analysis.lang", text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled closure program, got {diagnostics:?}");
     })
 }

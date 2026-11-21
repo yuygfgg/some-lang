@@ -147,6 +147,32 @@ fn is_i64(types: &TypeInterner, id: TypeId) -> bool {
 }
 
 #[test]
+fn byte_slice_functions_require_the_same_borrow_for_direct_and_indirect_calls() {
+    for callee in ["take_bytes", "indirect"] {
+        let source = |argument: &str| {
+            format!(
+                "fn take_bytes(value: &[u8]) -> void {{}}\n\
+                 fn main() -> void {{\n\
+                     let a: [u8; 1] = [65];\n\
+                     let indirect: fn(&[u8]) -> void = take_bytes;\n\
+                     {callee}({argument});\n\
+                 }}"
+            )
+        };
+        let errors = diagnostics(&source("a"));
+        assert!(has_message(&errors, "mismatch"), "{callee}: {errors:?}");
+        let errors = diagnostics(&source("&a[..]"));
+        assert!(errors.is_empty(), "{callee}: {errors:?}");
+    }
+}
+
+#[test]
+fn production_print_accepts_an_owned_byte_sequence() {
+    let errors = diagnostics("fn main() -> void { let a: [u8; 1] = [65]; print(a); }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn direct_non_generic_call_has_body_target_ordered_arguments_and_continuation() {
     let finalized = finalized(
         "fn foo(x: i64) -> i64 { x }\n\
@@ -432,7 +458,7 @@ fn unreachable_top_level_functions_and_their_calls_are_still_lowered() {
 fn reserved_intrinsic_calls_lower_with_prelude_targets_and_type_arguments() {
     let finalized = finalized(
         "fn main() -> void {\n\
-             print_i64(1);\n\
+             cancel_requested();\n\
              let values: Array<i64> = array::<i64>();\n\
          }\n",
     );

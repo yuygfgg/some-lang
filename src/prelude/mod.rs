@@ -2,6 +2,7 @@
 
 pub mod definitions;
 mod interface;
+pub(crate) use interface::interface as source_declarations;
 
 pub use definitions::{
     IntrinsicDef, IntrinsicKind, IntrinsicParam, Prelude, PreludeField, PreludeGeneric,

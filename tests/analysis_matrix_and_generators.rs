@@ -6,11 +6,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -25,7 +25,7 @@ fn accepts_and_runs(name: &str, source: &str) {
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_source(name, source) {
+    let program = match compile_mir_test_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert!(
@@ -423,8 +423,8 @@ fn generator_completion_and_boxed_handles() {
              }\n\
              fn main() -> void {\n\
                  let @source = boxed(scratch_mut());\n\
-                 match (resume(&mut *source)) { Option::Some(item) => { *item = 1; }, Option::None => {} }\n\
-                 match (resume(&mut *source)) { Option::Some(item) => { *item = 2; }, Option::None => {} }\n\
+                 match (next(&mut *source)) { Option::Some(item) => { *item = 1; }, Option::None => {} }\n\
+                 match (next(&mut *source)) { Option::Some(item) => { *item = 2; }, Option::None => {} }\n\
                  let @frame = unbox(move source);\n\
                  drop frame;\n\
              }\n",
@@ -437,9 +437,9 @@ fn generator_completion_and_boxed_handles() {
              }\n\
              fn main() -> void {\n\
                  let @g = scratch_mut();\n\
-                 let a = resume(&mut g);\n\
+                 let a = next(&mut g);\n\
                  drop a;\n\
-                 let b = resume(&mut g);\n\
+                 let b = next(&mut g);\n\
                  match (move b) { Option::Some(v) => { *v = 1; }, Option::None => {} }\n\
                  let @h = move g;\n\
                  drop h;\n\
@@ -496,7 +496,7 @@ fn generator_completion_and_boxed_handles() {
          }\n\
          fn main() -> void {\n\
              let @source = boxed(scratch_mut());\n\
-             match (resume(&mut *source)) { Option::Some(item) => { *item = 1; }, Option::None => {} }\n\
+             match (next(&mut *source)) { Option::Some(item) => { *item = 1; }, Option::None => {} }\n\
              let @frame = unbox(move source);\n\
              drop frame;\n\
          }\n",
@@ -504,8 +504,8 @@ fn generator_completion_and_boxed_handles() {
 }
 
 #[test]
-fn generator_child_iteration_is_a_clean_source_rejection() {
-    let diagnostics = compile_source(
+fn recursively_nested_frames_receive_a_capability_diagnostic() {
+    rejects(
         "recursive_gen.lang",
         "gen down(n: i64) -> i64 {\n\
              if (n > 0) {\n\
@@ -520,14 +520,6 @@ fn generator_child_iteration_is_a_clean_source_rejection() {
              for (v in &mut g) { print_i64(v); }\n\
              drop g;\n\
          }\n",
-    )
-    .expect_err("nested generator iteration must be rejected");
-    assert!(
-        diagnostics.iter().all(|diagnostic| !matches!(
-            diagnostic.code,
-            DiagnosticCode::Internal(some_lang::diagnostic::InternalCode::InvariantViolation)
-        )),
-        "nested generator iteration must not report an internal MIR defect: {diagnostics:?}"
     );
 }
 
@@ -585,8 +577,8 @@ fn a1_residuals_are_rejected() {
          fn main() -> void {\n\
              let @g = scratch();\n\
              let @item: &mut i64;\n\
-             match (resume(&mut g)) { Option::Some(v) => { item = move v; }, Option::None => { return; } }\n\
-             match (resume(&mut g)) { Option::Some(v) => { *v = 1; }, Option::None => { } }\n\
+             match (next(&mut g)) { Option::Some(v) => { item = move v; }, Option::None => { return; } }\n\
+             match (next(&mut g)) { Option::Some(v) => { *v = 1; }, Option::None => { } }\n\
              *item = 9;\n\
              drop item;\n\
              drop g;\n\

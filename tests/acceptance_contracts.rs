@@ -14,7 +14,7 @@ use some_lang::analysis::{
     ContextShape, PreparedBodyShapeTable, ProgramAnalysis, RoleAllocator,
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{build_runtime_program, check_main, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{
     AllocationId, BlockId, BodyId, CallSiteId, CellId, FieldId, LoanInstanceId, LoanOriginId,
     ProgramPoint, SignatureId, SlotId, StorageRoleId,
@@ -38,7 +38,7 @@ struct Run {
 }
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected compiled MIR, got {diagnostics:?}"))
 }
 

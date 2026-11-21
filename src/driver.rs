@@ -29,7 +29,7 @@ use crate::diagnostic::{
 use crate::dump::DumpMode;
 pub use crate::dump::{dump_analysis, dump_analysis_named, dump_program, dump_schema, DumpError};
 use crate::ids::{
-    BodyId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, SignatureId, Span, TypeId,
+    BodyId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, Span, TypeId,
 };
 use crate::mir::finalize::{DiagnosticOrigin, FinalizeOutput, RecoveryReport, VerificationStatus};
 use crate::mir::{
@@ -66,7 +66,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check <file>\n",
-    "       some-lang run <file>\n",
+    "       some-lang run [--test-output] <file>\n",
     "       some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump mir|schema|analysis <file>\n",
     "       some-lang --help\n",
@@ -217,7 +217,12 @@ pub struct CheckedProgram {
 
 /// Run the complete source-to-finalized-MIR pipeline for one source string.
 pub fn compile_source(name: &str, text: &str) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_source_detailed(name, text).map_err(CompileFailure::into_diagnostics)
+    compile_source_detailed(name, text, false).map_err(CompileFailure::into_diagnostics)
+}
+
+/// Compile a diagnostic fixture. Its output operations append to the MIR trace buffer.
+pub fn compile_mir_test_source(name: &str, text: &str) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    compile_source_detailed(name, text, true).map_err(CompileFailure::into_diagnostics)
 }
 
 /// Compile an entry and its transitive imports. The caller retains the source
@@ -228,7 +233,16 @@ pub fn compile_file(
     entry: &Path,
     std_root: Option<&Path>,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_path(sources, entry, std_root).map_err(CompileFailure::into_diagnostics)
+    compile_path(sources, entry, std_root, false).map_err(CompileFailure::into_diagnostics)
+}
+
+/// Compile a multi-file fixture with MIR test output enabled.
+pub fn compile_mir_test_file(
+    sources: &mut SourceMap,
+    entry: &Path,
+    std_root: Option<&Path>,
+) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    compile_path(sources, entry, std_root, true).map_err(CompileFailure::into_diagnostics)
 }
 
 /// Run the pipeline while retaining the structured stage and finalization
@@ -236,6 +250,7 @@ pub fn compile_file(
 pub(crate) fn compile_source_detailed(
     name: &str,
     text: &str,
+    test_output: bool,
 ) -> Result<CompiledProgram, CompileFailure> {
     let mut sources = SourceMap::new();
     let file = match sources.add_file(name, text) {
@@ -252,7 +267,7 @@ pub(crate) fn compile_source_detailed(
         }
     };
 
-    compile_loaded(&mut sources, file, std::path::Path::new(name), None)
+    compile_loaded(&mut sources, file, std::path::Path::new(name), None, test_output)
 }
 
 fn compile_loaded(
@@ -260,16 +275,26 @@ fn compile_loaded(
     file: FileId,
     path: &std::path::Path,
     std_root: Option<&std::path::Path>,
+    test_output: bool,
 ) -> Result<CompiledProgram, CompileFailure> {
     let mut types = TypeInterner::new();
-    let prelude = crate::types::prelude::Prelude::new(&mut types);
-    let parsed = modules::load(sources, file, path, std_root, &prelude)?;
+    use crate::types::prelude::Prelude;
+    let prelude = if test_output { Prelude::for_mir_tests(&mut types) } else { Prelude::new(&mut types) };
+    let (parsed, uses_interfaces) = modules::load(sources, file, path, std_root, &prelude)?;
+    let (parsed, interface_arguments) = if uses_interfaces {
+        crate::frontend::interfaces::elaborate(parsed)
+            .map_err(|errors| CompileFailure::new(CompileStage::Check, errors))?
+    } else {
+        (parsed, Default::default())
+    };
     let collected = Definitions::collect_with_prelude(&parsed, Some(sources), &mut types, &prelude);
     let definitions = collected.definitions;
-    if !collected.diagnostics.is_empty() {
+    let mut declaration_diagnostics = collected.diagnostics;
+    declaration_diagnostics.extend(interface_arguments.check(&definitions, &mut types));
+    if !declaration_diagnostics.is_empty() {
         return Err(CompileFailure::new(
             CompileStage::Collect,
-            collected.diagnostics,
+            declaration_diagnostics,
         ));
     }
 
@@ -740,29 +765,9 @@ pub(crate) fn prepare_program(
     let mut prepared = PreparedBodyShapeTable::new();
     let bodies: BTreeMap<BodyId, &TypedBody> =
         program.bodies.iter().map(|body| (body.id, body)).collect();
-    let declared_signatures: BTreeMap<BodyId, SignatureId> = program
-        .body_of
-        .iter()
-        .filter_map(|(definition, body)| {
-            program
-                .definitions
-                .signature_for(*definition)
-                .map(|signature| (*body, signature.id))
-        })
-        .collect();
-    for (body_id, body) in bodies {
-        let adjusted = declared_signatures
-            .get(&body_id)
-            .copied()
-            .filter(|signature| *signature != body.signature)
-            .map(|signature| {
-                let mut adjusted = body.clone();
-                adjusted.signature = signature;
-                adjusted
-            });
-        let input = adjusted.as_ref().unwrap_or(body);
+    for body in bodies.into_values() {
         match prepare_body_shape_with_constants(
-            input,
+            body,
             &program.types,
             &program.definitions,
             Some(&program.constants),
@@ -791,7 +796,7 @@ pub(crate) fn prepare_program(
                 return Err(vec![Diagnostic::new(
                     code,
                     message,
-                    point_source(input, ProgramPoint::new(input.entry, 0))
+                    point_source(body, ProgramPoint::new(body.entry, 0))
                         .unwrap_or(Span::synthetic()),
                 )]);
             }
@@ -1299,12 +1304,16 @@ fn run_source_command(
     rest: &[String],
     std_root: Option<&Path>,
 ) -> CliOutcome {
+    let test_output = command == "run" && rest.first().is_some_and(|arg| arg == "--test-output");
+    let rest = if test_output { &rest[1..] } else { rest };
     let Some(path) = single_file_argument(rest) else {
         return CliOutcome::usage_error(format!(
             "subcommand '{command}' requires exactly one source file"
         ));
     };
-    let checked = match check_file(sources, Path::new(path), std_root) {
+    let compiled = compile_path(sources, Path::new(path), std_root, test_output)
+        .map_err(CompileFailure::into_diagnostics);
+    let checked = match compiled.and_then(|program| check_main(program, &AnalysisLimits::default())) {
         Ok(checked) => checked,
         Err(errors) => return rejected(errors),
     };
@@ -1426,7 +1435,7 @@ fn run_dump_command(
         );
     };
 
-    let compiled = match compile_path(sources, Path::new(path), std_root) {
+    let compiled = match compile_path(sources, Path::new(path), std_root, false) {
         Ok(compiled) => compiled,
         Err(failure) => {
             let notice = match mode {
@@ -1579,10 +1588,11 @@ fn compile_path(
     sources: &mut SourceMap,
     path: &Path,
     std_root: Option<&Path>,
+    test_output: bool,
 ) -> Result<CompiledProgram, CompileFailure> {
     let file = load_file(sources, path)
         .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?;
-    compile_loaded(sources, file, path, std_root)
+    compile_loaded(sources, file, path, std_root, test_output)
 }
 
 fn source_error_code(error: &crate::source::SourceError) -> DiagnosticCode {

@@ -1,0 +1,27 @@
+// Shared POSIX write path for the prelude and the public descriptor API.
+import io_error;
+
+export extern "C" fn some_fd_write(fd: i32, src: &[u8]) -> i64 model { model_unknown::<i64>() }
+export fn count(code: i64) -> Result<usize, IoError> {
+    if (code < 0) { return Result::Err(IoError::Os((-code) as i32)); }
+    Result::Ok(code as usize)
+}
+
+fn stdout_write(src: &[u8]) -> Result<usize, IoError> {
+    count(unsafe { some_fd_write(1, src) })
+}
+
+export fn stdout_write_all(src: &[u8]) -> Result<void, IoError> {
+    write_all_with(src, stdout_write)
+}
+
+export fn write_all_with(src: &[u8], write_some: fn(&[u8]) -> Result<usize, IoError>) -> Result<void, IoError> {
+    let @pos: usize = 0;
+    while (pos < len(src)) {
+        let n = write_some(&src[pos..])?;
+        if (n == 0) { return Result::Err(IoError::WriteZero); }
+        if (n > len(src) - pos) { abort(); }
+        pos += n;
+    }
+    Result::Ok(())
+}

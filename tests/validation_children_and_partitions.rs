@@ -6,14 +6,14 @@ use some_lang::analysis::shape::FieldStep;
 use some_lang::analysis::{
     AbstractState, AnalysisLimits, BaseState, MayFact, MustFact, PartitionKey,
 };
-use some_lang::driver::{build_runtime_program, check_main, compile_source, CheckedProgram};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CheckedProgram};
 use some_lang::runtime::{ExecutionLimits, Machine, RuntimeProgram};
 use some_lang::validation::{
     check_observation, observe, MismatchKind, ObservationConfig, RoleInterpretation,
 };
 
 fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile_source(name, text)
+    let program = compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
     check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
@@ -244,7 +244,7 @@ fn generator_frames_select_reachable_prepared_partitions() {
          }\n\
          fn main() -> void {\n\
              let @g = counter(2);\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
              drop g;\n\
          }\n",

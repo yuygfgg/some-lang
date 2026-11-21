@@ -8,7 +8,7 @@
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{AllocationId, BodyId, CellId};
 use some_lang::runtime::{
     AbortReasonKind, ExecutionLimits, ExecutionOutcome, Machine, ObservedValue, ResourceErrorKind,
@@ -16,7 +16,7 @@ use some_lang::runtime::{
 use some_lang::types::RefMode;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }

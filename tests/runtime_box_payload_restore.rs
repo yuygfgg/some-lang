@@ -8,13 +8,13 @@
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_source, execute_checked, CheckedProgram,
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CheckedProgram,
     CompiledProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 

@@ -99,7 +99,7 @@ fn unborrowed_scalar_fields_do_not_allocate_aggregate_storage() {
             let coords = (copy.y, p.x);
             coords.0 * coords.1
         }
-        fn main() -> void { print_i64(measure(3)); }
+        fn main() -> void { if (measure(3) != 12) { abort(); } }
     "#,
     )
     .unwrap();
@@ -120,7 +120,7 @@ fn unborrowed_scalar_fields_do_not_allocate_aggregate_storage() {
     success(build(dir.path(), &["main.lang", "-O2"]));
     assert_eq!(
         success(Command::new(dir.path().join("main")).output().unwrap()),
-        b"12"
+        b""
     );
 }
 

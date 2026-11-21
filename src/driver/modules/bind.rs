@@ -5,38 +5,46 @@ use super::{name_error, Candidates, Names, Namespace};
 use crate::diagnostic::Diagnostic;
 use crate::frontend::ast::*;
 use crate::ids::{FileId, Span};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn bind(
     items: &mut [Item],
     visible: &Names,
     exports: &BTreeMap<FileId, Names>,
     prefixes: &BTreeMap<FileId, String>,
-) -> Result<(), Vec<Diagnostic>> {
+    test_output: bool,
+    uses_interfaces: &mut bool,
+) -> Result<bool, Vec<Diagnostic>> {
     let mut binder = Binder {
+        test_output,
+        uses_interfaces,
+        needs_output: false,
         visible,
         exports,
         prefixes,
         locals: Vec::new(),
-        generics: &[],
+        generics: BTreeSet::new(),
         diagnostics: Vec::new(),
     };
     for item in items {
         binder.item(item);
     }
     if binder.diagnostics.is_empty() {
-        Ok(())
+        Ok(binder.needs_output)
     } else {
         Err(binder.diagnostics)
     }
 }
 
 struct Binder<'a> {
+    uses_interfaces: &'a mut bool,
+    test_output: bool,
+    needs_output: bool,
     visible: &'a Names,
     exports: &'a BTreeMap<FileId, Names>,
     prefixes: &'a BTreeMap<FileId, String>,
     locals: Vec<String>,
-    generics: &'a [GenericParam],
+    generics: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -94,13 +102,16 @@ impl<'a> Binder<'a> {
     }
 
     fn resolve<S: Segment>(
-        &self,
+        &mut self,
         segments: &[S],
         space: Namespace,
     ) -> Result<Option<(usize, String)>, Diagnostic> {
         let mut names = self.visible;
         for (index, segment) in segments.iter().enumerate() {
             let (name, span) = segment.name();
+            if name == "Frame" || crate::frontend::interfaces::frames::reserved(name) {
+                *self.uses_interfaces = true;
+            }
             let remaining = segments.len() - index;
             if remaining > 1 {
                 if let Some(modules) = names.get(Namespace::Module, name) {
@@ -133,18 +144,37 @@ impl<'a> Binder<'a> {
             if index == 0 && remaining == 1 {
                 if namespace == Namespace::Value
                     && self.locals.iter().rev().any(|local| local == name)
-                    || namespace == Namespace::Type
-                        && self.generics.iter().any(|generic| generic.name == name)
+                    || namespace == Namespace::Type && self.generics.contains(name)
                 {
                     return Ok(None);
                 }
             }
             if let Some(candidates) = names.get(namespace, name) {
                 let file = unique(name, span, candidates)?;
-                return Ok(Some((index, format!("{}::{name}", self.prefixes[&file]))));
+                return Ok(Some((index, super::qualified(&self.prefixes[&file], name))));
             }
             if index != 0 {
                 return Err(name_error(span, format!("module does not export `{name}`")));
+            }
+            if remaining == 1
+                && space == Namespace::Value
+                && (super::OUTPUT_NAMES.contains(&name)
+                    || self.test_output && name == "test_emit_i64")
+            {
+                let target = if self.test_output && name == "print" {
+                    "test_emit".into()
+                } else {
+                    self.needs_output = true;
+                    super::qualified(
+                        super::OUTPUT_MODULE,
+                        if self.test_output {
+                            "test_emit_i64"
+                        } else {
+                            name
+                        },
+                    )
+                };
+                return Ok(Some((index, target)));
             }
             // Ordinary unresolved names, including the prelude, pass to the
             // existing type and value resolvers with their source spelling.
@@ -153,17 +183,43 @@ impl<'a> Binder<'a> {
         Ok(None)
     }
 
-    fn item(&mut self, item: &'a mut Item) {
+    fn item(&mut self, item: &mut Item) {
         self.locals.clear();
+        *self.uses_interfaces |= matches!(&item.kind, ItemKind::Interface(_) | ItemKind::Impl(_) | ItemKind::InterfaceAlias(_))
+            || matches!(&item.kind, ItemKind::Fn(f) if f.selector.is_some())
+            || matches!(&item.kind, ItemKind::Gen(g) if g.selector.is_some());
+        let generics = match &mut item.kind {
+            ItemKind::Fn(f) | ItemKind::Destructor(f) => &mut f.generics,
+            ItemKind::Gen(g) => &mut g.generics,
+            ItemKind::Struct(s) => &mut s.generics,
+            ItemKind::Enum(e) => &mut e.generics,
+            ItemKind::Interface(i) => &mut i.function.generics,
+            ItemKind::Impl(i) => &mut i.function.generics,
+            ItemKind::InterfaceAlias(a) => &mut a.generics,
+            ItemKind::Invalid => return,
+        };
+        self.generics.clear();
+        fn names(param: &GenericParam, scope: &mut BTreeSet<String>) {
+            scope.insert(param.name.clone());
+            for arg in param.bounds.iter().flat_map(|term| &term.args) {
+                if let ConstraintArg::Hidden(hidden) = arg {
+                    names(hidden, scope);
+                }
+            }
+        }
+        for param in generics.iter() {
+            names(param, &mut self.generics);
+        }
+        for param in generics {
+            self.bounds(&mut param.bounds);
+        }
         match &mut item.kind {
             ItemKind::Struct(def) => {
-                self.generics = &def.generics;
                 for field in &mut def.fields {
                     self.ty(&mut field.ty);
                 }
             }
             ItemKind::Enum(def) => {
-                self.generics = &def.generics;
                 for variant in &mut def.variants {
                     if let VariantPayload::Tuple(types) = &mut variant.payload {
                         for ty in types {
@@ -173,14 +229,38 @@ impl<'a> Binder<'a> {
                 }
             }
             ItemKind::Fn(def) | ItemKind::Destructor(def) => {
-                self.generics = &def.generics;
                 self.callable(&mut def.params, &mut def.result, &mut def.body);
             }
             ItemKind::Gen(def) => {
-                self.generics = &def.generics;
                 self.callable(&mut def.params, &mut def.yielded, &mut def.body);
             }
+            ItemKind::Interface(def) => {
+                let f = &mut def.function;
+                self.callable(&mut f.params, &mut f.result, &mut f.body);
+            }
+            ItemKind::InterfaceAlias(def) => self.bounds(&mut def.terms),
+            ItemKind::Impl(def) => {
+                self.path(&mut def.interface.segments, Namespace::Interface);
+                for arg in &mut def.arguments {
+                    self.ty(arg);
+                }
+                let f = &mut def.function;
+                self.callable(&mut f.params, &mut f.result, &mut f.body);
+            }
             ItemKind::Invalid => {}
+        }
+    }
+
+    fn bounds(&mut self, terms: &mut [ConstraintTerm]) {
+        *self.uses_interfaces |= !terms.is_empty();
+        for term in terms {
+            self.path(&mut term.path.segments, Namespace::Interface);
+            for arg in &mut term.args {
+                match arg {
+                    ConstraintArg::Type(ty) => self.ty(ty),
+                    ConstraintArg::Hidden(g) => self.bounds(&mut g.bounds),
+                }
+            }
         }
     }
 
@@ -195,13 +275,30 @@ impl<'a> Binder<'a> {
 
     fn ty(&mut self, ty: &mut Type) {
         match &mut ty.kind {
-            TypeKind::Path(path) => {
+            TypeKind::Path(_) | TypeKind::Dyn(_) => {
+                *self.uses_interfaces |= matches!(&ty.kind, TypeKind::Dyn(_));
+                let (space, path) = match &mut ty.kind {
+                    TypeKind::Path(path) => (Namespace::Type, path),
+                    TypeKind::Dyn(path) => (Namespace::Interface, path),
+                    _ => unreachable!(),
+                };
                 for segment in &mut path.segments {
+                    if segment.name == "Frame" {
+                        for arg in &mut segment.args {
+                            if let TypeKind::Path(producer) = &mut arg.kind {
+                                for part in &mut producer.segments {
+                                    for ty in &mut part.args { self.ty(ty); }
+                                }
+                                self.path(&mut producer.segments, Namespace::Value);
+                            }
+                        }
+                        continue;
+                    }
                     for arg in &mut segment.args {
                         self.ty(arg);
                     }
                 }
-                self.path(&mut path.segments, Namespace::Type);
+                self.path(&mut path.segments, space);
             }
             TypeKind::Tuple(types) => {
                 for ty in types {
@@ -219,7 +316,7 @@ impl<'a> Binder<'a> {
             | TypeKind::Reference {
                 target: element, ..
             } => self.ty(element),
-            TypeKind::Primitive(_) | TypeKind::Invalid => {}
+            TypeKind::GeneratorFrame { .. } | TypeKind::Primitive(_) | TypeKind::Invalid => {}
         }
     }
 
@@ -373,7 +470,18 @@ impl<'a> Binder<'a> {
                 self.expr(&mut expr.lhs);
                 self.expr(&mut expr.rhs);
             }
-            ExprKind::Field(expr) => self.expr(&mut expr.base),
+            ExprKind::Field(expr) => {
+                self.expr(&mut expr.base);
+                if let FieldName::Named { name, span } = &expr.field {
+                    match self.visible_selectors(name, *span, &expr.qualifier) {
+                        Ok(candidates) => {
+                            *self.uses_interfaces |= !candidates.is_empty() || !expr.qualifier.is_empty();
+                            expr.candidates = Some(candidates);
+                        }
+                        Err(error) => self.diagnostics.push(error),
+                    }
+                }
+            }
             ExprKind::Index(expr) => {
                 self.expr(&mut expr.base);
                 self.expr(&mut expr.index);
@@ -394,6 +502,34 @@ impl<'a> Binder<'a> {
             | ExprKind::String(_)
             | ExprKind::Bool(_)
             | ExprKind::Invalid => {}
+        }
+    }
+
+    fn visible_selectors(
+        &self,
+        name: &str,
+        span: Span,
+        qualifier: &[PathExprSegment],
+    ) -> Result<Vec<String>, Diagnostic> {
+        let mut names = self.visible;
+        for part in qualifier {
+            let modules = names.get(Namespace::Module, &part.name).ok_or_else(|| {
+                name_error(
+                    part.name_span,
+                    format!("unknown module alias `{}`", part.name),
+                )
+            })?;
+            names = &self.exports[&unique(&part.name, part.name_span, modules)?];
+        }
+        if let Some(functions) = names.selectors.get(name) {
+            Ok(functions.iter().cloned().collect())
+        } else if qualifier.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(name_error(
+                span,
+                format!("module does not export selector `{name}`"),
+            ))
         }
     }
 }

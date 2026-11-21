@@ -27,7 +27,7 @@ compiler. The command-line tool is `target/release/some-lang`. Its commands are
 
 ```sh
 some-lang check <file>
-some-lang run <file>
+some-lang run [--test-output] <file>
 some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang dump mir|schema|analysis <file>
 ```
@@ -55,7 +55,8 @@ fn main() -> void {
 Save it as `hello.lang`, then run it:
 
 ```sh
-some-lang run hello.lang
+some-lang build hello.lang -o hello
+./hello
 ```
 
 Output:
@@ -68,6 +69,13 @@ hello
 The `\n` is part of the string. Use `print_i64` to print a signed 64-bit integer.
 String literals have type `&[u8]`; text in this language is bytes, not a
 heap-allocated UTF-8 string object.
+
+`run` uses the diagnostic MIR interpreter. It checks runtime ownership
+and stops at an external C call, including a file or standard-stream operation.
+Use `run --test-output fixture.lang` to collect test observations. In that
+mode, `test_emit(bytes)` appends bytes to the interpreter output buffer and
+`test_emit_i64(n)` appends a signed integer. Existing fixtures can use
+`print` and `print_i64` as aliases. The flag does not simulate files.
 
 ### Build a native executable
 
@@ -104,7 +112,7 @@ export fn answer() -> i64 { twice(21) }
 ```
 
 In `main.lang`, give the module an alias to call the function by a qualified name.
-Run the program with `some-lang run main.lang`.
+Build it with `some-lang build main.lang -o example`, then run `./example`.
 
 ```text
 import ./math as math;
@@ -372,7 +380,7 @@ This program prints `1 2`. Moving `first` transfers responsibility for
 destruction to `owner`. The explicit `drop owner;` runs the destructor and
 ends its borrow of `count`. The closing brace destroys `second` before the
 second read of `count`. Run the two-module example with
-`cargo run -- run examples/destructors/main.lang`.
+`cargo run -- build examples/destructors/main.lang -o guards`, followed by `./guards`.
 
 A destructor receives one exclusive reference to the complete value and
 returns `void`. It can read and update fields. The receiver must stay in
@@ -514,6 +522,11 @@ arguments can be inferred from the arguments and expected result, or written
 explicitly with `::<...>`. Expressions do not treat `f<T>(x)` as a generic call;
 use the `::<>` form when you need to be explicit. Direct and mutual recursion
 between functions are supported.
+
+Use a bound such as `T: fmt::Format` when a generic function needs an
+interface operation. Section 15 shows how to implement the operation for
+a new type and how to call it through a borrowed interface.
+[Interfaces and receiver calls](#15-interfaces-and-receiver-calls)
 
 If a function never returns, its result type can be `never`. `abort()` has that
 type. Callable types follow variance: parameters are contravariant and results
@@ -821,7 +834,7 @@ gen counter(n: i64) -> i64 {
 ```
 
 Calling `counter(2)` does not run the body. It creates a generator frame. Calling
-`resume(&mut frame)` starts or continues the body until it reaches a `yield` or
+`next(&mut frame)` starts or continues the body until it reaches a `yield` or
 finishes. A yield produces `Option::Some(value)`. Completion produces
 `Option::None`. Resuming an already completed frame returns `None` again without
 repeating cleanup or creating a new borrow.
@@ -834,7 +847,7 @@ element does not advance a sibling. Pushing a sibling is fine while it does not
 relocate a suspended frame that borrows its own storage, but growing an array
 that would relocate such a frame is rejected.
 
-You can drive a generator directly with `resume`, or let a `for` loop do it:
+Use `g.next()` or borrow the frame in a `for` loop.
 
 ```text
 gen counter(n: i64) -> i64 {
@@ -851,12 +864,12 @@ fn main() -> void {
         print_i64(value);
         print(" ");
     }
-    match (resume(&mut g)) {
+    match (g.next()) {
         Option::Some(v) => { print_i64(v); },
         Option::None => { print_i64(-1); },
     }
     print(" ");
-    match (resume(&mut g)) {
+    match (next(&mut g)) {
         Option::Some(v) => { print_i64(v); },
         Option::None => { print_i64(-1); },
     }
@@ -870,11 +883,46 @@ Output:
 0 1 -1 -1
 ```
 
-The `for` loop consumes the two yielded values. The first explicit `resume`
-observes completion and prints `-1`; the second also prints `-1`. A yielded item
-is a live borrow of the frame. Use it or drop it before the next resume. If you
-detach a yielded item, it keeps the frame borrowed until it ends, and dropping
-the frame while that item is still live is rejected.
+The loop consumes both integers. Both subsequent calls to `next` return
+`None`. If a generator lends a reference into its frame, end the loan before
+the next call or before dropping the frame.
+
+### Iterators and adapters
+
+The prelude declares `Frame<G>`, `next`, and `Iterator<Item>`. Use
+`Frame<counter>` to name the type returned by `counter`. For a generic
+generator such as `once<T>`, write `Frame<once<i64>>`. Two generator
+declarations have distinct frame types even when both yield `i64`.
+Use `I: Iterator<Item = _>` to accept any iterator and infer its item type.
+Use `&mut dyn Iterator<i64>` to borrow an iterator selected at run time.
+
+A struct can supply its own cursor state. Implement the prelude operation
+once to enable direct calls, receiver calls, and borrowed iteration.
+
+```text
+import /iter;
+
+struct Countdown { remaining: i64; }
+
+impl next<i64>(it: &mut Countdown) {
+    let n = (*it).remaining;
+    if (n <= 0) { return Option::None; }
+    (*it).remaining -= 1;
+    Option::Some(n)
+}
+
+fn main() -> void {
+    let seq = Countdown { remaining: 4 };
+    let total = (move seq).map(|n| n * 2).take(2).fold(0, |acc, n| acc + n);
+    if (total != 14) { abort(); }
+}
+```
+
+`map` and `take` each construct a frame that owns its source. The first
+call to `next` starts work. `take(0)` leaves its source unadvanced.
+`fold` consumes items and returns the final accumulator. To keep using a
+named cursor after a loop, write `for (item in &mut cursor)`. A `break`
+leaves the cursor just past the last item it returned.
 
 ### A generator that lends from its own storage
 
@@ -899,13 +947,13 @@ gen counter(start: i64, count: usize) -> &mut i64 {
 fn make_input(count: usize) -> Array<i64> {
     let @values = array::<i64>();
     let @source = boxed(counter(1, count));
-    match (resume(&mut *source)) {
+    match (next(&mut *source)) {
         Option::Some(item) => { push(&mut values, *item); },
         Option::None => { return move values; },
     }
     let @relocated = move source;
     while (true) {
-        match (resume(&mut *relocated)) {
+        match (next(&mut *relocated)) {
             Option::Some(item) => { push(&mut values, *item); },
             Option::None => { break; },
         }
@@ -1000,6 +1048,13 @@ exclusively. Index or slice a sequence view directly, as in `view[i]` or
 a pattern binding, a record or tuple field, or a function return, so `pair.0[1]`,
 `s.r[0]`, and an indexed result from `split_at` work. Field access still needs an
 explicit dereference, as in `(*view).field`.
+
+To pass a short list of values to a function that takes `&[T]`, use
+`&[first, second]`. The compiler evaluates each element once, in order,
+and borrows an inline array. A direct argument such as `print(&[65, 66])`
+keeps its array until the call returns. A function cannot return a live
+reference into that temporary. To keep a slice longer, give its storage a
+name, for example `let bytes: [u8; 2] = [65, 66]; let view = &bytes[..];`.
 
 `split_at` consumes an exclusive slice and returns an ordered prefix and suffix.
 `recombine_slices` attempts to join two adjacent views that come from the same
@@ -1751,12 +1806,381 @@ before the active invocation returns, retain the callback or its context after
 the C call, or unwind through the adapter with an exception or nonlocal jump.
 The model and the C shim must describe the same callback count and ordering.
 
-## 15. Current limits
+## 15. Interfaces and receiver calls
+
+### Require an operation with `T: Format`
+
+Suppose a function prints a distance in metres. The caller owns the distance.
+The function needs to borrow it and call its formatting operation. The
+standard library supplies two names for this purpose.
+
+```text
+export interface<T> fn format(value: &T, out: &mut Formatter) -> void;
+export interface Format = format;
+```
+
+The first declaration gives the operation its name and signature. An
+implementation supplies the body for a particular receiver type `T`.
+The second declaration names a constraint. A type satisfies `Format` when
+it has a matching implementation of `format`. Write `Format` in a bound,
+call `format(value, out)` in an expression, and write `impl format` when
+you supply the body. A single-operation bound can also use the operation
+name directly.
+
+Save this program as `main.lang`. With `import /fmt as fmt;`, the exported
+names have the prefix `fmt::`. From the repository root, run
+`target/release/some-lang --std-root std build main.lang -o distances`, then `./distances`.
+
+```text
+import /fmt as fmt;
+
+struct Distance { metres: i64; }
+
+impl fmt::format(distance: &Distance, out: &mut fmt::Formatter) -> void {
+    fmt::format(&(*distance).metres, out);
+    fmt::write_bytes(out, " m");
+}
+
+fn print_one<T: fmt::Format>(value: &T) -> void {
+    fmt::println("{}", &[value]);
+}
+
+fn main() -> void {
+    let walk = Distance { metres: 12 };
+    let ready = true;
+    print_one(&walk);
+    fmt::println("walk={} ready={}", &[&walk, &ready]);
+}
+```
+
+```text
+12 m
+walk=12 m ready=true
+```
+
+In `print_one(&walk)` the compiler infers `T = Distance` from the argument.
+It checks the bound and selects the `Distance` implementation. Inside that
+implementation the receiver of the next `fmt::format` call is `&i64`, so
+the compiler selects the integer implementation. If you remove the
+`Distance` implementation, `print_one(&walk)` fails at compile time.
+A similarly named ordinary function does not satisfy the bound.
+
+The type `T` is still available in the generic function. For example, a
+signature `fn show_and_return<T: fmt::Format>(x: T) -> T` can borrow
+`&x` to print it and then return `move x` with its original type.
+The bound gives the body a callable operation. The usual rules for moving
+and borrowing the particular value still apply.
+
+### Mix receiver types with `&dyn Format`
+
+In the second call, `println` accepts `args: &[&dyn fmt::Format]`. Read
+the type from the inside out. Each `&dyn fmt::Format` borrows one value
+whose concrete type may differ from its neighbour's. The outer slice
+contains those references. Here is the same call with the intermediate
+array written out. Replace the `fmt::println` line in `main` with these lines.
+
+```text
+let args: [&dyn fmt::Format; 2] = [&walk, &ready];
+fmt::println("walk={} ready={}", &args[..]);
+```
+
+The expected element type tells the compiler to convert each concrete
+borrow to an interface view. At each conversion the compiler checks the
+bound for the concrete type. The view keeps a reference to the original
+value and enough information to select its implementation. Inside
+`println`, the library calls `format(args[i], out)` for each placeholder.
+At run time, element zero selects the `Distance` body and element one
+selects the Boolean body. Formatting reads the original `walk` and
+`ready` through their shared borrows.
+
+Use a generic parameter when the signature needs to name the receiver
+type again. Two arguments of type `&T` in one call have the same `T`.
+Use a dynamic view when a branch, a returned reference, or an element
+can select among several receiver types. A function can also accept a
+bounded type and return a view of its argument.
+
+```text
+fn as_format<T: fmt::Format>(x: &T) -> &dyn fmt::Format { x }
+```
+
+The returned view keeps the borrow of `x`. To see where the borrow ends,
+replace the body of the distance program's `main` with these lines and
+include the `as_format` function above.
+
+```text
+let @walk = Distance { metres: 12 };
+{
+    let view = as_format(&walk);
+    fmt::println("{}", &[view]);
+}
+walk.metres = 20;
+print_one(&walk);
+```
+
+This prints `12 m` and then `20 m`. Move the assignment just before
+`fmt::println` and the compiler rejects the write. The later call still
+reads `walk` through `view`. A collection that stores the view keeps the
+same borrow.
+
+### Implement an operation for a family of types
+
+Put the implementation's own type parameters immediately after `impl`.
+The following declarations extend the distance program. Each field can
+use the formatting operation because the implementation requires
+`T: fmt::Format`.
+
+```text
+struct Pair<T> { first: T; second: T; }
+
+impl<T: fmt::Format> fmt::format(pair: &Pair<T>, out: &mut fmt::Formatter) {
+    fmt::format(&(*pair).first, out);
+    fmt::write_bytes(out, " / ");
+    fmt::format(&(*pair).second, out);
+}
+```
+
+Add the following lines inside `main` to print `12 m / 20 m`.
+
+```text
+let route = Pair { first: walk, second: Distance { metres: 20 } };
+print_one(&route);
+```
+
+For this call the compiler matches `Pair<Distance>` against `Pair<T>` and
+checks `Distance: fmt::Format`. The implementation inherits the
+operation's result type when it omits `-> void`. Parameter types and any
+written result type must agree with the operation after substitution.
+
+The compiler collects implementations from every module the entry file
+imports, directly or indirectly. Use `export` on an operation or alias
+that callers in other modules need to name. Put a plain `impl` in a loaded
+module, as the distance program does for the imported `fmt::format`.
+A call needs one applicable implementation. Adding a second implementation
+for `Pair<Distance>` makes `print_one(&route)` ambiguous because both
+implementations apply. Import order gives neither one priority.
+
+### Define an operation with a receiver-dependent result
+
+A reader can supply its own item type. The arrow in `<C -> Item>` states
+a **functional dependency**. Once the receiver type `C` is known, all
+implementations for that `C` must agree on `Item`. The program below lets
+a generic function return that item and lets another function call readers
+whose item type is fixed to `i64`.
+
+```text
+struct Count { value: i64; }
+
+interface<C -> Item> fn read(c: &C) -> Item = .read;
+interface Reader<A> = read<A>;
+
+impl read<i64>(c: &Count) { (*c).value }
+
+fn read_one<C: Reader<Item = _>>(c: &C) -> Item { c.read() }
+fn read_integer(c: &dyn Reader<i64>) -> i64 { read(c) }
+
+fn main() -> void {
+    let c = Count { value: 7 };
+    print_i64(read_one(&c));
+    print(" ");
+    print_i64(read_integer(&c));
+    print("\n");
+}
+```
+
+This prints `7 7`. In `impl read<i64>(c: &Count)`, the parameter supplies
+the receiver type `Count`, and the written type argument supplies `Item`.
+A second `impl read<bool>(c: &Count)` would contradict the dependency.
+An interface can have several inputs. With `<F, In -> Out>`, the pair
+`(F, In)` determines `Out`.
+
+In `Reader<Item = _>`, the underscore asks the compiler to obtain the
+output from the implementation. `Item` is the name that `read_one` gives
+that type in its own declaration. The caller can write `read_one::<Count>(&c)`.
+A generic generator can use the same bound and `yield c.read()`.
+A struct can use the name in its fields, as in
+`struct Cached<C: Reader<Item = _>> { source: C; value: Item; }`.
+The `value` field of `Cached<Count>` has type `i64`.
+
+In `&dyn Reader<i64>`, the caller may choose the receiver at run time, and
+every such call returns `i64`. Supply all interface arguments other than the
+receiver when you write a dynamic view. Each operation in the view must
+take `&T` or `&mut T` as its first parameter, where `T` is the erased
+receiver type. Other parameters and the result must have types the caller
+can name independently of `T`. For example, an operation
+`interface<T> fn duplicate(x: &T) -> T;` can be a generic bound. Writing
+`&dyn duplicate` fails because the caller cannot determine the result type.
+Expose a result that callers need as an interface argument, as `Reader<i64>`
+does here.
+
+### Combine operations and borrow a mutable receiver
+
+A constraint alias can collect several operations. In this program,
+`Counter` includes both a read and a write. A function that calls both
+operations takes an exclusive view. Its caller lends the original counter
+for the call and then reads the updated value.
+
+```text
+interface<T> fn get(n: &T) -> i64;
+interface<T> fn add(n: &mut T, delta: i64) -> void;
+interface Counter = get + add;
+
+impl get(n: &i64) { *n }
+impl add(n: &mut i64, delta: i64) { *n += delta; }
+
+fn advance(n: &mut dyn Counter) -> i64 {
+    add(n, 2);
+    get(n)
+}
+
+fn main() -> void {
+    let @n: i64 = 5;
+    print_i64(advance(&mut n));
+    print(" ");
+    print_i64(n);
+    print("\n");
+}
+```
+
+This prints `7 7`. The exclusive view permits both calls. A shared
+`&dyn get` permits reads. The compiler rejects `&dyn Counter` because
+`add` requires exclusive access. If an operation returns a reference into
+the receiver, the result continues to borrow that storage. For example,
+if a call returns `&mut i64` to a counter field, finish using that
+reference before borrowing the whole counter again.
+
+For an API that only reads, the choice of constraint changes which
+callers can use it.
+
+| Constraint alias | Which receivers qualify |
+| --- | --- |
+| `interface Counter = get + add;` | The type implements both operations. |
+| `interface ReadOnly = Counter - add;` | The type implements `get`. A type that also implements `add` still qualifies. |
+| `interface Fixed = get + !add;` | The type implements `get` and has no applicable `add` implementation. |
+
+A shared view can expose fewer operations. Add these declarations beside
+the counter example. A call to `just_get` preserves the original borrow
+and gives the caller access to `get` alone.
+
+```text
+interface<T> fn is_zero(n: &T) -> bool;
+impl is_zero(n: &i64) { *n == 0 }
+interface Inspect = get + is_zero;
+fn just_get(n: &dyn Inspect) -> &dyn get { n }
+```
+
+Recovering `is_zero` from the result fails. Its absence from the view
+leaves its presence on the underlying type unknown. For the same reason,
+converting `&dyn ReadOnly` to `&dyn Fixed` fails. Ambiguity in the lookup
+of `add` also fails an absence check.
+
+The current compiler rejects a direct return of an `&mut dyn Counter`
+parameter as `&dyn ReadOnly`. To read a counter after a mutation, finish
+the exclusive call and borrow the original counter again. For example,
+after `advance(&mut n)` returns, write `let view: &dyn get = &n;`.
+
+An `unsafe interface` can assign an obligation to implementers. Document
+that obligation with the declaration and use `unsafe impl` for each
+implementation. Calling its operation needs only the permissions in the
+function signature.
+
+### Use receiver calls and pass operations as callbacks
+
+The `= .read` in the reader declaration makes `read` available as a
+receiver selector. In `read_one`, the parameter `c` already has type
+`&C`, so `c.read()` calls `read(c)`. In `main`, `c` owns a `Count`,
+so `c.read()` calls `read(&c)`. The declaration supplies the selector.
+An ordinary function can also name its receiver explicitly. For example,
+`fn add(delta: i64, n: &mut i64) -> void = n.add { *n += delta; }`
+makes `count.add(3)` call `add(3, &mut count)` on a mutable `count`.
+Arguments run in the parameter order of that ordinary call.
+
+Only functions in scope participate. After `import math as m;`, write
+`count.m::add(3)` for an exported selector. The receiver type selects a
+candidate. Other arguments and the expected result do not break a tie.
+An unqualified call to a callable struct field keeps its usual meaning.
+Reading `value.field` without parentheses accesses the field.
+
+Use the operation's function name to pass it as a callback. For the reader
+above, the expected function type selects how the callback handles its receiver.
+These statements can go inside the reader program's `main`. They print `7 7`.
+
+```text
+let concrete: fn(&Count) -> i64 = read;
+let dynamic: fn(&dyn Reader<i64>) -> i64 = read;
+print_i64(concrete(&c));
+print(" ");
+print_i64(dynamic(&c));
+```
+
+### Formatting rules
+
+`fmt::println` writes to standard output. Each `{}` consumes the next
+argument. Use `{{` and `}}` to print braces. Unmatched braces and an incorrect
+argument count abort the call. Pass `&[]` for a line with no arguments.
+
+All integer types, including `usize`, print in decimal. A Boolean prints
+`true` or `false`, a `void` value prints `()`, and a byte slice writes
+its bytes directly.
+
+For a finite `f32` or `f64`, the formatter uses the fewest significant
+decimal digits that round back to the input at its original precision.
+For example, `0.1` at either precision prints as `0.1`. Decimal exponents
+from -5 through 15 use fixed notation. Outside that range the formatter
+uses a lowercase `e`, as in `1e-6` and `1e16`. An integral value in
+fixed notation keeps `.0`. Special values print as `0.0`, `-0.0`, `inf`,
+`-inf`, or `NaN`.
+
+The example in the repository implements `fmt::format` for a two-dimensional
+point. Build it with `target/release/some-lang --std-root std build examples/println.lang -o points`
+and run `./points` from the repository root. [Example](../examples/println.lang) and
+[formatting library](../std/fmt.lang).
+
+### Synchronous files and standard streams
+
+Import `/io` and build with `--std-root std`. Use `stdin()`, `stdout()`,
+or `stderr()` to select a standard stream. Use `open_read(path)` to open an
+existing file, `create(path)` to create or truncate one, and `append(path)`
+to append to an existing or new file. Each returns `Result<File, IoError>`.
+Paths are byte slices. An embedded zero byte is an error.
+
+```text
+import /io as io;
+import /fmt as fmt;
+
+fn report(path: &[u8], n: i64) -> Result<void, io::IoError> {
+    let file = io::create(path)?;
+    {
+        let @out = fmt::formatter(io::descriptor(&file));
+        fmt::write_fmt(&mut out, "count={}\n", &[&n])?;
+    }
+    io::close(move file)
+}
+```
+
+`descriptor(&file)` borrows the file. Copies of the descriptor keep that
+borrow alive. End the borrow before closing the file. Scope exit closes
+an owned file. Use explicit `close` when the caller must handle a close error.
+A `private` struct field is accessible only in its declaring module.
+
+`read(fd, dst)` and `write(fd, src)` return `Result<usize, IoError>`.
+A read changes only the first returned-count bytes. A zero count on a
+nonempty read means EOF. A write can accept fewer bytes than requested.
+`write_all` continues at the first unwritten byte and reports `WriteZero`
+if a write makes no progress. `IoError::Os(code)` carries a positive POSIX
+error number. A failed write can leave a prefix in the destination.
+
+`fmt::println` writes to stdout and `fmt::eprintln` writes to stderr.
+Both return `Result<void, io::IoError>`. Within a custom formatter, send
+each byte to the supplied `out`. The formatter remembers its first write
+error and skips later writes. `write_fmt` returns that error to the caller.
+The prelude shortcuts `print` and `print_i64` abort on a write error.
+
+## 16. Current limits
 
 The language does not yet support:
 
-- Methods, receiver-call syntax, traits, interfaces, operator overloading,
-  macros, default arguments, or variadic functions.
+- Automatic interface derivation, operator overloading, macros, default
+  arguments, or variadic functions.
 - Struct-like enum variants. Enum payloads use tuple-style syntax.
 - A `String` construction or manipulation API. Use byte slices for text.
 - General iterator adapters. The available collections are `Array<T>`,

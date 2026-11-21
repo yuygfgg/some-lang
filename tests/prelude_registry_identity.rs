@@ -8,7 +8,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use some_lang::driver::{build_runtime_program, compile_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{BodyId, CallSiteId, TypeId};
 use some_lang::mir::{BodyKind, CallTarget};
 use some_lang::runtime::{
@@ -24,7 +24,7 @@ use support::prelude::{
 };
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }
@@ -54,7 +54,7 @@ fn interface_declarations_are_private_to_the_compiler() {
 
 #[test]
 fn an_empty_runtime_registry_has_no_ordinal_fallback() {
-    let print = |program: &CompiledProgram| intrinsic_id(&program.definitions, "print");
+    let print = |program: &CompiledProgram| intrinsic_id(&program.definitions, "test_emit");
 
     let first = empty_program();
     let second = empty_program();
@@ -72,7 +72,7 @@ fn an_empty_runtime_registry_has_no_ordinal_fallback() {
 #[test]
 fn missing_intrinsic_definitions_are_not_classified_by_allocation_order() {
     let mut types = TypeInterner::new();
-    let mut prelude = Prelude::new(&mut types);
+    let mut prelude = Prelude::for_mir_tests(&mut types);
     let removed = ["push", "remove", "clear", "unbox"]
         .iter()
         .map(|name| {
@@ -103,19 +103,19 @@ fn missing_intrinsic_definitions_are_not_classified_by_allocation_order() {
 #[test]
 fn name_to_id_helpers_build_the_explicit_registry() {
     let program = empty_program();
-    let print = intrinsic_id(&program.definitions, "print");
-    let print_i64 = intrinsic_id(&program.definitions, "print_i64");
+    let print = intrinsic_id(&program.definitions, "test_emit");
+    let print_i64 = intrinsic_id(&program.definitions, "abort");
 
-    let registry = intrinsic_registry(&program.definitions, &["print", "print_i64"]);
+    let registry = intrinsic_registry(&program.definitions, &["test_emit", "abort"]);
     assert_eq!(registry.len(), 2);
-    assert_eq!(registry.get(&print), Some(&IntrinsicKind::Print));
-    assert_eq!(registry.get(&print_i64), Some(&IntrinsicKind::PrintI64));
+    assert_eq!(registry.get(&print), Some(&IntrinsicKind::TestEmit));
+    assert_eq!(registry.get(&print_i64), Some(&IntrinsicKind::Abort));
 
     let runtime = build_runtime_program(&program);
-    assert_eq!(runtime.intrinsic_kind(print), Some(IntrinsicKind::Print));
+    assert_eq!(runtime.intrinsic_kind(print), Some(IntrinsicKind::TestEmit));
     assert_eq!(
         runtime.intrinsic_kind(print_i64),
-        Some(IntrinsicKind::PrintI64)
+        Some(IntrinsicKind::Abort)
     );
 }
 

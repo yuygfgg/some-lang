@@ -6,11 +6,11 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -31,7 +31,7 @@ fn runs(name: &str, source: &str, expected: &[u8]) {
 }
 
 fn diagnostics(name: &str, source: &str) -> Vec<Diagnostic> {
-    match compile_source(name, source) {
+    match compile_mir_test_source(name, source) {
         Err(diagnostics) => diagnostics,
         Ok(program) => match check_main(program, &AnalysisLimits::default()) {
             Ok(_) => panic!("expected `{name}` to be rejected"),

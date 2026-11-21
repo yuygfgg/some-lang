@@ -48,6 +48,7 @@ impl Module {
     unsafe fn link_runtime(&self, adapters: Option<&[u8]>) -> Result<(), String> {
         let runtime: &[(&CStr, &[u8])] = &[
             (c"rt", include_bytes!(concat!(env!("OUT_DIR"), "/rt.bc"))),
+            (c"io", include_bytes!(concat!(env!("OUT_DIR"), "/io.bc"))),
             (
                 c"calls",
                 include_bytes!(concat!(env!("OUT_DIR"), "/calls.bc")),

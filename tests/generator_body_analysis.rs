@@ -21,7 +21,7 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, execute_checked, AnalysisReport, CheckedProgram,
+    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
     CompiledProgram,
 };
 use some_lang::ids::{BodyId, SignatureId};
@@ -30,7 +30,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::definitions::Definitions;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -148,9 +148,9 @@ fn counter_main() -> String {
         "{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(2);\n\
-             let a0 = resume(&mut g);\n\
-             let a1 = resume(&mut g);\n\
-             let a2 = resume(&mut g);\n\
+             let a0 = next(&mut g);\n\
+             let a1 = next(&mut g);\n\
+             let a2 = next(&mut g);\n\
              drop a0;\n\
              drop a1;\n\
              drop a2;\n\
@@ -239,7 +239,7 @@ fn moving_a_suspended_inline_frame_is_rejected() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         let @h = move g;\n\
         drop h;\n\
         drop a;\n\
@@ -256,9 +256,9 @@ fn resuming_after_the_yielded_item_is_dropped_is_accepted() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
-        let b = resume(&mut g);\n\
+        let b = next(&mut g);\n\
         drop b;\n\
         drop g;\n\
     }\n";
@@ -313,7 +313,7 @@ fn use_after_move_inside_a_generator_body_is_rejected() {
     }\n\
     fn main() -> void {\n\
         let @g = bad(1);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
         drop g;\n\
     }\n";
@@ -331,7 +331,7 @@ fn contradictory_borrows_inside_a_generator_body_are_rejected() {
     }\n\
     fn main() -> void {\n\
         let @g = bad(1);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
         drop g;\n\
     }\n";
@@ -345,9 +345,9 @@ fn yielded_reference_dependencies_target_the_caller_frame() {
         &format!(
             "{SCRATCH}fn main() -> void {{\n\
              let @g = scratch_mut();\n\
-             let a = resume(&mut g);\n\
+             let a = next(&mut g);\n\
              drop a;\n\
-             let b = resume(&mut g);\n\
+             let b = next(&mut g);\n\
              drop b;\n\
              drop g;\n\
          }}\n"
@@ -417,9 +417,9 @@ fn scratch_self_borrow_blocks_movement_but_completion_allows_it() {
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
-        let b = resume(&mut g);\n\
+        let b = next(&mut g);\n\
         match (move b) {\n\
             Option::Some(v) => { drop v; },\n\
             Option::None => { let @h = move g; drop h; },\n\
@@ -440,11 +440,11 @@ fn small_cells_and_pair_bodies_are_accepted() {
     fn main() -> void {\n\
         let @values: [i64; 2] = [1, 2];\n\
         let @g = each_mut(&mut values);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
         drop a;\n\
-        let b = resume(&mut g);\n\
+        let b = next(&mut g);\n\
         drop b;\n\
-        let done = resume(&mut g);\n\
+        let done = next(&mut g);\n\
         drop done;\n\
         drop g;\n\
     }\n";
@@ -457,9 +457,9 @@ fn small_cells_and_pair_bodies_are_accepted() {
         let @a: i64 = 1;\n\
         let @b: i64 = 2;\n\
         let @g = pair(&mut a, &mut b);\n\
-        let item = resume(&mut g);\n\
+        let item = next(&mut g);\n\
         drop item;\n\
-        let done = resume(&mut g);\n\
+        let done = next(&mut g);\n\
         drop done;\n\
         drop g;\n\
     }\n";
@@ -534,10 +534,10 @@ fn counter_body_still_runs() {
         "{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
-             let a0 = resume(&mut g);\n\
-             let a1 = resume(&mut g);\n\
-             let a2 = resume(&mut g);\n\
-             let a3 = resume(&mut g);\n\
+             let a0 = next(&mut g);\n\
+             let a1 = next(&mut g);\n\
+             let a2 = next(&mut g);\n\
+             let a3 = next(&mut g);\n\
              match (move a3) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
              drop a0;\n\
              drop a1;\n\

@@ -1,0 +1,2 @@
+// Test observations go to the MIR machine output buffer.
+fn test_emit(text: &[u8]) -> void;

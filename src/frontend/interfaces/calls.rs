@@ -1,0 +1,300 @@
+use super::expressions::unbound;
+use super::*;
+
+impl Elaborator {
+    pub(super) fn call(
+        &mut self,
+        expr: &mut Expr,
+        s: &mut Scope,
+        expected: Option<&Type>,
+    ) -> Outcome<Option<Type>> {
+        let ExprKind::Call(c) = &mut expr.kind else {
+            unreachable!()
+        };
+        let (base, explicit) = match &mut c.callee.kind {
+            ExprKind::Generic(g) => {
+                self.record_type_arguments(&g.args, s)?;
+                let args = g
+                    .args
+                    .iter()
+                    .map(|t| substitute(t, &s.substitutions))
+                    .collect::<Vec<_>>();
+                (&mut *g.base, args)
+            }
+            _ => (&mut *c.callee, vec![]),
+        };
+        let mut receiver = None;
+        let mut field_type = None;
+        if let ExprKind::Field(f) = &mut base.kind {
+            let actual = self.expr(&mut f.base, s, None)?;
+            if let Some(actual) = actual {
+                field_type = self.field_type(&actual, &f.field, s);
+                let callable = field_type
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.kind, TypeKind::Function { .. }));
+                if let Some(sel) = selectors::resolve(
+                    f,
+                    &actual,
+                    callable,
+                    self.functions.values(),
+                    &self.registry,
+                )? {
+                    let mut expr = (*f.base).clone();
+                    let actual = if let Some(m) = sel.borrow {
+                        expr = Expr {
+                            span: expr.span,
+                            kind: ExprKind::Unary(UnaryExpr {
+                                op: if m { UnaryOp::RefMut } else { UnaryOp::Ref },
+                                op_span: expr.span,
+                                expr: Box::new(expr),
+                            }),
+                        };
+                        reference(m, actual)
+                    } else {
+                        actual
+                    };
+                    if sel.parameter > c.args.len() {
+                        return Err(error(c.span, "not enough arguments for receiver selector"));
+                    }
+                    c.args.insert(
+                        sel.parameter,
+                        CallArg {
+                            span: expr.span,
+                            vacant: false,
+                            expr,
+                        },
+                    );
+                    receiver = Some((sel.parameter, actual));
+                    *base = expr_path(&sel.name, base.span);
+                }
+            }
+        }
+        let path = expr_name(base).cloned();
+        let name = path
+            .as_ref()
+            .and_then(|p| p.segments.first())
+            .map(|p| p.name.as_str())
+            .unwrap_or("");
+        let variant = path
+            .as_ref()
+            .filter(|p| p.segments.len() == 2)
+            .and_then(|p| {
+                self.enums.get(&p.segments[0].name).and_then(|e| {
+                    e.variants
+                        .iter()
+                        .find(|v| v.name == p.segments[1].name)
+                        .map(|v| (e.clone(), v.clone()))
+                })
+            });
+        if let Some((en, v)) = variant {
+            let mut constructor = constructors::Constructor::new(
+                &en.name,
+                &en.generics,
+                &explicit,
+                expected,
+                c.span,
+            )?;
+            let ps = match v.payload {
+                VariantPayload::Tuple(ps) => ps,
+                VariantPayload::Unit => vec![],
+            };
+            for (i, a) in c.args.iter_mut().enumerate() {
+                constructor.field(self, &mut a.expr, ps.get(i), s)?;
+            }
+            let result = constructor.finish(self, s, &mut c.callee, c.span)?;
+            return Ok(result.or_else(|| expected.cloned()));
+        }
+        let fun = if s.locals.contains_key(name) {
+            None
+        } else {
+            self.functions.get(name).cloned()
+        };
+        let Some(fun) = fun else {
+            if name == frames::FRAME_NEXT
+                && !s.locals.contains_key(name)
+                && c.args.len() == 1
+                && matches!(base.kind, ExprKind::Path(_))
+            {
+                let frame = self.expr(&mut c.args[0].expr, s, None)?;
+                return Ok(frame
+                    .as_ref()
+                    .and_then(frame_yield)
+                    .map(|item| named("Option", vec![item], c.span)));
+            }
+            let callable = if !name.is_empty() {
+                s.locals.get(name).cloned()
+            } else if matches!(base.kind, ExprKind::Field(_)) {
+                field_type
+            } else {
+                self.expr(base, s, None)?
+            };
+            let signature = callable.as_ref().and_then(|t| match &t.kind {
+                TypeKind::Function { params, result } => Some((params, &**result)),
+                _ => None,
+            });
+            for (i, a) in c.args.iter_mut().enumerate() {
+                self.expr(&mut a.expr, s, signature.and_then(|(ps, _)| ps.get(i)))?;
+            }
+            return Ok(signature
+                .map(|(_, r)| r.clone())
+                .or_else(|| expected.cloned()));
+        };
+        let operation = self.registry.operation(name).is_some();
+        let declared = &fun.generics[usize::from(operation)..];
+        if explicit.len() > declared.len() {
+            return Err(error(
+                c.span,
+                format!("too many type arguments for `{name}`"),
+            ));
+        }
+        let mut env: Bindings = declared
+            .iter()
+            .zip(&explicit)
+            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .collect();
+        let vars = param_names(&fun);
+        let generator = self.generators.contains(&fun.name);
+        if !generator {
+            if let Some(ret) = expected {
+                registry::match_type(&fun.result, ret, &vars, &mut env);
+            }
+        }
+        // A callback can depend on a type supplied by any other argument.
+        // Visit contextual callbacks last, without changing evaluation order in the AST.
+        let (contextual, mut order): (Vec<_>, Vec<_>) = (0..c.args.len()).partition(|&i| {
+            if operation && i == 0 {
+                return false;
+            }
+            let expr = &c.args[i].expr;
+            let needs_signature = matches!(expr.kind, ExprKind::Closure(_))
+                || expr_name(expr)
+                    .and_then(|p| p.segments.first())
+                    .filter(|p| !s.locals.contains_key(&p.name))
+                    .and_then(|p| self.functions.get(&p.name))
+                    .is_some_and(|f| !f.generics.is_empty());
+            needs_signature
+                && fun
+                    .params
+                    .get(i)
+                    .is_some_and(|p| unbound(&p.ty, &vars, &env))
+        });
+        let first_callback = order.len();
+        let mut unknown_locals = Vec::new();
+        order.extend(contextual);
+        for (position, i) in order.into_iter().enumerate() {
+            if position == first_callback {
+                // Known determinants can supply the input types of a callback.
+                // Obligations still missing arguments are checked after inference.
+                let _ =
+                    self.registry
+                        .check_bounds_in(&fun.generics, &mut env, &s.assumptions, c.span);
+            }
+            let a = &mut c.args[i];
+            let p = fun.params.get(i);
+            let hint = p
+                .map(|p| &p.ty)
+                .filter(|p| !unbound(p, &vars, &env) ||
+                    matches!((&a.expr.kind, &p.kind), (ExprKind::Closure(_), TypeKind::Function { params, .. })
+                        if params.iter().all(|t| !unbound(t, &vars, &env))))
+                .map(|p| substitute(p, &env));
+            let mut hint = hint;
+            if let Some(Type {
+                kind: TypeKind::Function { result, .. },
+                ..
+            }) = &mut hint
+            {
+                if matches!(a.expr.kind, ExprKind::Closure(_)) && unbound(result, &vars, &env) {
+                    result.kind = TypeKind::Invalid;
+                }
+            }
+            let actual = if let Some((_, t)) = receiver.as_ref().filter(|(j, _)| *j == i) {
+                Some(t.clone())
+            } else {
+                self.expr(&mut a.expr, s, hint.as_ref())?
+            };
+            if actual.is_none() {
+                if let (Some(p), ExprKind::Unary(u)) = (p, &a.expr.kind) {
+                    if u.op == UnaryOp::RefMut {
+                        if let (Some(path), TypeKind::Reference { target, .. }) =
+                            (expr_name(&u.expr), &p.ty.kind)
+                        {
+                            if let [local] = path.segments.as_slice() {
+                                unknown_locals.push((local.name.clone(), target));
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(p), Some(mut t)) = (p, actual) {
+                self.resolve_frames(&mut t, s)?;
+                if operation && i == 0 {
+                    if let Some(dispatch) =
+                        self.views
+                            .dispatch(name, &t, &explicit, &s.assumptions, &self.registry)?
+                    {
+                        if !dispatch.generics.is_empty() {
+                            self.specializations.require_current();
+                        }
+                        for (j, a) in c.args.iter_mut().enumerate().skip(1) {
+                            self.expr(&mut a.expr, s, dispatch.params.get(j).map(|p| &p.ty))?;
+                        }
+                        let types = dispatch
+                            .generics
+                            .iter()
+                            .map(|p| named(&p.name, vec![], c.span))
+                            .collect();
+                        *c.callee = set_callee(&dispatch.name, types, c.span);
+                        self.views.adapt_dispatch_receiver(&t, expr);
+                        return Ok(Some(dispatch.result));
+                    }
+                }
+                if !registry::match_type(&p.ty, &t, &vars, &mut env) && operation && i == 0 {
+                    return Err(error(
+                        a.span,
+                        format!("receiver type does not match the parameter of interface `{name}`"),
+                    ));
+                }
+            }
+        }
+        // A later argument can determine a borrowed local's type, for example
+        // the element type of an empty array passed to push with its first item.
+        for (name, target) in unknown_locals {
+            if !unbound(target, &vars, &env) {
+                s.locals.insert(name, substitute(target, &env));
+            }
+        }
+        if self.specializations.reference(&fun, operation) {
+            *c.callee = self.resolve_callable_target(&fun, &mut env, s, c.span)?;
+        } else if !explicit.is_empty() {
+            *c.callee = set_callee(
+                name,
+                explicit
+                    .iter()
+                    .map(|t| self.lower_ty(t, s))
+                    .collect::<Outcome<_>>()?,
+                c.span,
+            );
+        }
+        if generator {
+            let Some(path) = expr_name(&c.callee) else {
+                return Ok(None);
+            };
+            return Ok(
+                frames::frame_kind(&fun, &path.segments[0].name, &env, c.span)
+                    .map(|k| ty(k, c.span)),
+            );
+        }
+        Ok((!unbound(&fun.result, &vars, &env)).then(|| substitute(&fun.result, &env)))
+    }
+}
+
+pub(super) fn frame_yield(frame: &Type) -> Option<Type> {
+    match &frame.kind {
+        TypeKind::Reference {
+            mutable: true,
+            target,
+        } => frame_yield(target),
+        TypeKind::GeneratorFrame { yielded, .. } => Some((**yielded).clone()),
+        _ => None,
+    }
+}

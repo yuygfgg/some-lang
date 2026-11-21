@@ -887,22 +887,8 @@ void prelude_abort(rt_cell *dst) {
     rt_abort("explicit abort");
 }
 
-void rt_print_i64(int64_t value) {
-    printf("%" PRId64, value);
-}
-
-void prelude_print_i64(rt_cell *dst, rt_cell *value) {
-    rt_print_i64((int64_t)rt_bits(value));
-    rt_scalar(dst, 0);
-}
-
-void prelude_print(rt_cell *dst, rt_cell *text) {
-    slice s = view(text);
-    flockfile(stdout);
-    for (size_t i = 0; i < s.len; i++)
-        putc_unlocked((int)rt_bits(s.seq->items[s.start + i]), stdout);
-    funlockfile(stdout);
-    rt_scalar(dst, 0);
+void prelude_bit_cast(rt_cell *dst, rt_cell *value) {
+    rt_scalar(dst, rt_bits(value));
 }
 
 void prelude_parse_i64(rt_cell *dst, rt_cell *text) {

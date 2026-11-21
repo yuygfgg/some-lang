@@ -12,14 +12,14 @@ use some_lang::analysis::{
     prepare_body_shape, AnalysisLimits, PreparedBodyShapeTable, RoleAllocator,
 };
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::ids::{BodyId, PlaceId};
 use some_lang::mir::{Place, Projection, TypedBody};
 use some_lang::runtime::ExecutionOutcome;
 use some_lang::types::{IntType, TypeKind};
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -155,7 +155,7 @@ fn exclusive_box_and_array_pointees_are_not_copyable() {
                    move x\n\
                }\n\
                fn main() -> void {}\n";
-    let diagnostics = compile_source("projected_bad_copy.lang", bad)
+    let diagnostics = compile_mir_test_source("projected_bad_copy.lang", bad)
         .expect_err("implicit copy of a Box pointee must be rejected");
     assert!(
         diagnostics.iter().any(
@@ -302,7 +302,7 @@ fn generic_parameter_pointee_is_not_implicitly_copyable() {
                    *r\n\
                }\n\
                fn main() -> void {}\n";
-    let diagnostics = compile_source("projected_bad_generic_copy.lang", bad)
+    let diagnostics = compile_mir_test_source("projected_bad_generic_copy.lang", bad)
         .expect_err("implicit copy of a generic parameter pointee must be rejected");
     assert!(
         diagnostics.iter().any(
@@ -354,7 +354,7 @@ fn boxed_resume_loop_copies_or_moves_yielded_i64() {
                     let @g = boxed(counter(3));\n\
                     let @sum: i64 = 0;\n\
                     while (true) {\n\
-                        match (resume(&mut *g)) {\n\
+                        match (next(&mut *g)) {\n\
                             Option::Some(v) => { let x = v; sum += x; },\n\
                             Option::None => { break; },\n\
                         }\n\
@@ -384,7 +384,7 @@ fn boxed_resume_loop_reads_yielded_exclusive_i64_pointee() {
                 fn main() -> void {\n\
                     let @source = boxed(scratch(1, 3));\n\
                     while (true) {\n\
-                        match (resume(&mut *source)) {\n\
+                        match (next(&mut *source)) {\n\
                             Option::Some(item) => { print_i64(*item); },\n\
                             Option::None => { break; },\n\
                         }\n\

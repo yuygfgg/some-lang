@@ -44,7 +44,8 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
             ast::ItemKind::Gen(generator) => {
                 checker.check_body(&generator.params, &generator.body, false);
             }
-            ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Invalid => {}
+            ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Interface(_)
+            | ast::ItemKind::InterfaceAlias(_) | ast::ItemKind::Impl(_) | ast::ItemKind::Invalid => {}
         }
     }
     checker.diagnostics
@@ -200,10 +201,11 @@ impl SourceChecker<'_> {
         match &expr.kind {
             ExprKind::Unary(unary) => {
                 let borrowable = is_place_expr(&unary.expr)
-                    || matches!(strip_parens(&unary.expr).kind, ExprKind::Slice(_));
+                    || matches!(strip_parens(&unary.expr).kind, ExprKind::Slice(_))
+                    || (unary.op == ast::UnaryOp::Ref && matches!(strip_parens(&unary.expr).kind, ExprKind::Array(_)));
                 if matches!(
                     unary.op,
-                    ast::UnaryOp::Move | ast::UnaryOp::Ref | ast::UnaryOp::RefMut
+                    ast::UnaryOp::Move | ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView
                 ) && borrowable
                 {
                     self.check_place_root(&unary.expr);
@@ -247,7 +249,7 @@ impl SourceChecker<'_> {
                 }
 
                 match unary.op {
-                    ast::UnaryOp::Ref | ast::UnaryOp::RefMut => Some(Shape::Reference),
+                    ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView => Some(Shape::Reference),
                     ast::UnaryOp::Deref => None,
                     ast::UnaryOp::Move => operand,
                     _ => Some(Shape::Plain),
@@ -343,10 +345,8 @@ impl SourceChecker<'_> {
                 Some(Shape::Plain)
             }
             ExprKind::Call(call) => {
-                // A directly named callee is resolved by lowering, which owns
-                // the callable and `resume` dispatch diagnostics. Walking it as
-                // an ordinary value here would misclassify `resume` and change
-                // established call diagnostics.
+                // Lowering resolves direct callees, including the compiler-provided
+                // frame step selected during interface elaboration.
                 let callee = strip_parens(&call.callee);
                 let direct_path = match &callee.kind {
                     ExprKind::Path(path) => Some(path),
@@ -469,6 +469,7 @@ impl SourceChecker<'_> {
                         .find(|field| {
                             self.definitions
                                 .field_by_name(def.id, &field.name)
+                                .filter(|decl| decl.visible_at(field.span))
                                 .is_none()
                         })
                         .map(|field| {
@@ -623,7 +624,7 @@ impl SourceChecker<'_> {
                     Some(Shape::Plain)
                 }
             }
-            ast::TypeKind::Invalid => None,
+            ast::TypeKind::Dyn(_) | ast::TypeKind::GeneratorFrame { .. } | ast::TypeKind::Invalid => None,
         }
     }
 
@@ -843,7 +844,7 @@ fn place_root_path(expr: &ast::Expr) -> Option<(&ast::Expr, &str)> {
     }
 }
 
-fn is_place_expr(expr: &ast::Expr) -> bool {
+pub(crate) fn is_place_expr(expr: &ast::Expr) -> bool {
     match &expr.kind {
         ExprKind::Path(path) => path.segments.len() == 1,
         ExprKind::Paren(inner) => is_place_expr(inner),

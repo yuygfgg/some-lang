@@ -5,12 +5,12 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_source, execute_checked, CompiledProgram,
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CompiledProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
 fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_source(name, source)
+    compile_mir_test_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
 }
 
@@ -118,7 +118,7 @@ fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @ys: [i64; 3] = [4, 5, 6];
     let @a = wrap(each_mut(&mut xs));
-    let x = resume(&mut a[0]);
+    let x = next(&mut a[0]);
     drop x;
     push(&mut a, each_mut(&mut ys));
     drop a;
@@ -139,7 +139,7 @@ fn a_yielded_owner_with_an_internal_loan_stays_suspended() {
      }\n\
      fn main() -> void {\n\
          let @it = g();\n\
-         let x = resume(&mut it);\n\
+         let x = next(&mut it);\n\
          match (move x) {\n\
              Option::Some(arr) => {\n\
                  print_i64(arr[0]);\n\
@@ -150,7 +150,7 @@ fn a_yielded_owner_with_an_internal_loan_stays_suspended() {
              },\n\
              Option::None => { print_i64(-1); },\n\
          }\n\
-         let y = resume(&mut it);\n\
+         let y = next(&mut it);\n\
          match (move y) { Option::Some(z) => { drop z; print_i64(9); }, Option::None => { print(\"done\"); } }\n\
          print(\"\\n\");\n\
      }\n";
@@ -166,14 +166,14 @@ fn a_yielded_owner_with_an_internal_loan_stays_suspended() {
              }\n\
              fn main() -> void {\n\
                  let @it = g();\n\
-                 let x = resume(&mut it);\n\
+                 let x = next(&mut it);\n\
                  match (move x) {\n\
                      Option::Some(@arr) => {\n\
                          print_i64(arr[0]);\n\
                          print_i64(arr[1]);\n\
                          print_i64(arr[2]);\n\
                          print(\" \");\n\
-                         let y = resume(&mut it);\n\
+                         let y = next(&mut it);\n\
                          match (move y) { Option::Some(z) => { drop z; print_i64(9); }, Option::None => { print(\"done \"); } }\n\
                          print_i64(arr[1]);\n\
                          drop arr;\n\
@@ -231,8 +231,8 @@ fn a_match_extracted_yielded_reference_blocks_generator_reentry() {
 fn main() -> void {
     let @v: i64 = 5;
     let @g = g(&mut v);
-    let item = match (resume(&mut g)) { Option::Some(x) => { move x }, Option::None => { abort(); } };
-    match (resume(&mut g)) { Option::Some(x) => { drop x; print("B"); }, Option::None => { print("N"); } }
+    let item = match (next(&mut g)) { Option::Some(x) => { move x }, Option::None => { abort(); } };
+    match (next(&mut g)) { Option::Some(x) => { drop x; print("B"); }, Option::None => { print("N"); } }
     print("\n");
     drop item;
     drop g;

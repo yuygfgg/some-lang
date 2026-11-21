@@ -38,6 +38,7 @@ use crate::types::infer::{
     ExpectedSource, InferenceResult, LiteralInfo, RequestKey as InferRequestKey, TypeInference,
     TypeTerm,
 };
+use crate::types::prelude::{definitions::OUTPUT_MODULE, IntrinsicKind};
 use crate::types::{
     FloatType, IntType, InternalType, ParameterContract, ReadMode, RefMode, TypeInterner, TypeKind,
 };
@@ -172,7 +173,7 @@ pub fn lower_program(
             false,
         );
 
-        let body_id = BodyId::from_u32(next_body);
+        let body_id = definitions.body_id(value.def_id);
         next_body = next_body.saturating_add(1);
         signature_of.insert(value.def_id, signature_id);
         body_of.insert(value.def_id, body_id);
@@ -332,7 +333,8 @@ fn callable_item(item: &ast::Item) -> Option<(&str, &[ast::Parameter], &ast::Blo
             &definition.body,
             definition.span,
         )),
-        ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Invalid => None,
+        ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Interface(_)
+        | ast::ItemKind::InterfaceAlias(_) | ast::ItemKind::Impl(_) | ast::ItemKind::Invalid => None,
     }
 }
 
@@ -539,6 +541,8 @@ impl DraftBuilder {
 pub(crate) struct ScopeFrame {
     pub(crate) scope: ScopeId,
     pub(crate) locals: Vec<LocalId>,
+    /// Nonempty only for the cleanup frame of direct borrowed array arguments.
+    array_argument_spans: Vec<Span>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -574,9 +578,6 @@ struct ForSequenceInfo {
     item_ty: TypeTerm,
     borrowed_target: Option<TypeTerm>,
 }
-
-/// One lowered `resume` receiver, always passed as an ordinary value.
-struct ResumeReceiver(Value);
 
 pub(crate) struct LoweringContext<'a, 'd> {
     pub(crate) builder: DraftBuilder,
@@ -718,6 +719,7 @@ fn lower_body(
     let mut scopes = vec![ScopeFrame {
         scope: root_scope,
         locals: Vec::new(),
+        array_argument_spans: Vec::new(),
     }];
     let mut diagnostics = Vec::new();
 
@@ -978,6 +980,7 @@ fn lower_closure_body<'d>(
     let mut scopes = vec![ScopeFrame {
         scope: root_scope,
         locals: Vec::new(),
+        array_argument_spans: Vec::new(),
     }];
     let diagnostics = Vec::new();
 
@@ -1330,6 +1333,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.scopes.push(ScopeFrame {
             scope,
             locals: Vec::new(),
+            array_argument_spans: Vec::new(),
         });
     }
 
@@ -2343,7 +2347,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.emit_drop(base, CleanupReason::Temporary, span);
         } else {
             // A projected borrow can outlive the expression that created its owner.
-            self.register_scope_local(base);
+            let frame = self.scopes.iter_mut().rev().find(|frame| {
+                frame.array_argument_spans.is_empty() || frame.array_argument_spans.contains(&span)
+            }).expect("a lexical scope owns every borrowed temporary");
+            frame.locals.push(base);
             self.initialized.insert(base);
         }
     }
@@ -2904,6 +2911,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             }
             ast::ExprKind::Generic(generic) => {
                 let base = strip_parens(&generic.base);
+                if let Some((definition, variant, arguments)) = self.enum_variant_from_expression(expression) {
+                    return self.lower_unit_variant(definition, variant, arguments, expected, expression.span);
+                }
                 if let ast::ExprKind::Path(path) = &base.kind {
                     if let [segment] = path.segments.as_slice() {
                         if let Ok(Resolution::Global(def_id)) =
@@ -3806,10 +3816,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     fn enum_variant_from_expression(
         &mut self,
         expression: &ast::Expr,
-    ) -> Option<(crate::ids::TypeDefId, crate::types::VariantDef)> {
-        let expression = match &expression.kind {
-            ast::ExprKind::Paren(inner) => inner.as_ref(),
-            _ => expression,
+    ) -> Option<(crate::ids::TypeDefId, crate::types::VariantDef, Option<Vec<TypeTerm>>)> {
+        let (expression, arguments) = match &strip_parens(expression).kind {
+            ast::ExprKind::Generic(generic) => (strip_parens(&generic.base), Some(&generic.args)),
+            _ => (strip_parens(expression), None),
         };
         let ast::ExprKind::Path(path) = &expression.kind else {
             return None;
@@ -3818,7 +3828,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return None;
         };
         self.definitions.type_def_id(&type_segment.name)?;
-        self.resolve_enum_variant(type_segment, variant_segment, path.span)
+        let (definition, variant) = self.resolve_enum_variant(type_segment, variant_segment, path.span)?;
+        let arguments = arguments.map(|args| args.iter().map(|t|self.resolve_annotation(t)).collect());
+        Some((definition, variant, arguments))
     }
 
     fn lower_unit_variant_path(
@@ -3833,26 +3845,37 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         else {
             return self.dummy(path.span);
         };
+        self.lower_unit_variant(definition_id, variant, None, expected, path.span)
+    }
+
+    fn lower_unit_variant(
+        &mut self,
+        definition_id: crate::ids::TypeDefId,
+        variant: crate::types::VariantDef,
+        arguments: Option<Vec<TypeTerm>>,
+        expected: TypeTerm,
+        span: Span,
+    ) -> Value {
         if !variant.payload.is_empty() {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::ArityMismatch),
                 format!(
                     "variant `{}` expects {} payload value(s)",
-                    variant_segment.name,
+                    self.definitions.symbol_name(variant.name).unwrap_or("<variant>"),
                     variant.payload.len()
                 ),
-                path.span,
+                span,
             ));
-            return self.dummy(path.span);
+            return self.dummy(span);
         }
-        let base_ty = self.nominal_for_definition(definition_id, None, &expected, path.span);
+        let base_ty = self.nominal_for_definition(definition_id, arguments, &expected, span);
         self.inference.equalize(
             base_ty.clone(),
             expected,
-            path.span,
+            span,
             ExpectedSource::Contextual,
         );
-        self.build_variant(base_ty, &variant, Vec::new(), path.span)
+        self.build_variant(base_ty, &variant, Vec::new(), span)
     }
 
     fn build_variant(
@@ -3881,6 +3904,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         &mut self,
         definition_id: crate::ids::TypeDefId,
         variant: crate::types::VariantDef,
+        arguments: Option<Vec<TypeTerm>>,
         call: &ast::CallExpr,
         expected: TypeTerm,
     ) -> Value {
@@ -3892,7 +3916,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ));
             return self.dummy(call.span);
         }
-        let base_ty = self.nominal_for_definition(definition_id, None, &expected, call.span);
+        let base_ty = self.nominal_for_definition(definition_id, arguments, &expected, call.span);
         self.inference.equalize(
             base_ty.clone(),
             expected,
@@ -4099,13 +4123,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let capture_cleanup_base = self.pending_capture_cleanups.len();
         let captures: ClosureCaptures = {
             let mut probe = self.scope.clone();
-            // `resume` is compiler-known when it is not bound by a local or a
-            // declaration. The capture pre-scan still needs a name for it so a
-            // closure body such as `|frame| resume(move frame)` is not rejected
-            // before lowering gets a chance to recognize the operation.
-            if probe.resolve("resume", span).is_err() {
-                probe.add_global("resume", DefId::from_u32(0));
-            }
+            // Interface selection has already resolved a frame's next operation.
+            // Exclude that generated callee from closure capture discovery.
+            probe.add_global(crate::frontend::interfaces::frames::FRAME_NEXT, DefId::from_u32(0));
             match probe.resolve_closure_expr(closure) {
                 Ok(captures) => captures,
                 Err(diagnostic) => {
@@ -4527,8 +4547,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    /// True for the compiler-known `resume` operation when the name is not a
-    /// declared function or a local callable.
+    /// Recognize the frame implementation selected by interface elaboration.
     fn is_generator_resume_call(&mut self, call: &ast::CallExpr) -> bool {
         let callee = strip_parens(&call.callee);
         let ast::ExprKind::Path(path) = &callee.kind else {
@@ -4537,11 +4556,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let [segment] = path.segments.as_slice() else {
             return false;
         };
-        segment.name == "resume"
-            && self
-                .scope
-                .resolve(&segment.name, segment.name_span)
-                .is_err()
+        segment.name == crate::frontend::interfaces::frames::FRAME_NEXT
     }
 
     /// Resolve a type term to a generator body and its instantiated arguments.
@@ -4615,14 +4630,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         })
     }
 
-    /// Lower one `resume` receiver.
+    /// Lower the exclusive receiver of a frame's next operation.
     ///
     /// A `&mut` receiver always creates a real exclusive borrow, including a
     /// boxed frame reached as `&mut *box`, so the analysis observes the loan.
-    /// An owned frame must be written as `move frame`; a bare path is an
-    /// ordinary implicit read and is rejected by finalization because generator
-    /// frames are not copyable.
-    fn lower_resume_receiver(&mut self, argument: &ast::Expr) -> ResumeReceiver {
+    fn lower_resume_receiver(&mut self, argument: &ast::Expr) -> Value {
         let inner = strip_parens(argument);
         if let ast::ExprKind::Unary(unary) = &inner.kind {
             if unary.op == ast::UnaryOp::RefMut {
@@ -4632,7 +4644,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                         target: Box::new(place.ty.clone()),
                     };
                     if !self.check_mutation_allowed(&place, unary.op_span, "borrow exclusively") {
-                        return ResumeReceiver(self.failed(ty, unary.op_span));
+                        return self.failed(ty, unary.op_span);
                     }
                     let scope = if self.scopes.len() >= 2 {
                         self.scopes[self.scopes.len() - 2].scope
@@ -4655,81 +4667,25 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                             destination,
                         },
                     );
-                    return ResumeReceiver(Value {
+                    return Value {
                         operand: Operand::Local(local),
                         ty,
-                    });
+                    };
                 }
             }
         }
         let expectation = self.fresh_var(argument.span, "resume frame");
-        ResumeReceiver(self.lower_expr(argument, expectation))
+        self.lower_expr(argument, expectation)
     }
 
-    fn resume_mismatch_diagnostic(&mut self, ty: &TypeTerm, span: Span) -> Diagnostic {
-        let resolved = self.inference.resolve_term(ty);
-        let shared_frame = match &resolved {
-            TypeTerm::Reference {
-                mode: RefMode::Shared,
-                target,
-            } => self.generator_frame_from_term(target).is_some(),
-            TypeTerm::Resolved(id) => match self.types.get(*id) {
-                Some(TypeKind::Reference {
-                    mode: RefMode::Shared,
-                    target,
-                }) => self
-                    .generator_frame_from_term(&TypeTerm::from_type(*target, self.types))
-                    .is_some(),
-                _ => false,
-            },
-            _ => false,
-        };
-        if shared_frame {
-            return Diagnostic::new(
-                DiagnosticCode::Type(TypeCode::Mismatch),
-                "`resume` requires an exclusive reference to a generator frame",
-                span,
-            )
-            .with_note("a shared reference cannot resume a generator frame");
-        }
-        if !resolved.variables().is_empty() {
-            return Diagnostic::new(
-                DiagnosticCode::Type(TypeCode::Mismatch),
-                "`resume` receiver is ambiguous: cannot determine the generator frame type",
-                span,
-            )
-            .with_note(
-                "annotate the frame or resume through `&mut` of a concrete generator frame",
-            );
-        }
-        Diagnostic::new(
-            DiagnosticCode::Type(TypeCode::Mismatch),
-            "`resume` requires a generator frame or an exclusive reference to one",
-            span,
-        )
-        .with_note("the argument must have type `GeneratorFrame` or `&mut GeneratorFrame`")
-    }
 
-    /// Lower `resume(frame)` to a generator resume call whose result is
-    /// `Option<Y>`. The argument is an exclusive reference to a frame or a
-    /// frame value moved into the operation.
+    /// Lower the prelude frame implementation to a MIR resume with result Option<Y>.
     fn lower_resume(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
         let span = call.span;
-        if self.builder.kind == BodyKind::Generator {
-            self.diagnostics.push(
-                Diagnostic::new(
-                    DiagnosticCode::Type(TypeCode::Mismatch),
-                    "`resume` can only be used in a function or closure body",
-                    span,
-                )
-                .with_note("a generator body cannot resume another frame"),
-            );
-            return self.failed(expected, span);
-        }
         if call.args.len() != 1 {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::ArityMismatch),
-                "`resume` expects exactly one generator frame argument",
+                "`next` expects one exclusive frame reference",
                 span,
             ));
             return self.dummy(span);
@@ -4739,17 +4695,16 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.diagnostics.push(
                 Diagnostic::new(
                     DiagnosticCode::Type(TypeCode::Mismatch),
-                    "`resume` does not accept a vacant argument",
+                    "`next` does not accept a vacant argument",
                     argument.span,
                 )
-                .with_note("resume takes an exclusive frame reference or a moved frame value"),
+                .with_note("pass an exclusive frame reference"),
             );
         }
-        let receiver = self.lower_resume_receiver(&argument.expr);
-        let receiver_ty = receiver.0.ty.clone();
-        let Some((body, frame_arguments)) = self.generator_frame_from_term(&receiver_ty) else {
-            let diagnostic = self.resume_mismatch_diagnostic(&receiver_ty, argument.expr.span);
-            self.diagnostics.push(diagnostic);
+        let value = self.lower_resume_receiver(&argument.expr);
+        let Some((body, frame_arguments, _)) = self.exclusive_generator_frame(&value.ty) else {
+            self.diagnostics.push(Diagnostic::new(DiagnosticCode::Type(TypeCode::Mismatch),
+                "`next` requires an exclusive reference to the selected frame", argument.expr.span));
             return self.failed(expected, span);
         };
         let Some(yielded) = self.generator_yielded_term(body, &frame_arguments) else {
@@ -4769,7 +4724,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ExpectedSource::Other("generator resume".to_owned()),
         );
 
-        let value = receiver.0;
         let frame_place = self.value_place(&value, argument.expr.span);
         let receiver_arguments = vec![CallArgument::value(value.operand)];
         let continuation = self.builder.alloc_block(span);
@@ -4794,10 +4748,13 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    /// Both byte input intrinsics borrow owned sequences for the duration of
-    /// the call. Evaluate the operand once, including any projected index.
+    /// Prelude byte input operations borrow owned sequences for the duration
+    /// of the call. Evaluate the operand once, including any projected index.
     fn lower_byte_input(&mut self, expression: &ast::Expr, expected: TypeTerm) -> Value {
         let inner = strip_parens(expression);
+        if borrowed_array_span(inner).is_some() {
+            return self.lower_expr(inner, expected);
+        }
         let span = expression.span;
         let place = match &inner.kind {
             ast::ExprKind::Field(_)
@@ -4872,11 +4829,27 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_call(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
+        let arrays: Vec<_> = call.args.iter().filter_map(|arg| borrowed_array_span(&arg.expr)).collect();
+        if arrays.is_empty() {
+            return self.lower_call_body(call, expected);
+        }
+        self.push_scope();
+        let frame = self.scopes.len() - 1;
+        self.scopes[frame].array_argument_spans = arrays;
+        let result = self.lower_call_body(call, expected);
+        if !self.builder.terminated {
+            self.emit_cleanup_frame(frame, CleanupReason::Temporary, call.span);
+        }
+        self.pop_scope_metadata();
+        result
+    }
+
+    fn lower_call_body(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
         if self.is_generator_resume_call(call) {
             return self.lower_resume(call, expected);
         }
-        if let Some((definition_id, variant)) = self.enum_variant_from_expression(&call.callee) {
-            return self.lower_variant_call(definition_id, variant, call, expected);
+        if let Some((definition_id, variant, arguments)) = self.enum_variant_from_expression(&call.callee) {
+            return self.lower_variant_call(definition_id, variant, arguments, call, expected);
         }
 
         let callee_expr = strip_parens(&call.callee);
@@ -4958,14 +4931,14 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             None
         };
 
+        let intrinsic_kind = value
+            .intrinsic
+            .and_then(|id| self.definitions.intrinsic(id))
+            .map(|def| def.intrinsic_kind);
         let target = match value.intrinsic {
-            Some(intrinsic) => match self
-                .definitions
-                .intrinsic(intrinsic)
-                .map(|def| def.intrinsic_kind)
-            {
-                Some(crate::types::prelude::IntrinsicKind::Spawn) => CallTarget::Spawn,
-                Some(crate::types::prelude::IntrinsicKind::Join) => CallTarget::Join,
+            Some(intrinsic) => match intrinsic_kind {
+                Some(IntrinsicKind::Spawn) => CallTarget::Spawn,
+                Some(IntrinsicKind::Join) => CallTarget::Join,
                 _ => CallTarget::Intrinsic(intrinsic),
             },
             None => match generator_body {
@@ -5027,11 +5000,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             })
             .collect();
         if let Some(arg) = type_argument_terms.first() {
-            match value
-                .intrinsic
-                .and_then(|id| self.definitions.intrinsic(id))
-                .and_then(|d| d.intrinsic_kind.atomic_integers_only())
-            {
+            match intrinsic_kind.and_then(IntrinsicKind::atomic_integers_only) {
                 Some(false) => self.inference.atomic_scalar(arg.clone(), call.span),
                 Some(true) => self.inference.integer_only(arg.clone(), call.span),
                 None => {}
@@ -5046,6 +5015,14 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .collect();
 
         let arity_ok = call.args.len() == value.params.len();
+        let borrows_byte_input = matches!(
+            intrinsic_kind,
+            Some(IntrinsicKind::ParseI64 | IntrinsicKind::TestEmit)
+        ) || self
+            .definitions
+            .symbol_name(value.name)
+            .and_then(|name| name.rsplit_once("::"))
+            == Some((OUTPUT_MODULE, "print"));
         let mut arguments = Vec::with_capacity(call.args.len());
         let mut argument_terms = Vec::with_capacity(call.args.len());
         let mut saw_never_argument = false;
@@ -5078,17 +5055,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 }
             }
 
-            let byte_input = value
-                .intrinsic
-                .and_then(|id| self.definitions.intrinsic(id))
-                .is_some_and(|def| {
-                    matches!(
-                        def.intrinsic_kind,
-                        crate::types::prelude::IntrinsicKind::Print
-                            | crate::types::prelude::IntrinsicKind::ParseI64
-                    )
-                });
-            let value = if byte_input && index == 0 {
+            let value = if index == 0 && borrows_byte_input {
                 self.lower_byte_input(&argument.expr, expected_parameter.clone())
             } else {
                 self.reborrow_parameter_reference(&argument.expr, convention)
@@ -5947,6 +5914,29 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
+    fn lower_borrowed_array(&mut self, elements: &[ast::Expr], span: Span, expected: TypeTerm) -> Value {
+        let element = match self.structural_term(&expected) {
+            TypeTerm::Reference { target, .. } => self.sequence_element(&target),
+            _ => None,
+        }.unwrap_or_else(|| self.fresh_var(span, "borrowed array element"));
+        let array = TypeTerm::InlineArray {
+            length: elements.len() as u64,
+            element: Box::new(element.clone()),
+        };
+        let storage = self.lower_array(elements, span, array);
+        if self.is_never_term(&storage.ty) {
+            return storage;
+        }
+        let owner = PlaceRef { place: self.value_place(&storage, span), ty: storage.ty };
+        let slice = PlaceRef {
+            place: self.project_place_ref(&owner, Projection::Subslice { start: None, end: None }),
+            ty: TypeTerm::Slice { element: Box::new(element) },
+        };
+        let value = self.borrow_place(slice, RefMode::Shared, span);
+        self.inference.equalize(value.ty.clone(), expected, span, ExpectedSource::Contextual);
+        value
+    }
+
     fn lower_array(&mut self, elements: &[ast::Expr], span: Span, expected: TypeTerm) -> Value {
         let element_ty = self
             .callable_array_element_expectation(elements, &expected, span)
@@ -6259,22 +6249,35 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     ty: place.ty,
                 }
             }
-            ast::UnaryOp::Ref | ast::UnaryOp::RefMut => {
+            ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView => {
+                if let (ast::UnaryOp::Ref, ast::ExprKind::Array(elements)) =
+                    (unary.op, &strip_parens(&unary.expr).kind)
+                {
+                    return self.lower_borrowed_array(elements, unary.expr.span, expected);
+                }
                 let Some(place) = self.lower_place(&unary.expr) else {
                     if self.builder.terminated {
                         return self.stop_with_never(unary.op_span);
                     }
                     return self.dummy(unary.op_span);
                 };
-                let mode = if unary.op == ast::UnaryOp::RefMut {
+                let mode = if unary.op != ast::UnaryOp::Ref {
                     RefMode::Exclusive
                 } else {
                     RefMode::Shared
                 };
-                if mode == RefMode::Exclusive
+                if unary.op == ast::UnaryOp::RefMut
                     && !self.check_mutation_allowed(&place, unary.op_span, "borrow exclusively")
                 {
                     return self.dummy(unary.op_span);
+                }
+                if unary.op == ast::UnaryOp::ReborrowView {
+                    if let Some((base, _, _)) = self.place_root_info(place.place) {
+                        let declaration = &mut self.builder.locals[base];
+                        if declaration.binding_mutability == BindingMutability::Immutable {
+                            declaration.binding_mutability = BindingMutability::Reborrowable;
+                        }
+                    }
                 }
                 let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
                 let value = self.borrow_place(place, mode, span);
@@ -7181,22 +7184,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         loop_scope_index: usize,
     ) {
         let span = for_expr.iter.span;
-        if self.builder.kind == BodyKind::Generator
-            && self.exclusive_generator_frame(&source.ty).is_some()
-        {
-            self.diagnostics.push(
-                Diagnostic::new(
-                    DiagnosticCode::Type(TypeCode::Mismatch),
-                    "a generator body cannot iterate another generator frame",
-                    span,
-                )
-                .with_note(
-                    "`for` over a generator frame is only allowed in a function or closure body",
-                ),
-            );
-            self.pop_scope_metadata();
-            return;
-        }
         let Some((generator, arguments, frame_ty)) = self.exclusive_generator_frame(&source.ty)
         else {
             self.internal("generator for-source changed shape during lowering", span);
@@ -7215,11 +7202,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.pop_scope_metadata();
             return;
         };
-        let item_ty = self
-            .inference
-            .iterator(source.ty.clone(), yielded.clone(), span);
-        let _ = item_ty;
-
         let source_ty = source.ty.clone();
         let (source_local, _source_place) = self.new_temp(source_ty.clone(), span);
         self.register_scope_local(source_local);
@@ -8685,6 +8667,14 @@ pub(super) fn substitute_term(
                 .map(|argument| substitute_term(argument, substitution))
                 .collect(),
         },
+    }
+}
+
+fn borrowed_array_span(expression: &ast::Expr) -> Option<Span> {
+    match &strip_parens(expression).kind {
+        ast::ExprKind::Unary(u) if u.op == ast::UnaryOp::Ref
+            && matches!(strip_parens(&u.expr).kind, ast::ExprKind::Array(_)) => Some(u.expr.span),
+        _ => None,
     }
 }
 

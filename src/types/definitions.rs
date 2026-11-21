@@ -31,6 +31,7 @@ pub enum BuiltinType {
     RowView,
     /// Compiler representation of `a..b`. Source syntax does not name it.
     Range,
+    Frame,
     Atomic,
     Task,
     Shared,
@@ -46,6 +47,7 @@ impl BuiltinType {
             BuiltinType::Matrix => "Matrix",
             BuiltinType::RowView => "RowView",
             BuiltinType::Range => "Range",
+            BuiltinType::Frame => "Frame",
             BuiltinType::Atomic => "Atomic",
             BuiltinType::Task => "Task",
             BuiltinType::Shared => "Shared",
@@ -80,11 +82,18 @@ pub struct GenericParam {
 /// A resolved struct field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDef {
+    pub private: bool,
     pub id: FieldId,
     pub name: SymbolId,
     pub ty: TypeId,
     pub span: Span,
     pub index: u32,
+}
+
+impl FieldDef {
+    pub fn visible_at(&self, span: Span) -> bool {
+        !self.private || self.span.file == span.file
+    }
 }
 
 /// A resolved enum variant. Tuple payloads are written in order.
@@ -268,10 +277,11 @@ impl DeclaredSignatures {
         self.overrides.borrow_mut().insert(id, signature);
     }
 
+    /// A definition refers to its declaration even if a MIR signature has the same ID.
     pub fn for_def(&self, def_id: DefId) -> Option<&DeclaredSignature> {
         self.by_def
             .get(&def_id)
-            .and_then(|signature| self.get(*signature))
+            .and_then(|signature| self.entries.get(signature.index()))
     }
 
     pub fn signature_id_for_def(&self, def_id: DefId) -> Option<SignatureId> {
@@ -399,6 +409,7 @@ pub struct CollectOutcome {
 /// All declaration metadata for one compilation.
 #[derive(Debug, Clone)]
 pub struct Definitions {
+    body_ids: BTreeMap<DefId, crate::ids::BodyId>,
     types: Vec<TypeDef>,
     values: BTreeMap<SymbolId, ValueDef>,
     type_names: BTreeMap<SymbolId, TypeDefId>,
@@ -430,6 +441,7 @@ impl Default for Definitions {
 impl Definitions {
     pub fn new() -> Self {
         Self {
+            body_ids: BTreeMap::new(),
             types: Vec::new(),
             values: BTreeMap::new(),
             type_names: BTreeMap::new(),
@@ -741,6 +753,7 @@ impl Definitions {
                         .iter()
                         .enumerate()
                         .map(|(index, field)| FieldDef {
+                            private: false,
                             id: field.id,
                             name: self.intern_name(field.name, diagnostics),
                             ty: field.ty,
@@ -1008,8 +1021,16 @@ impl Definitions {
                         span: definition.span,
                     });
                 }
-                ast::ItemKind::Invalid => {}
+                ast::ItemKind::Interface(_) | ast::ItemKind::InterfaceAlias(_)
+                | ast::ItemKind::Impl(_) | ast::ItemKind::Invalid => {}
             }
+        }
+
+        // A specialized signature can contain the frame of a later generator.
+        // Reserve named body IDs before resolving types. MIR uses the same table.
+        for header in &value_headers {
+            let id = crate::ids::BodyId::from_u32(self.body_ids.len() as u32);
+            self.body_ids.insert(header.def_id, id);
         }
 
         // Phase 2a: resolve struct fields and enum variants.
@@ -1040,6 +1061,7 @@ impl Definitions {
                     continue;
                 };
                 fields.push(FieldDef {
+                    private: field.private,
                     id: field_id,
                     name,
                     ty,
@@ -1333,6 +1355,10 @@ impl Definitions {
         }
     }
 
+    pub(crate) fn body_id(&self, def: DefId) -> crate::ids::BodyId {
+        self.body_ids[&def]
+    }
+
     fn collect_generics(
         &mut self,
         generics: &[ast::GenericParam],
@@ -1560,6 +1586,19 @@ impl TypeResolver<'_> {
         match &ty.kind {
             ast::TypeKind::Primitive(primitive) => self.primitive(*primitive),
             ast::TypeKind::Path(path) => self.path(path),
+            ast::TypeKind::GeneratorFrame { generator, arguments, .. } => {
+                let Some(value) = self.definitions.value(generator).filter(|v| v.kind == ValueKind::Generator) else {
+                    self.diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::Type(TypeCode::UnknownName),
+                        format!("unknown generator `{generator}`"),
+                        ty.span,
+                    ));
+                    return self.types.void();
+                };
+                let body = self.definitions.body_id(value.def_id);
+                let arguments = arguments.iter().map(|arg| self.resolve(arg)).collect();
+                self.types.generator_frame(body, arguments)
+            }
             ast::TypeKind::Tuple(elements) => {
                 let elements = elements
                     .iter()
@@ -1636,7 +1675,7 @@ impl TypeResolver<'_> {
                 }
                 self.types.intern_function_shape(parameters, result)
             }
-            ast::TypeKind::Invalid => {
+            ast::TypeKind::Dyn(_) | ast::TypeKind::Invalid => {
                 self.diagnostics.push(Diagnostic::new(
                     DiagnosticCode::Type(TypeCode::UnknownName),
                     "invalid type syntax",

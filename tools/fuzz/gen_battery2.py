@@ -18,7 +18,7 @@ NEVER = [
     ("never_struct_last", "struct S { a: i64; b: i64; } fn main() -> void { let s = S { a: 1, b: abort() }; }", "abort", ""),
     ("never_field", "struct S { a: i64; b: i64; } fn main() -> void { let s = S { a: 1, b: 2 }; let x: i64 = s.a; print_i64(x); }", "valid", "1"),
     ("never_closure", "fn main() -> void { let f: fn() -> i64 = || abort(); print_i64(f()); }", "abort", ""),
-    ("never_gen_yield", "gen g() -> i64 { yield abort(); } fn main() -> void { let @g = g(); let x = resume(&mut g); drop x; }", "abort", ""),
+    ("never_gen_yield", "gen g() -> i64 { yield abort(); } fn main() -> void { let @g = g(); let x = next(&mut g); drop x; }", "abort", ""),
     ("never_return", "fn f() -> i64 { abort() } fn main() -> void { print_i64(f()); }", "abort", ""),
     ("never_let", "fn main() -> void { let x: i64 = abort(); print_i64(x); }", "abort", ""),
     ("never_while_cond", "fn main() -> void { while (abort()) { } }", "abort", ""),

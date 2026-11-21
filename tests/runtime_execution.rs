@@ -8,7 +8,7 @@
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{analyze_main, compile_source, CompiledProgram};
+use some_lang::driver::{analyze_main, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{BodyId, CellId, FieldId, LocalId, PlaceId, TypeDefId, VariantId};
 use some_lang::mir::{
     AggregateKind, ArgumentConvention, BinaryOp, BodyKind, CallArgument, CallTarget, CleanupReason,
@@ -24,7 +24,7 @@ use some_lang::types::{IntType, RefMode, TypeDefKind, TypeKind};
 use support::mir_builder::{value_argument, ProgramBuilder};
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_source("regression_execution.lang", text)
+    compile_mir_test_source("regression_execution.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 

@@ -16,7 +16,7 @@ use std::process::Command;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, TypeCode};
 use some_lang::driver::{
-    check_main, compile_source, dump_program, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_mir_test_source, dump_program, execute_checked, CheckedProgram, CompiledProgram,
     SomeLangDriver, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
 };
 use some_lang::dump::DumpMode;
@@ -882,7 +882,7 @@ fn run_valid(
 ) -> Result<(), CaseFailure> {
     let class = if run.is_some() { "valid_run" } else { "valid" };
     let text = read_fixture(case.path).map_err(|reason| CaseFailure::new(class, reason))?;
-    let program = compile_source(case.path, &text).map_err(|diagnostics| {
+    let program = compile_mir_test_source(case.path, &text).map_err(|diagnostics| {
         CaseFailure::from_diagnostics(
             class,
             format!(
@@ -969,7 +969,7 @@ fn run_valid(
             };
             let path = path_text(&fixture_path(case.path));
             let mut sources = SourceMap::new();
-            let cli = SomeLangDriver::new(&mut sources, ["run".to_owned(), path]).run();
+            let cli = SomeLangDriver::new(&mut sources, ["run".to_owned(), "--test-output".to_owned(), path]).run();
             if cli.code != expected_exit {
                 return Err(CaseFailure::from_diagnostics(
                     class,
@@ -1054,7 +1054,7 @@ fn run_invalid(
     };
     let text = read_fixture(case.path).map_err(|reason| CaseFailure::new(class, reason))?;
     match stage {
-        Stage::Compile => match compile_source(case.path, &text) {
+        Stage::Compile => match compile_mir_test_source(case.path, &text) {
             Ok(_) => Err(CaseFailure::new(
                 class,
                 format!("expected compilation to be rejected as {expected:?}, but it succeeded"),
@@ -1071,7 +1071,7 @@ fn run_invalid(
             }
         },
         Stage::Check => {
-            let program = compile_source(case.path, &text).map_err(|diagnostics| {
+            let program = compile_mir_test_source(case.path, &text).map_err(|diagnostics| {
                 CaseFailure::from_diagnostics(
                     class,
                     format!(

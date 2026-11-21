@@ -54,7 +54,7 @@ fn dropping_a_suspended_frame_runs_user_cleanup_at_its_active_state() {
         }
         fn main() -> void {
             let @g = ticks();
-            match (resume(&mut g)) {
+            match (next(&mut g)) {
                 Option::Some(n) => { print_i64(n); },
                 Option::None => { abort(); },
             }

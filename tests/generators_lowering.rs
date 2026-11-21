@@ -4,92 +4,14 @@
 //! Generator analysis and runtime resume are deliberately out of scope; the
 //! assertions cover the representation that those later phases consume.
 
-use std::collections::BTreeMap;
-
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, InternalCode};
-use some_lang::driver::compile_source;
-use some_lang::frontend::parse_source;
-use some_lang::ids::{BodyId, DefId, FrameStateId, TypeId};
+use some_lang::driver::{compile_source, CompiledProgram};
+use some_lang::ids::{BodyId, FrameStateId, TypeId};
 use some_lang::mir::body::{BodyKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
-use some_lang::mir::{
-    finalize_program, lower_program, ConstantPool, FinalizeOutput, LowerOutput, SignatureTable,
-};
-use some_lang::source::SourceMap;
-use some_lang::types::definitions::Definitions;
-use some_lang::types::{IntType, TypeInterner, TypeKind};
+use some_lang::types::{IntType, TypeKind};
 
-struct Drafted {
-    output: LowerOutput,
-    definitions: Definitions,
-    types: TypeInterner,
-}
-
-struct Finalized {
-    output: FinalizeOutput,
-    definitions: Definitions,
-    types: TypeInterner,
-    body_of: BTreeMap<DefId, BodyId>,
-}
-
-fn parse_and_collect(text: &str) -> (some_lang::frontend::ast::File, Definitions, TypeInterner) {
-    let mut sources = SourceMap::new();
-    let file = sources
-        .add_file("generators.lang", text)
-        .expect("source file");
-    let parsed = parse_source(file, text);
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "unexpected parse diagnostics: {:?}",
-        parsed.diagnostics
-    );
-    let collected = Definitions::collect(&parsed.file);
-    assert!(
-        collected.diagnostics.is_empty(),
-        "unexpected collection diagnostics: {:?}",
-        collected.diagnostics
-    );
-    (parsed.file, collected.definitions, collected.types)
-}
-
-fn draft(text: &str) -> Drafted {
-    let (file, definitions, mut types) = parse_and_collect(text);
-    let mut signatures = SignatureTable::new();
-    let mut constants = ConstantPool::new();
-    let output = lower_program(
-        &file,
-        &definitions,
-        &mut types,
-        &mut signatures,
-        &mut constants,
-    );
-    Drafted {
-        output,
-        definitions,
-        types,
-    }
-}
-
-fn finalized(text: &str) -> Finalized {
-    let drafted = draft(text);
-    assert!(
-        drafted.output.diagnostics.is_empty(),
-        "unexpected lowering diagnostics: {:?}",
-        drafted.output.diagnostics
-    );
-    let body_of = drafted.output.program.body_of.clone();
-    let mut types = drafted.types;
-    let output = finalize_program(drafted.output.program, &mut types, &drafted.definitions);
-    assert!(
-        output.diagnostics.is_empty(),
-        "unexpected finalization diagnostics: {:?}",
-        output.diagnostics
-    );
-    Finalized {
-        output,
-        definitions: drafted.definitions,
-        types,
-        body_of,
-    }
+fn finalized(text: &str) -> CompiledProgram {
+    compile(text).unwrap_or_else(|ds| panic!("{ds:?}"))
 }
 
 fn compile(text: &str) -> Result<some_lang::driver::CompiledProgram, Vec<Diagnostic>> {
@@ -100,7 +22,7 @@ fn compile(text: &str) -> Result<some_lang::driver::CompiledProgram, Vec<Diagnos
 fn generator_iteration_cleans_each_body_local_once_on_the_backedge() {
     let program = finalized(
         "gen one() -> i64 { yield 1; }
-        fn main() -> void { let @g = one(); for (item in &mut g) { print_i64(item); } }",
+        fn main() -> void { let @g = one(); for (item in &mut g) { let seen = item; } }",
     );
     let body = program.body("main");
     let mut checked = false;
@@ -130,7 +52,12 @@ fn generator_iteration_cleans_each_body_local_once_on_the_backedge() {
     assert!(checked, "expected scope cleanup before the resume edge");
 }
 
-impl Finalized {
+trait FrameInspection {
+    fn body(&self, name: &str) -> &TypedBody;
+    fn suspends(&self, body: &TypedBody) -> Vec<(FrameStateId, some_lang::ids::BlockId)>;
+}
+
+impl FrameInspection for CompiledProgram {
     fn body(&self, name: &str) -> &TypedBody {
         let def = self
             .definitions
@@ -141,8 +68,7 @@ impl Finalized {
             .body_of
             .get(&def)
             .unwrap_or_else(|| panic!("missing body for {name}"));
-        self.output
-            .bodies
+        self.bodies
             .iter()
             .find(|body| body.id == id)
             .unwrap_or_else(|| panic!("missing typed body {id}"))
@@ -197,7 +123,6 @@ fn generator_body_records_suspends_states_and_a_complete_layout() {
     assert_eq!(body.kind, BodyKind::Generator);
 
     let signature = finalized
-        .output
         .signatures
         .get(body.signature)
         .expect("generator signature");
@@ -208,7 +133,6 @@ fn generator_body_records_suspends_states_and_a_complete_layout() {
     );
 
     let layout = finalized
-        .output
         .frame_layouts
         .get(&body.id)
         .expect("counter frame layout");
@@ -254,7 +178,7 @@ fn constructor_and_resume_calls_have_frame_and_option_types() {
     }\n\
     fn main() -> void {\n\
         let @g = counter(3);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
     }\n";
     let finalized = finalized(text);
     let generator = finalized.body("counter");
@@ -321,7 +245,7 @@ fn generic_generator_substitutes_its_yielded_type_at_resume() {
     }\n\
     fn main() -> void {\n\
         let @g = identity(7);\n\
-        let a = resume(&mut g);\n\
+        let a = next(&mut g);\n\
     }\n";
     let finalized = finalized(text);
     let main = finalized.body("main");
@@ -359,13 +283,13 @@ fn generic_generator_substitutes_its_yielded_type_at_resume() {
 }
 
 #[test]
-fn resume_accepts_a_frame_value_moved_into_the_operation() {
+fn next_accepts_a_relocated_frame() {
     let text = "gen counter(n: i64) -> i64 {\n\
         yield n;\n\
     }\n\
     fn main() -> void {\n\
         let g = counter(3);\n\
-        let a = resume(move g);\n\
+        let @relocated = move g; let a = relocated.next();\n\
     }\n";
     let finalized = finalized(text);
     let main = finalized.body("main");
@@ -398,7 +322,7 @@ fn multiple_yields_get_deterministic_distinct_states() {
     let suspends = first.suspends(body);
     assert_eq!(suspends.len(), 2);
     assert_ne!(suspends[0].0, suspends[1].0);
-    let layout = first.output.frame_layouts.get(&body.id).expect("layout");
+    let layout = first.frame_layouts.get(&body.id).expect("layout");
     assert_eq!(layout.states.len(), 4);
     assert_eq!(layout.completed_state.index(), 3);
     for (state, continuation) in &suspends {
@@ -410,12 +334,8 @@ fn multiple_yields_get_deterministic_distinct_states() {
 
     let second_body = second.body("values");
     let second_suspends = second.suspends(second_body);
-    let shape = |finalized: &Finalized, body: &TypedBody| {
-        let layout = finalized
-            .output
-            .frame_layouts
-            .get(&body.id)
-            .expect("layout");
+    let shape = |finalized: &CompiledProgram, body: &TypedBody| {
+        let layout = finalized.frame_layouts.get(&body.id).expect("layout");
         finalized
             .suspends(body)
             .into_iter()
@@ -516,14 +436,14 @@ fn question_mark_in_a_generator_is_a_clear_rejection() {
 fn resume_of_a_non_generator_is_rejected() {
     let text = "fn main() -> void {\n\
         let @x: i64 = 1;\n\
-        let y = resume(&mut x);\n\
+        let y = next(&mut x);\n\
     }\n";
     let diagnostics = compile(text).expect_err("resume of a non-generator must be rejected");
     assert_no_internal_defects(&diagnostics);
     assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("`resume` requires a generator frame")),
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("no matching impl")),
         "{diagnostics:?}"
     );
 }

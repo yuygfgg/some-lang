@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use some_lang::analysis::{analyze_body, AnalysisLimits, ContextShape};
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_source, run_cli, CompiledProgram, EXIT_SUCCESS,
+    analyze_main, check_main, compile_mir_test_source, run_cli, CompiledProgram, EXIT_SUCCESS,
 };
 use some_lang::ids::{CallSiteId, IntrinsicId};
 use some_lang::mir::{BodyKind, CallTarget, TerminatorKind};
@@ -24,7 +24,7 @@ use some_lang::types::{IntType, TypeInterner};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text).unwrap_or_else(|diagnostics| {
+    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }
@@ -63,7 +63,7 @@ fn intrinsic_ids(program: &CompiledProgram) -> Vec<IntrinsicId> {
 
 fn prelude_for_analysis() -> Prelude {
     let mut types = TypeInterner::new();
-    Prelude::new(&mut types)
+    Prelude::for_mir_tests(&mut types)
 }
 
 struct TempSource {
@@ -164,8 +164,8 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("try_row_layout", IntrinsicKind::TryRowLayout),
         ("element_mut", IntrinsicKind::ElementMut),
         ("recombine_rows", IntrinsicKind::RecombineRows),
-        ("print", IntrinsicKind::Print),
-        ("print_i64", IntrinsicKind::PrintI64),
+        ("test_emit", IntrinsicKind::TestEmit),
+        ("bit_cast", IntrinsicKind::BitCast),
         ("parse_i64", IntrinsicKind::ParseI64),
         ("abort", IntrinsicKind::Abort),
         ("split_at", IntrinsicKind::SplitAt),
@@ -228,7 +228,7 @@ fn print_and_abort_are_dispatched_by_intrinsic_id() {
     );
     let print_ids = intrinsic_ids(&print_program);
     assert_eq!(print_ids.len(), 1);
-    assert_eq!(prelude.kind(print_ids[0]), Some(IntrinsicKind::Print));
+    assert_eq!(prelude.kind(print_ids[0]), Some(IntrinsicKind::TestEmit));
     let print_report = analyze_main(&print_program, &AnalysisLimits::default())
         .expect("print analysis via its intrinsic id");
     assert!(!print_report.analysis.bad);

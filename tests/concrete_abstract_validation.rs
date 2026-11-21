@@ -11,7 +11,7 @@ use some_lang::analysis::{
     AbstractState, AnalysisLimits, BaseState, MayFact, MustFact, PartitionKey,
 };
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_source, CheckedProgram, CompiledProgram,
+    build_runtime_program, check_main, compile_mir_test_source, CheckedProgram, CompiledProgram,
 };
 use some_lang::ids::{AllocationRoleId, CellId, LoanOriginId, LoanRoleId, SlotId, StorageRoleId};
 use some_lang::runtime::{
@@ -25,7 +25,7 @@ use some_lang::validation::{
 };
 
 fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_source(name, text)
+    compile_mir_test_source(name, text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
