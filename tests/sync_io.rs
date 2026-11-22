@@ -163,13 +163,20 @@ fn native_files_streams_and_formatters() {
 fn closed_stdout_pipe_returns_epipe_for_write_and_write_all() {
     let program = check(&format!(
         r#"import /io as io;
-        fn main() -> void {{
+        fn check_writes() -> void {{
             match (io::write(io::stdout(), "a")) {{
                 Result::Err(io::IoError::Os({epipe})) => {{}}, _ => abort(),
             }}
             match (io::write_all(io::stdout(), "b")) {{
                 Result::Err(io::IoError::Os({epipe})) => {{}}, _ => abort(),
             }}
+        }}
+        fn main() -> void {{
+            let a = spawn(|| check_writes());
+            let b = spawn(|| check_writes());
+            check_writes();
+            join(move a);
+            join(move b);
         }}"#,
         epipe = libc::EPIPE,
     ))
@@ -177,13 +184,51 @@ fn closed_stdout_pipe_returns_epipe_for_write_and_write_all() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("broken_pipe");
     some_lang::native::build(&program, &exe, Default::default()).unwrap();
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let output = std::process::Command::new(exe)
-        .stdout(writer)
+    for workers in ["1", "2", "4"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(&exe)
+            .env("SOME_WORKERS", workers)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+fn darwin_fixture(inputs: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("fixture");
+    let clang = std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into());
+    let result = std::process::Command::new(clang)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-std=c11", "-pthread", "src/native/io.c"])
+        .args(inputs)
+        .arg("-o")
+        .arg(&exe)
         .output()
         .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output =
+        native::run_command(std::process::Command::new(&exe).current_dir(dir.path())).unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+#[test]
+fn darwin_write_preserves_host_sigpipe_policy() {
+    darwin_fixture(&["tests/support/macos/native_sigpipe.c"]);
+}
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+#[test]
+fn concurrent_darwin_io_preserves_descriptor_state_and_short_counts() {
+    darwin_fixture(&["tests/support/macos/native_async_io.c", "src/native/io_darwin.c"]);
 }
 
 #[cfg(feature = "native")]
@@ -228,4 +273,68 @@ fn native_stdin_and_invalid_paths() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, bytes);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn a_parked_pipe_reader_releases_its_only_worker_to_the_writer() {
+    let program = check(r#"
+        import /io as io;
+        fn main() -> void {
+            let producer = spawn(|| io::write_all(io::stdout(), "ok"));
+            let @data: [u8; 2] = [0, 0];
+            match (io::read_exact(io::stdin(), &mut data[..])) {
+                Result::Ok(()) => {}, _ => abort(),
+            }
+            match (join(move producer)) { Result::Ok(()) => {}, _ => abort(), }
+            if (data[0] != 111 || data[1] != 107) { abort(); }
+        }"#).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("pipe");
+    for optimize in [false, true] {
+        some_lang::native::build(&program, &exe, some_lang::native::BuildOptions {
+            optimize, ..Default::default()
+        }).unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let child = std::process::Command::new(&exe).env("SOME_WORKERS", "1")
+            .stdin(reader).stdout(writer).spawn().unwrap();
+        assert!(native::finish(child).unwrap().success());
+    }
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn io_helpers_handle_short_buffers_empty_files_and_early_eof() {
+    let program = check(r#"
+        import /io as io;
+        fn check_files() -> Result<void, io::IoError> {
+            let @buf: [u8; 2] = [0, 0];
+            io::write_file("source", "abcdef")?;
+            let src = io::open_read("source")?;
+            let dst = io::create("copy")?;
+            match (io::copy(io::descriptor(&src), io::descriptor(&dst), &mut buf[0..0])) {
+                Result::Err(io::IoError::EmptyBuffer) => {}, _ => abort(),
+            }
+            let count = io::copy(io::descriptor(&src), io::descriptor(&dst), &mut buf[..])?;
+            io::close(move dst)?;
+            if (count != 6) { abort(); }
+            io::read_exact(io::descriptor(&src), &mut buf[0..0])?;
+            match (io::read_exact(io::descriptor(&src), &mut buf[..])) {
+                Result::Err(io::IoError::UnexpectedEof) => {}, _ => abort(),
+            }
+            let data = io::read_file("copy", &mut buf[..])?;
+            if (len(&data[..]) != 6 || data[5] != 102) { abort(); }
+            io::write_file("copy", "")?;
+            let empty = io::read_file("copy", &mut buf[..])?;
+            if (len(&empty[..]) != 0) { abort(); }
+            io::close(move src)
+        }
+        fn main() -> void { match (check_files()) { Result::Ok(()) => {}, _ => abort(), } }
+    "#).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("helpers");
+    some_lang::native::build(&program, &exe, Default::default()).unwrap();
+    let output = native::run_command(std::process::Command::new(exe)
+        .current_dir(dir.path()).env("SOME_WORKERS", "1")).unwrap();
+    assert!(output.status.success(), "{output:?}");
 }

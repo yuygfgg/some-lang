@@ -9,7 +9,7 @@ use super::partitions::PartitionKey;
 use super::shape::ContextShape;
 use super::state::{AbstractState, BaseState};
 use super::transfer::transfer_operation;
-use crate::ids::ProgramPoint;
+use crate::ids::{ImplementationId, ProgramPoint, SlotId};
 use crate::mir::{Operand, OperationKind, TypedBody};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,6 +114,25 @@ impl PartialEq for PointStates {
 impl Eq for PointStates {}
 
 impl PointStates {
+    /// Implementations held by each slot at any reached point in this context.
+    /// Both sides of a toggle belong to its history, so the deltas suffice.
+    pub(super) fn callable_candidates(&self) -> BTreeMap<SlotId, BTreeSet<ImplementationId>> {
+        let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut record = |fact: &MayFact| {
+            if let MayFact::Implementation(slot, implementation) = *fact {
+                candidates.entry(slot).or_default().insert(implementation);
+            }
+        };
+        for change in self.records.values().flat_map(|r| &r.changes) {
+            match change {
+                Change::Create(_, state) => state.may().into_iter().flatten().for_each(&mut record),
+                Change::Toggle(_, may, _) => may.iter().for_each(&mut record),
+                Change::Remove(_) => {}
+            }
+        }
+        candidates
+    }
+
     /// Append the ordinary transfer delta for independent scalar locals. With
     /// no loans, aggregate fields, or partitions, all other facts are invariant.
     /// Joins and operations with a wider footprint use the full transfer.

@@ -8,6 +8,10 @@ mod debug;
 mod emit;
 #[cfg(feature = "native")]
 mod ffi;
+#[cfg(feature = "native")]
+mod stack_abi;
+#[cfg(feature = "native")]
+mod stack_codegen;
 
 #[cfg(feature = "native")]
 use std::fs;
@@ -149,8 +153,8 @@ pub fn build_with_inputs(
         "program.o"
     });
     let adapters = ffi::adapters(checked)?;
-    let (bitcode, objects) = compile_shims(temp.path(), adapters, options, inputs)?;
-    artifact::write(checked, options, &module, bitcode.as_deref())?;
+    let (bitcode, mut objects) = compile_shims(temp.path(), adapters, options, inputs)?;
+    objects.extend(artifact::write(checked, options, &module, bitcode.as_deref())?);
     let artifact = if options.emit_llvm {
         module
     } else {
@@ -216,6 +220,7 @@ fn compile_shims(
     let bitcode = if let Some(adapters) = adapters {
         fs::create_dir(&include_dir).map_err(|e| e.to_string())?;
         write("include/some_lang_ffi.h", &adapters.header)?;
+        write("include/some_event.h", include_str!("some_event.h"))?;
         write("rt.h", include_str!("rt.h"))?;
         let source = write("adapters.c", &adapters.source)?;
         let bc = dir.join("adapters.bc");

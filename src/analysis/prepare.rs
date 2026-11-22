@@ -20,9 +20,9 @@ use crate::analysis::shape::{
     ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles, StorageOriginSite,
 };
 use crate::ids::{
-    AllocationRoleId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx, LoanOriginId,
-    LoanRoleId, LocalId, PlaceId, ProgramPoint, SelectionId, SignatureId, SlotId, StorageOriginId,
-    StorageRoleId, TypeId, VariantId,
+    AllocationRoleId, BlockId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx,
+    LoanOriginId, LoanRoleId, LocalId, PlaceId, ProgramPoint, SelectionId, SignatureId, SlotId,
+    StorageOriginId, StorageRoleId, TypeId, VariantId,
 };
 use crate::mir::{
     build_cleanup_sets, AggregateKind, BodyKind, CallTarget, CleanupSetTable, Constant,
@@ -406,6 +406,43 @@ pub struct PreparedBodyShape {
 }
 
 impl PreparedBodyShape {
+    /// Blocks that can execute for an arbitrary entry to this body.
+    /// Only caller-independent constants and aborts can exclude an edge.
+    pub(crate) fn possible_blocks(&self, body: &TypedBody) -> BTreeSet<BlockId> {
+        let mut reached = BTreeSet::new();
+        let mut pending = vec![body.entry];
+        while let Some(id) = pending.pop() {
+            if !reached.insert(id) {
+                continue;
+            }
+            let block = &body.blocks[id];
+            let point = ProgramPoint::terminator(id, block.operations.len() as u32);
+            if self.shape.intrinsic_kind(point) == Some(IntrinsicKind::Abort) {
+                continue;
+            }
+            let term = &block.terminator.kind;
+            if let TerminatorKind::Branch {
+                condition,
+                then_block,
+                else_block,
+            } = term
+            {
+                let known = match condition {
+                    crate::mir::Operand::Local(local) => self.shape.branch_constant(*local),
+                    crate::mir::Operand::Constant(id) => {
+                        self.shape.boolean_literals.get(id).copied()
+                    }
+                };
+                if let Some(value) = known {
+                    pending.push(if value { *then_block } else { *else_block });
+                    continue;
+                }
+            }
+            pending.extend(crate::mir::successors(term));
+        }
+        reached
+    }
+
     /// The reserved internal self-loan roles, when this is a generator body.
     pub fn generator_internal_roles(&self) -> Option<&GeneratorInternalRoles> {
         self.shape.generator_internal_roles()
@@ -4090,6 +4127,8 @@ pub fn prepare_body_shape_with_constants(
 #[derive(Clone, Debug, Default)]
 pub struct PreparedBodyShapeTable {
     pub(super) field_allocator: RoleAllocator,
+    pub(crate) foreign_callbacks: BTreeSet<BodyId>,
+    pub(crate) opaque_may_park: BTreeSet<BodyId>,
     pub(crate) destructors: BTreeMap<crate::ids::TypeDefId, (BodyId, LoanRoleId)>,
     entries: BTreeMap<BodyId, PreparedBodyShape>,
     instantiated: BTreeMap<(BodyId, Vec<TypeId>), ContextShape>,

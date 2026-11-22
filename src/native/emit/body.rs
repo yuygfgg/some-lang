@@ -95,6 +95,19 @@ impl<'m, 'a> Function<'m, 'a> {
         self.module.ir.store_array(self.args, values);
         self.args
     }
+    fn invoke_callable(
+        &mut self,
+        site: CallSiteId,
+        target: Value,
+        out: Value,
+        env: Value,
+        args: Value,
+    ) {
+        let proved = self.module.no_park_calls.get(&self.body.id)
+            .is_some_and(|sites| sites.contains(&site));
+        let gate = if proved { "sl_on_worker_stack" } else { "sl_call_on_stacklet" };
+        self.module.ir.call(gate, Void, &[out, env, args, target]);
+    }
     pub fn emit(mut self) -> Result<()> {
         self.module
             .debug
@@ -212,6 +225,7 @@ impl<'m, 'a> Function<'m, 'a> {
                 self.module.ir.unreachable();
             }
             Call {
+                site,
                 target,
                 arguments,
                 destination,
@@ -229,9 +243,7 @@ impl<'m, 'a> Function<'m, 'a> {
                     CallTarget::Direct(body) => {
                         let callee = self.module.direct(*body, types)?;
                         let argv = self.argv(&args);
-                        self.module
-                            .ir
-                            .invoke(callee, &[dest, self.module.ir.null(), argv]);
+                        self.invoke_callable(*site, callee, dest, self.module.ir.null(), argv);
                     }
                     CallTarget::Callable(place) => {
                         let closure = self.place(*place)?.0;
@@ -239,7 +251,8 @@ impl<'m, 'a> Function<'m, 'a> {
                             .split_first()
                             .ok_or("callable has no hidden environment")?;
                         let argv = self.argv(params);
-                        self.module.ir.call("sl_call", Void, &[dest, closure, argv]);
+                        let dispatch = self.module.ir.defined_function("sl_call")?;
+                        self.invoke_callable(*site, dispatch, dest, closure, argv);
                         self.module.ir.call("rt_drop", Void, &[*env]);
                     }
                     CallTarget::GeneratorConstructor(body) => {

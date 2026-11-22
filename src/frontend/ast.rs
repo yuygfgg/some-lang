@@ -160,12 +160,20 @@ pub struct Parameter {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignBinding {
+    /// The compiler supplies the definition for a private runtime binding.
+    pub(crate) runtime: bool,
+    /// The C symbol before module binding qualifies the source name.
+    pub symbol: String,
+    pub no_park: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
     pub name: String,
     pub selector: Option<ReceiverSelector>,
-    /// The C symbol before module binding qualifies the source name.
-    pub foreign_symbol: Option<String>,
+    pub foreign: Option<ForeignBinding>,
     pub name_span: Span,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Parameter>,

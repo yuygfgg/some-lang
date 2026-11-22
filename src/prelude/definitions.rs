@@ -151,6 +151,7 @@ pub enum IntrinsicKind {
     FfiIsNull,
     /// Produce an unconstrained scalar or handle in a foreign analysis model.
     ModelUnknown,
+    /// Declare a possible suspension in a foreign model.
     /// A registered intrinsic without an analysis-specific kind yet.
     Other,
 }

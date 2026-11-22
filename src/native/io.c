@@ -1,10 +1,12 @@
-// POSIX byte I/O for the standard library. Return a negative errno on failure.
+// macOS byte I/O for the standard library. Return a negative errno on failure.
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,31 +20,72 @@ int64_t some_fd_read(int32_t fd, uint8_t *dst, size_t size) {
     return n < 0 ? -errno : n;
 }
 
-int64_t some_fd_write(int32_t fd, const uint8_t *src, size_t size) {
-    sigset_t pipe_signal, previous, pending;
-    sigemptyset(&pipe_signal);
-    sigaddset(&pipe_signal, SIGPIPE);
-    int error = pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
-    if (error) return -error;
-
-    // Standard signals coalesce. Preserve a SIGPIPE that predates this write.
-    sigpending(&pending);
-    int already_pending = sigismember(&pending, SIGPIPE);
+static int64_t write_bytes(int fd, const uint8_t *src, size_t size) {
     ssize_t n;
     do {
         n = write(fd, src, size > SSIZE_MAX ? SSIZE_MAX : size);
     } while (n < 0 && errno == EINTR);
-    int64_t result = n < 0 ? -errno : n;
-    if (result == -EPIPE && !already_pending) {
-        // If the process ignores SIGPIPE, there might be no signal to consume.
-        sigpending(&pending);
-        if (sigismember(&pending, SIGPIPE)) {
-            int received;
-            sigwait(&pipe_signal, &received);
-        }
+    return n < 0 ? -errno : n;
+}
+
+// Darwin sends SIGPIPE to the process. F_SETNOSIGPIPE covers the open file
+// description, including duplicate descriptors. Serialize overlapping writes
+// to the same pipe while its option is temporarily enabled.
+typedef struct pipe_writer {
+    dev_t device;
+    ino_t inode;
+    struct pipe_writer *next;
+} pipe_writer;
+
+static pipe_writer *writers;
+static pthread_mutex_t writers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t writer_done = PTHREAD_COND_INITIALIZER;
+
+static int writing_pipe(dev_t device, ino_t inode) {
+    for (pipe_writer *w = writers; w; w = w->next)
+        if (w->device == device && w->inode == inode) return 1;
+    return 0;
+}
+
+static int64_t write_pipe(int fd, const struct stat *st, const uint8_t *src, size_t size) {
+    pipe_writer writer = { .device = st->st_dev, .inode = st->st_ino };
+    pthread_mutex_lock(&writers_lock);
+    while (writing_pipe(writer.device, writer.inode))
+        pthread_cond_wait(&writer_done, &writers_lock);
+    writer.next = writers;
+    writers = &writer;
+    pthread_mutex_unlock(&writers_lock);
+
+    int previous = fcntl(fd, F_GETNOSIGPIPE);
+    int64_t result;
+    if (previous < 0 || (!previous && fcntl(fd, F_SETNOSIGPIPE, 1) < 0)) {
+        result = -errno;
+    } else {
+        result = write_bytes(fd, src, size);
+        if (!previous && fcntl(fd, F_SETNOSIGPIPE, 0) < 0 && result >= 0) result = -errno;
     }
-    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+    pthread_mutex_lock(&writers_lock);
+    pipe_writer **link = &writers;
+    while (*link != &writer) link = &(*link)->next;
+    *link = writer.next;
+    pthread_cond_broadcast(&writer_done);
+    pthread_mutex_unlock(&writers_lock);
     return result;
+}
+
+int64_t some_fd_write(int32_t fd, const uint8_t *src, size_t size) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -errno;
+    if (S_ISFIFO(st.st_mode)) return write_pipe(fd, &st, src, size);
+    if (S_ISSOCK(st.st_mode)) {
+        ssize_t n;
+        do {
+            n = send(fd, src, size > SSIZE_MAX ? SSIZE_MAX : size, MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        return n < 0 ? -errno : n;
+    }
+    return write_bytes(fd, src, size);
 }
 
 int32_t some_fd_open(const uint8_t *path, size_t size, int32_t mode) {

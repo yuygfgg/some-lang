@@ -104,6 +104,15 @@ pub struct ContextData {
     pub bad_reasons: BTreeMap<ProgramPoint, FailureReason>,
     /// The context can abort without a continuing exit.
     pub may_abort: bool,
+    /// Whether this invocation can suspend its current task.
+    pub may_park: bool,
+    /// Parking caused by instructions, callbacks, and cleanup inside the body.
+    /// For a foreign model this excludes the opaque implementation itself.
+    pub body_may_park: bool,
+    /// Implicit cleanup can enter this body with state outside the tabulated entries.
+    pub(crate) has_opaque_entry: bool,
+    /// Ordinary call sites whose targets are safe on a worker stack in this context.
+    pub(crate) no_park_calls: BTreeSet<CallSiteId>,
     /// Reached blocks that can abort, used to select effects for one resume.
     pub(crate) abort_blocks: BTreeSet<BlockId>,
     /// Waiters that observe this context's exits.
@@ -123,6 +132,10 @@ impl ContextData {
             bad_points: BTreeSet::new(),
             bad_reasons: BTreeMap::new(),
             may_abort: false,
+            may_park: true,
+            body_may_park: true,
+            has_opaque_entry: false,
+            no_park_calls: BTreeSet::new(),
             abort_blocks: BTreeSet::new(),
             waiters: BTreeSet::new(),
         }

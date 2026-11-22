@@ -668,7 +668,7 @@ impl DynamicViews {
             let f = FnDef {
                 name: format!("<dyn:{src}:as:{dst}>"),
                 selector: None,
-                foreign_symbol: None,
+                foreign: None,
                 name_span: span,
                 generics: conversion_parameters(from, to),
                 params: vec![Parameter {
@@ -736,7 +736,7 @@ impl DynamicViews {
                     name_span: span,
                     span,
                     selector: None,
-                    foreign_symbol: None,
+                    foreign: None,
                     generics: parameters,
                     params: vec![Parameter {
                         name: "<source>".into(),

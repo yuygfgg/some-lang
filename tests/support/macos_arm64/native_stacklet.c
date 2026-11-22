@@ -1,0 +1,182 @@
+// macOS arm64 fixture for the stack switch and Darwin alternate signal stack.
+#define _DARWIN_C_SOURCE
+#include "stack_runtime.h"
+
+#include <assert.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+
+enum { depth = 24 };
+typedef struct live {
+    struct live *parent;
+    uintptr_t mark;
+    unsigned char data[224];
+} live;
+
+typedef struct {
+    sl_task_stack stack;
+    live *head;
+    unsigned calls, returns;
+    uintptr_t worker_low, worker_high;
+} fixture;
+
+void walk(rt_cell *, rt_cell *, rt_cell **);
+void large(rt_cell *, rt_cell *, rt_cell **);
+void bad_park(rt_cell *, rt_cell *, rt_cell **);
+void check_registers(sl_task_stack *);
+
+typedef struct { double v[4]; } float_result;
+typedef struct { uintptr_t v[4]; } indirect_result;
+float_result mixed(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                   uintptr_t, double, double, double, double, double, double, double, double);
+indirect_result indirect(uintptr_t);
+
+float_result mixed_impl(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e,
+                        uintptr_t f, uintptr_t g, uintptr_t h, double i, double j, double k,
+                        double l, double m, double n, double o, double p) {
+    volatile char space[12288];
+    for (size_t index = 0; index < sizeof(space); ++index) space[index] = (char)index;
+    return (float_result){{a * i + b * j, c * k + d * l, e * m + f * n,
+                           g * o + h * p + space[1]}};
+}
+
+indirect_result indirect_impl(uintptr_t seed) {
+    volatile char space[12288];
+    for (size_t i = 0; i < sizeof(space); ++i) space[i] = (char)i;
+    return (indirect_result){{seed, seed + 1, seed + 2, seed + space[3]}};
+}
+
+static atomic_bool arm_signal;
+static volatile sig_atomic_t delivered;
+static uintptr_t signal_low, signal_high;
+static pthread_t receiver;
+
+static void handler(int signo) {
+    uintptr_t local = (uintptr_t)&signo;
+    delivered = local >= signal_low && local < signal_high ? 1 : -1;
+}
+
+static void *send_signal(void *unused) {
+    (void)unused;
+    while (!atomic_load_explicit(&arm_signal, memory_order_acquire)) {}
+    assert(pthread_kill(receiver, SIGUSR1) == 0);
+    return NULL;
+}
+
+__attribute__((noinline))
+static int native_recurse(fixture *f, int n) {
+    volatile unsigned char area[512];
+    area[n] = (unsigned char)n;
+    uintptr_t address = (uintptr_t)area;
+    assert(address >= f->worker_low && address + sizeof(area) <= f->worker_high);
+    if (!n) return 0;
+    return native_recurse(f, n - 1) + area[n];
+}
+
+static void on_native(rt_cell *out, rt_cell *env, rt_cell **args) {
+    fixture *f = (void *)out;
+    assert(env == (rt_cell *)f->head && args == (rt_cell **)&f->head);
+    uint64_t growths = f->stack.growths;
+    assert(native_recurse(f, 64) == 64 * 65 / 2);
+    assert(f->stack.growths == growths);
+}
+
+/* Clang's final frame sizes for these two functions feed the assembly
+   veneers at both optimization levels. Every other external call on the
+   success path uses a known assembly entry or the explicit native gate. */
+void walk_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
+    fixture *f = (void *)out;
+    assert(env == (rt_cell *)f && args == (rt_cell **)&f->head);
+    unsigned level = f->calls++;
+    live frame;
+    frame.parent = f->head;
+    frame.mark = level;
+    frame.data[level] = 123;
+    f->head = &frame;
+    if (f->calls == depth)
+        sl_call_on_stacklet(out, env, args, large);
+    else
+        sl_call_on_stacklet(out, env, args, walk);
+    assert(f->head == &frame && frame.data[level] == 123);
+    assert(frame.mark == level + depth);
+    f->head = frame.parent;
+    ++f->returns;
+}
+
+void large_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
+    fixture *f = (void *)out;
+    assert(env == (rt_cell *)f && args == (rt_cell **)&f->head);
+    volatile unsigned char big[6144];
+    for (size_t i = 0; i < sizeof(big); ++i) big[i] = (unsigned char)i;
+    float_result fp = mixed(1, 2, 3, 4, 5, 6, 7, 8, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5);
+    assert(fp.v[0] == 6.5 && fp.v[1] == 28.5 && fp.v[2] == 66.5 && fp.v[3] == 121.5);
+    indirect_result r = indirect(100);
+    for (unsigned i = 0; i < 4; ++i) assert(r.v[i] == 100 + i);
+    sl_on_worker_stack(out, (rt_cell *)f->head, args, on_native);
+    atomic_store_explicit(&arm_signal, true, memory_order_release);
+    while (!delivered) {}
+    assert(delivered == 1);
+    check_registers(&f->stack);
+    for (size_t i = 0; i < sizeof(big); ++i) assert(big[i] == (unsigned char)i);
+}
+
+static void illegal_borrow(rt_cell *out, rt_cell *env, rt_cell **args) {
+    (void)env;
+    (void)args;
+    sl_stack_suspend(&((fixture *)out)->stack);
+}
+
+void bad_park_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
+    sl_on_worker_stack(out, env, args, illegal_borrow);
+}
+
+int main(int argc, char **argv) {
+    struct sigaction action = { .sa_handler = handler, .sa_flags = SA_ONSTACK };
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGUSR1, &action, NULL) == 0);
+    sl_worker_stack worker;
+    sl_stack_worker_enter(&worker);
+    stack_t alt;
+    assert(sigaltstack(NULL, &alt) == 0);
+    signal_low = (uintptr_t)alt.ss_sp;
+    signal_high = signal_low + alt.ss_size;
+    receiver = pthread_self();
+    pthread_t sender;
+    assert(pthread_create(&sender, NULL, send_signal, NULL) == 0);
+    fixture tasks[2] = {0};
+
+    for (unsigned i = 0; i < 2; ++i) {
+        fixture *f = &tasks[i];
+        f->worker_high = (uintptr_t)pthread_get_stackaddr_np(receiver);
+        f->worker_low = f->worker_high - pthread_get_stacksize_np(receiver);
+        sl_func entry = argc > 1 && strcmp(argv[1], "bad-park") == 0 ? bad_park : walk;
+        sl_stack_init(&f->stack, entry, (rt_cell *)f, (rt_cell *)f, (rt_cell **)&f->head);
+        assert((uintptr_t)f->stack.context.sp - (uintptr_t)f->stack.current
+               == SL_SEGMENT_DATA + SL_INITIAL_CAPACITY);
+        sl_stack_resume(&worker, &f->stack);
+        assert(!f->stack.finished);
+        assert(f->stack.growths >= 3 && f->stack.worker_calls == 1);
+        assert(((uintptr_t)f->stack.context.sp & 15) == 0);
+        unsigned n = depth;
+        for (live *p = f->head; p; p = p->parent) {
+            uintptr_t address = (uintptr_t)p;
+            assert(address < f->worker_low || address >= f->worker_high);
+            assert(p->mark == --n);
+            p->mark += depth;
+        }
+        assert(n == 0);
+    }
+
+    for (unsigned i = 0; i < 2; ++i) {
+        fixture *f = &tasks[i];
+        sl_stack_resume(&worker, &f->stack);
+        assert(f->stack.finished && !f->head && f->returns == depth);
+        sl_stack_destroy(&f->stack);
+    }
+    assert(pthread_join(sender, NULL) == 0);
+    sl_stack_worker_leave(&worker);
+    return 0;
+}

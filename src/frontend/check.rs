@@ -38,7 +38,7 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
                 checker.check_body(
                     &function.params,
                     &function.body,
-                    function.foreign_symbol.is_some(),
+                    function.foreign.is_some(),
                 );
             }
             ast::ItemKind::Gen(generator) => {
@@ -402,7 +402,7 @@ impl SourceChecker<'_> {
                 self.check_value_path(path);
                 if self
                     .global_value(path)
-                    .is_some_and(|value| value.foreign_symbol.is_some())
+                    .is_some_and(|value| value.foreign.is_some())
                 {
                     self.diagnostics.push(Diagnostic::new(
                         DiagnosticCode::Type(TypeCode::Mismatch),
@@ -683,26 +683,37 @@ impl SourceChecker<'_> {
         let Some(value) = self.global_value(path) else {
             return;
         };
-        let intrinsic = value
-            .intrinsic
-            .and_then(|id| self.definitions.intrinsic(id));
-        let message = if value.foreign_symbol.is_some() && !self.unsafe_allowed {
-            "calling an external C function requires an `unsafe` block"
-        } else if !self.in_foreign_model
-            && intrinsic.is_some_and(|def| def.intrinsic_kind == IntrinsicKind::ModelUnknown)
-        {
-            "model_unknown is only available in the model of an extern function"
+        if value.foreign.is_some() && !self.unsafe_allowed {
+            self.diagnostics.push(Diagnostic::new(
+                DiagnosticCode::Type(TypeCode::Mismatch),
+                "calling an external C function requires an `unsafe` block",
+                path.span,
+            ));
         } else {
+            self.check_model_intrinsic(path);
+        }
+    }
+
+    fn check_model_intrinsic(&mut self, path: &ast::PathExpr) {
+        if self.in_foreign_model {
             return;
-        };
-        self.diagnostics.push(Diagnostic::new(
-            DiagnosticCode::Type(TypeCode::Mismatch),
-            message,
-            path.span,
-        ));
+        }
+        if let Some(intrinsic) = self.global_value(path)
+            .and_then(|value| value.intrinsic)
+            .and_then(|id| self.definitions.intrinsic(id))
+        {
+            if intrinsic.intrinsic_kind == IntrinsicKind::ModelUnknown {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::Type(TypeCode::Mismatch),
+                    format!("{} is only available in the model of an extern function", intrinsic.name),
+                    path.span,
+                ));
+            }
+        }
     }
 
     fn check_value_path(&mut self, path: &ast::PathExpr) {
+        self.check_model_intrinsic(path);
         let Some(first) = path.segments.first() else {
             return;
         };

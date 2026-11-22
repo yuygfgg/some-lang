@@ -14,11 +14,14 @@ use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
 use crate::types::prelude::Prelude;
 
 const LIBRARY_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/std");
+const TASK_ABI: &str = include_str!("../../std/task_abi.lang");
 
 // Keep implicit prelude functions available when the compiler binary is moved.
 fn bundled_source(path: &Path) -> Option<&'static str> {
     match path.strip_prefix(LIBRARY_ROOT).ok()?.to_str()? {
         "output.lang" => Some(include_str!("../../std/output.lang")),
+        "task_abi.lang" => Some(TASK_ABI),
+        "wait_handle.lang" => Some(include_str!("../../std/wait_handle.lang")),
         "test_output.lang" => Some(include_str!("../../std/test_output.lang")),
         "digits.lang" => Some(include_str!("../../std/digits.lang")),
         "io_bytes.lang" => Some(include_str!("../../std/io_bytes.lang")),
@@ -255,6 +258,12 @@ pub(super) fn load(
         let module = stack.pop().expect("module on stack");
         let file_id = module.file.span.file;
         let is_output = module.path == output_path;
+        // A copied SDK can use the compiler's private ABI. A custom module
+        // at the same path retains ordinary C linkage for its declarations.
+        let task_abi = module.path.ends_with("task_abi.lang")
+            && sources
+                .text(file_id)
+                .is_some_and(|text| text.lines().eq(TASK_ABI.lines()));
         let relative = module.path.strip_prefix(&entry_dir).unwrap_or(&module.path);
         prefixes.insert(
             file_id,
@@ -320,7 +329,12 @@ pub(super) fn load(
                 ast::ItemKind::InterfaceAlias(def) => {
                     (Namespace::Interface, &mut def.name, def.name_span)
                 }
-                ast::ItemKind::Fn(def) => (Namespace::Value, &mut def.name, def.name_span),
+                ast::ItemKind::Fn(def) => {
+                    if let Some(binding) = &mut def.foreign {
+                        binding.runtime = task_abi;
+                    }
+                    (Namespace::Value, &mut def.name, def.name_span)
+                }
                 ast::ItemKind::Gen(def) => (Namespace::Value, &mut def.name, def.name_span),
                 ast::ItemKind::Struct(def) => (Namespace::Type, &mut def.name, def.name_span),
                 ast::ItemKind::Enum(def) => (Namespace::Type, &mut def.name, def.name_span),

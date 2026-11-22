@@ -1,0 +1,197 @@
+#define _DARWIN_C_SOURCE
+#include "../../../src/native/io_darwin.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <util.h>
+
+typedef struct {
+    bool ready;
+    sl_io_request request;
+} operation;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+
+// Caller-owned fixture storage stays live until the producer drops its reference.
+void *some_event_retain(void *context) { return context; }
+void *some_event_new(void) { abort(); } // Timer creation belongs to the language fixture.
+void some_event_signal(void *context) { (void)context; }
+
+void some_event_release(void *context) {
+    operation *op = context;
+    pthread_mutex_lock(&lock);
+    assert(!op->ready);
+    op->ready = true;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+}
+
+static void submit(operation *op, enum sl_io_kind kind, int fd, void *bytes, size_t size) {
+    *op = (operation){ .request = { op, kind, fd, bytes, size, 0 } };
+    sl_io_submit(&op->request);
+}
+
+static int64_t await_io(operation *op) {
+    pthread_mutex_lock(&lock);
+    while (!op->ready) pthread_cond_wait(&changed, &lock);
+    pthread_mutex_unlock(&lock);
+    return op->request.result;
+}
+
+static void streams(int *fds) {
+    enum { COUNT = 32 };
+    operation readers[COUNT], writer;
+    char bytes[COUNT], payload[COUNT];
+    memset(payload, 'z', sizeof(payload));
+    int alias = dup(fds[0]);
+    assert(alias != -1);
+    for (int i = 0; i < COUNT; ++i)
+        submit(&readers[i], SL_IO_READ, i % 2 ? fds[0] : alias, &bytes[i], 1);
+    submit(&writer, SL_IO_WRITE, fds[1], payload, sizeof(payload));
+    assert(await_io(&writer) == COUNT);
+    for (int i = 0; i < COUNT; ++i) {
+        assert(await_io(&readers[i]) == 1);
+        assert(bytes[i] == 'z');
+    }
+    assert(!(fcntl(alias, F_GETFL) & O_NONBLOCK));
+    assert(!(fcntl(fds[1], F_GETFL) & O_NONBLOCK));
+    int flags = fcntl(alias, F_GETFL);
+    assert(fcntl(alias, F_SETFL, flags | O_NONBLOCK) == 0);
+    submit(&readers[0], SL_IO_READ, alias, bytes, 1);
+    assert(await_io(&readers[0]) == -EAGAIN);
+    assert(fcntl(alias, F_GETFL) & O_NONBLOCK);
+    assert(fcntl(alias, F_SETFL, flags) == 0);
+    submit(&readers[0], SL_IO_READ, alias, bytes, 1);
+    submit(&writer, SL_IO_CLOSE, fds[1], NULL, 0);
+    assert(await_io(&readers[0]) == 0);
+    assert(await_io(&writer) == 0);
+    close(alias);
+    close(fds[0]);
+}
+
+static void pipe_backpressure(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    char fill[4096] = {0};
+    int flags = fcntl(fds[1], F_GETFL);
+    assert(fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == 0);
+    while (write(fds[1], fill, sizeof(fill)) > 0) {}
+    assert(errno == EAGAIN);
+    assert(fcntl(fds[1], F_SETFL, flags) == 0);
+    size_t size = 2 * 1024 * 1024;
+    char *large = calloc(1, size);
+    assert(large);
+    operation writer, reader;
+    submit(&writer, SL_IO_WRITE, fds[1], large, size);
+    submit(&reader, SL_IO_READ, fds[0], fill, sizeof(fill));
+    assert(await_io(&reader) == sizeof(fill));
+    int64_t count = await_io(&writer);
+    assert(count > 0 && (size_t)count < size);
+    free(large);
+    close(fds[0]);
+    submit(&writer, SL_IO_WRITE, fds[1], fill, 1);
+    assert(await_io(&writer) == -EPIPE);
+    close(fds[1]);
+}
+
+static void fifo_open(int mode, int peer_mode) {
+    char path[] = "fifo";
+    assert(mkfifo(path, 0600) == 0);
+    operation waiting[2], peer;
+    for (int i = 0; i < 2; ++i)
+        submit(&waiting[i], SL_IO_OPEN, mode, path, strlen(path));
+    submit(&peer, SL_IO_OPEN, peer_mode, path, strlen(path));
+    int peer_fd = (int)await_io(&peer);
+    assert(peer_fd >= 0 && !(fcntl(peer_fd, F_GETFL) & O_NONBLOCK));
+    for (int i = 0; i < 2; ++i) {
+        int fd = (int)await_io(&waiting[i]);
+        assert(fd >= 0 && !(fcntl(fd, F_GETFL) & O_NONBLOCK));
+        close(fd);
+    }
+    close(peer_fd);
+    assert(unlink(path) == 0);
+}
+
+static void terminal_read(void) {
+    int master, slave;
+    assert(openpty(&master, &slave, NULL, NULL, NULL) == 0);
+    struct termios mode;
+    assert(tcgetattr(slave, &mode) == 0);
+    cfmakeraw(&mode);
+    mode.c_cc[VMIN] = 0;
+    mode.c_cc[VTIME] = 8;
+    assert(tcsetattr(slave, TCSANOW, &mode) == 0);
+
+    operation reader;
+    char byte;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    submit(&reader, SL_IO_READ, slave, &byte, 1);
+    assert(await_io(&reader) == 0);
+    assert(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start >= 500000000);
+
+    submit(&reader, SL_IO_READ, slave, &byte, 1);
+    usleep(100000);
+    assert(write(master, "x", 1) == 1);
+    assert(await_io(&reader) == 1 && byte == 'x');
+
+    mode.c_cc[VMIN] = 2;
+    mode.c_cc[VTIME] = 0;
+    assert(tcsetattr(slave, TCSANOW, &mode) == 0);
+    char pair[2];
+    assert(write(master, "a", 1) == 1);
+    submit(&reader, SL_IO_READ, slave, pair, sizeof(pair));
+    usleep(100000);
+    assert(write(master, "b", 1) == 1);
+    assert(await_io(&reader) == 2 && memcmp(pair, "ab", 2) == 0);
+    assert(!(fcntl(slave, F_GETFL) & O_NONBLOCK));
+    close(slave);
+    close(master);
+}
+
+int main(void) {
+    alarm(10);
+    int fds[2];
+    assert(pipe(fds) == 0);
+    streams(fds);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    streams(fds);
+    pipe_backpressure();
+    terminal_read();
+    fifo_open(0, 2);
+    fifo_open(2, 0);
+
+    char path[] = "/tmp/some-async-XXXXXX";
+    int temp = mkstemp(path);
+    assert(temp >= 0);
+    close(temp);
+    operation file;
+    submit(&file, SL_IO_OPEN, 1, path, strlen(path));
+    int fd = (int)await_io(&file);
+    assert(fd >= 0);
+    submit(&file, SL_IO_WRITE, fd, (void *)"x", 1);
+    assert(await_io(&file) == 1);
+    submit(&file, SL_IO_CLOSE, fd, NULL, 0);
+    assert(await_io(&file) == 0);
+    submit(&file, SL_IO_OPEN, 0, path, strlen(path));
+    fd = (int)await_io(&file);
+    char got = 0;
+    submit(&file, SL_IO_READ, fd, &got, 1);
+    assert(await_io(&file) == 1 && got == 'x');
+    close(fd);
+    unlink(path);
+    submit(&file, SL_IO_READ, -1, &got, 1);
+    assert(await_io(&file) == -EBADF);
+    submit(&file, SL_IO_OPEN, 0, path, strlen(path));
+    assert(await_io(&file) == -ENOENT);
+    return 0;
+}

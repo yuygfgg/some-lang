@@ -25,6 +25,10 @@ as break continue drop dyn else enum export extern false fn for gen if impl impo
 interface let match move mut return struct true unsafe vacant while with yield
 ```
 
+`private` marks a struct field when it precedes the field name.
+`no_park` marks an external function when it precedes the `model` block.
+Both spellings can serve as identifiers elsewhere.
+
 Primitive type names are also reserved:
 
 ```text
@@ -473,8 +477,11 @@ that parameter. A view containing an exclusive receiver operation requires
 
 `extern "C" type Name;` declares a nominal opaque handle. A direct call to an
 imported C function must occur inside an `unsafe` block. A declaration has the
-form `extern "C" fn name(parameters) -> ResultType model { ... }`. The C
-symbol has the spelling of the source function name before module resolution.
+form `extern "C" fn name(parameters) -> ResultType model { ... }`. Insert
+`no_park` before `model` to promise that the foreign implementation itself
+never parks the calling task. Otherwise the compiler assumes that it can park.
+The compiler also checks calls and cleanup in the model.
+The C symbol has the spelling of the source function name before module resolution.
 An imported function has one declaration in the program. The compiler generates
 a C prototype for the shim with the following parameter and result types.
 
@@ -521,8 +528,13 @@ let pair = Pair { left: 1, right: true };
 let Pair { left: number, right: flag } = move pair;
 ```
 
-Fields have explicit types and no default initializers. Record construction names
-its type and every field exactly once. Initializers run in written order. Tuples
+Fields have explicit types and no default initializers. A field is visible
+wherever the struct is visible unless its declaration starts with `private`,
+as in `private handle: Handle;`. Only the declaring module can name that
+field in a projection, a struct literal, or a record pattern.
+
+Record construction names its type and every field exactly once.
+Initializers run in written order. Tuples
 use `(a, b)` and numeric field projection such as `tuple.0`. Parentheses also group
 types and expressions; one-element tuples require a trailing comma.
 

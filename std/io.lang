@@ -1,3 +1,4 @@
+import task_abi as task;
 import io_bytes as bytes;
 export import io_error;
 
@@ -5,24 +6,12 @@ export import io_error;
 export struct Fd { private raw: i32; private owner: Option<&File>; }
 export struct File { private raw: i32; }
 
-extern "C" fn some_fd_open(path: &[u8], mode: i32) -> i32 model { model_unknown::<i32>() }
-extern "C" fn some_fd_close(fd: i32) -> i32 model { model_unknown::<i32>() }
-extern "C" fn some_fd_read(fd: i32, dst: &mut [u8]) -> i64 model {
-    let @n: usize = 0;
-    while (n < len(&*dst)) {
-        if (model_unknown::<bool>()) { break; }
-        dst[n] = model_unknown::<u8>();
-        n += 1;
-    }
-    model_unknown::<i64>()
-}
-
 export fn stdin() -> Fd { Fd { raw: 0, owner: Option::None } }
 export fn stdout() -> Fd { Fd { raw: 1, owner: Option::None } }
 export fn stderr() -> Fd { Fd { raw: 2, owner: Option::None } }
 
 fn open_mode(path: &[u8], mode: i32) -> Result<File, IoError> {
-    let raw = unsafe { some_fd_open(path, mode) };
+    let raw = unsafe { task::sl_std_fd_open(path, mode) };
     if (raw < 0) { return Result::Err(IoError::Os(-raw)); }
     Result::Ok(File { raw: raw })
 }
@@ -37,7 +26,7 @@ fn close_file(file: &mut File) -> i32 {
     let fd = (*file).raw;
     (*file).raw = -1;
     if (fd < 0) { return 0; }
-    unsafe { some_fd_close(fd) }
+    unsafe { task::sl_std_fd_close(fd) }
 }
 
 drop(file: &mut File) { close_file(file); }
@@ -48,13 +37,13 @@ export fn close(@file: File) -> Result<void, IoError> {
     Result::Ok(())
 }
 
-// A short read leaves the rest of dst intact. Zero means EOF for a nonempty dst.
+// A short read leaves the rest of dst intact. A terminal timeout can return zero.
 export fn read(fd: Fd, dst: &mut [u8]) -> Result<usize, IoError> {
-    bytes::count(unsafe { some_fd_read(fd.raw, dst) })
+    bytes::count(unsafe { task::sl_std_fd_read(fd.raw, dst) })
 }
 
 fn write_raw(raw: i32, src: &[u8]) -> Result<usize, IoError> {
-    bytes::count(unsafe { bytes::some_fd_write(raw, src) })
+    bytes::count(unsafe { task::sl_std_fd_write(raw, src) })
 }
 
 export fn write(fd: Fd, src: &[u8]) -> Result<usize, IoError> {
@@ -63,4 +52,54 @@ export fn write(fd: Fd, src: &[u8]) -> Result<usize, IoError> {
 
 export fn write_all(fd: Fd, src: &[u8]) -> Result<void, IoError> {
     bytes::write_all_with(src, |part: &[u8]| with (raw = fd.raw) { write_raw(raw, part) })
+}
+
+export fn read_exact(fd: Fd, dst: &mut [u8]) -> Result<void, IoError> {
+    let @pos: usize = 0;
+    while (pos < len(&*dst)) {
+        let n = read(fd, &mut dst[pos..])?;
+        if (n == 0) { return Result::Err(IoError::UnexpectedEof); }
+        pos += n;
+    }
+    Result::Ok(())
+}
+
+export fn copy(src: Fd, dst: Fd, buffer: &mut [u8]) -> Result<usize, IoError> {
+    if (len(&*buffer) == 0) { return Result::Err(IoError::EmptyBuffer); }
+    let @total: usize = 0;
+    while (true) {
+        let n = read(src, &mut *buffer)?;
+        if (n == 0) { break; }
+        write_all(dst, &buffer[..n])?;
+        total += n;
+    }
+    Result::Ok(total)
+}
+
+export fn read_to_end(fd: Fd, buffer: &mut [u8]) -> Result<Array<u8>, IoError> {
+    if (len(&*buffer) == 0) { return Result::Err(IoError::EmptyBuffer); }
+    let @data = array::<u8>();
+    while (true) {
+        let n = read(fd, &mut *buffer)?;
+        if (n == 0) { break; }
+        let @i: usize = 0;
+        while (i < n) {
+            push(&mut data, buffer[i]);
+            i += 1;
+        }
+    }
+    Result::Ok(move data)
+}
+
+export fn read_file(path: &[u8], buffer: &mut [u8]) -> Result<Array<u8>, IoError> {
+    let file = open_read(path)?;
+    let data = read_to_end(descriptor(&file), &mut *buffer)?;
+    close(move file)?;
+    Result::Ok(move data)
+}
+
+export fn write_file(path: &[u8], data: &[u8]) -> Result<void, IoError> {
+    let file = create(path)?;
+    write_all(descriptor(&file), data)?;
+    close(move file)
 }

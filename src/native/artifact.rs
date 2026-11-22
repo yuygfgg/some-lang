@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
@@ -48,7 +48,7 @@ impl Module {
     unsafe fn link_runtime(&self, adapters: Option<&[u8]>) -> Result<(), String> {
         let runtime: &[(&CStr, &[u8])] = &[
             (c"rt", include_bytes!(concat!(env!("OUT_DIR"), "/rt.bc"))),
-            (c"io", include_bytes!(concat!(env!("OUT_DIR"), "/io.bc"))),
+            (c"io_wait", include_bytes!(concat!(env!("OUT_DIR"), "/io_wait.bc"))),
             (
                 c"calls",
                 include_bytes!(concat!(env!("OUT_DIR"), "/calls.bc")),
@@ -168,7 +168,7 @@ pub(super) fn write(
     options: BuildOptions,
     output: &Path,
     adapters: Option<&[u8]>,
-) -> Result<(), String> {
+) -> Result<Vec<PathBuf>, String> {
     let filename =
         CString::new(output.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     unsafe {
@@ -183,6 +183,12 @@ pub(super) fn write(
             c"globaldce"
         })?;
         m.verify()?;
+        if !options.emit_llvm && !LLVMGetNamedFunction(m.module, c"sl_run_root".as_ptr()).is_null()
+        {
+            super::stack_abi::prepare(m.module)?;
+            m.verify()?;
+            return super::stack_codegen::write(m.module, options, output);
+        }
         let mut err = null_mut();
         let failed = if options.emit_llvm {
             LLVMPrintModuleToFile(m.module, filename.as_ptr(), &mut err)
@@ -198,6 +204,6 @@ pub(super) fn write(
         if failed != 0 {
             return Err(message(err));
         }
-        Ok(())
+        Ok(Vec::new())
     }
 }

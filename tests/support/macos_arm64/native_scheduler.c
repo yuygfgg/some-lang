@@ -1,0 +1,223 @@
+// Exercise wait registration and publication at points that source code cannot
+// select. The task entry below uses the same checked assembly gate as a program.
+#include "scheduler.c"
+#include <assert.h>
+#include <time.h>
+
+extern void sl_test_entry(rt_cell *, rt_cell *, rt_cell **);
+
+typedef struct script script;
+struct script {
+    sl_task_stack *(*step)(script *);
+    unsigned calls;
+};
+
+void sl_test_step(rt_cell *out, rt_cell *env, rt_cell **args) {
+    (void)args;
+    script *s = (script *)env;
+    *(sl_task_stack **)out = s->step(s);
+    ++s->calls;
+}
+
+static sl_task *spawn_script(script *s) {
+    return sl_scheduler_spawn(sl_test_entry, NULL, (rt_cell *)s);
+}
+
+// A join cycle is only a stall after its last runnable sibling finishes.
+static sl_task *root;
+static sl_task_stack *wait_on_root(script *s) {
+    assert(s->calls == 0);
+    return sl_scheduler_wait(root);
+}
+
+static sl_task_stack *observe_cycle(script *s) {
+    assert(s->calls == 0);
+    scheduler *pool = running->owner->pool;
+    pthread_mutex_lock(&pool->lock);
+    assert(pool->live == 3 && pool->waiting_for_join == 2);
+    pthread_mutex_unlock(&pool->lock);
+    puts("last runnable task");
+    return NULL;
+}
+
+static sl_task_stack *create_cycle(script *s) {
+    assert(s->calls == 0);
+    root = running;
+    static script child = { wait_on_root }, observer = { observe_cycle };
+    sl_task *t = spawn_script(&child);
+    spawn_script(&observer);
+    return sl_scheduler_wait(t);
+}
+
+static pthread_t producer;
+static void *later_wake(void *arg) {
+    struct timespec delay = { .tv_nsec = 5000000 };
+    nanosleep(&delay, NULL);
+    some_event_signal(arg);
+    some_event_signal(arg);
+    some_event_release(arg);
+    return NULL;
+}
+
+static sl_task_stack *event_races(script *s) {
+    scheduler *pool = running->owner->pool;
+    sl_task_stack *ticket = NULL;
+    if (s->calls == 0) {
+        void *early = some_event_new();
+        some_event_signal(early);
+        some_event_signal(early);
+        assert(sl_scheduler_wait_event(early) == NULL);
+        some_event_release(early);
+        assert(pool->event_parks == 0 && pool->wakes == 0);
+        void *immediate = some_event_new();
+        ticket = sl_scheduler_wait_event(immediate);
+        some_event_signal(immediate);
+        some_event_signal(immediate);
+        some_event_release(immediate);
+        assert(ticket && pool->event_parks == 1 && pool->wakes == 1);
+    } else if (s->calls == 1) {
+        void *source = some_event_new();
+        ticket = sl_scheduler_wait_event(source);
+        assert(ticket);
+        checked(pthread_create(&producer, NULL, later_wake, source));
+    } else {
+        assert(s->calls == 2 && pool->event_parks == 2 && pool->wakes == 2);
+    }
+    if (s->calls == 2) checked(pthread_join(producer, NULL));
+    return ticket;
+}
+
+static pthread_cond_t registered = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t started = PTHREAD_COND_INITIALIZER;
+static bool child_started;
+static unsigned published;
+static sl_task *child;
+static pthread_t parent_thread;
+
+static sl_task_stack *publisher(script *s) {
+    assert(s->calls == 0);
+    scheduler *pool = running->owner->pool;
+    assert(!pthread_equal(pthread_self(), parent_thread));
+    pthread_mutex_lock(&pool->lock);
+    child_started = true;
+    pthread_cond_signal(&started);
+    while (!running->joiner)
+        checked(pthread_cond_wait(&registered, &pool->lock));
+    pthread_mutex_unlock(&pool->lock);
+    published = 42;
+    return NULL;
+}
+
+static sl_task_stack *parallel_join(script *s) {
+    if (s->calls == 0) {
+        parent_thread = pthread_self();
+        static script child_script = { publisher };
+        child = spawn_script(&child_script);
+        scheduler *pool = running->owner->pool;
+        pthread_mutex_lock(&pool->lock);
+        while (!child_started) checked(pthread_cond_wait(&started, &pool->lock));
+        sl_task_stack *ticket = join_locked(pool, child);
+        pthread_cond_signal(&registered);
+        pthread_mutex_unlock(&pool->lock);
+        assert(ticket);
+        return ticket;
+    }
+    assert(s->calls == 1 && published == 42);
+    assert(pthread_equal(pthread_self(), parent_thread));
+    sl_scheduler_take_result(child);
+    return NULL;
+}
+
+static void *set, *left, *right;
+static sl_task *observers[2];
+static int64_t selected[2];
+
+static sl_task_stack *select_one(script *s) {
+    if (!s->calls) return sl_scheduler_select(set, &selected[1]);
+    assert(s->calls == 1 && selected[1] == 1);
+    return NULL;
+}
+
+static sl_task_stack *publish_after_registration(script *s) {
+    assert(!s->calls);
+    checked(pthread_create(&producer, NULL, later_wake, some_event_retain(right)));
+    return NULL;
+}
+
+static sl_task_stack *select_many(script *s) {
+    if (!s->calls) {
+        left = some_event_new();
+        right = some_event_new();
+        set = some_selector_new();
+        assert(sl_scheduler_select(set, &selected[0]) == NULL && selected[0] == -1);
+        assert(some_selector_add(set, left) == 0);
+        assert(some_selector_add(set, right) == 1);
+        assert(some_selector_add(set, right) == 2);
+        static script watcher = { select_one }, publisher = { publish_after_registration };
+        observers[0] = spawn_script(&watcher);
+        observers[1] = spawn_script(&publisher);
+        return sl_scheduler_select(set, &selected[0]);
+    }
+    assert(s->calls == 1 && selected[0] == 1);
+    sl_scheduler_take_result(observers[0]);
+    sl_scheduler_take_result(observers[1]);
+    checked(pthread_join(producer, NULL));
+    some_selector_cancel(set);
+    assert(some_selector_add(set, left) == -1);
+    assert(sl_scheduler_select(set, &selected[0]) == NULL && selected[0] == -1);
+    some_selector_release(set);
+    some_event_release(right);
+    return NULL;
+}
+
+static pthread_mutex_t race_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t race_start = PTHREAD_COND_INITIALIZER;
+static unsigned at_start;
+static pthread_t racers[2];
+
+static void *race_wake(void *event) {
+    pthread_mutex_lock(&race_lock);
+    if (++at_start == 2) pthread_cond_broadcast(&race_start);
+    while (at_start != 2) checked(pthread_cond_wait(&race_start, &race_lock));
+    pthread_mutex_unlock(&race_lock);
+    some_event_signal(event);
+    some_event_release(event);
+    return NULL;
+}
+
+static sl_task_stack *race_two_signals(script *s) {
+    if (!s->calls) {
+        void *sources[] = {some_event_new(), some_event_new()};
+        set = some_selector_new();
+        for (unsigned i = 0; i < 2; ++i) some_selector_add(set, sources[i]);
+        sl_task_stack *ticket = sl_scheduler_select(set, &selected[0]);
+        assert(ticket);
+        for (unsigned i = 0; i < 2; ++i)
+            checked(pthread_create(&racers[i], NULL, race_wake, sources[i]));
+        return ticket;
+    }
+    assert(s->calls == 1 && (selected[0] == 0 || selected[0] == 1));
+    for (unsigned i = 0; i < 2; ++i) checked(pthread_join(racers[i], NULL));
+    assert(!running->subscriptions && !running->subscribed);
+    assert(sl_scheduler_select(set, &selected[0]) == NULL && selected[0] == 0);
+    some_selector_release(set);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    script s = {0};
+    if (strcmp(argv[1], "stalled") == 0) s.step = create_cycle;
+    else if (strcmp(argv[1], "events") == 0) s.step = event_races;
+    else if (strcmp(argv[1], "parallel") == 0) s.step = parallel_join;
+    else if (strcmp(argv[1], "select") == 0) s.step = select_many;
+    else if (strcmp(argv[1], "race") == 0) s.step = race_two_signals;
+    else return 1;
+    sl_run_root(NULL, (rt_cell *)&s, NULL, sl_test_entry);
+    if (left) {
+        // The losing event's producer still owns a reference after teardown.
+        checked(pthread_create(&producer, NULL, later_wake, left));
+        checked(pthread_join(producer, NULL));
+    }
+    return 0;
+}

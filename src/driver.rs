@@ -90,13 +90,13 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
-    /// Pair each foreign model body with its C symbol and source declaration.
+    /// Pair each foreign model body with its binding and source declaration.
     pub(crate) fn foreign_functions(
         &self,
-    ) -> impl Iterator<Item = (BodyId, &str, &crate::types::ValueDef)> {
+    ) -> impl Iterator<Item = (BodyId, &crate::frontend::ast::ForeignBinding, &crate::types::ValueDef)> {
         self.definitions.values().filter_map(|value| {
-            let symbol = value.foreign_symbol.as_deref()?;
-            Some((self.body_of[&value.def_id], symbol, value))
+            let binding = value.foreign.as_ref()?;
+            Some((self.body_of[&value.def_id], binding, value))
         })
     }
     /// The `main` declaration in the entry module, if present.
@@ -763,6 +763,16 @@ pub(crate) fn prepare_program(
 ) -> Result<PreparedBodyShapeTable, Vec<Diagnostic>> {
     let mut allocator = RoleAllocator::new();
     let mut prepared = PreparedBodyShapeTable::new();
+    for (id, binding, declaration) in program.foreign_functions() {
+        if declaration.params.iter().any(|param| {
+            crate::types::as_callable(&program.types, param.ty).is_some()
+        }) {
+            prepared.foreign_callbacks.insert(id);
+        }
+        if !binding.no_park {
+            prepared.opaque_may_park.insert(id);
+        }
+    }
     let bodies: BTreeMap<BodyId, &TypedBody> =
         program.bodies.iter().map(|body| (body.id, body)).collect();
     for body in bodies.into_values() {

@@ -1,0 +1,56 @@
+import /wait as w;
+
+extern "C" fn extension_arm(event: w::Handle) -> void model {}
+extern "C" fn extension_trigger() -> void model {}
+extern "C" fn extension_result() -> i64 model { model_unknown::<i64>() }
+
+fn print_index(index: Option<usize>) -> void {
+    match (index) {
+        Option::Some(n) => { print_i64(n as i64); },
+        Option::None => { print_i64(-1); },
+    }
+}
+
+fn main() -> void {
+    let first = w::event();
+    let second = w::event();
+    let both = w::selector();
+    print_index(w::select(&both));
+    w::add(&both, &first);
+    w::add(&both, &second);
+    let sender = w::retain_event(&second);
+    let task = spawn(|| with (e = move sender) {
+        w::signal(&e);
+        w::signal(&e);
+    });
+    print_index(w::select(&both));
+    w::wait(&second);
+    join(move task);
+
+    let other = w::selector();
+    w::add(&other, &first);
+    let cancel = w::retain_selector(&other);
+    let stop = spawn(|| with (s = move cancel) w::cancel(&s));
+    print_index(w::select(&other));
+    join(move stop);
+    w::signal(&first);
+    print_index(w::select(&both));
+
+    let done = w::event();
+    w::with_event_handle(&done, |e: w::Handle| unsafe { extension_arm(e); });
+    let trigger = spawn(|| unsafe { extension_trigger(); });
+    w::wait(&done);
+    join(move trigger);
+    print_i64(unsafe { extension_result() });
+
+    let pending = w::event();
+    let deadline = w::after_ms(5);
+    let timers = w::selector();
+    w::add(&timers, &pending);
+    w::add(&timers, &deadline);
+    match (w::select(&timers)) {
+        Option::Some(n) => { if (n != 1) { abort(); } },
+        Option::None => abort(),
+    }
+    w::sleep_ms(0);
+}

@@ -340,6 +340,41 @@ fn visibility_and_reserved_names_apply_to_each_module() {
 }
 
 #[test]
+fn private_fields_keep_their_declaring_module_through_a_reexport() {
+    let p = Project::new(&[
+        ("facade.lang", "export import model;"),
+        (
+            "model.lang",
+            "export struct Ticket { public_id: i64; private secret: i64; }
+             export fn ticket() -> Ticket { Ticket { public_id: 8, secret: 34 } }
+             export fn value(@t: Ticket) -> i64 {
+                 t.secret += 1;
+                 let Ticket { public_id: id, secret: n } = t;
+                 id + n
+             }",
+        ),
+        (
+            "main.lang",
+            "import facade as api;
+             fn main() -> void { let t = api::ticket(); print_i64(t.public_id); print_i64(api::value(t)); }",
+        ),
+    ]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"843");
+    for body in [
+        "let @t = api::ticket(); t.secret = 0;",
+        "let t = api::ticket(); let r = &t.secret;",
+        "let t = api::Ticket { public_id: 8, secret: 34 };",
+        "let api::Ticket { public_id: id, secret: n } = api::ticket();",
+    ] {
+        p.write(
+            "main.lang",
+            &format!("import facade as api; fn main() -> void {{ {body} }}"),
+        );
+        p.rejected_at("main.lang", "field");
+    }
+}
+
+#[test]
 fn qualified_paths_report_both_alias_and_type_candidates() {
     let p = Project::new(&[
         ("main.lang", ""),

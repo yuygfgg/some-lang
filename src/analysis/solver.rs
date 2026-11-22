@@ -45,6 +45,7 @@ fn contains_thread_bound_value(state: &AbstractState) -> bool {
 
 mod container_drops;
 mod destructors;
+mod parking;
 
 fn charge_fact_visits(
     total: &mut usize,
@@ -732,6 +733,7 @@ impl<'a> ProgramSolver<'a> {
             self.usage.facts,
             self.contexts.fact_count() + self.waiters.fact_count()
         );
+        self.summarize_parking();
         Ok(ProgramAnalysis {
             contexts: self.contexts,
             waiters: self.waiters,

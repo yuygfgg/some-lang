@@ -1,11 +1,8 @@
 #include "calls.h"
+#include "scheduler.h"
 
-#include <pthread.h>
-#include <stdbool.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 static _Noreturn void fail(int code, const char *message) {
     fprintf(stderr, "some-lang: %s\n", message);
@@ -163,39 +160,6 @@ void sl_resume(rt_cell *out, rt_cell *receiver) {
     rt_free(item);
 }
 
-typedef struct task {
-    pthread_t thread;
-    atomic_bool cancel;
-    pthread_cond_t completion;
-    bool completed, has_waiter;
-    rt_cell *work;
-    rt_cell *result;
-} task;
-
-static _Thread_local task *current_task;
-static pthread_mutex_t waits = PTHREAD_MUTEX_INITIALIZER;
-// Includes the root thread. Only join suspends a language task.
-static size_t runnable = 1;
-
-static void park_task(void) {
-    if (--runnable == 0) fail(2, "execution stalled: every unfinished task is waiting for a join");
-}
-
-static void *run_worker(void *p) {
-    task *t = p;
-    current_task = t;
-    sl_call(t->result, t->work, NULL);
-    rt_free(t->work);
-    current_task = NULL;
-    pthread_mutex_lock(&waits);
-    t->completed = true;
-    // Completion transfers this runnable slot to an existing waiter.
-    if (t->has_waiter) pthread_cond_signal(&t->completion);
-    else park_task();
-    pthread_mutex_unlock(&waits);
-    return NULL;
-}
-
 static void unjoined_task(void *p) {
     (void)p;
     fail(4, "dropping an unjoined task");
@@ -203,47 +167,34 @@ static void unjoined_task(void *p) {
 
 static const rt_ops task_ops = { unjoined_task, NULL, NULL };
 
+// The cleanup can run user destructors. Keep this entry in checked task code.
+static void sl_run_child(rt_cell *out, rt_cell *work, rt_cell **args) {
+    sl_call(out, work, args);
+    rt_free(work);
+}
+
 void sl_spawn(rt_cell *out, rt_cell *work) {
-    task *t = allocate(1, sizeof(*t));
-    t->work = rt_new();
-    t->result = rt_new();
-    atomic_init(&t->cancel, 0);
-    rt_move(t->work, work);
-    int error = pthread_cond_init(&t->completion, NULL);
-    if (error) fail(2, strerror(error));
-    pthread_mutex_lock(&waits);
-    ++runnable;
-    pthread_mutex_unlock(&waits);
-    error = pthread_create(&t->thread, NULL, run_worker, t);
-    if (error) fail(2, strerror(error));
-    rt_external_set(out, t, &task_ops);
-}
-
-void sl_request_cancel(rt_cell *handle) {
-    task *t = rt_external_get(rt_unwrap_ref(handle), &task_ops);
-    atomic_store(&t->cancel, 1);
-}
-
-int32_t sl_cancel_requested(void) {
-    return current_task && atomic_load(&current_task->cancel);
+    rt_cell *owned = rt_new();
+    rt_cell *result = rt_new();
+    rt_move(owned, work);
+    sl_task *child = sl_scheduler_spawn(sl_run_child, result, owned);
+    rt_external_set(out, child, &task_ops);
 }
 
 void sl_join(rt_cell *out, rt_cell *handle) {
-    task *t = rt_take_external(handle, &task_ops);
-    pthread_mutex_lock(&waits);
-    if (!t->completed) {
-        t->has_waiter = true;
-        park_task();
-        while (!t->completed) {
-            int error = pthread_cond_wait(&t->completion, &waits);
-            if (error) fail(2, strerror(error));
-        }
-    }
-    pthread_mutex_unlock(&waits);
-    int error = pthread_join(t->thread, NULL);
-    if (error) fail(2, strerror(error));
-    pthread_cond_destroy(&t->completion);
-    rt_move(out, t->result);
-    rt_free(t->result);
-    free(t);
+    sl_task *child = rt_take_external(handle, &task_ops);
+    sl_task_stack *wait = sl_scheduler_wait(child);
+    if (wait) sl_stack_suspend(wait);
+    rt_cell *result = sl_scheduler_take_result(child);
+    rt_move(out, result);
+    rt_free(result);
+}
+
+void sl_request_cancel(rt_cell *handle) {
+    sl_task *child = rt_external_get(rt_unwrap_ref(handle), &task_ops);
+    sl_scheduler_cancel(child);
+}
+
+int32_t sl_cancel_requested(void) {
+    return sl_scheduler_cancel_requested();
 }

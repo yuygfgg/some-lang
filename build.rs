@@ -50,6 +50,12 @@ fn main() -> Result<(), String> {
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return Ok(());
     }
+    let target = env::var("TARGET").map_err(|e| e.to_string())?;
+    if target != "aarch64-apple-darwin" {
+        return Err(format!(
+            "native compilation requires macOS arm64 (aarch64-apple-darwin), got {target}. Use --no-default-features for the interpreter."
+        ));
+    }
     let config = env::var_os("DEP_LLVM_23_CONFIG_PATH")
         .ok_or("llvm-sys did not supply its llvm-config path")?;
     let clang = clang_for(Path::new(&config))?;
@@ -58,15 +64,45 @@ fn main() -> Result<(), String> {
         clang.display()
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let target = env::var_os("TARGET").unwrap();
+    let bin = PathBuf::from(query(Path::new(&config), "--bindir")?);
     println!(
-        "cargo:rustc-env=SOME_LANG_HOST_TARGET={}",
-        target.to_string_lossy()
+        "cargo:rustc-env=SOME_LANG_LLC={}",
+        bin.join("llc").display()
     );
+    for file in [
+        "stack_runtime.h",
+        "scheduler.h",
+        "some_event.h",
+        "io_darwin.h",
+        "io_darwin.c",
+        "io.c",
+        "stacklet.c",
+        "scheduler.c",
+        "stack_darwin_arm64.S",
+    ] {
+        let path = Path::new("src/native").join(file);
+        println!("cargo:rerun-if-changed={}", path.display());
+        if file.ends_with(".h") {
+            continue;
+        }
+        let status = Command::new(&clang)
+            .arg("-target")
+            .arg(&target)
+            .args(["-pthread", "-fPIC", "-O2", "-c"])
+            .arg(&path)
+            .arg("-o")
+            .arg(out.join(file).with_extension("o"))
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("cannot compile {}", path.display()));
+        }
+    }
+    println!("cargo:rustc-env=SOME_LANG_HOST_TARGET={target}");
     for var in ["PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    for file in ["rt.h", "calls.h", "rt.c", "calls.c", "numeric.c", "io.c"] {
+    for file in ["rt.h", "calls.h", "rt.c", "calls.c", "numeric.c", "io_wait.c"] {
         let path = Path::new("src/native").join(file);
         println!("cargo:rerun-if-changed={}", path.display());
         if path.extension() == Some(OsStr::new("c")) {

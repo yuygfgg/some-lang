@@ -91,6 +91,28 @@ fn binding_symbols_can_match_header_guard_names() {
 }
 
 #[test]
+fn task_io_does_not_capture_user_c_symbols() {
+    expect_binding(
+        r#"
+        extern "C" fn some_async_fd_close(fd: i32) -> i32 model { 42 }
+        extern "C" fn some_async_fd_write() -> i32 model { 7 }
+        extern "C" fn some_event_wait() -> i32 model { 3 }
+        fn main() -> void {
+            print_i64(unsafe { some_async_fd_close(-1) } as i64);
+            print_i64(unsafe { some_async_fd_write() } as i64);
+            print_i64(unsafe { some_event_wait() } as i64);
+        }
+        "#,
+        r#"
+        int32_t some_async_fd_close(int32_t fd) { return fd == -1 ? 42 : 0; }
+        int32_t some_async_fd_write(void) { return 7; }
+        int32_t some_event_wait(void) { return 3; }
+        "#,
+        b"4273",
+    );
+}
+
+#[test]
 fn callbacks_round_trip_opaque_handles_and_null() {
     expect_binding(
         r#"
@@ -101,10 +123,12 @@ fn callbacks_round_trip_opaque_handles_and_null() {
             model_unknown::<bool>()
         }
         fn main() -> void {
-            let same = unsafe { visit_handles(|p: Token| {
-                if (ffi_is_null(p)) { print("0"); } else { print("1"); }
+            let @digits: i64 = 0;
+            let same = unsafe { visit_handles(|p: Token| with (seen = &mut digits) {
+                *seen = *seen * 10 + if (ffi_is_null(p)) { 0 } else { 1 };
                 p
             }) };
+            print_i64(digits);
             if (same) { print("Y"); }
         }
     "#,
@@ -118,5 +142,29 @@ fn callbacks_round_trip_opaque_handles_and_null() {
         }
     "#,
         b"10Y",
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_wide_foreign_call_rebuilds_stack_arguments_after_a_join() {
+    expect_binding(
+        r#"
+        extern "C" fn wide(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64,
+            h: i64, i: i64, j: i64, x: f64, y: f64) -> i64 model { 1 }
+        fn main() -> void {
+            let task = spawn(|| 9);
+            let n = join(move task);
+            print_i64(unsafe { wide(1, 2, 3, 4, 5, 6, 7, 8, n, 10, 2.5, 0.25) });
+        }
+        "#,
+        r#"
+        #include "some_lang_ffi.h"
+        int64_t wide(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f,
+                     int64_t g, int64_t h, int64_t i, int64_t j, double x, double y) {
+            return a+b+c+d+e+f+g+h + 100*i + 1000*j + (int64_t)(10*x+100*y);
+        }
+        "#,
+        b"10986",
     );
 }

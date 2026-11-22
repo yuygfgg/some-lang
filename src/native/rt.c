@@ -360,7 +360,9 @@ void rt_ffi_write_bytes(rt_cell *destination, const uint8_t *bytes) {
 }
 uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result) {
     // The generated trampoline fixes count to its number of scalar parameters.
-    rt_cell inputs[count ? count : 1], *args[count ? count : 1], result = {0};
+    rt_cell *inputs = allocate(count, sizeof(*inputs));
+    rt_cell **args = allocate(count, sizeof(*args));
+    rt_cell result = {0};
     for (size_t i = 0; i < count; ++i) {
         inputs[i] = (rt_cell){.kind = SCALAR, .v.bits = bits[i]};
         args[i] = &inputs[i];
@@ -368,6 +370,8 @@ uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, i
     sl_call(&result, closure, args);
     uint64_t returned = has_result ? rt_bits(&result) : 0;
     rt_drop(&result);
+    free(args);
+    free(inputs);
     return returned;
 }
 void prelude_ffi_is_null(rt_cell *dst, rt_cell *handle) {

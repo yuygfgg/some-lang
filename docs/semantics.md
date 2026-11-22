@@ -481,6 +481,25 @@ Branch and container joins combine possible implementations with their associate
 states and effects. This preserves the information needed to apply each summary
 to its receiver.
 
+The native backend also tracks whether a call can park the
+current task. A join can park. Spawning a child schedules separate work.
+The compiler propagates parking through direct calls, callable candidates,
+and destructor calls. A shared call instruction can borrow the worker stack
+when every candidate in every caller context proves NoPark. Thus two calls
+to the same higher-order function can choose different stacks when they
+supply different callbacks. Both calls use the same callable ABI and body.
+
+Generator resume, unknown targets, and external C calls default to MayPark.
+An `extern "C" fn` declaration can use `no_park` before its `model` block.
+The binding author then guarantees that the opaque implementation cannot park
+the current task. The call qualifies as NoPark only if its model also proves
+NoPark, including nested calls, callbacks, and cleanup. A synchronous C
+callback requires a separate proof that the callback can return with the C
+frame still on the stack. This requirement applies to both forms of declaration.
+Cell replacement and container cleanup can also run a user destructor.
+When a destructor can reach a parking operation,
+the compiler keeps calls with unverified payload cleanup on the task stack.
+
 Declarations without bodies use supplied compiler metadata, primitive semantics,
 or the conservative interpretation of existing parameter contracts at a trusted
 foreign boundary. Section 8.6 specifies the opaque generator defaults and the

@@ -79,6 +79,8 @@ mode, `test_emit(bytes)` appends bytes to the interpreter output buffer and
 
 ### Build a native executable
 
+See [native targets and build requirements](implementation-decisions.md#native-targets).
+
 `build` applies the same whole-program checks as `run`. Cargo embeds the
 runtime as LLVM bitcode when it builds the compiler. For each program, LLVM
 links this bitcode with the reachable language functions, removes unused
@@ -94,7 +96,8 @@ some-lang build hello.lang -O2 -o hello
 The default output is next to the entry file, with the source extension removed
 on Unix. The default optimization level is `-O0`. Use `--emit-llvm` to write
 the verified LLVM module, including the reachable runtime, to a `.ll` file.
-This option stops before the system link.
+This file precedes machine-frame measurement and assembly
+of the stack gates. Use a normal native build to run a task program.
 
 Use `-g` for source file names, function names, and line tables. On macOS,
 `dsymutil` must be on `PATH`. Keep the generated `.dSYM` bundle next to the
@@ -540,6 +543,25 @@ directions do not type-check.
 Struct fields are separated by semicolons. You construct a struct by naming its
 fields, and you can destructure it with a pattern. Moving a noncopyable struct
 into a pattern requires `move`.
+
+Fields of an exported struct are visible to other modules by default. Prefix
+a field name with `private` to restrict access to the file that declares it.
+
+```text
+export struct Ticket {
+    id: i64;
+    private serial: i64;
+}
+
+export fn issue(id: i64, serial: i64) -> Ticket {
+    Ticket { id: id, serial: serial }
+}
+```
+
+Another module can call `issue`, read `ticket.id`, and pass the whole ticket
+to another function. Only the declaring module can access `ticket.serial`.
+Struct literals and record patterns must name every field, so only the
+declaring module can use either form for `Ticket`.
 
 Enum variants are written with qualified names. A variant may have no payload or
 a tuple-style payload. `Option` and `Result` are ordinary prelude enums, not
@@ -1447,6 +1469,23 @@ worker's result. Every normal path out of the spawning activation must join
 the task. A helper can consume the handle and join on the caller's behalf.
 The interpreter interleaves runnable tasks at MIR instruction boundaries.
 
+The native runtime assigns each task to one worker thread. Tasks on different
+workers can compute in parallel.
+Each worker runs its ready tasks in FIFO order. A join on an unfinished child
+suspends the caller and lets its worker run another task. The child publishes
+its result and wakes the caller on the caller's worker. A running task keeps
+its worker until it waits or returns. A busy loop can therefore delay other
+tasks assigned to that worker.
+
+Set `SOME_WORKERS` to an integer from 1 to 256 to select the native worker
+count. The default is 2. Set `SOME_SCHEDULER_STATS=1` to write one line to
+standard error on normal scheduler shutdown. The line includes the number of
+workers, tasks created and completed, parks, wakeups, the largest ready queue
+on any worker, stacklet growths, calls that borrowed a worker stack, and the
+largest individual stacklet in bytes.
+The task counts include the root task. A scalar-only entry can run directly
+on the process stack and skip scheduler startup.
+
 ```text
 fn main() -> void {
     let count: Atomic<i64> = atomic(0);
@@ -1469,6 +1508,52 @@ claimant or `None` when another claimant holds the package. Borrow the payload
 with `claim_mut(&mut claim)`. End the borrow and call `publish(move claim)`
 to make the updated package available. `release(move group)` or ordinary
 handle cleanup releases a lifetime claim.
+
+### Completion events
+
+Import `/wait` to wait for a completion from another task or an external
+producer. An `Event` starts pending and stays ready after its first signal.
+Any number of tasks can wait on it. A signal publishes the producer's
+preceding writes. A later wait returns immediately.
+
+```text
+import /wait as w;
+
+fn main() -> void {
+    let done = w::event();
+    let sender = w::retain_event(&done);
+    let child = spawn(|| with (e = move sender) { w::signal(&e); });
+    w::wait(&done);
+    join(move child);
+}
+```
+
+Create a group with `selector()`. Each successful `add(&group, &event)`
+returns `Some(index)` and retains the event. `select(&group)` waits for
+one of the members present when the call starts and returns its zero-based
+index. If several members are already ready, it chooses the first in
+registration order. Selection leaves each event's ready state intact and
+removes that waiter's subscriptions before resuming it.
+
+Use `retain_selector(&group)` to pass another owner to a task.
+`cancel(&group)` wakes all tasks selecting on that group. A canceled
+group rejects new members. An empty or canceled group returns `None` from
+`select`. Cancellation affects only the group. Producers remain responsible
+for their I/O, and callers still join every task they spawn.
+
+A native extension can take the borrowed opaque handle supplied by
+`with_event_handle(&event, callback)`. C shims can include `some_event.h`.
+An asynchronous producer calls `some_event_retain` before the callback
+returns. It writes the result, calls `some_event_signal`, then releases its
+reference with `some_event_release`. The consumer can read the result
+after `wait` or `select` returns. Keep buffers and result storage alive
+until the producer has finished accessing them.
+
+`after_ms(delay: u32)` creates an event that becomes ready after the
+specified number of milliseconds. Add it to a selector to set a deadline.
+A zero delay creates an already-ready event. `sleep_ms(delay)` waits for a
+timer directly. A timer keeps its own reference until it fires, even if the
+caller cancels its selector.
 
 ## 13. The command line, diagnostics, and dumps
 
@@ -1575,6 +1660,21 @@ extern "C" fn dbshim_open() -> Database model {
 
 extern "C" fn dbshim_close(db: Database) -> void model {}
 ```
+
+The compiler assumes that an external call can park the current task, even
+with an empty model. Use `no_park` when the C implementation cannot park
+the task.
+
+```text
+extern "C" fn byte_count(bytes: &[u8]) -> usize no_park model { len(bytes) }
+```
+
+The compiler trusts this promise about the C implementation. It still checks
+callbacks and cleanup. Ordinary some-lang functions inherit the effects of
+the operations they call. A blocking C call still occupies its worker thread.
+For asynchronous I/O, a shim can start the operation and signal a `/wait`
+event on completion. The some-lang caller can wait on that event.
+[Completion events](#completion-events)
 
 The handle is a nullable, typed C pointer. Use `ffi_is_null(handle)` to test
 it. A handle is copyable and names the same C object after each copy. Keep
@@ -1788,10 +1888,9 @@ one time. The checker analyzes every possible callback path. If C can call
 more than once, the model must preserve that possibility so the checker can
 reject callbacks that consume a capture on the first call and cannot run again.
 
-An empty model is a promise that C has no effects visible to the checker. It
-does not permit C to write through a byte slice or call a callback. A function
-that only releases a C resource can have an empty model because the opaque
-handle's C-side resource state is not tracked by the checker.
+An empty model promises that C preserves the modeled resource state and
+calls no callbacks. A function that only releases a C resource can have an
+empty model because the checker does not track the C-side state of the handle.
 
 ### Callback rules
 
@@ -1799,7 +1898,9 @@ A callback parameter has a fixed C ABI. The generated adapter passes a C
 function pointer and a context pointer to the shim. The shim passes that context
 as the callback's first argument. The callback runs on the calling thread,
 before the C function returns. The shim can call it zero or more times when
-the model permits those calls. Calls must run one at a time.
+the model permits those calls. Calls must run one at a time. The native
+compiler must prove that the callback and its cleanup can finish without
+parking. For example, a callback that can reach `join` fails this check.
 
 The shim must serialize callback calls. It must not re-enter the same callback
 before the active invocation returns, retain the callback or its context after
@@ -2135,7 +2236,7 @@ point. Build it with `target/release/some-lang --std-root std build examples/pri
 and run `./points` from the repository root. [Example](../examples/println.lang) and
 [formatting library](../std/fmt.lang).
 
-### Synchronous files and standard streams
+### Files and standard streams
 
 Import `/io` and build with `--std-root std`. Use `stdin()`, `stdout()`,
 or `stderr()` to select a standard stream. Use `open_read(path)` to open an
@@ -2160,14 +2261,47 @@ fn report(path: &[u8], n: i64) -> Result<void, io::IoError> {
 `descriptor(&file)` borrows the file. Copies of the descriptor keep that
 borrow alive. End the borrow before closing the file. Scope exit closes
 an owned file. Use explicit `close` when the caller must handle a close error.
-A `private` struct field is accessible only in its declaring module.
 
 `read(fd, dst)` and `write(fd, src)` return `Result<usize, IoError>`.
+If an operation must wait, the calling task can suspend and its worker can
+run another task. The call returns after the transfer finishes. The original
+buffer stays borrowed through completion.
 A read changes only the first returned-count bytes. A zero count on a
-nonempty read means EOF. A write can accept fewer bytes than requested.
+nonempty read from a regular file, pipe, or stream socket means EOF.
+A noncanonical terminal can return zero when its read timer expires or
+its settings permit immediate return.
+A write can accept fewer bytes than requested.
 `write_all` continues at the first unwritten byte and reports `WriteZero`
 if a write makes no progress. `IoError::Os(code)` carries a positive POSIX
 error number. A failed write can leave a prefix in the destination.
+
+The Darwin runtime uses dispatch sources to wait for pipes and sockets.
+A pipe probe briefly enables `O_NONBLOCK` on the open file description.
+Duplicate descriptors share this flag. The runtime restores the flag
+before suspending or returning. Socket probes use per-operation flags.
+A nonblocking pipe or socket returns `EAGAIN` when the operation would block.
+Each open or terminal transfer runs on a separate thread. A FIFO open can
+wait for its peer, and terminal reads honor the terminal's timing settings.
+Close operations and ordinary file transfers use two serial queues.
+
+| Helper | Result |
+| --- | --- |
+| `read_exact(fd, dst)` | Fills the entire slice. Early EOF returns `UnexpectedEof`. An empty destination succeeds. |
+| `copy(src, dst, buffer)` | Reads until EOF, writes each chunk in full, and returns the byte count. |
+| `read_to_end(fd, buffer)` | Reads the remaining bytes into a new `Array<u8>`. |
+| `read_file(path, buffer)` | Opens the file, reads all bytes, closes the file, and returns the array. |
+| `write_file(path, data)` | Creates or truncates the file, writes all bytes, and checks the close result. |
+
+`copy`, `read_to_end`, and `read_file` take a caller-owned scratch buffer.
+An empty scratch buffer returns `EmptyBuffer`. A failed transfer can leave
+a prefix in the destination. Task cancellation is cooperative. A cancellation
+request does not interrupt an outstanding transfer.
+
+Writing to a pipe with no readers returns `IoError::Os(EPIPE)`. On macOS,
+the runtime enables `F_SETNOSIGPIPE` on the pipe during the write and restores
+the previous setting afterward. Duplicates of the pipe descriptor share this
+temporary setting. The process keeps its existing `SIGPIPE` handler. Socket
+writes suppress the signal for the individual send operation.
 
 `fmt::println` writes to stdout and `fmt::eprintln` writes to stderr.
 Both return `Result<void, io::IoError>`. Within a custom formatter, send

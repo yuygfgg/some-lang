@@ -1,0 +1,14 @@
+fn sum(n: i64, base: &i64) -> i64 {
+    if (n == 0) { *base } else { 1 + sum(n - 1, base) }
+}
+
+fn retry(f: fn(i64) -> i64, n: i64) -> i64 { f(n) }
+
+fn main() -> void {
+    let base: i64 = 2;
+    let a = retry(|n: i64| sum(n, &base), 80);
+    let b = retry(|n: i64| { let task = spawn(|| n + 1); join(move task) }, 40);
+    print_i64(a);
+    print("|");
+    print_i64(b);
+}

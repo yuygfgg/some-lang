@@ -45,10 +45,25 @@ impl Ir {
             })
         }
     }
-    /// Allocate one vacant cell in the current activation's entry block.
+    // Keep fixed slots above any calls that LLVM can inline and split into
+    // multiple blocks. Initialization still runs at the original point.
+    unsafe fn fixed_slot(&self, ty: LLVMTypeRef, count: Value, name: &std::ffi::CStr) -> Value {
+        let block =
+            LLVMGetEntryBasicBlock(LLVMGetBasicBlockParent(LLVMGetInsertBlock(self.builder)));
+        let entry = LLVMCreateBuilderInContext(self.ctx);
+        let first = LLVMGetFirstInstruction(block);
+        if first.is_null() {
+            LLVMPositionBuilderAtEnd(entry, block);
+        } else {
+            LLVMPositionBuilderBefore(entry, first);
+        }
+        let slot = LLVMBuildArrayAlloca(entry, ty, count, name.as_ptr());
+        LLVMDisposeBuilder(entry);
+        slot
+    }
     pub fn cell_slot(&self) -> Value {
         unsafe {
-            let slot = LLVMBuildAlloca(self.builder, self.cell, c"cell".as_ptr());
+            let slot = self.fixed_slot(self.cell, self.i64(1), c"cell");
             LLVMBuildStore(self.builder, LLVMConstNull(self.cell), slot);
             slot
         }
@@ -201,14 +216,7 @@ impl Ir {
         }
     }
     pub fn array_slot(&self, n: usize) -> Value {
-        unsafe {
-            LLVMBuildArrayAlloca(
-                self.builder,
-                self.ty(Abi::Ptr),
-                self.i64(n.max(1) as u64),
-                c"argv".as_ptr(),
-            )
-        }
+        unsafe { self.fixed_slot(self.ty(Abi::Ptr), self.i64(n.max(1) as u64), c"argv") }
     }
     fn ptr_at(&self, p: Value, n: usize) -> Value {
         unsafe {

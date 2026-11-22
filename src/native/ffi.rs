@@ -1,6 +1,7 @@
 //! Generate adapters between the native cell ABI and the C binding ABI.
 
 use crate::driver::CheckedProgram;
+use crate::frontend::ast::ForeignBinding;
 use crate::ids::BodyId;
 use crate::types::ffi::{ForeignParam, ForeignSignature, ForeignValue};
 use crate::types::{FloatType, IntType, IntTypeExt, RefMode};
@@ -21,9 +22,9 @@ pub(super) fn adapters(checked: &CheckedProgram) -> Result<Option<AdapterSource>
     let mut source =
         String::from("#include \"some_lang_ffi.h\"\n#include \"rt.h\"\n#include <stdlib.h>\n");
     let mut empty = true;
-    for (body, symbol, def) in program.foreign_functions() {
+    for (body, binding, def) in program.foreign_functions() {
         let sig = ForeignSignature::from_value(&program.types, &program.definitions, def)?;
-        generate(&mut header, &mut source, &adapter_name(body), symbol, &sig);
+        generate(&mut header, &mut source, &adapter_name(body), binding, &sig);
         empty = false;
     }
     Ok((!empty).then_some(AdapterSource { header, source }))
@@ -125,7 +126,7 @@ fn generate(
     header: &mut String,
     source: &mut String,
     adapter: &str,
-    symbol: &str,
+    binding: &ForeignBinding,
     sig: &ForeignSignature,
 ) {
     let mut declarations = Vec::new();
@@ -170,8 +171,10 @@ fn generate(
     if declarations.is_empty() {
         declarations.push("void".into());
     }
+    let symbol = &binding.symbol;
+    let prototypes = if binding.runtime { &mut *source } else { header };
     writeln!(
-        header,
+        prototypes,
         "{} {symbol}({});",
         c_type(sig.result),
         declarations.join(", ")

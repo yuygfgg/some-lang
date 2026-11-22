@@ -1,0 +1,20 @@
+fn continue_with(f: fn(i64, &i64) -> i64, n: i64, root: &i64) -> i64 {
+    f(n, root)
+}
+
+fn descend(n: i64, root: &i64) -> i64 {
+    let local = n;
+    let saved = &local;
+    let inner = if (n == 0) {
+        let work = spawn(|| *root);
+        join(move work)
+    } else {
+        continue_with(descend, n - 1, root)
+    };
+    *saved + inner
+}
+
+fn main() -> void {
+    let root: i64 = 7;
+    print_i64(descend(48, &root));
+}

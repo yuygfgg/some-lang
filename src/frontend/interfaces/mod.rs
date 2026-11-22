@@ -299,7 +299,7 @@ fn gen_function(g: &GenDef) -> FnDef {
     FnDef {
         name: g.name.clone(),
         name_span: g.name_span,
-        foreign_symbol: None,
+        foreign: None,
         selector: g.selector.clone(),
         generics: g.generics.clone(),
         params: g.params.clone(),

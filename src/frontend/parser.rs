@@ -577,6 +577,14 @@ impl Parser {
             self.expect(&TokenKind::Arrow, "`->`");
             self.parse_type()
         };
+        let foreign_no_park =
+            matches!(&self.current().kind, TokenKind::Ident(word) if word == "no_park");
+        if foreign_no_park {
+            if !foreign {
+                self.unexpected("`no_park` is only available on an external function");
+            }
+            self.bump();
+        }
         let selector = if matches!(keyword, Keyword::Fn | Keyword::Gen) && !foreign {
             self.parse_receiver_selector(&params)
         } else {
@@ -615,7 +623,11 @@ impl Parser {
         } else {
             let function = FnDef {
                 selector,
-                foreign_symbol: foreign.then(|| name.clone()),
+                foreign: foreign.then(|| super::ast::ForeignBinding {
+                    runtime: false,
+                    symbol: name.clone(),
+                    no_park: foreign_no_park,
+                }),
                 name,
                 name_span,
                 generics,

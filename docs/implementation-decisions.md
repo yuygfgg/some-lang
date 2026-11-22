@@ -20,6 +20,75 @@ dependencies in [Cargo.lock](../Cargo.lock). Source `usize` has a fixed width
 of 64 bits. See the [language guide](language-guide.md) for native build
 requirements.
 
+## Native targets
+
+The native backend supports `aarch64-apple-darwin` (macOS arm64, Mach-O)
+and requires LLVM 23.1 and Clang 23. The [assembly](../src/native/stack_darwin_arm64.S)
+and [ABI tests](../tests/support/macos_arm64/) use the Darwin arm64 calling convention.
+For an interpreter-only build, use `cargo build --no-default-features`.
+
+## Task stacks
+
+The native compiler runs a non-scalar language entry as a root task. Each
+task starts with a 1 KiB stacklet from a shared slab. A task keeps its worker
+and its stack addresses until completion. A join suspends on its current
+stacklet. The worker dispatches another ready task. On completion, the
+child publishes its result and queues its waiter on the waiter's worker.
+Registration and publication share a mutex. Each worker sleeps on a
+condition variable when its FIFO is empty.
+
+The compiler uses the parking summary for each ordinary call site. A
+proven synchronous call can borrow the worker stack, including a recursive
+call through a closure. A call that can suspend uses the task stack.
+Destructors, generator cleanup and indirect calls keep their own ABI.
+See [call summaries](semantics.md) and [worker configuration](language-guide.md#tasks-and-shared-state).
+
+After LLVM optimization, the backend routes calls and stored code pointers
+through assembly entries. The same `llc` invocation emits the object
+and its static frame sizes. Each entry checks capacity before the target
+prologue. The check includes space for the ABI red zone and the bridge.
+The bridge allocates on the worker stack, keeps the old segment live, and
+returns to the old stack before recycling the new segment. A task can cache
+one returned segment of up to 16 KiB. The entry also handles scalar and
+generator calls without changing their argument or return conventions.
+
+The ABI pass checks register arguments. For a wide synchronous host call,
+a generated function rebuilds the outgoing arguments on the worker stack.
+The object check routes known compiler-generated library calls through
+worker-stack entries. Builds reject unsupported dynamic frames, stack
+realignment above 16 bytes, and unknown machine library calls. Native builds
+use the matching LLVM installation's `llc`, `llvm-nm`, `llvm-objcopy`, and
+Clang. The `--emit-llvm` output precedes these target-specific steps.
+
+Each worker installs an alternate signal stack. An unblocked custom signal handler must
+use `SA_ONSTACK` throughout the worker's lifetime. Source-level unwinding
+across stacklets and third-party sanitizer
+support are outside the supported configuration. A synchronous C callback
+must return to its C caller without parking.
+
+**Verification**
+
+```sh
+cargo test --no-default-features --test task_execution --test parallel_analysis --test parking_analysis
+cargo test
+cargo test --release --test native_scheduler --test native_stacklet_arm64 --test native_parking --test native_foreign_abi
+```
+
+The stacklet fixture checks register and address preservation, stack
+alignment, and signal delivery during a nested call. The language tests
+check a 48-level indirect call chain, a single large frame, both callback
+effects on one higher-order function, and two successive destructor joins.
+The scheduler tests exercise early and duplicate wakes, cross-worker
+publication, and a join cycle after the last runnable task finishes.
+The large-frame fixture reached a 16 KiB segment at both `-O0` and `-O2`
+on macOS 15.7.2 arm64 with LLVM 23.1.1.
+
+The nested-join fixture creates 400 children per process. On that host,
+the median time including startup was 16.86 ms at baseline `c8625be`
+(one pthread per child). With the worker pool the medians were 6.63 ms
+for one worker, 9.77 ms for two, and 10.57 ms for four. Each measurement
+used three warm-ups and fifteen interleaved runs of the `-O2` executable.
+
 ## Section 17 decisions
 
 | ID | Topic | Decision | Status | Milestone / condition |

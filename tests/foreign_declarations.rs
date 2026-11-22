@@ -1,5 +1,5 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_file, compile_mir_test_source};
+use some_lang::driver::{check_main, compile_file, compile_mir_test_file, compile_mir_test_source};
 use some_lang::source::SourceMap;
 use some_lang::types::{is_copyable_shape, type_requires_cleanup, TypeDefKind};
 
@@ -120,10 +120,39 @@ fn invalid_unused_foreign_signatures_fail_during_declaration_checking() {
 }
 
 #[test]
+fn no_park_is_a_contextual_foreign_declaration_modifier() {
+    let program = compile_mir_test_source(
+        "foreign.lang",
+        r#"
+        extern "C" fn current(no_park: i64) -> i64 no_park model { no_park }
+        extern "C" fn notify() -> void no_park model {}
+        extern "C" fn suspend() -> void model {}
+        fn no_park() -> void {}
+        fn main() -> void { no_park(); unsafe { notify(); suspend(); } }
+    "#,
+    )
+    .unwrap();
+    for (name, expected) in [
+        ("current", Some(true)),
+        ("notify", Some(true)),
+        ("suspend", Some(false)),
+        ("no_park", None),
+    ] {
+        let binding = &program.definitions.value(name).unwrap().foreign;
+        assert_eq!(binding.as_ref().map(|f| f.no_park), expected, "{name}");
+    }
+    rejected(
+        "fn f() -> void no_park {}",
+        "only available on an external function",
+    );
+    rejected(r#"extern "C" fn f() no_park model {}"#, "`->`");
+}
+
+#[test]
 fn module_binding_keeps_c_symbols_unique_and_unqualified() {
     let dir = tempfile::tempdir().unwrap();
     let entry = dir.path().join("main.lang");
-    let imported = r#"export extern "C" fn lookup() -> i32 model { 0 }"#;
+    let imported = r#"export extern "C" fn lookup() -> i32 no_park model { 0 }"#;
     std::fs::write(dir.path().join("lib.lang"), imported).unwrap();
     std::fs::write(
         &entry,
@@ -131,10 +160,10 @@ fn module_binding_keeps_c_symbols_unique_and_unqualified() {
     )
     .unwrap();
     let loaded = compile_mir_test_file(&mut SourceMap::new(), &entry, None).unwrap();
-    assert!(loaded
-        .definitions
-        .values()
-        .any(|value| value.foreign_symbol.as_deref() == Some("lookup")));
+    assert!(loaded.definitions.values().any(|value| value
+        .foreign
+        .as_ref()
+        .is_some_and(|f| f.symbol == "lookup" && f.no_park)));
     std::fs::write(dir.path().join("other.lang"), imported).unwrap();
     std::fs::write(
         &entry,
@@ -148,4 +177,51 @@ fn module_binding_keeps_c_symbols_unique_and_unqualified() {
             .any(|e| e.message.contains("duplicate C symbol")),
         "{errors:#?}"
     );
+}
+
+#[test]
+fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = dir.path().join("sdk");
+    std::fs::create_dir(&sdk).unwrap();
+    let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    for name in ["task_abi.lang", "wait_handle.lang", "wait.lang"] {
+        std::fs::copy(std.join(name), sdk.join(name)).unwrap();
+    }
+    let entry = dir.path().join("main.lang");
+    std::fs::write(
+        &entry,
+        r#"import /wait as wait; fn main() -> void { wait::sleep_ms(0); print("ok"); }"#,
+    )
+    .unwrap();
+    let compile = || compile_file(&mut SourceMap::new(), &entry, Some(&sdk));
+    compile().unwrap();
+
+    std::fs::write(
+        &entry,
+        "import sdk/wait as wait; fn main() -> void { wait::sleep_ms(0); }",
+    )
+    .unwrap();
+    compile_file(&mut SourceMap::new(), &entry, None).unwrap();
+
+    let custom = r#"export extern "C" fn fd_close(fd: i32) -> i32 model { 42 }"#;
+    std::fs::write(sdk.join("task_abi.lang"), custom).unwrap();
+    std::fs::write(
+        &entry,
+        "import /task_abi as abi; fn main() -> void { unsafe { abi::fd_close(-1); } }",
+    )
+    .unwrap();
+    let program = compile().unwrap();
+    assert!(program.definitions.values().any(|f| f
+        .foreign
+        .as_ref()
+        .is_some_and(|binding| binding.symbol == "fd_close")));
+
+    let forged = r#"extern "C" fn sl_std_fd_close() -> i32 no_park model { 42 }"#;
+    std::fs::write(sdk.join("task_abi.lang"), forged).unwrap();
+    std::fs::write(&entry, "import /task_abi as abi; fn main() -> void {}").unwrap();
+    let errors = compile().unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|e| e.message.contains("reserved C symbol `sl_std_fd_close`")));
 }

@@ -122,29 +122,20 @@ fn retained_handles_publish_updates_between_workers() {
     );
 }
 
+#[path = "support/macos_arm64/scheduler_fixture.rs"]
+mod scheduler_fixture;
+
 #[test]
 fn a_join_cycle_stalls_only_after_the_last_runnable_task_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("stalled");
-    let clang = std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into());
-    let result = std::process::Command::new(clang)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "-std=c11",
-            "-pthread",
-            "tests/support/native_stalled.c",
-            "src/native/rt.c",
-            "-o",
-        ])
-        .arg(&binary)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let output = native::run_binary(&binary).unwrap();
+    scheduler_fixture::compile(&binary, false);
+    let output = native::run_command(
+        std::process::Command::new(&binary)
+            .arg("stalled")
+            .env("SOME_WORKERS", "1"),
+    )
+    .unwrap();
     assert_eq!(
         output.status.code(),
         Some(some_lang::driver::EXIT_USAGE_IO_RESOURCE_LIMIT)

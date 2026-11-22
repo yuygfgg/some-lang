@@ -208,8 +208,7 @@ pub struct ParamDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueDef {
     pub name: SymbolId,
-    /// Original unmangled symbol of a trusted C wrapper.
-    pub foreign_symbol: Option<String>,
+    pub foreign: Option<ast::ForeignBinding>,
     pub def_id: DefId,
     pub generics: Vec<GenericParam>,
     pub params: Vec<ParamDef>,
@@ -812,7 +811,7 @@ impl Definitions {
                 .collect::<Vec<_>>();
             let value = ValueDef {
                 name,
-                foreign_symbol: None,
+                foreign: None,
                 def_id: intrinsic.def_id,
                 generics,
                 params,
@@ -956,7 +955,7 @@ impl Definitions {
                         name,
                         ValueDef {
                             name,
-                            foreign_symbol: definition.foreign_symbol.clone(),
+                            foreign: definition.foreign.clone(),
                             def_id,
                             generics: generics.clone(),
                             params: Vec::new(),
@@ -997,7 +996,7 @@ impl Definitions {
                         name,
                         ValueDef {
                             name,
-                            foreign_symbol: None,
+                            foreign: None,
                             def_id,
                             generics: generics.clone(),
                             params: Vec::new(),
@@ -1191,23 +1190,26 @@ impl Definitions {
             value.result = result;
             value.yielded = yielded;
             let value = value.clone();
-            if let Some(symbol) = &value.foreign_symbol {
-                if reserved_c_symbol(symbol) {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticCode::Type(TypeCode::Mismatch),
-                        format!("reserved C symbol `{symbol}`"),
-                        value.span,
-                    ));
-                }
-                if let Some(first) = foreign_symbols.insert(symbol.clone(), value.span) {
-                    diagnostics.push(
-                        Diagnostic::new(
+            if let Some(binding) = &value.foreign {
+                let symbol = &binding.symbol;
+                if !binding.runtime {
+                    if reserved_c_symbol(symbol) {
+                        diagnostics.push(Diagnostic::new(
                             DiagnosticCode::Type(TypeCode::Mismatch),
-                            format!("duplicate C symbol `{symbol}`"),
+                            format!("reserved C symbol `{symbol}`"),
                             value.span,
-                        )
-                        .with_related(first, "previous declaration of this C symbol"),
-                    );
+                        ));
+                    }
+                    if let Some(first) = foreign_symbols.insert(symbol.clone(), value.span) {
+                        diagnostics.push(
+                            Diagnostic::new(
+                                DiagnosticCode::Type(TypeCode::Mismatch),
+                                format!("duplicate C symbol `{symbol}`"),
+                                value.span,
+                            )
+                            .with_related(first, "previous declaration of this C symbol"),
+                        );
+                    }
                 }
                 if let Err(message) =
                     crate::types::ffi::ForeignSignature::from_value(types, self, &value)

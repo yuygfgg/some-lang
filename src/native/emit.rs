@@ -7,9 +7,10 @@ mod scalar;
 
 use super::debug::DebugInfo;
 use crate::analysis::specialization::{summary_from_type, TypeSummary};
+use crate::analysis::{ContextData, PreparedBodyShape};
 use crate::driver::CheckedProgram;
-use crate::ids::{BodyId, GenericParamId, TypeDefId, TypeId};
-use crate::mir::{BodyKind, TypedBody};
+use crate::ids::{BodyId, CallSiteId, GenericParamId, ProgramPoint, TypeDefId, TypeId};
+use crate::mir::{BodyKind, TerminatorKind, TypedBody};
 use crate::types::TypeInterner;
 use llvm::{Abi::*, Ir, Value};
 use llvm_sys::prelude::*;
@@ -40,7 +41,9 @@ struct Module<'a> {
     hooks: BTreeMap<Value, Value>,
     frame_cleanups: BTreeMap<BodyId, Value>,
     foreign: BTreeSet<BodyId>,
+    unverified_callbacks: BTreeMap<BodyId, &'a str>,
     scalars: BTreeMap<BodyId, Option<Value>>,
+    no_park_calls: BTreeMap<BodyId, BTreeSet<CallSiteId>>,
 }
 
 pub(super) fn emit(
@@ -50,9 +53,26 @@ pub(super) fn emit(
 ) -> Result<()> {
     let program = &checked.program;
     let foreign: BTreeSet<_> = program.foreign_functions().map(|(id, _, _)| id).collect();
+    let mut contexts = BTreeMap::<BodyId, Vec<&ContextData>>::new();
+    for (_, context) in checked.report.analysis.contexts.iter() {
+        contexts
+            .entry(context.key().body)
+            .or_default()
+            .push(context);
+    }
     let mut replacements = BTreeMap::new();
     for body in program.bodies.iter().filter(|b| !foreign.contains(&b.id)) {
-        if let Some(lowered) = products::replace(program, body)? {
+        let entries = contexts
+            .get(&body.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pruned = checked
+            .report
+            .bodies_prepared
+            .get(body.id)
+            .and_then(|prepared| prune_unreachable(body, prepared, entries));
+        let lowered = products::replace(program, pruned.as_ref().unwrap_or(body))?;
+        if let Some(lowered) = lowered.or(pruned) {
             replacements.insert(body.id, lowered);
         }
     }
@@ -61,6 +81,19 @@ pub(super) fn emit(
         .iter()
         .map(|b| (b.id, replacements.get(&b.id).unwrap_or(b)))
         .collect();
+    // Each synchronous callback returns into a live C frame. Check the work
+    // described by its model independently of the opaque C implementation.
+    let mut unverified_callbacks = BTreeMap::new();
+    let callback_bindings = &checked.report.bodies_prepared.foreign_callbacks;
+    for (body, binding, _) in program.foreign_functions() {
+        if callback_bindings.contains(&body)
+            && contexts
+                .get(&body)
+                .is_none_or(|entries| entries.iter().any(|data| data.body_may_park))
+        {
+            unverified_callbacks.insert(body, binding.symbol.as_str());
+        }
+    }
     let scalars = scalar::candidates(checked, &bodies, &foreign);
     let mut module = Module {
         checked,
@@ -73,7 +106,9 @@ pub(super) fn emit(
         hooks: BTreeMap::new(),
         frame_cleanups: BTreeMap::new(),
         foreign,
+        unverified_callbacks,
         scalars,
+        no_park_calls: checked.report.analysis.no_park_calls(),
     };
     let main = program.entry_main().ok_or("missing main")?;
     let main_id = program.body_of[&main.def_id];
@@ -107,9 +142,10 @@ pub(super) fn emit(
         module.ir.invoke(scalar_entry, &[]);
     } else {
         let out = module.ir.cell_slot();
+        let null = module.ir.null();
         module
             .ir
-            .invoke(entry, &[out, module.ir.null(), module.ir.null()]);
+            .call("sl_run_root", Void, &[out, null, null, entry]);
         module.ir.call("rt_drop", Void, &[out]);
     }
     module.ir.ret(Some(module.ir.i32(0)));
@@ -130,6 +166,14 @@ pub(super) fn emit(
         let done = ir.block(function, "done");
         ir.position(entry);
         let frame = ir.param(function, 0);
+        let capacity = layout
+            .states
+            .iter()
+            .filter_map(|state| program.cleanup_sets.get(state.cleanup_set))
+            .map(|set| set.roots.len())
+            .max()
+            .unwrap_or(0);
+        let argv = ir.array_slot(capacity);
         let state = ir.call("sl_frame_state", I32, &[frame]);
         let states = layout
             .states
@@ -154,7 +198,6 @@ pub(super) fn emit(
                 })
                 .collect::<Vec<_>>();
             if !roots.is_empty() {
-                let argv = ir.array_slot(roots.len());
                 ir.store_array(argv, &roots);
                 // Dropping the frame destroys its live fields in layout order.
                 ir.call(
@@ -186,6 +229,38 @@ pub(super) fn emit(
     Ok(())
 }
 
+/// Shared native code must retain every instruction reached by any caller.
+/// A block's reached operations form a prefix ending at its first divergent
+/// instruction or at the terminator.
+fn prune_unreachable(
+    body: &TypedBody,
+    prepared: &PreparedBodyShape,
+    contexts: &[&ContextData],
+) -> Option<TypedBody> {
+    let opaque_entry = contexts.is_empty() || contexts.iter().any(|ctx| ctx.has_opaque_entry);
+    let possible = opaque_entry.then(|| prepared.possible_blocks(body));
+    let mut pruned = None;
+    for (id, block) in body.iter_blocks() {
+        let reached = |index: usize| {
+            if let Some(blocks) = &possible {
+                return blocks.contains(&id);
+            }
+            let point = ProgramPoint::new(id, index as u32);
+            contexts.iter().any(|ctx| ctx.nodes.contains_key(&point))
+        };
+        if reached(block.operations.len()) {
+            continue;
+        }
+        let live_ops = (0..block.operations.len())
+            .take_while(|&i| reached(i))
+            .count();
+        let block = &mut pruned.get_or_insert_with(|| body.clone()).blocks[id];
+        block.operations.truncate(live_ops);
+        block.terminator.kind = TerminatorKind::Unreachable;
+    }
+    pruned
+}
+
 impl Module<'_> {
     fn frame_cleanup(&mut self, id: BodyId) -> Result<Value> {
         if let Some(&f) = self.frame_cleanups.get(&id) {
@@ -198,6 +273,11 @@ impl Module<'_> {
         Ok(f)
     }
     fn instance(&mut self, body: BodyId, bindings: Vec<(GenericParamId, TypeId)>) -> Result<Value> {
+        if let Some(symbol) = self.unverified_callbacks.get(&body) {
+            return Err(format!(
+                "synchronous C callback in '{symbol}' can park on the worker stack"
+            ));
+        }
         if self.foreign.contains(&body) {
             return self.ir.defined_function(&super::ffi::adapter_name(body));
         }

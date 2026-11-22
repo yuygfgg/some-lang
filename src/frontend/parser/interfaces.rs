@@ -192,7 +192,7 @@ impl Parser {
                 params,
                 result,
                 body,
-                foreign_symbol: None,
+                foreign: None,
                 span,
             };
             ItemKind::Impl(ImplDef {
@@ -220,7 +220,7 @@ impl Parser {
                     params,
                     result,
                     selector,
-                    foreign_symbol: None,
+                    foreign: None,
                     span,
                     body: Block {
                         stmts: Vec::new(),

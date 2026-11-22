@@ -9,8 +9,8 @@ target/release/some-lang build examples/row_pipeline.lang -o row_pipeline
 ./row_pipeline
 ```
 
-The default build requires LLVM 23.1 and Clang 23. For an interpreter-only
-build, use `cargo build --release --no-default-features`.
+See [native targets and build requirements](docs/implementation-decisions.md#native-targets).
+For an interpreter-only build, use `cargo build --release --no-default-features`.
 
 - [Language guide and CLI](docs/language-guide.md)
 - [Implementing interfaces, generic bounds, and dynamic dispatch](docs/language-guide.md#15-interfaces-and-receiver-calls)
