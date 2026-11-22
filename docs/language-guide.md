@@ -1,29 +1,49 @@
 # some-lang: A Practical Guide
 
-some-lang is a small language for programs that own data explicitly. You decide
-when a value moves, when you lend it out, and when it is cleaned up. There is no
-garbage collector; cleanup happens at scope exit or when you ask for it. The
-language has a fixed prelude. A program consists of an entry file and the files
-it imports, directly or indirectly.
+some-lang is a systems language for programs that own data explicitly. You decide when a value moves, when it is borrowed, and when it is cleaned up. There is no garbage collector and no lifetime-parameter syntax: cleanup happens deterministically at scope exit (or on an explicit `drop`), and the compiler verifies ownership and borrowing across the entire program.
 
-This guide is written for someone who wants to use the language. It starts with
-a program you can run, then introduces values, bindings, moves, functions, data
-types, errors, closures, generators, collections, and the matrix API. Every
-complete program in the guide was checked and run with the current compiler, and
-the output shown is what it prints.
+This guide walks through the language from your first compiled program to generators, interfaces, matrices, structured concurrency, I/O, and C FFI. Every complete program shown below is verified against the current compiler.
 
-## 1. First steps
+## Contents
 
-The default build needs LLVM 23.1, its development libraries, and Clang 23. Put
-`llvm-config` on `PATH`, or set `LLVM_SYS_231_PREFIX` to the LLVM installation
-directory. Build the compiler with this command.
+1. [Getting Started](#1-getting-started)
+2. [Values and Types](#2-values-and-types)
+3. [Bindings, Scopes, and Cleanup](#3-bindings-scopes-and-cleanup)
+4. [Ownership, Moves, and Borrows](#4-ownership-moves-and-borrows)
+5. [Functions, Generics, and Recursion](#5-functions-generics-and-recursion)
+6. [Structs, Enums, and Pattern Matching](#6-structs-enums-and-pattern-matching)
+7. [Control Flow and Error Handling](#7-control-flow-and-error-handling)
+8. [Closures](#8-closures)
+9. [Generators and Iterators](#9-generators-and-iterators)
+10. [Arrays, Slices, Text, and Box](#10-arrays-slices-text-and-box)
+11. [For Loops](#11-for-loops)
+12. [Interfaces and Receiver Calls](#12-interfaces-and-receiver-calls)
+13. [Matrices and Row Views](#13-matrices-and-row-views)
+14. [Concurrency](#14-concurrency)
+15. [Standard Library: Prelude, Formatting, and I/O](#15-standard-library-prelude-formatting-and-io)
+16. [C FFI, Unsafe Calls, and Shadow Functions](#16-c-ffi-unsafe-calls-and-shadow-functions)
+17. [CLI, Environment Variables, and Diagnostics](#17-cli-environment-variables-and-diagnostics)
+18. [Current Limitations](#18-current-limitations)
+
+---
+
+## 1. Getting Started
+
+### Building the Compiler
+
+The default build includes the native LLVM backend (macOS arm64 and x86-64) and requires LLVM 23.1, its development libraries, Clang 23, and the macOS SDK. Put `llvm-config` and `clang` on `PATH`, or set `LLVM_SYS_231_PREFIX` to your LLVM installation directory:
 
 ```sh
 cargo build --release
 ```
 
-Use `cargo build --release --no-default-features` for an interpreter-only
-compiler. The command-line tool is `target/release/some-lang`. Its commands are
+For an interpreter-only build (no LLVM required), disable default features:
+
+```sh
+cargo build --release --no-default-features
+```
+
+The CLI executable is `target/release/some-lang`. Its main commands are:
 
 ```sh
 some-lang check <file>
@@ -32,19 +52,11 @@ some-lang build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2
 some-lang dump mir|schema|analysis <file>
 ```
 
-`--c-shim`, `-I`, `-L`, and `-l` are for C bindings. See Section 14.
-`some-lang --help` prints the same summary. `check` parses, type-checks, and
-analyzes a program. On success it prints
-nothing and exits with status `0`. `run` does the same work and then executes
-`main`. The entry point must be exactly:
+Prefix any command with `--std-root DIR` to resolve leading-slash imports (such as `import /fmt as fmt;`) under `DIR`. See [Section 17](#17-cli-environment-variables-and-diagnostics) for the complete CLI reference.
 
-```text
-fn main() -> void
-```
+### Hello, World
 
-It takes no parameters, is not generic, and returns `void`.
-
-Here is the smallest useful program:
+Every executable program begins at a non-generic entry point in the entry module with the exact signature `fn main() -> void`:
 
 ```text
 fn main() -> void {
@@ -52,7 +64,7 @@ fn main() -> void {
 }
 ```
 
-Save it as `hello.lang`, then run it:
+Save this as `hello.lang`, build a native executable, and run it:
 
 ```sh
 some-lang build hello.lang -o hello
@@ -65,62 +77,50 @@ Output:
 hello
 ```
 
-`print` writes the exact bytes of a byte string and adds no newline of its own.
-The `\n` is part of the string. Use `print_i64` to print a signed 64-bit integer.
-String literals have type `&[u8]`; text in this language is bytes, not a
-heap-allocated UTF-8 string object.
+`print` writes the exact bytes of a byte slice and adds no newline; `print_i64` prints a signed 64-bit integer. String literals have type `&[u8]` — text in some-lang is byte slices, not a heap-allocated string object.
 
-`run` uses the diagnostic MIR interpreter. It checks runtime ownership
-and stops at an external C call, including a file or standard-stream operation.
-Use `run --test-output fixture.lang` to collect test observations. In that
-mode, `test_emit(bytes)` appends bytes to the interpreter output buffer and
-`test_emit_i64(n)` appends a signed integer. Existing fixtures can use
-`print` and `print_i64` as aliases. The flag does not simulate files.
+**Native `build` vs. interpreter `run`:**
+- `check` parses, type-checks, and runs whole-program ownership analysis, exiting `0` silently on success.
+- `build` runs the same checks and compiles to a native executable that supports full I/O, tasks, and C FFI.
+- `run` runs the diagnostic MIR interpreter with runtime ownership validation. Because the interpreter stops if execution reaches an external C call (including real stdout/file I/O), pass `--test-output` to run programs that use `print` or `print_i64` in the interpreter:
 
-### Build a native executable
+```sh
+some-lang run --test-output hello.lang
+```
 
-See [native targets and build requirements](implementation-decisions.md#native-targets).
+In `--test-output` mode, `test_emit(bytes)` and `test_emit_i64(n)` (and `print`/`print_i64` as aliases) write into the interpreter's output buffer instead of calling the OS. The flag does not simulate files.
 
-`build` applies the same whole-program checks as `run`. By default, it targets
-the architecture of the compiler executable. Use `aarch64-apple-darwin` for
-Apple silicon or `x86_64-apple-darwin` for Intel Macs. To select a target for
-one build, pass `--target`. To set a default for several builds, set
-`SOME_LANG_TARGET` to either triple. The command-line option takes precedence.
+### Build a Native Executable
+
+See [native targets and build requirements](implementation-decisions.md#native-targets) for toolchain internals.
+
+`build` defaults to the host architecture (`aarch64-apple-darwin` on Apple silicon, `x86_64-apple-darwin` on Intel Macs). Select another target for a single build with `--target`, or set `SOME_LANG_TARGET` as a default (`--target` takes precedence):
 
 ```sh
 some-lang build hello.lang --target x86_64-apple-darwin -O2 -o hello-intel
 ```
 
-Run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta installed.
-LLVM links the reachable language functions with the runtime bitcode for the
-selected target, removes unused code, and emits an object file. Clang compiles
-C shims for the same target and links the executable with the system libraries.
-Each library you pass with `-l` must support that architecture. Put `clang`
-on `PATH`, or set `SOME_LANG_CLANG` to the driver for the final link.
+You can run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta installed. During `build`, LLVM links reachable language functions with the target's runtime bitcode, strips unused code, and emits an object file; Clang compiles any `--c-shim` files for the same target and links the final executable. Libraries passed with `-l` must support the selected target architecture.
 
-The default output is next to the entry file, with the source extension removed
-on Unix. The default optimization level is `-O0`. Use `--emit-llvm` to write
-the verified LLVM module, including the reachable runtime, to a `.ll` file.
-This file precedes machine-frame measurement and assembly
-of the stack gates. Use a normal native build to run a task program.
-
-Use `-g` for source file names, function names, and line tables. On macOS,
-`dsymutil` must be on `PATH`. Keep the generated `.dSYM` bundle next to the
-executable. Source local variables and suspended generator frame variables
-do not have debugger descriptions yet.
+Useful `build` flags:
+- `-o <path>` — Output executable path (defaults to the entry file path without its extension).
+- `-O0` / `-O2` — Optimization level (default: `-O0`).
+- `-g` — Emit source file names, function names, and line tables. On macOS, `dsymutil` must be on `PATH`; keep the generated `.dSYM` bundle next to the executable. (Local variables and suspended generator frames do not yet have debugger descriptions.)
+- `--emit-llvm` — Write the verified LLVM IR module (including reachable runtime bitcode) to a `.ll` file. Note that this precedes machine-frame measurement and stack-gate assembly; use a normal build to run task programs.
+- `--c-shim`, `-I`, `-L`, `-l` — C FFI compilation and linking options (see [Section 16](#16-c-ffi-unsafe-calls-and-shadow-functions)).
 
 ### Modules
 
-Each `.lang` file is a module. In `math.lang`, use `export` to make a
-declaration available to other files. Other declarations are private.
+Each `.lang` file is a module. Declarations are private by default; prefix a declaration with `export` to expose it to importers.
+
+`math.lang`:
 
 ```text
 fn twice(n: i64) -> i64 { n + n }
 export fn answer() -> i64 { twice(21) }
 ```
 
-In `main.lang`, give the module an alias to call the function by a qualified name.
-Build it with `some-lang build main.lang -o example`, then run `./example`.
+`main.lang`:
 
 ```text
 import ./math as math;
@@ -128,56 +128,48 @@ import ./math as math;
 fn main() -> void { print_i64(math::answer()); }
 ```
 
-- `import math;` and `import ./math;` both load `math.lang` next to the importing
-  file. Both forms expose `answer()` directly. An alias exposes only qualified names.
-- `export import math;` forwards the module's exports. `export import math as m;`
-  forwards the namespace `m`. A caller can import this facade and use `m::answer()`.
-- A bare name with two distinct visible declarations in the same namespace is
-  ambiguous at its point of use. Use an alias to select one. Multiple routes to
-  the same declaration are valid. Local bindings can shadow imported values.
-- A qualifier in a path such as `E::F` must identify a single type or module.
-  If both a type and a module alias are named `E`, choose another module alias.
-- Import paths omit the `.lang` suffix. A leading slash starts at the entry
-  file's directory by default. For example, `some-lang --std-root sdk run main.lang`
-  resolves `import /std/io;` to `sdk/std/io.lang`.
+Build and run with `some-lang build main.lang -o example && ./example`.
 
-The compiler rejects import cycles. It type-checks all declarations in the
-import graph and checks ownership and loans across calls from the entry file's
-`main`. Every module has access to the same fixed prelude.
+Module resolution rules:
+- **Unaliased imports**: `import math;` and `import ./math;` both load `math.lang` next to the importing file and expose its exported names directly.
+- **Aliased imports**: `import ./math as math;` exposes exports only under the qualifier `math::`.
+- **Re-exports**: `export import math;` forwards all exports of `math`; `export import math as m;` forwards the namespace `m`.
+- **Leading-slash imports**: Import paths omit `.lang`. A leading `/` starts at the entry file's directory by default, or at `DIR` when `--std-root DIR` is passed (for example, `some-lang --std-root std build main.lang` resolves `import /fmt as fmt;` to `std/fmt.lang`).
+- **Ambiguity and shadowing**: Two distinct visible declarations with the same bare name are ambiguous at the point of use (disambiguate with an alias). Multiple paths to the same declaration are valid. Local bindings can shadow imported names. A qualifier like `E::F` must name a single type or module alias.
+- **Whole-program checking**: Import cycles are rejected. The compiler type-checks every declaration in the import graph and checks ownership and loans starting from the entry file's `main`. Every module shares the same built-in prelude.
 
-## 2. Values and types
+---
 
-The numeric types are `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, and
-`usize`. `usize` is the language's unsigned index type and is 64 bits wide on
-the target. Floating-point types are `f32` and `f64`. There is also `bool`,
-`void`, and `never`. `void` is the no-result type and its value is `()`;
-`never` is the type of an expression that does not return, such as `abort()`.
-A `never` expression is bottom at value sinks: it can initialize any binding,
-fill any aggregate field, argument, or result, including a `return` operand, a
-closure body, or a generator yield, and it ends the current control flow path.
-A `never` branch does not force the other branches to share its type.
+## 2. Values and Types
 
-`void` is an ordinary value too. A block that produces no value, a call such as
-`print("a")`, and an `if` whose continuing branches are `void` can initialize a
-`void` binding. Binding the value has no runtime payload effect; the block or
-call still runs normally.
+### Primitive Types
 
-Integer literals default to `i64`, and floating literals default to `f64`.
-Context can choose another type, but the literal must fit. There are no implicit
-numeric conversions; write `value as TargetType` when you mean to convert.
+| Category | Types | Notes |
+| --- | --- | --- |
+| Signed integers | `i8`, `i16`, `i32`, `i64` | Integer literals default to `i64` |
+| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `usize` | `usize` is the 64-bit index type |
+| Floating point | `f32`, `f64` | Float literals default to `f64` |
+| Boolean | `bool` | `true`, `false` |
+| Unit | `void` | Single value `()` |
+| Bottom | `never` | Type of diverging expressions such as `abort()` |
 
-Tuples are written `(A, B)`, and a one-element tuple is `(A,)`. Arrays come in
-two forms. `Array<T>` is an owned, growable array handle. `[T; N]` is an inline
-array with a fixed length written in the type. A shared reference is `&T`, an
-exclusive reference is `&mut T`, and the corresponding slice views are `&[T]`
-and `&mut [T]`. `Box<T>` owns a separate allocation. `Option<T>`,
-`Result<T, E>`, `Matrix<T>`, and `RowView<T>` are ordinary prelude types, and
-`fn(A, B) -> R` is the type of a callable value.
+Context can infer a narrower or unsigned type for numeric literals as long as the literal fits. There are **no implicit numeric conversions**: write `value as TargetType` explicitly (or `bit_cast` for same-width bitwise reinterpretation).
 
-`String` is a recognized type name, but the current prelude does not provide a
-`String` API. Use byte slices for text.
+Arithmetic is checked at runtime: integer overflow, division by zero, and unrepresentable float-to-integer conversions abort the program rather than wrapping silently. Float-to-integer `as` conversions truncate toward zero.
 
-Here is a program that shows a few of these values:
+`void` is an ordinary value — blocks without a tail expression, calls like `print("a")`, and `void`-typed `if` expressions can initialize a `void` binding (which stores no runtime payload).
+
+`never` is the bottom type at value sinks: a diverging expression (such as `abort()` or `{ let z = move x; abort(); }`) can initialize any binding or fill any argument, field, branch, `return`, closure body, or `yield`, ending the current control-flow path without forcing sibling branches to match its type.
+
+### Compound and Built-in Types
+
+- **Tuples**: `(A, B)`, with single-element tuples written `(A,)`. Fields are accessed by index (`.0`, `.1`, ...).
+- **Arrays**: `Array<T>` is an owned, growable heap array; `[T; N]` is a fixed-length inline array.
+- **References and slices**: `&T` (shared reference), `&mut T` (exclusive reference), `&[T]` (shared slice), `&mut [T]` (exclusive slice).
+- **Heap allocation**: `Box<T>` owns a separate, address-stable allocation.
+- **Callables**: `fn(A, B) -> R` is the type of function items and closures.
+- **Prelude types**: `Option<T>`, `Result<T, E>`, `Matrix<T>`, `RowView<T>`, `Frame<G>`, `Atomic<T>`, `Task<T>`, `Shared<T>`, `Claim<T>`.
+- **`String`**: Recognized as a prelude type name, though no `String` API is provided yet — use byte slices (`&[u8]`) for text.
 
 ```text
 fn main() -> void {
@@ -211,44 +203,30 @@ Output:
 1 2 -128 255 7 0 0
 ```
 
-The conversion from `f64` to `i64` truncates toward zero, so `2.5` becomes `2`.
-The empty array literals need a type from context: one is an owned `Array<i64>`,
-the other a zero-length inline array. The `.0` syntax reads a tuple field.
+---
 
-Numeric arithmetic is checked at run time. Integer overflow, division by zero,
-and a float-to-integer conversion that cannot be represented stop the program
-with a runtime abort rather than wrapping silently.
+## 3. Bindings, Scopes, and Cleanup
 
-## 3. Bindings, scopes, and cleanup
+### Mutable and Vacant Bindings
 
-`let name = value;` creates an immutable binding. `let @name = value;` creates a
-mutable binding. The `@` belongs to the binding, not to the type. You need a
-mutable binding to reassign it, to write through any owned place such as a field,
-tuple slot, index, or box payload, to take an exclusive borrow of it, to `push`
-into an owned array, or to call a closure that changes its captured environment.
-An immutable binding may still own an exclusive reference and write through that
-reference because the write changes the referent, not the descriptor. This also
-works when the reference is reached through an immutable field or box, as in
-`*q.r = 2` or `*(*c) = 8`, and for an exclusive slice half bound by a pattern, as
-in `l[1] = 9` after `let (l, r) = split_at(...)`. Changing the reference
-descriptor itself, taking `&mut` of an owned value, writing through an owned
-field, index, or box payload, or pushing into an owned array still requires `@`.
-While the reference is live, its lender is unavailable: you cannot read, write,
-or move the lender until the loan ends or you drop the reference. A shared
-reference to an exclusive descriptor does not grant or duplicate the descriptor's
-authority.
+`let name = value;` declares an immutable binding. `let @name = value;` declares a mutable binding.
 
-A type annotation is optional when there is an initializer. If you want to
-create a binding before you have a value, it must be mutable and annotated:
+The `@` marker belongs to the **binding**, not the type. You need `@` to:
+- Reassign the binding;
+- Write through an owned place (a struct field, tuple slot, array element, or `*box` payload);
+- Take an exclusive borrow (`&mut`) of the binding;
+- Push into an owned `Array<T>`;
+- Call a closure that mutates its captured state.
+
+(An immutable binding *can* hold an `&mut T` and write through `*r` — that mutates the referent, not the binding itself. See [Section 4](#4-ownership-moves-and-borrows).)
+
+Type annotations are optional when an initializer is present. To declare a binding before assigning it, make it mutable and annotate its type:
 
 ```text
 let @answer: i64;
 ```
 
-Such a binding starts vacant. You may assign it later, but reading it before it
-has a value is a compile-time error. The compiler also checks that both branches
-of an `if` initialize it when you use it afterward. A mutable binding may also be
-filled in component by component:
+Unassigned bindings start **vacant**. Reading a vacant binding is a compile-time error; every control-flow path reaching a read must initialize it. Structs and tuples can also be initialized field by field:
 
 ```text
 struct Pair { left: i64; right: i64; }
@@ -257,51 +235,13 @@ pair.left = 1;
 pair.right = 2;
 ```
 
-Present components are tracked separately. Dropping the value or leaving its
-scope cleans only the components that were initialized; reading an uninitialized
-or moved component is rejected.
+Components are tracked individually: leaving scope destroys only initialized components, and reading a vacant or moved component is rejected.
 
-`void` values can be bound like any other value. This program binds the results
-of a block, a call, and an `if`, then prints once:
+### Scopes, Shadowing, and Explicit `drop`
 
-```text
-fn main() -> void {
-    let from_block: void = { };
-    let from_call: void = print("a");
-    let from_if: void = if (true) { } else { };
-    print("b\n");
-}
-```
+Braces introduce a block scope. Inner scopes may shadow outer names; the initializer of a new binding is evaluated before the new name enters scope, so `let x = x + 10;` reads the outer `x`.
 
-Output:
-
-```text
-ab
-```
-
-The `a` comes from the call while the second binding is initialized; the other
-two bindings store no payload.
-
-Braces introduce a scope. A binding is visible after its declaration until the
-end of the enclosing block. An inner block may shadow an outer name. The
-initializer of a new binding is resolved before the new name enters scope, so
-this prints the outer value plus ten, not an uninitialized reference to itself:
-
-```text
-let x = 1;
-{
-    let x = x + 10;
-    print_i64(x);
-}
-```
-
-At the end of a scope, owned values are cleaned up automatically. You rarely
-need to write `drop`. You use it when you want to end a borrow early or destroy
-a value at a precise point. The compiler does not guess that a reference's last
-use has passed; if a later operation conflicts with a reference that is still in
-scope, an explicit `drop` is the clear way to say you are finished with it.
-
-This program puts those pieces together:
+Owned values are cleaned up automatically at scope exit. Unlike Rust's non-lexical lifetimes, some-lang does not guess that a reference's last use has passed: a borrow stays live until its reference leaves scope or is ended explicitly with `drop`:
 
 ```text
 fn main() -> void {
@@ -347,18 +287,11 @@ Output:
 1 2 11 3 4 3
 ```
 
-The first two bindings start vacant and are initialized before use. The inner
-block shadows `x` and prints `11`. The exclusive reference to `z` ends at the
-end of its block, so `z` can be updated afterward. In the last part, `r` is a
-shared reference to `z`. Its value is copied into `snapshot`, and then `drop r`
-ends the borrow so that `z` can be changed again. If `drop r` were missing, the
-later `z += 1` would be rejected while `r` was still alive.
+Without `drop r;`, the compiler would reject `z += 1` because the shared borrow `r` is still live.
 
-### User-defined destructors
+### User-Defined Destructors
 
-A top-level `drop` declaration tells the compiler how to destroy an instance
-of a struct or enum. Put the declaration in the module that defines the type.
-The type carries its destructor when another module imports it.
+A top-level `drop` declaration defines custom cleanup for a struct or enum in the same module. Any module that imports the type automatically runs its destructor.
 
 ```text
 struct Guard {
@@ -384,59 +317,43 @@ fn main() -> void {
 }
 ```
 
-This program prints `1 2`. Moving `first` transfers responsibility for
-destruction to `owner`. The explicit `drop owner;` runs the destructor and
-ends its borrow of `count`. The closing brace destroys `second` before the
-second read of `count`. Run the two-module example with
-`cargo run -- build examples/destructors/main.lang -o guards`, followed by `./guards`.
+Output:
 
-A destructor receives one exclusive reference to the complete value and
-returns `void`. It can read and update fields. The receiver must stay in
-place while the destructor runs, including during calls to helpers.
-Returning from the destructor starts ordinary cleanup of the owned fields.
-Each complete field runs its own destructor. A reference field releases its
-borrow. An abort terminates the program immediately.
+```text
+1 2
+```
 
-Each type has at most one destructor. A declaration such as
-`drop<T>(buffer: &mut Buffer<T>) { ... }` covers all instances of `Buffer`.
-A type with a destructor requires an explicit move to transfer ownership.
-Moving a field out of a complete instance would leave its destructor without
-a complete receiver. Move the whole instance instead. If construction stops
-before the instance becomes complete, cleanup destroys only the fields that
-were initialized.
+See [examples/destructors/main.lang](../examples/destructors/main.lang) for a two-module version (`some-lang build examples/destructors/main.lang -o guards && ./guards`).
 
-## 4. Ownership, moves, and borrows
+Destructor rules:
+- Each type may have at most one destructor, taking one `&mut T` receiver and implicitly returning `void`. Generic destructors such as `drop<T>(b: &mut Buffer<T>) { ... }` cover all instantiations of `Buffer`.
+- The receiver must stay in place while the destructor runs. After the body returns, ordinary field cleanup runs automatically (destroying owned fields and releasing reference fields).
+- Types with a destructor are always noncopyable (require explicit `move`) and cannot have individual fields moved out of a complete instance. If initialization aborts or stops before an instance is complete, only the initialized fields are cleaned up.
+- `abort()` terminates immediately without running destructors.
 
-Some values copy implicitly. Numbers, booleans, shared references, function
-items, and aggregates with copyable parts and no user destructor can be copied by using them.
-Owned values do not copy: `Array<T>`, `Box<T>`, exclusive references, and
-generator frames must be transferred with `move`. The same rule applies when an
-owned value becomes an aggregate field or element, a variant payload, the
-subject of a by-value pattern, or the operand of `?`: write `move place`
-explicitly.
+---
 
-A move transfers the value and leaves the source vacant. Using the source again
-before giving it a new value is an error. This is the same rule whether you move
-a local, a field, or an array element.
+## 4. Ownership, Moves, and Borrows
 
-Borrowing is explicit. `&value` takes a shared reference and `&mut value` takes
-an exclusive reference. Shared references may coexist; an exclusive reference
-must be the only live access to its target. Shared references copy, but an
-exclusive reference is itself an owned value: passing an existing local one to
-a function requires `move`.
+### Copy vs. Explicit `move`
 
-An exclusive-reference parameter is reborrowed automatically when you pass it
-directly to another exclusive-reference parameter, including a reference
-parameter of a prelude operation. A local that holds an exclusive reference
-still needs `move` or an explicit child borrow such as `&mut *local`.
+Numbers, booleans, `void`, shared references (`&T`), function items, and aggregates composed purely of copyable parts (with no user destructor) are **copyable** — ordinary uses copy them.
 
-You can take a child borrow with `&*reference` or `&mut *reference`. The child
-borrow keeps the parent borrowed until the child ends. A scope ends it
-automatically, or you can use `drop` to end it earlier. There are no lifetime
-parameters to write; the compiler tracks which borrows are live and rejects
-conflicts.
+Owned types — `Array<T>`, `Box<T>`, `&mut T`, generator frames, types with a destructor, and any aggregate containing a noncopyable part — **do not copy implicitly**. You must write `move place` explicitly whenever transferring ownership: into a binding, function argument, struct/array/tuple element, enum payload, by-value `match`/`let` pattern, or `?` operand.
 
-Here is how moves and borrows look in practice:
+A move leaves its source vacant (whether a local, struct field, or array element). Reading a vacant place before reinitializing it is a compile-time error.
+
+### Shared and Exclusive Borrows
+
+Borrowing is explicit:
+- `&place` creates a shared reference (`&T`). Multiple shared references may coexist, and shared references are copyable.
+- `&mut place` creates an exclusive reference (`&mut T`). While it is live, no other read, write, borrow, or move of the lender is permitted. Exclusive references are noncopyable.
+
+Key borrowing details:
+- **Writing through an immutable binding**: An immutable `let r = &mut x;` can still write `*r = 5` (and likewise `*q.r = 2`, `*(*c) = 8`, or `l[1] = 9` on an exclusive slice half) because the mutation targets the referent, not the binding. A shared reference to an exclusive reference (`&&mut T`) does *not* grant write authority.
+- **Automatic parameter reborrowing**: Passing an `&mut T` *parameter* directly to another `&mut T` parameter (including prelude functions) reborrows it automatically. A *local* holding `&mut T` still requires `move r` or an explicit child borrow `&mut *r`.
+- **Child borrows**: `&*r` and `&mut *r` borrow from an existing reference. The parent reference remains suspended until the child borrow leaves scope or is ended with `drop`.
+- **No lifetime annotations**: The compiler tracks all active loans interprocedurally and rejects conflicts automatically.
 
 ```text
 fn read(r: &i64) -> i64 { *r }
@@ -476,22 +393,11 @@ Output:
 1 1 5 7
 ```
 
-The shared reference is copied, so `shared` and `copy` both read the same value.
-They are dropped before the exclusive borrow begins. `exclusive` is moved into
-`set`. The inner borrow of `outer` ends with its block, which makes `outer`
-usable again.
+---
 
-A move from a reference or field is still a move. When a value is noncopyable,
-the compiler will ask for `move`; when a value is copyable, an ordinary use
-copies it. The distinction is visible in the source, so you can tell what a
-function call is doing.
+## 5. Functions, Generics, and Recursion
 
-## 5. Functions, generics, and recursion
-
-Functions declare their parameter types and result type. Parameters marked with
-`@` may be mutated inside the function. Pass an existing noncopyable value with
-`move`; pass a borrow with `&` or `&mut`. The body is a block, and its final
-expression is the result unless you use an explicit `return`.
+Functions declare explicit parameter types and a return type. Parameters marked with `@` may be mutated inside the body. A block's final expression is its return value unless `return` exits early.
 
 ```text
 fn add(a: i64, b: i64) -> i64 { a + b }
@@ -525,32 +431,18 @@ Output:
 5 7 8 120
 ```
 
-A named function can be used as a callable value with a `fn` type. Generic
-arguments can be inferred from the arguments and expected result, or written
-explicitly with `::<...>`. Expressions do not treat `f<T>(x)` as a generic call;
-use the `::<>` form when you need to be explicit. Direct and mutual recursion
-between functions are supported.
+- **Generics**: Type arguments are inferred from arguments and expected result types, or written explicitly with turbofish syntax `identity::<i64>(7)` (expressions do not parse `f<T>(x)` as a generic call).
+- **Interface bounds**: Constrain generic parameters with bounds such as `fn show<T: fmt::Format>(x: &T) -> void` (see [Section 12](#12-interfaces-and-receiver-calls)).
+- **Recursion**: Both direct and mutual recursion are supported.
+- **Callable variance**: Function types are contravariant in parameters and covariant in results, with `never` as bottom. A function returning `never` (such as `abort`) satisfies any expected return type; a function accepting any `T` satisfies a callable whose parameter is `never`.
 
-Use a bound such as `T: fmt::Format` when a generic function needs an
-interface operation. Section 15 shows how to implement the operation for
-a new type and how to call it through a borrowed interface.
-[Interfaces and receiver calls](#15-interfaces-and-receiver-calls)
+---
 
-If a function never returns, its result type can be `never`. `abort()` has that
-type. Callable types follow variance: parameters are contravariant and results
-are covariant, with `never` as bottom. A function returning `never` can be used
-where a callable returning any type is expected, and a function accepting an
-ordinary value can satisfy a callable whose parameter is `never`. The reverse
-directions do not type-check.
+## 6. Structs, Enums, and Pattern Matching
 
-## 6. Structs, enums, and matching
+### Structs and Field Visibility
 
-Struct fields are separated by semicolons. You construct a struct by naming its
-fields, and you can destructure it with a pattern. Moving a noncopyable struct
-into a pattern requires `move`.
-
-Fields of an exported struct are visible to other modules by default. Prefix
-a field name with `private` to restrict access to the file that declares it.
+Struct fields are separated by semicolons. Fields of an exported struct are public by default; prefix a field with `private` to restrict access to its declaring module:
 
 ```text
 export struct Ticket {
@@ -563,32 +455,16 @@ export fn issue(id: i64, serial: i64) -> Ticket {
 }
 ```
 
-Another module can call `issue`, read `ticket.id`, and pass the whole ticket
-to another function. Only the declaring module can access `ticket.serial`.
-Struct literals and record patterns must name every field, so only the
-declaring module can use either form for `Ticket`.
+Importers can call `issue`, read `ticket.id`, and pass `Ticket` values around, while only the declaring module can access `ticket.serial`, construct struct literals, or match record patterns (both forms must name every field).
 
-Enum variants are written with qualified names. A variant may have no payload or
-a tuple-style payload. `Option` and `Result` are ordinary prelude enums, not
-special syntax.
+### Enums and `match`
 
-`match` evaluates its operand once, chooses exactly one arm, and has no
-fallthrough. The set of arms must be exhaustive. For enums and booleans, the
-variants themselves can establish exhaustiveness; for integers, add a `_` arm.
-Exhaustiveness is checked recursively through tuple components and variant
-payloads. A literal subpattern such as `Option::Some(5)` covers only `5`, so
-list the finite cases or add a wildcard. Unreachable arms are rejected. Arms are
-expressions, and a match can therefore produce a value.
+Enum variants are always qualified (`Shape::Dot`, `Option::Some(x)`). Payloads use tuple-style syntax.
 
-When you match on a borrowed value, the bindings are references, so dereference
-them to read the data. When you match a moved value, the bindings can own the
-payload. A `let` pattern follows the same rules.
-
-Literal patterns accept Boolean, integer, and floating-point values. String
-literals have type `&[u8]`, which has no pattern equality operation.
-Floating-point literal patterns compare by numeric value. The patterns
-`0.0` and `-0.0` match the same values. A second arm with the other spelling
-is unreachable.
+`match` evaluates its scrutinee once, selects one arm with no fallthrough, and produces a value:
+- **Exhaustiveness**: Checked recursively across enums, booleans, tuples, and payloads. Add a `_` wildcard for open domains like integers or literal subpatterns. Unreachable arms are rejected.
+- **Ownership in patterns**: Matching a moved value (`match (move shape)`) binds owned payloads; matching a reference (`match (&result)`) binds references (`*value` to read). `let` patterns follow the same rules.
+- **Literal patterns**: Supported for `bool`, integers, and floats (floats compare by numeric value, so `0.0` and `-0.0` match identically). String literals (`&[u8]`) cannot be used as patterns.
 
 ```text
 struct Pair {
@@ -644,7 +520,7 @@ fn main() -> void {
     let result: Result<i64, void> = Result::Ok(9);
     match (&result) {
         Result::Ok(value) => { print_i64(*value); },
-        Result::Err(error) => { print_i64(0); },
+        Result::Err(_) => { print_i64(0); },
     }
     print(" ");
 
@@ -665,50 +541,24 @@ Output:
 42 3 10 east 9 12
 ```
 
-The struct has no use afterward, so it is moved into its pattern. The
-`Shape::Boxed` value is moved into `area`, and the match consumes it. The match
-on `&result` binds `value` as a shared reference, so the arm writes `*value`.
-The integer match needs the `_` arm; the enum match uses a wildcard only because
-it does not list every direction.
+---
 
-## 7. Control flow and errors
+## 7. Control Flow and Error Handling
 
-`if` and `else` are expressions. The condition must be `bool`, and all
-continuing branches must produce the same result type. `&&` and `||`
-short-circuit. `while (condition) { ... }` repeats while the condition is true.
-`break` and `continue` target the nearest loop. Blocks are expressions too, so a
-block can stand in for a value in a `let`, a match arm, or a function body. A
-block that diverges, such as `{ ...; abort(); }`, has type `never`. It can
-initialize any binding, for example `let y = { let z = move x; abort(); };`, and
-execution stops at the abort. The binding is never observed, so no placeholder
-value is invented.
+### Expressions and Loops
 
-`for` is covered in the iteration chapter. Control-flow conditions are
-parenthesized: you write `if (flag)` and `while (ready)`.
+Conditions in `if`, `while`, and `for` are parenthesized: `if (cond)`, `while (cond)`, `for (item in src)`.
 
-`Option<T>` is either `Option::Some(value)` or `Option::None`. `Result<T, E>` is
-either `Result::Ok(value)` or `Result::Err(error)`. You normally consume them
-with `match`, but `Result` also supports the `?` operator inside a function that
-returns a `Result` with the same error type:
+- `if`/`else` and `{ ... }` blocks are expressions; all continuing branches of an `if` must share a type.
+- `&&` and `||` short-circuit.
+- `break` and `continue` target the nearest enclosing loop.
+- Non-`void` expression statements discard their value and run its cleanup automatically.
 
-```text
-fn get(ok: bool) -> Result<i64, MyError> {
-    if (ok) { Result::Ok(5) } else { Result::Err(MyError::Bad) }
-}
+### `Option`, `Result`, and `?`
 
-fn add_one(ok: bool) -> Result<i64, MyError> {
-    let value = get(ok)?;
-    Result::Ok(value + 1)
-}
-```
+`Option<T>` (`Option::Some(v)`, `Option::None`) and `Result<T, E>` (`Result::Ok(v)`, `Result::Err(e)`) are ordinary prelude enums.
 
-`?` evaluates the result once. On `Ok`, it produces the contained value. On
-`Err`, it returns the error from the current callable after the usual cleanup of
-local values. There is no implicit conversion between error types, and `?` does
-not work on `Option`. A generator body cannot use `?`, because a generator has
-no error-return variant.
-
-Here is a complete error-handling example:
+Inside a function returning `Result<_, E>`, the postfix `?` operator unwraps `Result::Ok(v)` or returns `Result::Err(e)` early after running normal local cleanup. Error types must match exactly (no implicit conversion), `?` does not apply to `Option`, and generator bodies cannot use `?`.
 
 ```text
 enum MyError {
@@ -746,12 +596,11 @@ Output:
 
 ### Vacancy
 
-Sometimes a function needs to take a value, try to produce a replacement, and
-fail before it has one. You can mark such a parameter `vacant`. The `Ok` path
-must leave a value in the slot. The caller uses `vacant &mut value` to allow
-the callee to leave the slot empty on `Err`. If every `Err` path leaves a value
-in the slot, the caller can read it immediately. Otherwise the caller must
-write a value before reading the slot.
+Normally, a function receiving `&mut T` must leave a valid value in the slot on every return path. When a fallible function needs to take a value out and might fail before producing a replacement, mark the parameter `vacant`:
+
+- On `Result::Ok`, the slot **must** contain a value.
+- On `Result::Err`, the callee *may* leave the slot vacant. Callers opt in with `vacant &mut place`.
+- If the compiler can prove every `Err` path still leaves the slot populated, the caller can read it immediately; otherwise the caller must reinitialize the slot before reading it.
 
 ```text
 enum Problem {
@@ -787,32 +636,20 @@ Output:
 0
 ```
 
-Here `bump` keeps the original value on error, so the error arm can read
-`value` before it writes zero. If a function forwards a vacant component
-through an ordinary exclusive reference, the component must contain a value
-when the ordinary loan ends.
+---
 
 ## 8. Closures
 
-A closure is written with pipes and an optional capture list:
+Closures use pipe syntax with an optional `with (...)` capture list:
 
 ```text
 |parameters| with (name = expression, ...) body
 ```
 
-The `with (...)` part names values that the closure should capture explicitly.
-Each explicit capture is evaluated once, from left to right, when the closure is
-created. Free local variables that are not listed are captured implicitly in
-first-use order using the same ordinary value rules as `name = name`: a copyable
-value is copied at creation, and an owned value needs an explicit capture with
-`move` or a borrow. An implicit capture is a value snapshot, not a hidden shared
-reference, so later changes to the original local do not change the captured
-value.
-
-If the closure's parameter types are not clear from context, write them. A
-closure can be stored and passed wherever a `fn` type is expected. Captured
-state is part of the closure value: mutable state persists across calls, and the
-binding you call through must be mutable when the call can change that state.
+Capture rules:
+- **Explicit captures** (`with (...)`): Evaluated once, left to right, when the closure is created. Required to capture noncopyable values (`move x`), borrows (`p = &mut x`), or fresh local state (`count = 0`).
+- **Implicit captures**: Any free local variable not listed in `with (...)` is captured in first-use order as a **value snapshot** (equivalent to `name = name`). Copyable values are copied at creation — subsequent mutations to the outer variable do not affect the closure. Owned values cannot be captured implicitly.
+- **Mutable state**: Captured variables live inside the closure value. Calling a closure that mutates its captures requires a mutable binding (`@`). Passing a closure value transfers ownership (`move`).
 
 ```text
 fn apply(@f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
@@ -839,42 +676,15 @@ Output:
 12 12
 ```
 
-`add` implicitly captures `offset` by value. Because `i64` is copyable, the
-closure stores a copy when it is created; changing `offset` afterward would not
-change that capture. `next` explicitly captures `count` and initializes it to
-zero once. Its two calls return `1` and `2`, which print back-to-back as `12`;
-the earlier `12` comes from `apply`. The closure itself is moved into `apply`
-because a callable value is passed on by value.
+Here `apply` returns `12`, and the two calls to `next()` print `1` and `2` adjacent to each other.
 
-## 9. Generators
+---
 
-A generator is declared with `gen` instead of `fn`:
+## 9. Generators and Iterators
 
-```text
-gen counter(n: i64) -> i64 {
-    let @i: i64 = 0;
-    while (i < n) {
-        yield i;
-        i += 1;
-    }
-}
-```
+### Declaring and Resuming Generators
 
-Calling `counter(2)` does not run the body. It creates a generator frame. Calling
-`next(&mut frame)` starts or continues the body until it reaches a `yield` or
-finishes. A yield produces `Option::Some(value)`. Completion produces
-`Option::None`. Resuming an already completed frame returns `None` again without
-repeating cleanup or creating a new borrow.
-
-Each constructor call creates an independent frame, so two frames from the same
-generator never share state. Resume and movement are decided separately for each
-suspension state: a frame that is safe to move in one yielded state may be
-pinned in another. Frames stored in arrays keep per-element state; resuming one
-element does not advance a sibling. Pushing a sibling is fine while it does not
-relocate a suspended frame that borrows its own storage, but growing an array
-that would relocate such a frame is rejected.
-
-Use `g.next()` or borrow the frame in a `for` loop.
+Declare a generator with `gen` instead of `fn`. Calling a generator does not run its body; it constructs an independent generator frame (`Frame<G>`). Resuming the frame with `next(&mut frame)` or `frame.next()` runs until the next `yield` (returning `Option::Some(value)`) or completion (returning `Option::None`). Resuming an already-completed frame returns `Option::None` again without repeating cleanup or creating new borrows.
 
 ```text
 gen counter(n: i64) -> i64 {
@@ -910,21 +720,14 @@ Output:
 0 1 -1 -1
 ```
 
-The loop consumes both integers. Both subsequent calls to `next` return
-`None`. If a generator lends a reference into its frame, end the loan before
-the next call or before dropping the frame.
+If a generator yields a reference into its frame, end that borrow before the next resume or before dropping the frame.
 
-### Iterators and adapters
+### Iterators and Adapters
 
-The prelude declares `Frame<G>`, `next`, and `Iterator<Item>`. Use
-`Frame<counter>` to name the type returned by `counter`. For a generic
-generator such as `once<T>`, write `Frame<once<i64>>`. Two generator
-declarations have distinct frame types even when both yield `i64`.
-Use `I: Iterator<Item = _>` to accept any iterator and infer its item type.
-Use `&mut dyn Iterator<i64>` to borrow an iterator selected at run time.
-
-A struct can supply its own cursor state. Implement the prelude operation
-once to enable direct calls, receiver calls, and borrowed iteration.
+The prelude defines `Frame<G>`, `next` (with receiver selector `.next`), and `Iterator<Item>`:
+- `Frame<counter>` (or `Frame<once<i64>>` for a generic generator) names a generator's concrete frame type. Two generators have distinct frame types even if they yield the same item type.
+- Use `I: Iterator<Item = _>` to accept any iterator generically, or `&mut dyn Iterator<i64>` for dynamic dispatch.
+- Any struct can become an iterator by implementing `next`. Import `/iter` (`--std-root std`) for lazy `.map`, `.take`, and `.fold` adapters:
 
 ```text
 import /iter;
@@ -945,19 +748,15 @@ fn main() -> void {
 }
 ```
 
-`map` and `take` each construct a frame that owns its source. The first
-call to `next` starts work. `take(0)` leaves its source unadvanced.
-`fold` consumes items and returns the final accumulator. To keep using a
-named cursor after a loop, write `for (item in &mut cursor)`. A `break`
-leaves the cursor just past the last item it returned.
+`map` and `take` each own their source and advance lazily on demand (`take(0)` never advances its source). To keep using a cursor after a loop (including after `break`), iterate over `&mut cursor`.
 
-### A generator that lends from its own storage
+### Self-Borrowing Generators and `Box` Pinning
 
-Most generators yield values they computed. A more interesting generator yields
-mutable references into scratch storage that lives inside the generator itself.
-The `counter` below keeps a one-element array, saves an exclusive reference to
-it, and lends that reference out on every resume. `make_input` collects the
-yielded values into an ordinary owned array.
+A generator can hold storage inside its own frame and yield mutable references into it. The compiler tracks mobility **per suspension state**:
+
+- When a suspended frame holds an internal borrow into its own storage, moving the inline frame (or growing an array that would relocate it) is rejected — moving it would invalidate the internal pointer.
+- A generator that only borrows caller storage has no self-borrow and stays movable between resumes.
+- Putting a self-borrowing frame in a `Box<T>` keeps the frame's address stable: moving the `Box` handle moves only the handle, not the payload. Once the generator completes (`Option::None`), its internal borrow ends and `unbox` is allowed again.
 
 ```text
 gen counter(start: i64, count: usize) -> &mut i64 {
@@ -978,6 +777,7 @@ fn make_input(count: usize) -> Array<i64> {
         Option::Some(item) => { push(&mut values, *item); },
         Option::None => { return move values; },
     }
+    // Safe: moving the Box handle does not relocate the suspended frame.
     let @relocated = move source;
     while (true) {
         match (next(&mut *relocated)) {
@@ -985,6 +785,7 @@ fn make_input(count: usize) -> Array<i64> {
             Option::None => { break; },
         }
     }
+    // Safe: the generator has completed, so no self-borrow remains.
     let completed = unbox(move relocated);
     drop completed;
     move values
@@ -1008,120 +809,42 @@ Output:
 1 2 3 4
 ```
 
-The key detail is that `scratch` lives in the generator frame, and `saved`
-points into it. While the generator is suspended at a `yield`, the frame must
-not be moved to a new address, because `saved` would still point at the old
-storage.
+---
 
-This restriction applies to references into the frame's own storage. A
-generator that only lends caller storage, such as `&mut values[..]`, has no
-self-borrow, so its inline frame may move between resumes even while a yielded
-item is live. A yielded reference into frame storage pins the frame only while
-that item survives. A `Box` handle move relocates only the handle; unboxing
-relocates the payload.
+## 10. Arrays, Slices, Text, and Box
 
-`make_input` handles this by putting the frame in a `Box`. A `Box` owns a
-separate allocation, so moving the `Box` handle with `let @relocated = move
-source;` moves only the handle; the frame payload stays where it is, and `saved`
-remains valid. The first yielded item is consumed before this move.
+### Owned and Inline Arrays
 
-After the loop sees `None`, the generator has completed and its internal borrow
-is gone. Only then does `make_input` call `unbox`, which moves the payload out of
-the box, and `drop` cleans up the finished frame. The `values` array is a
-separate allocation, so returning it does not move anything the generator
-borrowed.
-
-If you tried to move the inline frame while it was suspended on a borrow into
-its own storage, or to unbox it before completion, the compiler would reject the
-move: the saved reference would be left pointing at the old cells. The `Box` is
-the explicit way to keep a movable owner while the payload stays put. When
-`count` is zero, the first resume returns `None` immediately and `make_input`
-returns an empty array.
-
-## 10. Arrays, slices, text, and Box
-
-### Owned and inline arrays
-
-An array literal such as `[1, 2, 3]` defaults to `Array<i64>`. `Array<T>` is an
-owned handle to growable storage. You can create an empty one with
-`array::<i64>()`, append with `push`, remove with `remove`, and empty it with
-`clear`. `len` takes a slice view, so write `len(&values[..])`.
-
-An expected inline array type such as `[i64; 3]` selects the fixed-length form.
-Its length is part of the type, it does not grow, and the literal must contain
-exactly that many elements. An empty literal needs context to know both its
-element type and whether it is owned or inline.
-
-Indexing works on owned arrays, inline arrays, and slice references. Indices and
-slice bounds are checked at run time; an invalid index or bound aborts the run.
-`remove` also aborts on an invalid index, because its result is the removed
-element rather than a result value.
-
-Moving an element out leaves a hole in that slot. The hole is tracked across
-`&mut` helpers and returned arrays: a helper can move an element and leave the
-array holed for its caller, and a returned array can expose a conditional hole.
-The caller may repair the hole, `push`, remove a different element, or call
-`len(&a[..])`, which reads only the length. Reading or removing the still-vacant
-element is rejected. A conditional repair is accepted only on the path that
-actually restored the element.
+- **`Array<T>`**: Owned, growable heap array. Array literals like `[1, 2, 3]` default to `Array<i64>`. Create an empty one with `array::<T>()` or an annotated `[]`. Mutate with `push(&mut a, item)`, `remove(&mut a, index)` (returns the removed element and shifts later elements down, aborting on out-of-bounds), and `clear(&mut a)`. Read length via a slice: `len(&a[..])`.
+- **`[T; N]`**: Fixed-length inline array selected by type context. Its literal must contain exactly `N` elements.
+- **Bounds checking**: Indexing and slicing are bounds-checked at runtime; invalid indices abort.
+- **Element holes**: Moving an element out of an array leaves a tracked **hole** in that slot (even across `&mut` helper calls or returned arrays). You can repair the hole by assigning to it, `push`, `remove` a different element, or check `len(&a[..])`, but reading or removing a vacant slot is rejected at compile time.
 
 ### Slices
 
-A slice view borrows part of an array. `&values[..]` borrows all of it,
-`&values[1..3]` borrows a half-open range, and `&mut values[..]` borrows it
-exclusively. Index or slice a sequence view directly, as in `view[i]` or
-`&view[1..3]`; the base dereferences one reference level automatically, and
-`(*view)[i]` is still valid. The same rule applies when the reference comes from
-a pattern binding, a record or tuple field, or a function return, so `pair.0[1]`,
-`s.r[0]`, and an indexed result from `split_at` work. Field access still needs an
-explicit dereference, as in `(*view).field`.
+A slice borrows a contiguous range of an array: `&a[..]`, `&a[1..3]`, or `&mut a[..]`.
 
-To pass a short list of values to a function that takes `&[T]`, use
-`&[first, second]`. The compiler evaluates each element once, in order,
-and borrows an inline array. A direct argument such as `print(&[65, 66])`
-keeps its array until the call returns. A function cannot return a live
-reference into that temporary. To keep a slice longer, give its storage a
-name, for example `let bytes: [u8; 2] = [65, 66]; let view = &bytes[..];`.
+- **Auto-deref indexing**: Indexing or slicing a slice reference dereferences one level automatically, so `view[i]` and `&view[1..3]` work directly (`(*view)[i]` is also valid). Struct field access still requires an explicit dereference (`(*view).field`).
+- **Temporary slice literals**: `&[a, b]` evaluates each element once into a temporary inline array and passes `&[T]`. The temporary lives for the enclosing statement/call and cannot be returned.
+- **Splitting and recombining**:
+  - `split_at(move whole, index)` consumes an `&mut [T]` and returns two disjoint exclusive halves `(&mut [T], &mut [T])`. Each half can be mutated or reborrowed independently.
+  - `recombine_slices(move a, move b)` rejoins two adjacent halves from the same source when no child borrows are live, returning `Result::Ok(joined)` or `Result::Err((a, b))` with both original views intact.
 
-`split_at` consumes an exclusive slice and returns an ordered prefix and suffix.
-`recombine_slices` attempts to join two adjacent views that come from the same
-source, cover a complete range, and have no live child borrows. It returns
-`Result::Ok(joined)` on success. On failure it returns `Result::Err((a, b))`
-with both original views, so no elements are lost.
+### Byte Slices and Text
 
-After `split_at`, the two exclusive halves have disjoint targets. A shared
-reborrow of each half, such as `&*l` or `&*r`, is independent and ends with its
-use or scope, so both halves can be printed or read in turn without keeping a
-loan on the other. The exclusive halves themselves are still consumed or dropped
-as usual.
-
-### Text
-
-String literals are shared byte slices. `print` writes the exact bytes of the
-byte view you give it, including a shared `&[u8]`, an `Array<u8>` or inline
-`[u8; N]` view, and a bounded subslice, and adds no newline. `parse_i64` reads
-exactly the supplied byte view as an `i64`: an optional `+` or `-`, followed by
-one or more ASCII decimal digits. Surrounding whitespace, separators, radix
-prefixes, and an empty digit sequence are invalid. An out-of-range value is
-`Err(ParseError::Invalid)` rather than an abort. Neither operation retains a
-hidden input borrow after it returns.
+String literals have type `&[u8]`.
+- `print` accepts `&[u8]` (as well as `Array<u8>`, `[u8; N]`, or subslices) and writes raw bytes with no trailing newline.
+- `parse_i64` parses an entire byte slice as an optional `+`/`-` followed by ASCII decimal digits (no whitespace, separators, or radix prefixes). Invalid syntax or out-of-range values return `Result::Err(ParseError::Invalid)` rather than aborting.
 
 ### Box
 
-`boxed(value)` places a value in a separate allocation and returns a `Box<T>`.
-`unbox(owner)` moves the payload back out. You can access a boxed value in place
-with `*owner` or borrow it with `&mut *owner`. Moving the box handle does not
-move the payload; unboxing does relocate the payload, so it is subject to the
-same borrow rules as any other move.
+`boxed(value)` allocates a value on the heap and returns `Box<T>`. `unbox(move owner)` moves the payload back out. You can read or write in place via `*owner` or borrow via `&mut *owner`.
 
-Moving a payload out through `*owner` vacates that slot but leaves the
-allocation usable through the surviving handle. You can restore the payload by
-assigning through the same handle, including through an exclusive reference or a
-field or element that holds the box, and then use it again. Reading or moving the
-same vacant payload twice is rejected. Once the handle is moved or dropped, the
-vacated slot is no longer reachable.
+Moving a payload out of `*owner` leaves the slot vacant while keeping the allocation usable through the handle; assigning through `*owner` restores it. Reading a vacated box payload is rejected.
 
-### A tour through the collection operations
+### Examples
+
+**Arrays, slices, and `split_at`:**
 
 ```text
 fn main() -> void {
@@ -1135,19 +858,21 @@ fn main() -> void {
     print(" ");
     print_i64(len(&owned[..]) as i64);
     print(" ");
+
     let @inline: [i64; 3] = [1, 2, 3];
     inline[1] = 9;
     let view = &inline[1..3];
-    print_i64((*view)[0]);
+    print_i64(view[0]);
     print(" ");
-    print_i64((*view)[1]);
+    print_i64(view[1]);
     print(" ");
     drop view;
+
     {
         let whole = &mut inline[..];
         let (head, tail) = split_at(move whole, 2);
-        print_i64((*head)[0]);
-        print_i64((*tail)[0]);
+        print_i64(head[0]);
+        print_i64(tail[0]);
     }
     clear(&mut owned);
     print(" ");
@@ -1162,27 +887,20 @@ Output:
 10 20 2 9 3 13 0
 ```
 
-The owned array starts empty and grows to three items. Removing index `1`
-returns `20` and closes the gap. The inline array is modified in place, and its
-last two elements are read through a shared subslice. `split_at` then divides an
-exclusive view into a prefix and suffix. The explicit `drop view` ends the shared
-borrow before the exclusive borrow of the same array begins. After `clear`, the
-array is empty but still usable.
-
-Splitting and recombining exclusive views looks like this:
+**Splitting and recombining slices:**
 
 ```text
 fn main() -> void {
     let @values: [i64; 4] = [1, 2, 3, 4];
     let whole = &mut values[..];
     let (left, right) = split_at(move whole, 2);
-    print_i64((*left)[0]);
+    print_i64(left[0]);
     print(" ");
-    print_i64((*right)[0]);
+    print_i64(right[0]);
     match (recombine_slices(move left, move right)) {
         Result::Ok(@joined) => {
             print(" ");
-            print_i64((*joined)[3]);
+            print_i64(joined[3]);
             drop joined;
         },
         Result::Err((a, b)) => {
@@ -1201,47 +919,21 @@ Output:
 1 3 4
 ```
 
-`split_at` consumes the full view and returns the two halves. They are
-immediately adjacent, so `recombine_slices` succeeds and the joined view can be
-indexed again.
-
-Text parsing and byte slices:
+**Parsing text and boxing values:**
 
 ```text
 fn main() -> void {
-    let good = parse_i64("42");
-    match (good) {
-        Result::Ok(value) => { print_i64(value); },
-        Result::Err(error) => { drop error; print_i64(-1); },
+    match (parse_i64("42")) {
+        Result::Ok(v) => { print_i64(v); },
+        Result::Err(e) => { drop e; print_i64(-1); },
     }
     print(" ");
-    let bad = parse_i64("not a number");
-    match (bad) {
-        Result::Ok(value) => { print_i64(value); },
-        Result::Err(error) => { drop error; print_i64(-1); },
+    match (parse_i64("not a number")) {
+        Result::Ok(v) => { print_i64(v); },
+        Result::Err(e) => { drop e; print_i64(-1); },
     }
     print(" ");
-    let text: &[u8] = "left";
-    let copy = text;
-    print(text);
-    print(copy);
-    print("\n");
-}
-```
 
-Output:
-
-```text
-42 -1 leftleft
-```
-
-The failed parse is an ordinary error value, not an abort. The byte-slice binding
-copies because shared references are copyable.
-
-Boxing a value and taking it out again:
-
-```text
-fn main() -> void {
     let boxed_value = boxed(41);
     let payload = unbox(move boxed_value);
     print_i64(payload + 1);
@@ -1257,43 +949,30 @@ fn main() -> void {
 Output:
 
 ```text
-42 15
+42 -1 42 15
 ```
 
-`unbox` transfers the payload out of an owned box. A box that stays boxed can be
-accessed in place with `*owner`; the example uses a mutable binding because it
-changes the payload.
+---
 
-## 11. Iteration over ranges, slices, arrays, and generators
-
-The `for` loop is the usual way to walk over data:
+## 11. For Loops
 
 ```text
-for (item in source) {
+for (pattern in source) {
     ...
 }
 ```
 
-The item pattern must be irrefutable. `break` leaves the nearest loop and
-`continue` starts the next iteration. Each iteration is a scope, so item borrows
-end before the next iteration. Compiler-created temporaries in the body are also
-scoped to the iteration and are cleaned on every exit, including `break` and
-`continue`.
+The item pattern must be irrefutable. Each iteration introduces its own scope, so item borrows and temporaries are cleaned up before the next iteration (and on `break` or `continue`).
 
-The current sources are:
+Supported loop sources:
 
-- integer ranges, written `start..end`;
-- shared and exclusive slice views;
-- `&Array<T>`;
-- owned arrays and inline arrays;
-- exclusive generator references.
-
-A range is half-open and has step one. Both bounds are evaluated once, and they
-must have the same integer type. A reversed range such as `3..1` executes zero
-times. A shared slice or shared array source yields references; an exclusive
-slice source yields exclusive references; an owned array source moves each
-element once. A `for` over `&mut frame` resumes the generator until it returns
-`None`.
+| Source | Yielded item type | Behavior |
+| --- | --- | --- |
+| `start..end` | Integer type of bounds | Half-open range, step 1; empty when `start >= end` |
+| `&[T]` or `&Array<T>` | `&T` | Borrows each element in order |
+| `&mut [T]` | `&mut T` | Mutably borrows each element in order |
+| `Array<T>` or `[T; N]` | `T` | Consumes the array, moving each element once |
+| `&mut I` (`I: Iterator`) | `Item` | Repeatedly calls `next(&mut src)` until `Option::None` |
 
 ```text
 fn main() -> void {
@@ -1337,53 +1016,207 @@ Output:
 4 64 127 15
 ```
 
-The range loop skips `2` and adds `0 + 1 + 3 = 4`. The shared slice loop adds
-`10 + 20 + 30 = 60`, giving `64`. The exclusive slice loop increments every
-element, and the following read adds `11 + 21 + 31 = 63`, for `127`. Finally, the
-owned `Array<i64>` is moved into the loop, so each element is transferred once
-and the sum is `15`.
+---
 
-## 12. The prelude and a matrix tour
+## 12. Interfaces and Receiver Calls
 
-Every module can use the prelude without an import. The compiler embeds its
-interface when it is built. The interface lists the public types, function
-signatures, and the ownership rules for each operation. See
-[std/prelude.lang](../std/prelude.lang).
+### Declaring and Implementing Interfaces
 
-| Area | Operations |
+An interface separates **operations** from **constraint aliases**. For example, `std/fmt.lang` declares:
+
+```text
+export interface<T> fn format(value: &T, out: &mut Formatter) -> void;
+export interface Format = format;
+```
+
+- `interface<T> fn format(...)` declares an operation parameterized by a receiver type `T`.
+- `interface Format = format;` names a constraint satisfied by any type with a matching `impl format`. (Single-operation bounds can also name the operation directly.)
+
+Save the following as `distances.lang` and build with `some-lang --std-root std build distances.lang -o distances && ./distances`:
+
+```text
+import /fmt as fmt;
+
+struct Distance { metres: i64; }
+
+impl fmt::format(distance: &Distance, out: &mut fmt::Formatter) -> void {
+    fmt::format(&(*distance).metres, out);
+    fmt::write_bytes(out, " m");
+}
+
+fn print_one<T: fmt::Format>(value: &T) -> void {
+    fmt::println("{}", &[value]);
+}
+
+fn main() -> void {
+    let walk = Distance { metres: 12 };
+    let ready = true;
+    print_one(&walk);
+    fmt::println("walk={} ready={}", &[&walk, &ready]);
+}
+```
+
+Output:
+
+```text
+12 m
+walk=12 m ready=true
+```
+
+In `print_one(&walk)`, `T = Distance` is inferred and its `impl fmt::format` is selected statically. Only an `impl` satisfies an interface bound — an ordinary function with the same name does not.
+
+### Dynamic Dispatch with `&dyn`
+
+`fmt::println` takes `args: &[&dyn fmt::Format]`. Each `&dyn fmt::Format` borrows one value of an erased concrete type alongside its dispatch information, letting a single slice or branch mix heterogeneous types (`&walk` and `&ready`).
+
+The same call written out explicitly:
+
+```text
+let args: [&dyn fmt::Format; 2] = [&walk, &ready];
+fmt::println("walk={} ready={}", &args[..]);
+```
+
+Dynamic views retain the borrow of the underlying value:
+
+```text
+fn as_format<T: fmt::Format>(x: &T) -> &dyn fmt::Format { x }
+```
+
+While a view returned by `as_format(&walk)` is live (or stored in a collection), `walk` stays borrowed and cannot be mutated until the view leaves scope or is dropped.
+
+Use a **generic parameter** (`<T: Format>`) when the signature needs to preserve the concrete type `T` (e.g., returning `T` or requiring two arguments to share the same `T`). Use **`&dyn`** when a collection, branch, or return value selects among multiple receiver types at runtime.
+
+### Generic Implementations
+
+Place implementation type parameters right after `impl`. Returning type annotations can be omitted to inherit the operation's return type:
+
+```text
+struct Pair<T> { first: T; second: T; }
+
+impl<T: fmt::Format> fmt::format(pair: &Pair<T>, out: &mut fmt::Formatter) {
+    fmt::format(&(*pair).first, out);
+    fmt::write_bytes(out, " / ");
+    fmt::format(&(*pair).second, out);
+}
+```
+
+The compiler collects all `impl` blocks across every module in the import graph. A call must match exactly one applicable `impl`; overlapping implementations are ambiguous regardless of import order.
+
+### Functional Dependencies
+
+An interface can declare output types determined by its inputs using `->`. In `<C -> Item>`, each receiver type `C` uniquely determines `Item`:
+
+```text
+struct Count { value: i64; }
+
+interface<C -> Item> fn read(c: &C) -> Item = .read;
+interface Reader<A> = read<A>;
+
+impl read<i64>(c: &Count) { (*c).value }
+
+fn read_one<C: Reader<Item = _>>(c: &C) -> Item { c.read() }
+fn read_integer(c: &dyn Reader<i64>) -> i64 { read(c) }
+
+fn main() -> void {
+    let c = Count { value: 7 };
+    print_i64(read_one(&c));
+    print(" ");
+    print_i64(read_integer(&c));
+    print("\n");
+}
+```
+
+Output:
+
+```text
+7 7
+```
+
+- In `Reader<Item = _>`, `_` tells the compiler to infer the output type from the implementation and bind it to the local name `Item` (usable in functions, generic generators, and struct fields such as `struct Cached<C: Reader<Item = _>> { source: C; value: Item; }`).
+- Multi-input dependencies such as `<F, In -> Out>` are also supported.
+- **Object safety for `&dyn`**: Supply every non-receiver interface argument (e.g., `&dyn Reader<i64>`). Every operation in the view must take `&T` or `&mut T` as its first parameter, and the erased type `T` cannot appear elsewhere in its signature.
+
+### Combining Constraints and Mutable Views
+
+Constraint aliases support set-like combinations:
+
+| Constraint alias | Qualifying types |
 | --- | --- |
-| Arrays | `array<T>()`, `len`, `push`, `remove`, `clear` |
-| Slices | `split_at`, `recombine_slices` |
-| Text and output | `print`, `print_i64`, `parse_i64` |
-| Process | `abort` |
-| Boxes | `boxed`, `unbox` |
-| Matrix and rows | `matrix_from_values`, `matrix_rows`, `row_count`, `column_count`, `split_rows`, `take_row`, `append_rows`, `try_row_layout`, `element_mut`, `recombine_rows` |
-| Atomic cells | `atomic`, `atomic_load`, `atomic_store`, `atomic_exchange`, `atomic_compare_exchange`, `atomic_fetch_add`, `atomic_fetch_sub` |
-| Tasks and shared storage | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
+| `interface Counter = get + add;` | Implements both `get` and `add` |
+| `interface ReadOnly = Counter - add;` | Implements `get` (whether or not it implements `add`) |
+| `interface Fixed = get + !add;` | Implements `get` and has **no** applicable `add` implementation |
 
-`Matrix<T>` is a dense row-major owner. `RowView<T>` is a view over some rows of
-a matrix. The prelude also defines `RowLayout { first: usize; count: usize;
-step: usize; }` for describing a row stride.
+An interface containing any `&mut T` operation requires `&mut dyn`:
 
-You start a tour by taking a row view with `matrix_rows`. `row_count` and
-`column_count` read the dimensions without handing out element access.
-`element_mut` borrows one element exclusively; that child borrow must end before
-you recombine or otherwise access a conflicting part of the same view.
+```text
+interface<T> fn get(n: &T) -> i64;
+interface<T> fn add(n: &mut T, delta: i64) -> void;
+interface Counter = get + add;
 
-`try_row_layout` checks whether a candidate layout selects exactly the rows that
-the view owns, in order and without duplicates. On success it returns a compact
-view. On failure it returns the original view together with a `LayoutError`; it
-does not consume the permissions. Bounds, source identity, and exact membership
-are checked at run time, so the reliable style is to handle both the `Ok` and
-`Err` branches explicitly.
+impl get(n: &i64) { *n }
+impl add(n: &mut i64, delta: i64) { *n += delta; }
 
-Different matrix values are different sources, even when they come from the same
-construction expression. Row groups cannot be appended or recombined across
-two sources. Group permission state also tracks coverage: a joined view must
-cover its groups completely, so keep the split/take/append/recombine shape
-rather than constructing unrelated views and expecting them to merge.
+fn advance(n: &mut dyn Counter) -> i64 {
+    add(n, 2);
+    get(n)
+}
 
-Here is a small matrix with a checked layout:
+fn main() -> void {
+    let @n: i64 = 5;
+    print_i64(advance(&mut n));
+    print(" ");
+    print_i64(n);
+    print("\n");
+}
+```
+
+Output:
+
+```text
+7 7
+```
+
+- **Narrowing**: A shared view can drop operations (e.g., `&dyn Inspect` to `&dyn get` where `Inspect = get + is_zero`), preserving the original borrow. Narrowed operations cannot be recovered, and `&dyn ReadOnly` cannot be converted to `&dyn Fixed`. Returning an `&mut dyn Counter` parameter directly as `&dyn ReadOnly` is currently rejected — end the exclusive borrow and reborrow the original value instead.
+- **`unsafe interface`**: Marks an interface whose implementers must uphold an unchecked invariant; implementations must be written `unsafe impl`, while calling the operation stays safe.
+
+### Receiver Calls and Callbacks
+
+Appending `= .name` to an interface operation (or `= param.name` to an ordinary function) registers a **receiver selector** for method-call syntax:
+
+```text
+fn add(delta: i64, n: &mut i64) -> void = n.add { *n += delta; }
+```
+
+With that declaration in scope, `count.add(3)` desugars to `add(3, &mut count)` (evaluating arguments in the underlying function's parameter order). Rules:
+- Only selectors in scope participate; qualify imported aliases with `count.m::add(3)`.
+- Selection is based on the receiver type only (other arguments and expected return types do not disambiguate).
+- Unqualified calls to a callable struct field take precedence over selectors; `value.field` without parentheses always accesses a field.
+- Interface operations can be passed as function values — the expected `fn` type picks static or dynamic dispatch:
+
+```text
+let concrete: fn(&Count) -> i64 = read;
+let dynamic: fn(&dyn Reader<i64>) -> i64 = read;
+```
+
+---
+
+## 13. Matrices and Row Views
+
+`Matrix<T>` is a dense row-major owner in the prelude, and `RowView<T>` holds an exclusive borrow over a set of rows from one matrix. `RowLayout { first: usize; count: usize; step: usize; }` describes a strided row sequence (`first + i * step`).
+
+Core operations:
+- `matrix_from_values(rows, cols, values)` — Consumes `rows * cols` elements from an `Array<T>`.
+- `matrix_rows(&mut matrix)` — Borrows all rows as a `RowView<T>`.
+- `row_count(&view)` / `column_count(&view)` — Inspect dimensions without borrowing elements.
+- `split_rows(move view, at)` — Consumes a view into disjoint prefix and suffix views.
+- `take_row(&mut remaining)` / `append_rows(&mut target, move row)` — Route individual rows between groups from the same matrix.
+- `try_row_layout(move view, layout)` — Dynamically checks whether `layout` matches the view's exact rows in order with no duplicates. Returns `Result::Ok(compact)` or `Result::Err((original, error))` without losing row permissions.
+- `element_mut(&mut view, row, col)` — Exclusively borrows one element (relative to the view); drop the borrow before recombining or accessing conflicting cells.
+- `recombine_rows(move a, move b)` — Consumes complementary views from the same matrix to restore a complete view.
+
+Row groups cannot be mixed across distinct `Matrix<T>` instances. Preserve the `split_rows` / `take_row` / `append_rows` / `recombine_rows` structure so the analyzer can prove source identity and complete coverage.
+
+**Checked row layout:**
 
 ```text
 fn main() -> void {
@@ -1413,12 +1246,7 @@ Output:
 3
 ```
 
-`matrix_from_values` consumes the four values and forms a 2-by-2 matrix in row
-order. The layout selects both rows with step one, so it succeeds. Element
-`(1, 0)` is the first cell of the second row, which is `3`.
-
-Splitting rows, taking one, appending it to another group, and recombining shows
-the intended row workflow:
+**Routing and recombining rows:**
 
 ```text
 fn main() -> void {
@@ -1453,43 +1281,30 @@ Output:
 3 2 4
 ```
 
-`split_rows` consumes the full view and produces an empty prefix and the whole
-remaining view. `take_row` moves the first row out of `tail` and
-`append_rows` puts it into `empty`. The element borrow ends with `drop cell`
-before `recombine_rows` restores the full ordered view. The restored view has
-three rows and two columns, and element `(1, 1)` is still `4`; the cell changed
-in the first row is now `12`.
+For a full end-to-end example combining matrices, row partitioning, checked stride layouts, lending generators, and closures, see [examples/row_pipeline.lang](../examples/row_pipeline.lang).
 
-A larger program can route rows into groups with `take_row` and `append_rows`,
-apply a layout with `try_row_layout`, process elements, and then recombine the
-ordered groups. Keep that split/take/append/recombine shape when you use the row
-API; it gives the compiler the information it needs about each group's origin
-and coverage.
+---
 
-### Tasks and shared state
+## 14. Concurrency
 
-`spawn(work)` runs a zero-argument callable in a new task. The parent can
-continue immediately. `join(move task)` waits for completion and returns the
-worker's result. Every normal path out of the spawning activation must join
-the task. A helper can consume the handle and join on the caller's behalf.
-The interpreter interleaves runnable tasks at MIR instruction boundaries.
+### Tasks and Shared State
 
-The native runtime assigns each task to one worker thread. Tasks on different
-workers can compute in parallel.
-Each worker runs its ready tasks in FIFO order. A join on an unfinished child
-suspends the caller and lets its worker run another task. The child publishes
-its result and wakes the caller on the caller's worker. A running task keeps
-its worker until it waits or returns. A busy loop can therefore delay other
-tasks assigned to that worker.
+`spawn(work)` runs a zero-argument callable in a child task and returns `Task<R>`. `join(move task)` waits for completion and returns `R`.
 
-Set `SOME_WORKERS` to an integer from 1 to 256 to select the native worker
-count. The default is 2. Set `SOME_SCHEDULER_STATS=1` to write one line to
-standard error on normal scheduler shutdown. The line includes the number of
-workers, tasks created and completed, parks, wakeups, the largest ready queue
-on any worker, stacklet growths, calls that borrowed a worker stack, and the
-largest individual stacklet in bytes.
-The task counts include the root task. A scalar-only entry can run directly
-on the process stack and skip scheduler startup.
+- **Structured join obligation**: Every normal exit path from the spawning scope must join the task (or pass the `Task<R>` to a helper that joins it). Loans captured by the child remain active until `join`.
+- **Cooperative cancellation**: Call `request_cancel(&task)` to set the child's cancellation flag; workers poll `cancel_requested()` and return normally.
+- **Scheduling**:
+  - The MIR interpreter interleaves runnable tasks at instruction boundaries.
+  - The native runtime runs tasks on a multi-threaded worker pool using growable segmented stacks (starting at 1 KiB). Each worker executes its ready queue in FIFO order; blocking on `join`, `/wait`, or `/io` parks the task so its worker can run another task. Busy loops do not yield, so a spinning task can delay other tasks on the same worker. Purely scalar programs can run directly on the process stack without starting the scheduler.
+  - Configure the native worker pool with `SOME_WORKERS` (`1`–`256`, default `2`) and print shutdown metrics with `SOME_SCHEDULER_STATS=1`.
+
+### Scalar Atomics
+
+`Atomic<T>` supports `bool` and integer scalars with **sequential consistency** across shared references (`&Atomic<T>`):
+
+- `atomic(init)`, `atomic_load(&a)`, `atomic_store(&a, v)`, `atomic_exchange(&a, v)`
+- `atomic_compare_exchange(&a, expected, desired)` — Strong CAS returning `Result::Ok(previous)` or `Result::Err(observed)`
+- `atomic_fetch_add(&a, delta)`, `atomic_fetch_sub(&a, delta)` — Integer-only; return the previous value and abort on overflow
 
 ```text
 fn main() -> void {
@@ -1501,25 +1316,26 @@ fn main() -> void {
 }
 ```
 
-This program prints `2` under either task order. Atomic operations use
-sequential consistency. Strong compare-exchange returns `Ok(previous)` on
-success and `Err(observed)` on mismatch. Integer fetch operations abort on
-overflow. Use `request_cancel(&task)` to request cancellation. Workers poll
-`cancel_requested()` and return an ordinary result.
+Output:
 
-`shared(value)` parks a value in stable storage. `retain(&group)` creates
-another lifetime handle. `try_claim(&group)` returns `Some(claim)` to one
-claimant or `None` when another claimant holds the package. Borrow the payload
-with `claim_mut(&mut claim)`. End the borrow and call `publish(move claim)`
-to make the updated package available. `release(move group)` or ordinary
-handle cleanup releases a lifetime claim.
+```text
+2
+```
 
-### Completion events
+### Shared Storage
 
-Import `/wait` to wait for a completion from another task or an external
-producer. An `Event` starts pending and stays ready after its first signal.
-Any number of tasks can wait on it. A signal publishes the producer's
-preceding writes. A later wait returns immediately.
+For mutable non-scalar data shared across tasks, use `Shared<T>` and `Claim<T>`:
+
+1. `shared(move value)` moves a value into stable shared storage and returns a `Shared<T>` lifetime handle.
+2. `retain(&group)` clones a lifetime handle to pass to another task.
+3. `try_claim(&group)` acquires exclusive access, returning `Option::Some(claim)` or `Option::None` if another claimant currently holds it.
+4. `claim_mut(&mut claim)` borrows the payload as `&mut T`.
+5. End the borrow and call `publish(move claim)` to release exclusive access and make updates visible.
+6. `release(move group)` (or scope-exit cleanup) drops a lifetime handle.
+
+### Completion Events and Selectors
+
+Import `/wait` (`--std-root std`) to synchronize on one-shot completion events, selectors, and timers:
 
 ```text
 import /wait as w;
@@ -1533,721 +1349,47 @@ fn main() -> void {
 }
 ```
 
-Create a group with `selector()`. Each successful `add(&group, &event)`
-returns `Some(index)` and retains the event. `select(&group)` waits for
-one of the members present when the call starts and returns its zero-based
-index. If several members are already ready, it chooses the first in
-registration order. Selection leaves each event's ready state intact and
-removes that waiter's subscriptions before resuming it.
+- **`Event`**: Created with `event()`, retained for sharing with `retain_event(&e)`. Starts pending and stays permanently ready once `signal(&e)` is called (publishing preceding writes). Any number of tasks can `wait(&e)`.
+- **`Selector`**: Created with `selector()`, shared with `retain_selector(&s)`. `add(&s, &e)` registers an event and returns `Option::Some(index)`. `select(&s)` waits until any registered member is ready and returns its zero-based index (breaking ties by registration order, without clearing ready flags). `cancel(&s)` wakes all waiting selectors and causes `select` (and future `add` calls) to return `Option::None`.
+- **Timers**: `after_ms(delay: u32)` returns an `Event` that signals after `delay` milliseconds (add it to a `Selector` for deadlines; `0` is immediately ready). `sleep_ms(delay)` waits directly.
+- **Native C integration**: `with_event_handle(&e, callback)` lends an opaque handle compatible with `some_event.h`. An async C producer must call `some_event_retain` before the callback returns, write its result, call `some_event_signal`, and finally call `some_event_release`. Keep any shared result buffers alive until signaling completes.
 
-Use `retain_selector(&group)` to pass another owner to a task.
-`cancel(&group)` wakes all tasks selecting on that group. A canceled
-group rejects new members. An empty or canceled group returns `None` from
-`select`. Cancellation affects only the group. Producers remain responsible
-for their I/O, and callers still join every task they spawn.
+---
 
-A native extension can take the borrowed opaque handle supplied by
-`with_event_handle(&event, callback)`. C shims can include `some_event.h`.
-An asynchronous producer calls `some_event_retain` before the callback
-returns. It writes the result, calls `some_event_signal`, then releases its
-reference with `some_event_release`. The consumer can read the result
-after `wait` or `select` returns. Keep buffers and result storage alive
-until the producer has finished accessing them.
+## 15. Standard Library: Prelude, Formatting, and I/O
 
-`after_ms(delay: u32)` creates an event that becomes ready after the
-specified number of milliseconds. Add it to a selector to set a deadline.
-A zero delay creates an already-ready event. `sleep_ms(delay)` waits for a
-timer directly. A timer keeps its own reference until it fires, even if the
-caller cancels its selector.
+### The Prelude
 
-## 13. The command line, diagnostics, and dumps
+Every module automatically sees the built-in prelude ([std/prelude.lang](../std/prelude.lang)):
 
-The regular workflow is `check` while you develop and `run` when you want
-output. `check` is silent on success. `run` checks first and then executes
-`main`.
-
-Exit codes are stable:
-
-| Code | Meaning |
+| Area | Operations |
 | --- | --- |
-| `0` | Success. |
-| `1` | Source rejected by syntax, type, or ownership checks. |
-| `2` | Usage, I/O, resource limit, or unsupported feature. |
-| `3` | Source abort or a checked runtime abort. |
-| `4` | Internal defect. |
+| Arrays | `array<T>()`, `len`, `push`, `remove`, `clear` |
+| Slices | `split_at`, `recombine_slices` |
+| Boxes | `boxed`, `unbox` |
+| Iterators | `next` (`.next`), `Iterator<Item>`, `Frame<G>` |
+| Text & process | `print`, `print_i64`, `parse_i64`, `bit_cast`, `abort` |
+| Matrices | `matrix_from_values`, `matrix_rows`, `row_count`, `column_count`, `split_rows`, `take_row`, `append_rows`, `try_row_layout`, `element_mut`, `recombine_rows` |
+| Atomics | `atomic`, `atomic_load`, `atomic_store`, `atomic_exchange`, `atomic_compare_exchange`, `atomic_fetch_add`, `atomic_fetch_sub` |
+| Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
+| C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Diagnostics go to stderr and have stable family prefixes: `S` for syntax, `T`
-for types and names, `C` for ownership and borrow violations, `R` for resource
-limits, and `I` for usage, I/O, unsupported features, and internal checks. They
-name source types and constructors, not compiler-internal identifiers. An
-unknown constructor or record type is an ordinary source error, not an internal
-defect. A rejected program looks like this:
+Standard library modules under `std/` are imported with `--std-root std`: `/fmt`, `/io`, `/iter`, and `/wait`.
 
-```text
-fn main() -> void {
-    let @x: i64 = 1;
-    let y: i64 = move x;
-    let z: i64 = x;
-    let _ = (y, z);
-}
-```
+### Formatting (`/fmt`)
 
-Running `check` reports an ownership error. The important part is:
+`import /fmt as fmt;` provides `fmt::Format`, `fmt::Formatter`, `fmt::write_fmt`, `fmt::println` (stdout), and `fmt::eprintln` (stderr).
 
-```text
-error[C001]: copy requires a readable value
-```
+- Each `{}` consumes the next `&dyn fmt::Format` argument. Write `{{` and `}}` for literal braces. Pass `&[]` when there are no arguments. Unmatched braces or wrong argument counts abort.
+- Built-in implementations exist for all integer types (decimal), `bool` (`true`/`false`), `void` (`()`), `&[u8]` (raw bytes), and `f32`/`f64`.
+- **Float formatting**: Prints the fewest significant decimal digits that round-trip to the original precision (e.g., `0.1` prints as `0.1`). Exponents in `-5..=15` use fixed notation (keeping `.0` on integral values); exponents outside that range use scientific notation (`1e-6`, `1e16`). Special values print as `0.0`, `-0.0`, `inf`, `-inf`, and `NaN`.
+- **Error handling**: `fmt::println`, `fmt::eprintln`, and `fmt::write_fmt` return `Result<void, io::IoError>`. A `Formatter` records its first write error and skips subsequent writes. (By contrast, the prelude shortcuts `print` and `print_i64` abort on write errors.)
 
-The process exits `1`, and no program runs. The later use of `x` is rejected
-because `move x` left it vacant.
+See [examples/println.lang](../examples/println.lang) (`some-lang --std-root std build examples/println.lang -o points && ./points`).
 
-A runtime abort is different. A source `abort()` stops immediately, exits `3`,
-preserves output already written, and does not run language cleanup. Checked
-runtime failures such as an out-of-bounds index, integer overflow, division by
-zero, or an invalid numeric conversion also exit `3`. For example:
+### Files and Standard Streams (`/io`)
 
-```text
-fn main() -> void {
-    print("start\n");
-    let @i: i64 = 0;
-    while (true) {
-        i += 1;
-    }
-}
-```
-
-The default `run` budget is 500,000 instructions. This program prints `start`
-and then stops with an `R004` instruction-limit diagnostic and exit code `2`:
-
-```text
-start
-error[R004]: instruction limit reached
-```
-
-The output already written is kept. Resource exhaustion is reported as an
-incomplete run rather than a normal result.
-
-The `dump` commands are for inspection:
-
-```sh
-some-lang dump mir <file>
-some-lang dump schema <file>
-some-lang dump analysis <file>
-```
-
-A dump begins with a stable header naming the mode, source, and format.
-`dump schema` shows the prepared body shapes and does not require a successful
-analysis. `dump mir` shows the lowered program. `dump analysis` requires a
-successful analysis of `main`; if analysis fails, its standard output contains
-only `analysis rejected` or `analysis incomplete`, while the diagnostics still
-go to stderr. A failed schema dump similarly prints `schema dump incomplete`,
-and an unknown dump mode is a usage error. These dumps are useful when you want
-to see what the compiler prepared, but you do not need them for ordinary
-development.
-
-## 14. C FFI, unsafe calls, and shadow functions
-
-The C FFI lets a some-lang program call C functions. A native build links those
-calls to C symbols. The interpreter can check and analyze the program, but it
-reports an unsupported operation if execution reaches a C call.
-
-### Declarations and C shims
-
-Declare an opaque C handle with `extern "C" type`. Declare each C function
-with its C symbol name and a `model` block:
-
-```text
-extern "C" type Database;
-
-extern "C" fn dbshim_open() -> Database model {
-    model_unknown::<Database>()
-}
-
-extern "C" fn dbshim_close(db: Database) -> void model {}
-```
-
-The compiler assumes that an external call can park the current task, even
-with an empty model. Use `no_park` when the C implementation cannot park
-the task.
-
-```text
-extern "C" fn byte_count(bytes: &[u8]) -> usize no_park model { len(bytes) }
-```
-
-The compiler trusts this promise about the C implementation. It still checks
-callbacks and cleanup. Ordinary some-lang functions inherit the effects of
-the operations they call. A blocking C call still occupies its worker thread.
-For asynchronous I/O, a shim can start the operation and signal a `/wait`
-event on completion. The some-lang caller can wait on that event.
-[Completion events](#completion-events)
-
-The handle is a nullable, typed C pointer. Use `ffi_is_null(handle)` to test
-it. A handle is copyable and names the same C object after each copy. Keep
-handles private inside an owning some-lang type, and use that type's destructor
-to release the C resource. Handles belong to the thread where the C function
-returns them. The checker rejects moving a handle between tasks or publishing it
-through shared storage.
-
-The FFI supports scalar values, opaque handles, byte slices, and
-synchronous callbacks. It does not expose C struct layout in some-lang. Use a C
-shim to read or write C structs, adapt platform-specific C types, or manage a C
-object that must keep its address. The some-lang wrapper can then provide the
-public API and own the returned handle.
-
-The compiler generates a C prototype header from the declarations. It includes
-that header when it compiles each `--c-shim` source file. Clang reports a
-signature mismatch during the build.
-
-| some-lang type | C parameters and results |
-| --- | --- |
-| `i8` through `i64`, `u8` through `u64` | Corresponding `intN_t` or `uintN_t` |
-| `usize`, `bool`, `f32`, `f64` | `size_t`, `_Bool`, `float`, `double` |
-| Opaque handle | `void *` |
-| `void` result | `void` |
-| `&[u8]` parameter | `const uint8_t *` and `size_t` length |
-| `&mut [u8]` parameter | `uint8_t *` and `size_t` length |
-| `fn(A, B) -> R` parameter | Callback pointer and a separate `void *` context |
-
-Callback arguments and results must be scalars or opaque handles. A callback
-may also return `void`.
-
-The adapter copies a byte slice into contiguous storage before the C call.
-It copies a mutable slice back after a normal return. The C function and any
-callback must stop using those addresses before the call returns.
-
-Pass C sources with `--c-shim`. Use `-I` for C header directories, `-L` for
-library directories, and `-l` for libraries. These paths are relative to the
-working directory. FFI compilation uses the Clang selected when building
-some-lang. Set `SOME_LANG_BITCODE_CLANG` if that Clang moves. The final link
-uses `SOME_LANG_CLANG` or `clang` from `PATH`.
-
-With the SQLite development headers and library installed, run this command
-from the repository root:
-
-```sh
-some-lang build examples/sqlite/main.lang --c-shim examples/sqlite/shim.c -lsqlite3 -O2 -o sqlite-demo
-./sqlite-demo
-```
-
-The [some-lang wrapper](../examples/sqlite/sqlite.lang), [C shim](../examples/sqlite/shim.c),
-and [integration tests](../tests/ffi_sqlite.rs) show its error and buffer cases.
-
-### Unsafe calls
-
-Inside a function, call an imported C function directly inside an `unsafe`
-block:
-
-```text
-fn main() -> void {
-    let database = unsafe { dbshim_open() };
-    if (!ffi_is_null(database)) {
-        unsafe { dbshim_close(database); }
-    }
-}
-```
-
-An imported function cannot be stored as a callable value. Write a some-lang
-wrapper when callers need a checked callable API. An `unsafe` block permits
-the C call; it does not check whether the C function obeys its declaration.
-The binding author must verify the symbol, C signature, ownership, thread use,
-and pointer lifetime.
-
-### Shadow functions
-
-The `model` block is an analysis-only body for one C function. The checker
-uses it as the function body when it checks a call. A native executable calls
-the C symbol and does not execute the model. The interpreter stops at the C
-call.
-
-Write a model by translating the C function's externally visible behavior into
-some-lang statements. The model must show every possible result, every write
-through a mutable byte slice, and every callback call. It does not need to
-describe C operations that cannot affect some-lang ownership, borrowing,
-cleanup, callbacks, or mutable byte slices. It cannot express that C retains a
-slice pointer or callback context. Those addresses expire when the C call
-returns. If C needs data later, copy it into C-owned storage and return an
-opaque handle.
-
-#### Match a C function
-
-This C function writes one byte when the destination is non-empty. It returns
-`-1` for an empty destination and `1` after writing:
-
-```c
-#include <stddef.h>
-#include <stdint.h>
-
-int32_t write_first(uint8_t *dst, size_t len) {
-    if (len == 0) return -1;
-    dst[0] = 42;
-    return 1;
-}
-```
-
-Declare the same ABI in some-lang and put the behavior in `model`:
-
-```text
-extern "C" fn write_first(dst: &mut [u8]) -> i32 model {
-    if (len(&*dst) == 0) { return -1; }
-    dst[0] = 42;
-    1
-}
-```
-
-The empty-slice branch returns before writing. The other path writes exactly
-`dst[0]` and returns `1`. If the model only returned `model_unknown::<i32>()`,
-it would omit the write. The native C call could then change a byte that the
-checker believes C leaves unchanged.
-
-Use this procedure for each declaration:
-
-1. List each possible C return value and the condition for that result.
-2. List each byte range C can write on that path.
-3. List each callback call, including how many times it can occur and in what
-   order.
-4. Write branches and effects in the same order as the C function.
-5. Compare every model path with the C implementation.
-
-The model may allow behavior that the C function cannot produce. That is
-conservative, but it can make callers fail analysis. The model must not omit a
-behavior that C can produce. The checker validates the some-lang model. It
-cannot prove that the C implementation follows it.
-
-#### Represent a C-side choice
-
-`model_unknown::<T>()` means that the model can receive any value of type `T`
-at that point. It is a nondeterministic value written by the model author. It
-does not read a value from C, call C, or run in the native executable. Use it
-when C's choice is not determined by the model's parameters or earlier model
-state. It supports scalar types and opaque C handles. Each evaluation can
-produce a different value.
-
-For example, C calls a helper that makes a choice from C-owned state:
-
-```c
-#include <stdlib.h>
-#include <stdint.h>
-
-_Bool c_side_condition(void) {
-    return (rand() & 1) != 0;
-}
-
-int32_t choose(int32_t left, int32_t right) {
-    return c_side_condition() ? left : right;
-}
-```
-
-Give the helper its own binding. Its `model_unknown` represents the `_Bool`
-returned by that C function. The `choose` model calls the helper model and
-uses the returned value to select a branch:
-
-```text
-extern "C" fn c_side_condition() -> bool model {
-    model_unknown::<bool>()
-}
-
-extern "C" fn choose(left: i32, right: i32) -> i32 model {
-    if (unsafe { c_side_condition() }) { left } else { right }
-}
-```
-
-The unknown `bool` stands for the result of the C helper call. The true branch
-represents C returning `left`. The false branch represents C returning
-`right`. The model author chooses this correspondence after reading the C
-implementation. `model_unknown` does not discover or verify it. If the helper
-has no some-lang binding, put `model_unknown::<bool>()` directly in the
-`choose` model instead.
-
-Use the same parameter or expression when the C result depends on modeled
-inputs. Use a literal when the C contract fixes a constant result. Use
-`model_unknown::<T>()` only when C can return a value that the model cannot
-derive from its inputs or state. An unknown handle can be null or non-null. A
-model that returns a fixed success code promises that C cannot return an error
-on that path.
-
-#### Compose another binding
-
-A model can call another declared C function. The call must use `unsafe`, and
-the checker applies the called function's model. The `choose` model above
-reuses the `c_side_condition` binding at the point where its C implementation
-calls that helper. At runtime, the executable calls the C `choose` symbol, and
-the C implementation calls its C helper. The model call only affects analysis.
-
-#### Model callback counts
-
-Model callback calls with ordinary control flow. A direct call means exactly
-one call. An `if` means zero or one call. A `while` means zero or more calls:
-
-```text
-extern "C" fn visit(@callback: fn(i64) -> void) -> void model {
-    while (model_unknown::<bool>()) {
-        callback(model_unknown::<i64>());
-    }
-}
-```
-
-Each loop condition is a fresh C-side choice. It may stop the loop before the
-first callback or after any later callback. Each callback argument is also
-unknown. Use a direct call if C calls exactly once. Use `if` if C calls zero or
-one time. The checker analyzes every possible callback path. If C can call
-more than once, the model must preserve that possibility so the checker can
-reject callbacks that consume a capture on the first call and cannot run again.
-
-An empty model promises that C preserves the modeled resource state and
-calls no callbacks. A function that only releases a C resource can have an
-empty model because the checker does not track the C-side state of the handle.
-
-### Callback rules
-
-A callback parameter has a fixed C ABI. The generated adapter passes a C
-function pointer and a context pointer to the shim. The shim passes that context
-as the callback's first argument. The callback runs on the calling thread,
-before the C function returns. The shim can call it zero or more times when
-the model permits those calls. Calls must run one at a time. The native
-compiler must prove that the callback and its cleanup can finish without
-parking. For example, a callback that can reach `join` fails this check.
-
-The shim must serialize callback calls. It must not re-enter the same callback
-before the active invocation returns, retain the callback or its context after
-the C call, or unwind through the adapter with an exception or nonlocal jump.
-The model and the C shim must describe the same callback count and ordering.
-
-## 15. Interfaces and receiver calls
-
-### Require an operation with `T: Format`
-
-Suppose a function prints a distance in metres. The caller owns the distance.
-The function needs to borrow it and call its formatting operation. The
-standard library supplies two names for this purpose.
-
-```text
-export interface<T> fn format(value: &T, out: &mut Formatter) -> void;
-export interface Format = format;
-```
-
-The first declaration gives the operation its name and signature. An
-implementation supplies the body for a particular receiver type `T`.
-The second declaration names a constraint. A type satisfies `Format` when
-it has a matching implementation of `format`. Write `Format` in a bound,
-call `format(value, out)` in an expression, and write `impl format` when
-you supply the body. A single-operation bound can also use the operation
-name directly.
-
-Save this program as `main.lang`. With `import /fmt as fmt;`, the exported
-names have the prefix `fmt::`. From the repository root, run
-`target/release/some-lang --std-root std build main.lang -o distances`, then `./distances`.
-
-```text
-import /fmt as fmt;
-
-struct Distance { metres: i64; }
-
-impl fmt::format(distance: &Distance, out: &mut fmt::Formatter) -> void {
-    fmt::format(&(*distance).metres, out);
-    fmt::write_bytes(out, " m");
-}
-
-fn print_one<T: fmt::Format>(value: &T) -> void {
-    fmt::println("{}", &[value]);
-}
-
-fn main() -> void {
-    let walk = Distance { metres: 12 };
-    let ready = true;
-    print_one(&walk);
-    fmt::println("walk={} ready={}", &[&walk, &ready]);
-}
-```
-
-```text
-12 m
-walk=12 m ready=true
-```
-
-In `print_one(&walk)` the compiler infers `T = Distance` from the argument.
-It checks the bound and selects the `Distance` implementation. Inside that
-implementation the receiver of the next `fmt::format` call is `&i64`, so
-the compiler selects the integer implementation. If you remove the
-`Distance` implementation, `print_one(&walk)` fails at compile time.
-A similarly named ordinary function does not satisfy the bound.
-
-The type `T` is still available in the generic function. For example, a
-signature `fn show_and_return<T: fmt::Format>(x: T) -> T` can borrow
-`&x` to print it and then return `move x` with its original type.
-The bound gives the body a callable operation. The usual rules for moving
-and borrowing the particular value still apply.
-
-### Mix receiver types with `&dyn Format`
-
-In the second call, `println` accepts `args: &[&dyn fmt::Format]`. Read
-the type from the inside out. Each `&dyn fmt::Format` borrows one value
-whose concrete type may differ from its neighbour's. The outer slice
-contains those references. Here is the same call with the intermediate
-array written out. Replace the `fmt::println` line in `main` with these lines.
-
-```text
-let args: [&dyn fmt::Format; 2] = [&walk, &ready];
-fmt::println("walk={} ready={}", &args[..]);
-```
-
-The expected element type tells the compiler to convert each concrete
-borrow to an interface view. At each conversion the compiler checks the
-bound for the concrete type. The view keeps a reference to the original
-value and enough information to select its implementation. Inside
-`println`, the library calls `format(args[i], out)` for each placeholder.
-At run time, element zero selects the `Distance` body and element one
-selects the Boolean body. Formatting reads the original `walk` and
-`ready` through their shared borrows.
-
-Use a generic parameter when the signature needs to name the receiver
-type again. Two arguments of type `&T` in one call have the same `T`.
-Use a dynamic view when a branch, a returned reference, or an element
-can select among several receiver types. A function can also accept a
-bounded type and return a view of its argument.
-
-```text
-fn as_format<T: fmt::Format>(x: &T) -> &dyn fmt::Format { x }
-```
-
-The returned view keeps the borrow of `x`. To see where the borrow ends,
-replace the body of the distance program's `main` with these lines and
-include the `as_format` function above.
-
-```text
-let @walk = Distance { metres: 12 };
-{
-    let view = as_format(&walk);
-    fmt::println("{}", &[view]);
-}
-walk.metres = 20;
-print_one(&walk);
-```
-
-This prints `12 m` and then `20 m`. Move the assignment just before
-`fmt::println` and the compiler rejects the write. The later call still
-reads `walk` through `view`. A collection that stores the view keeps the
-same borrow.
-
-### Implement an operation for a family of types
-
-Put the implementation's own type parameters immediately after `impl`.
-The following declarations extend the distance program. Each field can
-use the formatting operation because the implementation requires
-`T: fmt::Format`.
-
-```text
-struct Pair<T> { first: T; second: T; }
-
-impl<T: fmt::Format> fmt::format(pair: &Pair<T>, out: &mut fmt::Formatter) {
-    fmt::format(&(*pair).first, out);
-    fmt::write_bytes(out, " / ");
-    fmt::format(&(*pair).second, out);
-}
-```
-
-Add the following lines inside `main` to print `12 m / 20 m`.
-
-```text
-let route = Pair { first: walk, second: Distance { metres: 20 } };
-print_one(&route);
-```
-
-For this call the compiler matches `Pair<Distance>` against `Pair<T>` and
-checks `Distance: fmt::Format`. The implementation inherits the
-operation's result type when it omits `-> void`. Parameter types and any
-written result type must agree with the operation after substitution.
-
-The compiler collects implementations from every module the entry file
-imports, directly or indirectly. Use `export` on an operation or alias
-that callers in other modules need to name. Put a plain `impl` in a loaded
-module, as the distance program does for the imported `fmt::format`.
-A call needs one applicable implementation. Adding a second implementation
-for `Pair<Distance>` makes `print_one(&route)` ambiguous because both
-implementations apply. Import order gives neither one priority.
-
-### Define an operation with a receiver-dependent result
-
-A reader can supply its own item type. The arrow in `<C -> Item>` states
-a **functional dependency**. Once the receiver type `C` is known, all
-implementations for that `C` must agree on `Item`. The program below lets
-a generic function return that item and lets another function call readers
-whose item type is fixed to `i64`.
-
-```text
-struct Count { value: i64; }
-
-interface<C -> Item> fn read(c: &C) -> Item = .read;
-interface Reader<A> = read<A>;
-
-impl read<i64>(c: &Count) { (*c).value }
-
-fn read_one<C: Reader<Item = _>>(c: &C) -> Item { c.read() }
-fn read_integer(c: &dyn Reader<i64>) -> i64 { read(c) }
-
-fn main() -> void {
-    let c = Count { value: 7 };
-    print_i64(read_one(&c));
-    print(" ");
-    print_i64(read_integer(&c));
-    print("\n");
-}
-```
-
-This prints `7 7`. In `impl read<i64>(c: &Count)`, the parameter supplies
-the receiver type `Count`, and the written type argument supplies `Item`.
-A second `impl read<bool>(c: &Count)` would contradict the dependency.
-An interface can have several inputs. With `<F, In -> Out>`, the pair
-`(F, In)` determines `Out`.
-
-In `Reader<Item = _>`, the underscore asks the compiler to obtain the
-output from the implementation. `Item` is the name that `read_one` gives
-that type in its own declaration. The caller can write `read_one::<Count>(&c)`.
-A generic generator can use the same bound and `yield c.read()`.
-A struct can use the name in its fields, as in
-`struct Cached<C: Reader<Item = _>> { source: C; value: Item; }`.
-The `value` field of `Cached<Count>` has type `i64`.
-
-In `&dyn Reader<i64>`, the caller may choose the receiver at run time, and
-every such call returns `i64`. Supply all interface arguments other than the
-receiver when you write a dynamic view. Each operation in the view must
-take `&T` or `&mut T` as its first parameter, where `T` is the erased
-receiver type. Other parameters and the result must have types the caller
-can name independently of `T`. For example, an operation
-`interface<T> fn duplicate(x: &T) -> T;` can be a generic bound. Writing
-`&dyn duplicate` fails because the caller cannot determine the result type.
-Expose a result that callers need as an interface argument, as `Reader<i64>`
-does here.
-
-### Combine operations and borrow a mutable receiver
-
-A constraint alias can collect several operations. In this program,
-`Counter` includes both a read and a write. A function that calls both
-operations takes an exclusive view. Its caller lends the original counter
-for the call and then reads the updated value.
-
-```text
-interface<T> fn get(n: &T) -> i64;
-interface<T> fn add(n: &mut T, delta: i64) -> void;
-interface Counter = get + add;
-
-impl get(n: &i64) { *n }
-impl add(n: &mut i64, delta: i64) { *n += delta; }
-
-fn advance(n: &mut dyn Counter) -> i64 {
-    add(n, 2);
-    get(n)
-}
-
-fn main() -> void {
-    let @n: i64 = 5;
-    print_i64(advance(&mut n));
-    print(" ");
-    print_i64(n);
-    print("\n");
-}
-```
-
-This prints `7 7`. The exclusive view permits both calls. A shared
-`&dyn get` permits reads. The compiler rejects `&dyn Counter` because
-`add` requires exclusive access. If an operation returns a reference into
-the receiver, the result continues to borrow that storage. For example,
-if a call returns `&mut i64` to a counter field, finish using that
-reference before borrowing the whole counter again.
-
-For an API that only reads, the choice of constraint changes which
-callers can use it.
-
-| Constraint alias | Which receivers qualify |
-| --- | --- |
-| `interface Counter = get + add;` | The type implements both operations. |
-| `interface ReadOnly = Counter - add;` | The type implements `get`. A type that also implements `add` still qualifies. |
-| `interface Fixed = get + !add;` | The type implements `get` and has no applicable `add` implementation. |
-
-A shared view can expose fewer operations. Add these declarations beside
-the counter example. A call to `just_get` preserves the original borrow
-and gives the caller access to `get` alone.
-
-```text
-interface<T> fn is_zero(n: &T) -> bool;
-impl is_zero(n: &i64) { *n == 0 }
-interface Inspect = get + is_zero;
-fn just_get(n: &dyn Inspect) -> &dyn get { n }
-```
-
-Recovering `is_zero` from the result fails. Its absence from the view
-leaves its presence on the underlying type unknown. For the same reason,
-converting `&dyn ReadOnly` to `&dyn Fixed` fails. Ambiguity in the lookup
-of `add` also fails an absence check.
-
-The current compiler rejects a direct return of an `&mut dyn Counter`
-parameter as `&dyn ReadOnly`. To read a counter after a mutation, finish
-the exclusive call and borrow the original counter again. For example,
-after `advance(&mut n)` returns, write `let view: &dyn get = &n;`.
-
-An `unsafe interface` can assign an obligation to implementers. Document
-that obligation with the declaration and use `unsafe impl` for each
-implementation. Calling its operation needs only the permissions in the
-function signature.
-
-### Use receiver calls and pass operations as callbacks
-
-The `= .read` in the reader declaration makes `read` available as a
-receiver selector. In `read_one`, the parameter `c` already has type
-`&C`, so `c.read()` calls `read(c)`. In `main`, `c` owns a `Count`,
-so `c.read()` calls `read(&c)`. The declaration supplies the selector.
-An ordinary function can also name its receiver explicitly. For example,
-`fn add(delta: i64, n: &mut i64) -> void = n.add { *n += delta; }`
-makes `count.add(3)` call `add(3, &mut count)` on a mutable `count`.
-Arguments run in the parameter order of that ordinary call.
-
-Only functions in scope participate. After `import math as m;`, write
-`count.m::add(3)` for an exported selector. The receiver type selects a
-candidate. Other arguments and the expected result do not break a tie.
-An unqualified call to a callable struct field keeps its usual meaning.
-Reading `value.field` without parentheses accesses the field.
-
-Use the operation's function name to pass it as a callback. For the reader
-above, the expected function type selects how the callback handles its receiver.
-These statements can go inside the reader program's `main`. They print `7 7`.
-
-```text
-let concrete: fn(&Count) -> i64 = read;
-let dynamic: fn(&dyn Reader<i64>) -> i64 = read;
-print_i64(concrete(&c));
-print(" ");
-print_i64(dynamic(&c));
-```
-
-### Formatting rules
-
-`fmt::println` writes to standard output. Each `{}` consumes the next
-argument. Use `{{` and `}}` to print braces. Unmatched braces and an incorrect
-argument count abort the call. Pass `&[]` for a line with no arguments.
-
-All integer types, including `usize`, print in decimal. A Boolean prints
-`true` or `false`, a `void` value prints `()`, and a byte slice writes
-its bytes directly.
-
-For a finite `f32` or `f64`, the formatter uses the fewest significant
-decimal digits that round back to the input at its original precision.
-For example, `0.1` at either precision prints as `0.1`. Decimal exponents
-from -5 through 15 use fixed notation. Outside that range the formatter
-uses a lowercase `e`, as in `1e-6` and `1e16`. An integral value in
-fixed notation keeps `.0`. Special values print as `0.0`, `-0.0`, `inf`,
-`-inf`, or `NaN`.
-
-The example in the repository implements `fmt::format` for a two-dimensional
-point. Build it with `target/release/some-lang --std-root std build examples/println.lang -o points`
-and run `./points` from the repository root. [Example](../examples/println.lang) and
-[formatting library](../std/fmt.lang).
-
-### Files and standard streams
-
-Import `/io` and build with `--std-root std`. Use `stdin()`, `stdout()`,
-or `stderr()` to select a standard stream. Use `open_read(path)` to open an
-existing file, `create(path)` to create or truncate one, and `append(path)`
-to append to an existing or new file. Each returns `Result<File, IoError>`.
-Paths are byte slices. An embedded zero byte is an error.
+`import /io as io;` provides non-blocking file and stream I/O for native builds:
 
 ```text
 import /io as io;
@@ -2263,66 +1405,260 @@ fn report(path: &[u8], n: i64) -> Result<void, io::IoError> {
 }
 ```
 
-`descriptor(&file)` borrows the file. Copies of the descriptor keep that
-borrow alive. End the borrow before closing the file. Scope exit closes
-an owned file. Use explicit `close` when the caller must handle a close error.
+- **Opening and closing**: `stdin()`, `stdout()`, and `stderr()` return `Fd`. `open_read(path)`, `create(path)` (create/truncate), and `append(path)` take `&[u8]` paths (embedded NUL bytes fail) and return `Result<File, IoError>`. `descriptor(&file)` returns a borrowed `Fd` tied to `file`; drop all copies before calling `close(move file)`. Scope exit closes owned `File` values automatically; use `close` when you want to inspect close errors.
+- **Core transfers**: `read(fd, dst)` and `write(fd, src)` return `Result<usize, IoError>`. Waiting operations suspend the current task so its worker can run other tasks while keeping the buffer borrowed until completion. A `0` return on a nonempty read from a regular file, pipe, or stream socket signals EOF. `write_all(fd, src)` loops until every byte is written (or returns `IoError::WriteZero`). `IoError::Os(code)` carries a positive POSIX `errno`.
+- **Convenience helpers**:
 
-`read(fd, dst)` and `write(fd, src)` return `Result<usize, IoError>`.
-If an operation must wait, the calling task can suspend and its worker can
-run another task. The call returns after the transfer finishes. The original
-buffer stays borrowed through completion.
-A read changes only the first returned-count bytes. A zero count on a
-nonempty read from a regular file, pipe, or stream socket means EOF.
-A noncanonical terminal can return zero when its read timer expires or
-its settings permit immediate return.
-A write can accept fewer bytes than requested.
-`write_all` continues at the first unwritten byte and reports `WriteZero`
-if a write makes no progress. `IoError::Os(code)` carries a positive POSIX
-error number. A failed write can leave a prefix in the destination.
-
-The Darwin runtime uses dispatch sources to wait for pipes and sockets.
-A pipe probe briefly enables `O_NONBLOCK` on the open file description.
-Duplicate descriptors share this flag. The runtime restores the flag
-before suspending or returning. Socket probes use per-operation flags.
-A nonblocking pipe or socket returns `EAGAIN` when the operation would block.
-Each open or terminal transfer runs on a separate thread. A FIFO open can
-wait for its peer, and terminal reads honor the terminal's timing settings.
-Close operations and ordinary file transfers use two serial queues.
-
-| Helper | Result |
+| Helper | Behavior |
 | --- | --- |
-| `read_exact(fd, dst)` | Fills the entire slice. Early EOF returns `UnexpectedEof`. An empty destination succeeds. |
-| `copy(src, dst, buffer)` | Reads until EOF, writes each chunk in full, and returns the byte count. |
-| `read_to_end(fd, buffer)` | Reads the remaining bytes into a new `Array<u8>`. |
-| `read_file(path, buffer)` | Opens the file, reads all bytes, closes the file, and returns the array. |
-| `write_file(path, data)` | Creates or truncates the file, writes all bytes, and checks the close result. |
+| `read_exact(fd, dst)` | Fills the entire slice, or returns `IoError::UnexpectedEof` on early EOF |
+| `copy(src, dst, buf)` | Streams from `src` to `dst` using caller scratch buffer `buf`; returns total bytes |
+| `read_to_end(fd, buf)` | Reads until EOF into a new `Array<u8>` using scratch buffer `buf` |
+| `read_file(path, buf)` | Opens, reads all bytes using `buf`, closes, and returns `Array<u8>` |
+| `write_file(path, data)` | Creates/truncates, writes all bytes, and checks `close` |
 
-`copy`, `read_to_end`, and `read_file` take a caller-owned scratch buffer.
-An empty scratch buffer returns `EmptyBuffer`. A failed transfer can leave
-a prefix in the destination. Task cancellation is cooperative. A cancellation
-request does not interrupt an outstanding transfer.
+`copy`, `read_to_end`, and `read_file` return `IoError::EmptyBuffer` if `buf` is empty. Failed writes may leave partial output. Task cancellation is cooperative and does not interrupt an in-flight transfer.
 
-Writing to a pipe with no readers returns `IoError::Os(EPIPE)`. On macOS,
-the runtime enables `F_SETNOSIGPIPE` on the pipe during the write and restores
-the previous setting afterward. Duplicates of the pipe descriptor share this
-temporary setting. The process keeps its existing `SIGPIPE` handler. Socket
-writes suppress the signal for the individual send operation.
+> **Platform note (macOS)**: Pipe and socket waits use Darwin dispatch sources; writes to readerless pipes return `IoError::Os(EPIPE)` without raising `SIGPIPE` (`F_SETNOSIGPIPE` on pipes, per-call suppression on sockets). Nonblocking descriptors return `EAGAIN` when they would block.
 
-`fmt::println` writes to stdout and `fmt::eprintln` writes to stderr.
-Both return `Result<void, io::IoError>`. Within a custom formatter, send
-each byte to the supplied `out`. The formatter remembers its first write
-error and skips later writes. `write_fmt` returns that error to the caller.
-The prelude shortcuts `print` and `print_i64` abort on a write error.
+---
 
-## 16. Current limits
+## 16. C FFI, Unsafe Calls, and Shadow Functions
 
-The language does not yet support:
+Native builds can call C functions directly. The MIR interpreter checks and analyzes FFI programs, but halts with an unsupported-operation error if execution reaches a C call.
 
-- Automatic interface derivation, operator overloading, macros, default
-  arguments, or variadic functions.
-- Struct-like enum variants. Enum payloads use tuple-style syntax.
-- A `String` construction or manipulation API. Use byte slices for text.
-- General iterator adapters. The available collections are `Array<T>`,
-  `Matrix<T>`, and `RowView<T>`.
-- Async/await syntax, general source-level raw pointers, exceptions, or stack unwinding.
-  Tasks use `spawn` and `join`. The C FFI boundary is described in Section 14.
+### Declarations and C Shims
+
+Declare opaque C handles with `extern "C" type` and C functions with a `model` block:
+
+```text
+extern "C" type Database;
+
+extern "C" fn dbshim_open() -> Database model {
+    model_unknown::<Database>()
+}
+
+extern "C" fn dbshim_close(db: Database) -> void model {}
+```
+
+By default, the compiler assumes an external call might park the calling task. Add `no_park` when the C implementation cannot park (the compiler trusts this promise for the C body while still checking callbacks and cleanup):
+
+```text
+extern "C" fn byte_count(bytes: &[u8]) -> usize no_park model { len(bytes) }
+```
+
+Note that a blocking C call still occupies its worker thread; for asynchronous C I/O, signal a `/wait` event on completion (see [Section 14](#completion-events-and-selectors)).
+
+**Opaque handle rules**:
+- An opaque handle is a nullable, typed, copyable C pointer (`void *`). Test for null with `ffi_is_null(handle)`.
+- Wrap raw handles as `private` fields inside an owning struct with a `drop` destructor.
+- Handles are thread-affine: the checker rejects moving a handle across tasks or storing it in `Shared<T>`.
+
+**C ABI mapping** (the compiler generates a C prototype header and includes it when compiling `--c-shim` files so Clang catches signature mismatches):
+
+| some-lang type | C signature |
+| --- | --- |
+| `i8`..`i64`, `u8`..`u64` | `intN_t` / `uintN_t` |
+| `usize`, `bool`, `f32`, `f64` | `size_t`, `_Bool`, `float`, `double` |
+| Opaque handle | `void *` |
+| `void` return | `void` |
+| `&[u8]` parameter | `const uint8_t *ptr, size_t len` |
+| `&mut [u8]` parameter | `uint8_t *ptr, size_t len` |
+| `fn(A, B) -> R` parameter | Function pointer + separate `void *ctx` |
+
+some-lang does not expose C struct layouts; use a thin C shim to interact with C structs or platform-specific types. Byte slices are copied into contiguous storage before the C call (and copied back on return for `&mut [u8]`); C code must not retain slice or callback pointers after returning. Callback arguments and returns must be scalars or opaque handles (or `void` return).
+
+**Building with C shims**: pass C sources via `--c-shim`, header directories via `-I`, library directories via `-L`, and libraries via `-l` (paths relative to the working directory). For example, with SQLite installed:
+
+```sh
+some-lang build examples/sqlite/main.lang --c-shim examples/sqlite/shim.c -lsqlite3 -O2 -o sqlite-demo
+./sqlite-demo
+```
+
+See [examples/sqlite/sqlite.lang](../examples/sqlite/sqlite.lang), [examples/sqlite/shim.c](../examples/sqlite/shim.c), and [tests/ffi_sqlite.rs](../tests/ffi_sqlite.rs).
+
+### Unsafe Calls
+
+Direct calls to `extern "C"` functions must appear inside an `unsafe` block:
+
+```text
+fn main() -> void {
+    let database = unsafe { dbshim_open() };
+    if (!ffi_is_null(database)) {
+        unsafe { dbshim_close(database); }
+    }
+}
+```
+
+Foreign functions cannot be used directly as `fn(...)` values; wrap them in an ordinary some-lang function when a checked callable is needed. `unsafe` permits the call — the binding author is responsible for ensuring the C implementation matches its declaration, thread affinity, and `model`.
+
+### Shadow Functions (`model` Blocks)
+
+A `model` block is an **analysis-only** body describing the C function's externally visible effects. The checker analyzes the `model` at every call site; the native binary calls the C symbol and never executes the model.
+
+A sound model must capture:
+1. Every possible return value (and the conditions for each);
+2. Every byte range written through `&mut [u8]` parameters;
+3. Every callback invocation (how many times and in what order).
+
+A model may over-approximate (conservative, though overly coarse models can cause false rejections), but must never omit a behavior the C function can exhibit.
+
+**Example — matching writes and return values:**
+
+```c
+int32_t write_first(uint8_t *dst, size_t len) {
+    if (len == 0) return -1;
+    dst[0] = 42;
+    return 1;
+}
+```
+
+```text
+extern "C" fn write_first(dst: &mut [u8]) -> i32 model {
+    if (len(&*dst) == 0) { return -1; }
+    dst[0] = 42;
+    1
+}
+```
+
+**Modeling nondeterminism with `model_unknown::<T>()`:**
+
+`model_unknown::<T>()` represents an arbitrary value of scalar or handle type `T` chosen by C (each evaluation is independent). Models can also call other `extern "C"` bindings inside `unsafe` blocks to compose their models:
+
+```text
+extern "C" fn c_side_condition() -> bool model {
+    model_unknown::<bool>()
+}
+
+extern "C" fn choose(left: i32, right: i32) -> i32 model {
+    if (unsafe { c_side_condition() }) { left } else { right }
+}
+```
+
+**Modeling callback counts** uses ordinary control flow:
+- Direct call: invoked exactly once.
+- `if (model_unknown::<bool>())`: invoked 0 or 1 times.
+- `while (model_unknown::<bool>())`: invoked 0 or more times (ensuring the checker rejects callbacks that consume a capture on their first call).
+
+```text
+extern "C" fn visit(@callback: fn(i64) -> void) -> void model {
+    while (model_unknown::<bool>()) {
+        callback(model_unknown::<i64>());
+    }
+}
+```
+
+An empty `model {}` promises the C function writes no modeled buffers and invokes no callbacks (appropriate for pure release functions like `dbshim_close`).
+
+### Callback Rules
+
+The generated adapter passes the C function pointer and a `void *` context pointer to the shim, which must pass that context as the callback's first argument. Callbacks must:
+- Run synchronously on the calling thread before the C function returns;
+- Run serially (no concurrent calls or re-entrancy into the same callback);
+- Never retain the callback or context pointer after the C call returns;
+- Never unwind across the adapter (no C++ exceptions or `longjmp`);
+- Be statically provable by the native compiler to complete (including cleanup) without parking.
+
+---
+
+## 17. CLI, Environment Variables, and Diagnostics
+
+### Commands
+
+```sh
+some-lang [--std-root DIR] check <file>
+some-lang [--std-root DIR] run [--test-output] <file>
+some-lang [--std-root DIR] build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
+some-lang [--std-root DIR] dump mir|schema|analysis <file>
+some-lang --help
+```
+
+### Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `LLVM_SYS_231_PREFIX` | LLVM 23.1 installation prefix when building the compiler (if `llvm-config` is not on `PATH`) |
+| `SOME_LANG_TARGET` | Default target triple for `build` (`aarch64-apple-darwin` or `x86_64-apple-darwin`); overridden by `--target` |
+| `SOME_LANG_CLANG` | Clang driver used for final native linking (defaults to `clang` on `PATH`) |
+| `SOME_LANG_BITCODE_CLANG` | Override the Clang driver used for FFI/bitcode compilation if it moved since compiler build |
+| `SOME_WORKERS` | Native task scheduler worker thread count (`1`–`256`, default `2`) |
+| `SOME_SCHEDULER_STATS` | Set to `1` to print a one-line scheduler summary to stderr on normal native shutdown |
+
+### Exit Codes and Diagnostics
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Source rejected (syntax, type, or ownership error) |
+| `2` | Usage error, I/O failure, resource limit reached, or unsupported feature |
+| `3` | Explicit `abort()` or checked runtime failure (overflow, out-of-bounds, etc.) |
+| `4` | Internal compiler defect |
+
+Diagnostics are written to stderr with stable prefixes:
+- `S` — Syntax errors
+- `T` — Type and name-resolution errors
+- `C` — Ownership, move, and borrow violations
+- `R` — Resource limits (analysis or execution budgets)
+- `I` — CLI usage, I/O, unsupported features, and internal checks
+
+Example ownership rejection:
+
+```text
+fn main() -> void {
+    let @x: i64 = 1;
+    let y: i64 = move x;
+    let z: i64 = x;
+    let _ = (y, z);
+}
+```
+
+Running `some-lang check` exits `1` with:
+
+```text
+error[C001]: copy requires a readable value
+```
+
+### Runtime Aborts and Limits
+
+Explicit `abort()` calls and checked runtime failures (out-of-bounds index, integer overflow, division by zero, invalid numeric conversion) stop immediately with exit code `3`, preserving previously written output and skipping language destructors.
+
+The `run` interpreter enforces a default budget of **500,000 MIR instructions** so infinite loops terminate cleanly:
+
+```text
+fn main() -> void {
+    print("start\n");
+    let @i: i64 = 0;
+    while (true) {
+        i += 1;
+    }
+}
+```
+
+Running with `some-lang run --test-output` prints `start`, exits `2`, and reports:
+
+```text
+start
+error[R004]: instruction limit reached
+```
+
+### Inspection Dumps
+
+```sh
+some-lang dump mir <file>       # Lowered MIR program
+some-lang dump schema <file>    # Prepared body shapes (does not require passing analysis)
+some-lang dump analysis <file>  # Full ownership analysis of main
+```
+
+Each dump starts with a stable header identifying the mode, source, and format. If `dump analysis` fails, stdout prints only `analysis rejected` or `analysis incomplete` while diagnostics go to stderr.
+
+---
+
+## 18. Current Limitations
+
+Features not yet implemented in some-lang:
+
+- **Native target support**: Native LLVM compilation currently targets macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`). Use `--no-default-features` on other platforms for the frontend, analyzer, and MIR interpreter.
+- **Standard library collections & strings**: Available collections are `Array<T>`, `[T; N]`, `Matrix<T>`, and `RowView<T>` (plus `/iter` adapters `map`, `take`, `fold`). There are no standard hash maps, sets, or `String` manipulation APIs yet — use `&[u8]` byte slices for text.
+- **Language ergonomics**: No automatic interface derivation, operator overloading, macros, default arguments, variadic functions, or struct-like enum variants (enum payloads use tuple-style syntax).
+- **Control flow & low-level features**: No `async`/`await` syntax (concurrency uses `spawn`/`join` and `/wait`), no source-level raw pointers outside `extern "C"` opaque handles, and no exceptions or stack unwinding.
+- **Debug info**: `-g` emits files, function names, and line tables, but not local-variable or suspended-generator-frame debugger descriptions.

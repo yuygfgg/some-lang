@@ -1,7 +1,8 @@
 # Matrix Calibration Positive Case
 
 Run the [calibration program](row_pipeline.lang) with
-`some-lang run examples/row_pipeline.lang`. The regression suite checks the
+`some-lang build examples/row_pipeline.lang -o row_pipeline && ./row_pipeline`
+(or `some-lang run --test-output examples/row_pipeline.lang` in the MIR interpreter). The regression suite checks the
 output against [row_pipeline.stdout](row_pipeline.stdout).
 
 ## 1. Program Behavior

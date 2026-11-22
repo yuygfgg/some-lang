@@ -471,7 +471,7 @@ operation in the view requires a first parameter of type `&T` or `&mut T`,
 where `T` is the erased receiver type. The erased type may appear only in
 that parameter. A view containing an exclusive receiver operation requires
 `&mut dyn`. Converting a concrete borrow preserves its loan. The
-[guide](language-guide.md#15-interfaces-and-receiver-calls) has runnable examples.
+[guide](language-guide.md#12-interfaces-and-receiver-calls) has runnable examples.
 
 ### C bindings
 
