@@ -17,7 +17,7 @@ ariadne = "0.6"
 tempfile = { version = "3", optional = true }
 unicode-width = "0.2"
 
-[target.aarch64-apple-darwin.dependencies]
+[target.'cfg(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 llvm-sys = { version = "231.0.2", features = ["prefer-dynamic"], optional = true }
 
 [target.'cfg(unix)'.dependencies]

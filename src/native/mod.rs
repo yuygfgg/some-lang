@@ -12,6 +12,8 @@ mod ffi;
 mod stack_abi;
 #[cfg(feature = "native")]
 mod stack_codegen;
+mod target;
+pub use target::DarwinTarget;
 
 #[cfg(feature = "native")]
 use std::fs;
@@ -23,6 +25,7 @@ use crate::driver::CheckedProgram;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions {
+    pub target: Option<DarwinTarget>,
     pub emit_llvm: bool,
     pub debug: bool,
     pub optimize: bool,
@@ -46,6 +49,13 @@ pub(crate) fn arguments(
     let mut inputs = LinkInputs::default();
     while let Some(arg) = args.next() {
         match arg {
+            "--target" if options.target.is_none() => {
+                options.target = Some(
+                    args.next()
+                        .ok_or("--target requires a target triple")?
+                        .parse()?,
+                );
+            }
             "-g" => options.debug = true,
             "-O0" => options.optimize = false,
             "-O2" => options.optimize = true,
@@ -152,9 +162,19 @@ pub fn build_with_inputs(
     } else {
         "program.o"
     });
+    let target = match options.target {
+        Some(target) => target,
+        None => DarwinTarget::from_env()?,
+    };
     let adapters = ffi::adapters(checked)?;
-    let (bitcode, mut objects) = compile_shims(temp.path(), adapters, options, inputs)?;
-    objects.extend(artifact::write(checked, options, &module, bitcode.as_deref())?);
+    let (bitcode, mut objects) = compile_shims(temp.path(), adapters, target, options, inputs)?;
+    objects.extend(artifact::write(
+        checked,
+        target,
+        options,
+        &module,
+        bitcode.as_deref(),
+    )?);
     let artifact = if options.emit_llvm {
         module
     } else {
@@ -163,7 +183,10 @@ pub fn build_with_inputs(
         let executable = bin_dir.join(output.file_name().ok_or("missing output file name")?);
         let mut clang =
             Command::new(std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into()));
-        clang.arg("-pthread").arg(&module).args(objects);
+        clang
+            .args(["-target", target.triple(), "-pthread"])
+            .arg(&module)
+            .args(objects);
         for dir in &inputs.library_dirs {
             clang.arg("-L").arg(dir);
         }
@@ -193,6 +216,7 @@ pub fn build_with_inputs(
 fn compile_shims(
     dir: &Path,
     adapters: Option<ffi::AdapterSource>,
+    target: DarwinTarget,
     options: BuildOptions,
     inputs: &LinkInputs,
 ) -> Result<(Option<Vec<u8>>, Vec<PathBuf>), String> {
@@ -207,12 +231,7 @@ fn compile_shims(
             std::env::var_os("SOME_LANG_BITCODE_CLANG")
                 .unwrap_or_else(|| env!("SOME_LANG_BITCODE_CLANG").into()),
         );
-        cmd.args([
-            "-target",
-            env!("SOME_LANG_HOST_TARGET"),
-            "-std=c11",
-            "-fPIC",
-        ]);
+        cmd.args(["-target", target.triple(), "-std=c11", "-fPIC"]);
         cmd
     };
     let include_dir = dir.join("include");

@@ -22,9 +22,17 @@ requirements.
 
 ## Native targets
 
-The native backend supports `aarch64-apple-darwin` (macOS arm64, Mach-O)
-and requires LLVM 23.1 and Clang 23. The [assembly](../src/native/stack_darwin_arm64.S)
-and [ABI tests](../tests/support/macos_arm64/) use the Darwin arm64 calling convention.
+The native backend produces single-architecture Mach-O executables for
+`aarch64-apple-darwin` and `x86_64-apple-darwin`. Building the compiler
+requires LLVM 23.1 with both target backends, Clang 23, and the macOS SDK.
+Cargo builds a separate set of runtime bitcode and objects for each target
+and embeds both sets in the compiler. Each build links the set that matches
+the selected target. See the [native build options](language-guide.md#build-a-native-executable).
+
+Each target has its own assembly routines for entering a task, growing its
+stack, and switching back to its worker. See the
+[arm64 implementation](../src/native/stack_darwin_arm64.S) and the
+[x86-64 implementation](../src/native/stack_darwin_x86_64.S).
 For an interpreter-only build, use `cargo build --no-default-features`.
 
 ## Task stacks
@@ -52,7 +60,9 @@ returns to the old stack before recycling the new segment. A task can cache
 one returned segment of up to 16 KiB. The entry also handles scalar and
 generator calls without changing their argument or return conventions.
 
-The ABI pass checks register arguments. For a wide synchronous host call,
+The ABI pass counts integer and floating-point argument registers separately.
+It allows six integer registers on x86-64 and eight on arm64. Both targets
+use up to eight floating-point argument registers. For a wide synchronous host call,
 a generated function rebuilds the outgoing arguments on the worker stack.
 The object check routes known compiler-generated library calls through
 worker-stack entries. Builds reject unsupported dynamic frames, stack
@@ -71,7 +81,13 @@ must return to its C caller without parking.
 ```sh
 cargo test --no-default-features --test task_execution --test parallel_analysis --test parking_analysis
 cargo test
-cargo test --release --test native_scheduler --test native_stacklet_arm64 --test native_parking --test native_foreign_abi
+cargo test --release --test native_scheduler --test native_stacklet --test native_parking --test native_foreign_abi
+```
+
+To run the Intel runtime tests on Apple silicon, install Rosetta and run
+
+```sh
+SOME_LANG_TARGET=x86_64-apple-darwin cargo test --release --test native_target --test native_scheduler --test native_stacklet --test native_parking --test native_foreign_abi
 ```
 
 The stacklet fixture checks register and address preservation, stack

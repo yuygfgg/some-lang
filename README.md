@@ -9,6 +9,8 @@ target/release/some-lang build examples/row_pipeline.lang -o row_pipeline
 ./row_pipeline
 ```
 
+On macOS, `build` defaults to the architecture of the compiler executable.
+To produce an Intel Mac executable, add `--target x86_64-apple-darwin`.
 See [native targets and build requirements](docs/implementation-decisions.md#native-targets).
 For an interpreter-only build, use `cargo build --release --no-default-features`.
 

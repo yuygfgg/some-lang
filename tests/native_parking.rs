@@ -1,4 +1,4 @@
-#![cfg(all(feature = "native", target_arch = "aarch64", target_os = "macos"))]
+#![cfg(all(feature = "native", target_os = "macos"))]
 
 use some_lang::driver::{check_main, compile_source, CheckedProgram};
 use some_lang::native::{build, build_with_inputs, BuildOptions, LinkInputs};

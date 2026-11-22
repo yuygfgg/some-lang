@@ -1,4 +1,4 @@
-#![cfg(all(feature = "native", target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(feature = "native", target_os = "macos"))]
 
 use some_lang::driver::{check_main, compile_source};
 use some_lang::native::{build, BuildOptions};
@@ -7,7 +7,7 @@ use std::process::Command;
 #[allow(dead_code)]
 #[path = "support/native.rs"]
 mod native;
-#[path = "support/macos_arm64/scheduler_fixture.rs"]
+#[path = "support/macos/scheduler_fixture.rs"]
 mod scheduler_fixture;
 
 #[test]
@@ -49,10 +49,10 @@ fn language_event_owners_move_between_tasks_and_select_can_be_canceled() {
                 "--std-root",
                 "std",
                 "build",
-                "tests/support/macos_arm64/event_selector.lang",
+                "tests/support/macos/event_selector.lang",
                 level,
                 "--c-shim",
-                "tests/support/macos_arm64/event_extension.c",
+                "tests/support/macos/event_extension.c",
                 "-o",
             ])
             .arg(&binary)

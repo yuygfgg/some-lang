@@ -340,9 +340,9 @@ static slice view(rt_cell *c) {
         return (slice){c->v.seq, 0, c->v.seq->len};
     rt_abort("expected an array or slice");
 }
-static void put_slice(rt_cell *dst, slice s, loan *provenance) {
-    rt_cell value = {.kind = SLICE, .provenance = provenance, .v.slice = s};
-    retain_sequence(s.seq);
+static void put_slice(rt_cell *dst, const slice *s, loan *provenance) {
+    rt_cell value = {.kind = SLICE, .provenance = provenance, .v.slice = *s};
+    retain_sequence(s->seq);
     rt_move(dst, &value);
 }
 uint8_t *rt_ffi_read_bytes(rt_cell *source, size_t *len) {
@@ -380,7 +380,8 @@ void prelude_ffi_is_null(rt_cell *dst, rt_cell *handle) {
 void rt_borrow(rt_cell *dst, rt_cell *target, rt_cell *parent, int32_t is_slice) {
     loan *p = parent ? parent->provenance : NULL;
     if (is_slice) {
-        put_slice(dst, view(target), new_loan(p, NULL));
+        slice s = view(target);
+        put_slice(dst, &s, new_loan(p, NULL));
     } else {
         rt_cell value = {
             .kind = REFERENCE, .provenance = p ? new_loan(p, NULL) : NULL, .v.ref = target};
@@ -611,9 +612,9 @@ static size_t *row_indices(size_t count, const size_t *indices) {
             list[i] = i;
     return list;
 }
-static void make_rows(rt_cell *dst, matrix m, const size_t *indices, size_t n) {
-    rt_cell value = {.kind = ROWS, .v.rows = {m, n, row_indices(n, indices)}};
-    retain_sequence(m.seq);
+static void make_rows(rt_cell *dst, const matrix *m, const size_t *indices, size_t n) {
+    rt_cell value = {.kind = ROWS, .v.rows = {*m, n, row_indices(n, indices)}};
+    retain_sequence(m->seq);
     rt_move(dst, &value);
 }
 static bool valid_stride(const rowview *v, uint64_t first, uint64_t count, uint64_t step,
@@ -655,7 +656,7 @@ void prelude_matrix_rows(rt_cell *dst, rt_cell *source) {
     rt_cell *m = rt_unwrap_ref(source);
     if (m->kind != MATRIX)
         rt_abort("expected a matrix");
-    make_rows(dst, m->v.matrix, NULL, m->v.matrix.rows);
+    make_rows(dst, &m->v.matrix, NULL, m->v.matrix.rows);
 }
 
 void prelude_row_count(rt_cell *dst, rt_cell *rows) {
@@ -672,8 +673,8 @@ void prelude_split_rows(rt_cell *dst, rt_cell *whole, rt_cell *index) {
     if (at > v->len)
         rt_abort("row split out of bounds");
     rt_cell a = {0}, b = {0};
-    make_rows(&a, v->matrix, v->indices, at);
-    make_rows(&b, v->matrix, v->indices + at, v->len - at);
+    make_rows(&a, &v->matrix, v->indices, at);
+    make_rows(&b, &v->matrix, v->indices + at, v->len - at);
     pair(dst, &a, &b);
     rt_drop(whole);
 }
@@ -685,7 +686,7 @@ void prelude_take_row(rt_cell *dst, rt_cell *remaining) {
         return;
     }
     rt_cell item = {0};
-    make_rows(&item, v->matrix, v->indices, 1);
+    make_rows(&item, &v->matrix, v->indices, 1);
     v->len--;
     memmove(v->indices, v->indices + 1, v->len * sizeof(*v->indices));
     rt_opt(dst, &item);
@@ -717,7 +718,7 @@ static void merge_rows(rt_cell *dst, rt_cell *first, rt_cell *second, bool appen
         free(ordered);
         if (n != v->matrix.rows)
             rt_abort("incomplete row coverage");
-        make_rows(dst, v->matrix, NULL, n);
+        make_rows(dst, &v->matrix, NULL, n);
         rt_drop(first);
     }
     rt_drop(second);
@@ -755,7 +756,8 @@ void prelude_element_mut(rt_cell *dst, rt_cell *rows, rt_cell *row_index, rt_cel
     rt_ref(dst, v->matrix.seq->items[v->indices[row] * v->matrix.cols + col]);
 }
 
-static bool parse_integer(slice text, uint64_t *out) {
+static bool parse_integer(rt_cell *source, uint64_t *out) {
+    slice text = view(source);
     size_t i = 0;
     bool negative = false;
     if (text.len) {
@@ -898,7 +900,7 @@ void prelude_bit_cast(rt_cell *dst, rt_cell *value) {
 void prelude_parse_i64(rt_cell *dst, rt_cell *text) {
     rt_cell value = {0};
     uint64_t number;
-    bool ok = parse_integer(view(text), &number);
+    bool ok = parse_integer(text, &number);
     if (ok)
         rt_scalar(&value, number);
     else
@@ -966,8 +968,8 @@ void prelude_split_at(rt_cell *dst, rt_cell *whole, rt_cell *index) {
         other = parent->parents[1];
         parent = parent->parents[0];
     }
-    put_slice(&a, (slice){s.seq, s.start, i}, new_loan(parent, other));
-    put_slice(&b, (slice){s.seq, s.start + i, s.len - i}, new_loan(parent, other));
+    put_slice(&a, &(slice){s.seq, s.start, i}, new_loan(parent, other));
+    put_slice(&b, &(slice){s.seq, s.start + i, s.len - i}, new_loan(parent, other));
     pair(dst, &a, &b);
     rt_drop(whole);
 }
@@ -984,7 +986,7 @@ void prelude_recombine_slices(rt_cell *dst, rt_cell *first, rt_cell *second) {
             right = left->parents[1];
             left = left->parents[0];
         }
-        put_slice(&value, (slice){a.seq, a.start, a.len + b.len}, new_loan(left, right));
+        put_slice(&value, &(slice){a.seq, a.start, a.len + b.len}, new_loan(left, right));
         rt_drop(first);
         rt_drop(second);
     } else {

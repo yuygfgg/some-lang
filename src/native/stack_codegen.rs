@@ -1,7 +1,7 @@
 //! Darwin stack gates use the frame report from the same llc invocation that
 //! writes the object. References to code (including pointers in C vtables)
 //! name a gate. Only its assembly veneer can name the implementation.
-use super::{run_tool, BuildOptions};
+use super::{run_tool, target::runtime_file, BuildOptions, DarwinTarget};
 use llvm_sys::{
     bit_writer::LLVMWriteBitcodeToFile, core::*, prelude::*, LLVMLinkage, LLVMVisibility,
 };
@@ -180,6 +180,7 @@ unsafe fn machine_imports(
 
 pub(super) unsafe fn write(
     module: LLVMModuleRef,
+    target: DarwinTarget,
     options: BuildOptions,
     output: &Path,
 ) -> Result<Vec<PathBuf>, String> {
@@ -213,12 +214,6 @@ pub(super) unsafe fn write(
     machine_imports(module, output, &mut gates)?;
     let mut asm = String::from(".text\n.p2align 2\n");
     for gate in gates {
-        writeln!(
-            asm,
-            ".private_extern {0}\n{0}:\n adrp x16, {1}@GOTPAGE\n ldr x16, [x16, {1}@GOTPAGEOFF]",
-            gate.symbol, gate.target
-        )
-        .unwrap();
         let frame = if let Some(name) = gate.definition.as_ref() {
             Some(
                 frames
@@ -228,24 +223,45 @@ pub(super) unsafe fn write(
         } else {
             None
         };
-        if let Some((size, kind)) = frame.filter(|_| !gate.worker) {
-            if kind != "static" {
+        let size = match frame.filter(|_| !gate.worker) {
+            Some((size, "static")) => size as u64,
+            Some((_, kind)) => {
                 return Err(format!(
                     "unsupported {kind} task stack frame in '{}'",
                     gate.definition.unwrap()
-                ));
+                ))
             }
-            writeln!(asm, " movz x17, #{}", size & 65535).unwrap();
-            for shift in [16, 32, 48] {
-                let part = (size >> shift) & 65535;
-                if part != 0 {
-                    writeln!(asm, " movk x17, #{part}, lsl #{shift}").unwrap();
+            None => u64::MAX,
+        };
+        writeln!(asm, ".private_extern {0}\n{0}:", gate.symbol).unwrap();
+        match target {
+            DarwinTarget::X86_64 => writeln!(
+                asm,
+                " movq {}@GOTPCREL(%rip), %r11\n movabsq ${size}, %r10\n jmp _sl_stack_gate",
+                gate.target
+            )
+            .unwrap(),
+            DarwinTarget::Arm64 => {
+                writeln!(
+                    asm,
+                    " adrp x16, {0}@GOTPAGE\n ldr x16, [x16, {0}@GOTPAGEOFF]",
+                    gate.target
+                )
+                .unwrap();
+                if size == u64::MAX {
+                    asm.push_str(" mov x17, #-1\n");
+                } else {
+                    writeln!(asm, " movz x17, #{}", size & 65535).unwrap();
+                    for shift in [16, 32, 48] {
+                        let part = (size >> shift) & 65535;
+                        if part != 0 {
+                            writeln!(asm, " movk x17, #{part}, lsl #{shift}").unwrap();
+                        }
+                    }
                 }
+                asm.push_str(" b _sl_stack_gate\n");
             }
-        } else {
-            asm.push_str(" mov x17, #-1\n");
         }
-        asm.push_str(" b _sl_stack_gate\n");
     }
     if let Some(extra) = frames.keys().next() {
         return Err(format!(
@@ -257,7 +273,7 @@ pub(super) unsafe fn write(
     fs::write(&source, asm).map_err(|e| e.to_string())?;
     run_tool(
         Command::new(env!("SOME_LANG_BITCODE_CLANG"))
-            .args(["-target", env!("SOME_LANG_HOST_TARGET"), "-c"])
+            .args(["-target", target.triple(), "-c"])
             .arg(source)
             .arg("-o")
             .arg(&gates_object),
@@ -265,11 +281,11 @@ pub(super) unsafe fn write(
     )?;
     let mut objects = vec![gates_object];
     for (name, bytes) in [
-        ("scheduler.o", include_bytes!(concat!(env!("OUT_DIR"), "/scheduler.o")).as_slice()),
-        ("io.o", include_bytes!(concat!(env!("OUT_DIR"), "/io.o")).as_slice()),
-        ("io_darwin.o", include_bytes!(concat!(env!("OUT_DIR"), "/io_darwin.o")).as_slice()),
-        ("stacklet.o", include_bytes!(concat!(env!("OUT_DIR"), "/stacklet.o")).as_slice()),
-        ("stack_darwin_arm64.o", include_bytes!(concat!(env!("OUT_DIR"), "/stack_darwin_arm64.o")).as_slice()),
+        ("scheduler.o", runtime_file!(target, "scheduler.o")),
+        ("io.o", runtime_file!(target, "io.o")),
+        ("io_darwin.o", runtime_file!(target, "io_darwin.o")),
+        ("stacklet.o", runtime_file!(target, "stacklet.o")),
+        ("stack_entry.o", runtime_file!(target, "stack_entry.o")),
     ] {
         let object = output.with_file_name(name);
         fs::write(&object, bytes).map_err(|e| e.to_string())?;

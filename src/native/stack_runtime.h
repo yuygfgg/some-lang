@@ -1,24 +1,39 @@
 #ifndef SOME_LANG_STACK_RUNTIME_H
 #define SOME_LANG_STACK_RUNTIME_H
 
-/* Shared by C and preprocessed assembly for aarch64-apple-darwin. */
-#if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || !defined(__arm64__) \
-    || defined(__arm64e__) || !defined(__MACH__)
-#error "The stacklet ABI requires macOS arm64 Mach-O (excluding arm64e)."
+/* Shared by C and preprocessed assembly. */
+#if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || !defined(__MACH__)
+#error "The stacklet ABI requires macOS Mach-O."
+#endif
+
+#define SL_CONTEXT_SP 0
+#if defined(__arm64__) && !defined(__arm64e__)
+#define SL_CONTEXT_BYTES 168
+#elif defined(__x86_64__)
+#define SL_CONTEXT_RBX 8
+#define SL_CONTEXT_RBP 16
+#define SL_CONTEXT_R12 24
+#define SL_CONTEXT_R13 32
+#define SL_CONTEXT_R14 40
+#define SL_CONTEXT_R15 48
+#define SL_CONTEXT_RIP 56
+#define SL_CONTEXT_MXCSR 64
+#define SL_CONTEXT_X87CW 68
+#define SL_CONTEXT_BYTES 72
+#else
+#error "The stacklet ABI requires macOS arm64 or x86-64."
 #endif
 
 /* These offsets are checked against the C layouts in stacklet.c. */
-#define SL_CONTEXT_SP 0
-#define SL_CONTEXT_BYTES 168
-#define SL_WORKER_RUNNING 168
-#define SL_TASK_CURRENT 168
-#define SL_TASK_OWNER 176
-#define SL_TASK_ENTRY 184
-#define SL_TASK_OUT 192
-#define SL_TASK_ENV 200
-#define SL_TASK_ARGS 208
-#define SL_TASK_WORKER_CALLS 216
-#define SL_TASK_FINISHED 224
+#define SL_WORKER_RUNNING SL_CONTEXT_BYTES
+#define SL_TASK_CURRENT SL_CONTEXT_BYTES
+#define SL_TASK_OWNER (SL_CONTEXT_BYTES + 8)
+#define SL_TASK_ENTRY (SL_CONTEXT_BYTES + 16)
+#define SL_TASK_OUT (SL_CONTEXT_BYTES + 24)
+#define SL_TASK_ENV (SL_CONTEXT_BYTES + 32)
+#define SL_TASK_ARGS (SL_CONTEXT_BYTES + 40)
+#define SL_TASK_WORKER_CALLS (SL_CONTEXT_BYTES + 48)
+#define SL_TASK_FINISHED (SL_CONTEXT_BYTES + 56)
 #define SL_SEGMENT_CAPACITY 8
 #define SL_SEGMENT_DATA 32
 #define SL_THREAD_BUCKET_MASK 63
@@ -35,8 +50,14 @@
 
 typedef struct {
     void *sp;
+#if defined(__x86_64__)
+    uintptr_t rbx, rbp, r12, r13, r14, r15, rip;
+    uint32_t mxcsr;
+    uint16_t x87cw;
+#else
     uintptr_t x[12]; /* x19 through x30 */
     uint64_t d[8];  /* low halves of v8 through v15 */
+#endif
 } sl_context;
 
 typedef struct sl_stacklet sl_stacklet;

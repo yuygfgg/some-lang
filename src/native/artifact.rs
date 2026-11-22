@@ -14,7 +14,7 @@ use llvm_sys::target_machine::*;
 use llvm_sys::transforms::pass_builder::*;
 use llvm_sys::LLVMLinkage;
 
-use super::{debug::DebugInfo, emit, BuildOptions};
+use super::{debug::DebugInfo, emit, target::runtime_file, BuildOptions, DarwinTarget};
 use crate::driver::CheckedProgram;
 
 struct Module {
@@ -45,18 +45,16 @@ unsafe fn message(raw: *mut std::ffi::c_char) -> String {
 }
 
 impl Module {
-    unsafe fn link_runtime(&self, adapters: Option<&[u8]>) -> Result<(), String> {
+    unsafe fn link_runtime(
+        &self,
+        target: DarwinTarget,
+        adapters: Option<&[u8]>,
+    ) -> Result<(), String> {
         let runtime: &[(&CStr, &[u8])] = &[
-            (c"rt", include_bytes!(concat!(env!("OUT_DIR"), "/rt.bc"))),
-            (c"io_wait", include_bytes!(concat!(env!("OUT_DIR"), "/io_wait.bc"))),
-            (
-                c"calls",
-                include_bytes!(concat!(env!("OUT_DIR"), "/calls.bc")),
-            ),
-            (
-                c"numeric",
-                include_bytes!(concat!(env!("OUT_DIR"), "/numeric.bc")),
-            ),
+            (c"rt", runtime_file!(target, "rt.bc")),
+            (c"io_wait", runtime_file!(target, "io_wait.bc")),
+            (c"calls", runtime_file!(target, "calls.bc")),
+            (c"numeric", runtime_file!(target, "numeric.bc")),
         ];
         let modules = runtime
             .iter()
@@ -108,24 +106,33 @@ impl Module {
         Ok(())
     }
 
-    unsafe fn new(optimized: bool, adapters: Option<&[u8]>) -> Result<Self, String> {
-        static INITIALIZED: OnceLock<bool> = OnceLock::new();
-        if !*INITIALIZED.get_or_init(|| {
-            LLVM_InitializeNativeTarget() == 0 && LLVM_InitializeNativeAsmPrinter() == 0
-        }) {
-            return Err("LLVM cannot initialize the host target".into());
-        }
+    unsafe fn new(
+        target: DarwinTarget,
+        optimized: bool,
+        adapters: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        static INITIALIZED: OnceLock<()> = OnceLock::new();
+        INITIALIZED.get_or_init(|| {
+            LLVMInitializeAArch64TargetInfo();
+            LLVMInitializeAArch64Target();
+            LLVMInitializeAArch64TargetMC();
+            LLVMInitializeAArch64AsmPrinter();
+            LLVMInitializeX86TargetInfo();
+            LLVMInitializeX86Target();
+            LLVMInitializeX86TargetMC();
+            LLVMInitializeX86AsmPrinter();
+        });
         let context = LLVMContextCreate();
         let mut result = Self {
             context,
             module: LLVMModuleCreateWithNameInContext(c"some-lang".as_ptr(), context),
             target: null_mut(),
         };
-        result.link_runtime(adapters)?;
+        result.link_runtime(target, adapters)?;
         let triple = LLVMGetTarget(result.module);
-        let mut target = null_mut();
+        let mut backend = null_mut();
         let mut err = null_mut();
-        if LLVMGetTargetFromTriple(triple, &mut target, &mut err) != 0 {
+        if LLVMGetTargetFromTriple(triple, &mut backend, &mut err) != 0 {
             return Err(message(err));
         }
         let level = if optimized {
@@ -134,7 +141,7 @@ impl Module {
             LLVMCodeGenOptLevel::LLVMCodeGenLevelNone
         };
         result.target = LLVMCreateTargetMachine(
-            target,
+            backend,
             triple,
             c"generic".as_ptr(),
             c"".as_ptr(),
@@ -143,7 +150,10 @@ impl Module {
             LLVMCodeModel::LLVMCodeModelDefault,
         );
         if result.target.is_null() {
-            return Err("LLVM cannot create a host target machine".into());
+            return Err(format!(
+                "LLVM cannot create a target machine for {}",
+                target.triple()
+            ));
         }
         Ok(result)
     }
@@ -165,6 +175,7 @@ impl Module {
 
 pub(super) fn write(
     checked: &CheckedProgram,
+    target: DarwinTarget,
     options: BuildOptions,
     output: &Path,
     adapters: Option<&[u8]>,
@@ -172,7 +183,7 @@ pub(super) fn write(
     let filename =
         CString::new(output.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     unsafe {
-        let m = Module::new(options.optimize, adapters)?;
+        let m = Module::new(target, options.optimize, adapters)?;
         let mut debug = DebugInfo::new(m.module, checked, options.debug, options.optimize);
         emit::emit(checked, m.module, &mut debug)?;
         drop(debug);
@@ -185,9 +196,9 @@ pub(super) fn write(
         m.verify()?;
         if !options.emit_llvm && !LLVMGetNamedFunction(m.module, c"sl_run_root".as_ptr()).is_null()
         {
-            super::stack_abi::prepare(m.module)?;
+            super::stack_abi::prepare(m.module, target)?;
             m.verify()?;
-            return super::stack_codegen::write(m.module, options, output);
+            return super::stack_codegen::write(m.module, target, options, output);
         }
         let mut err = null_mut();
         let failed = if options.emit_llvm {

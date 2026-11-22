@@ -1,6 +1,7 @@
 //! Make stack switches preserve the Darwin argument ABI after LLVM optimization.
 //! Wide host calls rebuild their outgoing argument area on the worker stack.
 
+use super::DarwinTarget;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
 use llvm_sys::target::{LLVMABIAlignmentOfType, LLVMGetModuleDataLayout};
@@ -15,7 +16,7 @@ unsafe fn name(value: LLVMValueRef) -> String {
 }
 
 pub(super) fn host_only(symbol: &str) -> bool {
-    symbol.starts_with("sl_scalar_") || symbol.starts_with("sl_host_")
+    symbol == "main" || symbol.starts_with("sl_scalar_") || symbol.starts_with("sl_host_")
 }
 
 unsafe fn attribute(call: LLVMValueRef, index: u32, key: &CStr) -> bool {
@@ -23,10 +24,46 @@ unsafe fn attribute(call: LLVMValueRef, index: u32, key: &CStr) -> bool {
     !LLVMGetCallSiteEnumAttribute(call, index, id).is_null()
 }
 
+// Number of general-purpose and floating-point argument registers.
+unsafe fn scalar_registers(ty: LLVMTypeRef) -> Option<(u32, u32)> {
+    match LLVMGetTypeKind(ty) {
+        LLVMTypeKind::LLVMPointerTypeKind => Some((1, 0)),
+        LLVMTypeKind::LLVMIntegerTypeKind if LLVMGetIntTypeWidth(ty) <= 64 => Some((1, 0)),
+        LLVMTypeKind::LLVMIntegerTypeKind if LLVMGetIntTypeWidth(ty) == 128 => Some((2, 0)),
+        LLVMTypeKind::LLVMHalfTypeKind
+        | LLVMTypeKind::LLVMFloatTypeKind
+        | LLVMTypeKind::LLVMDoubleTypeKind => Some((0, 1)),
+        _ => None,
+    }
+}
+
+// The x86 gate restores rax, rdx, xmm0 and xmm1 after shrinking. Larger
+// LLVM results can also introduce an implicit sret argument in rdi.
+unsafe fn x86_register_result(ty: LLVMTypeRef) -> bool {
+    match LLVMGetTypeKind(ty) {
+        LLVMTypeKind::LLVMVoidTypeKind => true,
+        LLVMTypeKind::LLVMStructTypeKind => {
+            let fields = LLVMCountStructElementTypes(ty);
+            LLVMIsPackedStruct(ty) == 0
+                && fields <= 2
+                && (0..fields).all(|i| {
+                    matches!(
+                        scalar_registers(LLVMStructGetTypeAtIndex(ty, i)),
+                        Some((1, 0) | (0, 1))
+                    )
+                })
+        }
+        _ => scalar_registers(ty).is_some(),
+    }
+}
+
 /// Account for the two independent register banks. Aggregate arguments and
 /// unusual integer widths go through a record or produce a diagnostic.
-unsafe fn register_call(call: LLVMValueRef) -> bool {
-    if LLVMIsFunctionVarArg(LLVMGetCalledFunctionType(call)) != 0 {
+unsafe fn register_call(arch: DarwinTarget, call: LLVMValueRef) -> bool {
+    let signature = LLVMGetCalledFunctionType(call);
+    if LLVMIsFunctionVarArg(signature) != 0
+        || (arch == DarwinTarget::X86_64 && !x86_register_result(LLVMGetReturnType(signature)))
+    {
         return false;
     }
     let (mut integer, mut vector) = (0, 0);
@@ -46,22 +83,20 @@ unsafe fn register_call(call: LLVMValueRef) -> bool {
         {
             return false;
         }
-        if attribute(call, i + 1, c"sret") {
+        if arch == DarwinTarget::Arm64 && attribute(call, i + 1, c"sret") {
             continue; // x8
         }
-        let ty = LLVMTypeOf(LLVMGetOperand(call, i));
-        match LLVMGetTypeKind(ty) {
-            LLVMTypeKind::LLVMPointerTypeKind => integer += 1,
-            LLVMTypeKind::LLVMIntegerTypeKind if LLVMGetIntTypeWidth(ty) <= 64 => integer += 1,
-            // Apple permits a 16-byte integer in an odd/even register pair.
-            LLVMTypeKind::LLVMIntegerTypeKind if LLVMGetIntTypeWidth(ty) == 128 => integer += 2,
-            LLVMTypeKind::LLVMHalfTypeKind
-            | LLVMTypeKind::LLVMFloatTypeKind
-            | LLVMTypeKind::LLVMDoubleTypeKind => vector += 1,
-            _ => return false,
-        }
+        let Some((gp, fp)) = scalar_registers(LLVMTypeOf(LLVMGetOperand(call, i))) else {
+            return false;
+        };
+        integer += gp;
+        vector += fp;
     }
-    integer <= 8 && vector <= 8
+    let gp_limit = match arch {
+        DarwinTarget::Arm64 => 8,
+        DarwinTarget::X86_64 => 6,
+    };
+    integer <= gp_limit && vector <= 8
 }
 
 unsafe fn record_call(
@@ -152,7 +187,7 @@ unsafe fn record_call(
     Ok(())
 }
 
-pub(super) unsafe fn prepare(module: LLVMModuleRef) -> Result<(), String> {
+pub(super) unsafe fn prepare(module: LLVMModuleRef, arch: DarwinTarget) -> Result<(), String> {
     let mut calls = Vec::new();
     let layout = LLVMGetModuleDataLayout(module);
     let mut function = LLVMGetFirstFunction(module);
@@ -233,7 +268,7 @@ pub(super) unsafe fn prepare(module: LLVMModuleRef) -> Result<(), String> {
         // A tail call can forward the original caller's stack argument area.
         // Keep task-stack transfers at ordinary call boundaries.
         LLVMSetTailCallKind(call, LLVMTailCallKind::LLVMTailCallKindNoTail);
-        if host_only(&name(caller)) || register_call(call) {
+        if host_only(&name(caller)) || register_call(arch, call) {
             continue;
         }
         if direct && (LLVMIsDeclaration(target) != 0 || host_only(&name(target))) {
@@ -257,4 +292,44 @@ pub(super) unsafe fn prepare(module: LLVMModuleRef) -> Result<(), String> {
         .try_for_each(|(id, call)| record_call(module, builder, call, id));
     LLVMDisposeBuilder(builder);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llvm_sys::ir_reader::LLVMParseIRInContext2;
+
+    #[test]
+    fn x86_gate_accounts_for_explicit_and_implicit_return_pointers() {
+        let ir = c"
+            declare {i64, ptr} @small(i64, i64, i64, i64, i64, i64)
+            declare [8 x i64] @large(i64, i64, i64, i64, i64, i64)
+            declare void @large_out(ptr sret([8 x i64]), i64, i64, i64, i64, i64, i64)
+            define void @caller(ptr %out) {
+                call {i64, ptr} @small(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+                call [8 x i64] @large(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+                call void @large_out(ptr sret([8 x i64]) %out, i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+                ret void
+            }";
+        unsafe {
+            let ctx = LLVMContextCreate();
+            let buf = LLVMCreateMemoryBufferWithMemoryRange(
+                ir.as_ptr(),
+                ir.to_bytes().len(),
+                c"abi".as_ptr(),
+                1,
+            );
+            let mut module = null_mut();
+            assert_eq!(LLVMParseIRInContext2(ctx, buf, &mut module, null_mut()), 0);
+            LLVMDisposeMemoryBuffer(buf);
+            let caller = LLVMGetNamedFunction(module, c"caller".as_ptr());
+            let mut call = LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(caller));
+            for fits in [true, false, false] {
+                assert_eq!(register_call(DarwinTarget::X86_64, call), fits);
+                call = LLVMGetNextInstruction(call);
+            }
+            LLVMDisposeModule(module);
+            LLVMContextDispose(ctx);
+        }
+    }
 }

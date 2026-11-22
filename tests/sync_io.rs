@@ -200,8 +200,10 @@ fn closed_stdout_pipe_returns_epipe_for_write_and_write_all() {
 fn darwin_fixture(inputs: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("fixture");
+    let target = some_lang::native::DarwinTarget::from_env().unwrap();
     let clang = std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into());
     let result = std::process::Command::new(clang)
+        .args(["-target", target.triple()])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["-std=c11", "-pthread", "src/native/io.c"])
         .args(inputs)

@@ -67,7 +67,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 pub const USAGE: &str = concat!(
     "usage: some-lang check <file>\n",
     "       some-lang run [--test-output] <file>\n",
-    "       some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
+    "       some-lang build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump mir|schema|analysis <file>\n",
     "       some-lang --help\n",
     "       prefix a command with --std-root DIR to resolve /path under DIR\n",

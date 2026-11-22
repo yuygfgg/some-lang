@@ -20,8 +20,20 @@ struct sl_stacklet {
 
 #define CHECK_OFFSET(type, field, offset) _Static_assert(offsetof(type, field) == offset, #field)
 CHECK_OFFSET(sl_context, sp, SL_CONTEXT_SP);
+#if defined(__x86_64__)
+CHECK_OFFSET(sl_context, rbx, SL_CONTEXT_RBX);
+CHECK_OFFSET(sl_context, rbp, SL_CONTEXT_RBP);
+CHECK_OFFSET(sl_context, r12, SL_CONTEXT_R12);
+CHECK_OFFSET(sl_context, r13, SL_CONTEXT_R13);
+CHECK_OFFSET(sl_context, r14, SL_CONTEXT_R14);
+CHECK_OFFSET(sl_context, r15, SL_CONTEXT_R15);
+CHECK_OFFSET(sl_context, rip, SL_CONTEXT_RIP);
+CHECK_OFFSET(sl_context, mxcsr, SL_CONTEXT_MXCSR);
+CHECK_OFFSET(sl_context, x87cw, SL_CONTEXT_X87CW);
+#else
 CHECK_OFFSET(sl_context, x, 8);
 CHECK_OFFSET(sl_context, d, 104);
+#endif
 _Static_assert(sizeof(sl_context) == SL_CONTEXT_BYTES, "saved context size");
 CHECK_OFFSET(sl_worker_stack, running, SL_WORKER_RUNNING);
 CHECK_OFFSET(sl_task_stack, current, SL_TASK_CURRENT);
@@ -130,9 +142,13 @@ struct sl_stack_registration {
 };
 
 static uintptr_t thread_token(void) {
+#if defined(__x86_64__)
+    return (uintptr_t)pthread_self();
+#else
     uintptr_t token;
     __asm__("mrs %0, TPIDRRO_EL0" : "=r"(token));
     return token & ~(uintptr_t)7;
+#endif
 }
 
 void sl_stack_worker_enter(sl_worker_stack *worker) {
@@ -189,8 +205,16 @@ void sl_stack_init(sl_task_stack *task, sl_func entry, rt_cell *out, rt_cell *en
     *task = (sl_task_stack){ .current = segment, .entry = entry, .out = out, .env = env, .args = args };
     task->peak_capacity = segment->capacity;
     task->context.sp = segment->data + segment->capacity;
+#if defined(__x86_64__)
+    task->context.r12 = (uintptr_t)task;
+    task->context.rip = (uintptr_t)sl_stack_start;
+    /* Read the creator's floating-point controls at each task creation. */
+    __asm__ volatile("stmxcsr %0" : "=m"(task->context.mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(task->context.x87cw));
+#else
     task->context.x[0] = (uintptr_t)task;
     task->context.x[11] = (uintptr_t)sl_stack_start;
+#endif
 }
 
 void sl_stack_destroy(sl_task_stack *task) {

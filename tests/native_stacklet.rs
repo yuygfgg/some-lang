@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "macos", target_arch = "aarch64", feature = "native"))]
+#![cfg(all(target_os = "macos", feature = "native"))]
 
 #[path = "support/native.rs"]
 #[allow(dead_code)]
@@ -17,6 +17,8 @@ fn compile(command: &mut Command) {
 
 #[test]
 fn live_segments_registers_and_worker_stack_survive_suspend() {
+    let target = some_lang::native::DarwinTarget::from_env().unwrap();
+    let arch = target.arch();
     for level in ["-O0", "-O2"] {
         let tmp = tempfile::tempdir().unwrap();
         let object = tmp.path().join("fixture.o");
@@ -24,6 +26,7 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
         let clang = env!("SOME_LANG_BITCODE_CLANG");
         compile(
             Command::new(clang)
+                .args(["-target", target.triple()])
                 .args([
                     level,
                     "-std=c11",
@@ -31,7 +34,7 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
                     "-fno-stack-protector",
                     "-Isrc/native",
                     "-c",
-                    "tests/support/macos_arm64/native_stacklet.c",
+                    "tests/support/macos/native_stacklet.c",
                     "-o",
                 ])
                 .arg(&object),
@@ -49,6 +52,7 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
         };
         compile(
             Command::new(clang)
+                .args(["-target", target.triple()])
                 .arg(level)
                 .arg(format!("-DWALK_BYTES={}", size("walk_impl")))
                 .arg(format!("-DLARGE_BYTES={}", size("large_impl")))
@@ -57,9 +61,9 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
                 .arg(format!("-DINDIRECT_BYTES={}", size("indirect_impl")))
                 .args([
                     "-Isrc/native",
-                    "tests/support/macos_arm64/native_stacklet.S",
+                    &format!("tests/support/macos_{arch}/native_stacklet.S"),
                     "src/native/stacklet.c",
-                    "src/native/stack_darwin_arm64.S",
+                    &format!("src/native/stack_darwin_{arch}.S"),
                 ])
                 .arg(&object)
                 .arg("-o")

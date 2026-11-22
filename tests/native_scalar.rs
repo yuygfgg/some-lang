@@ -40,6 +40,7 @@ fn unused_pure_calls_leave_no_runtime_work_in_main() {
             emit_llvm: true,
             optimize: true,
             debug: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -100,6 +101,7 @@ fn scalar_abi_passes_floats_booleans_and_recursive_results() {
                 emit_llvm: true,
                 debug: true,
                 optimize,
+                ..Default::default()
             },
         )
         .unwrap();

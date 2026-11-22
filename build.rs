@@ -51,9 +51,12 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
     let target = env::var("TARGET").map_err(|e| e.to_string())?;
-    if target != "aarch64-apple-darwin" {
+    if !matches!(
+        target.as_str(),
+        "aarch64-apple-darwin" | "x86_64-apple-darwin"
+    ) {
         return Err(format!(
-            "native compilation requires macOS arm64 (aarch64-apple-darwin), got {target}. Use --no-default-features for the interpreter."
+            "native compilation requires macOS arm64 or x86-64, got {target}. Use --no-default-features for the interpreter."
         ));
     }
     let config = env::var_os("DEP_LLVM_23_CONFIG_PATH")
@@ -69,6 +72,25 @@ fn main() -> Result<(), String> {
         "cargo:rustc-env=SOME_LANG_LLC={}",
         bin.join("llc").display()
     );
+    for var in ["PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    for (arch, triple) in [
+        ("arm64", "aarch64-apple-darwin"),
+        ("x86_64", "x86_64-apple-darwin"),
+    ] {
+        compile_runtime(
+            &clang,
+            triple,
+            &format!("stack_darwin_{arch}.S"),
+            &out.join(triple),
+        )?;
+    }
+    Ok(())
+}
+
+fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     for file in [
         "stack_runtime.h",
         "scheduler.h",
@@ -78,37 +100,45 @@ fn main() -> Result<(), String> {
         "io.c",
         "stacklet.c",
         "scheduler.c",
-        "stack_darwin_arm64.S",
+        entry,
     ] {
         let path = Path::new("src/native").join(file);
         println!("cargo:rerun-if-changed={}", path.display());
         if file.ends_with(".h") {
             continue;
         }
-        let status = Command::new(&clang)
+        let object = if file == entry {
+            out.join("stack_entry.o")
+        } else {
+            out.join(file).with_extension("o")
+        };
+        let status = Command::new(clang)
             .arg("-target")
-            .arg(&target)
+            .arg(target)
             .args(["-pthread", "-fPIC", "-O2", "-c"])
             .arg(&path)
             .arg("-o")
-            .arg(out.join(file).with_extension("o"))
+            .arg(object)
             .status()
             .map_err(|e| e.to_string())?;
         if !status.success() {
-            return Err(format!("cannot compile {}", path.display()));
+            return Err(format!("cannot compile {} for {target}", path.display()));
         }
     }
-    println!("cargo:rustc-env=SOME_LANG_HOST_TARGET={target}");
-    for var in ["PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
-        println!("cargo:rerun-if-env-changed={var}");
-    }
-    for file in ["rt.h", "calls.h", "rt.c", "calls.c", "numeric.c", "io_wait.c"] {
+    for file in [
+        "rt.h",
+        "calls.h",
+        "rt.c",
+        "calls.c",
+        "numeric.c",
+        "io_wait.c",
+    ] {
         let path = Path::new("src/native").join(file);
         println!("cargo:rerun-if-changed={}", path.display());
         if path.extension() == Some(OsStr::new("c")) {
-            let result = Command::new(&clang)
+            let result = Command::new(clang)
                 .args(["-target"])
-                .arg(&target)
+                .arg(target)
                 .args([
                     "-std=c11",
                     "-pthread",
@@ -126,7 +156,7 @@ fn main() -> Result<(), String> {
                 .map_err(|err| format!("{}: {err}", clang.display()))?;
             if !result.success() {
                 return Err(format!(
-                    "{} could not compile {}",
+                    "{} could not compile {} for {target}",
                     clang.display(),
                     path.display()
                 ));

@@ -1,4 +1,4 @@
-// Darwin arm64. All C in this translation unit runs on a native thread stack.
+// Darwin. All C in this translation unit runs on a native thread stack.
 #include "scheduler.h"
 #include "some_event.h"
 

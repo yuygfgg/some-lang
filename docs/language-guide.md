@@ -28,7 +28,7 @@ compiler. The command-line tool is `target/release/some-lang`. Its commands are
 ```sh
 some-lang check <file>
 some-lang run [--test-output] <file>
-some-lang build <file> [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
+some-lang build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang dump mir|schema|analysis <file>
 ```
 
@@ -81,17 +81,22 @@ mode, `test_emit(bytes)` appends bytes to the interpreter output buffer and
 
 See [native targets and build requirements](implementation-decisions.md#native-targets).
 
-`build` applies the same whole-program checks as `run`. Cargo embeds the
-runtime as LLVM bitcode when it builds the compiler. For each program, LLVM
-links this bitcode with the reachable language functions, removes unused
-runtime code, and emits a host object. Clang links the object with the system
-libraries, including POSIX threads. Put `clang` on `PATH`, or set
-`SOME_LANG_CLANG` to the executable to use for this final link.
+`build` applies the same whole-program checks as `run`. By default, it targets
+the architecture of the compiler executable. Use `aarch64-apple-darwin` for
+Apple silicon or `x86_64-apple-darwin` for Intel Macs. To select a target for
+one build, pass `--target`. To set a default for several builds, set
+`SOME_LANG_TARGET` to either triple. The command-line option takes precedence.
 
 ```sh
-some-lang build hello.lang -O2 -o hello
-./hello
+some-lang build hello.lang --target x86_64-apple-darwin -O2 -o hello-intel
 ```
+
+Run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta installed.
+LLVM links the reachable language functions with the runtime bitcode for the
+selected target, removes unused code, and emits an object file. Clang compiles
+C shims for the same target and links the executable with the system libraries.
+Each library you pass with `-l` must support that architecture. Put `clang`
+on `PATH`, or set `SOME_LANG_CLANG` to the driver for the final link.
 
 The default output is next to the entry file, with the source extension removed
 on Unix. The default optimization level is `-O0`. Use `--emit-llvm` to write
