@@ -8,70 +8,92 @@ const CLI: &str = env!("CARGO_BIN_EXE_some-lang");
 fn success(output: Output) -> Vec<u8> {
     assert!(
         output.status.success(),
-        "{}",
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
 }
 
 #[test]
-fn sqlite_blob_round_trips_through_a_native_binding() {
+fn sqlite_project_inserts_and_reads_notes() {
     let dir = tempfile::tempdir().unwrap();
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sqlite");
     let executable = dir.path().join("sqlite-example");
     success(
         Command::new(CLI)
             .current_dir(&example)
-            .args([
-                "build",
-                "main.lang",
-                "--c-shim",
-                "shim.c",
-                "-lsqlite3",
-                "-O2",
-                "-o",
-            ])
+            .args(["build", "-O2", "-o"])
             .arg(&executable)
             .output()
             .unwrap(),
     );
     assert_eq!(
         success(Command::new(executable).output().unwrap()),
-        b"3 [A\0B]\n"
+        b"1 first note\n2 second note\n"
     );
 }
 
 #[test]
-fn sqlite_error_empty_and_capacity_paths() {
+fn sqlite_package_supports_persistence_values_scopes_and_transactions() {
     let dir = tempfile::tempdir().unwrap();
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sqlite");
-    std::fs::copy(example.join("sqlite.lang"), dir.path().join("sqlite.lang")).unwrap();
-    std::fs::write(
-        dir.path().join("main.lang"),
-        r#"
-        import ./sqlite as sqlite;
-        fn main() -> void {
-            let @dst: [u8; 1] = [33];
-            print_i64(sqlite::query_blob("broken SQL", "", &mut dst[..]) as i64);
-            print_i64(sqlite::query_blob("SELECT ?1", "abc", &mut dst[..]) as i64);
-            print_i64(sqlite::query_blob("SELECT ?1", "", &mut dst[..]) as i64);
-            print(&dst[..]);
-        }
-    "#,
-    )
-    .unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let executable = dir.path().join("sqlite-tests");
     success(
         Command::new(CLI)
             .current_dir(dir.path())
-            .args(["build", "main.lang", "--c-shim"])
-            .arg(example.join("shim.c"))
-            .args(["-l", "sqlite3"])
+            .arg("build")
+            .arg(root.join("tests/fixtures/sqlite.lang"))
+            .arg("--package-root")
+            .arg(root.join("examples/sqlite/binding"))
+            .arg("-o")
+            .arg(&executable)
             .output()
             .unwrap(),
     );
     assert_eq!(
-        success(Command::new(dir.path().join("main")).output().unwrap()),
-        b"-1-10!"
+        success(
+            Command::new(executable)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+        ),
+        b"ok\n"
+    );
+    let file = std::fs::read(dir.path().join("notes.db")).unwrap();
+    assert!(file.starts_with(b"SQLite format 3\0"));
+}
+
+#[test]
+fn live_statement_keeps_its_connection_borrowed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.lang"),
+        r#"
+        import /sqlite as db;
+        fn invalid() -> Result<void, db::SqliteError> {
+            let conn = db::open_memory()?;
+            let stmt = db::prepare(&conn, "SELECT 1")?;
+            db::close(move conn)?;
+            db::step(&stmt)?;
+            Result::Ok(())
+        }
+        fn main() -> void { invalid(); }
+        "#,
+    )
+    .unwrap();
+    let result = Command::new(CLI)
+        .current_dir(dir.path())
+        .args(["check", "main.lang", "--package-root"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sqlite/binding"))
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("conflicting borrow") && error.contains("move conn"),
+        "{error}"
     );
 }
 

@@ -1,0 +1,278 @@
+import raw as c;
+
+export enum OpenMode { ReadWriteCreate, ReadOnly, ReadWrite }
+export enum Step { Row, Done }
+export enum ColumnType { ColumnInteger, ColumnFloat, ColumnText, ColumnBlob, ColumnNull }
+export enum Value { Null, Integer(i64), Float(f64), Text(Array<u8>), Blob(Array<u8>) }
+export struct SqliteError { code: i32; }
+
+export struct Connection { private handle: Option<c::Db>; }
+export struct Statement {
+    private handle: Option<c::Stmt>;
+    private owner: &Connection;
+}
+
+fn db_handle(db: &Connection) -> c::Db {
+    match ((*db).handle) { Option::Some(raw) => raw, Option::None => abort(), }
+}
+fn stmt_handle(stmt: &Statement) -> c::Stmt {
+    match ((*stmt).handle) { Option::Some(raw) => raw, Option::None => abort(), }
+}
+
+fn status(code: i32) -> Result<void, SqliteError> {
+    if (code != 0) { return Result::Err(SqliteError { code: code }); }
+    Result::Ok(())
+}
+
+fn count(n: i64) -> Result<usize, SqliteError> {
+    if (n < 0) { return Result::Err(SqliteError { code: (-n) as i32 }); }
+    Result::Ok(n as usize)
+}
+
+export fn open_with_mode(path: &[u8], mode: OpenMode) -> Result<Connection, SqliteError> {
+    let flags: i32 = match (mode) {
+        OpenMode::ReadWriteCreate => 0,
+        OpenMode::ReadOnly => 1,
+        OpenMode::ReadWrite => 2,
+    };
+    let @code: [u8; 1] = [0];
+    let raw = unsafe { c::dbshim_open(path, flags, &mut code[..]) };
+    status(code[0] as i32)?;
+    Result::Ok(Connection { handle: Option::Some(raw) })
+}
+
+export fn open(path: &[u8]) -> Result<Connection, SqliteError> {
+    open_with_mode(path, OpenMode::ReadWriteCreate)
+}
+export fn open_memory() -> Result<Connection, SqliteError> { open(":memory:") }
+
+fn close_connection(db: &mut Connection) -> i32 {
+    match ((*db).handle) {
+        Option::None => 0,
+        Option::Some(raw) => {
+            (*db).handle = Option::None;
+            unsafe { c::dbshim_close(raw) }
+        },
+    }
+}
+drop(db: &mut Connection) { close_connection(db); }
+export fn close(@db: Connection) -> Result<void, SqliteError> { status(close_connection(&mut db)) }
+
+export fn exec(db: &Connection, sql: &[u8]) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_exec(db_handle(db), sql) })
+}
+export fn busy_timeout(db: &Connection, milliseconds: i64) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_busy_timeout(db_handle(db), milliseconds) })
+}
+export fn interrupt(db: &Connection) -> void { unsafe { c::dbshim_interrupt(db_handle(db)); } }
+export fn last_insert_rowid(db: &Connection) -> Result<i64, SqliteError> {
+    Result::Ok(unsafe { c::dbshim_last_insert_rowid(db_handle(db)) })
+}
+export fn changes(db: &Connection) -> Result<i64, SqliteError> {
+    Result::Ok(unsafe { c::dbshim_changes(db_handle(db)) })
+}
+export fn total_changes(db: &Connection) -> Result<i64, SqliteError> {
+    Result::Ok(unsafe { c::dbshim_total_changes(db_handle(db)) })
+}
+
+export fn prepare(db: &Connection, sql: &[u8]) -> Result<Statement, SqliteError> {
+    let @code: [u8; 1] = [0];
+    let raw = unsafe { c::dbshim_prepare(db_handle(db), sql, &mut code[..]) };
+    status(code[0] as i32)?;
+    Result::Ok(Statement { handle: Option::Some(raw), owner: db })
+}
+fn finalize_statement(stmt: &mut Statement) -> i32 {
+    match ((*stmt).handle) {
+        Option::None => 0,
+        Option::Some(raw) => {
+            (*stmt).handle = Option::None;
+            unsafe { c::dbshim_finalize(raw) }
+        },
+    }
+}
+drop(stmt: &mut Statement) { finalize_statement(stmt); }
+export fn finalize(@stmt: Statement) -> Result<void, SqliteError> { status(finalize_statement(&mut stmt)) }
+export fn reset(s: &Statement) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_reset(stmt_handle(s)) })
+}
+export fn clear_bindings(s: &Statement) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_clear_bindings(stmt_handle(s)) })
+}
+export fn step(s: &Statement) -> Result<Step, SqliteError> {
+    let code = unsafe { c::dbshim_step(stmt_handle(s)) };
+    match (code) {
+        100 => Result::Ok(Step::Row),
+        101 => Result::Ok(Step::Done),
+        _ => Result::Err(SqliteError { code: code }),
+    }
+}
+
+export fn bind_parameter_count(s: &Statement) -> Result<usize, SqliteError> {
+    Result::Ok(unsafe { c::dbshim_parameter_count(stmt_handle(s)) })
+}
+export fn bind_parameter_index(s: &Statement, name: &[u8]) -> Result<usize, SqliteError> {
+    count(unsafe { c::dbshim_parameter_index(stmt_handle(s), name) })
+}
+export fn bind_null(s: &Statement, i: usize) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_bind_null(stmt_handle(s), i) })
+}
+export fn bind_i64(s: &Statement, i: usize, v: i64) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_bind_i64(stmt_handle(s), i, v) })
+}
+export fn bind_f64(s: &Statement, i: usize, v: f64) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_bind_f64(stmt_handle(s), i, v) })
+}
+export fn bind_text(s: &Statement, i: usize, v: &[u8]) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_bind_text(stmt_handle(s), i, v) })
+}
+export fn bind_blob(s: &Statement, i: usize, v: &[u8]) -> Result<void, SqliteError> {
+    status(unsafe { c::dbshim_bind_blob(stmt_handle(s), i, v) })
+}
+
+export fn result_column_count(s: &Statement) -> Result<usize, SqliteError> = .column_count {
+    Result::Ok(unsafe { c::dbshim_column_count(stmt_handle(s)) })
+}
+fn row(s: &Statement, i: usize) -> Result<c::Stmt, SqliteError> {
+    let raw = stmt_handle(s);
+    status(unsafe { c::dbshim_check_column(raw, i, true) })?;
+    Result::Ok(raw)
+}
+export fn column_i64(s: &Statement, i: usize) -> Result<i64, SqliteError> {
+    let raw = row(s, i)?;
+    Result::Ok(unsafe { c::dbshim_column_i64(raw, i) })
+}
+export fn column_f64(s: &Statement, i: usize) -> Result<f64, SqliteError> {
+    let raw = row(s, i)?;
+    Result::Ok(unsafe { c::dbshim_column_f64(raw, i) })
+}
+export fn column_type(s: &Statement, i: usize) -> Result<ColumnType, SqliteError> {
+    let raw = row(s, i)?;
+    match (unsafe { c::dbshim_column_type(raw, i) }) {
+        1 => Result::Ok(ColumnType::ColumnInteger),
+        2 => Result::Ok(ColumnType::ColumnFloat),
+        3 => Result::Ok(ColumnType::ColumnText),
+        4 => Result::Ok(ColumnType::ColumnBlob),
+        _ => Result::Ok(ColumnType::ColumnNull),
+    }
+}
+export fn column_is_null(s: &Statement, i: usize) -> Result<bool, SqliteError> {
+    let kind = column_type(s, i)?;
+    Result::Ok(match (kind) { ColumnType::ColumnNull => true, _ => false, })
+}
+
+fn zero_bytes(size: usize) -> Array<u8> {
+    let @out = array::<u8>();
+    for (i in 0..size) { push(&mut out, 0); }
+    move out
+}
+
+// The kind identifies a name (0), text (1), or blob (2) in the native bytes_kind enum.
+fn read_bytes(s: &Statement, i: usize, kind: i32, dst: &mut [u8]) -> Result<usize, SqliteError> {
+    count(unsafe { c::dbshim_column_bytes(stmt_handle(s), i, kind, dst) })
+}
+fn byte_length(s: &Statement, i: usize, kind: i32) -> Result<usize, SqliteError> {
+    let @empty: [u8; 0] = [];
+    read_bytes(s, i, kind, &mut empty[..])
+}
+fn copy_to(s: &Statement, i: usize, kind: i32, dst: &mut [u8]) -> Result<usize, SqliteError> {
+    let cap = len(&*dst);
+    let size = read_bytes(s, i, kind, &mut *dst)?;
+    Result::Ok(if (size < cap) { size } else { cap })
+}
+fn owned(s: &Statement, i: usize, kind: i32) -> Result<Array<u8>, SqliteError> {
+    let size = byte_length(s, i, kind)?;
+    let @bytes = zero_bytes(size);
+    read_bytes(s, i, kind, &mut bytes[..])?;
+    Result::Ok(move bytes)
+}
+
+export fn column_name_len(s: &Statement, i: usize) -> Result<usize, SqliteError> {
+    byte_length(s, i, 0)
+}
+export fn column_name_copy_to(s: &Statement, i: usize, dst: &mut [u8]) -> Result<usize, SqliteError> {
+    copy_to(s, i, 0, dst)
+}
+export fn column_name(s: &Statement, i: usize) -> Result<Array<u8>, SqliteError> {
+    owned(s, i, 0)
+}
+export fn column_text_len(s: &Statement, i: usize) -> Result<usize, SqliteError> {
+    byte_length(s, i, 1)
+}
+export fn column_text_copy_to(s: &Statement, i: usize, dst: &mut [u8]) -> Result<usize, SqliteError> {
+    copy_to(s, i, 1, dst)
+}
+export fn column_text(s: &Statement, i: usize) -> Result<Array<u8>, SqliteError> {
+    owned(s, i, 1)
+}
+export fn column_blob_len(s: &Statement, i: usize) -> Result<usize, SqliteError> {
+    byte_length(s, i, 2)
+}
+export fn column_blob_copy_to(s: &Statement, i: usize, dst: &mut [u8]) -> Result<usize, SqliteError> {
+    copy_to(s, i, 2, dst)
+}
+export fn column_blob(s: &Statement, i: usize) -> Result<Array<u8>, SqliteError> {
+    owned(s, i, 2)
+}
+
+export fn column_value(s: &Statement, i: usize) -> Result<Value, SqliteError> {
+    let kind = column_type(s, i)?;
+    let value = match (kind) {
+        ColumnType::ColumnNull => Value::Null,
+        ColumnType::ColumnInteger => Value::Integer(column_i64(s, i)?),
+        ColumnType::ColumnFloat => Value::Float(column_f64(s, i)?),
+        ColumnType::ColumnText => Value::Text(column_text(s, i)?),
+        ColumnType::ColumnBlob => Value::Blob(column_blob(s, i)?),
+    };
+    Result::Ok(move value)
+}
+
+export fn bind_value(s: &Statement, i: usize, value: Value) -> Result<void, SqliteError> {
+    match (move value) {
+        Value::Null => bind_null(s, i),
+        Value::Integer(n) => bind_i64(s, i, n),
+        Value::Float(n) => bind_f64(s, i, n),
+        Value::Text(bytes) => bind_text(s, i, &bytes[..]),
+        Value::Blob(bytes) => bind_blob(s, i, &bytes[..]),
+    }
+}
+
+export interface<T> fn sqlite_bind(v: T, s: &Statement, i: usize) -> Result<void, SqliteError>;
+
+export fn bind<T: sqlite_bind>(s: &Statement, i: usize, v: T) -> Result<void, SqliteError> {
+    sqlite_bind(move v, s, i)
+}
+
+impl sqlite_bind(v: i64, s: &Statement, i: usize) -> Result<void, SqliteError> { bind_i64(s, i, v) }
+impl sqlite_bind(v: f64, s: &Statement, i: usize) -> Result<void, SqliteError> { bind_f64(s, i, v) }
+impl sqlite_bind(v: &[u8], s: &Statement, i: usize) -> Result<void, SqliteError> { bind_text(s, i, v) }
+impl sqlite_bind(v: Array<u8>, s: &Statement, i: usize) -> Result<void, SqliteError> { bind_blob(s, i, &v[..]) }
+impl sqlite_bind(v: Value, s: &Statement, i: usize) -> Result<void, SqliteError> { bind_value(s, i, move v) }
+
+export fn version() -> Array<u8> {
+    let @empty: [u8; 0] = [];
+    let size = unsafe { c::dbshim_version(&mut empty[..]) };
+    let @bytes = zero_bytes(size);
+    unsafe { c::dbshim_version(&mut bytes[..]); }
+    move bytes
+}
+export fn error_message(error: &SqliteError) -> Array<u8> {
+    let @empty: [u8; 0] = [];
+    let size = unsafe { c::dbshim_error_message((*error).code, &mut empty[..]) };
+    let @bytes = zero_bytes(size);
+    unsafe { c::dbshim_error_message((*error).code, &mut bytes[..]); }
+    move bytes
+}
+export fn last_error_message(db: &Connection) -> Array<u8> {
+    let @empty: [u8; 0] = [];
+    let raw = db_handle(db);
+    let size = unsafe { c::dbshim_db_message(raw, &mut empty[..]) };
+    let @bytes = zero_bytes(size);
+    unsafe { c::dbshim_db_message(raw, &mut bytes[..]); }
+    move bytes
+}
+
+export fn in_transaction(db: &Connection) -> bool { unsafe { c::dbshim_in_transaction(db_handle(db)) } }
+
+// The returned buffers own their bytes. A subsequent step cannot invalidate them.
+export fn column_text_slice(s: &Statement, i: usize) -> Result<Array<u8>, SqliteError> { column_text(s, i) }
+export fn column_blob_slice(s: &Statement, i: usize) -> Result<Array<u8>, SqliteError> { column_blob(s, i) }

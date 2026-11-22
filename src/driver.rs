@@ -47,7 +47,9 @@ use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
 use crate::types::{IntType, TypeKind};
 
+mod cli;
 mod modules;
+use crate::package::{PackageInputs, Packages, Selection};
 
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_SOURCE_REJECTED: i32 = 1;
@@ -65,17 +67,20 @@ pub const EXIT_INTERNAL_DEFECT: i32 = 4;
 pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
-    "usage: some-lang check <file>\n",
-    "       some-lang run [--test-output] <file>\n",
-    "       some-lang build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
-    "       some-lang dump mir|schema|analysis <file>\n",
+    "usage: some-lang check [file]\n",
+    "       some-lang run [--test-output] [file]\n",
+    "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
+    "       some-lang dump mir|schema|analysis [file]\n",
     "       some-lang --help\n",
-    "       prefix a command with --std-root DIR to resolve /path under DIR\n",
+    "       omit the source file to select a project entry from some.toml\n",
+    "       project options: [--manifest-path FILE] [--entry NAME] [--package-root DIR]\n",
+    "       use --std-root DIR to select a standard library root\n",
 );
 
 /// A fully compiled source program with no unresolved requests.
 #[derive(Debug)]
 pub struct CompiledProgram {
+    pub(crate) package_inputs: PackageInputs,
     pub sources: SourceMap,
     pub definitions: Definitions,
     pub types: TypeInterner,
@@ -233,7 +238,7 @@ pub fn compile_file(
     entry: &Path,
     std_root: Option<&Path>,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_path(sources, entry, std_root, false).map_err(CompileFailure::into_diagnostics)
+    compile_file_with_sdk(sources, entry, std_root, false)
 }
 
 /// Compile a multi-file fixture with MIR test output enabled.
@@ -242,7 +247,30 @@ pub fn compile_mir_test_file(
     entry: &Path,
     std_root: Option<&Path>,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_path(sources, entry, std_root, true).map_err(CompileFailure::into_diagnostics)
+    compile_file_with_sdk(sources, entry, std_root, true)
+}
+
+fn compile_file_with_sdk(
+    sources: &mut SourceMap,
+    entry: &Path,
+    std_root: Option<&Path>,
+    test_output: bool,
+) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    let selection = Selection {
+        std_root: std_root.map(Path::to_owned),
+        ..Default::default()
+    };
+    let input = selection
+        .resolve(Some(entry.to_owned()))
+        .map_err(|message| {
+            vec![Diagnostic::new(
+                DiagnosticCode::Internal(InternalCode::Io),
+                message,
+                Span::synthetic(),
+            )]
+        })?;
+    compile_path(sources, entry, std_root, test_output, input.packages)
+        .map_err(CompileFailure::into_diagnostics)
 }
 
 /// Run the pipeline while retaining the structured stage and finalization
@@ -267,7 +295,14 @@ pub(crate) fn compile_source_detailed(
         }
     };
 
-    compile_loaded(&mut sources, file, std::path::Path::new(name), None, test_output)
+    compile_loaded(
+        &mut sources,
+        file,
+        std::path::Path::new(name),
+        None,
+        test_output,
+        Packages::default(),
+    )
 }
 
 fn compile_loaded(
@@ -276,11 +311,12 @@ fn compile_loaded(
     path: &std::path::Path,
     std_root: Option<&std::path::Path>,
     test_output: bool,
+    mut packages: Packages,
 ) -> Result<CompiledProgram, CompileFailure> {
     let mut types = TypeInterner::new();
     use crate::types::prelude::Prelude;
     let prelude = if test_output { Prelude::for_mir_tests(&mut types) } else { Prelude::new(&mut types) };
-    let (parsed, uses_interfaces) = modules::load(sources, file, path, std_root, &prelude)?;
+    let (parsed, uses_interfaces) = modules::load(sources, file, path, std_root, &prelude, &mut packages)?;
     let (parsed, interface_arguments) = if uses_interfaces {
         crate::frontend::interfaces::elaborate(parsed)
             .map_err(|errors| CompileFailure::new(CompileStage::Check, errors))?
@@ -373,6 +409,7 @@ fn compile_loaded(
         .collect();
 
     Ok(CompiledProgram {
+        package_inputs: packages.into_build_inputs(),
         sources: sources.clone(),
         definitions,
         types,
@@ -1255,95 +1292,82 @@ impl<'a> SomeLangDriver<'a> {
 
     pub fn run(self) -> CliOutcome {
         let SomeLangDriver { sources, args } = self;
-        let mut std_root = None;
-        let mut args = args.into_iter().peekable();
-        if args.peek().is_some_and(|arg| arg == "--std-root") {
-            args.next();
-            let Some(path) = args.next() else {
-                return CliOutcome::usage_error("--std-root requires a directory");
-            };
-            std_root = Some(std::path::PathBuf::from(path));
-        }
-        let Some(command) = args.next() else {
-            return CliOutcome::usage_error("missing subcommand");
+        let mut invocation = match cli::Invocation::parse(&args) {
+            Ok(Some(invocation)) => invocation,
+            Ok(None) => return CliOutcome::help(),
+            Err(message) => return CliOutcome::usage_error(message),
         };
-        let rest: Vec<String> = args.collect();
-
-        match command.as_str() {
-            "--help" | "-h" => {
-                if rest.is_empty() {
-                    CliOutcome::help()
+        let input = match invocation.selection.resolve(invocation.file) {
+            Ok(input) => input,
+            Err(message) => return CliOutcome::usage_error(message),
+        };
+        use cli::Command;
+        if matches!(invocation.command, Command::Build) && invocation.build.target.is_none() {
+            invocation.build.target = match crate::native::DarwinTarget::from_env() {
+                Ok(target) => Some(target),
+                Err(message) => return CliOutcome::usage_error(message),
+            };
+        }
+        let compiled = compile_path(
+            sources,
+            &input.source,
+            invocation.selection.std_root.as_deref(),
+            invocation.test_output,
+            input.packages,
+        );
+        if let Command::Dump(mode) = invocation.command {
+            return run_dump_command(mode, &input.source, compiled);
+        }
+        let checked = match compiled
+            .map_err(CompileFailure::into_diagnostics)
+            .and_then(|program| check_main(program, &AnalysisLimits::default()))
+        {
+            Ok(checked) => checked,
+            Err(errors) => return rejected(errors),
+        };
+        match invocation.command {
+            Command::Check => CliOutcome::success(Vec::new()),
+            Command::Run => execution_outcome(execute_checked_with_location(
+                &checked,
+                ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
+            )),
+            Command::Build => {
+                let ext = if invocation.build.emit_llvm {
+                    "ll"
                 } else {
-                    CliOutcome::usage_error("--help does not accept arguments")
+                    std::env::consts::EXE_EXTENSION
+                };
+                let output = match (invocation.output, input.project_output) {
+                    (Some(output), _) => output,
+                    (None, Some(output)) => {
+                        if let Err(e) = std::fs::create_dir_all(output.parent().unwrap()) {
+                            return build_error(e.to_string());
+                        }
+                        output.with_extension(ext)
+                    }
+                    (None, None) => input.source.with_extension(ext),
+                };
+                match crate::native::build_with_inputs(
+                    &checked,
+                    &output,
+                    invocation.build,
+                    &invocation.link,
+                ) {
+                    Ok(()) => CliOutcome::success(Vec::new()),
+                    Err(message) => build_error(message),
                 }
             }
-            "check" | "run" => run_source_command(sources, &command, &rest, std_root.as_deref()),
-            "build" => run_build_command(sources, &rest, std_root.as_deref()),
-            "dump" => run_dump_command(sources, &rest, std_root.as_deref()),
-            other => CliOutcome::usage_error(format!("unknown subcommand '{other}'")),
+            Command::Dump(_) => unreachable!(),
         }
     }
 }
 
-fn run_build_command(
-    sources: &mut SourceMap,
-    args: &[String],
-    std_root: Option<&Path>,
-) -> CliOutcome {
-    let (entry, output, options, inputs) = match crate::native::arguments(args) {
-        Ok(args) => args,
-        Err(message) => return CliOutcome::usage_error(message),
-    };
-    let checked = match check_file(sources, entry, std_root) {
-        Ok(checked) => checked,
-        Err(errors) => return rejected(errors),
-    };
-    match crate::native::build_with_inputs(&checked, &output, options, &inputs) {
-        Ok(()) => CliOutcome::success(Vec::new()),
-        Err(message) => CliOutcome::command_error(Diagnostic::new(
-            DiagnosticCode::Internal(InternalCode::Io),
-            message,
-            Span::synthetic(),
-        )),
-    }
-}
-
-fn run_source_command(
-    sources: &mut SourceMap,
-    command: &str,
-    rest: &[String],
-    std_root: Option<&Path>,
-) -> CliOutcome {
-    let test_output = command == "run" && rest.first().is_some_and(|arg| arg == "--test-output");
-    let rest = if test_output { &rest[1..] } else { rest };
-    let Some(path) = single_file_argument(rest) else {
-        return CliOutcome::usage_error(format!(
-            "subcommand '{command}' requires exactly one source file"
-        ));
-    };
-    let compiled = compile_path(sources, Path::new(path), std_root, test_output)
-        .map_err(CompileFailure::into_diagnostics);
-    let checked = match compiled.and_then(|program| check_main(program, &AnalysisLimits::default())) {
-        Ok(checked) => checked,
-        Err(errors) => return rejected(errors),
-    };
-    if command == "check" {
-        CliOutcome::success(Vec::new())
-    } else {
-        execution_outcome(execute_checked_with_location(
-            &checked,
-            ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
-        ))
-    }
-}
-
-fn check_file(
-    sources: &mut SourceMap,
-    entry: &Path,
-    std_root: Option<&Path>,
-) -> Result<CheckedProgram, Vec<Diagnostic>> {
-    let program = compile_file(sources, entry, std_root)?;
-    check_main(program, &AnalysisLimits::default())
+fn build_error(message: String) -> CliOutcome {
+    CliOutcome::command_error(Diagnostic::new(
+        DiagnosticCode::Internal(InternalCode::Io),
+        message,
+        Span::synthetic(),
+    ))
 }
 
 fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcome {
@@ -1425,27 +1449,11 @@ fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcom
 }
 
 fn run_dump_command(
-    sources: &mut SourceMap,
-    rest: &[String],
-    std_root: Option<&Path>,
+    mode: DumpMode,
+    path: &Path,
+    compiled: Result<CompiledProgram, CompileFailure>,
 ) -> CliOutcome {
-    let Some(mode_name) = rest.first() else {
-        return CliOutcome::usage_error(
-            "subcommand 'dump' requires a mode: mir, schema, or analysis",
-        );
-    };
-    let Some(mode) = DumpMode::parse(mode_name) else {
-        return CliOutcome::usage_error(format!(
-            "unknown dump mode '{mode_name}'; expected mir, schema, or analysis"
-        ));
-    };
-    let Some(path) = single_file_argument(&rest[1..]) else {
-        return CliOutcome::usage_error(
-            "subcommand 'dump' requires exactly one source file after its mode",
-        );
-    };
-
-    let compiled = match compile_path(sources, Path::new(path), std_root, false) {
+    let compiled = match compiled {
         Ok(compiled) => compiled,
         Err(failure) => {
             let notice = match mode {
@@ -1494,7 +1502,7 @@ fn run_dump_command(
         },
         DumpMode::Analysis => match analyze_main(&compiled, &AnalysisLimits::default()) {
             Ok(report) => {
-                let source_name = compiled.sources.file_name(compiled.file).unwrap_or(path);
+                let source_name = compiled.sources.file_name(compiled.file).unwrap_or_else(|| path.to_str().unwrap_or("<source>"));
                 if crate::dump::dump_analysis_named(&report, source_name, &mut rendered).is_err() {
                     return CliOutcome::command_error(Diagnostic::new(
                         DiagnosticCode::Internal(InternalCode::InvariantViolation),
@@ -1599,10 +1607,11 @@ fn compile_path(
     path: &Path,
     std_root: Option<&Path>,
     test_output: bool,
+    packages: Packages,
 ) -> Result<CompiledProgram, CompileFailure> {
     let file = load_file(sources, path)
         .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?;
-    compile_loaded(sources, file, path, std_root, test_output)
+    compile_loaded(sources, file, path, std_root, test_output, packages)
 }
 
 fn source_error_code(error: &crate::source::SourceError) -> DiagnosticCode {
@@ -1664,14 +1673,6 @@ fn load_file(sources: &mut SourceMap, path: &Path) -> Result<FileId, Diagnostic>
     sources
         .add_file_bytes(name.as_ref(), bytes)
         .map_err(load_error)
-}
-
-fn single_file_argument(rest: &[String]) -> Option<&str> {
-    if rest.len() == 1 {
-        Some(rest[0].as_str())
-    } else {
-        None
-    }
 }
 
 /// Run the CLI over arguments that do not include the program name.

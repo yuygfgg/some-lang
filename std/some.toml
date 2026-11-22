@@ -1,0 +1,11 @@
+manifest_version = 1
+
+[package]
+name = "std"
+kind = "stdlib"
+
+[some.exports]
+"/fmt" = "fmt.lang"
+"/io" = "io.lang"
+"/iter" = "iter.lang"
+"/wait" = "wait.lang"

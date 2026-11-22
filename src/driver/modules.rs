@@ -13,25 +13,21 @@ use crate::source::{display_name, SourceMap};
 use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
 use crate::types::prelude::Prelude;
 
-const LIBRARY_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/std");
+use crate::package::STD_ROOT;
 const TASK_ABI: &str = include_str!("../../std/task_abi.lang");
 
-// Keep implicit prelude functions available when the compiler binary is moved.
+// Project imports and the implicit prelude also work with a relocated compiler.
 fn bundled_source(path: &Path) -> Option<&'static str> {
-    match path.strip_prefix(LIBRARY_ROOT).ok()?.to_str()? {
-        "output.lang" => Some(include_str!("../../std/output.lang")),
-        "task_abi.lang" => Some(TASK_ABI),
-        "wait_handle.lang" => Some(include_str!("../../std/wait_handle.lang")),
-        "test_output.lang" => Some(include_str!("../../std/test_output.lang")),
-        "digits.lang" => Some(include_str!("../../std/digits.lang")),
-        "io_bytes.lang" => Some(include_str!("../../std/io_bytes.lang")),
-        "io_error.lang" => Some(include_str!("../../std/io_error.lang")),
-        _ => None,
-    }
+    let name = path.strip_prefix(STD_ROOT).ok()?.to_str()?;
+    include!(concat!(env!("OUT_DIR"), "/std_sources.rs"))
 }
 
-fn load_module(sources: &mut SourceMap, path: &Path) -> Result<FileId, Diagnostic> {
-    if let Some(text) = bundled_source(path) {
+fn load_module(
+    sources: &mut SourceMap,
+    path: &Path,
+    bundled_sdk: bool,
+) -> Result<FileId, Diagnostic> {
+    if let Some(text) = bundled_source(path).filter(|_| bundled_sdk) {
         return sources
             .add_file(path.to_string_lossy(), text)
             .map_err(|err| {
@@ -140,6 +136,7 @@ pub(super) fn load(
     path: &Path,
     std_root: Option<&Path>,
     prelude: &Prelude,
+    packages: &mut crate::package::Packages,
 ) -> Result<(ast::File, bool), CompileFailure> {
     let file = parse(sources, entry)?;
     let mut uses_interfaces = false;
@@ -153,7 +150,11 @@ pub(super) fn load(
     let output_name = if test_output { "test_output.lang" } else { "output.lang" };
     let output_path = std_root
         .and_then(|root| root.join(output_name).canonicalize().ok())
-        .unwrap_or_else(|| Path::new(LIBRARY_ROOT).join(output_name));
+        .unwrap_or_else(|| Path::new(STD_ROOT).join(output_name));
+    let bundled_sdk = std_root
+        .and_then(|root| root.canonicalize().ok())
+        .as_deref()
+        != Some(Path::new(STD_ROOT));
     let std_root = std_root.unwrap_or(&entry_dir);
     let mut ids = BTreeMap::from([(path.clone(), entry)]);
     let mut stack = vec![Module {
@@ -189,13 +190,17 @@ pub(super) fn load(
                     ));
                 }
             }
-            let base = if import.absolute {
-                std_root
+            let requested = if import.absolute {
+                packages
+                    .export(&import.path)
+                    .cloned()
+                    .unwrap_or_else(|| std_root.join(&import.path).with_extension("lang"))
             } else {
                 parent(&module.path)
+                    .join(&import.path)
+                    .with_extension("lang")
             };
-            let requested = base.join(&import.path).with_extension("lang");
-            let path = if bundled_source(&requested).is_some() {
+            let path = if bundled_sdk && bundled_source(&requested).is_some() {
                 requested.clone()
             } else {
                 requested.canonicalize().map_err(|err| {
@@ -232,7 +237,7 @@ pub(super) fn load(
                 module.targets.push(target);
                 continue;
             }
-            let target = load_module(sources, &path).map_err(|mut error| {
+            let target = load_module(sources, &path, bundled_sdk).map_err(|mut error| {
                 error.primary = import.span;
                 CompileFailure::new(CompileStage::Source, vec![error])
             })?;
@@ -256,6 +261,7 @@ pub(super) fn load(
         }
 
         let module = stack.pop().expect("module on stack");
+        packages.visit(&module.path);
         let file_id = module.file.span.file;
         let is_output = module.path == output_path;
         // A copied SDK can use the compiler's private ABI. A custom module
@@ -372,7 +378,7 @@ pub(super) fn load(
         items.extend(declarations);
         exports.insert(file_id, public);
         if stack.is_empty() && needs_output && !ids.contains_key(&output_path) {
-            let id = load_module(sources, &output_path)
+            let id = load_module(sources, &output_path, bundled_sdk)
                 .map_err(|err| CompileFailure::new(CompileStage::Source, vec![err]))?;
             ids.insert(output_path.clone(), id);
             stack.push(Module {

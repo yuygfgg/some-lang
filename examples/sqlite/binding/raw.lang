@@ -1,0 +1,83 @@
+// Each handle stays on the task that opened it.
+export extern "C" type Db;
+export extern "C" type Stmt;
+
+// Constructors write a primary SQLite result code to a one-byte buffer.
+export extern "C" fn dbshim_open(path: &[u8], mode: i32, code: &mut [u8]) -> Db no_park model {
+    if (len(&*code) == 1) { code[0] = model_unknown::<u8>(); }
+    model_unknown::<Db>()
+}
+
+export extern "C" fn dbshim_close(db: Db) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_exec(db: Db, sql: &[u8]) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_busy_timeout(db: Db, ms: i64) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_interrupt(db: Db) -> void no_park model {}
+export extern "C" fn dbshim_last_insert_rowid(db: Db) -> i64 no_park model { model_unknown::<i64>() }
+export extern "C" fn dbshim_changes(db: Db) -> i64 no_park model { model_unknown::<i64>() }
+export extern "C" fn dbshim_total_changes(db: Db) -> i64 no_park model { model_unknown::<i64>() }
+
+export extern "C" fn dbshim_prepare(db: Db, sql: &[u8], code: &mut [u8]) -> Stmt no_park model {
+    if (len(&*code) == 1) { code[0] = model_unknown::<u8>(); }
+    model_unknown::<Stmt>()
+}
+export extern "C" fn dbshim_finalize(s: Stmt) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_reset(s: Stmt) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_clear_bindings(s: Stmt) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_step(s: Stmt) -> i32 no_park model { model_unknown::<i32>() }
+
+export extern "C" fn dbshim_parameter_count(s: Stmt) -> usize no_park model { model_unknown::<usize>() }
+export extern "C" fn dbshim_parameter_index(s: Stmt, name: &[u8]) -> i64 no_park model { model_unknown::<i64>() }
+export extern "C" fn dbshim_bind_null(s: Stmt, i: usize) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_bind_i64(s: Stmt, i: usize, value: i64) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_bind_f64(s: Stmt, i: usize, value: f64) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_bind_text(s: Stmt, i: usize, value: &[u8]) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_bind_blob(s: Stmt, i: usize, value: &[u8]) -> i32 no_park model { model_unknown::<i32>() }
+
+export extern "C" fn dbshim_column_count(s: Stmt) -> usize no_park model { model_unknown::<usize>() }
+export extern "C" fn dbshim_check_column(s: Stmt, i: usize, row: bool) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_column_type(s: Stmt, i: usize) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn dbshim_column_i64(s: Stmt, i: usize) -> i64 no_park model { model_unknown::<i64>() }
+export extern "C" fn dbshim_column_f64(s: Stmt, i: usize) -> f64 no_park model { model_unknown::<f64>() }
+
+// Byte reads can write any prefix of dst.
+export extern "C" fn dbshim_column_bytes(s: Stmt, column: usize, kind: i32, dst: &mut [u8]) -> i64 no_park model {
+    let @i: usize = 0;
+    while (i < len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+        i += 1;
+    }
+    model_unknown::<i64>()
+}
+
+export extern "C" fn dbshim_version(dst: &mut [u8]) -> usize no_park model {
+    let @i: usize = 0;
+    while (i < len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+        i += 1;
+    }
+    model_unknown::<usize>()
+}
+
+export extern "C" fn dbshim_error_message(code: i32, dst: &mut [u8]) -> usize no_park model {
+    let @i: usize = 0;
+    while (i < len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+        i += 1;
+    }
+    model_unknown::<usize>()
+}
+
+export extern "C" fn dbshim_db_message(db: Db, dst: &mut [u8]) -> usize no_park model {
+    let @i: usize = 0;
+    while (i < len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+        i += 1;
+    }
+    model_unknown::<usize>()
+}
+
+export extern "C" fn dbshim_in_transaction(db: Db) -> bool no_park model { model_unknown::<bool>() }

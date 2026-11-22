@@ -1,0 +1,93 @@
+import database;
+
+export enum SqliteWithError<E> {
+    Open(SqliteError),
+    Body(E),
+    Cleanup(SqliteError),
+    BodyCleanup(E, SqliteError),
+}
+
+export enum SqliteTransactionError<E> {
+    Begin(SqliteError),
+    Body(E),
+    Commit(SqliteError),
+    BodyRollback(E, SqliteError),
+    CommitRollback(SqliteError, SqliteError),
+}
+
+fn finish<R, E>(
+    result: Result<R, E>,
+    cleanup: Result<void, SqliteError>
+) -> Result<R, SqliteWithError<E>> {
+    match (move result) {
+        Result::Ok(value) => match (cleanup) {
+            Result::Ok(_) => Result::Ok(move value),
+            Result::Err(error) => Result::Err(SqliteWithError::Cleanup(error)),
+        },
+        Result::Err(body) => match (cleanup) {
+            Result::Ok(_) => Result::Err(SqliteWithError::Body(move body)),
+            Result::Err(error) => Result::Err(SqliteWithError::BodyCleanup(move body, error)),
+        },
+    }
+}
+
+fn use_connection<R, E>(
+    opened: Result<Connection, SqliteError>,
+    @body: fn(&Connection) -> Result<R, E>
+) -> Result<R, SqliteWithError<E>> {
+    match (move opened) {
+        Result::Err(error) => Result::Err(SqliteWithError::Open(error)),
+        Result::Ok(db) => {
+            let result = body(&db);
+            finish(move result, close(move db))
+        },
+    }
+}
+
+export fn with_memory<R, E>(body: fn(&Connection) -> Result<R, E>) -> Result<R, SqliteWithError<E>> {
+    use_connection(open_memory(), move body)
+}
+
+export fn with_open<R, E>(path: &[u8], body: fn(&Connection) -> Result<R, E>) -> Result<R, SqliteWithError<E>> {
+    use_connection(open(path), move body)
+}
+
+export fn with_statement<R, E>(
+    db: &Connection, sql: &[u8], @body: fn(&Statement) -> Result<R, E>
+) -> Result<R, SqliteWithError<E>> {
+    match (prepare(db, sql)) {
+        Result::Err(error) => Result::Err(SqliteWithError::Open(error)),
+        Result::Ok(stmt) => {
+            let result = body(&stmt);
+            finish(move result, finalize(move stmt))
+        },
+    }
+}
+
+// Some SQLite errors already end a transaction. Roll back only while it is active.
+fn rollback(db: &Connection) -> Result<void, SqliteError> {
+    if (in_transaction(db)) { return exec(db, "ROLLBACK"); }
+    Result::Ok(())
+}
+
+export fn with_transaction<R, E>(
+    db: &Connection, @body: fn(&Connection) -> Result<R, E>
+) -> Result<R, SqliteTransactionError<E>> {
+    match (exec(db, "BEGIN")) {
+        Result::Err(e) => { return Result::Err(SqliteTransactionError::Begin(e)); },
+        Result::Ok(_) => {},
+    }
+    match (body(db)) {
+        Result::Ok(value) => match (exec(db, "COMMIT")) {
+            Result::Ok(_) => Result::Ok(move value),
+            Result::Err(commit) => match (rollback(db)) {
+                Result::Ok(_) => Result::Err(SqliteTransactionError::Commit(commit)),
+                Result::Err(e) => Result::Err(SqliteTransactionError::CommitRollback(commit, e)),
+            },
+        },
+        Result::Err(error) => match (rollback(db)) {
+            Result::Ok(_) => Result::Err(SqliteTransactionError::Body(move error)),
+            Result::Err(e) => Result::Err(SqliteTransactionError::BodyRollback(move error, e)),
+        },
+    }
+}

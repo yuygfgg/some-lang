@@ -1,0 +1,13 @@
+manifest_version = 1
+
+[package]
+name = "examples"
+kind = "project"
+
+[project]
+default = "row_pipeline"
+
+[project.entries]
+row_pipeline = "row_pipeline.lang"
+println = "println.lang"
+destructors = "destructors/main.lang"

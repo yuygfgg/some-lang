@@ -1,0 +1,20 @@
+export import database;
+export import scoped;
+
+// Compatibility helper. Leave dst unchanged when the whole blob does not fit.
+fn first_blob(sql: &[u8], input: &[u8], dst: &mut [u8]) -> Result<i32, SqliteError> {
+    let db = open_memory()?;
+    let stmt = prepare(&db, sql)?;
+    bind_blob(&stmt, 0, input)?;
+    match (step(&stmt)?) {
+        Step::Done => { return Result::Ok(-1); },
+        Step::Row => {},
+    }
+    let size = column_blob_len(&stmt, 0)?;
+    if (size > len(&*dst)) { return Result::Ok(-1); }
+    column_blob_copy_to(&stmt, 0, &mut *dst)?;
+    Result::Ok(size as i32)
+}
+export fn query_blob(sql: &[u8], input: &[u8], dst: &mut [u8]) -> i32 {
+    match (first_blob(sql, input, dst)) { Result::Ok(n) => n, Result::Err(_) => -1, }
+}

@@ -48,7 +48,7 @@ fn no_arguments_reports_usage_and_exit_two() {
     let (outcome, sources) = run(&[]);
     assert_eq!(outcome.code, EXIT_USAGE_IO_RESOURCE_LIMIT);
     let usage = outcome.usage.as_deref().expect("usage text");
-    assert!(usage.contains("some-lang check <file>"));
+    assert!(usage.contains("some-lang check [file]"));
     assert!(outcome.render(&sources).contains("missing subcommand"));
 }
 

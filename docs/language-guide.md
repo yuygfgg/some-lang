@@ -46,13 +46,13 @@ cargo build --release --no-default-features
 The CLI executable is `target/release/some-lang`. Its main commands are:
 
 ```sh
-some-lang check <file>
-some-lang run [--test-output] <file>
-some-lang build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
-some-lang dump mir|schema|analysis <file>
+some-lang check [file]
+some-lang run [--test-output] [file]
+some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
+some-lang dump mir|schema|analysis [file]
 ```
 
-Prefix any command with `--std-root DIR` to resolve leading-slash imports (such as `import /fmt as fmt;`) under `DIR`. See [Section 17](#17-cli-environment-variables-and-diagnostics) for the complete CLI reference.
+Omit the file to select an entry from a project manifest. Use `--std-root DIR` to select a standard library root. See [Section 17](#17-cli-environment-variables-and-diagnostics) for the complete CLI reference.
 
 ### Hello, World
 
@@ -100,10 +100,10 @@ See [native targets and build requirements](implementation-decisions.md#native-t
 some-lang build hello.lang --target x86_64-apple-darwin -O2 -o hello-intel
 ```
 
-You can run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta installed. During `build`, LLVM links reachable language functions with the target's runtime bitcode, strips unused code, and emits an object file; Clang compiles any `--c-shim` files for the same target and links the final executable. Libraries passed with `-l` must support the selected target architecture.
+You can run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta installed. During `build`, LLVM links reachable language functions with the target's runtime bitcode, strips unused code, and emits native objects. Clang compiles command-line shims for the same target. A build with package CMake targets uses CMake for the final link. Libraries passed with `-l` must support the selected target architecture.
 
 Useful `build` flags:
-- `-o <path>` — Output executable path (defaults to the entry file path without its extension).
+- `-o <path>` — Output executable path. A direct file build uses the source path without its extension. A project build uses `build/<entry-name>` under the package root.
 - `-O0` / `-O2` — Optimization level (default: `-O0`).
 - `-g` — Emit source file names, function names, and line tables. On macOS, `dsymutil` must be on `PATH`; keep the generated `.dSYM` bundle next to the executable. (Local variables and suspended generator frames do not yet have debugger descriptions.)
 - `--emit-llvm` — Write the verified LLVM IR module (including reachable runtime bitcode) to a `.ll` file. Note that this precedes machine-frame measurement and stack-gate assembly; use a normal build to run task programs.
@@ -134,7 +134,7 @@ Module resolution rules:
 - **Unaliased imports**: `import math;` and `import ./math;` both load `math.lang` next to the importing file and expose its exported names directly.
 - **Aliased imports**: `import ./math as math;` exposes exports only under the qualifier `math::`.
 - **Re-exports**: `export import math;` forwards all exports of `math`; `export import math as m;` forwards the namespace `m`.
-- **Leading-slash imports**: Import paths omit `.lang`. A leading `/` starts at the entry file's directory by default, or at `DIR` when `--std-root DIR` is passed (for example, `some-lang --std-root std build main.lang` resolves `import /fmt as fmt;` to `std/fmt.lang`).
+- **Leading-slash imports**: Import paths omit `.lang`. The driver first looks up the absolute name in the selected package exports. For an unlisted name it searches the entry directory, or `DIR` when `--std-root DIR` is passed (for example, `some-lang --std-root std build main.lang` resolves `import /fmt as fmt;` to `std/fmt.lang`).
 - **Ambiguity and shadowing**: Two distinct visible declarations with the same bare name are ambiguous at the point of use (disambiguate with an alias). Multiple paths to the same declaration are valid. Local bindings can shadow imported names. A qualifier like `E::F` must name a single type or module alias.
 - **Whole-program checking**: Import cycles are rejected. The compiler type-checks every declaration in the import graph and checks ownership and loans starting from the entry file's `main`. Every module shares the same built-in prelude.
 
@@ -1374,7 +1374,7 @@ Every module automatically sees the built-in prelude ([std/prelude.lang](../std/
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Standard library modules under `std/` are imported with `--std-root std`: `/fmt`, `/io`, `/iter`, and `/wait`.
+Projects can import `/fmt`, `/io`, `/iter`, and `/wait` from the bundled standard library. Direct source builds can use `--std-root std`.
 
 ### Formatting (`/fmt`)
 
@@ -1468,14 +1468,14 @@ Note that a blocking C call still occupies its worker thread; for asynchronous C
 
 some-lang does not expose C struct layouts; use a thin C shim to interact with C structs or platform-specific types. Byte slices are copied into contiguous storage before the C call (and copied back on return for `&mut [u8]`); C code must not retain slice or callback pointers after returning. Callback arguments and returns must be scalars or opaque handles (or `void` return).
 
-**Building with C shims**: pass C sources via `--c-shim`, header directories via `-I`, library directories via `-L`, and libraries via `-l` (paths relative to the working directory). For example, with SQLite installed:
+The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../examples/sqlite/binding/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
 
 ```sh
-some-lang build examples/sqlite/main.lang --c-shim examples/sqlite/shim.c -lsqlite3 -O2 -o sqlite-demo
-./sqlite-demo
+some-lang build --manifest-path examples/sqlite/some.toml
+examples/sqlite/build/sqlite-demo
 ```
 
-See [examples/sqlite/sqlite.lang](../examples/sqlite/sqlite.lang), [examples/sqlite/shim.c](../examples/sqlite/shim.c), and [tests/ffi_sqlite.rs](../tests/ffi_sqlite.rs).
+For a direct source build, pass a shim with `--c-shim file.c`, header directories with `-I`, library directories with `-L`, and libraries with `-l`. CLI paths start at the working directory.
 
 ### Unsafe Calls
 
@@ -1566,12 +1566,65 @@ The generated adapter passes the C function pointer and a `void *` context point
 ### Commands
 
 ```sh
-some-lang [--std-root DIR] check <file>
-some-lang [--std-root DIR] run [--test-output] <file>
-some-lang [--std-root DIR] build <file> [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
-some-lang [--std-root DIR] dump mir|schema|analysis <file>
+some-lang [--std-root DIR] check [file]
+some-lang [--std-root DIR] run [--test-output] [file]
+some-lang [--std-root DIR] build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
+some-lang [--std-root DIR] dump mir|schema|analysis [file]
 some-lang --help
 ```
+
+### Local projects and packages
+
+Each project has a `some.toml` manifest. With no source argument, the driver searches the working directory and its parents for the nearest manifest. Pass `--manifest-path FILE` to select one explicitly. An explicit source file uses project metadata only when you also pass `--manifest-path`. The same entry selection applies to `check`, `run`, `build`, and `dump`.
+
+```toml
+manifest_version = 1
+
+[package]
+name = "tools"
+kind = "project"
+
+[project]
+default = "server"
+
+[project.entries]
+server = "src/server.lang"
+client = "src/client.lang"
+
+[dependencies.sqlite]
+path = "../sqlite"
+```
+
+Use `some-lang build --entry client` to select a named entry. A project with one entry can omit `project.default`. A project with multiple entries needs either a default or an explicit selection. Entry paths, exported source files, native build files, and local dependency paths start at `package.root`. The root defaults to the manifest directory. A dependency path names a directory containing the library's `some.toml`. Its package name must match the dependency key. Use repeated `--package-root DIR` options to supply additional library packages from the command line.
+
+A library maps public import names to source files. Its private modules can use relative imports. A package can declare its own local dependencies. The following library makes `import /sqlite as sqlite;` available:
+
+```toml
+manifest_version = 1
+
+[package]
+name = "sqlite"
+kind = "library"
+
+[some.exports]
+"/sqlite" = "sqlite.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "sqlite_binding"
+```
+
+A project can also declare native targets. A build selects the project's targets and the targets of libraries reached by imports. An optional `when = { os = ["macos"], arch = ["arm64", "x86_64"] }` filters a table by the output platform. Each specified dimension must match. Use multiple tables to select multiple targets.
+
+Install CMake 3.20 or later and a C/C++ toolchain for builds that select a native target. Each build file defines a linkable target. Use ordinary CMake commands to select platform sources, locate dependencies, or link C++ libraries. Use the driver's helper to compile C sources that implement some-lang FFI declarations. For example, a package that uses a system SQLite installation can define its target as follows.
+
+```cmake
+find_package(SQLite3 REQUIRED)
+some_add_c_shim(sqlite_binding shim.c)
+target_link_libraries(sqlite_binding PRIVATE SQLite::SQLite3)
+```
+
+The helper compiles the shim with the generated C prototypes and exposes `some_event.h`. LLVM emits the program objects and task-stack objects. CMake links these objects with the package targets and their transitive dependencies. The driver passes the target architecture and honors `SDKROOT` and `MACOSX_DEPLOYMENT_TARGET`. Package build products live in `.some-build/` beside the output executable. Keep this directory with executables that load shared libraries from the package build tree. Static packages only need the final executable. The `check`, `run`, `dump`, and `build --emit-llvm` commands do not configure or execute package CMake projects.
 
 ### Environment Variables
 
@@ -1579,7 +1632,7 @@ some-lang --help
 | --- | --- |
 | `LLVM_SYS_231_PREFIX` | LLVM 23.1 installation prefix when building the compiler (if `llvm-config` is not on `PATH`) |
 | `SOME_LANG_TARGET` | Default target triple for `build` (`aarch64-apple-darwin` or `x86_64-apple-darwin`); overridden by `--target` |
-| `SOME_LANG_CLANG` | Clang driver used for final native linking (defaults to `clang` on `PATH`) |
+| `SOME_LANG_CLANG` | Clang driver for a direct native link, or the C compiler for a package CMake build |
 | `SOME_LANG_BITCODE_CLANG` | Override the Clang driver used for FFI/bitcode compilation if it moved since compiler build |
 | `SOME_WORKERS` | Native task scheduler worker thread count (`1`–`256`, default `2`) |
 | `SOME_SCHEDULER_STATS` | Set to `1` to print a one-line scheduler summary to stderr on normal native shutdown |
@@ -1644,9 +1697,9 @@ error[R004]: instruction limit reached
 ### Inspection Dumps
 
 ```sh
-some-lang dump mir <file>       # Lowered MIR program
-some-lang dump schema <file>    # Prepared body shapes (does not require passing analysis)
-some-lang dump analysis <file>  # Full ownership analysis of main
+some-lang dump mir [file]       # Lowered MIR program
+some-lang dump schema [file]    # Prepared body shapes (does not require passing analysis)
+some-lang dump analysis [file]  # Full ownership analysis of main
 ```
 
 Each dump starts with a stable header identifying the mode, source, and format. If `dump analysis` fails, stdout prints only `analysis rejected` or `analysis incomplete` while diagnostics go to stderr.

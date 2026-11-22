@@ -1,0 +1,181 @@
+import /sqlite as db;
+
+fn require(ok: bool) -> void { if (!ok) { abort(); } }
+fn same(bytes: &[u8], expected: &[u8]) -> bool {
+    if (len(bytes) != len(expected)) { return false; }
+    let @i: usize = 0;
+    while (i < len(bytes)) {
+        if (bytes[i] != expected[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+fn require_error<T>(result: Result<T, db::SqliteError>, code: i32) -> void {
+    match (move result) {
+        Result::Err(e) => require(e.code == code),
+        Result::Ok(_) => abort(),
+    }
+}
+fn require_row(s: &db::Statement) -> Result<void, db::SqliteError> {
+    match (db::step(s)?) { db::Step::Row => Result::Ok(()), db::Step::Done => abort(), }
+}
+fn require_done(s: &db::Statement) -> Result<void, db::SqliteError> {
+    match (db::step(s)?) { db::Step::Done => Result::Ok(()), db::Step::Row => abort(), }
+}
+
+fn metadata(s: &db::Statement) -> Result<void, db::SqliteError> {
+    require(db::bind_parameter_count(s)? == 5);
+    require(db::bind_parameter_index(s, ":f")? == 1);
+    require_error(db::bind_parameter_index(s, ":missing"), 25);
+    require_error(db::bind_null(s, 5), 25);
+    require_error(db::column_i64(s, 0), 21);
+    require(db::result_column_count(s)? == 5);
+    let name = db::column_name(s, 0)?;
+    require(same(&name[..], "number"));
+    require(db::column_name_len(s, 0)? == 6);
+    let @prefix: [u8; 2] = [0, 0];
+    require(db::column_name_copy_to(s, 0, &mut prefix[..])? == 2);
+    require(same(&prefix[..], "nu"));
+    Result::Ok(())
+}
+fn bind_types(s: &db::Statement) -> Result<void, db::SqliteError> {
+    let bytes: Array<u8> = [65, 0, 66];
+    db::bind(s, 0, 5000000000 as i64)?;
+    db::bind(s, 1, 2.5 as f64)?;
+    db::bind(s, 2, "x\0y")?;
+    db::bind(s, 3, move bytes)?;
+    db::bind_value(s, 4, db::Value::Null)?;
+    Result::Ok(())
+}
+fn read_types(s: &db::Statement) -> Result<void, db::SqliteError> {
+    let @prefix: [u8; 2] = [0, 0];
+    require_row(s)?;
+    require(db::column_i64(s, 0)? == 5000000000);
+    require(db::column_f64(s, 1)? == 2.5);
+    require(db::column_text_len(s, 2)? == 3);
+    require(db::column_blob_len(s, 3)? == 3);
+    require(db::column_text_copy_to(s, 2, &mut prefix[..])? == 2);
+    require(same(&prefix[..], "x\0"));
+    require(db::column_blob_copy_to(s, 3, &mut prefix[..])? == 2);
+    require(same(&prefix[..], "A\0"));
+    require(db::column_is_null(s, 4)?);
+    require_error(db::column_type(s, 5), 25);
+    Result::Ok(())
+}
+fn values(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    db::exec(conn, "CREATE VIRTUAL TABLE docs USING fts5(title); CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1); SELECT sqrt(9)")?;
+    let s = db::prepare(conn, "SELECT :n AS number, :f, :t, :b, :z")?;
+    metadata(&s)?;
+    bind_types(&s)?;
+    read_types(&s)?;
+    let text = db::column_text_slice(&s, 2)?;
+    let blob = db::column_value(&s, 3)?;
+    require_done(&s)?;
+    require_error(db::column_blob(&s, 3), 21);
+    db::reset(&s)?;
+    db::clear_bindings(&s)?;
+    db::bind(&s, 2, move blob)?;
+    db::bind_blob(&s, 3, "")?;
+    db::bind_text(&s, 4, "")?;
+    require_row(&s)?;
+    require(db::column_is_null(&s, 0)?);
+    match (db::column_type(&s, 3)?) { db::ColumnType::ColumnBlob => {}, _ => abort(), }
+    match (db::column_type(&s, 4)?) { db::ColumnType::ColumnText => {}, _ => abort(), }
+    let saved = db::column_blob_slice(&s, 2)?;
+    db::finalize(move s)?;
+    require(same(&text[..], "x\0y"));
+    require(same(&saved[..], "A\0B"));
+    Result::Ok(())
+}
+
+fn insert(conn: &db::Connection) -> Result<i64, db::SqliteError> {
+    db::exec(conn, "INSERT INTO notes VALUES (42)")?;
+    db::last_insert_rowid(conn)
+}
+fn cancel(conn: &db::Connection) -> Result<i64, i64> {
+    match (db::exec(conn, "INSERT INTO notes VALUES (99)")) {
+        Result::Ok(_) => Result::Err(17), Result::Err(_) => abort(),
+    }
+}
+fn invalid_foreign_key(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    db::exec(conn, "INSERT INTO child VALUES (12345)")
+}
+fn transactions(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    db::exec(conn, "CREATE TABLE notes(n INTEGER PRIMARY KEY); PRAGMA foreign_keys = ON")?;
+    match (db::with_transaction(conn, cancel)) {
+        Result::Err(db::SqliteTransactionError::Body(reason)) => require(reason == 17),
+        _ => abort(),
+    }
+    db::exec(conn, "CREATE TABLE child(n REFERENCES notes(n) DEFERRABLE INITIALLY DEFERRED)")?;
+    match (db::with_transaction(conn, invalid_foreign_key)) {
+        Result::Err(db::SqliteTransactionError::Commit(reason)) => require(reason.code == 19),
+        _ => abort(),
+    }
+    require(!db::in_transaction(conn));
+    match (db::with_transaction(conn, insert)) {
+        Result::Ok(id) => require(id == 42), _ => abort(),
+    }
+    require(db::changes(conn)? == 1);
+    require(db::total_changes(conn)? == 3);
+    Result::Ok(())
+}
+
+fn only_note(s: &db::Statement) -> Result<i64, db::SqliteError> {
+    require_row(s)?;
+    let n = db::column_i64(s, 0)?;
+    require_done(s)?;
+    Result::Ok(n)
+}
+fn verify_file(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    match (db::with_statement(conn, "SELECT n FROM notes", only_note)) {
+        Result::Ok(n) => require(n == 42), _ => abort(),
+    }
+    Result::Ok(())
+}
+
+fn exercise() -> Result<void, db::SqliteError> {
+    let version = db::version();
+    require(len(&version[..]) > 0);
+    match (db::with_memory(values)) { Result::Ok(_) => {}, _ => abort(), }
+    require_error(db::open_with_mode("notes.db", db::OpenMode::ReadWrite), 14);
+    let conn = db::open("notes.db")?;
+    require_error(db::busy_timeout(&conn, -1), 25);
+    db::busy_timeout(&conn, 25)?;
+    db::interrupt(&conn);
+    match (db::prepare(&conn, "SELECT invalid_column")) {
+        Result::Err(e) => require(e.code == 1),
+        Result::Ok(_) => abort(),
+    }
+    let message = db::last_error_message(&conn);
+    require(len(&message[..]) > 0);
+    transactions(&conn)?;
+    db::close(move conn)?;
+    match (db::with_open("notes.db", verify_file)) { Result::Ok(_) => {}, _ => abort(), }
+    let ro = db::open_with_mode("file:notes.db?mode=ro", db::OpenMode::ReadOnly)?;
+    require_error(db::exec(&ro, "DELETE FROM notes"), 8);
+    verify_file(&ro)?;
+    Result::Ok(())
+}
+
+fn compatibility() -> void {
+    let @out: [u8; 3] = [33, 33, 33];
+    require(db::query_blob("broken SQL", "", &mut out[..]) == -1);
+    require(db::query_blob("SELECT ?1", "abcd", &mut out[..]) == -1);
+    require(db::query_blob("SELECT ?1", "", &mut out[..]) == 0);
+    require(same(&out[..], "!!!"));
+    require(db::query_blob("SELECT ?1", "A\0B", &mut out[..]) == 3);
+    require(same(&out[..], "A\0B"));
+}
+
+fn main() -> void {
+    match (exercise()) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            let message = db::error_message(&e);
+            print(&message[..]);
+            abort();
+        },
+    }
+    compatibility();
+    print("ok\n");
+}

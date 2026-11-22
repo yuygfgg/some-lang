@@ -1,11 +1,49 @@
-import ./sqlite as sqlite;
+import /sqlite as sqlite;
+
+fn add_notes(db: &sqlite::Connection) -> Result<void, sqlite::SqliteError> {
+    let stmt = sqlite::prepare(db, "INSERT INTO notes(title) VALUES (:title)")?;
+    let title = sqlite::bind_parameter_index(&stmt, ":title")?;
+    sqlite::bind_text(&stmt, title, "first note")?;
+    sqlite::step(&stmt)?;
+    sqlite::reset(&stmt)?;
+    sqlite::bind_text(&stmt, title, "second note")?;
+    sqlite::step(&stmt)?;
+    sqlite::finalize(move stmt)
+}
+
+fn list_notes(db: &sqlite::Connection) -> Result<void, sqlite::SqliteError> {
+    let stmt = sqlite::prepare(db, "SELECT id, title FROM notes ORDER BY id")?;
+    while (true) {
+        match (sqlite::step(&stmt)?) {
+            sqlite::Step::Done => { break; },
+            sqlite::Step::Row => {
+                let id = sqlite::column_i64(&stmt, 0)?;
+                let title = sqlite::column_text(&stmt, 1)?;
+                print_i64(id);
+                print(" ");
+                print(&title[..]);
+                print("\n");
+            },
+        }
+    }
+    sqlite::finalize(move stmt)
+}
+
+fn run() -> Result<void, sqlite::SqliteError> {
+    let db = sqlite::open_memory()?;
+    sqlite::exec(&db, "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL)")?;
+    add_notes(&db)?;
+    list_notes(&db)?;
+    sqlite::close(move db)
+}
 
 fn main() -> void {
-    let input: [u8; 5] = [17, 65, 0, 66, 18];
-    let @out: [u8; 5] = [91, 1, 2, 3, 93];
-    let size = sqlite::query_blob("SELECT ?1", &input[1..4], &mut out[1..4]);
-    print_i64(size as i64);
-    print(" ");
-    print(&out[..]);
-    print("\n");
+    match (run()) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            let message = sqlite::error_message(&error);
+            print(&message[..]);
+            abort();
+        },
+    }
 }

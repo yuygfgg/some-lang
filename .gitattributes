@@ -1,0 +1,3 @@
+examples/sqlite/binding/vendor/sqlite3.c linguist-vendored
+examples/sqlite/binding/vendor/sqlite3.h linguist-vendored
+examples/sqlite/binding/vendor/sqlite3ext.h linguist-vendored

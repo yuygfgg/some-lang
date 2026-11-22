@@ -3,6 +3,8 @@
 #[cfg(feature = "native")]
 mod artifact;
 #[cfg(feature = "native")]
+mod cmake;
+#[cfg(feature = "native")]
 mod debug;
 #[cfg(feature = "native")]
 mod emit;
@@ -39,92 +41,44 @@ pub struct LinkInputs {
     pub libraries: Vec<String>,
 }
 
-pub(crate) fn arguments(
-    args: &[String],
-) -> Result<(&Path, PathBuf, BuildOptions, LinkInputs), String> {
-    let mut args = args.iter().map(String::as_str);
-    let mut entry = None;
-    let mut output = None;
-    let mut options = BuildOptions::default();
-    let mut inputs = LinkInputs::default();
-    while let Some(arg) = args.next() {
-        match arg {
-            "--target" if options.target.is_none() => {
-                options.target = Some(
-                    args.next()
-                        .ok_or("--target requires a target triple")?
-                        .parse()?,
-                );
-            }
-            "-g" => options.debug = true,
-            "-O0" => options.optimize = false,
-            "-O2" => options.optimize = true,
-            "--emit-llvm" => options.emit_llvm = true,
-            "--c-shim" => inputs.c_shims.push(
-                args.next()
-                    .ok_or("--c-shim requires a C source path")?
-                    .into(),
-            ),
-            flag if ["-I", "-L", "-l"]
-                .iter()
-                .any(|prefix| flag.starts_with(prefix)) =>
-            {
-                let (kind, attached) = flag.split_at(2);
-                let value = if attached.is_empty() {
-                    args.next()
-                        .ok_or_else(|| format!("{kind} requires an argument"))?
-                } else {
-                    attached
-                };
-                match kind {
-                    "-I" => inputs.include_dirs.push(value.into()),
-                    "-L" => inputs.library_dirs.push(value.into()),
-                    _ => inputs.libraries.push(value.to_owned()),
-                }
-            }
-            "-o" if output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.next().ok_or("-o requires an output path")?,
-                ))
-            }
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown or repeated build option '{flag}'"))
-            }
-            path if entry.is_none() => entry = Some(Path::new(path)),
-            _ => return Err("build requires exactly one entry file".into()),
-        }
-    }
-    let entry = entry.ok_or("build requires an entry file")?;
-    let output = output.unwrap_or_else(|| {
-        entry.with_extension(if options.emit_llvm {
-            "ll"
-        } else {
-            std::env::consts::EXE_EXTENSION
-        })
-    });
-    Ok((entry, output, options, inputs))
-}
-
 pub fn build(checked: &CheckedProgram, output: &Path, options: BuildOptions) -> Result<(), String> {
     build_with_inputs(checked, output, options, &LinkInputs::default())
 }
 
-#[cfg(not(feature = "native"))]
-pub fn build_with_inputs(
-    _: &CheckedProgram,
-    _: &Path,
-    _: BuildOptions,
-    _: &LinkInputs,
-) -> Result<(), String> {
-    Err("native compilation requires the native Cargo feature".into())
-}
-
-#[cfg(feature = "native")]
 pub fn build_with_inputs(
     checked: &CheckedProgram,
     output: &Path,
     options: BuildOptions,
     inputs: &LinkInputs,
+) -> Result<(), String> {
+    let target = options
+        .target
+        .map(Ok)
+        .unwrap_or_else(DarwinTarget::from_env)?;
+    let targets = checked.program.package_inputs.targets(target);
+    link_program(checked, output, options, inputs, target, &targets)
+}
+
+#[cfg(not(feature = "native"))]
+fn link_program(
+    _: &CheckedProgram,
+    _: &Path,
+    _: BuildOptions,
+    _: &LinkInputs,
+    _: DarwinTarget,
+    _: &[&crate::package::CmakeTarget],
+) -> Result<(), String> {
+    Err("native compilation requires the native Cargo feature".into())
+}
+
+#[cfg(feature = "native")]
+fn link_program(
+    checked: &CheckedProgram,
+    output: &Path,
+    options: BuildOptions,
+    inputs: &LinkInputs,
+    target: DarwinTarget,
+    targets: &[&crate::package::CmakeTarget],
 ) -> Result<(), String> {
     let parent = output
         .parent()
@@ -134,13 +88,14 @@ pub fn build_with_inputs(
         return Err(format!("output '{}' is a directory", output.display()));
     }
     if let Ok(existing) = output.canonicalize() {
-        if checked
-            .program
-            .sources
-            .iter_files()
-            .map(|(_, file)| Path::new(file.name()))
-            .chain(inputs.c_shims.iter().map(PathBuf::as_path))
-            .any(|path| path.canonicalize().ok().as_ref() == Some(&existing))
+        if checked.program.package_inputs.contains(&existing)
+            || checked
+                .program
+                .sources
+                .iter_files()
+                .map(|(_, file)| Path::new(file.name()))
+                .chain(inputs.c_shims.iter().map(PathBuf::as_path))
+                .any(|path| path.canonicalize().ok().as_ref() == Some(&existing))
         {
             return Err(format!(
                 "output would overwrite source file '{}'",
@@ -157,59 +112,103 @@ pub fn build_with_inputs(
                 parent.display()
             )
         })?;
-    let module = temp.path().join(if options.emit_llvm {
-        "program.ll"
-    } else {
-        "program.o"
-    });
-    let target = match options.target {
-        Some(target) => target,
-        None => DarwinTarget::from_env()?,
+    let dir = temp.path().canonicalize().map_err(|e| e.to_string())?;
+    let product = prepare(&dir, checked, target, options, inputs)?;
+    let _package_build_lock;
+    let artifact = match product {
+        Product::Llvm(path) => path,
+        Product::Objects(objects) => {
+            let bin_dir = dir.join("bin");
+            fs::create_dir(&bin_dir).map_err(|e| e.to_string())?;
+            let executable = bin_dir.join(output.file_name().ok_or("missing output file name")?);
+            if targets.is_empty() {
+                objects.link(&executable, inputs)?;
+            } else {
+                _package_build_lock =
+                    cmake::link(&objects, targets, inputs, options, output, &executable)?;
+            }
+            #[cfg(target_os = "macos")]
+            if options.debug {
+                let mut bundle = output.as_os_str().to_owned();
+                bundle.push(".dSYM");
+                run_tool(
+                    Command::new("dsymutil")
+                        .arg(&executable)
+                        .arg("-o")
+                        .arg(bundle),
+                    "dsymutil",
+                )?;
+            }
+            executable
+        }
     };
-    let adapters = ffi::adapters(checked)?;
-    let (bitcode, mut objects) = compile_shims(temp.path(), adapters, target, options, inputs)?;
-    objects.extend(artifact::write(
-        checked,
-        target,
-        options,
-        &module,
-        bitcode.as_deref(),
-    )?);
-    let artifact = if options.emit_llvm {
-        module
-    } else {
-        let bin_dir = temp.path().join("bin");
-        fs::create_dir(&bin_dir).map_err(|e| e.to_string())?;
-        let executable = bin_dir.join(output.file_name().ok_or("missing output file name")?);
+    fs::rename(artifact, output).map_err(|e| format!("cannot install '{}': {e}", output.display()))
+}
+
+#[cfg(feature = "native")]
+enum Product {
+    Llvm(PathBuf),
+    Objects(NativeObjects),
+}
+
+#[cfg(feature = "native")]
+struct NativeObjects {
+    target: DarwinTarget,
+    files: Vec<PathBuf>,
+    include: PathBuf,
+}
+
+#[cfg(feature = "native")]
+impl NativeObjects {
+    fn link(&self, output: &Path, inputs: &LinkInputs) -> Result<(), String> {
         let mut clang =
             Command::new(std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into()));
         clang
-            .args(["-target", target.triple(), "-pthread"])
-            .arg(&module)
-            .args(objects);
+            .args(["-target", self.target.triple()])
+            .args(&self.files);
         for dir in &inputs.library_dirs {
             clang.arg("-L").arg(dir);
         }
         for lib in &inputs.libraries {
             clang.arg(format!("-l{lib}"));
         }
-        clang.arg("-lm").arg("-o").arg(&executable);
-        run_tool(&mut clang, "native link")?;
-        #[cfg(target_os = "macos")]
-        if options.debug {
-            let mut bundle = output.as_os_str().to_owned();
-            bundle.push(".dSYM");
-            run_tool(
-                Command::new("dsymutil")
-                    .arg(&executable)
-                    .arg("-o")
-                    .arg(bundle),
-                "dsymutil",
-            )?;
-        }
-        executable
-    };
-    fs::rename(artifact, output).map_err(|e| format!("cannot install '{}': {e}", output.display()))
+        run_tool(
+            clang
+                .args(self.target.runtime_link_flags())
+                .arg("-o")
+                .arg(output),
+            "native link",
+        )
+    }
+}
+
+#[cfg(feature = "native")]
+fn prepare(
+    dir: &Path,
+    checked: &CheckedProgram,
+    target: DarwinTarget,
+    options: BuildOptions,
+    inputs: &LinkInputs,
+) -> Result<Product, String> {
+    let module = dir.join(if options.emit_llvm {
+        "program.ll"
+    } else {
+        "program.o"
+    });
+    let adapters = ffi::adapters(checked)?;
+    let (bitcode, shims) = compile_shims(dir, adapters, target, options, inputs)?;
+    let runtime = artifact::write(checked, target, options, &module, bitcode.as_deref())?;
+    if options.emit_llvm {
+        return Ok(Product::Llvm(module));
+    }
+    let mut files = vec![module];
+    files.extend(shims);
+    files.extend(runtime);
+    Ok(Product::Objects(NativeObjects {
+        target,
+        files,
+        include: dir.join("include"),
+    }))
 }
 
 #[cfg(feature = "native")]
@@ -236,10 +235,15 @@ fn compile_shims(
     };
     let include_dir = dir.join("include");
     let header = include_dir.join("some_lang_ffi.h");
+    fs::create_dir(&include_dir).map_err(|e| e.to_string())?;
+    write("include/some_event.h", include_str!("some_event.h"))?;
+    write(
+        "include/some_lang_ffi.h",
+        adapters
+            .as_ref()
+            .map_or("#pragma once\n", |a| a.header.as_str()),
+    )?;
     let bitcode = if let Some(adapters) = adapters {
-        fs::create_dir(&include_dir).map_err(|e| e.to_string())?;
-        write("include/some_lang_ffi.h", &adapters.header)?;
-        write("include/some_event.h", include_str!("some_event.h"))?;
         write("rt.h", include_str!("rt.h"))?;
         let source = write("adapters.c", &adapters.source)?;
         let bc = dir.join("adapters.bc");
@@ -302,8 +306,9 @@ fn run_tool(command: &mut Command, step: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{step} failed ({}):\n{}",
+            "{step} failed ({}):\n{}{}",
             result.status,
+            String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         ))
     }

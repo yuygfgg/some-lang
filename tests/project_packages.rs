@@ -1,0 +1,248 @@
+//! Exercise package selection through the installed CLI entry points.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn write(root: &Path, name: &str, source: &str) {
+    let path = root.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, source).unwrap();
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_some-lang"))
+        .current_dir(dir)
+        .env_remove("SOME_LANG_TARGET")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn success(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+const PROJECT: &str = r#"
+manifest_version = 1
+[package]
+name = "demo"
+kind = "project"
+[project]
+default = "app"
+[project.entries]
+app = "src/app.lang"
+other = "other.lang"
+[dependencies.bridge]
+path = "packages/bridge"
+"#;
+
+const LIBRARY: &str = r#"
+manifest_version = 1
+[package]
+name = "bridge"
+kind = "library"
+[some.exports]
+"/bridge" = "api.lang"
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "bridge"
+[[native.cmake]]
+path = "unselected/CMakeLists.txt"
+target = "unused"
+when = { os = ["linux"] }
+"#;
+
+#[test]
+fn entry_discovery_and_library_exports_work_without_native_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(
+        dir,
+        "src/app.lang",
+        "import /bridge as b; fn main() -> void { print_i64(b::answer()); }",
+    );
+    write(dir, "packages/bridge/some.toml", LIBRARY);
+    write(
+        dir,
+        "packages/bridge/api.lang",
+        "export fn answer() -> i64 { 42 }",
+    );
+    write(dir, "other.lang", "fn main() -> void { print_i64(7); }");
+    success(cli(&dir.join("src"), &["check"]));
+    assert_eq!(success(cli(dir, &["run", "--test-output"])), b"42");
+    assert_eq!(
+        success(cli(dir, &["run", "--test-output", "--entry", "other"])),
+        b"7"
+    );
+    assert!(!success(cli(dir, &["dump", "mir", "--entry", "other"])).is_empty());
+    // Explicit files compile independently of the enclosing project's packages.
+    assert!(!cli(dir, &["check", "src/app.lang"]).status.success());
+    success(cli(
+        dir,
+        &["check", "src/app.lang", "--package-root", "packages/bridge"],
+    ));
+    let unknown = cli(dir, &["check", "--entry", "absent"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("absent"));
+}
+
+#[test]
+fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(
+        dir,
+        "src/app.lang",
+        "import /bridge as b; fn main() -> void { print_i64(b::answer()); }",
+    );
+    let bridge = dir.join("packages/bridge");
+    write(
+        &bridge,
+        "some.toml",
+        &format!("{LIBRARY}\n[dependencies.math]\npath = \"../math\"\n"),
+    );
+    write(
+        &bridge,
+        "api.lang",
+        "import /math as m; export fn answer() -> i64 { m::answer() }",
+    );
+    let math = dir.join("packages/math");
+    let manifest = r#"
+        manifest_version = 1
+        [package]
+        name = "math"
+        kind = "library"
+        root = "source"
+        [some.exports]
+        "/math" = "values.lang"
+    "#;
+    write(&math, "some.toml", manifest);
+    write(
+        &math,
+        "source/values.lang",
+        "export fn answer() -> i64 { 19 }",
+    );
+    assert_eq!(success(cli(dir, &["run", "--test-output"])), b"19");
+    for (invalid, expected) in [
+        (
+            manifest.replace("/math", "/bridge"),
+            "duplicate package export",
+        ),
+        (
+            manifest.replace("values.lang", "../outside.lang"),
+            "inside the package",
+        ),
+        (
+            manifest.replace("manifest_version = 1", "manifest_version = 9"),
+            "manifest_version",
+        ),
+    ] {
+        write(&math, "some.toml", &invalid);
+        let output = cli(dir, &["check"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("native project");
+    write(&dir, "some.toml", PROJECT);
+    write(
+        &dir,
+        "src/app.lang",
+        r#"import /bridge as b;
+        fn main() -> void { let t = spawn(b::answer); print_i64(join(move t) as i64); }"#,
+    );
+    write(&dir, "other.lang", "fn main() -> void {}");
+    let lib = dir.join("packages/bridge");
+    write(&lib, "some.toml", LIBRARY);
+    write(
+        &lib,
+        "api.lang",
+        r#"extern "C" fn sample_answer() -> i32 model { model_unknown::<i32>() }
+        export fn answer() -> i32 { unsafe { sample_answer() } }"#,
+    );
+    // An entry that never imports the package can build before its CMake project exists.
+    success(cli(&dir, &["build", "--entry", "other"]));
+    success(cli(&dir, &["build", "--emit-llvm"]));
+    assert!(dir.join("build/app.ll").is_file());
+
+    write(
+        &lib,
+        "CMakeLists.txt",
+        r#"
+        add_library(leaf SHARED leaf.cpp)
+        add_library(backend STATIC backend.cpp)
+        target_link_libraries(backend PRIVATE leaf)
+        some_add_c_shim(bridge bridge.c)
+        target_link_libraries(bridge PRIVATE backend)
+    "#,
+    );
+    write(&lib, "leaf.cpp", "int count() { return 42; }");
+    write(
+        &lib,
+        "backend.cpp",
+        r#"#include <string>
+        int count();
+        extern "C" int answer() { return static_cast<int>(std::string(count(), 'x').size()); }
+    "#,
+    );
+    write(
+        &lib,
+        "bridge.c",
+        "int answer(void); int32_t sample_answer(void) { return answer(); }",
+    );
+    let run = || success(Command::new(dir.join("build/app")).output().unwrap());
+    success(cli(&dir.join("src"), &["build"]));
+    assert_eq!(run(), b"42");
+    let collision = cli(&dir, &["build", "-o", "packages/bridge/bridge.c"]);
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("overwrite C shim"));
+
+    let (other, arch) = if cfg!(target_arch = "aarch64") {
+        ("x86_64-apple-darwin", "x86_64")
+    } else {
+        ("aarch64-apple-darwin", "arm64")
+    };
+    let condition = format!("\n[[native.cmake]]\npath = \"cross/CMakeLists.txt\"\ntarget = \"arch_check\"\nwhen = {{ arch = [\"{arch}\"] }}\n");
+    write(&lib, "some.toml", &format!("{LIBRARY}{condition}"));
+    let missing = cli(&dir, &["build", "--target", other, "-o", "cross-app"]);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cross/CMakeLists.txt"));
+    write(
+        &lib,
+        "cross/CMakeLists.txt",
+        "add_library(arch_check INTERFACE)",
+    );
+    success(cli(&dir, &["build", "--target", other, "-o", "cross-app"]));
+    let architectures = success(
+        Command::new("lipo")
+            .arg("-archs")
+            .arg(dir.join("cross-app"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(String::from_utf8(architectures).unwrap().trim(), arch);
+    write(&lib, "bridge.c", "double sample_answer(void) { return 0; }");
+    let mismatch = cli(&dir, &["build"]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("conflicting types"));
+    assert_eq!(run(), b"42");
+    write(
+        &lib,
+        "bridge.c",
+        "int32_t sample_answer(void) { return 21; }",
+    );
+    success(cli(&dir, &["build"]));
+    assert_eq!(run(), b"21");
+}

@@ -45,8 +45,37 @@ fn clang_for(config: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+// Generate the embedded SDK from the same module directory as the source distribution.
+fn bundle_std() -> std::io::Result<()> {
+    use std::fmt::Write;
+    println!("cargo:rerun-if-changed=std");
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("std");
+    let mut modules = std::fs::read_dir(&root)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    modules.sort();
+    let mut table = String::from("match name {\n");
+    for module in modules {
+        if module.extension() == Some(OsStr::new("lang")) {
+            writeln!(
+                table,
+                "{:?} => Some(include_str!({:?})),",
+                module.file_name().unwrap(),
+                module
+            )
+            .unwrap();
+        }
+    }
+    table.push_str("_ => None,\n}\n");
+    std::fs::write(
+        Path::new(&env::var_os("OUT_DIR").unwrap()).join("std_sources.rs"),
+        table,
+    )
+}
+
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=build.rs");
+    bundle_std().map_err(|e| format!("cannot bundle standard library: {e}"))?;
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return Ok(());
     }

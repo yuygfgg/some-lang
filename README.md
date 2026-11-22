@@ -5,7 +5,8 @@ An experimental compiler with whole-program ownership and borrow checking, a MIR
 ```sh
 cargo build --release                        # native + interpreter (macOS, LLVM 23.1)
 cargo build --release --no-default-features  # interpreter only
-target/release/some-lang build examples/row_pipeline.lang -o row_pipeline && ./row_pipeline
+target/release/some-lang build --manifest-path examples/some.toml
+examples/build/row_pipeline
 ```
 
 - [Language Guide](docs/language-guide.md) — language tour, standard library, C FFI, and CLI

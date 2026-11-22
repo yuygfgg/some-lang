@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+name = "sqlite"
+kind = "library"
+
+[some.exports]
+"/sqlite" = "sqlite.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "sqlite_binding"
