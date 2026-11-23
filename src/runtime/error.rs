@@ -398,6 +398,8 @@ pub enum ExecutionOutcome {
         reason: AbortReason,
         /// The span of the aborting operation.
         span: Span,
+        /// Active call sites in the aborting task, innermost first.
+        callers: Vec<Span>,
         /// Bytes emitted before the abort.
         output: Vec<u8>,
     },

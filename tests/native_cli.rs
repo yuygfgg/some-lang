@@ -251,3 +251,143 @@ fn debug_rebuild_updates_the_dsym_and_preserves_imported_source_lines() {
         }
     }
 }
+
+#[test]
+fn explicit_abort_reports_its_source_without_debug_symbols() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("stop.lang"),
+        "export fn stop() -> void {\n    abort();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lang"),
+        "import ./stop as lib;\nfn main() -> void {\n    lib::stop();\n}\n",
+    )
+    .unwrap();
+    success(build(dir, &["main.lang", "-O2"]));
+    let native = Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(native.status.code(), Some(3));
+    let trace = String::from_utf8(native.stderr).unwrap();
+    assert!(trace.contains("stop.lang:2:5"), "{trace}");
+    assert!(
+        trace.contains("backtrace:\n  0: stop.lang::stop\n"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("  1: main.lang::main\n") && trace.contains("main.lang:3:5"),
+        "{trace}"
+    );
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(dir.join("main"))
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(3));
+
+    let interpreted = Command::new(CLI)
+        .current_dir(dir)
+        .args(["run", "main.lang"])
+        .output()
+        .unwrap();
+    assert_eq!(interpreted.status.code(), Some(3));
+    let trace = String::from_utf8(interpreted.stderr).unwrap();
+    assert!(trace.contains("stop.lang:2:5"), "{trace}");
+    assert!(
+        trace.contains("called at") && trace.contains("main.lang:3:5"),
+        "{trace}"
+    );
+}
+
+#[test]
+fn standalone_executable_prints_checked_abort_frames_in_call_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("math.lang"),
+        "export fn divide(n: i64) -> i64 {\n    99 / n\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lang"),
+        "import ./math as math;\nfn main() -> void {\n    print_i64(math::divide(0));\n}\n",
+    )
+    .unwrap();
+    let install = tempfile::tempdir().unwrap();
+    for flags in [&["-O0"][..], &["-O2"][..], &["-O2", "-g"][..]] {
+        let args = [&["main.lang"][..], flags].concat();
+        success(build(dir, &args));
+        let binary = install.path().join("renamed program");
+        fs::copy(dir.join("main"), &binary).unwrap();
+        let result = Command::new(&binary)
+            .current_dir(install.path())
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(3));
+        assert!(result.stdout.is_empty());
+        let trace = String::from_utf8(result.stderr).unwrap();
+        let lines: Vec<_> = trace.lines().collect();
+        assert_eq!(lines.len(), 6, "{trace}");
+        assert_eq!(lines[0], "program aborted: division by zero");
+        assert_eq!(lines[1], "backtrace:");
+        assert_eq!(lines[2], "  0: math.lang::divide");
+        assert!(lines[3].ends_with("math.lang:2:8"), "{trace}");
+        assert_eq!(lines[4], "  1: main.lang::main");
+        assert!(lines[5].ends_with("main.lang:3:15"), "{trace}");
+    }
+}
+
+#[test]
+fn backtrace_reaches_main_across_recursive_task_stack_segments() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.lang"),
+        "fn walk(n: i64) -> void {\n    if (n == 0) { abort(); }\n    walk(n - 1);\n    print_i64(n);\n}\nfn main() -> void {\n    walk(160);\n}\n",
+    ).unwrap();
+    for level in ["-O0", "-O2"] {
+        success(build(dir, &["main.lang", level]));
+        let result = Command::new(dir.join("main")).output().unwrap();
+        assert_eq!(result.status.code(), Some(3));
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(trace.contains("  0: walk\n"), "{trace}");
+        assert_eq!(trace.matches("main.lang:3:5\n").count(), 160, "{trace}");
+        assert!(trace.contains("  161: main\n"), "{trace}");
+        assert!(trace.ends_with("main.lang:7:5\n"), "{trace}");
+    }
+}
+
+#[test]
+fn stripped_scalar_executable_prints_the_inline_call_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("inline.lang"),
+        "\
+fn half(n: i64) -> i64 {
+    7 / n
+}
+fn relay(n: i64) -> i64 {
+    half(n)
+}
+fn main() -> void {
+    let value = relay(0);
+}
+",
+    )
+    .unwrap();
+    success(build(dir, &["inline.lang", "-O2"]));
+    let binary = dir.join("inline");
+    success(Command::new("strip").arg(&binary).output().unwrap());
+    let result = Command::new(binary).output().unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    let trace = String::from_utf8(result.stderr).unwrap();
+    let file = dir.join("inline.lang").canonicalize().unwrap();
+    let file = file.display();
+    assert_eq!(trace, format!(
+        "program aborted: division by zero\nbacktrace:\n  0: half\n     at {file}:2:7\n  1: relay\n     at {file}:5:5\n  2: main\n     at {file}:8:17\n"
+    ));
+}

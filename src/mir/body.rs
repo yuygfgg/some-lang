@@ -796,6 +796,16 @@ pub struct Body<Ty, Op> {
 /// A typed MIR body with resolved `TypeId` locals and concrete operations.
 pub type TypedBody = Body<TypeId, Operation>;
 
+impl TypedBody {
+    /// Source location for an instruction or its block terminator.
+    pub fn source_span(&self, point: crate::ids::ProgramPoint) -> Option<crate::ids::Span> {
+        Some(match self.point_ref(point)? {
+            PointRef::Operation(op) => op.source.primary,
+            PointRef::Terminator(term) => term.source.primary,
+        })
+    }
+}
+
 /// A reference to either an operation or a block terminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointRef<'a, Op> {

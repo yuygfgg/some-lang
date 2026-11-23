@@ -156,7 +156,7 @@ impl<'m, 'a> Function<'m, 'a> {
                 block.terminator.source.primary,
                 self.module.checked,
             );
-            self.terminator(&block.terminator.kind)?;
+            self.terminator(&block.terminator)?;
         }
         self.module.debug.clear(self.module.ir.builder);
         for (block, yielded) in [(Some(self.done), false), (self.suspended, true)] {
@@ -196,9 +196,9 @@ impl<'m, 'a> Function<'m, 'a> {
         }
         Ok(())
     }
-    fn terminator(&mut self, term: &TerminatorKind) -> Result<()> {
+    fn terminator(&mut self, term: &Terminator) -> Result<()> {
         use TerminatorKind::*;
-        match term {
+        match &term.kind {
             Goto(b) => self.module.ir.br(self.blocks[b.index()]),
             Branch {
                 condition,
@@ -293,6 +293,10 @@ impl<'m, 'a> Function<'m, 'a> {
                             .intrinsic(*id)
                             .ok_or("unregistered intrinsic")?;
                         match intrinsic.name {
+                            "abort" => {
+                                self.module.abort("explicit abort", term.source.primary);
+                                return Ok(());
+                            }
                             "test_emit" => {
                                 return Err("test output requires the MIR interpreter".into());
                             }
@@ -345,11 +349,7 @@ impl<'m, 'a> Function<'m, 'a> {
                     .ir
                     .br(self.suspended.ok_or("suspend in ordinary function")?);
             }
-            Abort => {
-                let name = self.module.ir.bytes(b"source abort");
-                self.module.ir.call("rt_abort", Void, &[name]);
-                self.module.ir.unreachable();
-            }
+            Abort => self.module.abort("source abort", term.source.primary),
             Unreachable => self.module.ir.unreachable(),
         }
         Ok(())

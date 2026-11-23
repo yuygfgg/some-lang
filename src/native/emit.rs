@@ -114,6 +114,7 @@ pub(super) fn emit(
     let main_id = program.body_of[&main.def_id];
     let entry = module.instance(main_id, Vec::new())?;
     let f = module.ir.function("main", I32, &[], false);
+    module.debug.wrapper(module.ir.builder, f, main_id, checked);
     let block = module.ir.block(f, "entry");
     module.ir.position(block);
     let ids = [
@@ -262,6 +263,16 @@ fn prune_unreachable(
 }
 
 impl Module<'_> {
+    fn abort(&mut self, reason: &str, span: crate::ids::Span) {
+        let location = self.checked.program.sources.display_location(span);
+        let detail = location.map(|at| format!("{reason} at {at}"));
+        let message = self
+            .ir
+            .bytes(detail.as_deref().unwrap_or(reason).as_bytes());
+        self.ir.call("rt_abort", Void, &[message]);
+        self.ir.unreachable();
+    }
+
     fn frame_cleanup(&mut self, id: BodyId) -> Result<Value> {
         if let Some(&f) = self.frame_cleanups.get(&id) {
             return Ok(f);

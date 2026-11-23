@@ -16,6 +16,7 @@ pub fn compile(binary: &Path, optimize: bool) {
             "tests/support/macos/native_scheduler.c",
             &format!("tests/support/macos_{arch}/scheduler_task.S"),
             "src/native/stacklet.c",
+            "src/native/abort.c",
             &format!("src/native/stack_darwin_{arch}.S"),
             "-o",
         ])

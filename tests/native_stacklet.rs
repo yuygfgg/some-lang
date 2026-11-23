@@ -63,6 +63,7 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
                     "-Isrc/native",
                     &format!("tests/support/macos_{arch}/native_stacklet.S"),
                     "src/native/stacklet.c",
+                    "src/native/abort.c",
                     &format!("src/native/stack_darwin_{arch}.S"),
                 ])
                 .arg(&object)
@@ -74,5 +75,12 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
         let bad = native::run_command(Command::new(&binary).arg("bad-park")).unwrap();
         assert_eq!(bad.status.code(), Some(4));
         assert!(String::from_utf8_lossy(&bad.stderr).contains("park requires the running task"));
+        let abort = native::run_command(Command::new(&binary).arg("abort")).unwrap();
+        assert_eq!(abort.status.code(), Some(3));
+        let trace = String::from_utf8(abort.stderr).unwrap();
+        assert_eq!(trace.matches("  walk_impl\n").count(), 24, "{trace}");
+        assert_eq!(trace.matches("  large_impl\n").count(), 1, "{trace}");
+        assert!(trace.matches("  sl_stack_gate\n").count() >= 2, "{trace}");
+        assert!(trace.ends_with("  sl_stack_start\n"), "{trace}");
     }
 }

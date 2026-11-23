@@ -70,10 +70,19 @@ realignment above 16 bytes, and unknown machine library calls. Native builds
 use the matching LLVM installation's `llc`, `llvm-nm`, `llvm-objcopy`, and
 Clang. The `--emit-llvm` output precedes these target-specific steps.
 
+On a source abort, Darwin libunwind reads the call frames on the worker and
+task stacks. The stack gate's DWARF CFI describes the caller's saved registers
+on the old stack. The task entry marks its return address as undefined. The
+walker stops there after visiting every active stack segment. At build time,
+the compiler reads DWARF from the generated object. It stores function-relative
+PC ranges, inline callers, and source locations in a read-only Mach-O section.
+The linker resolves the function addresses. The abort reporter reads the table
+in process. The walk reads active frames and then the process exits with code 3.
+Normal calls and stack switches require no trace bookkeeping.
+
 Each worker installs an alternate signal stack. An unblocked custom signal handler must
-use `SA_ONSTACK` throughout the worker's lifetime. Source-level unwinding
-across stacklets and third-party sanitizer
-support are outside the supported configuration. A synchronous C callback
+use `SA_ONSTACK` throughout the worker's lifetime. Exception propagation across
+stacklets and third-party sanitizers are outside the supported configuration. A synchronous C callback
 must return to its C caller without parking.
 
 **Verification**

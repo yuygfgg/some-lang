@@ -136,7 +136,7 @@ fn inputs_file(
         path_arg(&runtime)?
     )
     .unwrap();
-    for flag in objects.target.runtime_link_flags() {
+    for flag in objects.link_flags() {
         writeln!(
             script,
             "target_link_libraries(some_program PRIVATE {})",

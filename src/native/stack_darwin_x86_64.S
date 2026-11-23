@@ -32,6 +32,8 @@ _sl_swap_context:
 
 .globl _sl_stack_start
 _sl_stack_start:
+    .cfi_startproc
+    .cfi_undefined %rip
     movq SL_TASK_OUT(%r12), %rdi
     movq SL_TASK_ENV(%r12), %rsi
     movq SL_TASK_ARGS(%r12), %rdx
@@ -40,6 +42,7 @@ _sl_stack_start:
     movq %r12, %rdi
     call _sl_stack_suspend
     ud2
+    .cfi_endproc
 
 .globl _sl_stack_suspend
 _sl_stack_suspend:
@@ -67,6 +70,7 @@ Lbad_park:
    intact. No stack space is consumed during lookup and the capacity check. */
 .globl _sl_stack_gate
 _sl_stack_gate:
+    .cfi_startproc
     movq %rax, %xmm8
     movq %r10, %xmm9
     movq %gs:0, %rax              /* Darwin x86-64 pthread self pointer */
@@ -108,18 +112,27 @@ Ldirect:
     movq %xmm8, %rax
     jmp *%r11
 
+/* The CFA stays on the caller's stack while the target runs on another stack. */
 .macro switch_to_worker
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
     pushq %r12
+    .cfi_def_cfa_offset 24
+    .cfi_offset %r12, -24
     pushq %r13
+    .cfi_def_cfa_offset 32
+    .cfi_offset %r13, -32
     movq %rsp, %r12
+    .cfi_def_cfa %r12, 32
     movq %xmm10, %r13
     movq SL_TASK_OWNER(%r13), %rax
     movq SL_CONTEXT_SP(%rax), %rsp
 .endm
 
 Lborrow:
+    .cfi_remember_state
     switch_to_worker
     incq SL_TASK_WORKER_CALLS(%r13)
     movq %xmm8, %rax
@@ -127,6 +140,7 @@ Lborrow:
     jmp Lreturn
 
 Lgrow:
+    .cfi_restore_state
     switch_to_worker
     /* The allocator may clobber every incoming argument. Save them on
        the worker's stack, then call the target on the new segment. */
@@ -187,10 +201,18 @@ Lgrow:
     popq %rax
 Lreturn:
     movq %r12, %rsp
+    .cfi_def_cfa %rsp, 32
     popq %r13
+    .cfi_def_cfa_offset 24
+    .cfi_restore %r13
     popq %r12
+    .cfi_def_cfa_offset 16
+    .cfi_restore %r12
     popq %rbp
+    .cfi_def_cfa_offset 8
+    .cfi_restore %rbp
     ret
+    .cfi_endproc
 
 .globl _sl_call_on_stacklet
 _sl_call_on_stacklet:

@@ -11,7 +11,7 @@ static _Noreturn void fail(int code, const char *message) {
 
 static void *allocate(size_t count, size_t size) {
     void *p = calloc(count, size);
-    if (!p && count) fail(3, "allocation failed");
+    if (!p && count) rt_abort("allocation failed");
     return p;
 }
 

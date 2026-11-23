@@ -509,7 +509,7 @@ pub fn analyze_main(
         Err(AnalysisFailure::Unsupported(unsupported)) => {
             let span = bodies
                 .get(&unsupported.body)
-                .and_then(|owner| point_source(owner, unsupported.point))
+                .and_then(|owner| owner.source_span(unsupported.point))
                 .unwrap_or(value.span);
             use crate::analysis::UnsupportedFeature;
             let message = match unsupported.feature {
@@ -531,7 +531,7 @@ pub fn analyze_main(
         Err(AnalysisFailure::Preparation { body, error }) => {
             let span = bodies
                 .get(&body)
-                .and_then(|owner| point_source(owner, ProgramPoint::new(owner.entry, 0)))
+                .and_then(|owner| owner.source_span(ProgramPoint::new(owner.entry, 0)))
                 .unwrap_or(value.span);
             return Err(vec![Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
@@ -549,7 +549,7 @@ pub fn analyze_main(
                 incomplete
                     .body
                     .and_then(|id| bodies.get(&id))
-                    .and_then(|body| point_source(body, incomplete.point?))
+                    .and_then(|body| body.source_span(incomplete.point?))
                     .unwrap_or(value.span),
             )])
         }
@@ -575,7 +575,7 @@ pub fn analyze_main(
             let owner = bodies.get(&data.key().body);
             for (point, reason) in &data.bad_reasons {
                 let span = owner
-                    .and_then(|body| point_source(body, *point))
+                    .and_then(|body| body.source_span(*point))
                     .unwrap_or(value.span);
                 let capture = owner.and_then(|body| {
                     let source = match body.operation_at(*point)?.kind {
@@ -603,7 +603,7 @@ pub fn analyze_main(
                             .get(waiter.caller)
                             .and_then(|caller| bodies.get(&caller.key().body));
                         if let Some(call) =
-                            caller.and_then(|body| point_source(body, waiter.call_point))
+                            caller.and_then(|body| body.source_span(waiter.call_point))
                         {
                             failures
                                 .entry((
@@ -846,7 +846,7 @@ pub(crate) fn prepare_program(
                 return Err(vec![Diagnostic::new(
                     code,
                     message,
-                    point_source(body, ProgramPoint::new(body.entry, 0))
+                    body.source_span(ProgramPoint::new(body.entry, 0))
                         .unwrap_or(Span::synthetic()),
                 )]);
             }
@@ -961,7 +961,7 @@ fn execute_checked_with_location(
     let span = machine
         .activations()
         .last()
-        .and_then(|activation| point_source(runtime.body(activation.body)?, activation.point))
+        .and_then(|activation| runtime.body(activation.body)?.source_span(activation.point))
         .unwrap_or(Span::synthetic());
     (outcome, span)
 }
@@ -1087,15 +1087,6 @@ fn parse_i64_layout(definitions: &Definitions) -> Option<ParseI64Layout> {
     })
 }
 
-fn point_source(body: &TypedBody, point: ProgramPoint) -> Option<Span> {
-    body.operation_at(point)
-        .map(|operation| operation.source.primary)
-        .or_else(|| {
-            body.terminator_at(point)
-                .map(|terminator| terminator.source.primary)
-        })
-}
-
 fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> RuntimeLayouts {
     let mut layouts = RuntimeLayouts::new();
     for (_, definition_id) in definitions.type_names() {
@@ -1148,6 +1139,7 @@ fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> RuntimeLayo
 pub struct Notice {
     pub message: String,
     pub span: Span,
+    pub callers: Vec<Span>,
 }
 
 impl Notice {
@@ -1155,6 +1147,7 @@ impl Notice {
         Self {
             message: message.into(),
             span,
+            callers: Vec::new(),
         }
     }
 }
@@ -1190,16 +1183,11 @@ impl CliOutcome {
         if let Some(notice) = &self.notice {
             out.push_str(&notice.message);
             out.push('\n');
-            if !notice.span.is_synthetic() {
-                if let Some(file) = sources.file(notice.span.file) {
-                    if let Some(start) = file.line_col(notice.span.start) {
-                        out.push_str(&format!(
-                            "  --> {}:{}:{}\n",
-                            crate::source::display_name(file.name()),
-                            start.display_line(),
-                            start.display_column()
-                        ));
-                    }
+            for (label, span) in std::iter::once(("-->", &notice.span))
+                .chain(notice.callers.iter().map(|span| ("called at", span)))
+            {
+                if let Some(location) = sources.display_location(*span) {
+                    out.push_str(&format!("  {label} {location}\n"));
                 }
             }
         }
@@ -1366,6 +1354,7 @@ fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcom
         ExecutionOutcome::Aborted {
             reason,
             span,
+            callers,
             output,
         } => {
             let span = if span.is_synthetic() { location } else { span };
@@ -1373,7 +1362,11 @@ fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcom
                 code: EXIT_SOURCE_ABORT,
                 diagnostics: Vec::new(),
                 usage: None,
-                notice: Some(Notice::new(format!("program aborted: {reason}"), span)),
+                notice: Some(Notice {
+                    message: format!("program aborted: {reason}"),
+                    span,
+                    callers,
+                }),
                 output,
             }
         }

@@ -4,7 +4,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -91,11 +90,6 @@ void rt_variant_ids(int32_t some, int32_t none, int32_t ok, int32_t err, int32_t
     layout_incomplete = incomplete;
 }
 
-_Noreturn void rt_abort(const char *reason) {
-    fflush(stdout);
-    fprintf(stderr, "program aborted: %s\n", reason);
-    exit(3);
-}
 static void *allocate(size_t n, size_t size) {
     if (size && n > SIZE_MAX / size)
         rt_abort("allocation size overflow");
@@ -886,11 +880,6 @@ void prelude_release(rt_cell *dst, rt_cell *owner) {
 
 void prelude_publish(rt_cell *dst, rt_cell *owner) {
     prelude_release(dst, owner);
-}
-
-void prelude_abort(rt_cell *dst) {
-    (void)dst;
-    rt_abort("explicit abort");
 }
 
 void prelude_bit_cast(rt_cell *dst, rt_cell *value) {

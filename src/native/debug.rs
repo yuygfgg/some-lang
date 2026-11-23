@@ -127,15 +127,13 @@ impl DebugInfo {
             .map_or(1, |p| p.display_line());
         unsafe {
             let ty = LLVMDIBuilderCreateSubroutineType(self.builder, file, null_mut(), 0, 0);
-            let mut len = 0;
-            let linkage = LLVMGetValueName2(function, &mut len);
             self.scope = LLVMDIBuilderCreateFunction(
                 self.builder,
                 file,
                 name.as_ptr().cast(),
                 name.len(),
-                linkage,
-                len,
+                c"".as_ptr(),
+                0,
                 file,
                 line,
                 ty,
@@ -146,6 +144,24 @@ impl DebugInfo {
                 self.optimized.into(),
             );
             LLVMSetSubprogram(function, self.scope);
+        }
+    }
+
+    /// Keep the source locations of code inlined into a compiler-generated entry.
+    pub(super) fn wrapper(
+        &mut self,
+        builder: LLVMBuilderRef,
+        function: LLVMValueRef,
+        id: BodyId,
+        checked: &CheckedProgram,
+    ) {
+        self.function(function, id, checked);
+        if !self.scope.is_null() {
+            unsafe {
+                let loc =
+                    LLVMDIBuilderCreateDebugLocation(self.context, 0, 0, self.scope, null_mut());
+                LLVMSetCurrentDebugLocation2(builder, loc);
+            }
         }
     }
 

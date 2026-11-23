@@ -63,7 +63,6 @@ void prelude_try_claim(rt_cell *dst, rt_cell *handle);
 void prelude_claim_mut(rt_cell *dst, rt_cell *claim);
 void prelude_release(rt_cell *dst, rt_cell *owner);
 void prelude_publish(rt_cell *dst, rt_cell *owner);
-void prelude_abort(rt_cell *dst);
 void prelude_bit_cast(rt_cell *dst, rt_cell *value);
 void prelude_parse_i64(rt_cell *dst, rt_cell *text);
 void prelude_array(rt_cell *dst);

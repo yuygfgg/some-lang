@@ -1043,11 +1043,7 @@ impl<'a> Machine<'a> {
     ) -> ExecResult<PlaceRef> {
         let mut cell = self.local_cell(index, place.base)?;
         let span = body
-            .point_ref(self.activations[index].point)
-            .map(|point| match point {
-                crate::mir::PointRef::Operation(op) => op.source.primary,
-                crate::mir::PointRef::Terminator(term) => term.source.primary,
-            })
+            .source_span(self.activations[index].point)
             .unwrap_or_else(Span::synthetic);
         let temporary = place.projections.is_empty()
             && body
@@ -7832,7 +7828,15 @@ impl<'a> Machine<'a> {
             },
             InterpreterError::Abort { reason, span } => {
                 self.trace.push(TraceEvent::Abort { kind: reason.kind });
+                let callers = self
+                    .activations
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .filter_map(|frame| self.program.body(frame.body)?.source_span(frame.point))
+                    .collect();
                 ExecutionOutcome::Aborted {
+                    callers,
                     reason,
                     span,
                     output: self.output.clone(),

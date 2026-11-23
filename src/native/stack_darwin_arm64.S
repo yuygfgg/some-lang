@@ -36,6 +36,8 @@ _sl_swap_context:
 
 .globl _sl_stack_start
 _sl_stack_start:
+    .cfi_startproc
+    .cfi_undefined x30
     ldr x16, [x19, #SL_TASK_ENTRY]
     ldp x0, x1, [x19, #SL_TASK_OUT]
     ldr x2, [x19, #SL_TASK_ARGS]
@@ -44,6 +46,7 @@ _sl_stack_start:
     strb w9, [x19, #SL_TASK_FINISHED]
     mov x0, x19
     b _sl_stack_suspend
+    .cfi_endproc
 
 .globl _sl_stack_suspend
 _sl_stack_suspend:
@@ -70,6 +73,7 @@ Lbad_park:
    The compiler checks that arguments fit the Darwin argument registers. */
 .globl _sl_stack_gate
 _sl_stack_gate:
+    .cfi_startproc
     mrs x11, TPIDRRO_EL0
     and x11, x11, #-8
     lsr x12, x11, #12
@@ -132,17 +136,25 @@ Ldirect:
     add sp, sp, #208
 .endm
 
+/* The CFA stays on the caller's stack while the target runs on another stack. */
 .macro switch_to_worker
     stp x29, x30, [sp, #-32]!
+    .cfi_def_cfa sp, 32
+    .cfi_offset x29, -32
+    .cfi_offset x30, -24
     mov x29, sp
     stp x19, x20, [sp, #16]
+    .cfi_offset x19, -16
+    .cfi_offset x20, -8
     mov x19, sp
+    .cfi_def_cfa x19, 32
     mov x20, x10
     ldr x11, [x9, #SL_CONTEXT_SP]
     mov sp, x11
 .endm
 
 Lborrow:
+    .cfi_remember_state
     ldr x11, [x10, #SL_TASK_WORKER_CALLS]
     add x11, x11, #1
     str x11, [x10, #SL_TASK_WORKER_CALLS]
@@ -151,6 +163,7 @@ Lborrow:
     b Lreturn
 
 Lgrow:
+    .cfi_restore_state
     switch_to_worker
     save_arguments
     mov x0, x20
@@ -173,9 +186,16 @@ Lgrow:
     restore_arguments
 Lreturn:
     mov sp, x19
+    .cfi_def_cfa sp, 32
     ldp x19, x20, [sp, #16]
+    .cfi_restore x19
+    .cfi_restore x20
     ldp x29, x30, [sp], #32
+    .cfi_def_cfa sp, 0
+    .cfi_restore x29
+    .cfi_restore x30
     ret
+    .cfi_endproc
 
 .globl _sl_call_on_stacklet
 _sl_call_on_stacklet:

@@ -85,7 +85,7 @@ static void checked(int error) {
 
 static void *allocate(size_t count, size_t size) {
     void *memory = calloc(count, size);
-    if (!memory) fail(3, "task allocation failed");
+    if (!memory) rt_abort("task allocation failed");
     return memory;
 }
 
@@ -272,10 +272,10 @@ int64_t some_selector_add(void *handle, void *source) {
     int64_t index = -1;
     if (!s->cancel->ready) {
         if (s->count == s->capacity) {
-            if (s->capacity > SIZE_MAX / 2 / sizeof(*s->members)) fail(3, "selector is too large");
+            if (s->capacity > SIZE_MAX / 2 / sizeof(*s->members)) rt_abort("selector is too large");
             size_t n = s->capacity ? s->capacity * 2 : 4;
             external_event **members = realloc(s->members, n * sizeof(*members));
-            if (!members) fail(3, "selector allocation failed");
+            if (!members) rt_abort("selector allocation failed");
             s->members = members;
             s->capacity = n;
         }

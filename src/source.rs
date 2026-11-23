@@ -166,6 +166,18 @@ pub struct SourceMap {
 }
 
 impl SourceMap {
+    /// Format a source position for a human-readable diagnostic.
+    pub(crate) fn display_location(&self, span: Span) -> Option<String> {
+        let file = self.file(span.file)?;
+        let start = file.line_col(span.start)?;
+        Some(format!(
+            "{}:{}:{}",
+            display_name(file.name()),
+            start.display_line(),
+            start.display_column()
+        ))
+    }
+
     pub fn new() -> Self {
         Self {
             files: Vec::new(),

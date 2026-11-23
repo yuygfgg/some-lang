@@ -15,6 +15,8 @@ mod stack_abi;
 #[cfg(feature = "native")]
 mod stack_codegen;
 mod target;
+#[cfg(feature = "native")]
+mod trace;
 pub use target::DarwinTarget;
 
 #[cfg(feature = "native")]
@@ -154,6 +156,7 @@ enum Product {
 #[cfg(feature = "native")]
 struct NativeObjects {
     target: DarwinTarget,
+    debug: bool,
     files: Vec<PathBuf>,
     include: PathBuf,
     runtime: PathBuf,
@@ -161,6 +164,14 @@ struct NativeObjects {
 
 #[cfg(feature = "native")]
 impl NativeObjects {
+    fn link_flags(&self) -> impl Iterator<Item = &'static str> {
+        // The default executable only needs the trace table. Its temporary
+        // DWARF object is gone after the build, so omit the linker debug map.
+        ["-pthread", "-lm"]
+            .into_iter()
+            .chain((!self.debug).then_some("-Wl,-S"))
+    }
+
     fn link(&self, output: &Path, inputs: &LinkInputs) -> Result<(), String> {
         let mut clang =
             Command::new(std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into()));
@@ -176,7 +187,7 @@ impl NativeObjects {
         run_tool(
             clang
                 .arg(&self.runtime)
-                .args(self.target.runtime_link_flags())
+                .args(self.link_flags())
                 .arg("-o")
                 .arg(output),
             "native link",
@@ -203,7 +214,9 @@ fn prepare(
     if options.emit_llvm {
         return Ok(Product::Llvm(module));
     }
-    let mut files = vec![module];
+    let table = trace::write(&module)
+        .map_err(|e| format!("cannot build the native backtrace table: {e}"))?;
+    let mut files = vec![module, table];
     files.extend(shims);
     files.extend(gates);
     let archive = dir.join("libsome_runtime.a");
@@ -211,6 +224,7 @@ fn prepare(
         .map_err(|e| format!("cannot stage native runtime: {e}"))?;
     Ok(Product::Objects(NativeObjects {
         target,
+        debug: options.debug,
         files,
         include: dir.join("include"),
         runtime: archive,

@@ -20,12 +20,6 @@ impl DarwinTarget {
         }
     }
 
-    /// Flags required by the Darwin runtime in either final link driver.
-    #[cfg(feature = "native")]
-    pub(super) fn runtime_link_flags(self) -> &'static [&'static str] {
-        &["-pthread", "-lm"]
-    }
-
     /// Default output target for the CLI and library.
     pub fn from_env() -> Result<Self, String> {
         match std::env::var("SOME_LANG_TARGET") {

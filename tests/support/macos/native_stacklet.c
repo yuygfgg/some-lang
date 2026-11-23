@@ -71,8 +71,16 @@ indirect_result indirect_impl(uintptr_t seed) {
 
 static atomic_bool arm_signal;
 static volatile sig_atomic_t delivered;
+static bool abort_on_resume;
 static uintptr_t signal_low, signal_high;
 static pthread_t receiver;
+
+static void abort_from_worker(rt_cell *out, rt_cell *env, rt_cell **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    rt_abort("resumed task");
+}
 
 static void on_signal_stack(rt_cell *out, rt_cell *env, rt_cell **args) {
     (void)env;
@@ -174,6 +182,7 @@ void large_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
     while (!delivered) {}
     assert(delivered == 1);
     check_registers(&f->stack);
+    if (abort_on_resume) sl_on_worker_stack(out, env, args, abort_from_worker);
 #if defined(__x86_64__)
     sl_on_worker_stack(out, env, args, check_task_rounding);
 #endif
@@ -191,6 +200,7 @@ void bad_park_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
 }
 
 int main(int argc, char **argv) {
+    abort_on_resume = argc > 1 && strcmp(argv[1], "abort") == 0;
     struct sigaction action = { .sa_handler = handler, .sa_flags = SA_ONSTACK };
     sigemptyset(&action.sa_mask);
     assert(sigaction(SIGUSR1, &action, NULL) == 0);

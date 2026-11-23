@@ -145,6 +145,7 @@ fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Resul
         "io_darwin.h",
         "io_darwin.c",
         "io.c",
+        "abort.c",
         "stacklet.c",
         "scheduler.c",
         entry,

@@ -3,6 +3,7 @@
 
 use super::DarwinTarget;
 use llvm_sys::core::*;
+use llvm_sys::debuginfo::{LLVMInstructionGetDebugLoc, LLVMInstructionSetDebugLoc};
 use llvm_sys::prelude::*;
 use llvm_sys::target::{LLVMABIAlignmentOfType, LLVMGetModuleDataLayout};
 use llvm_sys::{LLVMCallConv, LLVMLinkage, LLVMOpcode, LLVMTailCallKind, LLVMTypeKind};
@@ -143,7 +144,7 @@ unsafe fn record_call(
     for (i, &arg) in args.iter().enumerate() {
         LLVMBuildStore(builder, arg, gep(slot, i as u32));
     }
-    LLVMBuildCall2(
+    let replacement = LLVMBuildCall2(
         builder,
         thunk_ty,
         thunk,
@@ -151,6 +152,7 @@ unsafe fn record_call(
         1,
         c"".as_ptr(),
     );
+    LLVMInstructionSetDebugLoc(replacement, LLVMInstructionGetDebugLoc(call));
     if has_result {
         let loaded = LLVMBuildLoad2(builder, result, gep(slot, count), c"".as_ptr());
         LLVMReplaceAllUsesWith(call, loaded);

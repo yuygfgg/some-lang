@@ -105,7 +105,7 @@ You can run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta ins
 Useful `build` flags:
 - `-o <path>` — Output executable path. A direct file build uses the source path without its extension. A project build uses `build/<entry-name>` under the package root.
 - `-O0` / `-O2` — Optimization level (default: `-O0`).
-- `-g` — Emit source file names, function names, and line tables. On macOS, `dsymutil` must be on `PATH`; keep the generated `.dSYM` bundle next to the executable. (Local variables and suspended generator frames do not yet have debugger descriptions.)
+- `-g` — Emit debug information for a debugger. Native builds use `dsymutil` to write a matching `.dSYM` bundle next to the executable. Every native executable includes source locations for abort reports.
 - `--emit-llvm` — Write the verified LLVM IR module (including reachable runtime bitcode) to a `.ll` file. Note that this precedes machine-frame measurement and stack-gate assembly; use a normal build to run task programs.
 - `--c-shim`, `-I`, `-L`, `-l` — C FFI compilation and linking options (see [Section 16](#16-c-ffi-unsafe-calls-and-shadow-functions)).
 
@@ -1687,6 +1687,24 @@ error[C001]: copy requires a readable value
 ### Runtime Aborts and Limits
 
 Explicit `abort()` calls and checked runtime failures (out-of-bounds index, integer overflow, division by zero, invalid numeric conversion) stop immediately with exit code `3`, preserving previously written output and skipping language destructors.
+
+An explicit `abort()` reports its source file, line, and column. The interpreter
+also lists the active call sites of the task that aborted.
+
+A native executable prints the failure reason and the active source calls to
+stderr. Each frame shows the function name and source location, starting at
+the failure. The trace crosses task stack segments and calls that borrow the
+worker stack. Optimized builds include inline calls recorded by LLVM. If the
+task has no source frames, the report shows native symbols and image offsets.
+
+```text
+program aborted: division by zero
+backtrace:
+  0: math.lang::divide
+     at /project/math.lang:2:8
+  1: main.lang::main
+     at /project/main.lang:3:15
+```
 
 The `run` interpreter enforces a default budget of **500,000 MIR instructions** so infinite loops terminate cleanly:
 

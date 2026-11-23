@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 use llvm_sys::bit_reader::LLVMParseBitcodeInContext2;
 use llvm_sys::core::*;
+use llvm_sys::debuginfo::LLVMGetSubprogram;
 use llvm_sys::error::*;
 use llvm_sys::linker::LLVMLinkModules2;
 use llvm_sys::prelude::*;
@@ -171,6 +172,21 @@ impl Module {
         LLVMDisposeMessage(err);
         Ok(())
     }
+
+    /// Demand a frame rule at each call, including calls in generated ABI thunks.
+    unsafe fn require_unwind_tables(&self) {
+        let key = c"uwtable";
+        let kind = LLVMGetEnumAttributeKindForName(key.as_ptr(), key.to_bytes().len());
+        let sync = LLVMCreateEnumAttribute(self.context, kind, 1);
+        let index = llvm_sys::LLVMAttributeFunctionIndex;
+        let mut f = LLVMGetFirstFunction(self.module);
+        while !f.is_null() {
+            if LLVMIsDeclaration(f) == 0 && LLVMGetEnumAttributeAtIndex(f, index, kind).is_null() {
+                LLVMAddAttributeAtIndex(f, index, sync);
+            }
+            f = LLVMGetNextFunction(f);
+        }
+    }
 }
 
 pub(super) fn write(
@@ -184,7 +200,12 @@ pub(super) fn write(
         CString::new(output.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     unsafe {
         let m = Module::new(target, options.optimize, adapters)?;
-        let mut debug = DebugInfo::new(m.module, checked, options.debug, options.optimize);
+        let mut debug = DebugInfo::new(
+            m.module,
+            checked,
+            options.debug || !options.emit_llvm,
+            options.optimize,
+        );
         emit::emit(checked, m.module, &mut debug)?;
         drop(debug);
         m.verify()?;
@@ -193,12 +214,30 @@ pub(super) fn write(
         } else {
             c"globaldce"
         })?;
-        m.verify()?;
-        if !options.emit_llvm && !LLVMGetNamedFunction(m.module, c"sl_run_root".as_ptr()).is_null()
-        {
-            super::stack_abi::prepare(m.module, target)?;
+        let task_stacks = !options.emit_llvm
+            && !LLVMGetNamedFunction(m.module, c"sl_run_root".as_ptr()).is_null();
+        if task_stacks {
             m.verify()?;
+            super::stack_abi::prepare(m.module, target)?;
+        }
+        m.require_unwind_tables();
+        m.verify()?;
+        if task_stacks {
             return super::stack_codegen::write(m.module, target, options, output).map(Some);
+        }
+        // The trace table refers to the machine function after final link layout.
+        // Stack gates already give their implementations hidden external symbols.
+        if !options.emit_llvm {
+            let mut f = LLVMGetFirstFunction(m.module);
+            while !f.is_null() {
+                if !LLVMGetSubprogram(f).is_null()
+                    && LLVMGetLinkage(f) == LLVMLinkage::LLVMInternalLinkage
+                {
+                    LLVMSetLinkage(f, LLVMLinkage::LLVMExternalLinkage);
+                    LLVMSetVisibility(f, llvm_sys::LLVMVisibility::LLVMHiddenVisibility);
+                }
+                f = LLVMGetNextFunction(f);
+            }
         }
         let mut err = null_mut();
         let failed = if options.emit_llvm {

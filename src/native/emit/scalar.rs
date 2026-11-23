@@ -208,7 +208,9 @@ pub(super) fn declare(module: &mut Module<'_>, body: &TypedBody) -> Value {
 pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) -> Result<()> {
     let function = declare(module, body);
     let result = scalar_type(module, body.locals[body.return_local].ty);
-    module.debug.clear(module.ir.builder);
+    module
+        .debug
+        .wrapper(module.ir.builder, wrapper, body.id, module.checked);
     module.ir.position(module.ir.block(wrapper, "entry"));
     let mut args = Vec::new();
     for (_, local) in body
@@ -236,6 +238,7 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
         .call("rt_scalar", Abi::Void, &[module.ir.param(wrapper, 0), bits]);
     module.ir.ret(None);
 
+    module.debug.clear(module.ir.builder);
     module.debug.function(function, body.id, module.checked);
     module.ir.position(module.ir.block(function, "entry"));
     let mut slots = Vec::new();
@@ -344,11 +347,9 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
                 let v = (result != Scalar::Unit).then(|| frame.load(body.return_local).1);
                 frame.module.ir.ret(v);
             }
-            TerminatorKind::Abort => {
-                let reason = frame.module.ir.bytes(b"source abort");
-                frame.module.ir.call("rt_abort", Abi::Void, &[reason]);
-                frame.module.ir.unreachable();
-            }
+            TerminatorKind::Abort => frame
+                .module
+                .abort("source abort", block.terminator.source.primary),
             TerminatorKind::Unreachable => frame.module.ir.unreachable(),
             _ => unreachable!("unsupported scalar terminator"),
         }
