@@ -166,16 +166,6 @@ pub enum NumericValue {
     Float(FloatValue),
 }
 
-impl NumericValue {
-    /// The MIR numeric type of this value.
-    pub const fn numeric_type(self) -> NumericType {
-        match self {
-            NumericValue::Integer(value) => NumericType::Integer(value.ty()),
-            NumericValue::Float(value) => NumericType::Float(value.ty()),
-        }
-    }
-}
-
 pub use crate::types::IntTypeExt;
 
 fn mask(ty: IntType) -> u64 {

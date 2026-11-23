@@ -16,89 +16,17 @@
 //! obligations. The static mask tracks the finite prepared group-role
 //! vocabulary only.
 
+#[path = "support/coverage.rs"]
+pub mod coverage;
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeSet;
 
-use some_lang::analysis::{AnalysisLimits, GroupMask, MustFact, GROUP_MASK_BITS};
-use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
-    CompiledProgram,
-};
-use some_lang::ids::{BodyId, DomainPortId, ProgramPoint};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
-}
-
-fn check_ok(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
-
-fn check_rejected(name: &str, text: &str) -> Vec<some_lang::diagnostic::Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
-
-fn analyze(name: &str, text: &str) -> AnalysisReport {
-    let program = compile(name, text);
-    analyze_main(&program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a complete analysis, got {diagnostics:?}"))
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct CoverFact {
-    body: BodyId,
-    point: ProgramPoint,
-    port: DomainPortId,
-    mask: GroupMask,
-}
-
-fn cover_facts(report: &AnalysisReport) -> BTreeSet<CoverFact> {
-    let mut facts = BTreeSet::new();
-    for (_, context) in report.analysis.contexts.iter() {
-        for (point, state) in &context.nodes {
-            for (_, base) in state.iter() {
-                let Some(must) = base.must() else {
-                    continue;
-                };
-                for fact in must {
-                    if let MustFact::Covers(port, mask) = *fact {
-                        facts.insert(CoverFact {
-                            body: context.key().body,
-                            point: *point,
-                            port,
-                            mask,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    facts
-}
-
-fn main_body(report: &AnalysisReport) -> BodyId {
-    report
-        .analysis
-        .contexts
-        .get(report.root)
-        .expect("root context")
-        .key()
-        .body
-}
+use coverage::{analyze, cover_facts, main_body, CoverFact};
+use program::{capability_rejection as check_rejected, checked as check_ok};
+use some_lang::analysis::GROUP_MASK_BITS;
+use some_lang::driver::AnalysisReport;
 
 fn main_cover_facts(report: &AnalysisReport) -> BTreeSet<CoverFact> {
     let body = main_body(report);
@@ -285,21 +213,6 @@ fn wrong_source_with_a_shared_allocation_site_is_rejected() {
          drop right;\n\
      }\n";
     check_rejected("coverage_same_origin.lang", source);
-}
-
-#[test]
-fn row_pipeline_check_run_and_output_are_unchanged() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let checked = check_ok("examples/row_pipeline.lang", source);
-    let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
-    let output = match outcome {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected row_pipeline to return normally, got {other:?}"),
-    };
-    assert_eq!(
-        output,
-        include_bytes!("../examples/row_pipeline.stdout").as_slice()
-    );
 }
 
 #[test]

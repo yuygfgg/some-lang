@@ -1087,26 +1087,6 @@ fn parse_i64_layout(definitions: &Definitions) -> Option<ParseI64Layout> {
     })
 }
 
-/// Alias for [`intrinsic_registry`] used by callers that describe the step as
-/// building the registry.
-pub fn build_intrinsic_registry(definitions: &Definitions) -> BTreeMap<IntrinsicId, IntrinsicKind> {
-    intrinsic_registry(definitions)
-}
-
-/// Alias for [`intrinsic_registry`] that names the runtime consumer.
-pub fn runtime_intrinsic_registry(
-    definitions: &Definitions,
-) -> BTreeMap<IntrinsicId, IntrinsicKind> {
-    intrinsic_registry(definitions)
-}
-
-/// Alias for [`intrinsic_registry`] that names the source table explicitly.
-pub fn intrinsic_registry_from_definitions(
-    definitions: &Definitions,
-) -> BTreeMap<IntrinsicId, IntrinsicKind> {
-    intrinsic_registry(definitions)
-}
-
 fn point_source(body: &TypedBody, point: ProgramPoint) -> Option<Span> {
     body.operation_at(point)
         .map(|operation| operation.source.primary)
@@ -1192,9 +1172,6 @@ pub struct CliOutcome {
 }
 
 impl CliOutcome {
-    pub fn is_success(&self) -> bool {
-        self.code == EXIT_SUCCESS
-    }
 
     /// Plain deterministic text for stderr. Diagnostics render first, then the
     /// usage block when one applies.

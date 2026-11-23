@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::frontend::token::PrimitiveType;
 use crate::ids::{BodyId, CallableSignatureId, GenericParamId, IdCounter, TypeDefId, TypeId};
 
 use super::{FloatType, IntType, InternalType, ParameterContract, RefMode, TypeKind};
@@ -108,6 +109,25 @@ pub struct TypeInterner {
 }
 
 impl TypeInterner {
+    pub(crate) fn primitive(&mut self, primitive: PrimitiveType) -> TypeId {
+        match primitive {
+            PrimitiveType::Bool => self.bool(),
+            PrimitiveType::Void => self.void(),
+            PrimitiveType::Never => self.never(),
+            PrimitiveType::I8 => self.i8(),
+            PrimitiveType::I16 => self.i16(),
+            PrimitiveType::I32 => self.i32(),
+            PrimitiveType::I64 => self.i64(),
+            PrimitiveType::U8 => self.u8(),
+            PrimitiveType::U16 => self.u16(),
+            PrimitiveType::U32 => self.u32(),
+            PrimitiveType::U64 => self.u64(),
+            PrimitiveType::Usize => self.usize(),
+            PrimitiveType::F32 => self.f32(),
+            PrimitiveType::F64 => self.f64(),
+        }
+    }
+
     /// Create an interner with every primitive type pre-interned in a fixed
     /// order. The order is part of the deterministic dump contract.
     pub fn new() -> Self {
@@ -304,11 +324,6 @@ impl TypeInterner {
         ids.iter()
             .map(|parameter| self.parameter(*parameter))
             .collect()
-    }
-
-    /// Identity substitution for a generic parameter list.
-    pub fn identity_substitution(&mut self, ids: &[GenericParamId]) -> TypeSubstitution {
-        TypeSubstitution::from_pairs(ids.iter().map(|id| (*id, self.parameter(*id))))
     }
 
     /// Materialize `Tuple([])` as `Void` for kinds created before normalization.

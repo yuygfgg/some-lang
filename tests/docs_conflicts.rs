@@ -5,30 +5,11 @@
 //! `docs/syntax.md`, `docs/language-guide.md`, `docs/implementation-decisions.md`,
 //! and `docs/conformance-map.md`.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+#[path = "support/program.rs"]
+pub mod program;
 
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, source: &str) -> CheckedProgram {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
-
-fn run(name: &str, source: &str) -> Vec<u8> {
-    let checked = checked(name, source);
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
+use program::run;
+use some_lang::driver::compile_mir_test_source;
 
 #[test]
 fn index_and_slice_bases_auto_dereference_one_reference_level() {

@@ -15,12 +15,16 @@
 //!
 //! The test is read-only, deterministic, and finishes in well under ten seconds.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use program::compile;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_mir_test_source, dump_program, execute_checked};
+use some_lang::driver::{check_main, dump_program, execute_checked};
 use some_lang::dump::DumpMode;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
@@ -79,12 +83,6 @@ fn assert_no_match(needle: &str, allow: impl Fn(&Path) -> bool) {
         "forbidden `{needle}` in library code:\n{}",
         hits.join("\n")
     );
-}
-
-fn compile(name: &str, text: &str) -> some_lang::driver::CompiledProgram {
-    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
-        panic!("{name} failed to compile: {diagnostics:#?}");
-    })
 }
 
 fn dump(program: &some_lang::driver::CompiledProgram) -> String {

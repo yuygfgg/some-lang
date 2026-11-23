@@ -4,11 +4,13 @@
 //! `tests/support/prelude.rs`; no ordinal or literal prelude identity is used
 //! as a semantic dispatch input.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeMap;
 
-use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, CompiledProgram};
 use some_lang::ids::{BodyId, CallSiteId, TypeId};
 use some_lang::mir::{BodyKind, CallTarget};
 use some_lang::runtime::{
@@ -18,16 +20,11 @@ use some_lang::runtime::{
 use some_lang::types::prelude::Prelude;
 use some_lang::types::{IntType, TypeInterner, TypeKind};
 
+use program::compile;
 use support::mir_builder::ProgramBuilder;
 use support::prelude::{
     intrinsic_id, intrinsic_registry, prelude_field_id, prelude_type_id, prelude_variant_id,
 };
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
-        panic!("expected a compiled program, got {diagnostics:?}");
-    })
-}
 
 fn main_body(program: &CompiledProgram) -> BodyId {
     let definition = program.definitions.value("main").expect("main").def_id;

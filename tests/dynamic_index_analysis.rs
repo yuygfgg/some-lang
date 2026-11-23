@@ -7,51 +7,20 @@
 //! allowed to advance once per backedge while the concrete runtime remains
 //! responsible for residual cleanup after an early break.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeSet;
 
+use program::{body_id, capability_rejection as rejected, checked, compile};
 use some_lang::analysis::{analyze_body, AnalysisLimits, MayFact};
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CheckedProgram,
-    CompiledProgram,
-};
-use some_lang::ids::BodyId;
+use some_lang::driver::{build_runtime_program, execute_checked, CheckedProgram, CompiledProgram};
 use some_lang::mir::Projection;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ObservedValue};
 use some_lang::types::IntType;
 
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
-
 fn accepted(name: &str, text: &str) {
     checked(name, text);
-}
-
-fn rejected(name: &str, text: &str) -> Vec<Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program.definitions.value(name).expect("value").def_id;
-    *program.body_of.get(&definition).expect("body")
 }
 
 fn runtime_for(program: CompiledProgram) -> some_lang::runtime::RuntimeProgram {
@@ -386,16 +355,4 @@ fn push_keeps_distinct_constant_element_access_usable() {
              print_i64(moved + kept);\n\
          }\n";
     accepted("dynamic_index_push_distinct_constant.lang", source);
-}
-
-#[test]
-fn row_pipeline_check_run_and_output_are_unchanged() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let checked = checked("examples/row_pipeline.lang", source);
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => {
-            assert_eq!(output, include_bytes!("../examples/row_pipeline.stdout"));
-        }
-        other => panic!("row_pipeline must return normally, got {other:?}"),
-    }
 }

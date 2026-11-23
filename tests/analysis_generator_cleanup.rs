@@ -5,6 +5,8 @@
 //! witnesses, and the absence of ordinal intrinsic and environment dispatch in
 //! the analysis layer.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeSet;
@@ -16,38 +18,17 @@ use some_lang::analysis::{
     PartitionKey, RestorationContractId,
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
+use some_lang::driver::{check_main, compile_mir_test_source};
 use some_lang::ids::{
     AllocationRoleId, BlockId, BodyId, CleanupSetId, FieldId, FrameStateId, IntrinsicId,
     LoanRoleId, LocalId, ProgramPoint, SlotId, StorageRoleId,
 };
 use some_lang::mir::{BodyKind, CleanupReason, CleanupSet, CleanupSetTable};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::prelude::IntrinsicKind;
 use some_lang::types::IntType;
 
+use program::run as accepts_and_runs;
 use support::mir_builder::ProgramBuilder;
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, source: &str) -> CheckedProgram {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
-
-fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
-    let checked = checked(name, source);
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
     let program = match compile_mir_test_source(name, source) {
@@ -433,20 +414,6 @@ fn two_source_recombination_ambiguity_is_rejected() {
              drop whole;\n\
          }\n",
     );
-}
-
-#[test]
-fn row_pipeline_stays_checked_and_byte_identical() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let program = compile("examples/row_pipeline.lang", source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("row_pipeline must check: {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => {
-            assert_eq!(output, include_bytes!("../examples/row_pipeline.stdout"));
-        }
-        other => panic!("row_pipeline must return normally, got {other:?}"),
-    }
 }
 
 #[test]

@@ -118,17 +118,6 @@ pub enum Resolution {
     Global(DefId),
 }
 
-impl Resolution {
-    /// The value binding identity, for locals, captures, and globals alike.
-    pub fn binding_id(self) -> Option<BindingId> {
-        match self {
-            Resolution::Local(local) => Some(local.binding),
-            Resolution::Capture { binding, .. } => Some(binding.id),
-            Resolution::Global(_) => None,
-        }
-    }
-}
-
 /// One explicit `name = expression` capture, prepared in the enclosing scope.
 ///
 /// `source` is the local binding named by the initializer when the initializer
@@ -465,11 +454,6 @@ impl ScopeStack {
         outcome
     }
 
-    /// Alias for [`ScopeStack::finish_closure`].
-    pub fn exit_closure(&mut self) -> Result<ClosureCaptures, Diagnostic> {
-        self.finish_closure()
-    }
-
     /// Allocate a deterministic binding identity.
     pub fn allocate_binding(
         &mut self,
@@ -532,18 +516,6 @@ impl ScopeStack {
         let binding = self.allocate_binding(mutability, name_span, BindingKind::Let)?;
         self.declare(name, binding)?;
         Ok(binding)
-    }
-
-    /// Resolve a name as it appears before a new binding is inserted.
-    ///
-    /// This is the same operation as [`ScopeStack::resolve`]; it exists to make
-    /// initializer ordering explicit at lowering call sites.
-    pub fn resolve_before_declare(
-        &mut self,
-        name: &str,
-        span: Span,
-    ) -> Result<Resolution, Diagnostic> {
-        self.resolve(name, span)
     }
 
     /// Resolve one value name.
@@ -614,12 +586,6 @@ impl ScopeStack {
             binding: result,
             via_depth,
         })
-    }
-
-    /// Resolve the base name of a place. This is value resolution; field,
-    /// index, and dereference handling belong to lowering.
-    pub fn resolve_place_base(&mut self, name: &str, span: Span) -> Result<Resolution, Diagnostic> {
-        self.resolve(name, span)
     }
 
     /// Declare function parameters in order, rejecting duplicates.

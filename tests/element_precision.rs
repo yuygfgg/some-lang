@@ -5,40 +5,15 @@
 //! that child, while sibling indices stay independently usable. Dynamic indices
 //! keep the coarse element-family approximation and remain runtime-authoritative.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{capability_rejection as rejected, checked};
+use some_lang::driver::execute_checked;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
 
 fn accepted(name: &str, text: &str) {
     checked(name, text);
-}
-
-fn rejected(name: &str, text: &str) -> Vec<Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
 }
 
 #[test]

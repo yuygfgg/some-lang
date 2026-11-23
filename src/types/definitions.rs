@@ -10,7 +10,6 @@ use std::fmt;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, TypeCode};
 use crate::frontend::ast;
-use crate::frontend::token::PrimitiveType;
 use crate::ids::{
     DefId, FieldId, GenericParamId, IdCounter, IntrinsicId, SignatureId, Span, SymbolId, TypeDefId,
     TypeId, VariantId,
@@ -283,10 +282,6 @@ impl DeclaredSignatures {
             .and_then(|signature| self.entries.get(signature.index()))
     }
 
-    pub fn signature_id_for_def(&self, def_id: DefId) -> Option<SignatureId> {
-        self.by_def.get(&def_id).copied()
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &DeclaredSignature> + '_ {
         self.entries.iter()
     }
@@ -532,17 +527,6 @@ impl Definitions {
         }
     }
 
-    /// Collect a file while mirroring every interned declaration name into a
-    /// `SourceMap`. Definition-local `SymbolId`s are still owned by the
-    /// `Definitions` symbol table.
-    pub fn collect_with_sources(file: &ast::File, sources: &mut SourceMap) -> CollectResult {
-        let result = Self::collect(file);
-        for (_, name) in result.definitions.symbols.iter() {
-            let _ = sources.try_intern(name);
-        }
-        result
-    }
-
     /// Collect into a caller-owned interner. The interner is also used to
     /// materialize every prelude signature type, so prelude `TypeId`s are
     /// valid in the caller's table.
@@ -613,10 +597,6 @@ impl Definitions {
         self.types.len()
     }
 
-    pub fn value_count(&self) -> usize {
-        self.values.len()
-    }
-
     pub fn type_def(&self, id: TypeDefId) -> Option<&TypeDef> {
         self.types.get(id.index())
     }
@@ -648,10 +628,6 @@ impl Definitions {
     pub fn value(&self, name: &str) -> Option<&ValueDef> {
         self.symbol_id(name)
             .and_then(|symbol| self.values.get(&symbol))
-    }
-
-    pub fn value_by_symbol(&self, name: SymbolId) -> Option<&ValueDef> {
-        self.values.get(&name)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &ValueDef> + '_ {
@@ -1586,7 +1562,7 @@ struct TypeResolver<'a> {
 impl TypeResolver<'_> {
     fn resolve(&mut self, ty: &ast::Type) -> TypeId {
         match &ty.kind {
-            ast::TypeKind::Primitive(primitive) => self.primitive(*primitive),
+            ast::TypeKind::Primitive(primitive) => self.types.primitive(*primitive),
             ast::TypeKind::Path(path) => self.path(path),
             ast::TypeKind::GeneratorFrame { generator, arguments, .. } => {
                 let Some(value) = self.definitions.value(generator).filter(|v| v.kind == ValueKind::Generator) else {
@@ -1697,25 +1673,6 @@ impl TypeResolver<'_> {
                     .prelude_type_ids()
                     .is_some_and(|ids| ids.result == *definition)
         )
-    }
-
-    fn primitive(&mut self, primitive: PrimitiveType) -> TypeId {
-        match primitive {
-            PrimitiveType::Bool => self.types.bool(),
-            PrimitiveType::Void => self.types.void(),
-            PrimitiveType::Never => self.types.never(),
-            PrimitiveType::I8 => self.types.i8(),
-            PrimitiveType::I16 => self.types.i16(),
-            PrimitiveType::I32 => self.types.i32(),
-            PrimitiveType::I64 => self.types.i64(),
-            PrimitiveType::U8 => self.types.u8(),
-            PrimitiveType::U16 => self.types.u16(),
-            PrimitiveType::U32 => self.types.u32(),
-            PrimitiveType::U64 => self.types.u64(),
-            PrimitiveType::Usize => self.types.usize(),
-            PrimitiveType::F32 => self.types.f32(),
-            PrimitiveType::F64 => self.types.f64(),
-        }
     }
 
     fn path(&mut self, path: &ast::PathType) -> TypeId {

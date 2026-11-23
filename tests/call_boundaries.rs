@@ -4,62 +4,31 @@
 //! reference-parameter call/return, shared-holder accounting, caller argument
 //! temporaries, exclusive-target restoration, and recursion.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeMap;
 
+use program::{body_id, checked as accepts, compile, returned};
 use some_lang::analysis::{
     analyze_program, prepare_body_shape, AnalysisFailure, AnalysisLimits, PreparedBodyShapeTable,
     ProgramAnalysis, RoleAllocator,
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{analyze_main, check_main, compile_mir_test_source, dump_analysis, CompiledProgram};
+use some_lang::driver::{analyze_main, check_main, dump_analysis, CompiledProgram};
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{BodyKind, CallArgument, CallTarget, Operand, TypedBody};
-use some_lang::runtime::{
-    ExecutionLimits, ExecutionOutcome, Machine, ObservedValue, RuntimeLayouts, RuntimeProgram,
-};
+use some_lang::runtime::{ExecutionLimits, Machine, ObservedValue, RuntimeLayouts, RuntimeProgram};
 use some_lang::types::definitions::Definitions as TypeDefinitions;
 use some_lang::types::{IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
-        panic!("expected a compiled program, got {diagnostics:?}");
-    })
-}
-
-fn accepts(name: &str, text: &str) {
-    let program = compile(name, text);
-    if let Err(diagnostics) = check_main(program, &AnalysisLimits::default()) {
-        panic!("expected `{name}` to be accepted, got {diagnostics:?}");
-    }
-}
 
 fn rejects(name: &str, text: &str) -> Vec<Diagnostic> {
     let program = compile(name, text);
     match check_main(program, &AnalysisLimits::default()) {
         Ok(_) => panic!("expected `{name}` to be rejected"),
         Err(diagnostics) => diagnostics,
-    }
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
     }
 }
 

@@ -208,7 +208,7 @@ pub struct Type {
 pub enum TypeKind {
     Primitive(PrimitiveType),
     Dyn(PathType),
-    /// Resolved generator identity and yield type, inferred or named with Frame<G>.
+    /// Resolved generator identity and yield type, inferred or named with `Frame<G>`.
     GeneratorFrame {
         /// Source identity survives monomorphization of a constrained generator.
         identity: Box<Type>,

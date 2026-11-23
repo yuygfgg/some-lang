@@ -5,41 +5,12 @@
 //! execute normally. The matrix cases also confirm that a rejected program is
 //! one the concrete runtime would reject.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CompiledProgram,
-};
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{capability_rejection as rejects, compile, run as accepts_and_runs};
+use some_lang::driver::build_runtime_program;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepts_and_runs(name: &str, source: &str) {
-    let program = compile(name, source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { .. } => {}
-        other => panic!("expected `{name}` to run normally, got {other:?}"),
-    }
-}
-
-fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
-    diagnostics
-}
 
 /// Execute `main` without running the static analysis. The matrix cases use
 /// this to prove that a rejected program is genuinely invalid at run time.

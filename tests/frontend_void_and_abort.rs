@@ -5,30 +5,14 @@
 //! immutable binding, mutable descriptor reassignment, and exclusive borrows of
 //! owned storage remain rejected.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{checked, run};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::Diagnostic;
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, source: &str) -> CheckedProgram {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
-
-fn run(name: &str, source: &str) -> Vec<u8> {
-    match execute_checked(&checked(name, source), ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
     match compile_mir_test_source(name, source) {

@@ -88,12 +88,6 @@ impl Place {
     pub fn push_projection(&mut self, projection: Projection) {
         self.projections.push(projection);
     }
-
-    /// Return a copy with one additional projection step.
-    pub fn with_projection(mut self, projection: Projection) -> Self {
-        self.projections.push(projection);
-        self
-    }
 }
 
 impl fmt::Display for Place {

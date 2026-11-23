@@ -6,6 +6,8 @@
 //! abstract analysis. A source-level case records whether the current checker
 //! admits the corresponding program.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeMap;
@@ -24,6 +26,7 @@ use some_lang::runtime::{
 use some_lang::types::prelude::IntrinsicKind;
 use some_lang::types::{IntType, RefMode};
 
+use program::returned;
 use support::mir_builder::{value_argument, ProgramBuilder};
 
 fn finish(builder: ProgramBuilder, layouts: RuntimeLayouts) -> RuntimeProgram {
@@ -43,13 +46,6 @@ fn array_type(builder: &mut ProgramBuilder, element: TypeId) -> TypeId {
 
 fn cell_for(machine: &Machine<'_>, local: LocalId) -> some_lang::ids::CellId {
     machine.activations()[0].locals[local.index()]
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn aborted(outcome: ExecutionOutcome) -> AbortReasonKind {

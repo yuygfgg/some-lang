@@ -6,34 +6,17 @@
 //! pin the per-place metadata that lets copy decisions use the projected value
 //! type while access and presence checks continue to use the concrete slot.
 
-use std::collections::BTreeMap;
+#[path = "support/program.rs"]
+pub mod program;
 
-use some_lang::analysis::{
-    prepare_body_shape, AnalysisLimits, PreparedBodyShapeTable, RoleAllocator,
-};
+use program::{body_id, compile, prepare_all};
+use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
-use some_lang::ids::{BodyId, PlaceId};
+use some_lang::ids::PlaceId;
 use some_lang::mir::{Place, Projection, TypedBody};
 use some_lang::runtime::ExecutionOutcome;
 use some_lang::types::{IntType, TypeKind};
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
 
 fn body<'a>(program: &'a CompiledProgram, name: &str) -> &'a TypedBody {
     program
@@ -41,40 +24,6 @@ fn body<'a>(program: &'a CompiledProgram, name: &str) -> &'a TypedBody {
         .iter()
         .find(|body| body.id == body_id(program, name))
         .unwrap_or_else(|| panic!("missing typed body for {name}"))
-}
-
-fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {
-    let mut allocator = RoleAllocator::new();
-    let mut prepared = PreparedBodyShapeTable::new();
-    let bodies: BTreeMap<BodyId, &TypedBody> =
-        program.bodies.iter().map(|body| (body.id, body)).collect();
-    let declared: BTreeMap<BodyId, some_lang::ids::SignatureId> = program
-        .body_of
-        .iter()
-        .filter_map(|(definition, body)| {
-            program
-                .definitions
-                .signature_for(*definition)
-                .map(|signature| (*body, signature.id))
-        })
-        .collect();
-    for (body_id, body) in bodies {
-        let adjusted = declared
-            .get(&body_id)
-            .copied()
-            .filter(|signature| *signature != body.signature)
-            .map(|signature| {
-                let mut clone = body.clone();
-                clone.signature = signature;
-                clone
-            });
-        let input = adjusted.as_ref().unwrap_or(body);
-        prepared.insert(
-            prepare_body_shape(input, &program.types, &program.definitions, &mut allocator)
-                .expect("prepare body"),
-        );
-    }
-    prepared
 }
 
 fn find_place<F>(body: &TypedBody, predicate: F) -> (PlaceId, &Place)

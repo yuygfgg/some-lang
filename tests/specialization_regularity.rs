@@ -6,38 +6,23 @@
 //! exhaustion is reported as an incomplete preparation, never as a proof that
 //! the program is regular.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::fs;
 use std::path::PathBuf;
 
+use program::{body_id, compile};
 use some_lang::analysis::{
     prepare_specializations, AnalysisLimits, PreparationError, SpecializationError,
     SpecializationLimits, SpecializationTable,
 };
 use some_lang::diagnostic::{DiagnosticCode, InternalCode, ResourceLimitCode};
 use some_lang::driver::{
-    check_main, check_specializations, compile_mir_test_source, CompiledProgram, SomeLangDriver,
-    EXIT_SOURCE_REJECTED,
+    check_main, check_specializations, CompiledProgram, SomeLangDriver, EXIT_SOURCE_REJECTED,
 };
 use some_lang::ids::BodyId;
 use some_lang::source::SourceMap;
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
-        panic!("expected source to lower and finalize, got {diagnostics:?}")
-    })
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
 
 fn main_body(program: &CompiledProgram) -> BodyId {
     body_id(program, "main")

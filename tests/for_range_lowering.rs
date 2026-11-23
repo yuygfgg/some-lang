@@ -1,7 +1,11 @@
 //! Range `for` loop lowering, finalization, and execution tests.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeMap;
 
+use program::{body_id, returned};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::frontend::parse_source;
@@ -166,11 +170,6 @@ fn typed_body<'a>(program: &'a some_lang::driver::CompiledProgram, name: &str) -
         .unwrap_or_else(|| panic!("missing typed body {body_id}"))
 }
 
-fn body_id(program: &some_lang::driver::CompiledProgram, name: &str) -> BodyId {
-    let definition = program.definitions.value(name).expect("value").def_id;
-    *program.body_of.get(&definition).expect("body")
-}
-
 fn runtime_for(program: some_lang::driver::CompiledProgram) -> RuntimeProgram {
     RuntimeProgram::new(
         program.signatures,
@@ -179,13 +178,6 @@ fn runtime_for(program: some_lang::driver::CompiledProgram) -> RuntimeProgram {
         RuntimeLayouts::new(),
         program.bodies,
     )
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn run_compute(program: some_lang::driver::CompiledProgram) -> ObservedValue {

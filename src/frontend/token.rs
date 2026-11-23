@@ -318,10 +318,6 @@ impl TokenKind {
         }
     }
 
-    pub const fn is_eof(&self) -> bool {
-        matches!(self, TokenKind::Eof)
-    }
-
     pub const fn is_ident(&self) -> bool {
         matches!(self, TokenKind::Ident(_))
     }

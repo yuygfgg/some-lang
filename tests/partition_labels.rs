@@ -13,12 +13,10 @@ use some_lang::analysis::{
     ObservationLabel, PartitionKey,
 };
 use some_lang::analysis::{AnalysisLimits, LimitKind, MayFact, MustFact};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
 use some_lang::ids::{
     BlockId, BodyId, LoanRoleId, LocalId, ProgramPoint, SlotId, StorageRoleId, VariantId,
 };
 use some_lang::mir::{AggregateKind, BodyKind, Operand, TypedBody};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::IntType;
 use support::mir_builder::{ProgramBuilder, TestProgram};
 
@@ -112,11 +110,6 @@ fn has_must(base: &BaseState, fact: MustFact) -> bool {
 
 fn body(program: &TestProgram, id: BodyId) -> &TypedBody {
     program.body(id).expect("test body")
-}
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
 #[test]
@@ -692,21 +685,4 @@ fn positions_and_keys_are_deterministic_and_stay_within_limits() {
         .check_partition_entries(2, Some(BodyId::from_u32(0)), None)
         .expect_err("two entries exceed a one-entry partition budget");
     assert_eq!(error.kind, LimitKind::PartitionEntries);
-}
-
-#[test]
-fn row_pipeline_check_and_run_are_unchanged() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let program = compile("examples/row_pipeline.lang", source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("row_pipeline must check: {diagnostics:?}"));
-    let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
-    let output = match outcome {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected row_pipeline to return normally, got {other:?}"),
-    };
-    assert_eq!(
-        output,
-        include_bytes!("../examples/row_pipeline.stdout").as_slice()
-    );
 }

@@ -5,37 +5,10 @@
 //! separation. Exact membership, layout coverage, and index bounds remain
 //! runtime obligations.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
-use some_lang::runtime::ExecutionLimits;
+#[path = "support/program.rs"]
+pub mod program;
 
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
-}
-
-fn check_ok(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
-
-fn check_rejected(name: &str, text: &str) -> Vec<some_lang::diagnostic::Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
+use program::{capability_rejection as check_rejected, checked as check_ok};
 
 const MATRIX_HEADER: &str = "fn main() -> void {\n";
 
@@ -240,19 +213,4 @@ fn transform_groups_with_generator_cells_and_zip_is_accepted() {
     // generator/frame cleanup sequence in `transform_groups`.
     let source = include_str!("../examples/row_pipeline.lang");
     check_ok("examples/row_pipeline.lang", source);
-}
-
-#[test]
-fn row_pipeline_checks_and_matches_expected_stdout() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let checked = check_ok("examples/row_pipeline.lang", source);
-    let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
-    let output = match outcome {
-        some_lang::runtime::ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected row_pipeline to return normally, got {other:?}"),
-    };
-    assert_eq!(
-        output,
-        include_bytes!("../examples/row_pipeline.stdout").as_slice()
-    );
 }

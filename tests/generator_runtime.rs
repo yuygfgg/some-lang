@@ -4,6 +4,8 @@
 //! driver-produced frame layouts, and executed directly. Generator analysis
 //! remains deliberately unsupported, so these tests bypass `check_main`.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeMap;
@@ -22,23 +24,12 @@ use some_lang::runtime::{
 use some_lang::types::prelude::IntrinsicKind;
 use some_lang::types::{IntType, RefMode};
 
+use program::body_id;
 use support::mir_builder::{frame_layout, value_argument, ProgramBuilder};
 
 fn compile(text: &str) -> CompiledProgram {
     compile_mir_test_source("generators_runtime.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
 }
 
 struct RunResult {

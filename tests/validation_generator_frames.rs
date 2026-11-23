@@ -1,17 +1,14 @@
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeSet;
 
-use some_lang::analysis::{AbstractState, AnalysisLimits, BaseState, MustFact, ObservationLabel};
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CheckedProgram};
+use program::checked;
+use some_lang::analysis::{AbstractState, BaseState, MustFact, ObservationLabel};
+use some_lang::driver::{build_runtime_program, CheckedProgram};
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, Machine};
 use some_lang::validation::{check_observation, observe, MismatchKind};
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
 
 fn root_body(checked: &CheckedProgram) -> BodyId {
     checked

@@ -4,35 +4,10 @@
 //! declared fields. Moving one field vacates only that field; the parent stays
 //! usable for its siblings, but loses its whole-aggregate `Full` guarantee.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
+#[path = "support/program.rs"]
+pub mod program;
 
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepted(name: &str, text: &str) {
-    let program = compile(name, text);
-    if let Err(diagnostics) = check_main(program, &AnalysisLimits::default()) {
-        panic!("expected `{name}` to check, got {diagnostics:?}");
-    }
-}
-
-fn rejected(name: &str, text: &str) -> Vec<Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
+use program::{capability_rejection as rejected, checked as accepted};
 
 const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 

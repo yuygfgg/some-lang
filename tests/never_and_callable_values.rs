@@ -5,23 +5,14 @@
 //! several independent callables, and calling a moved callable must be a
 //! resource/type rejection rather than a structured unsupported feature.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{checked as check, compile};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, TypeCode};
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn check(name: &str, source: &str) -> CheckedProgram {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
 
 fn accepts_and_aborts(name: &str, source: &str) {
     let checked = check(name, source);

@@ -247,20 +247,6 @@ impl RoleAllocator {
         }
     }
 
-    /// The raw base offsets that the next body will receive.
-    pub const fn next_bases(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
-        (
-            self.next.slot,
-            self.next.storage,
-            self.next.allocation,
-            self.next.loan,
-            self.next.loan_origin,
-            self.next.storage_origin,
-            self.next.domain_port,
-            self.next.selection,
-        )
-    }
-
     fn commit(&mut self, base: DomainBases, used: DomainUsed) {
         let stride = u64::from(self.stride);
         let max = u64::from(u32::MAX) + 1;
@@ -492,12 +478,30 @@ impl PreparedBodyShape {
         let substitution = TypeSubstitution::from_pairs(pairs);
 
         let mut builder = ContextShape::builder();
-        builder.drop_access.clone_from(&self.shape.drop_access);
-        builder.construction_locals.clone_from(&self.shape.construction_locals);
-        builder.guarded_moves.clone_from(&self.shape.guarded_moves);
-        builder.safe_arithmetic.clone_from(&self.shape.safe_arithmetic);
-        builder.scalar_locals.clone_from(&self.shape.scalar_locals);
-        builder.inline_lengths.clone_from(&self.shape.inline_lengths);
+        builder
+            .shape
+            .drop_access
+            .clone_from(&self.shape.drop_access);
+        builder
+            .shape
+            .construction_locals
+            .clone_from(&self.shape.construction_locals);
+        builder
+            .shape
+            .guarded_moves
+            .clone_from(&self.shape.guarded_moves);
+        builder
+            .shape
+            .safe_arithmetic
+            .clone_from(&self.shape.safe_arithmetic);
+        builder
+            .shape
+            .scalar_locals
+            .clone_from(&self.shape.scalar_locals);
+        builder
+            .shape
+            .inline_lengths
+            .clone_from(&self.shape.inline_lengths);
         for (place, slot) in self.shape.places() {
             builder = builder.place(*place, *slot);
         }
@@ -589,8 +593,12 @@ impl PreparedBodyShape {
             builder = builder.intrinsic_kind(*point, *kind);
         }
         builder = builder.array_edit_lengths(self.shape.array_edit_lengths().clone());
-        builder.boolean_slots.clone_from(&self.shape.boolean_slots);
         builder
+            .shape
+            .boolean_slots
+            .clone_from(&self.shape.boolean_slots);
+        builder
+            .shape
             .boolean_literals
             .clone_from(&self.shape.boolean_literals);
         for (local, value) in self.shape.branch_constants() {
@@ -1300,94 +1308,20 @@ fn analyze_array_lengths(
     // indices. Track reference aliases through stores/copies/moves as a
     // monotone set of possible roots: a rebinding can mention several roots,
     // and the propagation must not oscillate between two sequential writes.
-    let reference_roots = reference_root_aliases(body);
-    let mut mutated: BTreeSet<LocalId> = BTreeSet::new();
-    for (_, block) in body.iter_blocks() {
-        let TerminatorKind::Call {
-            target: CallTarget::Intrinsic(intrinsic),
-            arguments,
-            ..
-        } = &block.terminator.kind
-        else {
-            continue;
-        };
-        let kind = definitions
-            .intrinsic(*intrinsic)
-            .map(|definition| definition.intrinsic_kind);
-        if !matches!(kind, Some(IntrinsicKind::Remove | IntrinsicKind::Clear)) {
-            continue;
+    let mutated = mutated_array_roots(body, definitions, |kind, root| match kind {
+        IntrinsicKind::Clear => true,
+        IntrinsicKind::Remove => {
+            let element = body
+                .local_type(root)
+                .and_then(|ty| array_shape(types, definitions, *ty))
+                .and_then(|(element, _)| types.get(element));
+            !matches!(
+                element,
+                Some(TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Bool | TypeKind::Void)
+            )
         }
-        for argument in arguments {
-            let Some(local) = argument.operand.as_local() else {
-                continue;
-            };
-            if let Some(roots) = reference_roots.get(&local) {
-                mutated.extend(roots.iter().copied().filter(|root| {
-                    let element = body
-                        .local_type(*root)
-                        .and_then(|ty| array_shape(types, definitions, *ty))
-                        .and_then(|(element, _)| types.get(element));
-                    kind != Some(IntrinsicKind::Remove)
-                        || !matches!(
-                            element,
-                            Some(
-                                TypeKind::Integer(_)
-                                    | TypeKind::Float(_)
-                                    | TypeKind::Bool
-                                    | TypeKind::Void
-                            )
-                        )
-                }));
-            }
-        }
-    }
-    // Propagate mutation backwards through value transfers: an array literal
-    // temporary stored into a mutated binding is no longer a stable fixed
-    // layout either.
-    let mut value_sources: BTreeMap<LocalId, Vec<LocalId>> = BTreeMap::new();
-    for (_, block) in body.iter_blocks() {
-        for operation in &block.operations {
-            let (source, destination) = match &operation.kind {
-                OperationKind::Copy {
-                    source,
-                    destination,
-                }
-                | OperationKind::Move {
-                    source,
-                    destination,
-                } => (
-                    direct_local_of_place(body, *source),
-                    direct_local_of_place(body, *destination),
-                ),
-                OperationKind::Store {
-                    destination,
-                    incoming: crate::mir::Operand::Local(source),
-                } => (Some(*source), Some(*destination)),
-                _ => continue,
-            };
-            if let (Some(source), Some(destination)) = (source, destination) {
-                if source != destination {
-                    value_sources.entry(destination).or_default().push(source);
-                }
-            }
-        }
-    }
-    loop {
-        let mut changed = false;
-        let current: Vec<LocalId> = mutated.iter().copied().collect();
-        for local in current {
-            if let Some(sources) = value_sources.get(&local) {
-                for source in sources {
-                    if mutated.insert(*source) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+        _ => false,
+    });
     for local in mutated {
         lengths_by_local.remove(&local);
     }
@@ -1554,7 +1488,12 @@ fn analyze_array_path_lengths(
         }
     }
 
-    let mutated = mutated_array_roots(body, definitions);
+    let mutated = mutated_array_roots(body, definitions, |kind, _| {
+        matches!(
+            kind,
+            IntrinsicKind::Push | IntrinsicKind::Remove | IntrinsicKind::Clear
+        )
+    });
     let mut maps = BTreeMap::new();
     loop {
         let mut changed = false;
@@ -1592,6 +1531,28 @@ fn analyze_array_path_lengths(
         .collect()
 }
 
+/// A whole-local value transfer, in source and destination order.
+fn local_transfer(body: &TypedBody, operation: &OperationKind) -> Option<(LocalId, LocalId)> {
+    match operation {
+        OperationKind::Copy {
+            source,
+            destination,
+        }
+        | OperationKind::Move {
+            source,
+            destination,
+        } => Some((
+            direct_local_of_place(body, *source)?,
+            direct_local_of_place(body, *destination)?,
+        )),
+        OperationKind::Store {
+            destination,
+            incoming: crate::mir::Operand::Local(source),
+        } => Some((*source, *destination)),
+        _ => None,
+    }
+}
+
 /// Compute the possible storage roots reached by each reference-like local.
 ///
 /// The alias relation is monotone: a rebinding may contribute another root, but
@@ -1621,25 +1582,7 @@ fn reference_root_aliases(body: &TypedBody) -> BTreeMap<LocalId, BTreeSet<LocalI
         let mut changed = false;
         for (_, block) in body.iter_blocks() {
             for operation in &block.operations {
-                let (source, destination) = match &operation.kind {
-                    OperationKind::Copy {
-                        source,
-                        destination,
-                    }
-                    | OperationKind::Move {
-                        source,
-                        destination,
-                    } => (
-                        direct_local_of_place(body, *source),
-                        direct_local_of_place(body, *destination),
-                    ),
-                    OperationKind::Store {
-                        destination,
-                        incoming: crate::mir::Operand::Local(source),
-                    } => (Some(*source), Some(*destination)),
-                    _ => continue,
-                };
-                let (Some(source), Some(destination)) = (source, destination) else {
+                let Some((source, destination)) = local_transfer(body, &operation.kind) else {
                     continue;
                 };
                 let Some(source_roots) = roots.get(&source).cloned() else {
@@ -1662,7 +1605,11 @@ fn reference_root_aliases(body: &TypedBody) -> BTreeMap<LocalId, BTreeSet<LocalI
 
 /// Array roots mutated by push/remove/clear, including literals transferred
 /// into a mutated binding.
-fn mutated_array_roots(body: &TypedBody, definitions: &Definitions) -> BTreeSet<LocalId> {
+fn mutated_array_roots(
+    body: &TypedBody,
+    definitions: &Definitions,
+    invalidates: impl Fn(IntrinsicKind, LocalId) -> bool,
+) -> BTreeSet<LocalId> {
     let reference_roots = reference_root_aliases(body);
     let mut mutated: BTreeSet<LocalId> = BTreeSet::new();
     for (_, block) in body.iter_blocks() {
@@ -1674,66 +1621,40 @@ fn mutated_array_roots(body: &TypedBody, definitions: &Definitions) -> BTreeSet<
         else {
             continue;
         };
-        let kind = definitions
-            .intrinsic(*intrinsic)
-            .map(|definition| definition.intrinsic_kind);
-        if !matches!(
-            kind,
-            Some(IntrinsicKind::Push | IntrinsicKind::Remove | IntrinsicKind::Clear)
-        ) {
+        let Some(intrinsic) = definitions.intrinsic(*intrinsic) else {
             continue;
-        }
+        };
         for argument in arguments {
             let Some(local) = argument.operand.as_local() else {
                 continue;
             };
             if let Some(roots) = reference_roots.get(&local) {
-                mutated.extend(roots.iter().copied());
+                mutated.extend(
+                    roots
+                        .iter()
+                        .copied()
+                        .filter(|root| invalidates(intrinsic.intrinsic_kind, *root)),
+                );
             }
         }
     }
     let mut value_sources: BTreeMap<LocalId, Vec<LocalId>> = BTreeMap::new();
     for (_, block) in body.iter_blocks() {
         for operation in &block.operations {
-            let (source, destination) = match &operation.kind {
-                OperationKind::Copy {
-                    source,
-                    destination,
-                }
-                | OperationKind::Move {
-                    source,
-                    destination,
-                } => (
-                    direct_local_of_place(body, *source),
-                    direct_local_of_place(body, *destination),
-                ),
-                OperationKind::Store {
-                    destination,
-                    incoming: crate::mir::Operand::Local(source),
-                } => (Some(*source), Some(*destination)),
-                _ => continue,
-            };
-            if let (Some(source), Some(destination)) = (source, destination) {
-                if source != destination {
-                    value_sources.entry(destination).or_default().push(source);
-                }
+            if let Some((source, destination)) = local_transfer(body, &operation.kind) {
+                value_sources.entry(destination).or_default().push(source);
             }
         }
     }
-    loop {
-        let mut changed = false;
-        let current: Vec<LocalId> = mutated.iter().copied().collect();
-        for local in current {
-            if let Some(sources) = value_sources.get(&local) {
-                for source in sources {
-                    if mutated.insert(*source) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
+    let mut pending: Vec<_> = mutated.iter().copied().collect();
+    while let Some(local) = pending.pop() {
+        if let Some(sources) = value_sources.get(&local) {
+            pending.extend(
+                sources
+                    .iter()
+                    .copied()
+                    .filter(|source| mutated.insert(*source)),
+            );
         }
     }
     mutated
@@ -2232,7 +2153,7 @@ fn allocate_field_schema(
         }
         Some(TypeKind::InlineArray { element, length }) => {
             if parent_type == layout_type {
-                builder.inline_lengths.insert(parent, *length);
+                builder.shape.inline_lengths.insert(parent, *length);
             }
             *array_elements = array_elements.saturating_add(*length);
             if *array_elements > DEFAULT_MAX_INLINE_ARRAY_ELEMENTS as u64 {
@@ -3374,11 +3295,12 @@ pub fn prepare_body_shape_with_constants(
         local_types.insert(slot, declaration.ty);
         if declaration.role == LocalRole::Binding && matches!(types.get(declaration.ty),
             Some(TypeKind::Nominal { definition, .. }) if definitions.destructor(*definition).is_some()
-            && definitions.type_def(*definition).is_some_and(|def| def.fields().is_some())) {
-            builder.construction_locals.insert(local);
+            && definitions.type_def(*definition).is_some_and(|def| def.fields().is_some()))
+        {
+            builder.shape.construction_locals.insert(local);
         }
         if types.get(declaration.ty) == Some(&TypeKind::Bool) {
-            builder.boolean_slots.insert(slot);
+            builder.shape.boolean_slots.insert(slot);
         }
 
         let mode = match types.get(declaration.ty) {
@@ -3509,7 +3431,7 @@ pub fn prepare_body_shape_with_constants(
     let mut array_lengths = analyze_array_lengths(body, types, definitions, &local_slots);
     let array_path_lengths = analyze_array_path_lengths(body, definitions, &local_slots);
     if let Some(constants) = constants {
-        builder.boolean_literals = constants
+        builder.shape.boolean_literals = constants
             .iter()
             .filter_map(|(id, value)| match value {
                 Constant::Bool(value) => Some((id, *value)),
@@ -4049,15 +3971,17 @@ pub fn prepare_body_shape_with_constants(
     let (moves, yield_sequence) = constants
         .map(|constants| super::guarded_moves::prove(body, constants, &cleanups, &constant_indices))
         .unwrap_or_default();
-    builder.guarded_moves = moves;
-    builder.safe_arithmetic = constants.map(|pool| super::integer_ranges::prove(body, types, pool, &cleanups)).unwrap_or_default();
+    builder.shape.guarded_moves = moves;
+    builder.shape.safe_arithmetic = constants
+        .map(|pool| super::integer_ranges::prove(body, types, pool, &cleanups))
+        .unwrap_or_default();
     if body.kind == BodyKind::Function {
-        builder.scalar_locals = body.iter_locals().filter_map(|(id, local)| {
+        builder.shape.scalar_locals = body.iter_locals().filter_map(|(id, local)| {
             matches!(types.get(local.ty), Some(TypeKind::Bool | TypeKind::Void
                 | TypeKind::Integer(_) | TypeKind::Float(_))).then_some(id)
         }).collect();
     }
-    builder.drop_access = prepare_drop_access(body, types, definitions);
+    builder.shape.drop_access = prepare_drop_access(body, types, definitions);
     builder = builder
         .capture_count(body_capture_count)
         .env_capacity(env_capacity)
@@ -4230,10 +4154,5 @@ impl PreparedBodyShapeTable {
         self.instantiated
             .get(&key)
             .ok_or(PrepareError::MissingBody { body })
-    }
-
-    /// Number of cached instantiations.
-    pub fn instantiated_len(&self) -> usize {
-        self.instantiated.len()
     }
 }

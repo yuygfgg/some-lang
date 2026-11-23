@@ -6,25 +6,14 @@
 //! concrete runtime also rejects them; accepting them would be an
 //! accepted-to-exit-4 regression.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{capability_rejection as rejects_with_c001, compile, run as accepts_and_runs};
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
+use some_lang::diagnostic::{DiagnosticCode, TypeCode};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
-    let program = compile(name, source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
 
 #[test]
 fn never_result_satisfies_an_expected_callable_result() {
@@ -92,19 +81,6 @@ fn immutable_boxed_frame_resume_is_rejected() {
             DiagnosticCode::Type(TypeCode::Mismatch)
         ) && diagnostic.message.contains("immutable binding")),
         "{diagnostics:?}"
-    );
-}
-
-fn rejects_with_c001(name: &str, source: &str) {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
     );
 }
 
@@ -202,11 +178,4 @@ fn generator_growth_and_reentry_with_a_live_child_are_rejected() {
             drop b;\n\
         }\n",
     );
-}
-
-#[test]
-fn row_pipeline_stays_byte_identical() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let output = accepts_and_runs("stability_row_pipeline.lang", source);
-    assert_eq!(output, include_bytes!("../examples/row_pipeline.stdout"));
 }

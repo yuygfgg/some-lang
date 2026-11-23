@@ -4,21 +4,16 @@
 //! reference indexing/slicing without an explicit dereference, signed-zero
 //! literal patterns, and the verifier's defense against cascaded source errors.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
-use some_lang::analysis::AnalysisLimits;
+use program::checked as accepts;
 use some_lang::diagnostic::Diagnostic;
-use some_lang::driver::{check_main, compile_mir_test_source};
+use some_lang::driver::compile_mir_test_source;
 use some_lang::mir::{BodyKind, Operand, Projection};
 use some_lang::types::{IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
-
-fn accepts(name: &str, source: &str) {
-    let program = compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"));
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-}
 
 fn rejects_without_internal(name: &str, source: &str) -> Vec<Diagnostic> {
     let diagnostics = compile_mir_test_source(name, source).expect_err("expected a source rejection");

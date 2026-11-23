@@ -110,15 +110,6 @@ impl BaseState {
         Self::Reachable { may, must }
     }
 
-    /// Build a reachable state from raw fact sets.
-    ///
-    /// This is an alias for [`BaseState::reachable`]; use
-    /// [`BaseState::validate_sets`] first when the input may be contradictory
-    /// and the caller needs an error instead of normalization.
-    pub fn from_sets(may: BTreeSet<MayFact>, must: BTreeSet<MustFact>) -> Self {
-        Self::reachable(may, must)
-    }
-
     /// True for the unreachable base state.
     pub fn is_unreachable(&self) -> bool {
         matches!(self, Self::Unreachable)

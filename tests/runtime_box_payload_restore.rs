@@ -6,23 +6,12 @@
 //! handle. A later store through that handle restores the payload. The slot is
 //! still unusable once the handle that owned it has been consumed or dropped.
 
-use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CheckedProgram,
-    CompiledProgram,
-};
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{checked, compile};
+use some_lang::driver::{build_runtime_program, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
 
 fn run_checked(name: &str, text: &str) -> Vec<u8> {
     output_of(execute_checked(

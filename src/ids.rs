@@ -349,13 +349,6 @@ impl SourceRef {
             generated_from: None,
         }
     }
-
-    pub const fn with_origin(primary: Span, generated_from: Span) -> Self {
-        Self {
-            primary,
-            generated_from: Some(generated_from),
-        }
-    }
 }
 
 /// A stable point inside a MIR body.

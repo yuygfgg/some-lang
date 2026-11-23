@@ -8,6 +8,7 @@
 //! canonicalized by their convenience constructors and again on insertion into
 //! an abstract state. The canonical spelling orders the two roles ascending.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::ids::{
@@ -310,11 +311,6 @@ impl GroupMask {
             .all(|(left, right)| left & !right == 0)
     }
 
-    /// Alias for [`GroupMask::is_subset`].
-    pub fn subset_of(self, other: Self) -> bool {
-        self.is_subset(other)
-    }
-
     /// Number of set indices.
     pub fn len(self) -> usize {
         self.words
@@ -375,6 +371,24 @@ pub enum FamilyMemberKey {
     Constant(u64),
     /// An index supplied by one body local.
     Dynamic(LocalId),
+    /// The position in the parent array is unknown after a view or layout change.
+    Unknown,
+}
+
+impl FamilyMemberKey {
+    pub(super) fn from_index(index: Option<u64>, local: LocalId) -> Self {
+        index.map_or(Self::Dynamic(local), Self::Constant)
+    }
+
+    pub(super) fn shifted(self, offset: Option<u64>) -> Self {
+        match (self, offset) {
+            (_, Some(0)) => self,
+            (Self::Constant(index), Some(start)) => index
+                .checked_add(start)
+                .map_or(Self::Unknown, Self::Constant),
+            _ => Self::Unknown,
+        }
+    }
 }
 
 impl fmt::Display for FamilyMemberKey {
@@ -382,6 +396,7 @@ impl fmt::Display for FamilyMemberKey {
         match self {
             FamilyMemberKey::Constant(index) => write!(f, "Constant({index})"),
             FamilyMemberKey::Dynamic(local) => write!(f, "Dynamic({local})"),
+            FamilyMemberKey::Unknown => f.write_str("Unknown"),
         }
     }
 }
@@ -446,6 +461,29 @@ pub enum MayFact {
 }
 
 impl MayFact {
+    pub(super) fn ends_with_loans(&self, ending: &BTreeSet<LoanRoleId>) -> bool {
+        match self {
+            Self::LiveLoan(loan)
+            | Self::HeldBy(loan, _)
+            | Self::Targets(loan, _)
+            | Self::NeedsAddress(loan, _)
+            | Self::NeedsLifetime(loan, _)
+            | Self::SuspendsExclusive(loan)
+            | Self::DropGuard(loan, _)
+            | Self::RestoreOnEnd(loan, _) => ending.contains(loan),
+            Self::Parent(child, parent) => ending.contains(child) || ending.contains(parent),
+            Self::Depends(_, _)
+            | Self::Cardinality(_, _)
+            | Self::Initialization(_, _)
+            | Self::FieldInitialization(_, _)
+            | Self::MayAlias(_, _)
+            | Self::Outstanding(_, _)
+            | Self::Implementation(_, _)
+            | Self::FamilyMemberMoved(_, _)
+            | Self::CursorMemberMoved(_, _) => false,
+        }
+    }
+
     pub(super) fn requires_current_thread(&self) -> bool {
         matches!(self, Self::Depends(_, DependencyTarget::CurrentThread))
     }

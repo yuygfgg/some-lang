@@ -6,26 +6,12 @@
 //! blocked by the abstract capability pass, so they intentionally assert only
 //! the type/lowering portion.
 
-use some_lang::analysis::limits::AnalysisLimits;
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{compile, run};
 use some_lang::diagnostic::{DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
-        panic!("expected `{name}` to compile, got {diagnostics:?}");
-    })
-}
-
-fn run(name: &str, source: &str) -> Vec<u8> {
-    let program = compile(name, source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
+use some_lang::driver::compile_mir_test_source;
 
 fn assert_type_rejection(name: &str, source: &str, needle: &str) {
     let diagnostics = compile_mir_test_source(name, source).expect_err("expected a type rejection");

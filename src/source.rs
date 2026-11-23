@@ -257,12 +257,6 @@ impl SourceMap {
         self.file(file)?.line_col(byte)
     }
 
-    /// Line and column for both ends of a span.
-    pub fn span_line_col(&self, span: Span) -> Option<(LineColumn, LineColumn)> {
-        let file = self.file(span.file)?;
-        Some((file.line_col(span.start)?, file.line_col(span.end)?))
-    }
-
     /// Intern a symbol. IDs are assigned in first-insertion order.
     ///
     /// This infallible entry point panics only if more than `u32::MAX` distinct

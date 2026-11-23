@@ -4,33 +4,13 @@
 //! audit; each accepted companion documents a valid pattern that must keep
 //! checking and running.
 
-mod support;
+#[path = "support/program.rs"]
+pub mod program;
 
+use program::run as accepts_and_runs;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, source: &str) -> CheckedProgram {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
-
-fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
-    let checked = checked(name, source);
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
+use some_lang::driver::{check_main, compile_mir_test_source};
 
 fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
     assert!(

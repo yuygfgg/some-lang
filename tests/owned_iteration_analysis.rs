@@ -6,19 +6,16 @@
 //! for owned `for` loops. Provably constant indices over known-length arrays use
 //! prepared element children and reject same-index double moves statically.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{body_id, compile as compiled, returned};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked, CheckedProgram,
-    CompiledProgram,
+    build_runtime_program, check_main, execute_checked, CheckedProgram, CompiledProgram,
 };
-use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ObservedValue};
 use some_lang::types::IntType;
-
-fn compiled(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected compilation, got {diagnostics:?}"))
-}
 
 fn checked(name: &str, text: &str) -> CheckedProgram {
     let program = compiled(name, text);
@@ -26,20 +23,8 @@ fn checked(name: &str, text: &str) -> CheckedProgram {
         .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
 }
 
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program.definitions.value(name).expect("value").def_id;
-    *program.body_of.get(&definition).expect("body")
-}
-
 fn runtime_for(program: CompiledProgram) -> some_lang::runtime::RuntimeProgram {
     build_runtime_program(&program)
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn run_compute(program: CompiledProgram) -> ObservedValue {

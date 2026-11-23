@@ -446,11 +446,6 @@ impl<'a> Machine<'a> {
         &self.output
     }
 
-    /// Append bytes to the program's output.
-    pub fn emit_output(&mut self, bytes: &[u8]) {
-        self.output.extend_from_slice(bytes);
-    }
-
     /// Access the deterministic trace.
     pub fn trace(&self) -> &TraceSink {
         &self.trace
@@ -1147,38 +1142,7 @@ impl<'a> Machine<'a> {
                 },
                 Projection::Dereference => match self.storage.value(cell)? {
                     RuntimeValue::Reference(reference) => {
-                        for loan in &reference.loans {
-                            let Some(instance) = self.loans.get(*loan) else {
-                                return Err(InterpreterError::Resource(ResourceError::new(
-                                    ResourceErrorKind::DanglingLoan,
-                                    format!("reference holder names missing loan {loan}"),
-                                )));
-                            };
-                            if !instance.holders.contains(&reference.holder) {
-                                return Err(InterpreterError::Resource(ResourceError::new(
-                                    ResourceErrorKind::DanglingLoan,
-                                    format!("loan {loan} does not hold this occurrence"),
-                                )));
-                            }
-                        }
-                        if !self.storage.allocation_is_live(reference.target.allocation) {
-                            return Err(InterpreterError::Resource(ResourceError::new(
-                                ResourceErrorKind::DeadAllocation,
-                                format!(
-                                    "reference target allocation {} was released",
-                                    reference.target.allocation
-                                ),
-                            )));
-                        }
-                        if !self.storage.is_live(reference.target.cell) {
-                            return Err(InterpreterError::Resource(ResourceError::new(
-                                ResourceErrorKind::StaleReference,
-                                format!(
-                                    "reference target cell {} is no longer live",
-                                    reference.target.cell
-                                ),
-                            )));
-                        }
+                        self.validate_reference(reference)?;
                         authority.extend(reference.loans.iter().copied());
                         sequence = if reference.elements.is_some() {
                             let element_ty = self.sequence_element_type(reference)?;
@@ -6440,35 +6404,7 @@ impl<'a> Machine<'a> {
         match value {
             RuntimeValue::Bytes(bytes) => Ok(bytes),
             RuntimeValue::Reference(reference) => {
-                for loan in &reference.loans {
-                    let Some(instance) = self.loans.get(*loan) else {
-                        return Err(InterpreterError::Resource(ResourceError::new(
-                            ResourceErrorKind::DanglingLoan,
-                            format!("reference holder names missing loan {loan}"),
-                        )));
-                    };
-                    if !instance.holders.contains(&reference.holder) {
-                        return Err(InterpreterError::Resource(ResourceError::new(
-                            ResourceErrorKind::DanglingLoan,
-                            format!("loan {loan} does not hold this occurrence"),
-                        )));
-                    }
-                }
-                if !self.storage.allocation_is_live(reference.target.allocation) {
-                    return Err(InterpreterError::Resource(ResourceError::new(
-                        ResourceErrorKind::DeadAllocation,
-                        "print reference target allocation was released".to_string(),
-                    )));
-                }
-                if !self.storage.is_live(reference.target.cell) {
-                    return Err(InterpreterError::Resource(ResourceError::new(
-                        ResourceErrorKind::StaleReference,
-                        format!(
-                            "print reference target cell {} is no longer live",
-                            reference.target.cell
-                        ),
-                    )));
-                }
+                self.validate_reference(&reference)?;
                 let bytes = self.reference_byte_sequence(
                     &reference,
                     "print argument is not a byte sequence reference",

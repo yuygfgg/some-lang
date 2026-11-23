@@ -158,11 +158,6 @@ impl SpecializationTable {
             .map(|(body, states)| (*body, states.as_slice()))
     }
 
-    /// Number of distinct `(body, state)` pairs.
-    pub fn state_count(&self) -> usize {
-        self.states.values().map(Vec::len).sum()
-    }
-
     /// Number of reached bodies.
     pub fn body_count(&self) -> usize {
         self.states.len()

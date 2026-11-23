@@ -4,10 +4,14 @@
 //! small stable examples; `row_pipeline` is large enough that only sanity upper
 //! bounds are imposed, while equality across two runs still checks determinism.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::compile;
 use some_lang::analysis::context::{table_counts, TableCounts};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::Diagnostic;
-use some_lang::driver::{analyze_main, compile_mir_test_source, dump_analysis, CompiledProgram};
+use some_lang::driver::{analyze_main, dump_analysis, CompiledProgram};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Measurement {
@@ -72,11 +76,6 @@ fn measure(program: &CompiledProgram) -> Result<Measurement, Vec<Diagnostic>> {
         table_order,
         dump,
     })
-}
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("{name} must compile, got {diagnostics:?}"))
 }
 
 fn measure_source(name: &str, source: &str) -> Measurement {

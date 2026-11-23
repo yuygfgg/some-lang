@@ -1,23 +1,18 @@
 //! Confirmed validation regressions for the second audit pass.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeSet;
 
+use program::checked;
 use some_lang::analysis::shape::FieldStep;
-use some_lang::analysis::{
-    AbstractState, AnalysisLimits, BaseState, MayFact, MustFact, PartitionKey,
-};
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CheckedProgram};
+use some_lang::analysis::{AbstractState, BaseState, MayFact, MustFact, PartitionKey};
+use some_lang::driver::{build_runtime_program, CheckedProgram};
 use some_lang::runtime::{ExecutionLimits, Machine, RuntimeProgram};
 use some_lang::validation::{
     check_observation, observe, MismatchKind, ObservationConfig, RoleInterpretation,
 };
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
 
 fn runtime_machine(runtime: &RuntimeProgram) -> Machine<'_> {
     Machine::new(runtime, ExecutionLimits::unlimited())

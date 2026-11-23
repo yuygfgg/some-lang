@@ -4,47 +4,13 @@
 //! per-yield frame states separate, and verify that completion cleanup is
 //! observed once by the caller-visible summary.
 
-mod support;
+#[path = "support/program.rs"]
+pub mod program;
 
+use program::{capability_rejection as reject, checked, compile, run};
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected checked program, got {diagnostics:?}"))
-}
-
-fn run(name: &str, text: &str) -> Vec<u8> {
-    let program = checked(name, text);
-    match execute_checked(&program, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected normal return, got {other:?}"),
-    }
-}
-
-fn reject(name: &str, text: &str) -> Vec<Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
+use some_lang::diagnostic::DiagnosticCode;
+use some_lang::driver::analyze_main;
 
 const SCRATCH: &str = "gen scratch_mut() -> &mut i64 {\n\
     let @scratch: [i64; 1] = [0];\n\

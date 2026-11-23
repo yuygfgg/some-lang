@@ -15,91 +15,20 @@
 //! through the call boundary, so the caller's `recombine_rows` uses the exact
 //! coverage path rather than the coarse same-source fallback.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[path = "support/coverage.rs"]
+pub mod coverage;
+#[path = "support/program.rs"]
+pub mod program;
 
-use some_lang::analysis::{AbstractState, AnalysisLimits, BaseState, GroupMask, MustFact};
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
-    CompiledProgram,
-};
-use some_lang::ids::{BodyId, DomainPortId, ProgramPoint};
+use std::collections::BTreeSet;
+
+use coverage::{analyze, body_cover_masks, body_ids_by_name, cover_facts, main_body};
+use program::{capability_rejection as check_rejected, checked as check_ok};
+use some_lang::analysis::{AbstractState, BaseState, GroupMask, MustFact};
+use some_lang::driver::AnalysisReport;
+use some_lang::ids::{BodyId, ProgramPoint};
 use some_lang::mir::{CallTarget, Operand, TerminatorKind};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::prelude::IntrinsicKind;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
-}
-
-fn check_ok(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
-
-fn check_rejected(name: &str, text: &str) -> Vec<Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
-
-fn analyze(name: &str, text: &str) -> AnalysisReport {
-    let program = compile(name, text);
-    analyze_main(&program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a complete analysis, got {diagnostics:?}"))
-}
-
-fn body_ids_by_name(program: &CompiledProgram) -> BTreeMap<String, BodyId> {
-    let mut names = BTreeMap::new();
-    for (definition, name) in &program.def_name {
-        if let Some(body) = program.body_of.get(definition) {
-            names.insert(name.clone(), *body);
-        }
-    }
-    names
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct CoverFact {
-    body: BodyId,
-    point: ProgramPoint,
-    port: DomainPortId,
-    mask: GroupMask,
-}
-
-fn cover_facts(report: &AnalysisReport) -> BTreeSet<CoverFact> {
-    let mut facts = BTreeSet::new();
-    for (_, context) in report.analysis.contexts.iter() {
-        for (point, state) in &context.nodes {
-            for (_, base) in state.iter() {
-                let Some(must) = base.must() else {
-                    continue;
-                };
-                for fact in must {
-                    if let MustFact::Covers(port, mask) = *fact {
-                        facts.insert(CoverFact {
-                            body: context.key().body,
-                            point: *point,
-                            port,
-                            mask,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    facts
-}
 
 fn state_masks(state: &AbstractState) -> BTreeSet<GroupMask> {
     let mut masks = BTreeSet::new();
@@ -139,24 +68,6 @@ fn exit_masks(report: &AnalysisReport, body: BodyId) -> BTreeSet<GroupMask> {
         }
     }
     masks
-}
-
-fn body_cover_masks(report: &AnalysisReport, body: BodyId) -> BTreeSet<GroupMask> {
-    cover_facts(report)
-        .into_iter()
-        .filter(|fact| fact.body == body)
-        .map(|fact| fact.mask)
-        .collect()
-}
-
-fn main_body(report: &AnalysisReport) -> BodyId {
-    report
-        .analysis
-        .contexts
-        .get(report.root)
-        .expect("root context")
-        .key()
-        .body
 }
 
 fn mask_has_len(masks: &BTreeSet<GroupMask>, len: usize) -> bool {
@@ -431,21 +342,6 @@ fn released_nonempty_residual_invalidates_exact_recombination() {
             .iter()
             .any(|diagnostic| diagnostic.message.contains("RecombineRows")),
         "a released nonempty residual must invalidate exact recombine: {diagnostics:?}"
-    );
-}
-
-#[test]
-fn row_pipeline_check_run_and_output_are_unchanged() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let checked = check_ok("examples/row_pipeline.lang", source);
-    let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
-    let output = match outcome {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected row_pipeline to return normally, got {other:?}"),
-    };
-    assert_eq!(
-        output,
-        include_bytes!("../examples/row_pipeline.stdout").as_slice()
     );
 }
 

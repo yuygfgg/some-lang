@@ -1,33 +1,12 @@
 //! Regression tests for call boundaries and solver entry assumptions.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{capability_rejection as rejects, checked as accepts, compile};
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepts(name: &str, source: &str) {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-}
-
-fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
-    diagnostics
-}
+use some_lang::diagnostic::DiagnosticCode;
+use some_lang::driver::check_main;
 
 #[test]
 fn owned_arguments_preserve_active_variant_fields_and_callable_storage() {
@@ -136,7 +115,6 @@ fn main() -> void {
     assert_eq!(errors[0].primary.start as usize, source.rfind("f()").unwrap());
     assert_eq!(errors[0].related.len(), 1);
 }
-
 
 #[test]
 fn entry_assumption_survives_a_write_after_the_last_branch_use() {
@@ -352,4 +330,48 @@ fn main() -> void {
 }
 "#;
     rejects("fix2_subslice_offset_returned_move.lang", returned_move);
+}
+
+#[test]
+fn a_dynamic_subslice_start_keeps_the_moved_member_unknown() {
+    for consume in [
+        "let s = &mut a[start..3]; drop s[0]; drop s;",
+        "take(&mut a[start..3]);",
+    ] {
+        let source = format!(
+            "fn take(s: &mut [i64]) -> void {{ drop s[0]; }}
+             fn read(start: usize) -> i64 {{
+                 let @a: Array<i64> = [10, 20, 30, 40];
+                 {consume}
+                 let result = a[1];
+                 drop a;
+                 result
+             }}
+             fn main() -> void {{ let result = read(1); drop result; }}"
+        );
+        rejects("dynamic_subslice_start.lang", &source);
+    }
+}
+
+#[test]
+fn reborrowing_a_subslice_preserves_its_origin() {
+    for consume in [
+        "let t = &mut s[1..2]; drop t[0]; drop t;",
+        "take(&mut s[1..2]);",
+    ] {
+        let program = |index| format!(
+            "fn take(s: &mut [i64]) -> void {{ drop s[0]; }}
+             fn main() -> void {{
+                 let @a: Array<i64> = [10, 20, 30, 40];
+                 let s = &mut a[1..4];
+                 {consume}
+                 drop s;
+                 let result = a[{index}];
+                 drop result;
+                 drop a;
+             }}"
+        );
+        rejects("nested_subslice_moved.lang", &program(2));
+        accepts("nested_subslice_prefix.lang", &program(1));
+    }
 }

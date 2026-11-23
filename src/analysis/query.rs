@@ -77,12 +77,6 @@ pub struct FactEvidence {
     pub partitions: BTreeSet<PartitionKey>,
 }
 
-impl FactEvidence {
-    /// True when the state was unreachable and the guarantee is vacuous.
-    pub fn is_vacuous(&self) -> bool {
-        self.partitions.is_empty()
-    }
-}
 
 /// The result of a definite fact query.
 #[derive(Clone, Debug, Eq, PartialEq)]

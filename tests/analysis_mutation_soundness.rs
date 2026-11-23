@@ -4,6 +4,8 @@
 //! and execute normally; no accepted program may reach a concrete resource
 //! violation at runtime.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeSet;
@@ -14,33 +16,18 @@ use some_lang::analysis::{
     MissingReason, MustFact, Overlap, PartitionKey,
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
+use some_lang::driver::{check_main, compile_mir_test_source, CheckedProgram};
 use some_lang::ids::{BlockId, ImplementationId, LocalId, ProgramPoint, SlotId, StorageRoleId};
 use some_lang::mir::{BodyKind, CleanupReason, TypedBody};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::IntType;
 
+use program::{compile, run as accepts_and_runs};
 use support::mir_builder::ProgramBuilder;
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
 
 fn checked(name: &str, source: &str) -> CheckedProgram {
     let program = compile(name, source);
     check_main(program, &some_lang::analysis::AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"))
-}
-
-fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
-    let checked = checked(name, source);
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {

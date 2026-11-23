@@ -48,11 +48,6 @@ impl FrameLayout {
     pub fn slot_for(&self, local: LocalId) -> Option<&FrameSlot> {
         self.slots.iter().find(|slot| slot.local == local)
     }
-
-    /// Resolve a state by its deterministic preparation index.
-    pub fn state_at(&self, index: usize) -> Option<&FrameState> {
-        self.states.get(index)
-    }
 }
 
 /// One generator local placed in the frame.

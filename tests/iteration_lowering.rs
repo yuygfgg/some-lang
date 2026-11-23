@@ -1,9 +1,13 @@
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{body_id, returned};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
     build_runtime_program, check_main, compile_mir_test_source, execute_checked, CompiledProgram,
 };
 use some_lang::frontend::parse_source;
-use some_lang::ids::{BodyId, LocalId};
+use some_lang::ids::LocalId;
 use some_lang::mir::body::{LocalRole, OperationKind, TerminatorKind, TypedBody};
 use some_lang::mir::draft::{DraftBody, DraftOpKind};
 use some_lang::mir::place::Projection;
@@ -75,20 +79,8 @@ fn typed_body<'a>(program: &'a CompiledProgram, name: &str) -> &'a TypedBody {
         .expect("typed body")
 }
 
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program.definitions.value(name).expect("value").def_id;
-    *program.body_of.get(&definition).expect("body")
-}
-
 fn runtime_for(program: CompiledProgram) -> some_lang::runtime::RuntimeProgram {
     build_runtime_program(&program)
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn run_compute(program: CompiledProgram) -> ObservedValue {

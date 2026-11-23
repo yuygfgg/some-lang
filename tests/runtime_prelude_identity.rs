@@ -4,6 +4,8 @@
 //! `tests/support/prelude.rs`; no prelude ordinal or literal `TypeDefId` is a
 //! semantic dispatch input.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeMap;
@@ -14,8 +16,8 @@ use some_lang::analysis::prepare::PreparedBodyShapeTable;
 use some_lang::analysis::solver::ProgramAnalysis;
 use some_lang::diagnostic::{DiagnosticCode, InternalCode};
 use some_lang::driver::{
-    analyze_main, build_runtime_program, compile_mir_test_source, execute_checked, run_cli, AnalysisReport,
-    CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED,
+    analyze_main, build_runtime_program, compile_mir_test_source, execute_checked, run_cli,
+    AnalysisReport, CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED,
 };
 use some_lang::ids::{BodyId, CallSiteId, ContextId, TypeId};
 use some_lang::mir::{BodyKind, CallTarget};
@@ -25,14 +27,9 @@ use some_lang::runtime::{
 };
 use some_lang::types::{IntType, TypeKind};
 
+use program::compile;
 use support::mir_builder::ProgramBuilder;
 use support::prelude::{intrinsic_id, intrinsic_registry, prelude_field_id, prelude_type_id};
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
-        panic!("expected a compiled program, got {diagnostics:?}");
-    })
-}
 
 fn main_body(program: &CompiledProgram) -> BodyId {
     let definition = program.definitions.value("main").expect("main").def_id;

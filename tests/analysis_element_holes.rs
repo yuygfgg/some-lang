@@ -5,10 +5,10 @@
 //! Programs that still read a vacant element (or that take the non-restoring
 //! branch of a conditional repair) remain C001 rejections.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{capability_rejection as rejects, run as accepts_and_runs};
 
 #[test]
 fn writing_through_a_dynamic_outer_index_preserves_other_elements() {
@@ -113,34 +113,6 @@ fn reading_a_repaired_element_requires_the_loop_to_execute() {
     }";
     assert_eq!(accepts_and_runs("repaired_element.lang", source), b"9");
     rejects("unrepaired_element.lang", &source.replace("i < 1", "i < 0"));
-}
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepts_and_runs(name: &str, source: &str) -> Vec<u8> {
-    let program = compile(name, source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
-
-fn rejects(name: &str, source: &str) {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
 }
 
 const PUNCH_FIRST: &str = "fn punch(a: &mut Array<i64>) -> void {\n\

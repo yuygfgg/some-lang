@@ -3,7 +3,7 @@
 //! Events name concrete identities and never host pointers. Ordered sets are
 //! emitted as sorted vectors so dumps are stable across runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::ids::{AllocationId, CellId, DomainInstanceId, GroupInstanceId, LoanInstanceId, TypeId};
 use crate::mir::CleanupReason;
@@ -395,10 +395,5 @@ impl TraceSink {
     /// True when the trace is empty.
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
-    }
-
-    /// Sorted vector form for deterministic diagnostics and tests.
-    pub fn cells_of(set: &BTreeSet<CellId>) -> Vec<CellId> {
-        set.iter().copied().collect()
     }
 }

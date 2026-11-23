@@ -6,37 +6,10 @@
 //! available, repeated dereferenced moves are rejected, and an ordinary
 //! exclusive reference still keeps its whole-target restoration contract.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+#[path = "support/program.rs"]
+pub mod program;
 
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
-        panic!("expected `{name}` to compile, got {diagnostics:?}");
-    })
-}
-
-fn accepted(name: &str, source: &str) {
-    let program = compile(name, source);
-    if let Err(diagnostics) = check_main(program, &AnalysisLimits::default()) {
-        panic!("expected `{name}` to be accepted, got {diagnostics:?}");
-    }
-}
-
-fn rejected(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with a capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
+use program::{capability_rejection as rejected, checked as accepted};
 
 const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 
@@ -254,23 +227,6 @@ fn self_field_forward_without_repair_is_rejected() {
              let moved = move state;\n\
              drop moved;\n\
          }\n",
-    );
-}
-
-#[test]
-fn row_pipeline_still_checks_and_runs_unchanged() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let program = compile("examples/row_pipeline.lang", source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("row_pipeline must check: {diagnostics:?}"));
-    let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
-    let output = match outcome {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected row_pipeline to return normally, got {other:?}"),
-    };
-    assert_eq!(
-        output,
-        include_bytes!("../examples/row_pipeline.stdout").as_slice()
     );
 }
 

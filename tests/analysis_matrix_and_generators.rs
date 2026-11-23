@@ -4,15 +4,14 @@
 //! without a concrete resource violation. Sources are copied from the
 //! confirmed repro corpus under /tmp/adversarial.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::compile;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
 
 fn accepts_and_runs(name: &str, source: &str) {
     let program = compile(name, source);

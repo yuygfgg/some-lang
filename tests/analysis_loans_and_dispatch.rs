@@ -6,28 +6,23 @@
 //! - Closure environment construction and callable calls are structured
 //!   unsupported features rather than capability failures.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use program::{checked as check_ok, compile};
 use some_lang::analysis::{analyze_body, AnalysisLimits, ContextShape};
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, run_cli, CompiledProgram, EXIT_SUCCESS,
-};
+use some_lang::driver::{analyze_main, check_main, run_cli, CompiledProgram, EXIT_SUCCESS};
 use some_lang::ids::{CallSiteId, IntrinsicId};
 use some_lang::mir::{BodyKind, CallTarget, TerminatorKind};
 use some_lang::source::SourceMap;
 use some_lang::types::prelude::{IntrinsicKind, Prelude};
 use some_lang::types::{IntType, TypeInterner};
 use support::mir_builder::ProgramBuilder;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
-        panic!("expected a compiled program, got {diagnostics:?}");
-    })
-}
 
 fn capability_rejection(diagnostics: &[Diagnostic]) -> bool {
     diagnostics.iter().any(|diagnostic| {
@@ -36,13 +31,6 @@ fn capability_rejection(diagnostics: &[Diagnostic]) -> bool {
             DiagnosticCode::Capability(CapabilityCode::MissingPermission)
         )
     })
-}
-
-fn check_ok(name: &str, source: &str) {
-    let program = compile(name, source);
-    if let Err(diagnostics) = check_main(program, &AnalysisLimits::default()) {
-        panic!("expected analysis to accept {name}, got {diagnostics:?}");
-    }
 }
 
 fn intrinsic_ids(program: &CompiledProgram) -> Vec<IntrinsicId> {

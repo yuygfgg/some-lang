@@ -5,14 +5,14 @@
 //! checked against the abstract state. The negative cases mutate the abstract
 //! side deliberately so under-approximation is observable.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeSet;
 
-use some_lang::analysis::{
-    AbstractState, AnalysisLimits, BaseState, MayFact, MustFact, PartitionKey,
-};
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, CheckedProgram, CompiledProgram,
-};
+use program::checked;
+use some_lang::analysis::{AbstractState, BaseState, MayFact, MustFact, PartitionKey};
+use some_lang::driver::build_runtime_program;
 use some_lang::ids::{AllocationRoleId, CellId, LoanOriginId, LoanRoleId, SlotId, StorageRoleId};
 use some_lang::runtime::{
     ConcreteFootprint, ExecutionLimits, ExecutionOutcome, LoanStore, PermissionStore, Storage,
@@ -23,17 +23,6 @@ use some_lang::validation::{
     check_correspondence, check_observation, observe, observe_parts, ConcreteObservation,
     MismatchKind, ObservationConfig, RoleInterpretation,
 };
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
 
 fn coverage(name: &str, text: &str) -> usize {
     let checked = checked(name, text);

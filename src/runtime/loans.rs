@@ -55,11 +55,6 @@ impl ConcreteFootprint {
         &self.cells
     }
 
-    /// Consume the footprint, returning its cells.
-    pub fn into_cells(self) -> BTreeSet<CellId> {
-        Arc::unwrap_or_clone(self.cells)
-    }
-
     pub(crate) fn shared(cells: Arc<BTreeSet<CellId>>) -> Self {
         Self { cells }
     }
@@ -480,17 +475,6 @@ impl LoanStore {
         self.prune_empty(trace)
     }
 
-    /// End every loan held entirely inside a cleanup target. A loan with any
-    /// holder outside the target is a surviving external requirement.
-    pub fn end_internal_loans(
-        &mut self,
-        target_cells: &BTreeSet<CellId>,
-        internal_holders: &BTreeSet<ValueOccurrenceId>,
-        trace: &mut TraceSink,
-    ) -> Result<Vec<LoanInstanceId>, ResourceError> {
-        self.end_internal_loans_allowing(target_cells, internal_holders, &BTreeSet::new(), trace)
-    }
-
     /// End loans inside a cleanup target while treating `authority` and its
     /// ancestors as authorized survivors. Access through an exclusive
     /// reference may destroy the referent's value even though the reference
@@ -678,11 +662,6 @@ impl PermissionStore {
     /// Create an empty permission store.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Register one root ownership token for a cell.
-    pub fn register_owner(&mut self, cell: CellId, holder: ValueOccurrenceId) {
-        self.owners.insert(cell, holder);
     }
 
     /// Remove a root ownership token.

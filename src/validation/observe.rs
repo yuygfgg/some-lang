@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::facts::{GroupMask, MayFact, MustFact};
-use crate::analysis::partitions::{ObservationLabel, PartitionKey};
+use crate::analysis::partitions::ObservationLabel;
 use crate::analysis::prepare::PreparedBodyShapeTable;
 use crate::analysis::shape::FieldStep;
 use crate::ids::{
@@ -204,12 +204,6 @@ impl RoleInterpretation {
         self.cell_storage.insert(cell, storage);
     }
 
-    /// Map a concrete cell to a prepared slot without a storage role.
-    pub fn map_cell_slot(&mut self, cell: CellId, slot: SlotId) {
-        self.cell_slots.insert(cell, slot);
-        self.slot_roots.entry(slot).or_insert(cell);
-    }
-
     /// Map a concrete allocation to a prepared allocation role.
     pub fn map_allocation(&mut self, allocation: AllocationId, role: AllocationRoleId) {
         self.allocation_roles.insert(allocation, role);
@@ -257,19 +251,9 @@ impl RoleInterpretation {
         self.field_absent.insert(slot, base_root);
     }
 
-    /// Mark a prepared slot as writable in its preparation.
-    pub fn mark_writable(&mut self, slot: SlotId) {
-        self.writable_slots.insert(slot);
-    }
-
     /// Map one reference occurrence to the slot that holds it.
     pub fn map_holder(&mut self, holder: ValueOccurrenceId, slot: SlotId) {
         self.holder_slots.insert(holder, slot);
-    }
-
-    /// Append one selected concrete observation label.
-    pub fn insert_label(&mut self, label: ObservationLabel) {
-        self.labels.push(label);
     }
 
     /// The prepared slot of a concrete cell.
@@ -340,11 +324,6 @@ impl RoleInterpretation {
     /// Selected concrete labels in partition-position order.
     pub fn labels(&self) -> &[ObservationLabel] {
         &self.labels
-    }
-
-    /// The selected concrete partition key.
-    pub fn partition_key(&self) -> PartitionKey {
-        PartitionKey::from_positional(self.labels.iter().copied())
     }
 
     /// Build an automatic interpretation for the current machine state.

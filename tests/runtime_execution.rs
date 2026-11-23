@@ -5,6 +5,8 @@
 //! fixtures cover runtime-only malformed programs and constructs that the
 //! current source layers can still reject.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
@@ -21,6 +23,7 @@ use some_lang::runtime::{
 };
 use some_lang::types::{IntType, RefMode, TypeDefKind, TypeKind};
 
+use program::{body_id, returned};
 use support::mir_builder::{value_argument, ProgramBuilder};
 
 fn compile(text: &str) -> CompiledProgram {
@@ -68,18 +71,6 @@ fn runtime_for(program: CompiledProgram) -> RuntimeProgram {
     )
 }
 
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
-
 struct ObservedRun {
     value: ObservedValue,
     instructions: u64,
@@ -119,13 +110,6 @@ fn integer_i64(value: &ObservedValue, expected: u64) -> bool {
             bits,
         } if *bits == expected
     )
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn violation(outcome: ExecutionOutcome) -> ResourceErrorKind {

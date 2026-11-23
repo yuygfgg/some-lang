@@ -6,21 +6,14 @@
 //! dereference, parameter reborrow, string views, callable values, and
 //! recursive `Box` data) keep working.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{checked as accepts, compile};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, ResourceLimitCode, TypeCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepts(name: &str, source: &str) {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-}
 
 fn runs(name: &str, source: &str, expected: &[u8]) {
     let program = compile(name, source);

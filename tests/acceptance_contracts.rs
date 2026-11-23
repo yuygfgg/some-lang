@@ -5,19 +5,24 @@
 //! trace is the oracle, and they exercise the solver plus source-level
 //! initialization/reference negatives.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use program::{
+    body_id as body_of, capability_rejection as rejected, checked as accepted, compile, prepare_all,
+};
 use some_lang::analysis::{
     analyze_body, analyze_program, definitely_full, prepare_body_shape, AnalysisLimits,
     ContextShape, PreparedBodyShapeTable, ProgramAnalysis, RoleAllocator,
 };
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CompiledProgram};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+use some_lang::driver::{build_runtime_program, CompiledProgram};
 use some_lang::ids::{
     AllocationId, BlockId, BodyId, CallSiteId, CellId, FieldId, LoanInstanceId, LoanOriginId,
-    ProgramPoint, SignatureId, SlotId, StorageRoleId,
+    ProgramPoint, SlotId, StorageRoleId,
 };
 use some_lang::mir::{
     BodyKind, CallArgument, CallTarget, CleanupReason, Operand, Projection, TypedBody,
@@ -35,56 +40,6 @@ struct Run {
     trace: TraceSink,
     live: Vec<(AllocationId, AllocationKind)>,
     observed: Vec<ObservedValue>,
-}
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected compiled MIR, got {diagnostics:?}"))
-}
-
-fn body_of(compiled: &CompiledProgram, name: &str) -> BodyId {
-    let definition = compiled
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"));
-    *compiled
-        .body_of
-        .get(&definition.def_id)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
-
-fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {
-    let mut allocator = RoleAllocator::new();
-    let mut prepared = PreparedBodyShapeTable::new();
-    let bodies: BTreeMap<BodyId, &TypedBody> =
-        program.bodies.iter().map(|body| (body.id, body)).collect();
-    let declared: BTreeMap<BodyId, SignatureId> = program
-        .body_of
-        .iter()
-        .filter_map(|(definition, body)| {
-            program
-                .definitions
-                .signature_for(*definition)
-                .map(|signature| (*body, signature.id))
-        })
-        .collect();
-    for (body_id, body) in bodies {
-        let adjusted = declared
-            .get(&body_id)
-            .copied()
-            .filter(|signature| *signature != body.signature)
-            .map(|signature| {
-                let mut clone = body.clone();
-                clone.signature = signature;
-                clone
-            });
-        let input = adjusted.as_ref().unwrap_or(body);
-        prepared.insert(
-            prepare_body_shape(input, &program.types, &program.definitions, &mut allocator)
-                .unwrap(),
-        );
-    }
-    prepared
 }
 
 fn analyze_source_root(
@@ -183,27 +138,6 @@ fn execute_compiled(compiled: &CompiledProgram) -> Run {
 
 fn execute_source(name: &str, source: &str) -> Run {
     execute_compiled(&compile(name, source))
-}
-
-fn rejected(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
-
-fn accepted(name: &str, source: &str) {
-    let program = compile(name, source);
-    if let Err(diagnostics) = check_main(program, &AnalysisLimits::default()) {
-        panic!("expected `{name}` to be accepted, got {diagnostics:?}");
-    }
 }
 
 fn violation(run: &Run) -> ResourceErrorKind {

@@ -2,42 +2,13 @@
 //! regressions. Invalid programs must be rejected by `check`; valid programs
 //! must both check and run normally.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+#[path = "support/program.rs"]
+pub mod program;
 
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
+use program::{capability_rejection as rejects, run};
 
 fn accepts_and_runs(name: &str, source: &str) {
     run(name, source);
-}
-
-fn run(name: &str, source: &str) -> Vec<u8> {
-    let program = compile(name, source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
-
-fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
-    diagnostics
 }
 
 const STRUCT_S: &str = "struct S { a: i64; b: i64; }\n";

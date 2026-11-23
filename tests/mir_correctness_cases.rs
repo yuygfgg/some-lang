@@ -1,30 +1,16 @@
 //! Regression tests for confirmed MIR correctness fixes.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
+use program::{compile, run};
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
-};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::mir::body::BodyKind;
 use some_lang::mir::{BinaryOp, Operand};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use support::mir_builder::ProgramBuilder;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program: {diagnostics:?}"))
-}
-
-fn run(name: &str, text: &str) -> Vec<u8> {
-    let program = compile(name, text);
-    let checked: CheckedProgram = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program: {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
-}
 
 fn errors(name: &str, text: &str) -> Vec<String> {
     compile_mir_test_source(name, text)

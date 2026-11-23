@@ -469,14 +469,6 @@ impl Storage {
         Ok(())
     }
 
-    /// All cells in one allocation in identity order.
-    pub fn cells_in_allocation(&self, allocation: AllocationId) -> Vec<CellId> {
-        self.allocation_cells
-            .get(&allocation)
-            .map(|cells| cells.iter().copied().collect())
-            .unwrap_or_default()
-    }
-
     /// All cells allocated over the whole execution.
     pub fn cell_count(&self) -> u64 {
         self.allocated_cell_count

@@ -5,10 +5,13 @@
 //! concrete machine. They cover environment construction, capture persistence,
 //! capture consumption, nested dispatch, and structured failures.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
+use program::{body_id, returned};
 use some_lang::driver::{compile_mir_test_source, CompiledProgram};
-use some_lang::ids::{BodyId, CallSiteId};
+use some_lang::ids::CallSiteId;
 use some_lang::mir::{
     AggregateKind, ArgumentConvention, BindingMutability, BodyKind, CallArgument, CallTarget,
     CleanupReason, LocalRole, Operand,
@@ -24,18 +27,6 @@ fn compile(text: &str) -> CompiledProgram {
     compile_mir_test_source("closures_runtime.lang", text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled closure program, got {diagnostics:?}");
     })
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
 }
 
 fn runtime(program: CompiledProgram) -> RuntimeProgram {
@@ -57,13 +48,6 @@ fn execute(text: &str, name: &str) -> (ExecutionOutcome, Vec<TraceEvent>, u64) {
     let events = machine.trace().events().to_vec();
     let instructions = machine.instruction_count();
     (outcome, events, instructions)
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn integer_i64(value: &ObservedValue, expected: u64) -> bool {

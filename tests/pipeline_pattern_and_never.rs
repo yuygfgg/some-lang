@@ -5,75 +5,29 @@
 //! rules, resume receivers require real moves/borrows, and finalization records
 //! recovery instead of silently fabricating types or skipping verification.
 
+#[path = "support/lowering.rs"]
+pub mod lowering;
+
+use lowering::{draft as lower, Drafted};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
-use some_lang::frontend::parse_source;
 use some_lang::ids::{BlockId, TypeVarId};
 use some_lang::mir::body::{AggregateKind, OperationKind, Terminator, TerminatorKind, TypedBody};
 use some_lang::mir::draft::{DraftOpKind, UnresolvedOp};
 use some_lang::mir::finalize::{DiagnosticOrigin, FinalizeOutput, VerificationStatus};
-use some_lang::mir::{finalize_program, lower_program, ConstantPool, LowerOutput, SignatureTable};
-use some_lang::source::SourceMap;
-use some_lang::types::definitions::Definitions;
+use some_lang::mir::finalize_program;
 use some_lang::types::infer::TypeTerm;
-use some_lang::types::{RefMode, TypeInterner};
+use some_lang::types::RefMode;
 
-struct Lowered {
-    output: LowerOutput,
-    definitions: Definitions,
-    types: TypeInterner,
-}
-
-struct Finalized {
-    output: FinalizeOutput,
-}
-
-fn parse_and_collect(text: &str) -> (some_lang::frontend::ast::File, Definitions, TypeInterner) {
-    let mut sources = SourceMap::new();
-    let file = sources.add_file("audit.lang", text).expect("source file");
-    let parsed = parse_source(file, text);
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "unexpected parse diagnostics: {:?}",
-        parsed.diagnostics
-    );
-    let collected = Definitions::collect(&parsed.file);
-    assert!(
-        collected.diagnostics.is_empty(),
-        "unexpected collection diagnostics: {:?}",
-        collected.diagnostics
-    );
-    (parsed.file, collected.definitions, collected.types)
-}
-
-fn lower(text: &str) -> Lowered {
-    let (file, definitions, mut types) = parse_and_collect(text);
-    let mut signatures = SignatureTable::new();
-    let mut constants = ConstantPool::new();
-    let output = lower_program(
-        &file,
-        &definitions,
-        &mut types,
-        &mut signatures,
-        &mut constants,
-    );
-    Lowered {
-        output,
-        definitions,
-        types,
-    }
-}
-
-fn finalize(lowered: Lowered) -> Finalized {
+fn finalize(lowered: Drafted) -> FinalizeOutput {
     assert!(
         lowered.output.diagnostics.is_empty(),
         "unexpected lowering diagnostics: {:?}",
         lowered.output.diagnostics
     );
     let mut types = lowered.types;
-    let output = finalize_program(lowered.output.program, &mut types, &lowered.definitions);
-    Finalized { output }
+    finalize_program(lowered.output.program, &mut types, &lowered.definitions)
 }
 
 fn body_by_name<'a>(program: &'a CompiledProgram, name: &str) -> &'a TypedBody {
@@ -361,25 +315,24 @@ fn unresolved_requests_and_void_substitutions_are_recorded_and_skip_verification
 
     let finalized = finalize(lowered);
     assert!(
-        !finalized.output.recovery.unresolved_requests.is_empty(),
+        !finalized.recovery.unresolved_requests.is_empty(),
         "unresolved requests are recorded structurally"
     );
     assert!(
-        !finalized.output.recovery.void_substitutions.is_empty(),
+        !finalized.recovery.void_substitutions.is_empty(),
         "void substitutions are recorded structurally"
     );
     assert_eq!(
-        finalized.output.verification,
+        finalized.verification,
         VerificationStatus::SkippedRecoveryOnly
     );
     assert!(
         finalized
-            .output
             .diagnostic_origins
             .iter()
             .all(|origin| *origin == DiagnosticOrigin::Recovery),
         "{:?}",
-        finalized.output.diagnostic_origins
+        finalized.diagnostic_origins
     );
 }
 
@@ -412,19 +365,17 @@ fn source_errors_do_not_erase_invariant_violations() {
     }
 
     let finalized = finalize(lowered);
-    assert_eq!(finalized.output.verification, VerificationStatus::Ran);
+    assert_eq!(finalized.verification, VerificationStatus::Ran);
     assert!(
         finalized
-            .output
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.message.contains("move required")),
         "{:?}",
-        finalized.output.diagnostics
+        finalized.diagnostics
     );
     assert!(
         finalized
-            .output
             .diagnostics
             .iter()
             .any(|diagnostic| matches!(
@@ -432,14 +383,13 @@ fn source_errors_do_not_erase_invariant_violations() {
                 DiagnosticCode::Internal(some_lang::diagnostic::InternalCode::InvariantViolation)
             )),
         "an InvariantViolation must survive alongside a source error: {:?}",
-        finalized.output.diagnostics
+        finalized.diagnostics
     );
     assert!(
         finalized
-            .output
             .diagnostic_origins
             .contains(&DiagnosticOrigin::Internal),
         "{:?}",
-        finalized.output.diagnostic_origins
+        finalized.diagnostic_origins
     );
 }

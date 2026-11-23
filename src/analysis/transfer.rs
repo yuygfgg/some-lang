@@ -1088,22 +1088,8 @@ fn apply_intrinsic(
             // with every prior element consumption.
             let removed_child = index_constant.and_then(|index| shape.element_child(array, index));
             let empty_box = removed_child.is_some_and(|slot| owns_empty_box(shape, must, slot));
-            if empty_box
-                && (family_relocated(may, array)
-                    || index_constant.is_some_and(|index| {
-                        may.iter().any(|fact| match *fact {
-                            MayFact::FamilyMemberMoved(base, key) => {
-                                base == array
-                                    && !family_keys_distinct(FamilyMemberKey::Constant(index), key)
-                            }
-                            MayFact::CursorMemberMoved(base, _) => base == array,
-                            _ => false,
-                        })
-                    }))
-            {
-                return false;
-            }
-            if selected_element_may_be_vacant(shape, must, may, array, index_constant) && !empty_box
+            if member_may_be_moved(may, array, index_constant)
+                || (!empty_box && prepared_member_may_be_vacant(shape, must, array, index_constant))
             {
                 return false;
             }
@@ -1164,19 +1150,10 @@ fn apply_intrinsic(
             // the vacancy check above rejected), every recorded vacancy can be
             // remapped exactly. An unknown index or a nested element layout is
             // remapped conservatively with an unknown relocation marker.
-            let mut exact = index_constant.is_some();
-            if let Some(removed) = index_constant {
-                if !remap_removed_family(shape, must, may, array, removed) {
-                    exact = false;
-                }
-            }
-            if exact {
-                may.remove(&MayFact::family_member_moved(
-                    array,
-                    FamilyMemberKey::Dynamic(LocalId::from_u32(u32::MAX)),
-                ));
-            } else {
-                let relocated = family_has_vacancy(shape, must, may, array)
+            if !index_constant
+                .is_some_and(|removed| remap_removed_family(shape, must, may, array, removed))
+            {
+                let relocated = selected_element_may_be_vacant(shape, must, may, array, None)
                     || may.iter().any(|fact| match fact {
                         MayFact::FamilyMemberMoved(slot, _)
                         | MayFact::CursorMemberMoved(slot, _) => {
@@ -1189,7 +1166,7 @@ fn apply_intrinsic(
                 if relocated {
                     may.insert(MayFact::family_member_moved(
                         array,
-                        FamilyMemberKey::Dynamic(LocalId::from_u32(u32::MAX)),
+                        FamilyMemberKey::Unknown,
                     ));
                 }
             }
@@ -2084,7 +2061,7 @@ fn end_loans(may: &mut MaySet, loans: &BTreeSet<LoanRoleId>) {
     if loans.is_empty() {
         return;
     }
-    may.retain(|fact| !ends_loan(fact, loans));
+    may.retain(|fact| !fact.ends_with_loans(loans));
 }
 
 fn install_loan_facts(
@@ -2837,16 +2814,6 @@ fn split_view_offsets(
     None
 }
 
-fn remap_recombined_key(key: FamilyMemberKey, offset: Option<u64>) -> FamilyMemberKey {
-    match key {
-        FamilyMemberKey::Constant(index) => match offset {
-            Some(offset) => FamilyMemberKey::Constant(index.saturating_add(offset)),
-            None => FamilyMemberKey::Dynamic(LocalId::from_u32(u32::MAX)),
-        },
-        other => other,
-    }
-}
-
 /// The failure tuple contains the original descriptors in argument order.
 /// Loan role order depends on where the views originated and can differ.
 fn install_recombine_outcomes(
@@ -2955,7 +2922,7 @@ fn apply_recombine_slices(
             MayFact::FamilyMemberMoved(slot, key) if slot == left_slot || slot == left_target => {
                 recombined_family_holes.push((
                     left_target,
-                    remap_recombined_key(key, offsets.map(|(left, _)| left)),
+                    key.shifted(offsets.map(|(left, _)| left)),
                 ));
             }
             MayFact::CursorMemberMoved(slot, key) if slot == left_slot || slot == left_target => {
@@ -2964,7 +2931,7 @@ fn apply_recombine_slices(
             MayFact::FamilyMemberMoved(slot, key) if slot == right_slot || slot == right_target => {
                 recombined_family_holes.push((
                     right_target,
-                    remap_recombined_key(key, offsets.map(|(_, right)| right)),
+                    key.shifted(offsets.map(|(_, right)| right)),
                 ));
             }
             MayFact::CursorMemberMoved(slot, key) if slot == right_slot || slot == right_target => {
@@ -3879,7 +3846,7 @@ fn release_holder_loans(
     must: &mut MustSet,
     holder: SlotId,
 ) -> bool {
-    let directly_held = held_loans(may, holder);
+    let directly_held = loans_held_by(may, holder);
     let surviving: BTreeSet<_> = may
         .iter()
         .filter_map(|fact| match fact {
@@ -3919,7 +3886,7 @@ fn release_holder_loans(
         }
     }
 
-    may.retain(|fact| !ends_loan(fact, &ending));
+    may.retain(|fact| !fact.ends_with_loans(&ending));
     restore_external_frame_holder_access(shape, may, must, &ending);
 
     restore_after_ending_loans(shape, may, must, &targeted);
@@ -4018,13 +3985,13 @@ fn access_path_uses_shared_loan(
 /// a `split_at` result tuple) is the holder; walk enclosing aggregates and
 /// select the child's own loan.
 fn holder_loans(shape: &ContextShape, may: &MaySet, holder: SlotId) -> BTreeSet<LoanRoleId> {
-    let direct = held_loans(may, holder);
+    let direct = loans_held_by(may, holder);
     if !direct.is_empty() {
         return direct;
     }
     let mut current = shape.field_parent(holder);
     while let Some(parent) = current {
-        let parent_loans = held_loans(may, parent);
+        let parent_loans = loans_held_by(may, parent);
         if !parent_loans.is_empty() {
             let selected = select_child_loans(shape, may, parent, holder, &parent_loans);
             if !selected.is_empty() {
@@ -4257,7 +4224,7 @@ pub(super) fn range_excludes_holes(
         match *fact {
             MayFact::FamilyMemberMoved(slot, key) if slot == target => match key {
                 FamilyMemberKey::Constant(index) => holes.push(index),
-                FamilyMemberKey::Dynamic(_) => return false,
+                FamilyMemberKey::Dynamic(_) | FamilyMemberKey::Unknown => return false,
             },
             MayFact::FamilyMemberMoved(slot, _) if slot_is_in_subtree(shape, slot, target) => {
                 // A nested child index is relative to its inner array. Only
@@ -5643,9 +5610,7 @@ fn indexed_child(
     index: Option<u64>,
 ) -> Option<SlotId> {
     let index = index?;
-    let ViewOffset::Known(offset) = indexed_place_view_offset(shape, body, may, must, source)? else {
-        return None;
-    };
+    let offset = indexed_place_view_offset(shape, body, may, must, source)?;
     shape.element_child(root, offset.checked_add(index)?)
 }
 
@@ -6008,7 +5973,12 @@ fn copy(
         return false;
     }
     if shape.is_element_slot(source)
-        && element_family_root(shape, source).is_some_and(|array| family_relocated(may, array))
+        && element_family_root(shape, source).is_some_and(|array| {
+            may.contains(&MayFact::family_member_moved(
+                array,
+                FamilyMemberKey::Unknown,
+            ))
+        })
     {
         return false;
     }
@@ -6299,17 +6269,8 @@ fn move_value(
         let Some((index_local, is_cursor)) = place_element_index(body, source_place_id) else {
             return false;
         };
-        let view_offset = indexed_place_view_offset(shape, body, may, must, source_place_id)
-            .unwrap_or(ViewOffset::Known(0));
-        let key = match source_element.index {
-            Some(index) => match view_offset {
-                ViewOffset::Known(offset) => {
-                    FamilyMemberKey::Constant(index.saturating_add(offset))
-                }
-                ViewOffset::Unknown => FamilyMemberKey::Dynamic(index_local),
-            },
-            None => FamilyMemberKey::Dynamic(index_local),
-        };
+        let offset = indexed_place_view_offset(shape, body, may, must, source_place_id);
+        let key = FamilyMemberKey::from_index(source_element.index, index_local).shifted(offset);
         // The prepared element base is the reference holder for a dereferenced
         // place. Resolve the prefix before the terminal index so a hole in
         // `(*p).field[i]` is recorded on the array field, not on the struct.
@@ -7012,10 +6973,6 @@ fn family_keys_distinct(left: FamilyMemberKey, right: FamilyMemberKey) -> bool {
 }
 
 /// Test whether one dynamic family move conflicts with recorded consumed members.
-fn is_relocation_marker(key: FamilyMemberKey) -> bool {
-    matches!(key, FamilyMemberKey::Dynamic(local) if local == LocalId::from_u32(u32::MAX))
-}
-
 fn family_move_conflicts(
     may: &MaySet,
     base: SlotId,
@@ -7023,33 +6980,15 @@ fn family_move_conflicts(
     cursor: LocalId,
     is_cursor: bool,
 ) -> bool {
-    let mut ordinary = Vec::new();
-    let mut cursors = Vec::new();
-    for fact in may {
-        match *fact {
-            MayFact::FamilyMemberMoved(slot, recorded)
-                if slot == base && !is_relocation_marker(recorded) =>
-            {
-                ordinary.push(recorded)
-            }
-            MayFact::CursorMemberMoved(slot, recorded) if slot == base => cursors.push(recorded),
-            _ => {}
+    may.iter().any(|fact| match *fact {
+        MayFact::FamilyMemberMoved(slot, recorded) if slot == base => {
+            is_cursor || !family_keys_distinct(key, recorded)
         }
-    }
-    if is_cursor {
-        // The cursor consumes any remaining member, so an earlier ordinary move
-        // could overlap it. A second distinct cursor loop over the same family is
-        // likewise not provably safe.
-        !ordinary.is_empty() || cursors.iter().any(|recorded| *recorded != cursor)
-    } else {
-        // Once a cursor loop has run, the remaining members are not tracked.
-        if !cursors.is_empty() {
-            return true;
+        MayFact::CursorMemberMoved(slot, recorded) if slot == base => {
+            !is_cursor || recorded != cursor
         }
-        ordinary
-            .into_iter()
-            .any(|recorded| !family_keys_distinct(key, recorded))
-    }
+        _ => false,
+    })
 }
 
 /// Move family-move history from one whole aggregate slot to another.
@@ -7090,19 +7029,6 @@ fn copy_family_move_facts(may: &mut MaySet, source: SlotId, destination: SlotId)
             _ => {}
         }
     }
-}
-
-/// Forget stale family-move history after a layout-changing intrinsic.
-/// Whether a `remove` relocation left a previously vacant member at an
-/// unknown surviving index.
-fn family_relocated(may: &MaySet, array: SlotId) -> bool {
-    may.iter().any(|fact| {
-        matches!(
-            fact,
-            MayFact::FamilyMemberMoved(slot, FamilyMemberKey::Dynamic(local))
-                if *slot == array && *local == LocalId::from_u32(u32::MAX)
-        )
-    })
 }
 
 /// Live loans that name a box payload rather than the moveable handle cell.
@@ -7277,12 +7203,6 @@ fn pin_moved_yielded_owner(
     }
 }
 
-/// Whether an accessed element place may name a member already consumed by an
-/// overlapping family move or a relocation marker.
-///
-/// Dynamic indices from different locals are not assumed distinct: without
-/// range information either may hold the same runtime index. Only two
-/// different provable constants are disjoint.
 /// Resolve the family base slot of an indexed place through its prefix.
 ///
 /// The terminal index is removed and the remaining path (dereferences,
@@ -7389,7 +7309,7 @@ fn dereference_target_slot(
         // aggregates and select the child loan by its field ordinal.
         let mut current = shape.field_parent(holder);
         while let Some(parent) = current {
-            let parent_loans = held_loans(may, parent);
+            let parent_loans = loans_held_by(may, parent);
             if !parent_loans.is_empty() {
                 loans = select_child_loans(shape, may, parent, holder, &parent_loans);
                 if !loans.is_empty() {
@@ -7434,7 +7354,7 @@ fn loans_targeting_holder_with_answers(
     may: &MaySet,
     holder: SlotId,
 ) -> BTreeSet<LoanRoleId> {
-    held_loans(may, holder)
+    loans_held_by(may, holder)
         .into_iter()
         .filter(|loan| {
             may.iter()
@@ -7476,6 +7396,12 @@ fn select_child_loans(
     parent_loans.clone()
 }
 
+/// Whether an accessed element place may name a member already consumed by an
+/// overlapping family move or a relocation marker.
+///
+/// Dynamic indices from different locals are not assumed distinct: without
+/// range information either may hold the same runtime index. Only two
+/// different provable constants are disjoint.
 fn element_place_conflicts(
     shape: &ContextShape,
     body: &TypedBody,
@@ -7491,238 +7417,54 @@ fn element_place_conflicts(
         return false;
     };
     let offset = indexed_place_view_offset(shape, body, may, must, place);
-    let key = match (element.index, offset) {
-        (Some(index), Some(ViewOffset::Known(offset))) => {
-            FamilyMemberKey::Constant(index.saturating_add(offset))
-        }
-        (Some(index), None) => FamilyMemberKey::Constant(index),
-        _ => FamilyMemberKey::Dynamic(index_local),
-    };
+    let key = FamilyMemberKey::from_index(element.index, index_local).shifted(offset);
     // The prepared element base is the reference/environment holder for a
     // dereferenced place, while the actual family is owned by the resolved
     // target. Check both identities so a hole recorded through `(*p.a)[i]` is
     // still visible when the same path is read later.
     let bases = [element.base, resolved];
-    bases.into_iter().any(|base| {
-        family_relocated(may, base) || family_move_conflicts(may, base, key, index_local, is_cursor)
-    })
+    bases
+        .into_iter()
+        .any(|base| family_move_conflicts(may, base, key, index_local, is_cursor))
 }
 
-/// Whether a family or one of its prepared element children may already hold a
-/// vacant member.
-/// Resolve the family base slot for the index projection at `position`.
-///
-/// A direct index on a reference (`a[i]` where `a: &mut [T]`) reaches the
-/// referent family, not the reference holder. Recording or checking a hole on
-/// the holder would hide it from the caller, so follow the holder's loan to the
-/// caller-owned target whenever the prefix has no explicit dereference.
-fn family_access_base(
+/// Resolve the indexed family and the reference holder that supplies its view.
+fn indexed_family(
     shape: &ContextShape,
     may: &MaySet,
     must: &MustSet,
     place: &crate::mir::Place,
     position: usize,
-) -> Option<SlotId> {
+) -> Option<(SlotId, Option<SlotId>)> {
     let prefix = crate::mir::Place::new(place.base, place.projections[..position].to_vec());
-    let slot = resolve_place_path_slot(shape, may, must, &prefix)?;
-    let explicit_deref = prefix
-        .projections
-        .iter()
-        .any(|projection| matches!(projection, Projection::Dereference));
-    if !explicit_deref
-        && matches!(
-            shape.slot_convention(slot),
-            Some(crate::analysis::shape::OwnershipConvention::Reference)
-        )
-    {
-        return dereference_target_slot(shape, may, must, slot).or(Some(slot));
+    let (slot, holder) = resolve_place_path(shape, may, must, &prefix)?;
+    if shape.slot_convention(slot) == Some(crate::analysis::shape::OwnershipConvention::Reference) {
+        return Some((
+            dereference_target_slot(shape, may, must, slot).unwrap_or(slot),
+            Some(slot),
+        ));
     }
-    Some(slot)
+    // A view offset applies to the sequence immediately behind the reference.
+    // A subsequent field or index starts a different sequence.
+    let view =
+        holder.filter(|_| matches!(prefix.projections.last(), Some(Projection::Dereference)));
+    Some((slot, view))
 }
 
-/// The constant element offset of a view used by an indexed place.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-enum ViewOffset {
-    Known(u64),
-    Unknown,
-}
-
-/// Recover the element offset of the reference view that the terminal index of
-/// `place` is taken from.
-///
-/// `s[i]` where `s = &mut a[1..3]` selects `a[1 + i]`. The terminal index is
-/// view-local, so event recording must add this offset before comparing keys
-/// with accesses written in the absolute referent index space. When the
-/// reference is an entry parameter whose subslice origin is not present in this
-/// body, the offset is unknown and callers must record an unknown member
-/// rather than assuming zero.
 fn indexed_place_view_offset(
     shape: &ContextShape,
     body: &TypedBody,
     may: &MaySet,
     must: &MustSet,
     place: PlaceId,
-) -> Option<ViewOffset> {
-    let place_data = body.place(place)?;
-    let position = place_data.projections.iter().rposition(|projection| {
-        matches!(
-            projection,
-            Projection::Index(_) | Projection::IndexCursor(_)
-        )
-    })?;
-    let prefix =
-        crate::mir::Place::new(place_data.base, place_data.projections[..position].to_vec());
-    let holder = if let Some(deref_position) = prefix
+) -> Option<u64> {
+    let place = body.place(place)?;
+    let position = place
         .projections
         .iter()
-        .rposition(|projection| matches!(projection, Projection::Dereference))
-    {
-        let holder_place =
-            crate::mir::Place::new(prefix.base, prefix.projections[..deref_position].to_vec());
-        resolve_place_path_slot(shape, may, must, &holder_place)?
-    } else {
-        let slot = resolve_place_path_slot(shape, may, must, &prefix)?;
-        if !matches!(
-            shape.slot_convention(slot),
-            Some(crate::analysis::shape::OwnershipConvention::Reference)
-        ) {
-            return Some(ViewOffset::Known(0));
-        }
-        slot
-    };
-    if !matches!(
-        shape.slot_convention(holder),
-        Some(crate::analysis::shape::OwnershipConvention::Reference)
-    ) {
-        return Some(ViewOffset::Known(0));
-    }
-    let mut known = None;
-    let mut unknown = false;
-    for fact in may {
-        let MayFact::HeldBy(loan, candidate) = fact else {
-            continue;
-        };
-        if *candidate != holder {
-            continue;
-        }
-        if let Some((start, _)) = shape.shared_slices.get(loan) {
-            known = Some(*start);
-            continue;
-        }
-        let Some(site) = shape
-            .loan_origin(*loan)
-            .and_then(|origin| shape.loan_origin_site(origin))
-        else {
-            unknown = true;
-            continue;
-        };
-        let crate::analysis::shape::LoanOriginSite::Borrow(point) = *site else {
-            if known.is_none() {
-                known = Some(0);
-            }
-            continue;
-        };
-        let Some(operation) = body
-            .block(point.block)
-            .and_then(|block| block.operations.get(point.operation as usize))
-        else {
-            unknown = true;
-            continue;
-        };
-        let crate::mir::OperationKind::Borrow { source, .. } = &operation.kind else {
-            unknown = true;
-            continue;
-        };
-        let Some(source_place) = body.place(*source) else {
-            unknown = true;
-            continue;
-        };
-        if let Some(Projection::Subslice { start, .. }) = source_place
-            .projections
-            .iter()
-            .rev()
-            .find(|projection| matches!(projection, Projection::Subslice { .. }))
-        {
-            match start {
-                Some(local) => match shape.constant_local(*local) {
-                    Some(value) => known = Some(value),
-                    None => unknown = true,
-                },
-                None => {
-                    if known.is_none() {
-                        known = Some(0);
-                    }
-                }
-            }
-        } else if known.is_none() {
-            known = Some(0);
-        }
-    }
-    if let Some(value) = known {
-        Some(ViewOffset::Known(value))
-    } else if unknown {
-        // The view start is not present in this body (for example an entry
-        // parameter whose caller passed a subslice). Without a boundary offset
-        // fact the local index space is the only one available; callers that
-        // need exact absolute indices must carry the start across the call.
-        Some(ViewOffset::Known(0))
-    } else {
-        None
-    }
-}
-
-/// The constant start offset of the subslice a reference holder was borrowed
-/// from, when preparation recorded a `Borrow` origin for that holder.
-fn holder_subslice_offset(
-    shape: &ContextShape,
-    body: &TypedBody,
-    may: &MaySet,
-    holder: SlotId,
-) -> Option<u64> {
-    for fact in may {
-        let MayFact::HeldBy(loan, candidate) = fact else {
-            continue;
-        };
-        if *candidate != holder {
-            continue;
-        }
-        if let Some((start, _)) = shape.shared_slices.get(loan) {
-            return Some(*start);
-        }
-        let origin = shape.loan_origin(*loan)?;
-        let crate::analysis::shape::LoanOriginSite::Borrow(point) =
-            *shape.loan_origin_site(origin)?
-        else {
-            continue;
-        };
-        let Some(operation) = body
-            .block(point.block)
-            .and_then(|block| block.operations.get(point.operation as usize))
-        else {
-            continue;
-        };
-        let crate::mir::OperationKind::Borrow { source, .. } = &operation.kind else {
-            continue;
-        };
-        let Some(place) = body.place(*source) else {
-            continue;
-        };
-        let Some(Projection::Subslice { start, .. }) = place
-            .projections
-            .iter()
-            .rev()
-            .find(|projection| matches!(projection, Projection::Subslice { .. }))
-        else {
-            continue;
-        };
-        let offset = match start {
-            Some(local) => shape.constant_local(*local)?,
-            None => 0,
-        };
-        return Some(offset);
-    }
-    None
+        .rposition(|step| matches!(step, Projection::Index(_) | Projection::IndexCursor(_)))?;
+    let (_, holder) = indexed_family(shape, may, must, place, position)?;
+    holder.map_or(Some(0), |slot| shape.view_offset(body, slot, may))
 }
 
 /// Whether accessing this place reaches a family member already consumed by a
@@ -7744,59 +7486,18 @@ fn place_family_access_conflicts(
             Projection::IndexCursor(local) => (*local, true),
             _ => continue,
         };
-        let prefix =
-            crate::mir::Place::new(place_data.base, place_data.projections[..position].to_vec());
-        let Some(prefix_slot) = resolve_place_path_slot(shape, may, must, &prefix) else {
+        let Some((base, holder)) = indexed_family(shape, may, must, place_data, position) else {
             continue;
         };
-        let explicit_deref = prefix
-            .projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::Dereference));
-        let mut offset = 0;
-        let base = if explicit_deref {
-            // `(*view)[i]` indexes relative to the view, so recover the
-            // constant subslice offset from the reference being dereferenced.
-            if let Some(deref_position) = prefix
-                .projections
-                .iter()
-                .rposition(|projection| matches!(projection, Projection::Dereference))
-            {
-                let holder_prefix = crate::mir::Place::new(
-                    prefix.base,
-                    prefix.projections[..deref_position].to_vec(),
-                );
-                if let Some(holder) = resolve_place_path_slot(shape, may, must, &holder_prefix) {
-                    offset = holder_subslice_offset(shape, body, may, holder).unwrap_or(0);
-                }
-            }
-            Some(prefix_slot)
-        } else if matches!(
-            shape.slot_convention(prefix_slot),
-            Some(crate::analysis::shape::OwnershipConvention::Reference)
-        ) {
-            offset = holder_subslice_offset(shape, body, may, prefix_slot).unwrap_or(0);
-            dereference_target_slot(shape, may, must, prefix_slot).or(Some(prefix_slot))
-        } else {
-            Some(prefix_slot)
-        };
-        let Some(base) = base else {
-            continue;
-        };
-        let key = if is_cursor {
-            FamilyMemberKey::Dynamic(index_local)
-        } else {
-            match shape.constant_local(index_local) {
-                Some(index) => FamilyMemberKey::Constant(index.saturating_add(offset)),
-                None => FamilyMemberKey::Dynamic(index_local),
-            }
-        };
+        let offset = holder.map_or(Some(0), |slot| shape.view_offset(body, slot, may));
+        let index = shape.constant_local(index_local).filter(|_| !is_cursor);
+        let key = FamilyMemberKey::from_index(index, index_local).shifted(offset);
         let conflict = if is_cursor {
-            family_relocated(may, base) || family_move_conflicts(may, base, key, index_local, true)
+            family_move_conflicts(may, base, key, index_local, true)
         } else {
             let index = match key {
                 FamilyMemberKey::Constant(index) => Some(index),
-                FamilyMemberKey::Dynamic(_) => None,
+                FamilyMemberKey::Dynamic(_) | FamilyMemberKey::Unknown => None,
             };
             selected_element_may_be_vacant(shape, must, may, base, index)
         };
@@ -7813,23 +7514,6 @@ fn is_split_at_output_loan(shape: &ContextShape, loan: LoanRoleId) -> bool {
         .split_at_roles_map()
         .values()
         .any(|roles| roles.prefix_loan == loan || roles.suffix_loan == loan)
-}
-
-fn family_has_vacancy(shape: &ContextShape, must: &MustSet, may: &MaySet, array: SlotId) -> bool {
-    if family_relocated(may, array) {
-        return true;
-    }
-    if may.iter().any(|fact| match *fact {
-        MayFact::FamilyMemberMoved(slot, key) => slot == array && !is_relocation_marker(key),
-        MayFact::CursorMemberMoved(slot, _) => slot == array,
-        _ => false,
-    }) {
-        return true;
-    }
-    shape
-        .element_slots()
-        .iter()
-        .any(|((base, _), child)| *base == array && must.contains(&MustFact::field_vacant(*child)))
 }
 
 fn subtree_has_hole(shape: &ContextShape, must: &MustSet, may: &MaySet, root: SlotId) -> bool {
@@ -7923,7 +7607,31 @@ fn remap_removed_family(
     true
 }
 
-/// Whether `remove(array, index)` may select an already vacant member.
+fn member_may_be_moved(may: &MaySet, array: SlotId, index: Option<u64>) -> bool {
+    let selected = index.map_or(FamilyMemberKey::Unknown, FamilyMemberKey::Constant);
+    may.iter().any(|fact| match *fact {
+        MayFact::FamilyMemberMoved(slot, key) => {
+            slot == array && !family_keys_distinct(selected, key)
+        }
+        MayFact::CursorMemberMoved(slot, _) => slot == array,
+        _ => false,
+    })
+}
+
+fn prepared_member_may_be_vacant(
+    shape: &ContextShape,
+    must: &MustSet,
+    array: SlotId,
+    index: Option<u64>,
+) -> bool {
+    shape.element_slots().iter().any(|((base, member), child)| {
+        *base == array
+            && index.is_none_or(|selected| selected == *member)
+            && must.contains(&MustFact::field_vacant(*child))
+    })
+}
+
+/// Whether an index can select a vacant member of the array.
 fn selected_element_may_be_vacant(
     shape: &ContextShape,
     must: &MustSet,
@@ -7931,50 +7639,8 @@ fn selected_element_may_be_vacant(
     array: SlotId,
     index: Option<u64>,
 ) -> bool {
-    if family_relocated(may, array) {
-        return true;
-    }
-    let mut moved_constants = BTreeSet::new();
-    let mut has_dynamic = false;
-    let mut has_cursor = false;
-    for fact in may {
-        match *fact {
-            MayFact::FamilyMemberMoved(slot, key) if slot == array => {
-                if is_relocation_marker(key) {
-                    return true;
-                }
-                match key {
-                    FamilyMemberKey::Constant(value) => {
-                        moved_constants.insert(value);
-                    }
-                    FamilyMemberKey::Dynamic(_) => has_dynamic = true,
-                }
-            }
-            MayFact::CursorMemberMoved(slot, _) if slot == array => has_cursor = true,
-            _ => {}
-        }
-    }
-    let vacant_children: BTreeSet<u64> = shape
-        .element_slots()
-        .iter()
-        .filter_map(|((base, child_index), child)| {
-            (*base == array && must.contains(&MustFact::field_vacant(*child)))
-                .then_some(*child_index)
-        })
-        .collect();
-    match index {
-        Some(index) => {
-            // A dynamic move or an advancing cursor may have consumed any
-            // member, including this constant.
-            if has_dynamic || has_cursor {
-                return true;
-            }
-            moved_constants.contains(&index) || vacant_children.contains(&index)
-        }
-        None => {
-            !moved_constants.is_empty() || has_dynamic || has_cursor || !vacant_children.is_empty()
-        }
-    }
+    member_may_be_moved(may, array, index)
+        || prepared_member_may_be_vacant(shape, must, array, index)
 }
 
 /// A straight-line write can repair a move through the same immutable index.
@@ -8175,12 +7841,6 @@ fn move_element(
         return false;
     }
 
-    // A relocation marker means a previous remove/push may have moved the
-    // vacancy to an unknown surviving index, so this selection may already be
-    // vacant.
-    if family_relocated(may, source) {
-        return false;
-    }
     // A dynamic move consumes one abstract family member. An ordinary dynamic
     // index may move again only when its key is provably distinct from every
     // recorded member. A sequence cursor instead advances one fixed role, so the
@@ -8450,13 +8110,13 @@ fn borrow(
     let bounded_view_has_hole = bounded_view_avoids_holes
         && subtree_slots(shape, target)
             .into_iter()
-            .any(|slot| family_has_vacancy(shape, must, may, slot));
+            .any(|slot| selected_element_may_be_vacant(shape, must, may, slot, None));
     // A view that flows directly into `len` observes only sequence metadata.
     // It may be formed over an array with element holes because it can never
     // read an element, but the array itself must still be present.
     let has_holes = subtree_slots(shape, target)
         .into_iter()
-        .any(|slot| family_has_vacancy(shape, must, may, slot));
+        .any(|slot| selected_element_may_be_vacant(shape, must, may, slot, None));
     let length_only = has_holes && borrow_feeds_length_only(shape, body, point, destination_place);
     let length_only_present =
         length_only && sequence_metadata_readable(shape, may, must, target, source_base);
@@ -9300,7 +8960,7 @@ fn ordinary_reference_restoration_reason(
         .exit_obligations()
         .iter()
         .find(|obligation| obligation.slot == slot && !obligation.permits_error_vacancy())?;
-    for loan in held_loans(may, slot) {
+    for loan in loans_held_by(may, slot) {
         let exclusive = shape.loan_mode(loan) == Some(RefMode::Exclusive);
         if !exclusive && shape.loan_mode(loan).is_some() {
             continue;
@@ -9313,15 +8973,6 @@ fn ordinary_reference_restoration_reason(
         }
     }
     None
-}
-
-fn held_loans(may: &MaySet, holder: SlotId) -> BTreeSet<LoanRoleId> {
-    may.iter()
-        .filter_map(|fact| match fact {
-            MayFact::HeldBy(loan, candidate) if *candidate == holder => Some(*loan),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Whether a borrowed target still has a present value when the loan ends.
@@ -9671,7 +9322,7 @@ fn drop_place(
         let Some(place_data) = body.place(target_place_id) else {
             return false;
         };
-        let Some(array) = family_access_base(
+        let Some((array, view_holder)) = indexed_family(
             shape,
             may,
             must,
@@ -9732,24 +9383,10 @@ fn drop_place(
         let Some((index_local, is_cursor)) = place_element_index(body, target_place_id) else {
             return false;
         };
-        let view_offset = indexed_place_view_offset(shape, body, may, must, target_place_id)
-            .unwrap_or(ViewOffset::Known(0));
-        let key = if is_cursor {
-            FamilyMemberKey::Dynamic(index_local)
-        } else {
-            match shape.constant_local(index_local) {
-                Some(index) => match view_offset {
-                    ViewOffset::Known(offset) => {
-                        FamilyMemberKey::Constant(index.saturating_add(offset))
-                    }
-                    ViewOffset::Unknown => FamilyMemberKey::Dynamic(index_local),
-                },
-                None => FamilyMemberKey::Dynamic(index_local),
-            }
-        };
-        if family_relocated(may, array)
-            || family_move_conflicts(may, array, key, index_local, is_cursor)
-        {
+        let offset = view_holder.map_or(Some(0), |slot| shape.view_offset(body, slot, may));
+        let index = shape.constant_local(index_local).filter(|_| !is_cursor);
+        let key = FamilyMemberKey::from_index(index, index_local).shifted(offset);
+        if family_move_conflicts(may, array, key, index_local, is_cursor) {
             return false;
         }
         if is_cursor {
@@ -10134,7 +9771,7 @@ fn drop_slot(
     // The selection loan follows its row into fields and closure captures.
     // Destroying a selection invalidates the coverage of every surviving
     // group of the same source, including groups passed to another body.
-    for loan in held_loans(may, target) {
+    for loan in loans_held_by(may, target) {
         if !shape.is_selected_row_loan(loan) {
             continue;
         }
@@ -11670,29 +11307,6 @@ fn holder_inside(
             .footprint(holder)
             .iter()
             .any(|storage| destroyed.contains(storage))
-}
-
-fn ends_loan(fact: &MayFact, ending: &BTreeSet<LoanRoleId>) -> bool {
-    match fact {
-        MayFact::LiveLoan(loan)
-        | MayFact::HeldBy(loan, _)
-        | MayFact::Targets(loan, _)
-        | MayFact::NeedsAddress(loan, _)
-        | MayFact::NeedsLifetime(loan, _)
-        | MayFact::SuspendsExclusive(loan)
-        | MayFact::DropGuard(loan, _)
-        | MayFact::RestoreOnEnd(loan, _) => ending.contains(loan),
-        MayFact::Parent(child, parent) => ending.contains(child) || ending.contains(parent),
-        MayFact::Depends(_, _)
-        | MayFact::Cardinality(_, _)
-        | MayFact::Initialization(_, _)
-        | MayFact::FieldInitialization(_, _)
-        | MayFact::MayAlias(_, _)
-        | MayFact::Outstanding(_, _)
-        | MayFact::Implementation(_, _)
-        | MayFact::FamilyMemberMoved(_, _)
-        | MayFact::CursorMemberMoved(_, _) => false,
-    }
 }
 
 /// A convenient edge map builder used by tests and callers that join edges.

@@ -4,20 +4,23 @@
 //! A limit can only produce an incomplete result. It must never produce a
 //! `CheckedProgram`, a `Returned` execution outcome, or a partial analysis dump.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use program::{compile, prepare_all};
 use some_lang::analysis::{
-    analyze_program, prepare_body_shape, prepare_specializations, AnalysisFailure, AnalysisLimits,
-    LimitKind, PreparationError, PreparedBodyShapeTable, ProgramAnalysis, RoleAllocator,
-    SpecializationError, SpecializationLimits,
+    analyze_program, prepare_specializations, AnalysisFailure, AnalysisLimits, LimitKind,
+    PreparationError, ProgramAnalysis, SpecializationError, SpecializationLimits,
 };
 use some_lang::diagnostic::{DiagnosticCode, InternalCode, ResourceLimitCode};
 use some_lang::driver::{
-    analyze_main, check_main, check_specializations, compile_mir_test_source, CompiledProgram,
-    SomeLangDriver, EXIT_SOURCE_REJECTED,
+    analyze_main, check_main, check_specializations, CompiledProgram, SomeLangDriver,
+    EXIT_SOURCE_REJECTED,
 };
 use some_lang::dump::{analysis_failure_notice, dump_program, dump_schema, DumpMode};
 use some_lang::frontend::parse_source;
@@ -46,11 +49,6 @@ const LOOP_MAIN: &str = "fn main() -> void {\n\
             index = index + 1;\n\
         }\n\
     }\n";
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("{name} must compile, got {diagnostics:?}"))
-}
 
 fn main_body(program: &CompiledProgram) -> BodyId {
     let definition = program.definitions.value("main").expect("main declaration");
@@ -94,40 +92,6 @@ fn independent_scalar_operations_fit_a_linear_fact_visit_budget() {
             analyze_main(&program, &limits).expect("each transfer visits only its operands");
         }
     }
-}
-
-fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {
-    let mut allocator = RoleAllocator::new();
-    let mut prepared = PreparedBodyShapeTable::new();
-    let bodies: BTreeMap<BodyId, &TypedBody> =
-        program.bodies.iter().map(|body| (body.id, body)).collect();
-    let declared: BTreeMap<BodyId, some_lang::ids::SignatureId> = program
-        .body_of
-        .iter()
-        .filter_map(|(definition, body)| {
-            program
-                .definitions
-                .signature_for(*definition)
-                .map(|signature| (*body, signature.id))
-        })
-        .collect();
-    for (body_id, body) in bodies {
-        let adjusted = declared
-            .get(&body_id)
-            .copied()
-            .filter(|signature| *signature != body.signature)
-            .map(|signature| {
-                let mut clone = body.clone();
-                clone.signature = signature;
-                clone
-            });
-        let input = adjusted.as_ref().unwrap_or(body);
-        prepared.insert(
-            prepare_body_shape(input, &program.types, &program.definitions, &mut allocator)
-                .expect("prepare body shape"),
-        );
-    }
-    prepared
 }
 
 fn direct_analysis(
@@ -229,7 +193,7 @@ fn inference_constraint_limit_is_incomplete() {
     } = inference_fixture();
     let i64_id = types.i64();
     let mut infer =
-        TypeInference::new(&definitions, &types, &[]).with_limits(InferenceLimits::new(1, 100));
+        TypeInference::new(&definitions, &types).with_limits(InferenceLimits::new(1, 100));
     let first = infer.fresh_var(span(), "first");
     let second = infer.fresh_var(span(), "second");
     infer.equalize(
@@ -266,7 +230,7 @@ fn inference_iteration_limit_is_incomplete() {
         mut types,
     } = inference_fixture();
     let mut infer =
-        TypeInference::new(&definitions, &types, &[]).with_limits(InferenceLimits::new(100, 1));
+        TypeInference::new(&definitions, &types).with_limits(InferenceLimits::new(100, 1));
     let variable = infer.fresh_var(span(), "literal");
     infer.literal(
         LiteralInfo::integer(1, false, 10, span()),

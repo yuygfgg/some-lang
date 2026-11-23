@@ -8,135 +8,14 @@
 //! - `Some` maps yielded dependencies onto the caller frame and child loan;
 //! - `None` performs completion cleanup and records `FrameCompleted`;
 //! - invalid body transfers propagate as a checked rejection;
-//! - late suspension/completion growth refreshes existing resume sites;
-//! - `row_pipeline` remains accepted and byte-identical.
+//! - late suspension/completion growth refreshes existing resume sites.
 
-mod support;
+#[path = "support/program.rs"]
+pub mod program;
 
-use std::collections::BTreeMap;
-
-use some_lang::analysis::{
-    analyze_program, prepare_body_shape, AnalysisLimits, MayFact, MustFact, PreparedBodyShapeTable,
-    RoleAllocator,
-};
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, execute_checked, AnalysisReport, CheckedProgram,
-    CompiledProgram,
-};
-use some_lang::ids::{BodyId, SignatureId};
-use some_lang::mir::TypedBody;
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-use some_lang::types::definitions::Definitions;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
-}
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile(name, text);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected checked program, got {diagnostics:?}"))
-}
-
-fn run(name: &str, text: &str) -> Vec<u8> {
-    let program = checked(name, text);
-    match execute_checked(&program, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected normal return, got {other:?}"),
-    }
-}
-
-fn reject(name: &str, text: &str) -> Vec<Diagnostic> {
-    let program = compile(name, text);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err("expected the capability analysis to reject the program");
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected a C001 capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
-
-fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {
-    let mut allocator = RoleAllocator::new();
-    let mut prepared = PreparedBodyShapeTable::new();
-    let bodies: BTreeMap<BodyId, &TypedBody> =
-        program.bodies.iter().map(|body| (body.id, body)).collect();
-    let declared: BTreeMap<BodyId, SignatureId> = program
-        .body_of
-        .iter()
-        .filter_map(|(definition, body)| {
-            program
-                .definitions
-                .signature_for(*definition)
-                .map(|signature| (*body, signature.id))
-        })
-        .collect();
-    for (body_id, body) in bodies {
-        let adjusted = declared
-            .get(&body_id)
-            .copied()
-            .filter(|signature| *signature != body.signature)
-            .map(|signature| {
-                let mut clone = body.clone();
-                clone.signature = signature;
-                clone
-            });
-        let input = adjusted.as_ref().unwrap_or(body);
-        prepared.insert(
-            prepare_body_shape(input, &program.types, &program.definitions, &mut allocator)
-                .expect("prepare body"),
-        );
-    }
-    prepared
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"));
-    *program
-        .body_of
-        .get(&definition.def_id)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
-
-#[allow(dead_code)]
-fn analyze_with_failure(
-    program: &mut CompiledProgram,
-    root: BodyId,
-    limits: &AnalysisLimits,
-) -> Result<AnalysisReport, some_lang::analysis::AnalysisFailure> {
-    let prepared = prepare_all(program);
-    let bodies: BTreeMap<BodyId, TypedBody> = program
-        .bodies
-        .iter()
-        .map(|body| (body.id, body.clone()))
-        .collect();
-    let definitions: Definitions = program.definitions.clone();
-    analyze_program(
-        root,
-        &bodies,
-        &prepared,
-        &mut program.types,
-        &definitions,
-        limits,
-    )
-    .map(|analysis| AnalysisReport {
-        root: *analysis
-            .roots
-            .first()
-            .expect("analysis has a requested root"),
-        analysis,
-        bodies_prepared: prepared,
-    })
-}
+use program::{body_id, capability_rejection as reject, checked, compile, prepare_all, run};
+use some_lang::analysis::{AnalysisLimits, MayFact, MustFact};
+use some_lang::driver::analyze_main;
 
 const COUNTER: &str = "gen counter(n: i64) -> i64 {\n\
     let @i: i64 = 0;\n\
@@ -512,20 +391,6 @@ fn generator_body_analysis_is_deterministic() {
         format!("{:?}", first.analysis.contexts),
         format!("{:?}", second.analysis.contexts)
     );
-}
-
-#[test]
-fn row_pipeline_still_checks_and_runs_byte_identically() {
-    let source = include_str!("../examples/row_pipeline.lang");
-    let program = compile("examples/row_pipeline.lang", source);
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("row_pipeline must check: {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => {
-            assert_eq!(output, include_bytes!("../examples/row_pipeline.stdout"));
-        }
-        other => panic!("row_pipeline must return normally, got {other:?}"),
-    }
 }
 
 #[test]

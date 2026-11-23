@@ -3,24 +3,22 @@
 //! The accepted cases exercise typing, lowering, capability analysis, and the
 //! concrete interpreter together, including the recoverable error paths.
 
+#[path = "support/program.rs"]
+pub mod program;
+mod support;
+
 #[cfg(feature = "native")]
 #[path = "support/native.rs"]
 mod native;
-mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, check_main, CompiledProgram};
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ObservedValue};
 use some_lang::types::prelude::IntrinsicKind;
 
+use program::compile;
 use support::prelude::intrinsic_kind;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text).unwrap_or_else(|diagnostics| {
-        panic!("expected a compiled program, got {diagnostics:?}");
-    })
-}
 
 fn main_body(program: &CompiledProgram) -> BodyId {
     let main = program

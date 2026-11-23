@@ -1278,7 +1278,6 @@ pub struct TypeInference<'d> {
     definitions: &'d Definitions,
     invariant_parameters: BTreeSet<GenericParamId>,
     vars: Vec<TypeVarData>,
-    rigid: BTreeSet<GenericParamId>,
     pending: VecDeque<Constraint>,
     literal_vars: BTreeMap<TypeVarId, LiteralVarKind>,
     limits: InferenceLimits,
@@ -1301,11 +1300,7 @@ pub struct TypeInference<'d> {
 }
 
 impl<'d> TypeInference<'d> {
-    pub fn new(
-        definitions: &'d Definitions,
-        types: &TypeInterner,
-        generic_params: &[GenericParamId],
-    ) -> Self {
+    pub fn new(definitions: &'d Definitions, types: &TypeInterner) -> Self {
         let type_snapshot = (0..types.len())
             .filter_map(|index| {
                 let id = TypeId::from_u32(u32::try_from(index).ok()?);
@@ -1321,7 +1316,6 @@ impl<'d> TypeInference<'d> {
             definitions,
             invariant_parameters: properties::invariant_parameters(definitions, types),
             vars: Vec::new(),
-            rigid: generic_params.iter().copied().collect(),
             pending: VecDeque::new(),
             literal_vars: BTreeMap::new(),
             limits: InferenceLimits::default(),
@@ -1353,18 +1347,6 @@ impl<'d> TypeInference<'d> {
         &self.limits
     }
 
-    pub fn limits_mut(&mut self) -> &mut InferenceLimits {
-        &mut self.limits
-    }
-
-    pub fn is_rigid(&self, parameter: GenericParamId) -> bool {
-        self.rigid.contains(&parameter)
-    }
-
-    pub fn variables_len(&self) -> usize {
-        self.vars.len()
-    }
-
     /// Charge the accumulated inference state before asking a speculative
     /// question. The final solve has its own independent constraint budget.
     pub(crate) fn solved_snapshot(&mut self, types: &mut TypeInterner) -> Option<Self> {
@@ -1391,10 +1373,6 @@ impl<'d> TypeInference<'d> {
             origin: origin.into(),
         });
         id
-    }
-
-    pub fn has_variable(&self, variable: TypeVarId) -> bool {
-        variable.index() < self.vars.len()
     }
 
     pub fn variable_span(&self, variable: TypeVarId) -> Option<Span> {
@@ -2519,14 +2497,6 @@ impl<'d> TypeInference<'d> {
         });
     }
 
-    pub fn signed_literal(&mut self, negative: bool, magnitude: u128, term: TypeTerm, span: Span) {
-        self.literal(
-            LiteralInfo::signed_integer(negative, magnitude, span),
-            term,
-            span,
-        );
-    }
-
     pub fn conversion(&mut self, operand: TypeTerm, target: NumericType, span: Span) -> TypeTerm {
         self.schedule(Constraint::ExplicitNumeric {
             term: operand,
@@ -2600,17 +2570,6 @@ impl<'d> TypeInference<'d> {
         self.variant_projection(base, variant, Some(index), result, span);
     }
 
-    pub fn variant_field_projection(
-        &mut self,
-        base: TypeTerm,
-        variant: VariantId,
-        index: usize,
-        result: TypeTerm,
-        span: Span,
-    ) {
-        self.variant_field(base, variant, index, result, span);
-    }
-
     pub fn variant_payload(
         &mut self,
         base: TypeTerm,
@@ -2619,16 +2578,6 @@ impl<'d> TypeInference<'d> {
         span: Span,
     ) {
         self.variant_projection(base, variant, None, result, span);
-    }
-
-    pub fn variant_payload_projection(
-        &mut self,
-        base: TypeTerm,
-        variant: VariantId,
-        result: TypeTerm,
-        span: Span,
-    ) {
-        self.variant_payload(base, variant, result, span);
     }
 
     pub fn tuple_field(&mut self, base: TypeTerm, index: usize, result: TypeTerm, span: Span) {
@@ -2810,10 +2759,6 @@ impl<'d> TypeInference<'d> {
             self.forced_errors.push(error);
         }
         frame
-    }
-
-    pub fn yielded_type(&self, body: BodyId) -> Option<&TypeTerm> {
-        self.yielded_types.get(&body)
     }
 
     fn yielded_iterator_item(

@@ -1,17 +1,20 @@
 //! Interprocedural tabulation, driver integration, and recursion tests.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use std::collections::BTreeMap;
 
+use program::{body_id, prepare_all, returned};
 use some_lang::analysis::{
     analyze_program, prepare_body_shape, AnalysisFailure, AnalysisLimits, PreparedBodyShapeTable,
     ProgramAnalysis, RoleAllocator,
 };
 use some_lang::diagnostic::{DiagnosticCode, ResourceLimitCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, dump_analysis, execute_checked, AnalysisReport,
-    CompiledProgram,
+    analyze_main, check_main, compile_mir_test_source, dump_analysis, execute_checked,
+    AnalysisReport, CompiledProgram,
 };
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{BodyKind, CallArgument, CallTarget, Operand, TerminatorKind, TypedBody};
@@ -61,25 +64,6 @@ fn a_generator_abort_is_observed_only_on_the_resume_that_reaches_it() {
     }
 }
 
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
-
 fn integer_i64(value: &ObservedValue, expected: u64) -> bool {
     matches!(
         value,
@@ -88,40 +72,6 @@ fn integer_i64(value: &ObservedValue, expected: u64) -> bool {
             bits,
         } if *bits == expected
     )
-}
-
-fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {
-    let mut allocator = RoleAllocator::new();
-    let mut prepared = PreparedBodyShapeTable::new();
-    let bodies: BTreeMap<BodyId, &TypedBody> =
-        program.bodies.iter().map(|body| (body.id, body)).collect();
-    let declared: BTreeMap<BodyId, some_lang::ids::SignatureId> = program
-        .body_of
-        .iter()
-        .filter_map(|(definition, body)| {
-            program
-                .definitions
-                .signature_for(*definition)
-                .map(|signature| (*body, signature.id))
-        })
-        .collect();
-    for (body_id, body) in bodies {
-        let adjusted = declared
-            .get(&body_id)
-            .copied()
-            .filter(|signature| *signature != body.signature)
-            .map(|signature| {
-                let mut clone = body.clone();
-                clone.signature = signature;
-                clone
-            });
-        let input = adjusted.as_ref().unwrap_or(body);
-        prepared.insert(
-            prepare_body_shape(input, &program.types, &program.definitions, &mut allocator)
-                .unwrap(),
-        );
-    }
-    prepared
 }
 
 fn analyze_source_root(

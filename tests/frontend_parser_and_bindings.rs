@@ -5,14 +5,18 @@
 //! cases use moderate nesting depths so the suite stays fast while still
 //! crossing the frontend budget.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use program::checked as accepts;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, ResourceLimitCode, TypeCode};
 use some_lang::driver::{
-    check_main, classify_diagnostics, compile_mir_test_source, run_cli, CliOutcome, EXIT_SOURCE_REJECTED,
-    EXIT_SUCCESS, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    check_main, classify_diagnostics, compile_mir_test_source, run_cli, CliOutcome,
+    EXIT_SOURCE_REJECTED, EXIT_SUCCESS, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::source::SourceMap;
 
@@ -59,13 +63,6 @@ fn diagnostics(name: &str, source: &str) -> Vec<Diagnostic> {
             Err(diagnostics) => diagnostics,
         },
     }
-}
-
-fn accepts(name: &str, source: &str) {
-    let program = compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"));
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {

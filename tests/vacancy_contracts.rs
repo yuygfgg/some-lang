@@ -5,36 +5,12 @@
 //! parameter lets the error edge leave its target vacant, and only when the
 //! caller opted in with a `vacant` argument marker.
 
-use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, CompiledProgram};
+#[path = "support/program.rs"]
+pub mod program;
 
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
-        panic!("expected `{name}` to compile, got {diagnostics:?}");
-    })
-}
-
-fn accepted(name: &str, source: &str) {
-    let program = compile(name, source);
-    if let Err(diagnostics) = check_main(program, &AnalysisLimits::default()) {
-        panic!("expected `{name}` to be accepted, got {diagnostics:?}");
-    }
-}
-
-fn rejected(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with a capability rejection, got {diagnostics:?}"
-    );
-    diagnostics
-}
+use program::{capability_rejection as rejected, checked as accepted};
+use some_lang::diagnostic::DiagnosticCode;
+use some_lang::driver::compile_mir_test_source;
 
 const UPDATE_VACANT: &str = r#"
 enum E { Bad }

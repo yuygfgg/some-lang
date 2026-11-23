@@ -4,12 +4,13 @@
 //! pipeline. Typed-MIR cases cover deliberate malformed cleanup input and
 //! dependency order directly.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    analyze_main, build_runtime_program, check_main, compile_mir_test_source, execute_checked,
-    CompiledProgram,
+    analyze_main, build_runtime_program, check_main, execute_checked, CompiledProgram,
 };
 use some_lang::ids::{BodyId, CleanupSetId, FieldId, TypeDefId, TypeId};
 use some_lang::mir::{
@@ -22,24 +23,8 @@ use some_lang::runtime::{
 };
 use some_lang::types::{IntType, RefMode};
 
+use program::{body_id, compile};
 use support::mir_builder::ProgramBuilder;
-
-fn compile(name: &str, text: &str) -> CompiledProgram {
-    compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
-}
 
 struct RunResult {
     outcome: ExecutionOutcome,

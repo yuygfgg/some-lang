@@ -3,15 +3,14 @@
 //! These pin the closure-result completion rule, the `never` block/cast
 //! boundary, and immutable reference-descriptor reassignment.
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{checked as checks, compile};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
 
 #[test]
 fn implicit_capture_writes_update_the_closure_field_across_calls() {
@@ -40,12 +39,6 @@ fn captured_numeric_literals_take_their_type_from_outer_uses_and_callable_contex
         "fn main() -> void { let x = 1; let f: fn() -> u8 = || x; print_i64(f() as i64); }",
         b"1",
     );
-}
-
-fn checks(name: &str, source: &str) {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
 }
 
 fn runs(name: &str, source: &str, expected: &[u8]) {

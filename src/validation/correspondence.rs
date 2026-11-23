@@ -72,16 +72,6 @@ impl CorrespondenceReport {
         self.mismatches.is_empty()
     }
 
-    /// True when a reachable abstract partition was selected.
-    pub fn has_partition(&self) -> bool {
-        !self.mismatches.iter().any(|mismatch| {
-            matches!(
-                mismatch.kind,
-                MismatchKind::AbstractUnreachable | MismatchKind::PartitionMissing { .. }
-            )
-        })
-    }
-
     /// The number of uncovered may facts.
     pub fn may_mismatch_count(&self) -> usize {
         self.mismatches

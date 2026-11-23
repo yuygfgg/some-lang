@@ -55,7 +55,7 @@ fn literal_against(expected: Expected, literal: LiteralInfo) -> Result<(), Infer
         Expected::Float(kind) => types.float(kind),
         Expected::Bool => types.bool(),
     };
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let variable = infer.fresh_var(span(), "literal");
     infer.equalize(
         TypeTerm::Var(variable),
@@ -98,7 +98,7 @@ fn check_numeric(case: NumericCase, integer_only: bool) -> Result<(), InferenceE
         definitions,
         mut types,
     } = fixture("struct Sample { value: i64; }");
-    let rigid = [GenericParamId::from_u32(9)];
+    let rigid = GenericParamId::from_u32(9);
     let term = match case {
         NumericCase::Int(kind) => TypeTerm::Resolved(types.integer(kind)),
         NumericCase::Float(kind) => TypeTerm::Resolved(types.float(kind)),
@@ -110,9 +110,9 @@ fn check_numeric(case: NumericCase, integer_only: bool) -> Result<(), InferenceE
                 arguments: Vec::new(),
             }
         }
-        NumericCase::Parameter => TypeTerm::Parameter(rigid[0]),
+        NumericCase::Parameter => TypeTerm::Parameter(rigid),
     };
-    let mut infer = TypeInference::new(&definitions, &types, &rigid);
+    let mut infer = TypeInference::new(&definitions, &types);
     if integer_only {
         infer.integer_only(term, span());
     } else {
@@ -130,7 +130,7 @@ fn unify_resolved_primitives_tuples_and_references() {
     let i64_id = types.i64();
     let i32_id = types.i32();
     let bool_id = types.bool();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
 
     let primitive = infer.fresh_var(span(), "primitive");
     infer
@@ -233,7 +233,7 @@ fn unify_nominal_and_function_terms() {
     let u8_id = types.u8();
     let pair = definitions.type_by_name("Pair").expect("Pair").id;
     let pair_type = types.nominal(pair, vec![i64_id, bool_id]);
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
 
     let left = infer.fresh_var(span(), "left");
     let right = infer.fresh_var(span(), "right");
@@ -297,7 +297,7 @@ fn occurs_check_rejects_infinite_terms() {
         definitions,
         mut types,
     } = fixture("");
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let variable = infer.fresh_var(span(), "recursive");
     let error = infer
         .unify(
@@ -345,7 +345,7 @@ fn nominal_mismatch_and_arity_are_structured() {
     let bool_id = types.bool();
     let pair = definitions.type_by_name("Pair").expect("Pair").id;
     let other = definitions.type_by_name("Other").expect("Other").id;
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
 
     let pair_a = TypeTerm::Nominal {
         definition: pair,
@@ -411,9 +411,9 @@ fn generic_parameters_are_rigid() {
         mut types,
     } = fixture("");
     let i64_id = types.i64();
-    let rigid = [GenericParamId::from_u32(7)];
-    let mut infer = TypeInference::new(&definitions, &types, &rigid);
-    let parameter = TypeTerm::Parameter(rigid[0]);
+    let rigid = GenericParamId::from_u32(7);
+    let mut infer = TypeInference::new(&definitions, &types);
+    let parameter = TypeTerm::Parameter(rigid);
 
     infer
         .unify(
@@ -451,7 +451,7 @@ fn literal_defaults_are_i64_and_f64() {
     } = fixture("");
     let i64_id = types.i64();
     let f64_id = types.f64();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let integer = infer.fresh_var(span(), "integer literal");
     let float = infer.fresh_var(span(), "float literal");
     infer.literal(
@@ -581,7 +581,7 @@ fn shifts_require_integer_operand_and_count() {
     } = fixture("");
     let i64_id = types.i64();
     let u32_id = types.u32();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let operand = infer.fresh_var(span(), "shift operand");
     let count = infer.fresh_var(span(), "shift count");
     infer.equalize(
@@ -601,7 +601,7 @@ fn shifts_require_integer_operand_and_count() {
     assert!(infer.solve(&mut types).is_ok());
 
     let f64_id = types.f64();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let count = infer.fresh_var(span(), "float count");
     infer.equalize(
         TypeTerm::Var(count),
@@ -625,7 +625,7 @@ fn conversion_target_does_not_constrain_the_operand() {
     } = fixture("");
     let i64_id = types.i64();
     let f64_id = types.f64();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let variable = infer.fresh_var(span(), "conversion operand");
     infer.literal(
         LiteralInfo::integer(3, false, 10, span()),
@@ -648,7 +648,7 @@ fn conversion_operand_must_be_numeric() {
     } = fixture("");
     let bool_id = types.bool();
     let f64_id = types.f64();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let target = NumericType::float(FloatType::F64, f64_id);
     infer.conversion(TypeTerm::Resolved(bool_id), target, span());
     let result = infer.solve(&mut types);
@@ -670,7 +670,7 @@ fn branch_results_converge_independently() {
         mut types,
     } = fixture("");
     let i64_id = types.i64();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let result = infer.fresh_var(span(), "branch result");
     let left = infer.fresh_var(span(), "left branch");
     let right = infer.fresh_var(span(), "right branch");
@@ -716,7 +716,7 @@ fn contradictory_branch_constraints_are_reported() {
     } = fixture("");
     let i64_id = types.i64();
     let bool_id = types.bool();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let result = infer.fresh_var(span(), "branch result");
     let left = infer.fresh_var(span(), "left branch");
     let right = infer.fresh_var(span(), "right branch");
@@ -759,7 +759,7 @@ fn unresolved_constraints_report_missing_type_info_with_span() {
         mut types,
     } = fixture("");
     let location = span();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let variable = infer.fresh_var(location, "unresolved");
     infer.require_numeric(TypeTerm::Var(variable), location);
     let result = infer.solve(&mut types);
@@ -786,7 +786,7 @@ fn materializing_an_unresolved_variable_is_missing_type_info() {
         mut types,
     } = fixture("");
     let location = span();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let variable = infer.fresh_var(location, "unresolved");
     let error = infer
         .materialize(&TypeTerm::Var(variable), &mut types)
@@ -806,7 +806,7 @@ fn constraint_limit_is_incomplete_and_deterministic() {
         } = fixture("");
         let i64_id = types.i64();
         let mut infer =
-            TypeInference::new(&definitions, &types, &[]).with_limits(InferenceLimits::new(1, 100));
+            TypeInference::new(&definitions, &types).with_limits(InferenceLimits::new(1, 100));
         let first = infer.fresh_var(span(), "first");
         let second = infer.fresh_var(span(), "second");
         infer.equalize(
@@ -844,7 +844,7 @@ fn iteration_limit_is_incomplete() {
         mut types,
     } = fixture("");
     let mut infer =
-        TypeInference::new(&definitions, &types, &[]).with_limits(InferenceLimits::new(100, 1));
+        TypeInference::new(&definitions, &types).with_limits(InferenceLimits::new(100, 1));
     let variable = infer.fresh_var(span(), "literal");
     infer.literal(
         LiteralInfo::integer(1, false, 10, span()),
@@ -867,7 +867,7 @@ fn materialize_resolves_tuples_of_variables_after_solve() {
     } = fixture("");
     let i64_id = types.i64();
     let bool_id = types.bool();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let tuple = infer.fresh_var(span(), "tuple");
     let first = infer.fresh_var(span(), "first");
     let second = infer.fresh_var(span(), "second");

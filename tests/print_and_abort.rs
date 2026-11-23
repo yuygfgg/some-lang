@@ -5,9 +5,13 @@
 //! equivalent valid rows for `print("hello")`, `print_i64`, and `abort` once the
 //! corpus manifest owner accepts them; this file must not edit that manifest.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use program::body_id;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::dump_program;
@@ -15,7 +19,6 @@ use some_lang::driver::{
     check_main, compile_mir_test_source, execute_checked, run_cli, CheckedProgram, CompiledProgram,
 };
 use some_lang::dump::DumpMode;
-use some_lang::ids::BodyId;
 use some_lang::mir::{Constant, ConstantPool};
 use some_lang::runtime::{
     AbortReasonKind, ExecutionLimits, ExecutionOutcome, RuntimeLayouts, RuntimeProgram,
@@ -46,18 +49,6 @@ fn run_main(text: &str) -> Vec<u8> {
         &checked(text),
         ExecutionLimits::unlimited(),
     ))
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
 }
 
 fn runtime_for(program: CompiledProgram) -> RuntimeProgram {

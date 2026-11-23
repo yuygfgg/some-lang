@@ -1,98 +1,22 @@
 //! Records, enums, field access, match, and pattern lowering tests.
 
-use std::collections::BTreeMap;
+#[path = "support/lowering.rs"]
+pub mod lowering;
+
+use lowering::{draft, finalized, Drafted};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
-use some_lang::frontend::parse_source;
-use some_lang::ids::{BodyId, DefId};
 use some_lang::mir::body::{
-    AggregateKind, BindingMutability, LocalRole, OperationKind, TerminatorKind, TypedBody,
+    AggregateKind, BindingMutability, LocalRole, OperationKind, TerminatorKind,
 };
 use some_lang::mir::draft::{DraftBody, DraftOpKind, UnresolvedOp};
-use some_lang::mir::{
-    finalize_program, lower_program, ConstantPool, FinalizeOutput, LowerOutput, Projection,
-    SignatureTable,
-};
+use some_lang::mir::Projection;
 use some_lang::runtime::{
     ExecutionLimits, ExecutionOutcome, FieldLayout, Machine, ObservedValue, RecordLayout,
     RuntimeLayouts, RuntimeProgram, VariantLayout,
 };
-use some_lang::source::SourceMap;
-use some_lang::types::definitions::Definitions;
-use some_lang::types::{IntType, TypeDefKind, TypeInterner, TypeKind};
-
-struct Drafted {
-    output: LowerOutput,
-    definitions: Definitions,
-    types: TypeInterner,
-}
-
-struct Finalized {
-    output: FinalizeOutput,
-    definitions: Definitions,
-    types: TypeInterner,
-    body_of: BTreeMap<DefId, BodyId>,
-}
-
-fn parse_and_collect(text: &str) -> (some_lang::frontend::ast::File, Definitions, TypeInterner) {
-    let mut sources = SourceMap::new();
-    let file = sources.add_file("match.lang", text).expect("source file");
-    let parsed = parse_source(file, text);
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "unexpected parse diagnostics: {:?}",
-        parsed.diagnostics
-    );
-    let collected = Definitions::collect(&parsed.file);
-    assert!(
-        collected.diagnostics.is_empty(),
-        "unexpected collection diagnostics: {:?}",
-        collected.diagnostics
-    );
-    (parsed.file, collected.definitions, collected.types)
-}
-
-fn draft(text: &str) -> Drafted {
-    let (file, definitions, mut types) = parse_and_collect(text);
-    let mut signatures = SignatureTable::new();
-    let mut constants = ConstantPool::new();
-    let output = lower_program(
-        &file,
-        &definitions,
-        &mut types,
-        &mut signatures,
-        &mut constants,
-    );
-    Drafted {
-        output,
-        definitions,
-        types,
-    }
-}
-
-fn finalized(text: &str) -> Finalized {
-    let drafted = draft(text);
-    assert!(
-        drafted.output.is_ok(),
-        "unexpected lowering diagnostics: {:?}",
-        drafted.output.diagnostics
-    );
-    let body_of = drafted.output.program.body_of.clone();
-    let mut types = drafted.types;
-    let output = finalize_program(drafted.output.program, &mut types, &drafted.definitions);
-    assert!(
-        output.diagnostics.is_empty(),
-        "unexpected finalization diagnostics: {:?}",
-        output.diagnostics
-    );
-    Finalized {
-        output,
-        definitions: drafted.definitions,
-        types,
-        body_of,
-    }
-}
+use some_lang::types::{IntType, TypeDefKind, TypeKind};
 
 impl Drafted {
     fn body(&self, name: &str) -> &DraftBody {
@@ -108,25 +32,6 @@ impl Drafted {
             .get(&def)
             .unwrap_or_else(|| panic!("missing body for {name}"));
         self.output.program.body(body).expect("draft body")
-    }
-}
-
-impl Finalized {
-    fn body(&self, name: &str) -> &TypedBody {
-        let def = self
-            .definitions
-            .value(name)
-            .unwrap_or_else(|| panic!("missing value {name}"))
-            .def_id;
-        let id = *self
-            .body_of
-            .get(&def)
-            .unwrap_or_else(|| panic!("missing body for {name}"));
-        self.output
-            .bodies
-            .iter()
-            .find(|body| body.id == id)
-            .unwrap_or_else(|| panic!("missing typed body {id}"))
     }
 }
 

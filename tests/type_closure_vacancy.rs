@@ -1,9 +1,11 @@
 //! Cross-cutting regressions for closure match sinks and vacancy contracts.
 
-use some_lang::analysis::AnalysisLimits;
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{checked as accepts, run as run_main};
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+use some_lang::driver::compile_mir_test_source;
 
 fn rejects(name: &str, source: &str) {
     let diagnostics = compile_mir_test_source(name, source).expect_err("expected a source rejection");
@@ -13,24 +15,6 @@ fn rejects(name: &str, source: &str) {
             .all(|diagnostic| !matches!(diagnostic.code, DiagnosticCode::Internal(_))),
         "{diagnostics:?}"
     );
-}
-
-fn accepts(name: &str, source: &str) {
-    let program = compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"));
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-}
-
-fn run_main(name: &str, source: &str) -> Vec<u8> {
-    let program = compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"));
-    let checked = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 #[test]

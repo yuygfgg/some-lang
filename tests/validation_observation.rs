@@ -1,24 +1,21 @@
 //! Focused validation regressions for confirmed observation defects.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::{BTreeMap, BTreeSet};
 
+use program::checked;
 use some_lang::analysis::{
-    AbstractState, AnalysisLimits, BaseState, CardinalityClass, InitAlternative, MayFact, MustFact,
+    AbstractState, BaseState, CardinalityClass, InitAlternative, MayFact, MustFact,
 };
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, CheckedProgram};
+use some_lang::driver::build_runtime_program;
 use some_lang::ids::{BodyId, CellId, LocalId};
 use some_lang::runtime::{ExecutionLimits, Machine};
 use some_lang::types::RefMode;
 use some_lang::validation::{
     check_observation, observe, observe_with, ObservationConfig, RoleInterpretation,
 };
-
-fn checked(name: &str, text: &str) -> CheckedProgram {
-    let program = compile_mir_test_source(name, text)
-        .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
 
 fn runtime_machine(runtime: &some_lang::runtime::RuntimeProgram) -> Machine<'_> {
     Machine::new(runtime, ExecutionLimits::unlimited())

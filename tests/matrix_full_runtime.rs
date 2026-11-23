@@ -7,8 +7,12 @@
 //! the abstract capability worklist. The concrete loan, layout, and source
 //! write checks are enforced entirely by the interpreter.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::collections::BTreeMap;
 
+use program::body_id as body_of;
 use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
 use some_lang::ids::{AllocationId, BodyId, CellId, FieldId, LoanOriginId, TypeDefId};
 use some_lang::mir::BodyKind;
@@ -243,17 +247,6 @@ fn matrix_of_shape(run: &Run, rows: u64, columns: u64) -> MatrixData {
 
 fn count(trace: &TraceSink, kind: TraceEventKind) -> u64 {
     trace.count(kind)
-}
-
-fn body_of(compiled: &CompiledProgram, name: &str) -> BodyId {
-    let definition = compiled
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"));
-    *compiled
-        .body_of
-        .get(&definition.def_id)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
 }
 
 #[derive(Debug, Clone, Copy)]

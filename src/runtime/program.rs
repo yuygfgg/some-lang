@@ -309,12 +309,6 @@ impl RuntimeProgram {
         }
     }
 
-    /// Set prepared generator frame layouts in place.
-    pub fn set_frame_layouts(&mut self, frame_layouts: FrameLayouts) {
-        self.frame_layouts = frame_layouts;
-        self.rebuild_cleanup_sets();
-    }
-
     /// Replace the explicit cleanup table.
     pub fn with_cleanup_sets(mut self, cleanup_sets: CleanupSetTable) -> Self {
         self.cleanup_sets = cleanup_sets;
@@ -370,16 +364,6 @@ impl RuntimeProgram {
         self
     }
 
-    /// Add one intrinsic registration.
-    pub fn with_intrinsic(mut self, id: IntrinsicId, kind: IntrinsicKind) -> Self {
-        self.add_intrinsic(id, kind);
-        self
-    }
-
-    /// Add or replace one intrinsic registration.
-    pub fn add_intrinsic(&mut self, id: IntrinsicId, kind: IntrinsicKind) {
-        self.intrinsics.insert(id, kind);
-    }
 
     /// Replace the intrinsic registry in place.
     pub fn set_intrinsics(&mut self, intrinsics: BTreeMap<IntrinsicId, IntrinsicKind>) {

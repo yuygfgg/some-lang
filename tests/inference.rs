@@ -57,7 +57,7 @@ fn field_projection_substitutes_generic_arguments() {
     let left = definitions.field_by_name(pair, "left").expect("left").id;
     let right = definitions.field_by_name(pair, "right").expect("right").id;
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let a = infer.fresh_var(span(), "A");
     let b = infer.fresh_var(span(), "B");
     let left_result = infer.fresh_var(span(), "left result");
@@ -107,7 +107,7 @@ fn field_by_name_uses_hint_and_tuple_fields_use_their_index() {
     let i64_id = types.i64();
     let bool_id = types.bool();
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let base = infer.fresh_var(span(), "base");
     let result = infer.fresh_var(span(), "field result");
     infer.field_by_name(
@@ -158,7 +158,7 @@ fn wrong_field_and_non_nominal_projection_are_errors() {
     let other = definitions.type_by_name("Other").expect("Other").id;
     let other_field = definitions.field_by_name(other, "other").expect("other").id;
     let i64_id = types.i64();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let result = infer.fresh_var(span(), "result");
     infer.field_projection(
         TypeTerm::Nominal {
@@ -175,7 +175,7 @@ fn wrong_field_and_non_nominal_projection_are_errors() {
         [InferenceError::UnknownField { .. }]
     ));
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let result = infer.fresh_var(span(), "result");
     let left = definitions.field_by_name(pair, "left").expect("left").id;
     infer.field_projection(
@@ -216,7 +216,7 @@ fn variant_payloads_are_substituted_through_nested_generics() {
         .expect("Err")
         .id;
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let some_result = infer.fresh_var(span(), "Some payload");
     infer.variant_field(
         TypeTerm::from_type(option_ty, &types),
@@ -272,7 +272,7 @@ fn array_literals_default_to_owned_arrays_and_respect_inline_context() {
     let array_def = definitions.prelude_type_ids().expect("prelude").array;
     let i64_id = types.i64();
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let element = infer.fresh_var(span(), "element");
     infer.literal(
         LiteralInfo::integer(1, false, 10, span()),
@@ -285,7 +285,7 @@ fn array_literals_default_to_owned_arrays_and_respect_inline_context() {
     let expected = types.nominal(array_def, vec![i64_id]);
     assert_eq!(infer.materialize(&array, &mut types).unwrap(), expected);
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let element = infer.fresh_var(span(), "element");
     infer.literal(
         LiteralInfo::integer(2, false, 10, span()),
@@ -316,7 +316,7 @@ fn array_literal_length_and_missing_context_are_errors() {
     } = fixture(source());
     let i64_id = types.i64();
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let element = infer.fresh_var(span(), "element");
     infer.literal(
         LiteralInfo::integer(1, false, 10, span()),
@@ -339,7 +339,7 @@ fn array_literal_length_and_missing_context_are_errors() {
         [InferenceError::ArrayLengthMismatch { .. }]
     ));
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let element = infer.fresh_var(span(), "element");
     let array = infer.array_literal(TypeTerm::Var(element), 0, span());
     let solved = infer.solve(&mut types);
@@ -371,14 +371,14 @@ fn index_places_cover_arrays_inline_arrays_and_slices_and_reject_boxes() {
         TypeTerm::from_type(shared_slice, &types),
     ];
     for container in containers {
-        let mut infer = TypeInference::new(&definitions, &types, &[]);
+        let mut infer = TypeInference::new(&definitions, &types);
         let result = infer.index_place(container, TypeTerm::Resolved(index_id), span());
         let solved = infer.solve(&mut types);
         assert!(solved.is_ok(), "{:?}", solved.errors);
         assert_eq!(infer.materialize(&result, &mut types).unwrap(), i64_id);
     }
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let boxed = infer.index_place(
         TypeTerm::from_type(box_i64, &types),
         TypeTerm::Resolved(index_id),
@@ -388,7 +388,7 @@ fn index_places_cover_arrays_inline_arrays_and_slices_and_reject_boxes() {
     assert!(!solved.is_ok());
     assert!(infer.materialize(&boxed, &mut types).is_err());
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let result = infer.index_place(
         TypeTerm::from_type(array_i64, &types),
         TypeTerm::Resolved(types.bool()),
@@ -407,7 +407,7 @@ fn calls_unify_function_parameters_and_results() {
     } = fixture(source());
     let i64_id = types.i64();
     let bool_id = types.bool();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let argument = infer.fresh_var(span(), "argument");
     let result = infer.fresh_var(span(), "result");
     infer.call(
@@ -436,7 +436,7 @@ fn calls_unify_function_parameters_and_results() {
         bool_id
     );
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     infer.call(
         TypeTerm::Function {
             parameters: vec![TypeTerm::Resolved(i64_id)],
@@ -463,7 +463,7 @@ fn expected_callable_types_flow_into_closure_parameters() {
     } = fixture(source());
     let i64_id = types.i64();
     let bool_id = types.bool();
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let first_body = BodyId::from_u32(10);
     let second_body = BodyId::from_u32(11);
     let first_parameter = infer.fresh_var(span(), "first frame");
@@ -529,7 +529,7 @@ fn closure_parameter_without_annotation_or_expected_type_is_missing_info() {
         definitions,
         mut types,
     } = fixture(source());
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let parameter = infer.fresh_var(span(), "unannotated parameter");
     let expected = infer.fresh_var(span(), "unknown expected");
     infer.closure_expected(
@@ -555,7 +555,7 @@ fn generator_constructors_record_the_frame_and_yielded_type() {
     } = fixture(source());
     let i64_id = types.i64();
     let body = BodyId::from_u32(42);
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let frame = infer.fresh_var(span(), "generator frame");
     infer.generator_constructor(
         body,
@@ -591,7 +591,7 @@ fn iterator_classifies_ranges_slices_arrays_and_generators() {
     let i64_id = types.i64();
     let array_i64 = types.nominal(ids.array, vec![i64_id]);
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let range_item = infer.fresh_var(span(), "range item");
     let kind = infer.iterator(
         TypeTerm::Nominal {
@@ -611,7 +611,7 @@ fn iterator_classifies_ranges_slices_arrays_and_generators() {
         i64_id
     );
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let shared_item = infer.fresh_var(span(), "shared item");
     let kind = infer.iterator(
         TypeTerm::Reference {
@@ -634,7 +634,7 @@ fn iterator_classifies_ranges_slices_arrays_and_generators() {
         expected_shared
     );
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let exclusive_item = infer.fresh_var(span(), "exclusive item");
     let kind = infer.iterator(
         TypeTerm::Reference {
@@ -657,7 +657,7 @@ fn iterator_classifies_ranges_slices_arrays_and_generators() {
         expected_exclusive
     );
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let owned_item = infer.fresh_var(span(), "owned item");
     let kind = infer.iterator(
         TypeTerm::from_type(array_i64, &types),
@@ -674,7 +674,7 @@ fn iterator_classifies_ranges_slices_arrays_and_generators() {
         i64_id
     );
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let item = infer.fresh_var(span(), "invalid item");
     infer.iterator(
         TypeTerm::Resolved(types.bool()),
@@ -698,7 +698,7 @@ fn branch_results_ignore_never_and_join_common_types() {
     let bool_id = types.bool();
     let never_id = types.never();
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let expected = infer.fresh_var(span(), "branch result");
     infer.branch_result(
         vec![TypeTerm::Resolved(i64_id), TypeTerm::Resolved(never_id)],
@@ -715,7 +715,7 @@ fn branch_results_ignore_never_and_join_common_types() {
     );
     assert!(solved.branch_types.values().any(|ty| *ty == i64_id));
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let branch_result = infer.fresh_var(span(), "branch result");
     infer.branch_result(
         vec![TypeTerm::Resolved(i64_id), TypeTerm::Resolved(bool_id)],
@@ -741,7 +741,7 @@ fn if_without_else_requires_void_and_returns_are_checked() {
     let void_id = types.void();
     let result_ty = types.nominal(ids.result, vec![i64_id, bool_id]);
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let expected = infer.fresh_var(span(), "if result");
     infer.if_without_else(TypeTerm::Resolved(void_id), TypeTerm::Var(expected), span());
     let solved = infer.solve(&mut types);
@@ -753,7 +753,7 @@ fn if_without_else_requires_void_and_returns_are_checked() {
         void_id
     );
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let if_result = infer.fresh_var(span(), "if result");
     infer.if_without_else(TypeTerm::Resolved(i64_id), TypeTerm::Var(if_result), span());
     let solved = infer.solve(&mut types);
@@ -762,7 +762,7 @@ fn if_without_else_requires_void_and_returns_are_checked() {
         [InferenceError::Mismatch { .. }]
     ));
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     infer.return_value(
         TypeTerm::Resolved(result_ty),
         TypeTerm::Resolved(result_ty),
@@ -771,7 +771,7 @@ fn if_without_else_requires_void_and_returns_are_checked() {
     let solved = infer.solve(&mut types);
     assert!(solved.is_ok(), "{:?}", solved.errors);
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     infer.return_value(
         TypeTerm::Resolved(i64_id),
         TypeTerm::Resolved(result_ty),
@@ -783,7 +783,7 @@ fn if_without_else_requires_void_and_returns_are_checked() {
         [InferenceError::Mismatch { .. }]
     ));
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     infer.return_bare(TypeTerm::Resolved(i64_id), span());
     let solved = infer.solve(&mut types);
     assert!(matches!(
@@ -824,7 +824,7 @@ fn deferred_copy_decisions_follow_properties_is_copyable_shape() {
         ),
     ];
     for (term, expected_copyable, expect_error) in cases {
-        let mut infer = TypeInference::new(&definitions, &types, &[]);
+        let mut infer = TypeInference::new(&definitions, &types);
         let key = infer.defer_copy_shape(term, span());
         let solved = infer.solve(&mut types);
         assert_eq!(solved.copy_decisions.get(&key), Some(&expected_copyable));
@@ -854,7 +854,7 @@ fn requests_resolve_after_base_and_element_types_are_known() {
     let array_def = ids.array;
     let pair_ty = types.nominal(pair, vec![i64_id, bool_id]);
 
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let base = infer.fresh_var(span(), "base");
     let field_result = infer.fresh_var(span(), "field result");
     let field_key = infer.request_select_field(
@@ -938,7 +938,7 @@ fn unresolved_requests_report_missing_type_info_with_the_request_span() {
         mut types,
     } = fixture(source());
     let left_name = definitions.symbol_id("left").expect("left symbol");
-    let mut infer = TypeInference::new(&definitions, &types, &[]);
+    let mut infer = TypeInference::new(&definitions, &types);
     let base = infer.fresh_var(span(), "base");
     let result = infer.fresh_var(span(), "result");
     infer.request_select_field(
@@ -967,7 +967,7 @@ fn request_and_branch_resolution_is_deterministic() {
         let left_name = definitions.symbol_id("left").expect("left symbol");
         let pair_ty = types.nominal(pair, vec![i64_id, i64_id]);
 
-        let mut infer = TypeInference::new(&definitions, &types, &[]);
+        let mut infer = TypeInference::new(&definitions, &types);
         let base = infer.fresh_var(span(), "base");
         let field_result = infer.fresh_var(span(), "field result");
         infer.request_select_field(
@@ -1010,7 +1010,7 @@ fn request_resolution_exhaustion_is_incomplete() {
     } = fixture(source());
     let left_name = definitions.symbol_id("left").expect("left symbol");
     let mut infer =
-        TypeInference::new(&definitions, &types, &[]).with_limits(InferenceLimits::new(1, 100));
+        TypeInference::new(&definitions, &types).with_limits(InferenceLimits::new(1, 100));
     let first_base = infer.fresh_var(span(), "first base");
     let first_result = infer.fresh_var(span(), "first result");
     infer.request_select_field(
@@ -1066,7 +1066,7 @@ fn iterator_accepts_preinterned_type_ids() {
         (array_i64, IteratorKind::Owned, i64_id),
     ];
     for (source, expected_kind, expected_item) in cases {
-        let mut infer = TypeInference::new(&definitions, &types, &[]);
+        let mut infer = TypeInference::new(&definitions, &types);
         let item = infer.fresh_var(span(), "item");
         let kind = infer.iterator(TypeTerm::Resolved(source), TypeTerm::Var(item), span());
         assert_eq!(kind, expected_kind);

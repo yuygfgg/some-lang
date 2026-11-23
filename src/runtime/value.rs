@@ -147,13 +147,6 @@ pub struct ReferenceValue {
     pub element_ty: Option<TypeId>,
 }
 
-impl ReferenceValue {
-    /// True when this reference denotes a contiguous sequence view.
-    pub const fn is_sequence(&self) -> bool {
-        self.elements.is_some()
-    }
-}
-
 /// An owned growable array handle.
 ///
 /// The handle names a separate backing allocation. Moving the handle does not

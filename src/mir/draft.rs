@@ -17,11 +17,8 @@ use crate::ids::{
     BlockId, BodyId, CleanupSetId, DefId, FrameStateId, PlaceId, ProgramPoint, ScopeId,
     SignatureId, SourceRef, SymbolId,
 };
-use crate::mir::body::{
-    BasicBlock, Body, LocalDecl, OperationKind, ScopeData, SignatureTable, Terminator,
-};
-use crate::mir::{ConstantPool, Place};
-use crate::support::Arena;
+use crate::mir::body::{Body, OperationKind, SignatureTable};
+use crate::mir::ConstantPool;
 use crate::types::infer::{InferenceResult, RequestKey, TypeTerm};
 
 /// One source-located draft operation.
@@ -48,11 +45,6 @@ impl DraftOperation {
             source,
             kind: DraftOpKind::Unresolved(request),
         }
-    }
-
-    /// True when finalization must replace this operation.
-    pub const fn is_unresolved(&self) -> bool {
-        matches!(self.kind, DraftOpKind::Unresolved(_))
     }
 
     /// Borrow the concrete operation kind, when this operation is final.
@@ -330,53 +322,4 @@ impl DraftProgram {
     pub fn inference_is_ok(&self) -> bool {
         self.requests.iter().all(BodyRequests::is_ok)
     }
-}
-
-impl DraftBody {
-    /// Iterate unresolved operations with their deterministic program points.
-    pub fn iter_unresolved(&self) -> impl Iterator<Item = (ProgramPoint, &UnresolvedOp)> + '_ {
-        self.blocks.iter().flat_map(|(block_id, block)| {
-            block
-                .operations
-                .iter()
-                .enumerate()
-                .filter_map(move |(index, operation)| {
-                    let index = u32::try_from(index).ok()?;
-                    operation
-                        .as_unresolved()
-                        .map(|request| (ProgramPoint::new(block_id, index), request))
-                })
-        })
-    }
-
-    /// Count operations in a block.
-    pub fn operations_in(&self, block: BlockId) -> usize {
-        self.block(block).map_or(0, |block| block.operations.len())
-    }
-}
-
-/// Convenience constructor for a draft block with a source-located terminator.
-pub fn draft_block(terminator: Terminator) -> BasicBlock<DraftOperation> {
-    BasicBlock::new(terminator)
-}
-
-/// Convenience constructor for a draft local declaration.
-pub fn draft_local(
-    ty: TypeTerm,
-    source: SourceRef,
-    scope: crate::ids::ScopeId,
-    role: crate::mir::LocalRole,
-    binding_mutability: crate::mir::BindingMutability,
-) -> LocalDecl<TypeTerm> {
-    LocalDecl::new(ty, source, scope, role, binding_mutability)
-}
-
-/// Convenience constructor for a draft scope.
-pub fn draft_scope(parent: Option<crate::ids::ScopeId>) -> ScopeData {
-    ScopeData::new(parent, None)
-}
-
-/// Convenience constructor for an empty draft arena of places.
-pub fn empty_places() -> Arena<PlaceId, Place> {
-    Arena::new()
 }

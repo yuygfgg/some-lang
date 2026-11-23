@@ -7,7 +7,6 @@ use crate::ids::{
 };
 use crate::types::definitions::{BuiltinType, ValueKind};
 use crate::types::interner::TypeInterner;
-use crate::types::ParameterContract;
 
 /// Reserved prelude type-definition identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,15 +287,6 @@ pub struct IntrinsicDef {
 }
 
 impl IntrinsicDef {
-    pub fn parameter_contracts(&self) -> Vec<ParameterContract> {
-        self.params
-            .iter()
-            .map(|parameter| ParameterContract {
-                passing_type: parameter.ty,
-                permits_vacancy_on_error: parameter.vacant,
-            })
-            .collect()
-    }
 
     pub fn generic_ids(&self) -> Vec<GenericParamId> {
         self.generics.iter().map(|generic| generic.id).collect()

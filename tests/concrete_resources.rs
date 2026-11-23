@@ -3,18 +3,19 @@
 //! These tests execute deliberately valid and invalid typed MIR directly. They
 //! use only the public runtime API and keep all helpers in this file.
 
+#[path = "support/program.rs"]
+pub mod program;
 mod support;
 
 use some_lang::ids::{CellId, FieldId, LocalId, TypeDefId, VariantId};
-use some_lang::mir::{
-    AggregateKind, BinaryOp, BodyKind, CleanupReason, Operand, Projection,
-};
+use some_lang::mir::{AggregateKind, BinaryOp, BodyKind, CleanupReason, Operand, Projection};
 use some_lang::runtime::{
     ExecutionLimit, ExecutionLimits, ExecutionOutcome, FieldLayout, Machine, ObservedValue,
     RecordLayout, ResourceErrorKind, RuntimeLayouts, RuntimeProgram, TraceEventKind, VariantLayout,
 };
 use some_lang::types::{IntType, RefMode};
 
+use program::returned;
 use support::mir_builder::{value_argument, ProgramBuilder};
 
 fn finish(builder: ProgramBuilder, layouts: RuntimeLayouts) -> RuntimeProgram {
@@ -34,13 +35,6 @@ fn cell_for(machine: &Machine<'_>, local: LocalId) -> CellId {
 
 fn observed(machine: &Machine<'_>, local: LocalId) -> ObservedValue {
     machine.storage().observe(cell_for(machine, local))
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
 }
 
 fn violation(outcome: ExecutionOutcome) -> ResourceErrorKind {

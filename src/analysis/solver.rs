@@ -4190,7 +4190,7 @@ fn release_loan_holder(
             }
         }
     }
-    may.retain(|fact| !loan_fact_ends(fact, &ending));
+    may.retain(|fact| !fact.ends_with_loans(&ending));
 
     super::transfer::restore_after_ending_loans(shape, may, must, &targeted);
     for slot in targeted {
@@ -4210,29 +4210,6 @@ fn release_loan_holder(
             must.insert(MustFact::can_read(slot));
             must.insert(MustFact::can_write(slot));
         }
-    }
-}
-
-fn loan_fact_ends(fact: &MayFact, ending: &BTreeSet<crate::ids::LoanRoleId>) -> bool {
-    match fact {
-        MayFact::LiveLoan(loan)
-        | MayFact::HeldBy(loan, _)
-        | MayFact::Targets(loan, _)
-        | MayFact::NeedsAddress(loan, _)
-        | MayFact::NeedsLifetime(loan, _)
-        | MayFact::SuspendsExclusive(loan)
-        | MayFact::DropGuard(loan, _)
-        | MayFact::RestoreOnEnd(loan, _) => ending.contains(loan),
-        MayFact::Parent(child, parent) => ending.contains(child) || ending.contains(parent),
-        MayFact::Depends(_, _)
-        | MayFact::Cardinality(_, _)
-        | MayFact::Initialization(_, _)
-        | MayFact::FieldInitialization(_, _)
-        | MayFact::MayAlias(_, _)
-        | MayFact::Outstanding(_, _)
-        | MayFact::Implementation(_, _)
-        | MayFact::FamilyMemberMoved(_, _)
-        | MayFact::CursorMemberMoved(_, _) => false,
     }
 }
 

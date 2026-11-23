@@ -89,14 +89,6 @@ impl PartitionKey {
         Self::positional(labels.into_iter().collect())
     }
 
-    /// Build a key from any label iterator, sorting and deduplicating.
-    pub fn from_labels<I>(labels: I) -> Self
-    where
-        I: IntoIterator<Item = ObservationLabel>,
-    {
-        Self::new(labels.into_iter().collect())
-    }
-
     /// The empty key, used by contexts with no observation coordinates.
     pub fn empty() -> Self {
         Self::new(Vec::new())
@@ -135,11 +127,6 @@ impl PartitionKey {
             .get(position)
             .copied()
             .unwrap_or(ObservationLabel::Inactive)
-    }
-
-    /// True when this key explicitly stores a label at `position`.
-    pub fn has_position(&self, position: usize) -> bool {
-        position < self.labels.len()
     }
 
     /// Return a copy with `label` installed at `position`.

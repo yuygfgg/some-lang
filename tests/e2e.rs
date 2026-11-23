@@ -1,16 +1,21 @@
 //! End-to-end tests for source lowering and execution.
 
+#[path = "support/program.rs"]
+pub mod program;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use program::{body_id, returned};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, dump_analysis, dump_program, execute_checked,
-    run_cli, CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    analyze_main, check_main, compile_mir_test_source, dump_analysis, dump_program,
+    execute_checked, run_cli, CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED,
+    EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::dump::DumpMode;
-use some_lang::ids::{BodyId, DefId};
+use some_lang::ids::DefId;
 use some_lang::mir::{Operation, OperationKind};
 use some_lang::runtime::{
     ExecutionLimits, ExecutionOutcome, Machine, ObservedValue, RuntimeLayouts, RuntimeProgram,
@@ -28,25 +33,6 @@ fn checked(text: &str) -> CheckedProgram {
     let program = compile(text);
     check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-}
-
-fn returned(outcome: ExecutionOutcome) -> ObservedValue {
-    match outcome {
-        ExecutionOutcome::Returned { value, .. } => value,
-        other => panic!("expected a normal return, got {other:?}"),
-    }
-}
-
-fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
-    let definition = program
-        .definitions
-        .value(name)
-        .unwrap_or_else(|| panic!("missing value {name}"))
-        .def_id;
-    *program
-        .body_of
-        .get(&definition)
-        .unwrap_or_else(|| panic!("missing body for {name}"))
 }
 
 fn runtime_for(program: CompiledProgram) -> RuntimeProgram {

@@ -2,36 +2,15 @@
 //! fixes. Critical cases must be rejected by `check`; precision cases must be
 //! accepted (and executable).
 
+#[path = "support/program.rs"]
+pub mod program;
+
+use program::{capability_rejection as rejects, checked as accepts, compile};
 use some_lang::analysis::partitions::{ObservationLabel, PartitionKey};
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode, ResourceLimitCode};
-use some_lang::driver::{analyze_main, check_main, compile_mir_test_source, CompiledProgram};
+use some_lang::diagnostic::{DiagnosticCode, ResourceLimitCode};
+use some_lang::driver::{analyze_main, check_main};
 use some_lang::ids::VariantId;
-
-fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to compile, got {diagnostics:?}"))
-}
-
-fn accepts(name: &str, source: &str) {
-    let program = compile(name, source);
-    check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected `{name}` to check, got {diagnostics:?}"));
-}
-
-fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = compile(name, source);
-    let diagnostics = check_main(program, &AnalysisLimits::default())
-        .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
-    diagnostics
-}
 
 #[test]
 fn generic_box_arguments_preserve_payload_loans() {

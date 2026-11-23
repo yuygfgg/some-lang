@@ -431,7 +431,7 @@ fn finalize_body(
                     operations.push(Operation::new(operation.source, kind.clone()));
                 }
                 DraftOpKind::Unresolved(request) => {
-                    resolve_request(
+                    if let Err(MaterializeError::Unbound(variable)) = resolve_request(
                         request,
                         requests,
                         point,
@@ -442,9 +442,18 @@ fn finalize_body(
                         constants,
                         &mut operations,
                         diagnostics,
-                        recovery,
                         inference_failed,
-                    );
+                    ) {
+                        let span = operation.source.primary;
+                        recovery.unresolved_requests.push(RecoverySite {
+                            span,
+                            variable: Some(variable),
+                            detail: "unresolved request".to_owned(),
+                        });
+                        if !inference_failed {
+                            diagnostics.push_recovery(unresolved_type_diagnostic(span, variable));
+                        }
+                    }
                 }
             }
         }
@@ -515,15 +524,15 @@ fn resolve_request(
     constants: &mut ConstantPool,
     operations: &mut Vec<Operation>,
     diagnostics: &mut DiagnosticRecorder,
-    recovery: &mut RecoveryReport,
     suppress_unresolved: bool,
-) {
+) -> Result<(), MaterializeError> {
     let resolved = requests.and_then(|requests| {
         requests
             .request_at(point)
             .and_then(|key| requests.resolved(key))
     });
 
+    let inference = requests.map(|requests| requests.inference.as_ref());
     match request {
         UnresolvedOp::ReadPlace {
             place,
@@ -533,31 +542,11 @@ fn resolve_request(
             let (ty, mode) = match resolved {
                 Some(crate::types::ResolvedRequest::ReadPlace {
                     place: ty, mode, ..
-                }) => (Ok(*ty), *mode),
+                }) => (*ty, *mode),
                 _ => (
-                    materialize(
-                        result_ty,
-                        requests.map(|requests| requests.inference.as_ref()),
-                        types,
-                    ),
+                    materialize(result_ty, inference, types)?,
                     crate::types::ReadMode::Copy,
                 ),
-            };
-
-            let ty = match ty {
-                Ok(ty) => ty,
-                Err(MaterializeError::Unbound(variable)) => {
-                    recovery.unresolved_requests.push(RecoverySite {
-                        span: source.primary,
-                        variable: Some(variable),
-                        detail: "unresolved request".to_owned(),
-                    });
-                    if !suppress_unresolved {
-                        diagnostics
-                            .push_recovery(unresolved_type_diagnostic(source.primary, variable));
-                    }
-                    return;
-                }
             };
 
             let copyable = crate::types::properties::is_copyable_shape(definitions, types, ty);
@@ -572,14 +561,10 @@ fn resolve_request(
                         "an implicit read may only copy a copyable shape; use `move` explicitly",
                     ),
                 );
-                return;
+                return Ok(());
             }
 
-            let copy = match mode {
-                crate::types::ReadMode::Copy => true,
-                crate::types::ReadMode::Move => false,
-            };
-            let kind = if copy {
+            let kind = if mode == crate::types::ReadMode::Copy {
                 OperationKind::Copy {
                     source: *place,
                     destination: *destination,
@@ -602,32 +587,13 @@ fn resolve_request(
             let field_id = match resolved {
                 Some(crate::types::ResolvedRequest::SelectField { field, .. }) => Some(*field),
                 _ => {
-                    match materialize(
-                        base_ty,
-                        requests.map(|requests| requests.inference.as_ref()),
-                        types,
-                    ) {
-                        Ok(ty) => match types.get(ty) {
-                            Some(TypeKind::Nominal { definition, .. }) => definitions
-                                .type_def(*definition)
-                                .and_then(|definition| definition.field_by_symbol(*field))
-                                .map(|field| field.id),
-                            _ => None,
-                        },
-                        Err(MaterializeError::Unbound(variable)) => {
-                            recovery.unresolved_requests.push(RecoverySite {
-                                span: source.primary,
-                                variable: Some(variable),
-                                detail: "unresolved request".to_owned(),
-                            });
-                            if !suppress_unresolved {
-                                diagnostics.push_recovery(unresolved_type_diagnostic(
-                                    source.primary,
-                                    variable,
-                                ));
-                            }
-                            return;
-                        }
+                    let base = materialize(base_ty, inference, types)?;
+                    match types.get(base) {
+                        Some(TypeKind::Nominal { definition, .. }) => definitions
+                            .type_def(*definition)
+                            .and_then(|definition| definition.field_by_symbol(*field))
+                            .map(|field| field.id),
+                        _ => None,
                     }
                 }
             };
@@ -641,7 +607,7 @@ fn resolve_request(
                     )
                     .with_note("the base type or field name did not resolve to a record field"),
                 );
-                return;
+                return Ok(());
             };
 
             if let Some(place) = places.get_mut(*base) {
@@ -674,37 +640,8 @@ fn resolve_request(
             destination,
             result_ty,
         } => {
-            let inference = requests.map(|requests| requests.inference.as_ref());
-            let ty = match materialize(result_ty, inference, types) {
-                Ok(ty) => ty,
-                Err(MaterializeError::Unbound(variable)) => {
-                    recovery.unresolved_requests.push(RecoverySite {
-                        span: source.primary,
-                        variable: Some(variable),
-                        detail: "unresolved request".to_owned(),
-                    });
-                    if !suppress_unresolved {
-                        diagnostics
-                            .push_recovery(unresolved_type_diagnostic(source.primary, variable));
-                    }
-                    return;
-                }
-            };
-            let element = match materialize(element_ty, inference, types) {
-                Ok(element) => element,
-                Err(MaterializeError::Unbound(variable)) => {
-                    recovery.unresolved_requests.push(RecoverySite {
-                        span: source.primary,
-                        variable: Some(variable),
-                        detail: "unresolved request".to_owned(),
-                    });
-                    if !suppress_unresolved {
-                        diagnostics
-                            .push_recovery(unresolved_type_diagnostic(source.primary, variable));
-                    }
-                    return;
-                }
-            };
+            let ty = materialize(result_ty, inference, types)?;
+            let element = materialize(element_ty, inference, types)?;
             match types.get(ty) {
                 Some(TypeKind::InlineArray {
                     element: result_element,
@@ -716,7 +653,7 @@ fn resolve_request(
                             "array literal length does not match the inline array type",
                             source.primary,
                         ));
-                        return;
+                        return Ok(());
                     }
                     if *result_element != element {
                         diagnostics.push(Diagnostic::new(
@@ -724,7 +661,7 @@ fn resolve_request(
                             "array literal element type does not match the inline array type",
                             source.primary,
                         ));
-                        return;
+                        return Ok(());
                     }
                     operations.push(Operation::new(
                         source,
@@ -751,7 +688,7 @@ fn resolve_request(
                             "owned array literal is missing its element type",
                             source.primary,
                         ));
-                        return;
+                        return Ok(());
                     };
                     if result_element != element {
                         diagnostics.push(Diagnostic::new(
@@ -759,7 +696,7 @@ fn resolve_request(
                             "array literal element type does not match the owned array type",
                             source.primary,
                         ));
-                        return;
+                        return Ok(());
                     }
                     operations.push(Operation::new(
                         source,
@@ -785,30 +722,10 @@ fn resolve_request(
             destination,
             ..
         } => {
-            let mut element_types = Vec::with_capacity(elements.len());
-            for element in elements {
-                match materialize(
-                    element,
-                    requests.map(|requests| requests.inference.as_ref()),
-                    types,
-                ) {
-                    Ok(ty) => element_types.push(ty),
-                    Err(MaterializeError::Unbound(variable)) => {
-                        recovery.unresolved_requests.push(RecoverySite {
-                            span: source.primary,
-                            variable: Some(variable),
-                            detail: "unresolved request".to_owned(),
-                        });
-                        if !suppress_unresolved {
-                            diagnostics.push_recovery(unresolved_type_diagnostic(
-                                source.primary,
-                                variable,
-                            ));
-                        }
-                        return;
-                    }
-                }
-            }
+            let element_types = elements
+                .iter()
+                .map(|element| materialize(element, inference, types))
+                .collect::<Result<_, _>>()?;
             operations.push(Operation::new(
                 source,
                 OperationKind::Construct {
@@ -822,25 +739,7 @@ fn resolve_request(
             destination,
             result_ty,
         } => {
-            let ty = match materialize(
-                result_ty,
-                requests.map(|requests| requests.inference.as_ref()),
-                types,
-            ) {
-                Ok(ty) => ty,
-                Err(MaterializeError::Unbound(variable)) => {
-                    recovery.unresolved_requests.push(RecoverySite {
-                        span: source.primary,
-                        variable: Some(variable),
-                        detail: "unresolved request".to_owned(),
-                    });
-                    if !suppress_unresolved {
-                        diagnostics
-                            .push_recovery(unresolved_type_diagnostic(source.primary, variable));
-                    }
-                    return;
-                }
-            };
+            let ty = materialize(result_ty, inference, types)?;
             if !matches!(types.get(ty), Some(TypeKind::Integer(_))) {
                 if !suppress_unresolved {
                     diagnostics.push(Diagnostic::new(
@@ -849,7 +748,7 @@ fn resolve_request(
                         source.primary,
                     ));
                 }
-                return;
+                return Ok(());
             }
             match constants.int(ty, 1) {
                 Ok(value) => operations.push(Operation::new(
@@ -872,25 +771,7 @@ fn resolve_request(
             destination,
             result_ty,
         } => {
-            let ty = match materialize(
-                result_ty,
-                requests.map(|requests| requests.inference.as_ref()),
-                types,
-            ) {
-                Ok(ty) => ty,
-                Err(MaterializeError::Unbound(variable)) => {
-                    recovery.unresolved_requests.push(RecoverySite {
-                        span: source.primary,
-                        variable: Some(variable),
-                        detail: "unresolved request".to_owned(),
-                    });
-                    if !suppress_unresolved {
-                        diagnostics
-                            .push_recovery(unresolved_type_diagnostic(source.primary, variable));
-                    }
-                    return;
-                }
-            };
+            let ty = materialize(result_ty, inference, types)?;
             let Some(TypeKind::Integer(kind)) = types.get(ty) else {
                 if !suppress_unresolved {
                     diagnostics.push(Diagnostic::new(
@@ -899,7 +780,7 @@ fn resolve_request(
                         source.primary,
                     ));
                 }
-                return;
+                return Ok(());
             };
             let bits = integer_literal_bits(*kind, *negative, *magnitude);
             match constants.int(ty, bits) {
@@ -922,25 +803,7 @@ fn resolve_request(
             destination,
             result_ty,
         } => {
-            let ty = match materialize(
-                result_ty,
-                requests.map(|requests| requests.inference.as_ref()),
-                types,
-            ) {
-                Ok(ty) => ty,
-                Err(MaterializeError::Unbound(variable)) => {
-                    recovery.unresolved_requests.push(RecoverySite {
-                        span: source.primary,
-                        variable: Some(variable),
-                        detail: "unresolved request".to_owned(),
-                    });
-                    if !suppress_unresolved {
-                        diagnostics
-                            .push_recovery(unresolved_type_diagnostic(source.primary, variable));
-                    }
-                    return;
-                }
-            };
+            let ty = materialize(result_ty, inference, types)?;
             let Some(TypeKind::Float(kind)) = types.get(ty) else {
                 if !suppress_unresolved {
                     diagnostics.push(Diagnostic::new(
@@ -949,7 +812,7 @@ fn resolve_request(
                         source.primary,
                     ));
                 }
-                return;
+                return Ok(());
             };
             let constant = match kind {
                 crate::types::FloatType::F32 => {
@@ -973,6 +836,7 @@ fn resolve_request(
             }
         }
     }
+    Ok(())
 }
 
 fn integer_literal_bits(kind: crate::types::IntType, negative: bool, magnitude: u128) -> u128 {

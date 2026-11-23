@@ -788,7 +788,7 @@ fn lower_body(
     let _entry = builder.new_block(body.span);
 
     let generics: Vec<GenericParamId> = value.generics.iter().map(|generic| generic.id).collect();
-    let mut inference = TypeInference::new(definitions, types, &generics);
+    let mut inference = TypeInference::new(definitions, types);
     let generic_scope = definitions.generic_scope(&value.generics);
 
     let mut context = LoweringContext {
@@ -4679,7 +4679,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
 
-    /// Lower the prelude frame implementation to a MIR resume with result Option<Y>.
+    /// Lower the prelude frame implementation to a MIR resume with result `Option<Y>`.
     fn lower_resume(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
         let span = call.span;
         if call.args.len() != 1 {
@@ -6714,7 +6714,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.unsupported("non-numeric conversions", cast.target_span);
             return self.poisoned(cast.span);
         }
-        let target_id = self.primitive_type_id(primitive);
+        let target_id = self.types.primitive(primitive);
         let Some(target_numeric) =
             crate::types::infer::NumericType::from_type(self.types, target_id)
         else {
@@ -8502,25 +8502,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             TypeKind::Integer(kind) => Some(MirNumericType::Integer(*kind)),
             TypeKind::Float(kind) => Some(MirNumericType::Float(*kind)),
             _ => None,
-        }
-    }
-
-    fn primitive_type_id(&mut self, primitive: PrimitiveType) -> crate::ids::TypeId {
-        match primitive {
-            PrimitiveType::Bool => self.types.bool(),
-            PrimitiveType::Void => self.types.void(),
-            PrimitiveType::Never => self.types.never(),
-            PrimitiveType::I8 => self.types.i8(),
-            PrimitiveType::I16 => self.types.i16(),
-            PrimitiveType::I32 => self.types.i32(),
-            PrimitiveType::I64 => self.types.i64(),
-            PrimitiveType::U8 => self.types.u8(),
-            PrimitiveType::U16 => self.types.u16(),
-            PrimitiveType::U32 => self.types.u32(),
-            PrimitiveType::U64 => self.types.u64(),
-            PrimitiveType::Usize => self.types.usize(),
-            PrimitiveType::F32 => self.types.f32(),
-            PrimitiveType::F64 => self.types.f64(),
         }
     }
 

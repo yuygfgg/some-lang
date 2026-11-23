@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::analysis::context::ExitLabel;
-use crate::analysis::facts::{DependencyTarget, GroupMask, GroupRoleId, MayFact, MustFact};
+use crate::analysis::facts::{DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, MayFact, MustFact};
 use crate::analysis::prepare::PreparedBodyShape;
 use crate::analysis::query::{
     definitely_full, has_access, AccessKind, ExitObligationKind, FactCheck,
@@ -66,8 +66,8 @@ pub struct CallMapping {
     pub callee_local_allocations: BTreeSet<AllocationRoleId>,
     /// Caller target slots reachable through incoming loans.
     pub shared_targets: BTreeSet<SlotId>,
-    /// Constant start offset of a subslice argument for each caller target.
-    pub target_offsets: BTreeMap<SlotId, u64>,
+    /// Nonzero or unknown view offsets by caller target. Omitted targets use zero.
+    pub target_offsets: BTreeMap<SlotId, Option<u64>>,
     /// Absolute ranges of shared slice loans carried into this activation.
     pub shared_slices: BTreeMap<LoanRoleId, (u64, u64)>,
     /// Read-only views whose backing array has holes outside the view.
@@ -124,31 +124,6 @@ impl Default for CallMapping {
             return_group_relations: Vec::new(),
             imported_cover_roles: BTreeMap::new(),
         }
-    }
-}
-
-impl CallMapping {
-    /// Caller/callee group-role pairs for parameter slots that carry groups.
-    ///
-    /// This exposes the fixed group-role vocabulary across the boundary without
-    /// changing the stored coverage facts. Exact source coverage remains
-    /// indexed by the caller's own domain port; a callee that returns groups
-    /// re-establishes coverage only in the caller body that already owns a
-    /// witness for the same source.
-    pub fn group_role_pairs(
-        &self,
-        caller_shape: &ContextShape,
-        callee_shape: &ContextShape,
-    ) -> Vec<(GroupRoleId, GroupRoleId)> {
-        self.parameter_pairs
-            .iter()
-            .filter_map(|(caller, callee)| {
-                Some((
-                    caller_shape.group_role(*caller)?,
-                    callee_shape.group_role(*callee)?,
-                ))
-            })
-            .collect()
     }
 }
 
@@ -1302,7 +1277,7 @@ pub fn enter_call_with_suspended(
     let mut entry_loan_aliases = BTreeMap::new();
     let mut suspended_ancestors = BTreeSet::new();
     let mut shared_targets = BTreeSet::new();
-    let mut target_offsets: BTreeMap<SlotId, u64> = BTreeMap::new();
+    let mut target_offsets: BTreeMap<SlotId, Option<u64>> = BTreeMap::new();
     let mut vacant_targets = BTreeSet::new();
     let mut ordinary_targets = BTreeSet::new();
     let mut shared_slices = BTreeMap::new();
@@ -1503,14 +1478,21 @@ pub fn enter_call_with_suspended(
         argument_slots.push(argument_slot);
         shared_targets.extend(targets.iter().copied());
         if reference_mode == Some(RefMode::Exclusive) {
-            if let Some(offset) =
-                caller_subslice_offset(caller_shape, body, caller_state, argument_slot)
-            {
-                if offset != 0 {
-                    for target in &targets {
-                        target_offsets.insert(*target, offset);
-                    }
-                }
+            let offset = super::shape::common_view_offset(
+                caller_state
+                    .iter()
+                    .filter_map(|(_, base)| base.may())
+                    .map(|may| caller_shape.view_offset(body, argument_slot, may)),
+            );
+            for target in &targets {
+                target_offsets
+                    .entry(*target)
+                    .and_modify(|previous| {
+                        if *previous != offset {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(offset);
             }
         }
         if argument.convention.is_vacant() {
@@ -1891,6 +1873,7 @@ pub fn enter_call_with_suspended(
     }
     callee_entry.normalize();
     let callee_created_loans = callee_loans.clone();
+    target_offsets.retain(|_, offset| *offset != Some(0));
     Ok((
         callee_entry,
         caller_suspended,
@@ -3658,23 +3641,9 @@ pub fn apply_exit_labeled(
     result
 }
 
-/// Shift a constant family-member key by a subslice start offset. Dynamic
-/// keys are relative to the view already and need no translation.
-fn shift_family_key(
-    key: crate::analysis::facts::FamilyMemberKey,
-    offset: u64,
-) -> crate::analysis::facts::FamilyMemberKey {
-    match key {
-        crate::analysis::facts::FamilyMemberKey::Constant(index) => {
-            crate::analysis::facts::FamilyMemberKey::Constant(index.saturating_add(offset))
-        }
-        other => other,
-    }
-}
-
 fn shift_component_family_keys(
     component: &mut Component,
-    offsets: &BTreeMap<SlotId, u64>,
+    offsets: &BTreeMap<SlotId, Option<u64>>,
     caller_shape: &ContextShape,
 ) {
     if offsets.is_empty() {
@@ -3703,8 +3672,8 @@ fn shift_component_family_keys(
         })
         .map(|fact| match fact {
             MayFact::FamilyMemberMoved(slot, key) => {
-                let offset = offsets.get(&slot).copied().unwrap_or(0);
-                MayFact::family_member_moved(slot, shift_family_key(key, offset))
+                let offset = offsets.get(&slot).copied().unwrap_or(Some(0));
+                MayFact::family_member_moved(slot, key.shifted(offset))
             }
             other => other,
         })
@@ -3716,7 +3685,7 @@ fn shift_component_family_keys(
     });
 }
 
-/// The constant start offset of a subslice borrow for one reference argument.
+/// Known shared subslices that exclude every hole in the target.
 fn shared_slice_ranges(
     shape: &ContextShape,
     body: &TypedBody,
@@ -3778,61 +3747,6 @@ fn shared_slice_ranges(
     Some(ranges)
 }
 
-/// The constant start offset of an exclusive subslice argument.
-fn caller_subslice_offset(
-    shape: &ContextShape,
-    body: &TypedBody,
-    state: &AbstractState,
-    holder: SlotId,
-) -> Option<u64> {
-    for (_, base) in state.iter() {
-        let Some(may) = base.may() else {
-            continue;
-        };
-        for fact in may {
-            let MayFact::HeldBy(loan, candidate) = fact else {
-                continue;
-            };
-            if *candidate != holder {
-                continue;
-            }
-            let Some(origin) = shape.loan_origin(*loan) else {
-                continue;
-            };
-            let Some(crate::analysis::shape::LoanOriginSite::Borrow(point)) =
-                shape.loan_origin_site(origin)
-            else {
-                continue;
-            };
-            let Some(operation) = body
-                .block(point.block)
-                .and_then(|block| block.operations.get(point.operation as usize))
-            else {
-                continue;
-            };
-            let crate::mir::OperationKind::Borrow { source, .. } = &operation.kind else {
-                continue;
-            };
-            let Some(place) = body.place(*source) else {
-                continue;
-            };
-            let Some(crate::mir::Projection::Subslice { start, .. }) =
-                place.projections.iter().rev().find(|projection| {
-                    matches!(projection, crate::mir::Projection::Subslice { .. })
-                })
-            else {
-                continue;
-            };
-            return Some(match start {
-                Some(local) => shape.constant_local(*local)?,
-                None => 0,
-            });
-        }
-    }
-    None
-}
-
-/// Whether every reachable partition in an exit state guarantees `fact`.
 /// Replace caller child/element facts with the callee's post-call subtree
 /// state for one exclusive reference target.
 ///
@@ -4016,16 +3930,16 @@ fn transport_exclusive_target_fields(
                         may.insert(MayFact::field_initialization(*slot, alternative));
                     }
                     MayFact::FamilyMemberMoved(_, key) => {
-                        let offset = mapping.target_offsets.get(slot).copied().unwrap_or(0);
-                        let shifted = shift_family_key(key, offset);
+                        let offset = mapping.target_offsets.get(slot).copied().unwrap_or(Some(0));
+                        let shifted = key.shifted(offset);
                         may.insert(MayFact::family_member_moved(*slot, shifted));
                         match shifted {
-                            crate::analysis::facts::FamilyMemberKey::Constant(index) => {
+                            FamilyMemberKey::Constant(index) => {
                                 if let Some(child) = caller_shape.element_child(*slot, index) {
                                     moved_children.insert(child);
                                 }
                             }
-                            crate::analysis::facts::FamilyMemberKey::Dynamic(_) => {
+                            FamilyMemberKey::Dynamic(_) | FamilyMemberKey::Unknown => {
                                 moved_children.extend(
                                     caller_shape.element_slots().iter().filter_map(
                                         |((base, _), child)| (*base == *slot).then_some(*child),
@@ -4144,6 +4058,7 @@ pub(super) fn fields_have_known_presence(
         })
 }
 
+/// Whether every reachable partition in an exit state guarantees `fact`.
 fn exit_guarantees(state: &AbstractState, fact: MustFact) -> bool {
     let mut reachable = false;
     for (_, base) in state.iter() {

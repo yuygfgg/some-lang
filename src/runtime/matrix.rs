@@ -35,13 +35,6 @@ pub struct MatrixValue {
     pub element_ty: TypeId,
 }
 
-impl MatrixValue {
-    /// The number of dense elements.
-    pub fn element_count(&self) -> usize {
-        self.elements.len()
-    }
-}
-
 /// One row-layout representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowLayoutValue {

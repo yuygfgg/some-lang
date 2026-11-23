@@ -464,11 +464,6 @@ impl CleanupSet {
         self
     }
 
-    /// True when this place is an explicit root.
-    pub fn is_root(&self, place: PlaceId) -> bool {
-        self.roots.contains(&place)
-    }
-
     /// True when this place is an explicit survivor.
     pub fn is_survivor(&self, place: PlaceId) -> bool {
         self.survivors.contains(&place)
@@ -525,13 +520,6 @@ impl CleanupSetTable {
         for (id, set) in other.entries {
             self.entries.entry(id).or_insert(set);
         }
-    }
-
-    /// The cleanup set associated with one lexical scope.
-    pub fn for_scope(&self, body: BodyId, scope: ScopeId) -> Option<&CleanupSet> {
-        self.entries
-            .values()
-            .find(|set| set.body == body && set.scope == Some(scope))
     }
 }
 
@@ -818,10 +806,6 @@ pub enum PointRef<'a, Op> {
 }
 
 impl<'a, Op> PointRef<'a, Op> {
-    /// True when the referenced point is the block terminator.
-    pub const fn is_terminator(self) -> bool {
-        matches!(self, PointRef::Terminator(_))
-    }
 
     /// Return the operation when the point is not a terminator.
     pub const fn as_operation(self) -> Option<&'a Op> {
@@ -861,11 +845,6 @@ impl<Ty, Op> Body<Ty, Op> {
         self.blocks.get(id)
     }
 
-    /// Resolve a basic block mutably.
-    pub fn block_mut(&mut self, id: BlockId) -> Option<&mut BasicBlock<Op>> {
-        self.blocks.get_mut(id)
-    }
-
     /// Resolve scope metadata.
     pub fn scope(&self, id: ScopeId) -> Option<&ScopeData> {
         self.scopes.get(id)
@@ -874,11 +853,6 @@ impl<Ty, Op> Body<Ty, Op> {
     /// The entry block, when it exists.
     pub fn entry_block(&self) -> Option<&BasicBlock<Op>> {
         self.block(self.entry)
-    }
-
-    /// The return local declaration, when it exists.
-    pub fn return_local_decl(&self) -> Option<&LocalDecl<Ty>> {
-        self.local(self.return_local)
     }
 
     /// Iterate over locals in allocation order.
@@ -1019,11 +993,6 @@ impl SignatureTable {
         Self {
             signatures: Signatures::new(),
         }
-    }
-
-    /// Create a table from an existing signature arena.
-    pub fn from_arena(signatures: Signatures) -> Self {
-        Self { signatures }
     }
 
     /// Store a signature and return its fresh ID.
