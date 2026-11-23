@@ -9,6 +9,7 @@ pub(crate) fn reserved(name: &str) -> bool {
         .any(|i| match &i.kind {
             ItemKind::Interface(i) => i.function.name == name,
             ItemKind::InterfaceAlias(a) => a.name == name,
+            ItemKind::Marker(m) => m.name == name,
             _ => false,
         })
 }

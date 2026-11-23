@@ -1,7 +1,7 @@
 use super::*;
 use crate::frontend::ast::{
     ConstraintArg, ConstraintKind, ConstraintTerm, ImplDef, InterfaceAlias, InterfaceDef,
-    ReceiverSelector,
+    MarkerDef, MarkerImpl, ReceiverSelector,
 };
 
 impl Parser {
@@ -154,9 +154,35 @@ impl Parser {
     pub(super) fn parse_interface_item(&mut self) -> Item {
         let start = self.current().span;
         let unsafe_ = self.eat_keyword(Keyword::Unsafe);
+        let owned = self.at_owned_interface();
+        if owned {
+            self.bump();
+        }
         let kind = if self.eat_keyword(Keyword::Impl) {
             let generics = self.parse_generics();
+            let negative = self.eat(&TokenKind::Bang);
             let interface = self.parse_expr_path();
+            if self.eat_keyword(Keyword::For) {
+                let receiver = self.parse_type();
+                self.expect(&TokenKind::Semi, "`;` after the marker implementation");
+                return Item {
+                    kind: ItemKind::MarkerImpl(MarkerImpl {
+                        interface,
+                        receiver,
+                        generics,
+                        negative,
+                        unsafe_,
+                    }),
+                    exported: false,
+                    span: Span::new(self.file, start.start, self.consumed_end()),
+                };
+            }
+            if negative {
+                self.unexpected_at(
+                    interface.span,
+                    "a negative implementation requires a marker and a receiver after `for`",
+                );
+            }
             let arguments = if self.at(&TokenKind::Lt) {
                 self.parse_type_args().0
             } else {
@@ -232,12 +258,36 @@ impl Parser {
                     function,
                     determined_from,
                     unsafe_,
+                    owned,
                 })
             } else {
+                let (name, name_span) = self.expect_ident("an interface alias name");
+                if self.eat(&TokenKind::Semi) {
+                    if owned {
+                        self.unexpected_at(
+                            start,
+                            "marker implementations already belong to the receiver's package",
+                        );
+                    }
+                    return Item {
+                        kind: ItemKind::Marker(MarkerDef {
+                            name,
+                            name_span,
+                            unsafe_,
+                        }),
+                        exported: false,
+                        span: Span::new(self.file, start.start, self.consumed_end()),
+                    };
+                }
                 if unsafe_ {
                     self.unexpected_at(start, "an interface alias cannot be declared unsafe");
                 }
-                let (name, name_span) = self.expect_ident("an interface alias name");
+                if owned {
+                    self.unexpected_at(
+                        start,
+                        "an interface alias cannot restrict implementation ownership",
+                    );
+                }
                 let generics = self.parse_generics();
                 self.expect(&TokenKind::Eq, "`=` after the interface alias name");
                 let terms = self.constraint_expr(false);

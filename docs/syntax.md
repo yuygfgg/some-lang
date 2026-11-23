@@ -27,7 +27,8 @@ interface let match move mut return struct true unsafe vacant while with yield
 
 `private` marks a struct field when it precedes the field name.
 `no_park` marks an external function when it precedes the `model` block.
-Both spellings can serve as identifiers elsewhere.
+`owned` restricts who can implement an interface operation when it precedes
+`interface`. These spellings can serve as identifiers elsewhere.
 
 Primitive type names are also reserved:
 
@@ -415,7 +416,7 @@ directions are rejected.
 ### Interfaces, implementations, and receiver selectors
 
 A bound `T: I` requires the type argument for `T` to satisfy interface
-`I`. The constraint can name an operation or an alias. For example,
+`I`. The constraint can name an operation, a marker, or an alias. For example,
 with `import /fmt as fmt;`, `T: fmt::Format` requires an implementation
 of `fmt::format` for `T`. Write `impl fmt::format` to supply the operation.
 The bound leaves the type of each value intact. A parameter declared
@@ -436,6 +437,24 @@ name. It must match the operation's parameter and result types after
 substitution. Omitting its result annotation uses the substituted result
 type. Every use requires a unique applicable implementation in the program.
 
+A marker declaration has the form `interface Name;` or `unsafe interface Name;`.
+A marker contributes a compile-time requirement and has no callable member.
+Write `impl Name for T;` to implement a safe marker on a nominal type in its
+defining package. A positive implementation of an unsafe marker requires
+`unsafe impl`. Write `impl !Name for T;` to exclude the marker. For a generic
+receiver, introduce each receiver parameter exactly once with `impl<...>`.
+The declaration covers all instantiations of the receiver.
+
+The fixed prelude declares `Copy`, `Send`, and `Sync`. The compiler also
+derives these markers structurally. An explicit negative implementation
+disables structural derivation for its receiver. An explicit positive
+`Copy` implementation requires a copyable representation. Use a positive
+unsafe implementation of `Send` or `Sync` to certify an external contract.
+
+An `owned interface` operation accepts implementations from its defining
+package and the package that defines the receiver. The standard library defines
+`clone` as an owned operation and `Clone` as its constraint alias.
+
 An arrow in an interface parameter list declares a functional dependency.
 In `<F, Input -> Output>` the same pair of `F` and `Input` always determines
 the same `Output`. A positive bound can bind a determined type with
@@ -445,9 +464,10 @@ caller-visible generic parameter list.
 
 `interface Name<A> = ...;` assigns a name to an expression of interface
 constraints. Use `A + B` to require both, `A - B` to remove the requirements
-of `B` from `A`, and `A + !B` to require `A` and exclude `B`. Absence
-requires an unambiguous answer for each excluded operation. An
-`unsafe interface` requires each implementation to write `unsafe impl`.
+of `B` from `A`, and `A + !B` to require `A` and exclude `B`. The
+compiler must prove absence for each excluded operation or marker. An unknown
+property or ambiguous implementation cannot establish absence. A positive
+implementation of an `unsafe interface` must use `unsafe impl`.
 Using the operation or a bound in safe code needs no `unsafe` block.
 
 `= .name` attaches a selector to the first parameter of a generator, an ordinary function
@@ -470,7 +490,11 @@ choice of implementation. Supply all non-receiver interface arguments. Each
 operation in the view requires a first parameter of type `&T` or `&mut T`,
 where `T` is the erased receiver type. The erased type may appear only in
 that parameter. A view containing an exclusive receiver operation requires
-`&mut dyn`. Converting a concrete borrow preserves its loan. The
+`&mut dyn`. Converting a concrete borrow preserves its loan. A view can
+include markers. For example, `interface Worker = get + Sync;` permits
+transfer of an `&dyn Worker` across tasks. A conversion between views can
+discard marker guarantees. Each guarantee in the destination must already
+hold in the source view. The
 [guide](language-guide.md#12-interfaces-and-receiver-calls) has runnable examples.
 
 ### C bindings

@@ -95,7 +95,7 @@ fn valid_source_checks_successfully() {
 
     assert_eq!(outcome.code, EXIT_SUCCESS);
     assert!(outcome.diagnostics.is_empty());
-    assert_eq!(sources.file_count(), 1, "the source is still loaded");
+    assert!(sources.iter_files().any(|(_, file)| file.name() == path));
 }
 
 #[test]

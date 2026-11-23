@@ -722,9 +722,13 @@ impl PreparedBodyShape {
 
         // Generic slots have no concrete inline fields before substitution.
         // Keep the root IDs and allocate the missing layout once per instance.
+        let mut layout_types = self
+            .local_types
+            .iter()
+            .map(|(&slot, &ty)| (slot, types.substitute(ty, &substitution)))
+            .collect::<BTreeMap<_, _>>();
         if !type_args.is_empty() {
             let mut roles = fields.begin_body();
-            let mut layout_types = BTreeMap::new();
             let mut index = FieldLayoutIndex::default();
             let mut next_group = self
                 .shape
@@ -774,6 +778,7 @@ impl PreparedBodyShape {
             builder = builder.env_capacity(env_capacity);
         }
         let mut shape = builder.build();
+        super::thread::prepare(&mut shape, layout_types.into_iter(), definitions, types);
         shape
             .array_payload_borrows
             .clone_from(&self.shape.array_payload_borrows);
@@ -4044,6 +4049,12 @@ pub fn prepare_body_shape_with_constants(
         .parameter_clears_children(parameter_clears_children)
         .cleanup_sets(cleanups);
     let mut shape = builder.build();
+    super::thread::prepare(
+        &mut shape,
+        local_types.iter().map(|(&slot, &ty)| (slot, ty)),
+        definitions,
+        types,
+    );
     shape.selected_row_loans = selected_row_loans;
     shape.array_payload_borrows = shape
         .borrows()

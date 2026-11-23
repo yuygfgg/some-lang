@@ -201,7 +201,7 @@ fn drops_remove_stale_loan_and_dependency_facts() {
     assert!(
         !may.iter().any(|fact| match fact {
             MayFact::LiveLoan(candidate)
-            | MayFact::HeldBy(candidate, _)
+            | MayFact::HeldBy(candidate, _, _)
             | MayFact::Targets(candidate, _)
             | MayFact::NeedsAddress(candidate, _)
             | MayFact::NeedsLifetime(candidate, _)

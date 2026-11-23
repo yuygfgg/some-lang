@@ -865,6 +865,12 @@ fn collect_item(item: &Item, tags: &mut Tags) {
         ItemKind::Interface(_) => tags.add("item.interface"),
         ItemKind::InterfaceAlias(_) => tags.add("item.interface_alias"),
         ItemKind::Impl(_) => tags.add("item.impl"),
+        ItemKind::Marker(_) => tags.add("item.marker"),
+        ItemKind::MarkerImpl(item) => {
+            tags.add("item.marker_impl");
+            collect_generics(&item.generics, tags);
+            collect_type(&item.receiver, tags);
+        }
         ItemKind::Struct(item) => {
             tags.add("item.struct");
             collect_generics(&item.generics, tags);

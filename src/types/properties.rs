@@ -4,9 +4,8 @@
 //! panicking. These are declaration-shape properties only; no inference,
 //! lowering, or transfer rules live here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::rc::Rc;
 
 use crate::ids::{BodyId, CallableSignatureId, FieldId, SymbolId, TypeDefId, TypeId, VariantId};
 use crate::types::definitions::{BuiltinType, Definitions, TypeDef, TypeDefKind};
@@ -522,172 +521,14 @@ pub fn iterator_source_item(
     }
 }
 
-/// Whether a type shape may be copied implicitly.
-///
-/// Shared references and function items are copyable. A closure follows the
-/// copy rules of its environment fields. Owned allocations, exclusive
-/// references, generator frames, internal handles, and unconstrained generic
-/// parameters are not. Nominal structs and enums are
-/// checked recursively under their generic arguments. Re-entering a nominal
-/// definition on the same inline cycle is conservatively non-copyable.
+/// A function value can be read provisionally. Capability analysis checks its actual captures.
 pub fn is_copyable_shape(definitions: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
-    has_inline_property(definitions, types, ty, InlineProperty::Copyable)
+    super::markers::can_read_copy(definitions, types, ty)
 }
 
-/// Conservative cleanup requirement for a value of this shape.
+/// Generic values need cleanup unless their complete representation is known to be trivial.
 pub fn type_requires_cleanup(definitions: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
-    !has_inline_property(definitions, types, ty, InlineProperty::TrivialCleanup)
-}
-
-#[derive(Clone, Copy)]
-enum InlineProperty {
-    Copyable,
-    TrivialCleanup,
-}
-
-/// Both properties hold for an aggregate if they hold for every stored component.
-/// A generic declaration therefore needs only the property of each argument.
-fn has_inline_property(
-    definitions: &Definitions,
-    types: &TypeInterner,
-    ty: TypeId,
-    property: InlineProperty,
-) -> bool {
-    type Environment = Rc<BTreeMap<crate::ids::GenericParamId, bool>>;
-    type Instance = (TypeDefId, Vec<bool>);
-    enum Task<'a> {
-        Visit(TypeId, Environment),
-        Finish {
-            start: usize,
-            instance: Option<Instance>,
-        },
-        Instantiate(&'a TypeDef),
-    }
-
-    let empty = Environment::default();
-    let mut pending = vec![Task::Visit(ty, empty.clone())];
-    let mut values = Vec::new();
-    let mut active = BTreeSet::new();
-    let mut cache = BTreeMap::new();
-    while let Some(task) = pending.pop() {
-        match task {
-            Task::Visit(ty, env) => match types.get(ty) {
-                Some(
-                    TypeKind::Bool
-                    | TypeKind::Void
-                    | TypeKind::Never
-                    | TypeKind::Integer(_)
-                    | TypeKind::Float(_)
-                    | TypeKind::InlineArray { length: 0, .. },
-                ) => values.push(true),
-                // Copying a function value additionally checks the actual
-                // environment in capability analysis. Cleanup must visit it.
-                Some(TypeKind::Function(_)) => {
-                    values.push(matches!(property, InlineProperty::Copyable))
-                }
-                Some(TypeKind::Reference { mode, .. }) => values.push(*mode == RefMode::Shared),
-                Some(TypeKind::Closure { body, .. }) => values.push(
-                    matches!(property, InlineProperty::Copyable)
-                        && definitions.closure_copyable(*body).unwrap_or(false),
-                ),
-                Some(TypeKind::Parameter(parameter)) => {
-                    values.push(env.get(parameter).copied().unwrap_or(false))
-                }
-                Some(TypeKind::InlineArray { element, .. }) => {
-                    pending.push(Task::Visit(*element, env))
-                }
-                Some(TypeKind::Tuple(items)) => {
-                    pending.push(Task::Finish {
-                        start: values.len(),
-                        instance: None,
-                    });
-                    pending.extend(
-                        items
-                            .iter()
-                            .rev()
-                            .map(|item| Task::Visit(*item, env.clone())),
-                    );
-                }
-                Some(TypeKind::Nominal {
-                    definition,
-                    arguments,
-                }) => {
-                    let Some(def) = definitions
-                        .type_def(*definition)
-                        .filter(|def| def.generics.len() == arguments.len())
-                    else {
-                        values.push(false);
-                        continue;
-                    };
-                    if definitions.destructor(*definition).is_some() {
-                        values.push(false);
-                    } else if let Some(builtin) = def.builtin() {
-                        if let (BuiltinType::Range, [element]) = (builtin, arguments.as_slice()) {
-                            pending.push(Task::Visit(*element, env));
-                        } else {
-                            values.push(false);
-                        }
-                    } else {
-                        pending.push(Task::Instantiate(def));
-                        pending.extend(
-                            arguments
-                                .iter()
-                                .rev()
-                                .map(|arg| Task::Visit(*arg, env.clone())),
-                        );
-                    }
-                }
-                _ => values.push(false),
-            },
-            Task::Finish { start, instance } => {
-                let all = values.drain(start..).all(|value| value);
-                if let Some(instance) = instance {
-                    active.remove(&instance);
-                    cache.insert(instance, all);
-                }
-                values.push(all);
-            }
-            Task::Instantiate(def) => {
-                let args = values.split_off(values.len() - def.generics.len());
-                let instance = (def.id, args);
-                if let Some(value) = cache.get(&instance) {
-                    values.push(*value);
-                    continue;
-                }
-                if !active.insert(instance.clone()) {
-                    values.push(false);
-                    continue;
-                }
-                let env = if instance.1.is_empty() {
-                    empty.clone()
-                } else {
-                    Rc::new(
-                        def.generics
-                            .iter()
-                            .zip(&instance.1)
-                            .map(|(param, value)| (param.id, *value))
-                            .collect(),
-                    )
-                };
-                pending.push(Task::Finish {
-                    start: values.len(),
-                    instance: Some(instance),
-                });
-                for field in def.fields().into_iter().flatten() {
-                    pending.push(Task::Visit(field.ty, env.clone()));
-                }
-                for variant in def.variants().into_iter().flatten() {
-                    pending.extend(
-                        variant
-                            .payload
-                            .iter()
-                            .map(|ty| Task::Visit(*ty, env.clone())),
-                    );
-                }
-            }
-        }
-    }
-    values.pop().expect("evaluated root type")
+    !super::markers::trivial_cleanup(definitions, types, ty)
 }
 
 /// True when the type itself is a slice, which cannot be a standalone local.

@@ -16,6 +16,7 @@ use crate::ids::{
 };
 use crate::source::SourceMap;
 use crate::types::interner::TypeInterner;
+use crate::types::markers::{Marker, ShapeRules};
 use crate::types::prelude::{IntrinsicDef, Prelude, PreludeTypeIds};
 use crate::types::properties::{self, PropertyError};
 use crate::types::{ParameterContract, RefMode};
@@ -408,6 +409,9 @@ pub struct Definitions {
     values: BTreeMap<SymbolId, ValueDef>,
     type_names: BTreeMap<SymbolId, TypeDefId>,
     destructors: BTreeMap<TypeDefId, DefId>,
+    marker_overrides: BTreeMap<(TypeDefId, Marker), bool>,
+    marker_bounds: BTreeMap<(GenericParamId, Marker), bool>,
+    pub(super) shape_rules: std::cell::OnceCell<ShapeRules>,
     variant_indices: BTreeMap<TypeDefId, BTreeMap<SymbolId, usize>>,
     signatures: DeclaredSignatures,
     symbols: SymbolTable,
@@ -440,6 +444,9 @@ impl Definitions {
             values: BTreeMap::new(),
             type_names: BTreeMap::new(),
             destructors: BTreeMap::new(),
+            marker_overrides: BTreeMap::new(),
+            marker_bounds: BTreeMap::new(),
+            shape_rules: Default::default(),
             variant_indices: BTreeMap::new(),
             signatures: DeclaredSignatures::default(),
             symbols: SymbolTable::new(),
@@ -601,7 +608,16 @@ impl Definitions {
         self.types.get(id.index())
     }
 
+    pub fn marker_override(&self, id: TypeDefId, marker: Marker) -> Option<bool> {
+        self.marker_overrides.get(&(id, marker)).copied()
+    }
+
+    pub fn marker_bound(&self, id: GenericParamId, marker: Marker) -> Option<bool> {
+        self.marker_bounds.get(&(id, marker)).copied()
+    }
+
     pub fn type_def_mut(&mut self, id: TypeDefId) -> Option<&mut TypeDef> {
+        self.shape_rules.take();
         self.variant_indices.remove(&id);
         self.types.get_mut(id.index())
     }
@@ -996,7 +1012,9 @@ impl Definitions {
                         span: definition.span,
                     });
                 }
-                ast::ItemKind::Interface(_)
+                ast::ItemKind::Marker(_)
+                | ast::ItemKind::MarkerImpl(_)
+                | ast::ItemKind::Interface(_)
                 | ast::ItemKind::InterfaceAlias(_)
                 | ast::ItemKind::Impl(_)
                 | ast::ItemKind::Invalid => {}
@@ -1217,6 +1235,58 @@ impl Definitions {
                 span: Some(header.span),
             });
         }
+        self.collect_marker_impls(file, types, diagnostics);
+    }
+
+    // The frontend validates ownership and canonical, unconditional nominal impl heads.
+    // Only the markers installed by the fixed prelude have representation semantics.
+    fn collect_marker_impls(
+        &mut self,
+        file: &ast::File,
+        types: &mut TypeInterner,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let mut copy_assertions = Vec::new();
+        for item in &file.items {
+            let ast::ItemKind::MarkerImpl(decl) = &item.kind else {
+                continue;
+            };
+            let [segment] = &decl.interface.segments[..] else {
+                continue;
+            };
+            let Some(marker) = Marker::from_name(&segment.name) else {
+                continue;
+            };
+            let ast::TypeKind::Path(path) = &decl.receiver.kind else {
+                continue;
+            };
+            let [head] = &path.segments[..] else { continue };
+            let Some(id) = self.type_def_id(&head.name) else {
+                continue;
+            };
+            self.marker_overrides.insert((id, marker), !decl.negative);
+            if marker == Marker::Copy && !decl.negative {
+                copy_assertions.push((id, item.span));
+            }
+        }
+        self.shape_rules.take();
+        for (definition, span) in copy_assertions {
+            let arguments = self
+                .type_def(definition)
+                .unwrap()
+                .generics
+                .iter()
+                .map(|p| types.parameter(p.id))
+                .collect();
+            let ty = types.nominal(definition, arguments);
+            if super::markers::marker_property(self, types, ty, Marker::Copy) != Some(true) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::Type(TypeCode::Mismatch),
+                    "Copy requires every stored field to support Copy and forbids a destructor",
+                    span,
+                ));
+            }
+        }
     }
 
     fn register_destructor(
@@ -1328,9 +1398,8 @@ impl Definitions {
             }
             Err(errors) => {
                 diagnostics.extend(errors);
-                // A `void` placeholder keeps later declarations resolvable
-                // without turning one bad annotation into a cascade.
-                types.void()
+                // An unresolved field supplies no structural marker evidence.
+                types.internal(crate::types::InternalType::Opaque)
             }
         }
     }
@@ -1363,6 +1432,18 @@ impl Definitions {
             let Some(id) = self.alloc_generic_id(diagnostics) else {
                 continue;
             };
+            for bound in &generic.bounds {
+                let [segment] = &bound.path.segments[..] else {
+                    continue;
+                };
+                let Some(marker) = Marker::from_name(&segment.name) else {
+                    continue;
+                };
+                if bound.kind != ast::ConstraintKind::Remove {
+                    self.marker_bounds
+                        .insert((id, marker), bound.kind == ast::ConstraintKind::Require);
+                }
+            }
             result.push(GenericParam {
                 id,
                 name,

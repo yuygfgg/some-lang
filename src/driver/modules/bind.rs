@@ -7,18 +7,25 @@ use crate::frontend::ast::*;
 use crate::ids::{FileId, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
+pub(super) struct Uses {
+    pub(super) interfaces: bool,
+    pub(super) output: bool,
+    pub(super) defaults: bool,
+}
+
 pub(super) fn bind(
     items: &mut [Item],
     visible: &Names,
     exports: &BTreeMap<FileId, Names>,
     prefixes: &BTreeMap<FileId, String>,
+    defaults: Option<&Names>,
     test_output: bool,
-    uses_interfaces: &mut bool,
-) -> Result<bool, Vec<Diagnostic>> {
+) -> Result<Uses, Vec<Diagnostic>> {
     let mut binder = Binder {
         test_output,
-        uses_interfaces,
-        needs_output: false,
+        uses: Uses::default(),
+        defaults,
         visible,
         exports,
         prefixes,
@@ -30,16 +37,16 @@ pub(super) fn bind(
         binder.item(item);
     }
     if binder.diagnostics.is_empty() {
-        Ok(binder.needs_output)
+        Ok(binder.uses)
     } else {
         Err(binder.diagnostics)
     }
 }
 
 struct Binder<'a> {
-    uses_interfaces: &'a mut bool,
+    defaults: Option<&'a Names>,
+    uses: Uses,
     test_output: bool,
-    needs_output: bool,
     visible: &'a Names,
     exports: &'a BTreeMap<FileId, Names>,
     prefixes: &'a BTreeMap<FileId, String>,
@@ -110,7 +117,7 @@ impl<'a> Binder<'a> {
         for (index, segment) in segments.iter().enumerate() {
             let (name, span) = segment.name();
             if name == "Frame" || crate::frontend::interfaces::frames::reserved(name) {
-                *self.uses_interfaces = true;
+                self.uses.interfaces = true;
             }
             let remaining = segments.len() - index;
             if remaining > 1 {
@@ -153,6 +160,13 @@ impl<'a> Binder<'a> {
                 let file = unique(name, span, candidates)?;
                 return Ok(Some((index, super::qualified(&self.prefixes[&file], name))));
             }
+            if index == 0 && remaining == 1 {
+                if let Some(candidates) = self.defaults.and_then(|d| d.get(namespace, name)) {
+                    let file = unique(name, span, candidates)?;
+                    self.uses.defaults = true;
+                    return Ok(Some((index, super::qualified(&self.prefixes[&file], name))));
+                }
+            }
             if index != 0 {
                 return Err(name_error(span, format!("module does not export `{name}`")));
             }
@@ -164,7 +178,7 @@ impl<'a> Binder<'a> {
                 let target = if self.test_output && name == "print" {
                     "test_emit".into()
                 } else {
-                    self.needs_output = true;
+                    self.uses.output = true;
                     super::qualified(
                         super::OUTPUT_MODULE,
                         if self.test_output {
@@ -185,9 +199,13 @@ impl<'a> Binder<'a> {
 
     fn item(&mut self, item: &mut Item) {
         self.locals.clear();
-        *self.uses_interfaces |= matches!(
+        self.uses.interfaces |= matches!(
             &item.kind,
-            ItemKind::Interface(_) | ItemKind::Impl(_) | ItemKind::InterfaceAlias(_)
+            ItemKind::Interface(_)
+                | ItemKind::Impl(_)
+                | ItemKind::InterfaceAlias(_)
+                | ItemKind::Marker(_)
+                | ItemKind::MarkerImpl(_)
         ) || matches!(&item.kind, ItemKind::Fn(f) if f.selector.is_some())
             || matches!(&item.kind, ItemKind::Gen(g) if g.selector.is_some());
         let generics = match &mut item.kind {
@@ -197,6 +215,8 @@ impl<'a> Binder<'a> {
             ItemKind::Enum(e) => &mut e.generics,
             ItemKind::Interface(i) => &mut i.function.generics,
             ItemKind::Impl(i) => &mut i.function.generics,
+            ItemKind::MarkerImpl(i) => &mut i.generics,
+            ItemKind::Marker(_) => return,
             ItemKind::InterfaceAlias(a) => &mut a.generics,
             ItemKind::Invalid => return,
         };
@@ -241,6 +261,11 @@ impl<'a> Binder<'a> {
                 self.callable(&mut f.params, &mut f.result, &mut f.body);
             }
             ItemKind::InterfaceAlias(def) => self.bounds(&mut def.terms),
+            ItemKind::Marker(_) => {}
+            ItemKind::MarkerImpl(def) => {
+                self.path(&mut def.interface.segments, Namespace::Interface);
+                self.ty(&mut def.receiver);
+            }
             ItemKind::Impl(def) => {
                 self.path(&mut def.interface.segments, Namespace::Interface);
                 for arg in &mut def.arguments {
@@ -254,7 +279,7 @@ impl<'a> Binder<'a> {
     }
 
     fn bounds(&mut self, terms: &mut [ConstraintTerm]) {
-        *self.uses_interfaces |= !terms.is_empty();
+        self.uses.interfaces |= !terms.is_empty();
         for term in terms {
             self.path(&mut term.path.segments, Namespace::Interface);
             for arg in &mut term.args {
@@ -278,7 +303,7 @@ impl<'a> Binder<'a> {
     fn ty(&mut self, ty: &mut Type) {
         match &mut ty.kind {
             TypeKind::Path(_) | TypeKind::Dyn(_) => {
-                *self.uses_interfaces |= matches!(&ty.kind, TypeKind::Dyn(_));
+                self.uses.interfaces |= matches!(&ty.kind, TypeKind::Dyn(_));
                 let (space, path) = match &mut ty.kind {
                     TypeKind::Path(path) => (Namespace::Type, path),
                     TypeKind::Dyn(path) => (Namespace::Interface, path),
@@ -479,7 +504,7 @@ impl<'a> Binder<'a> {
                 if let FieldName::Named { name, span } = &expr.field {
                     match self.visible_selectors(name, *span, &expr.qualifier) {
                         Ok(candidates) => {
-                            *self.uses_interfaces |=
+                            self.uses.interfaces |=
                                 !candidates.is_empty() || !expr.qualifier.is_empty();
                             expr.candidates = Some(candidates);
                         }
@@ -511,7 +536,7 @@ impl<'a> Binder<'a> {
     }
 
     fn visible_selectors(
-        &self,
+        &mut self,
         name: &str,
         span: Span,
         qualifier: &[PathExprSegment],
@@ -529,6 +554,10 @@ impl<'a> Binder<'a> {
         if let Some(functions) = names.selectors.get(name) {
             Ok(functions.iter().cloned().collect())
         } else if qualifier.is_empty() {
+            if let Some(functions) = self.defaults.and_then(|d| d.selectors.get(name)) {
+                self.uses.defaults = true;
+                return Ok(functions.iter().cloned().collect());
+            }
             Ok(Vec::new())
         } else {
             Err(name_error(

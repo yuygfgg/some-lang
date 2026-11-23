@@ -13,7 +13,7 @@ use crate::source::{display_name, SourceMap};
 use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
 use crate::types::prelude::Prelude;
 
-use crate::package::sdk;
+use crate::package::{sdk, ModuleOwners};
 const TASK_ABI: &str = include_str!("../../std/runtime/task_abi.lang");
 
 fn load_module(
@@ -107,6 +107,16 @@ struct Module {
     targets: Vec<FileId>,
 }
 
+impl Module {
+    fn new(file: ast::File, path: PathBuf) -> Self {
+        Self {
+            file,
+            path,
+            targets: Vec::new(),
+        }
+    }
+}
+
 fn parse(sources: &SourceMap, file: FileId) -> Result<ast::File, CompileFailure> {
     let parsed = parse_source(file, sources.text(file).expect("loaded source"));
     if parsed.has_errors() {
@@ -131,7 +141,7 @@ pub(super) fn load(
     std_root: Option<&Path>,
     prelude: &Prelude,
     packages: &mut crate::package::Packages,
-) -> Result<(ast::File, bool), CompileFailure> {
+) -> Result<(ast::File, bool, ModuleOwners), CompileFailure> {
     let file = parse(sources, entry)?;
     let mut uses_interfaces = false;
     let single_entry = file.imports.is_empty();
@@ -139,27 +149,46 @@ pub(super) fn load(
 
     let span = file.span;
     // An in-memory entry can import real modules next to its supplied filename.
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let path = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned());
     let entry_dir = parent(&path).to_owned();
+    let mut owners = ModuleOwners::default();
     let output_name = if test_output {
         "prelude/test_output.lang"
     } else {
         "prelude/output.lang"
     };
-    let output_path = std_root
-        .and_then(|root| root.join(output_name).canonicalize().ok())
-        .unwrap_or_else(|| Path::new(sdk::ROOT).join(output_name));
-    let bundled_sdk = std_root
-        .and_then(|root| root.canonicalize().ok())
+    let prelude_path = |member: &str| {
+        std_root
+            .and_then(|root| root.join(member).canonicalize().ok())
+            .unwrap_or_else(|| Path::new(sdk::ROOT).join(member))
+    };
+    let output_path = prelude_path(output_name);
+    let default_path = prelude_path("prelude/clone.lang");
+    let sdk_directory = std_root.and_then(|root| root.canonicalize().ok());
+    let bundled_sdk = sdk_directory.as_deref() != Some(Path::new(sdk::ROOT));
+    let std_root = sdk_directory
         .as_deref()
-        != Some(Path::new(sdk::ROOT));
-    let std_root = std_root.unwrap_or(Path::new(sdk::ROOT));
+        .or(std_root)
+        .unwrap_or(Path::new(sdk::ROOT));
     let mut ids = BTreeMap::from([(path.clone(), entry)]);
-    let mut stack = vec![Module {
-        file,
-        path,
-        targets: Vec::new(),
-    }];
+    let mut stack = vec![Module::new(file, path)];
+    // Bind the default library as ordinary source. Its exported names have lower
+    // priority than explicit imports. A program that never uses its declarations
+    // keeps the normal non-interface compilation path.
+    let default_id = if let Some(&id) = ids.get(&default_path) {
+        id
+    } else {
+        let id = load_module(sources, &default_path, bundled_sdk)
+            .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?;
+        stack.push(Module::new(parse(sources, id)?, default_path.clone()));
+        ids.insert(default_path.clone(), id);
+        id
+    };
+    let mut default_items = Vec::new();
+    let mut needs_defaults = default_id == entry;
     let mut needs_output = false;
     let mut exports = BTreeMap::new();
     let mut prefixes = BTreeMap::new();
@@ -170,7 +199,17 @@ pub(super) fn load(
         .map(|ty| ty.name)
         .chain(prelude.intrinsics.iter().map(|value| value.name))
         .chain(OUTPUT_NAMES)
-        .chain(["Iterator", "next"])
+        .chain(
+            crate::types::prelude::source_declarations()
+                .items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    ast::ItemKind::Marker(m) => Some(m.name.as_str()),
+                    ast::ItemKind::Interface(i) => Some(i.function.name.as_str()),
+                    ast::ItemKind::InterfaceAlias(a) => Some(a.name.as_str()),
+                    _ => None,
+                }),
+        )
         .collect();
 
     // A finished module already has its export table. Every other known
@@ -203,6 +242,7 @@ pub(super) fn load(
                 )
             })?;
             if let Some(&target) = ids.get(&path) {
+                needs_defaults |= target == default_id;
                 if !exports.contains_key(&target) {
                     let mut error = name_error(
                         import.span,
@@ -238,17 +278,14 @@ pub(super) fn load(
             })?;
             ids.insert(path.clone(), target);
             module.targets.push(target);
-            stack.push(Module {
-                file,
-                path,
-                targets: Vec::new(),
-            });
+            stack.push(Module::new(file, path));
             continue;
         }
 
         let module = stack.pop().expect("module on stack");
         packages.visit(&module.path);
         let file_id = module.file.span.file;
+        owners.record(file_id, &module.path, packages, &entry_dir, std_root);
         let is_output = module.path == output_path;
         // A copied SDK can use the compiler's private ABI. A custom module
         // at the same path retains ordinary C linkage for its declarations.
@@ -259,7 +296,9 @@ pub(super) fn load(
         let relative = module.path.strip_prefix(&entry_dir).unwrap_or(&module.path);
         prefixes.insert(
             file_id,
-            if is_output {
+            if file_id == default_id {
+                "<default-prelude>".into()
+            } else if is_output {
                 OUTPUT_MODULE.into()
             } else if single_entry && file_id == entry {
                 String::new()
@@ -326,6 +365,7 @@ pub(super) fn load(
                     }
                     (Namespace::Value, &mut f.name, f.name_span)
                 }
+                ast::ItemKind::Marker(def) => (Namespace::Interface, &mut def.name, def.name_span),
                 ast::ItemKind::InterfaceAlias(def) => {
                     (Namespace::Interface, &mut def.name, def.name_span)
                 }
@@ -338,9 +378,10 @@ pub(super) fn load(
                 ast::ItemKind::Gen(def) => (Namespace::Value, &mut def.name, def.name_span),
                 ast::ItemKind::Struct(def) => (Namespace::Type, &mut def.name, def.name_span),
                 ast::ItemKind::Enum(def) => (Namespace::Type, &mut def.name, def.name_span),
-                ast::ItemKind::Impl(_) | ast::ItemKind::Destructor(_) | ast::ItemKind::Invalid => {
-                    continue
-                }
+                ast::ItemKind::Impl(_)
+                | ast::ItemKind::MarkerImpl(_)
+                | ast::ItemKind::Destructor(_)
+                | ast::ItemKind::Invalid => continue,
             };
             if !is_output && space == Namespace::Value && OUTPUT_NAMES.contains(&name.as_str()) {
                 return Err(CompileFailure::new(
@@ -366,27 +407,34 @@ pub(super) fn load(
             }
             *name = qualified(&prefixes[&file_id], name);
         }
-        needs_output |= bind::bind(
+        let uses = bind::bind(
             &mut declarations,
             &visible,
             &exports,
             &prefixes,
+            exports.get(&default_id),
             test_output,
-            &mut uses_interfaces,
         )
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
-        items.extend(declarations);
+        needs_output |= uses.output;
+        needs_defaults |= uses.defaults;
+        if file_id == default_id {
+            default_items = declarations;
+        } else {
+            uses_interfaces |= uses.interfaces;
+            items.extend(declarations);
+        }
         exports.insert(file_id, public);
         if stack.is_empty() && needs_output && !ids.contains_key(&output_path) {
             let id = load_module(sources, &output_path, bundled_sdk)
                 .map_err(|err| CompileFailure::new(CompileStage::Source, vec![err]))?;
             ids.insert(output_path.clone(), id);
-            stack.push(Module {
-                file: parse(sources, id)?,
-                path: output_path.clone(),
-                targets: Vec::new(),
-            });
+            stack.push(Module::new(parse(sources, id)?, output_path.clone()));
         }
+    }
+    if needs_defaults {
+        uses_interfaces = true;
+        items.extend(default_items);
     }
     Ok((
         ast::File {
@@ -395,5 +443,6 @@ pub(super) fn load(
             span,
         },
         uses_interfaces,
+        owners,
     ))
 }

@@ -24,6 +24,9 @@ impl Annotations {
                 args.extend(&i.arguments);
                 &i.function.generics
             }
+            // The registry checks a marker head against its nominal declaration.
+            // The head also covers receiver instances with hidden layout arguments.
+            ItemKind::Marker(_) | ItemKind::MarkerImpl(_) => return Ok(()),
             ItemKind::InterfaceAlias(a) => {
                 term_types(&a.terms, &mut args);
                 &a.generics

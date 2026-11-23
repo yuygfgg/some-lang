@@ -29,6 +29,7 @@ pub mod shape;
 pub mod solver;
 pub mod specialization;
 pub mod state;
+mod thread;
 pub mod transfer;
 
 pub use boundary::{

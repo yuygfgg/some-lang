@@ -43,6 +43,8 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
             ast::ItemKind::Struct(_)
             | ast::ItemKind::Enum(_)
             | ast::ItemKind::Interface(_)
+            | ast::ItemKind::Marker(_)
+            | ast::ItemKind::MarkerImpl(_)
             | ast::ItemKind::InterfaceAlias(_)
             | ast::ItemKind::Impl(_)
             | ast::ItemKind::Invalid => {}

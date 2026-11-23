@@ -290,3 +290,69 @@ fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     success(cli(&dir, &["build"]));
     assert_eq!(run(), b"21");
 }
+
+#[test]
+fn owned_operations_allow_receiver_package_impls_and_reject_downstream_impls() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "some.toml", PROJECT);
+    write(root, "packages/bridge/some.toml", LIBRARY);
+    write(
+        root,
+        "packages/bridge/model.lang",
+        r#"
+        export struct Cursor { position: i64; }
+        impl !Copy for Cursor;
+    "#,
+    );
+    write(
+        root,
+        "packages/bridge/api.lang",
+        r#"
+        export import ./model;
+        impl clone(value: &Cursor) -> Cursor { Cursor { position: (*value).position } }
+    "#,
+    );
+    write(
+        root,
+        "src/app.lang",
+        r#"
+        import bridge;
+        fn main() -> void {
+            let cursor = Cursor { position: 17 };
+            let second = cursor.clone();
+            print_i64(second.position);
+        }
+    "#,
+    );
+    assert_eq!(success(cli(root, &["run", "--test-output"])), b"17");
+
+    write(root, "packages/bridge/api.lang", "export import ./model;");
+    write(
+        root,
+        "src/app.lang",
+        r#"
+        import bridge as b;
+        impl clone(value: &b::Cursor) -> b::Cursor { b::Cursor { position: (*value).position } }
+        fn main() -> void {}
+    "#,
+    );
+    let output = cli(root, &["check"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("package"),
+        "{output:?}"
+    );
+
+    write(
+        root,
+        "src/app.lang",
+        "import bridge as b; unsafe impl Send for b::Cursor; fn main() -> void {}",
+    );
+    let output = cli(root, &["check"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("receiver's package"),
+        "{output:?}"
+    );
+}

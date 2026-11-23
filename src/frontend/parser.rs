@@ -171,7 +171,7 @@ impl Parser {
                 imports.push(self.parse_import(exported));
             } else {
                 let mut item = self.parse_item();
-                if exported && matches!(item.kind, ItemKind::Impl(_)) {
+                if exported && matches!(item.kind, ItemKind::Impl(_) | ItemKind::MarkerImpl(_)) {
                     self.unexpected_at(
                         item.span,
                         "an impl participates in the whole program and cannot be exported",
@@ -328,6 +328,11 @@ impl Parser {
         }
     }
 
+    fn at_owned_interface(&self) -> bool {
+        matches!(&self.current().kind, TokenKind::Ident(name) if name == "owned")
+            && self.peek(1).kind == TokenKind::Keyword(Keyword::Interface)
+    }
+
     fn recover_to_item(&mut self) {
         while !self.at(&TokenKind::Eof) {
             if matches!(
@@ -345,7 +350,8 @@ impl Parser {
                         | Keyword::Import
                         | Keyword::Export
                 )
-            ) {
+            ) || self.at_owned_interface()
+            {
                 return;
             }
             self.bump();
@@ -359,6 +365,7 @@ impl Parser {
     fn parse_item(&mut self) -> Item {
         let start = self.current().span;
         match self.current().kind {
+            TokenKind::Ident(_) if self.at_owned_interface() => self.parse_interface_item(),
             TokenKind::Keyword(Keyword::Interface | Keyword::Impl | Keyword::Unsafe) => {
                 self.parse_interface_item()
             }

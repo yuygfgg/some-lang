@@ -154,6 +154,19 @@ fn replacing_a_nested_element_selected_by_a_dynamic_row_tracks_its_vacancy() {
 }
 
 #[test]
+fn a_returned_array_handle_survives_the_drop_before_a_nested_write() {
+    coverage(
+        "returned_array_overwrite.lang",
+        "fn rows() -> Array<Array<i64>> { [[1], [2, 3]] }
+         fn main() -> void {
+             let @a = rows();
+             a[1][0] = 7;
+             print_i64(a[1][0]);
+         }",
+    );
+}
+
+#[test]
 fn a_matrix_element_reference_uses_its_element_role() {
     coverage("matrix_element.lang", "fn main() -> void { let @m = matrix_from_values(2, 1, [1, 2]); let @r = matrix_rows(&mut m); let v = element_mut(&mut r, 0, 0); *v = 3; }");
 }

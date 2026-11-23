@@ -1,0 +1,12 @@
+// Numeric representation
+
+// Preserve every bit of value, including a NaN payload. Both types must
+// be concrete integer or floating-point types with the same bit width.
+fn bit_cast<From, To>(value: From) -> To;
+
+// Parsing and termination
+// Accept an optional sign followed by ASCII decimal digits. Invalid input
+// or overflow returns Err(ParseError::Invalid).
+fn parse_i64(text: &[u8]) -> Result<i64, ParseError>;
+// Stop execution of the entire program.
+fn abort() -> never;

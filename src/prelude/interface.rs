@@ -10,7 +10,16 @@ use crate::ids::{FileId, IntrinsicId};
 use crate::types::definitions::{BuiltinType, Definitions, GenericParam, TypeDef};
 use crate::types::TypeInterner;
 
-const SOURCE: &str = include_str!("../../std/prelude/prelude.lang");
+// Declaration order preserves the identities used by MIR fixtures.
+const SOURCE: &str = concat!(
+    include_str!("../../std/prelude/builtins/types.lang"),
+    include_str!("../../std/prelude/builtins/collections.lang"),
+    include_str!("../../std/prelude/builtins/matrix.lang"),
+    include_str!("../../std/prelude/builtins/scalars.lang"),
+    include_str!("../../std/prelude/builtins/slices.lang"),
+    include_str!("../../std/prelude/builtins/concurrency.lang"),
+    include_str!("../../std/prelude/builtins/ffi.lang"),
+);
 
 pub(crate) fn interface() -> &'static ast::File {
     static FILE: OnceLock<ast::File> = OnceLock::new();
@@ -26,7 +35,7 @@ fn parse_interface(source: &str) -> ast::File {
     let parsed = parse_prelude(FileId::from_u32(0), source);
     assert!(
         parsed.diagnostics.is_empty(),
-        "invalid std/prelude/prelude.lang: {:?}",
+        "invalid embedded prelude: {:?}",
         parsed.diagnostics
     );
     assert!(
@@ -86,7 +95,7 @@ pub(super) fn resolve(types: &mut TypeInterner, test_output: bool) -> Prelude {
     definitions.collect_items(file, types, &mut errors);
     assert!(
         errors.is_empty(),
-        "invalid declarations in std/prelude/prelude.lang: {errors:?}"
+        "invalid declarations in the embedded prelude: {errors:?}"
     );
 
     let mut type_headers = Vec::new();
@@ -177,10 +186,11 @@ pub(super) fn resolve(types: &mut TypeInterner, test_output: bool) -> Prelude {
                     yielded: value.yielded,
                 });
             }
-            ast::ItemKind::Interface(_)
+            ast::ItemKind::Marker(_)
+            | ast::ItemKind::Interface(_)
             | ast::ItemKind::InterfaceAlias(_)
             | ast::ItemKind::Impl(_) => {}
-            _ => panic!("unsupported declaration in std/prelude/prelude.lang"),
+            _ => panic!("unsupported declaration in the embedded prelude"),
         }
     }
     assert_eq!(

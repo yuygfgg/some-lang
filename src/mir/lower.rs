@@ -333,7 +333,9 @@ fn callable_item(item: &ast::Item) -> Option<(&str, &[ast::Parameter], &ast::Blo
             &definition.body,
             definition.span,
         )),
-        ast::ItemKind::Struct(_)
+        ast::ItemKind::Marker(_)
+        | ast::ItemKind::MarkerImpl(_)
+        | ast::ItemKind::Struct(_)
         | ast::ItemKind::Enum(_)
         | ast::ItemKind::Interface(_)
         | ast::ItemKind::InterfaceAlias(_)

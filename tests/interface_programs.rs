@@ -405,6 +405,54 @@ fn nested_nominal_bounds_use_source_arguments_before_expanding_the_layout() {
 }
 
 #[test]
+fn structural_copy_follows_associated_types_in_nested_nominal_fields() {
+    let declarations = r#"
+        interface<T -> O> fn make(x: &T) -> O;
+        interface<T> fn read(x: &T) -> i64;
+        interface Worker = read + Sync;
+        impl read(x: &i64) { *x }
+        impl make<&dyn Worker>(x: &i64) { x }
+        impl make<i64>(x: &bool) { 42 }
+        impl make<Box<i64>>(x: &u8) { boxed(9) }
+        struct Cached<T: make<Item = _>> { value: Item; }
+        struct Nested<T: make<Item = _>> { inner: Cached<T>; }
+        impl<T> !Sync for Cached<T>;
+        fn transferable<T: Send>(x: &T) -> void {}
+        fn send_view(x: &Nested<i64>) -> void { transferable(x); }
+        fn twice<T: Copy>(x: &T) -> (T, T) { (*x, *x) }
+        fn generic<T: make<Item = _: Copy>>(x: &Nested<T>) -> Nested<T> {
+            let pair = twice(x);
+            pair.1
+        }
+    "#;
+    let source = format!(
+        r#"{declarations}
+        fn main() -> void {{
+            let cached = Cached::<bool> {{ value: 42 }};
+            let nested = Nested::<bool> {{ inner: cached }};
+            let result = generic(&nested);
+            print_i64(result.inner.value);
+        }}"#
+    );
+    let compiled = compile_source("associated_copy.lang", &source).unwrap();
+    let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
+    assert_output(&checked, b"42");
+    let bad = format!(
+        r#"{declarations}
+        fn main() -> void {{
+            let cached = Cached::<u8> {{ value: boxed(9) }};
+            let nested = Nested::<u8> {{ inner: move cached }};
+            let pair = twice(&nested);
+        }}"#
+    );
+    let diagnostics = compile_source("associated_copy.lang", &bad).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|e| e.message.contains("Copy")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn inferred_constructors_check_bounds_and_determine_unused_hidden_layouts() {
     let declarations = r#"
         interface<T -> O> fn size(x:&T)->O;

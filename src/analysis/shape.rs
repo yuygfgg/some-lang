@@ -802,6 +802,8 @@ pub struct ContextShape {
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
     place_copyable: BTreeMap<PlaceId, bool>,
+    pub(super) thread_slots: BTreeMap<SlotId, super::thread::Contract>,
+    pub(super) thread_places: BTreeMap<PlaceId, super::thread::Contract>,
     element_places: BTreeMap<PlaceId, ElementPlace>,
     element_slots: BTreeMap<(SlotId, u64), SlotId>,
     field_slots: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
@@ -1060,6 +1062,14 @@ impl ContextShape {
         })
     }
 
+    pub(super) fn thread_contract(&self, slot: SlotId) -> super::thread::Contract {
+        self.thread_slots
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.thread_slots.get(&slot))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The resolved value type of a prepared field slot.
     pub fn field_value_type(&self, slot: SlotId) -> Option<TypeId> {
         self.field_value_types
@@ -1087,7 +1097,7 @@ impl ContextShape {
             .copied()
             .filter(|child| {
                 self.field_path(*child)
-                    .and_then(|path| path.steps.first().and_then(|step| step.variant()))
+                    .and_then(|path| path.steps.last().and_then(|step| step.variant()))
                     == Some(variant)
             })
             .collect()
@@ -1203,6 +1213,7 @@ impl ContextShape {
     }
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
+        self.thread_slots.extend(&other.thread_slots);
         self.inline_lengths.extend(&other.inline_lengths);
         self.boolean_slots.extend(&other.boolean_slots);
         self.selected_row_loans.extend(&other.selected_row_loans);
@@ -1462,7 +1473,7 @@ impl ContextShape {
         may: &BTreeSet<MayFact>,
     ) -> Option<u64> {
         common_view_offset(may.iter().filter_map(|fact| match *fact {
-            MayFact::HeldBy(loan, slot) if slot == holder => {
+            MayFact::HeldBy(loan, slot, _) if slot == holder => {
                 Some(self.loan_view_offset(body, loan, may))
             }
             _ => None,

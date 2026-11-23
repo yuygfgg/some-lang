@@ -295,11 +295,6 @@ sl_task_stack *sl_scheduler_select(void *handle, int64_t *winner) {
     return ticket;
 }
 
-/* Keep the language's private, movable owner distinct from an arbitrary
-   foreign handle. Only the wait library converts its own handles. */
-uintptr_t some_wait_key(void *handle) { return (uintptr_t)handle; }
-void *some_wait_handle(uintptr_t key) { return (void *)key; }
-
 static void stop_workers(scheduler *pool) {
     for (size_t i = 0; i < pool->count; ++i) {
         worker *w = &pool->workers[i];

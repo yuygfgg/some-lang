@@ -5,6 +5,7 @@ name = "std"
 kind = "stdlib"
 
 [some.exports]
+"/clone" = "prelude/clone.lang"
 "/fmt" = "fmt/fmt.lang"
 "/io" = "io/io.lang"
 "/iter" = "iter/iter.lang"

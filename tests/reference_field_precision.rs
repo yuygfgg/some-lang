@@ -152,6 +152,28 @@ fn variant_payload_fields_move_through_a_reference() {
 }
 
 #[test]
+fn borrowed_variant_payload_can_be_passed_to_another_function() {
+    accepted(
+        "deref_variant_payload_call.lang",
+        "enum Choice { Number(i64), Owned(Box<i64>), Empty }\n\
+         fn read(value: &i64) -> i64 { *value }\n\
+         fn inspect(value: &Choice) -> i64 {\n\
+             match (value) {\n\
+                 Choice::Number(n) => read(n),\n\
+                 Choice::Owned(n) => read(&**n),\n\
+                 Choice::Empty => 0,\n\
+             }\n\
+         }\n\
+         fn main() -> void {\n\
+             let owned = Choice::Owned(boxed(7));\n\
+             let empty = Choice::Empty;\n\
+             print_i64(inspect(&owned));\n\
+             print_i64(inspect(&empty));\n\
+         }\n",
+    );
+}
+
+#[test]
 fn self_field_forward_with_repair_keeps_the_sibling_available() {
     accepted(
         "deref_fields_self_forward.lang",

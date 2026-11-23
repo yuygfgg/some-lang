@@ -77,14 +77,25 @@ fn children(ty: &Type) -> Vec<&Type> {
 }
 
 pub(crate) fn substitute(ty: &Type, env: &Bindings) -> Type {
-    if let Some(t) = bare_name(ty).and_then(|n| env.get(n)) {
-        let mut t = t.clone();
-        t.vacant |= ty.vacant;
-        return t;
+    rewrite(ty, &mut |t| bare_name(t).and_then(|n| env.get(n)).cloned())
+}
+
+pub(super) fn rewrite(ty: &Type, transform: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
+    fn apply(ty: &mut Type, transform: &mut impl FnMut(&Type) -> Option<Type>) {
+        if let Some(mut replacement) = transform(ty) {
+            replacement.vacant |= ty.vacant;
+            *ty = replacement;
+        } else {
+            for_each_child(ty, &mut |child| apply(child, transform));
+        }
     }
     let mut result = ty.clone();
-    let replace = |t: &mut Type| *t = substitute(t, env);
-    match &mut result.kind {
+    apply(&mut result, transform);
+    result
+}
+
+pub(super) fn for_each_child(ty: &mut Type, replace: &mut impl FnMut(&mut Type)) {
+    match &mut ty.kind {
         TypeKind::Path(p) | TypeKind::Dyn(p) => p
             .segments
             .iter_mut()
@@ -98,7 +109,7 @@ pub(crate) fn substitute(ty: &Type, env: &Bindings) -> Type {
             ..
         } => {
             replace(identity);
-            arguments.iter_mut().for_each(replace);
+            arguments.iter_mut().for_each(&mut *replace);
             replace(yielded);
         }
         TypeKind::InlineArray { element, .. }
@@ -107,12 +118,11 @@ pub(crate) fn substitute(ty: &Type, env: &Bindings) -> Type {
             target: element, ..
         } => replace(element),
         TypeKind::Function { params, result } => {
-            params.iter_mut().for_each(replace);
+            params.iter_mut().for_each(&mut *replace);
             replace(result);
         }
         _ => {}
     }
-    result
 }
 
 pub(crate) fn type_key(ty: &Type) -> String {

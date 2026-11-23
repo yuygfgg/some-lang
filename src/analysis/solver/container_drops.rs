@@ -113,7 +113,7 @@ impl ProgramSolver<'_> {
         let loans: BTreeSet<_> = may
             .iter()
             .filter_map(|fact| match *fact {
-                MayFact::HeldBy(loan, holder)
+                MayFact::HeldBy(loan, holder, _)
                     if owned.contains(&holder)
                         && shape.loan_mode(loan) != Some(RefMode::Shared) =>
                 {
@@ -209,7 +209,7 @@ impl ProgramSolver<'_> {
                     let loans: BTreeSet<_> = may
                         .iter()
                         .filter_map(|fact| match *fact {
-                            MayFact::HeldBy(loan, slot) if slot == holder => Some(loan),
+                            MayFact::HeldBy(loan, slot, _) if slot == holder => Some(loan),
                             _ => None,
                         })
                         .collect();

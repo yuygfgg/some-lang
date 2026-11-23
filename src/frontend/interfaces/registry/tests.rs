@@ -121,6 +121,106 @@ fn negative_evidence_is_distinct_from_masking_or_ambiguity() {
 }
 
 #[test]
+fn markers_participate_in_bounds_without_adding_dispatch_slots() {
+    let file = parsed(
+        r#"
+        interface Tagged;
+        unsafe interface Checked;
+        interface<T> fn read(x: &T) -> i64;
+        interface Both = read + Tagged;
+        interface Read = Both - Tagged;
+        interface Untagged = Read + !Tagged;
+        struct A { n: i64; }
+        impl Tagged for A;
+        impl !Checked for A;
+        impl read(x: &A) -> i64 { (*x).n }
+    "#,
+    );
+    let registry = Registry::collect(&file).unwrap();
+    let span = file.span;
+    let a = named("A", span);
+    assert_eq!(registry.view("Both", &[], span).unwrap().len(), 1);
+    registry.check_view_in("Both", &[], &a, &[], span).unwrap();
+    registry.check_view_in("Read", &[], &a, &[], span).unwrap();
+    assert!(registry
+        .check_view_in("Untagged", &[], &a, &[], span)
+        .is_err());
+    assert!(!registry
+        .view_contains(("Read", &[]), ("Both", &[]), span)
+        .unwrap());
+}
+
+#[test]
+fn marker_declarations_reject_conflicts_and_incomplete_nominal_heads() {
+    reject(
+        "interface Tag; struct A {} impl Tag for A; impl !Tag for A;",
+        "conflicting marker",
+    );
+    reject(
+        "interface Tag; struct A<T> { x:T; } impl Tag for A<i64>;",
+        "every instantiation",
+    );
+    reject(
+        "unsafe interface Tag; struct A {} impl Tag for A;",
+        "unsafe impl",
+    );
+    reject(
+        "unsafe interface Tag; struct A {} unsafe impl !Tag for A;",
+        "positive implementation",
+    );
+    setup("unsafe interface Tag; struct A<T> { value:T; } unsafe impl<X> Tag for A<X>;");
+}
+
+#[test]
+fn generic_selection_requires_unique_coverage_for_both_marker_polarities() {
+    let decls =
+        "interface Tagged; interface<T> fn measure(x:&T)->i64; fn generic<X>(x:&X)->void {}";
+    let positive = "impl<T:Tagged> measure(x:&T)->i64 { 1 }";
+    let select = |extra: &str| {
+        let file = parsed(&format!("{decls} {positive} {extra}"));
+        let registry = Registry::collect(&file).unwrap();
+        registry.select_in(
+            "measure",
+            &[Some(named("X", file.span))],
+            &params(&file, "generic"),
+            file.span,
+        )
+    };
+    assert!(select("").is_err());
+    let (witness, _) = select("impl<T:!Tagged> measure(x:&T)->i64 { 2 }").unwrap();
+    assert!(witness.is_none());
+    let conflict = select("impl<T> measure(x:&T)->i64 { 3 }").err().unwrap();
+    assert!(conflict.message.contains("ambiguous"), "{conflict:?}");
+}
+
+#[test]
+fn an_erased_function_signature_gives_neither_positive_nor_negative_copy_evidence() {
+    let file = parsed(
+        r#"
+        interface Copy;
+        fn implicit_copy<T: Copy>(value: &T) -> void {}
+        fn unique<T: !Copy>(value: &T) -> void {}
+        fn invoke(callback: fn() -> void) -> void {}
+    "#,
+    );
+    let registry = Registry::collect(&file).unwrap();
+    let callback = file
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Fn(f) if f.name == "invoke" => Some(f.params[0].ty.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for name in ["implicit_copy", "unique"] {
+        let mut bindings = Bindings::from([("T".into(), callback.clone())]);
+        assert!(registry
+            .check_bounds(&params(&file, name), &mut bindings, file.span)
+            .is_err());
+    }
+}
+
+#[test]
 fn a_negative_obligation_on_a_type_parameter_needs_a_declared_bound() {
     let file = parsed(
         r#"

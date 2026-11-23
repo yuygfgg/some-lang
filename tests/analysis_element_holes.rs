@@ -94,6 +94,42 @@ fn nested_owned_array_writes_restore_only_the_selected_element() {
 }
 
 #[test]
+fn returned_and_cloned_arrays_keep_their_handles_during_nested_writes() {
+    let source = r#"
+        fn rows() -> Array<Array<i64>> { [[8], [1, 2]] }
+        fn main() -> void {
+            let @a = rows();
+            let @b = a.clone();
+            a[1][0] = 7;
+            b[1][0] = 9;
+            print_i64(a[1][0]); print_i64(b[1][0]);
+            print_i64(a[0][0]); print_i64(b[1][1]);
+        }"#;
+    assert_eq!(accepts_and_runs("returned_rows.lang", source), b"7982");
+}
+
+#[test]
+fn nested_writes_to_returned_arrays_require_a_live_row_and_write_access() {
+    for preceding in [
+        "let row = move a[1];",
+        "let r = &a[1][0];",
+        "let other = move a;",
+    ] {
+        let source = format!(
+            "fn rows() -> Array<Array<i64>> {{ [[8], [1, 2]] }}
+             fn main() -> void {{ let @a = rows(); {preceding} a[1][0] = 7; }}"
+        );
+        let diagnostics = rejects("unavailable_row.lang", &source);
+        assert!(
+            diagnostics.iter().any(|d| {
+                source[d.primary.start as usize..d.primary.end as usize].contains("a[1][0] = 7")
+            }),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn array_length_joins_keep_only_the_rows_that_agree() {
     let source = r#"
         fn run(flag: bool) -> i64 {

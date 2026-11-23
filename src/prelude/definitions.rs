@@ -1,4 +1,4 @@
-//! Resolved declarations from `std/prelude/prelude.lang` and their intrinsic bindings.
+//! Resolved declarations from `std/prelude/builtins/` and their intrinsic bindings.
 
 use std::collections::BTreeMap;
 

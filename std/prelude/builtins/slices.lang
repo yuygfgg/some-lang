@@ -1,0 +1,6 @@
+// Slices
+
+// Consume an exclusive view and return disjoint views split at index.
+fn split_at<T>(whole: &mut [T], index: usize) -> (&mut [T], &mut [T]);
+// Join compatible adjacent views in order. Err returns both original views.
+fn recombine_slices<T>(a: &mut [T], b: &mut [T]) -> Result<&mut [T], (&mut [T], &mut [T])>;

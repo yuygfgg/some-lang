@@ -1,0 +1,51 @@
+// Type properties used by ordinary reads and task boundaries.
+interface Copy;
+unsafe interface Send;
+unsafe interface Sync;
+
+// Owners and views
+
+// Opaque structs have compiler-defined storage.
+// An Array owns a growable sequence. A Box owns a separate allocation.
+// Moving a Box preserves the address of its contents.
+struct Array<T>;
+struct Box<T>;
+// Owned UTF-8 text. A string literal has type &[u8].
+struct String;
+struct Matrix<T>;
+// A RowView holds an exclusive loan on a set of rows in its source matrix.
+struct RowView<T>;
+
+// An iterator returns Some(item) for each item. None ends a for loop.
+enum Option<T> { Some(T), None }
+// The ? operator extracts Ok and returns early on Err.
+enum Result<T, E> { Ok(T), Err(E) }
+
+// Physical row indices form the sequence first + i * step for 0 <= i < count.
+struct RowLayout {
+    first: usize;
+    count: usize;
+    step: usize;
+}
+enum LayoutError { SourceMismatch, LayoutMismatch, IncompleteCoverage }
+enum ParseError { Invalid }
+// The expression start..end constructs a half-open range.
+struct Range<T>;
+
+// Frame<G> names the state of a generator declaration. For example,
+// Frame<counter> and Frame<once<i64>> preserve their generator identities.
+struct Frame<G>;
+interface<I -> Item> fn next(it: &mut I) -> Option<Item> = .next;
+interface Iterator<Item> = next<Item>;
+// G determines Item from its yield type. The compiler binds this impl
+// to MIR GeneratorResume. Each completed frame continues to return None.
+impl<G, Item> next<Item>(it: &mut Frame<G>);
+
+// Atomic supports bool and integer scalars. A shared reference permits atomic
+// access to the cell. All operations use sequential consistency.
+struct Atomic<T>;
+// A Task owns the obligation to join one child and collect its result.
+struct Task<T>;
+// A Shared handle keeps the payload alive. A Claim grants exclusive access.
+struct Shared<T>;
+struct Claim<T>;

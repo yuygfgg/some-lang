@@ -1,0 +1,21 @@
+// Matrices and row views
+
+// Consume exactly rows * columns elements in row-major order.
+fn matrix_from_values<T>(rows: usize, columns: usize, values: Array<T>) -> Matrix<T>;
+// Borrow all rows. The matrix stays borrowed while derived views are live.
+fn matrix_rows<T>(source: &mut Matrix<T>) -> RowView<T>;
+fn row_count<T>(view: &RowView<T>) -> usize;
+fn column_count<T>(view: &RowView<T>) -> usize;
+// Consume the view and return disjoint prefix and suffix views.
+fn split_rows<T>(whole: RowView<T>, at: usize) -> (RowView<T>, RowView<T>);
+// Take the first remaining row. An empty remainder yields None.
+fn take_row<T>(remaining: &mut RowView<T>) -> Option<RowView<T>>;
+// Transfer rows from the same matrix to the end of target.
+fn append_rows<T>(target: &mut RowView<T>, rows: RowView<T>) -> void;
+// Check the requested layout against the rows in view. On failure, Err
+// carries the original view so the caller retains access to every row.
+fn try_row_layout<T>(view: RowView<T>, layout: RowLayout) -> Result<RowView<T>, (RowView<T>, LayoutError)>;
+// The row index is relative to this view.
+fn element_mut<T>(view: &mut RowView<T>, row: usize, column: usize) -> &mut T;
+// Consume complementary views and restore a view of the complete matrix.
+fn recombine_rows<T>(a: RowView<T>, b: RowView<T>) -> RowView<T>;

@@ -21,23 +21,33 @@ struct Fact {
 }
 
 enum Failure {
+    // Every implementation is ruled out under the current evidence.
+    Absent(Diagnostic),
     Missing(Diagnostic),
     Invalid(Diagnostic),
 }
 impl Failure {
     fn diagnostic(self) -> Diagnostic {
         match self {
-            Self::Missing(e) | Self::Invalid(e) => e,
+            Self::Absent(e) | Self::Missing(e) | Self::Invalid(e) => e,
         }
     }
 }
 
 #[derive(Default)]
-struct Context {
+pub(super) struct Context {
     assumptions: Vec<Fact>,
     rigid: BTreeSet<String>,
     visiting: BTreeSet<(String, Vec<Option<String>>)>,
     steps: usize,
+    undecided: Option<(String, String)>,
+    marker_cases: BTreeMap<(String, String), Option<bool>>,
+}
+
+impl Context {
+    pub(super) fn exhausted(&self) -> bool {
+        self.steps >= 16_384
+    }
 }
 
 impl Registry {
@@ -107,8 +117,13 @@ impl Registry {
         span: Span,
         stack: &mut Vec<String>,
     ) -> Result<Vec<Term>, Diagnostic> {
-        if let Some(op) = self.operations.get(name) {
-            if op.function.generics.len() != args.len() + 1 {
+        let arity = self
+            .operations
+            .get(name)
+            .map(|op| op.function.generics.len().saturating_sub(1))
+            .or_else(|| self.markers.contains(name).then_some(0));
+        if let Some(arity) = arity {
+            if arity != args.len() {
                 return Err(error(
                     span,
                     format!("wrong number of interface arguments for `{name}`"),
@@ -157,7 +172,7 @@ impl Registry {
         Ok(self
             .term(name, args, span, &mut Vec::new())?
             .into_iter()
-            .filter(|t| !t.excluded)
+            .filter(|t| !t.excluded && self.operations.contains_key(&t.op))
             .map(|t| (t.op, t.args))
             .collect())
     }
@@ -176,6 +191,28 @@ impl Registry {
                 .collect())
         };
         Ok(members(target.0, target.1)?.is_subset(&members(source.0, source.1)?))
+    }
+
+    pub(in crate::frontend::interfaces) fn view_marker_facts(
+        &self,
+        path: &PathType,
+        span: Span,
+    ) -> Result<BTreeMap<String, bool>, Diagnostic> {
+        let Some(last) = path.segments.last() else {
+            return Err(error(span, "missing interface name"));
+        };
+        let name = path
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        Ok(self
+            .term(&name, &last.args, span, &mut Vec::new())?
+            .into_iter()
+            .filter(|term| self.markers.contains(&term.op))
+            .map(|term| (term.op, !term.excluded))
+            .collect())
     }
 
     pub(crate) fn check_view_in(
@@ -247,7 +284,11 @@ impl Registry {
         let mut deps = Vec::new();
         for p in &all {
             for term in self.terms(&p.bounds, &Bindings::new(), &mut Vec::new())? {
-                let Some(n) = self.operations[&term.op].determined_from else {
+                let Some(n) = self
+                    .operations
+                    .get(&term.op)
+                    .and_then(|op| op.determined_from)
+                else {
                     continue;
                 };
                 if term.excluded {
@@ -276,7 +317,7 @@ impl Registry {
         }
     }
 
-    fn context(&self, params: &[GenericParam]) -> Result<Context, Diagnostic> {
+    pub(super) fn context(&self, params: &[GenericParam]) -> Result<Context, Diagnostic> {
         let mut result = Context::default();
         for p in all_params(params) {
             result.rigid.insert(p.name.clone());
@@ -286,6 +327,103 @@ impl Registry {
                     term,
                 });
             }
+        }
+        Ok(result)
+    }
+
+    /// Structural properties use the same hidden type arguments as the final
+    /// nominal layout. Leave an unresolved projection open until its obligation is known.
+    pub(super) fn expand_marker_arguments(
+        &self,
+        ty: &mut Type,
+        ctx: &mut Context,
+        depth: usize,
+    ) -> bool {
+        if self.markers.projections.is_empty() || depth >= 128 || ctx.exhausted() {
+            return false;
+        }
+        let mut changed = match &mut ty.kind {
+            TypeKind::Path(path) if path.segments.len() == 1 => {
+                self.append_projected_arguments(&mut path.segments[0], ty.span, ctx)
+            }
+            _ => false,
+        };
+        types::for_each_child(ty, &mut |child| {
+            changed |= self.expand_marker_arguments(child, ctx, depth + 1)
+        });
+        changed
+    }
+
+    fn append_projected_arguments(
+        &self,
+        segment: &mut TypePathSegment,
+        span: Span,
+        ctx: &mut Context,
+    ) -> bool {
+        let Some(params) = self
+            .markers
+            .projections
+            .get(&segment.name)
+            .filter(|ps| ps.len() == segment.args.len())
+        else {
+            return false;
+        };
+        let key = (
+            format!("<marker layout:{}>", segment.name),
+            segment.args.iter().map(|t| Some(type_key(t))).collect(),
+        );
+        if ctx.visiting.len() >= 64 || !ctx.visiting.insert(key.clone()) {
+            return false;
+        }
+
+        ctx.steps += 1;
+        let mut bindings = params
+            .iter()
+            .zip(&segment.args)
+            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .collect();
+        let solved = self.bounds(params, &mut bindings, span, ctx);
+        ctx.visiting.remove(&key);
+        if solved.is_err() {
+            return false;
+        }
+        segment.args.extend(
+            all_params(params)
+                .into_iter()
+                .skip(params.len())
+                .map(|p| bindings[&p.name].clone()),
+        );
+        true
+    }
+
+    /// Lowering needs structural marker evidence, including evidence supplied by aliases.
+    /// Operation bounds are discharged before ordinary type checking.
+    pub(in crate::frontend::interfaces) fn lowered_parameters(
+        &self,
+        params: &[GenericParam],
+    ) -> Result<Vec<GenericParam>, Diagnostic> {
+        let mut result = Vec::new();
+        for p in all_params(params) {
+            let bounds = self
+                .terms(&p.bounds, &Bindings::new(), &mut Vec::new())?
+                .into_iter()
+                .filter(|term| self.markers.contains(&term.op))
+                .map(|term| ConstraintTerm {
+                    kind: if term.excluded {
+                        ConstraintKind::Exclude
+                    } else {
+                        ConstraintKind::Require
+                    },
+                    path: super::super::build::path(&[&term.op], p.span),
+                    args: Vec::new(),
+                    span: p.span,
+                })
+                .collect();
+            result.push(GenericParam {
+                name: p.name.clone(),
+                span: p.span,
+                bounds,
+            });
         }
         Ok(result)
     }
@@ -346,15 +484,76 @@ impl Registry {
                 .collect::<Vec<_>>(),
         );
         ctx.steps += 1;
-        if ctx.visiting.len() >= 64 || ctx.steps > 16384 || !ctx.visiting.insert(key.clone()) {
+        if ctx.visiting.len() >= 64 || ctx.exhausted() || !ctx.visiting.insert(key.clone()) {
             return Err(Failure::Invalid(error(
                 span,
                 format!("cyclic or excessively complex interface obligation for `{op}`"),
             )));
         }
-        let result = self.candidates(op, args, span, ctx);
+        let result = self.covered_candidates(op, args, span, ctx, 0);
         ctx.visiting.remove(&key);
         result
+    }
+
+    /// A generic call needs a witness if disjoint implementations cover all marker
+    /// assignments. Each concrete instance still selects its unique implementation.
+    fn covered_candidates(
+        &self,
+        op: &str,
+        args: &[Option<Type>],
+        span: Span,
+        ctx: &mut Context,
+        depth: usize,
+    ) -> Result<(Option<Selection>, Vec<Type>), Failure> {
+        let outer = ctx.undecided.take();
+        let result = self.candidates(op, args, span, ctx);
+        let question = std::mem::replace(&mut ctx.undecided, outer);
+        let Some(question) = question else {
+            return result;
+        };
+        if matches!(result, Err(Failure::Invalid(_))) {
+            return result;
+        }
+        ctx.steps += 1;
+        if depth + ctx.visiting.len() >= 64 || ctx.exhausted() {
+            return Err(Failure::Invalid(error(
+                span,
+                "interface marker coverage is too complex",
+            )));
+        }
+        let mut answer: Option<Vec<Type>> = None;
+        // Structural markers can also lack evidence for either polarity, for
+        // example when a function signature erases the closure environment.
+        let cases = [Some(true), Some(false), None];
+        for evidence in cases.into_iter().filter(|v| {
+            v.is_some() || crate::types::markers::Marker::from_name(&question.1).is_some()
+        }) {
+            ctx.marker_cases.insert(question.clone(), evidence);
+            let branch = self.covered_candidates(op, args, span, ctx, depth + 1);
+            ctx.marker_cases.remove(&question);
+            match branch {
+                Ok((_, types)) => {
+                    if answer.as_ref().is_some_and(|previous| {
+                        previous.iter().zip(&types).any(|(a, b)| !same_type(a, b))
+                    }) {
+                        return Err(Failure::Invalid(error(
+                            span,
+                            "marker-dependent implementations disagree on the result type",
+                        )));
+                    }
+                    answer = Some(types);
+                }
+                Err(Failure::Missing(e) | Failure::Absent(e)) => {
+                    ctx.undecided.get_or_insert(question);
+                    return Err(Failure::Missing(e));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((
+            None,
+            answer.expect("every marker case has an implementation"),
+        ))
     }
 
     fn candidates(
@@ -389,7 +588,7 @@ impl Registry {
             {
                 if fact.term.excluded {
                     if args.iter().all(Option::is_some) {
-                        return Err(Failure::Missing(error(
+                        return Err(Failure::Absent(error(
                             span,
                             format!("interface `{op}` is excluded by a bound"),
                         )));
@@ -433,17 +632,25 @@ impl Registry {
                 }
             }
         }
+        // A head mismatch on a rigid parameter can become a match at
+        // instantiation. A matched head with impossible bounds cannot.
+        let mut all_ruled_out = self.frame_step.as_ref().is_none_or(|(name, _)| name != op);
         for implementation in self.impls.get(op).into_iter().flatten() {
             let mut env = Bindings::new();
             if !implementation.head.iter().zip(args).all(|(p, a)| {
                 a.as_ref()
                     .is_none_or(|a| match_type(p, a, &implementation.vars, &mut env))
             }) {
+                all_ruled_out = false;
                 continue;
             }
             match self.bounds(&implementation.function.generics, &mut env, span, ctx) {
                 Ok(()) => {}
-                Err(Failure::Missing(_)) => continue,
+                Err(Failure::Absent(_)) => continue,
+                Err(Failure::Missing(_)) => {
+                    all_ruled_out = false;
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
             let Some(generics) = implementation
@@ -453,6 +660,7 @@ impl Registry {
                 .map(|p| env.get(&p.name).cloned())
                 .collect::<Option<Vec<_>>>()
             else {
+                all_ruled_out = false;
                 continue;
             };
             let arguments = implementation
@@ -481,10 +689,17 @@ impl Registry {
                 let args = s.arguments.clone();
                 Ok((Some(s), args))
             }
-            None => Err(Failure::Missing(error(
-                span,
-                format!("no matching impl or declared bound for interface `{op}`"),
-            ))),
+            None => {
+                let e = error(
+                    span,
+                    format!("no matching impl or declared bound for interface `{op}`"),
+                );
+                Err(if all_ruled_out {
+                    Failure::Absent(e)
+                } else {
+                    Failure::Missing(e)
+                })
+            }
         }
     }
 
@@ -495,6 +710,65 @@ impl Registry {
         span: Span,
         ctx: &mut Context,
     ) -> Result<Option<Vec<Type>>, Failure> {
+        if self.markers.contains(&term.op) {
+            let [Some(receiver)] = args else {
+                return Err(Failure::Missing(error(
+                    span,
+                    "a marker bound requires a known receiver",
+                )));
+            };
+            let mut source = receiver.clone();
+            self.expand_marker_arguments(&mut source, ctx, 0);
+            let mut views = BTreeMap::new();
+            self.marker_source_type(&mut source, &mut |name, _, facts| {
+                views.insert(name, facts);
+            })
+            .map_err(Failure::Invalid)?;
+            let mut rigid = ctx.rigid.clone();
+            rigid.extend(views.keys().cloned());
+            let mut question = None;
+            let verdict = self
+                .markers
+                .query(&term.op, &source, &rigid, |param, marker| {
+                    if let Some(facts) = views.get(param) {
+                        return facts.get(marker).copied();
+                    }
+                    let known = ctx.assumptions.iter().find_map(|f| {
+                        (f.term.op == marker && types::bare_name(&f.receiver) == Some(param))
+                            .then_some(!f.term.excluded)
+                    });
+                    if known.is_some() || !ctx.rigid.contains(param) {
+                        return known;
+                    }
+                    let key = (param.to_owned(), marker.to_owned());
+                    if let Some(evidence) = ctx.marker_cases.get(&key) {
+                        return *evidence;
+                    }
+                    question.get_or_insert(key);
+                    None
+                })
+                .map_err(|errors| {
+                    Failure::Missing(
+                        errors
+                            .into_iter()
+                            .next()
+                            .expect("type resolution diagnostic"),
+                    )
+                })?;
+            if verdict != Some(!term.excluded) {
+                let polarity = if term.excluded { "!" } else { "" };
+                let e = error(
+                    span,
+                    format!("cannot prove marker bound `{polarity}{}`", term.op),
+                );
+                if let Some(question) = question.filter(|_| verdict.is_none()) {
+                    ctx.undecided.get_or_insert(question);
+                    return Err(Failure::Missing(e));
+                }
+                return Err(Failure::Absent(e));
+            }
+            return Ok((!term.excluded).then(|| vec![receiver.clone()]));
+        }
         let solved = self.solve(&term.op, args, span, ctx);
         if !term.excluded {
             return solved.map(|(_, types)| Some(types));
@@ -505,21 +779,13 @@ impl Registry {
                 format!("negative bound `!{}` is not satisfied", term.op),
             ))),
             Err(Failure::Invalid(e)) => Err(Failure::Invalid(e)),
+            Err(Failure::Absent(_)) => Ok(None),
             Err(Failure::Missing(e)) => {
                 let mut vars = BTreeSet::new();
                 for t in args.iter().flatten() {
                     names_in(t, &mut vars);
                 }
-                if !vars.is_disjoint(&ctx.rigid)
-                    && !ctx.assumptions.iter().any(|fact| {
-                        fact.term.excluded
-                            && fact.term.op == term.op
-                            && std::iter::once(&fact.receiver)
-                                .chain(&fact.term.args)
-                                .zip(args)
-                                .all(|(f, arg)| arg.as_ref().is_some_and(|a| same_type(a, f)))
-                    })
-                {
+                if !vars.is_disjoint(&ctx.rigid) {
                     return Err(Failure::Missing(e));
                 }
                 Ok(None)
@@ -554,8 +820,10 @@ impl Registry {
                     continue;
                 };
                 let mut args = vec![Some(receiver_ty)];
-                let input_count = self.operations[&term.op]
-                    .determined_from
+                let input_count = self
+                    .operations
+                    .get(&term.op)
+                    .and_then(|op| op.determined_from)
                     .unwrap_or(term.args.len() + 1);
                 for arg in &term.args {
                     let mut names = BTreeSet::new();

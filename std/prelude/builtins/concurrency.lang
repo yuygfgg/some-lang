@@ -1,0 +1,35 @@
+// Atomics
+
+fn atomic<T>(initial: T) -> Atomic<T>;
+fn atomic_load<T>(cell: &Atomic<T>) -> T;
+fn atomic_store<T>(cell: &Atomic<T>, next: T) -> void;
+// Replace the value and return the previous value.
+fn atomic_exchange<T>(cell: &Atomic<T>, next: T) -> T;
+// Strong comparison. A match stores desired and returns Ok(previous).
+// A mismatch leaves the cell intact and returns Err(observed).
+fn atomic_compare_exchange<T>(cell: &Atomic<T>, expected: T, desired: T) -> Result<T, T>;
+// Integer-only operations. Both return the previous value and abort on overflow.
+fn atomic_fetch_add<T>(cell: &Atomic<T>, delta: T) -> T;
+fn atomic_fetch_sub<T>(cell: &Atomic<T>, delta: T) -> T;
+
+// Tasks and shared storage
+
+// Lower to a MIR spawn. The child runs work once. Every normal path out of
+// the spawning activation must discharge the join obligation.
+fn spawn<R>(work: fn() -> R) -> Task<R>;
+// Lower to a MIR join. Consume the handle, wait for completion and return
+// the worker's result. Captured loans remain active until the join.
+fn join<R>(task: Task<R>) -> R;
+// Set the child's cancellation flag. The worker polls it and decides when to return.
+fn request_cancel<R>(task: &Task<R>) -> void;
+fn cancel_requested() -> bool;
+// Move value into stable storage. Each retained handle keeps it alive.
+fn shared<T>(value: T) -> Shared<T>;
+fn retain<T>(handle: &Shared<T>) -> Shared<T>;
+// Acquire the exclusive claim, or return None if a claimant already holds it.
+fn try_claim<T>(handle: &Shared<T>) -> Option<Claim<T>>;
+fn claim_mut<T>(claim: &mut Claim<T>) -> &mut T;
+// End the claim and make the updated payload available to the next claimant.
+fn publish<T>(owner: Claim<T>) -> void;
+// Release one lifetime handle. Dropping a handle also releases it.
+fn release<T>(owner: Shared<T>) -> void;

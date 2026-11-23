@@ -1,0 +1,12 @@
+// Collections and boxes
+
+fn array<T>() -> Array<T>;
+fn len<T>(view: &[T]) -> usize;
+fn push<T>(array: &mut Array<T>, item: T) -> void;
+// Remove the indexed element and shift later elements down by one.
+fn remove<T>(array: &mut Array<T>, index: usize) -> T;
+// Drop each element and set the length to zero.
+fn clear<T>(array: &mut Array<T>) -> void;
+fn boxed<T>(value: T) -> Box<T>;
+// Consume the box and move the payload to the caller.
+fn unbox<T>(owner: Box<T>) -> T;

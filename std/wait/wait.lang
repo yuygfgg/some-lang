@@ -1,8 +1,6 @@
 import ../runtime/task_abi as task;
 export import ../runtime/wait_handle;
 
-extern "C" fn some_wait_key(handle: Handle) -> usize no_park model { model_unknown::<usize>() }
-extern "C" fn some_wait_handle(key: usize) -> Handle no_park model { model_unknown::<Handle>() }
 extern "C" fn some_event_new() -> Handle no_park model { model_unknown::<Handle>() }
 extern "C" fn some_event_after_ms(delay: u32) -> Handle no_park model { model_unknown::<Handle>() }
 extern "C" fn some_event_retain(handle: Handle) -> Handle no_park model { handle }
@@ -15,56 +13,64 @@ extern "C" fn some_selector_cancel(handle: Handle) -> void no_park model {}
 extern "C" fn some_selector_add(handle: Handle, event: Handle) -> i64 no_park model { model_unknown::<i64>() }
 
 // Each owner holds one reference to a thread-safe native object.
-export struct Event { private key: usize; }
-export struct Selector { private key: usize; }
+export struct Event { private handle: Handle; }
+export struct Selector { private handle: Handle; }
+
+unsafe impl Send for Event;
+unsafe impl Sync for Event;
+unsafe impl Send for Selector;
+unsafe impl Sync for Selector;
+
+impl clone(value: &Event) -> Event { retain_event(value) }
+impl clone(value: &Selector) -> Selector { retain_selector(value) }
 
 export fn event() -> Event {
-    Event { key: unsafe { some_wait_key(some_event_new()) } }
+    Event { handle: unsafe { some_event_new() } }
 }
 export fn after_ms(delay: u32) -> Event {
-    Event { key: unsafe { some_wait_key(some_event_after_ms(delay)) } }
+    Event { handle: unsafe { some_event_after_ms(delay) } }
 }
 export fn sleep_ms(delay: u32) -> void {
     let timer = after_ms(delay);
     wait(&timer);
 }
 export fn retain_event(e: &Event) -> Event {
-    Event { key: unsafe { some_wait_key(some_event_retain(some_wait_handle((*e).key))) } }
+    Event { handle: unsafe { some_event_retain((*e).handle) } }
 }
 export fn signal(e: &Event) -> void {
-    unsafe { some_event_signal(some_wait_handle((*e).key)); }
+    unsafe { some_event_signal((*e).handle); }
 }
 export fn wait(e: &Event) -> void {
-    unsafe { task::sl_std_event_wait(some_wait_handle((*e).key)); }
+    unsafe { task::sl_std_event_wait((*e).handle); }
 }
 // The callback borrows the handle. A native producer must retain it before
 // returning from the callback and release its own reference after signaling.
 export fn with_event_handle(e: &Event, use_handle: fn(Handle) -> void) -> void {
-    use_handle(unsafe { some_wait_handle((*e).key) });
+    use_handle((*e).handle);
 }
 drop(e: &mut Event) {
-    unsafe { some_event_release(some_wait_handle((*e).key)); }
+    unsafe { some_event_release((*e).handle); }
 }
 
 export fn selector() -> Selector {
-    Selector { key: unsafe { some_wait_key(some_selector_new()) } }
+    Selector { handle: unsafe { some_selector_new() } }
 }
 export fn retain_selector(s: &Selector) -> Selector {
-    Selector { key: unsafe { some_wait_key(some_selector_retain(some_wait_handle((*s).key))) } }
+    Selector { handle: unsafe { some_selector_retain((*s).handle) } }
 }
 fn index(value: i64) -> Option<usize> {
     if (value < 0) { return Option::None; }
     Option::Some(value as usize)
 }
 export fn add(s: &Selector, e: &Event) -> Option<usize> {
-    index(unsafe { some_selector_add(some_wait_handle((*s).key), some_wait_handle((*e).key)) })
+    index(unsafe { some_selector_add((*s).handle, (*e).handle) })
 }
 export fn select(s: &Selector) -> Option<usize> {
-    index(unsafe { task::sl_std_selector_wait(some_wait_handle((*s).key)) })
+    index(unsafe { task::sl_std_selector_wait((*s).handle) })
 }
 export fn cancel(s: &Selector) -> void {
-    unsafe { some_selector_cancel(some_wait_handle((*s).key)); }
+    unsafe { some_selector_cancel((*s).handle); }
 }
 drop(s: &mut Selector) {
-    unsafe { some_selector_release(some_wait_handle((*s).key)); }
+    unsafe { some_selector_release((*s).handle); }
 }

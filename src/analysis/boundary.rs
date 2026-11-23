@@ -383,7 +383,9 @@ fn target_selected(target: DependencyTarget, sets: &Component) -> bool {
         DependencyTarget::Cell(storage) => sets.storage.contains(&storage),
         DependencyTarget::Allocation(allocation) => sets.allocations.contains(&allocation),
         DependencyTarget::Loan(loan) => sets.loans.contains(&loan),
-        DependencyTarget::Input(_) | DependencyTarget::CurrentThread => false,
+        DependencyTarget::Input(_)
+        | DependencyTarget::CurrentThread
+        | DependencyTarget::ThreadLocalSharing => false,
     }
 }
 
@@ -395,7 +397,7 @@ fn include_may(fact: &MayFact, sets: &Component) -> bool {
         MayFact::LiveLoan(loan)
         | MayFact::DropGuard(loan, _)
         | MayFact::SuspendsExclusive(loan) => sets.loans.contains(loan),
-        MayFact::HeldBy(loan, slot) => sets.loans.contains(loan) || sets.slots.contains(slot),
+        MayFact::HeldBy(loan, slot, _) => sets.loans.contains(loan) || sets.slots.contains(slot),
         MayFact::Targets(loan, slot) => sets.loans.contains(loan) || sets.slots.contains(slot),
         MayFact::Parent(child, parent) => sets.loans.contains(child) || sets.loans.contains(parent),
         MayFact::NeedsAddress(loan, storage) => {
@@ -432,7 +434,9 @@ fn add_may_roles(fact: &MayFact, sets: &mut Component) {
                 DependencyTarget::Loan(loan) => {
                     sets.loans.insert(*loan);
                 }
-                DependencyTarget::Input(_) | DependencyTarget::CurrentThread => {}
+                DependencyTarget::Input(_)
+                | DependencyTarget::CurrentThread
+                | DependencyTarget::ThreadLocalSharing => {}
             }
         }
         MayFact::LiveLoan(loan)
@@ -441,7 +445,7 @@ fn add_may_roles(fact: &MayFact, sets: &mut Component) {
         | MayFact::RestoreOnEnd(loan, _) => {
             sets.loans.insert(*loan);
         }
-        MayFact::HeldBy(loan, slot) | MayFact::Targets(loan, slot) => {
+        MayFact::HeldBy(loan, slot, _) | MayFact::Targets(loan, slot) => {
             sets.loans.insert(*loan);
             sets.slots.insert(*slot);
         }
@@ -611,7 +615,7 @@ fn collect_component(
             // every live frame instance. The role alone does not identify a
             // holder, so it must not connect sibling frames: only the holder
             // already selected by this component may contribute its facts.
-            if let MayFact::HeldBy(loan, holder) = fact {
+            if let MayFact::HeldBy(loan, holder, _) = fact {
                 if shape.is_generator_internal_loan(*loan) && !component.slots.contains(holder) {
                     continue;
                 }
@@ -652,7 +656,7 @@ fn rename_loan(fact: MayFact, roles: &BTreeMap<LoanRoleId, LoanRoleId>) -> MayFa
         MayFact::LiveLoan(l) => MayFact::LiveLoan(role(l)),
         MayFact::SuspendsExclusive(l) => MayFact::SuspendsExclusive(role(l)),
         MayFact::DropGuard(l, kind) => MayFact::DropGuard(role(l), kind),
-        MayFact::HeldBy(l, s) => MayFact::HeldBy(role(l), s),
+        MayFact::HeldBy(l, s, ty) => MayFact::HeldBy(role(l), s, ty),
         MayFact::Targets(l, s) => MayFact::Targets(role(l), s),
         MayFact::Parent(c, p) => MayFact::Parent(role(c), role(p)),
         MayFact::NeedsAddress(l, s) => MayFact::NeedsAddress(role(l), s),
@@ -680,7 +684,7 @@ fn rename_component_with_roles(
         DependencyTarget::Allocation(role) => DependencyTarget::Allocation(rename_allocation(role)),
         DependencyTarget::Loan(role) => DependencyTarget::Loan(role),
         DependencyTarget::Input(port) => DependencyTarget::Input(port),
-        DependencyTarget::CurrentThread => DependencyTarget::CurrentThread,
+        DependencyTarget::CurrentThread | DependencyTarget::ThreadLocalSharing => target,
     };
     let may = component
         .may
@@ -690,7 +694,9 @@ fn rename_component_with_roles(
             MayFact::Depends(slot, target) => {
                 MayFact::depends(rename_slot(slot), rename_target(target))
             }
-            MayFact::HeldBy(loan, slot) => MayFact::held_by(loan, rename_slot(slot)),
+            MayFact::HeldBy(loan, slot, covered) => {
+                MayFact::HeldBy(loan, rename_slot(slot), covered)
+            }
             MayFact::Targets(loan, slot) => MayFact::targets(loan, rename_slot(slot)),
             MayFact::NeedsAddress(loan, role) => MayFact::needs_address(loan, rename_storage(role)),
             MayFact::NeedsLifetime(loan, role) => {
@@ -783,14 +789,16 @@ fn may_mentions(
                     DependencyTarget::Cell(role) => storage.contains(role),
                     DependencyTarget::Allocation(role) => allocations.contains(role),
                     DependencyTarget::Loan(role) => loans.contains(role),
-                    DependencyTarget::Input(_) | DependencyTarget::CurrentThread => false,
+                    DependencyTarget::Input(_)
+                    | DependencyTarget::CurrentThread
+                    | DependencyTarget::ThreadLocalSharing => false,
                 }
         }
         MayFact::LiveLoan(loan)
         | MayFact::SuspendsExclusive(loan)
         | MayFact::DropGuard(loan, _)
         | MayFact::RestoreOnEnd(loan, _) => loans.contains(loan),
-        MayFact::HeldBy(loan, slot) | MayFact::Targets(loan, slot) => {
+        MayFact::HeldBy(loan, slot, _) | MayFact::Targets(loan, slot) => {
             loans.contains(loan) || slots.contains(slot)
         }
         MayFact::Parent(child, parent) => loans.contains(child) || loans.contains(parent),
@@ -929,7 +937,7 @@ fn filter_component(
                 | MayFact::SuspendsExclusive(loan)
                 | MayFact::DropGuard(loan, _)
                 | MayFact::RestoreOnEnd(loan, _)
-                | MayFact::HeldBy(loan, _)
+                | MayFact::HeldBy(loan, _, _)
                 | MayFact::Targets(loan, _)
                 | MayFact::NeedsAddress(loan, _)
                 | MayFact::NeedsLifetime(loan, _) => {
@@ -1020,7 +1028,7 @@ fn reference_targets(state: &AbstractState, slot: SlotId) -> BTreeSet<SlotId> {
             continue;
         };
         for fact in may {
-            if let MayFact::HeldBy(loan, holder) = fact {
+            if let MayFact::HeldBy(loan, holder, _) = fact {
                 if *holder == slot {
                     loans.insert(*loan);
                 }
@@ -1050,7 +1058,7 @@ fn exclusive_reference_target(state: &AbstractState, slot: SlotId, target: SlotI
             continue;
         };
         for fact in may {
-            if let MayFact::HeldBy(loan, holder) = fact {
+            if let MayFact::HeldBy(loan, holder, _) = fact {
                 if *holder == slot {
                     exclusive_loans.insert(*loan);
                 }
@@ -1167,12 +1175,12 @@ fn prune_external_value_loans(
     allowed.extend(caller_shape.env_field_slots(argument).iter().copied());
     let mut external = BTreeSet::new();
     for fact in &component.may {
-        if let MayFact::HeldBy(loan, holder) = fact {
+        if let MayFact::HeldBy(loan, holder, _) = fact {
             if allowed.contains(holder) {
                 continue;
             }
             let held_inside = component.may.iter().any(|candidate| {
-                matches!(candidate, MayFact::HeldBy(candidate_loan, holder)
+                matches!(candidate, MayFact::HeldBy(candidate_loan, holder, _)
                     if candidate_loan == loan && allowed.contains(holder))
             });
             let targets_argument = component.may.iter().any(|candidate| {
@@ -1663,7 +1671,7 @@ pub fn enter_call_with_suspended(
                     .may
                     .iter()
                     .filter_map(|fact| match fact {
-                        MayFact::HeldBy(loan, holder) if *holder == argument_slot => Some(*loan),
+                        MayFact::HeldBy(loan, holder, _) if *holder == argument_slot => Some(*loan),
                         _ => None,
                     })
                     .collect();
@@ -1681,7 +1689,7 @@ pub fn enter_call_with_suspended(
                     }
                     let overlaps_activation = component.may.iter().any(|fact| {
                         matches!(fact,
-                        MayFact::HeldBy(l, h) if ancestors.contains(l) && callee_slots.contains(h))
+                        MayFact::HeldBy(l, h, _) if ancestors.contains(l) && callee_slots.contains(h))
                     });
                     if overlaps_activation && !callee_loans.contains(&root) {
                         // The parent holders belong to earlier activations. The
@@ -1754,6 +1762,7 @@ pub fn enter_call_with_suspended(
                 &storage_rename,
                 &allocation_rename,
             );
+            summarize_unmapped_fields(caller_shape, base, &rename, &mut renamed.may);
             if !entry_rename.is_empty() {
                 renamed.may = renamed
                     .may
@@ -1790,7 +1799,7 @@ pub fn enter_call_with_suspended(
             for key in &keys {
                 if let Some(BaseState::Reachable { may, .. }) = caller_suspended.get_mut(key) {
                     may.retain(
-                        |fact| !matches!(fact, MayFact::HeldBy(_, holder) if *holder == argument_slot),
+                        |fact| !matches!(fact, MayFact::HeldBy(_, holder, _) if *holder == argument_slot),
                     );
                 }
             }
@@ -1944,7 +1953,7 @@ fn fact_mentions_loans(fact: &MayFact, loans: &BTreeSet<LoanRoleId>) -> bool {
         MayFact::LiveLoan(loan)
         | MayFact::SuspendsExclusive(loan)
         | MayFact::DropGuard(loan, _)
-        | MayFact::HeldBy(loan, _)
+        | MayFact::HeldBy(loan, _, _)
         | MayFact::Targets(loan, _)
         | MayFact::NeedsAddress(loan, _)
         | MayFact::NeedsLifetime(loan, _)
@@ -2095,7 +2104,7 @@ pub(super) fn enter_environment_call(
                 })
                 .collect();
             may.iter().any(|fact| match fact {
-                MayFact::HeldBy(loan, holder) => {
+                MayFact::HeldBy(loan, holder, _) => {
                     live.contains(loan)
                         && Some(*holder) != environment_holder
                         && may.iter().any(|target| {
@@ -2134,7 +2143,7 @@ pub(super) fn enter_environment_call(
         .filter_map(|(_, base)| base.may())
         .flat_map(|may| may.iter())
         .filter_map(|fact| match fact {
-            MayFact::HeldBy(loan, holder) if Some(*holder) == environment_holder => Some(*loan),
+            MayFact::HeldBy(loan, holder, _) if Some(*holder) == environment_holder => Some(*loan),
             _ => None,
         })
         .collect();
@@ -2326,6 +2335,26 @@ fn map_env_field_pair(
     }
 }
 
+/// A call can erase prepared array indices. Retain the public restrictions
+/// of each unmapped subtree on its nearest mapped ancestor.
+fn summarize_unmapped_fields(
+    shape: &ContextShape,
+    base: &BaseState,
+    mapping: &BTreeMap<SlotId, SlotId>,
+    output: &mut BTreeSet<MayFact>,
+) {
+    let BaseState::Reachable { may, must } = base else {
+        return;
+    };
+    for (&source, &target) in mapping {
+        for &field in shape.field_children(source) {
+            if !mapping.contains_key(&field) {
+                super::thread::summary(shape, may, must, field).introduce(target, output);
+            }
+        }
+    }
+}
+
 /// Match the structural field slots below two aggregate roots, which may come
 /// from different prepared shapes.
 fn field_pairs_between(
@@ -2435,11 +2464,12 @@ fn field_may_fact(
         DependencyTarget::Allocation(role) => allocations.contains_key(&role),
         DependencyTarget::Loan(_)
         | DependencyTarget::Input(_)
-        | DependencyTarget::CurrentThread => false,
+        | DependencyTarget::CurrentThread
+        | DependencyTarget::ThreadLocalSharing => false,
     };
     let mentions = match fact {
         MayFact::Depends(slot, target) => slots.contains_key(slot) || maps_target(*target),
-        MayFact::HeldBy(_, slot) | MayFact::Targets(_, slot) => slots.contains_key(slot),
+        MayFact::HeldBy(_, slot, _) | MayFact::Targets(_, slot) => slots.contains_key(slot),
         MayFact::Cardinality(slot, _)
         | MayFact::Initialization(slot, _)
         | MayFact::FieldInitialization(slot, _)
@@ -2470,7 +2500,7 @@ fn field_may_fact(
             };
             MayFact::depends(rename_slot(slot), target)
         }
-        MayFact::HeldBy(loan, slot) => MayFact::held_by(loan, rename_slot(slot)),
+        MayFact::HeldBy(loan, slot, covered) => MayFact::HeldBy(loan, rename_slot(slot), covered),
         MayFact::Targets(loan, slot) => MayFact::targets(loan, rename_slot(slot)),
         MayFact::Cardinality(slot, class) => MayFact::cardinality(rename_slot(slot), class),
         MayFact::Initialization(slot, alternative) => {
@@ -2672,7 +2702,7 @@ pub fn apply_callable_exit(
                 continue;
             };
             for fact in may {
-                if let MayFact::HeldBy(loan, holder) = fact {
+                if let MayFact::HeldBy(loan, holder, _) = fact {
                     if *holder == caller_field {
                         preserved_loans.insert(*loan);
                     }
@@ -2720,7 +2750,7 @@ pub fn apply_callable_exit(
         let frame_loans = may
             .iter()
             .filter_map(|fact| match fact {
-                MayFact::HeldBy(loan, holder) if frame_locals.contains(holder) => Some(*loan),
+                MayFact::HeldBy(loan, holder, _) if frame_locals.contains(holder) => Some(*loan),
                 _ => None,
             })
             .collect();
@@ -2757,9 +2787,9 @@ pub fn apply_callable_exit(
         // only when the callee ended it and no remaining caller holder or
         // child needs it. Its external target then regains access.
         let ended: BTreeSet<_> = before.iter().filter_map(|fact| match fact {
-            MayFact::HeldBy(loan, holder) if caller_field_set.contains(holder)
+            MayFact::HeldBy(loan, holder, _) if caller_field_set.contains(holder)
                 && !after.contains(&MayFact::live_loan(*loan))
-                && !may.iter().any(|f| matches!(f, MayFact::HeldBy(l, _) | MayFact::Parent(_, l) if l == loan)) => Some(*loan),
+                && !may.iter().any(|f| matches!(f, MayFact::HeldBy(l, _, _) | MayFact::Parent(_, l) if l == loan)) => Some(*loan),
             _ => None,
         }).collect();
         if !ended.is_empty() {
@@ -2806,7 +2836,7 @@ fn loan_retained_outside(base: &BaseState, loan: LoanRoleId, removed: &BTreeSet<
         return false;
     };
     may.iter().any(|fact| match fact {
-        MayFact::HeldBy(candidate, holder) => *candidate == loan && !removed.contains(holder),
+        MayFact::HeldBy(candidate, holder, _) => *candidate == loan && !removed.contains(holder),
         MayFact::Targets(candidate, _) => *candidate == loan && false,
         _ => false,
     })
@@ -2822,7 +2852,7 @@ fn state_holds_loan(
             may.iter().any(|fact| {
                 matches!(
                     fact,
-                    MayFact::HeldBy(candidate, holder)
+                    MayFact::HeldBy(candidate, holder, _)
                         if *candidate == loan && !excluded_holders.contains(holder)
                 )
             })
@@ -2864,7 +2894,7 @@ fn preserved_domain_component(
         };
         let mut loans = BTreeSet::new();
         for fact in may {
-            if let MayFact::HeldBy(loan, holder) = fact {
+            if let MayFact::HeldBy(loan, holder, _) = fact {
                 if targets.contains(holder) {
                     let targets_elsewhere = may.iter().any(|target| {
                         matches!(target, MayFact::Targets(candidate, slot) if candidate == loan && !targets.contains(slot))
@@ -2882,7 +2912,9 @@ fn preserved_domain_component(
                 | MayFact::NeedsAddress(loan, _)
                 | MayFact::NeedsLifetime(loan, _) => loans.contains(loan),
                 MayFact::Parent(child, parent) => loans.contains(child) || loans.contains(parent),
-                MayFact::HeldBy(loan, holder) => loans.contains(loan) || targets.contains(holder),
+                MayFact::HeldBy(loan, holder, _) => {
+                    loans.contains(loan) || targets.contains(holder)
+                }
                 _ => false,
             };
             if include {
@@ -2955,7 +2987,7 @@ fn returned_lender_targets(
         let returned_loans: BTreeSet<LoanRoleId> = may
             .iter()
             .filter_map(|fact| match fact {
-                MayFact::HeldBy(loan, holder) if return_slots.contains(holder) => Some(*loan),
+                MayFact::HeldBy(loan, holder, _) if return_slots.contains(holder) => Some(*loan),
                 _ => None,
             })
             .collect();
@@ -3269,8 +3301,9 @@ pub fn apply_exit_labeled(
                 }
             }
         }
-        let renamed =
+        let mut renamed =
             rename_component_with_roles(&component, &slot_map, &storage_map, &allocation_map);
+        summarize_unmapped_fields(&callee.shape, base, &slot_map, &mut renamed.may);
         let (preserve_slots, preserve_storage, mut preserve_allocations) = preserve_sets(
             caller_shape,
             super::transfer::subtree_slots(caller_shape, mapping.caller_destination_slot)
@@ -3626,7 +3659,7 @@ pub fn apply_exit_labeled(
         for key in keys {
             if let Some(BaseState::Reachable { may, .. }) = result.get_mut(&key) {
                 may.retain(|fact| {
-                    !matches!(fact, MayFact::HeldBy(_, holder)
+                    !matches!(fact, MayFact::HeldBy(_, holder, _)
                         if mapping.consumed_argument_slots.contains(holder))
                 });
             }
@@ -3743,7 +3776,7 @@ fn shared_slice_ranges(
         };
         let mut covered = false;
         for fact in may {
-            let MayFact::HeldBy(loan, slot) = fact else {
+            let MayFact::HeldBy(loan, slot, _) = fact else {
                 continue;
             };
             if *slot != holder || !may.contains(&MayFact::targets(*loan, target)) {

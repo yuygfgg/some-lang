@@ -26,6 +26,27 @@ pub(super) fn path(parts: &[&str], span: Span) -> PathExpr {
     }
 }
 
+pub(super) fn marker_impl(
+    marker: &str,
+    receiver: Type,
+    generics: Vec<GenericParam>,
+    unsafe_: bool,
+    negative: bool,
+) -> Item {
+    let span = receiver.span;
+    Item {
+        exported: false,
+        kind: ItemKind::MarkerImpl(MarkerImpl {
+            interface: path(&[marker], span),
+            receiver,
+            generics,
+            unsafe_,
+            negative,
+        }),
+        span,
+    }
+}
+
 pub(super) fn unary(op: UnaryOp, expr: Expr) -> Expr {
     let span = expr.span;
     Expr {

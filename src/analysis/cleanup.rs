@@ -245,7 +245,7 @@ pub fn ordered_cleanup_roots(
 
     // A root holding a loan that targets another root is destroyed first.
     for fact in may {
-        if let MayFact::HeldBy(loan, holder) = fact {
+        if let MayFact::HeldBy(loan, holder, _) = fact {
             let Some(holder_root) = root_for_slot(&regions, *holder) else {
                 continue;
             };

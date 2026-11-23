@@ -37,6 +37,8 @@ pub struct Item {
 pub enum ItemKind {
     Interface(InterfaceDef),
     InterfaceAlias(InterfaceAlias),
+    Marker(MarkerDef),
+    MarkerImpl(MarkerImpl),
     Impl(ImplDef),
     Struct(StructDef),
     Enum(EnumDef),
@@ -80,6 +82,25 @@ pub struct InterfaceDef {
     pub function: FnDef,
     /// Index of the first parameter to the right of the dependency arrow.
     pub determined_from: Option<usize>,
+    pub unsafe_: bool,
+    /// Implementations must belong to the operation's or receiver's package.
+    pub owned: bool,
+}
+
+/// An interface predicate without a callable operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkerDef {
+    pub name: String,
+    pub name_span: Span,
+    pub unsafe_: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkerImpl {
+    pub interface: PathExpr,
+    pub receiver: Type,
+    pub generics: Vec<GenericParam>,
+    pub negative: bool,
     pub unsafe_: bool,
 }
 

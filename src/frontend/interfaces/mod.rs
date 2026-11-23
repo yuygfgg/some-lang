@@ -144,19 +144,27 @@ struct Elaborator {
 
 pub(crate) fn elaborate(
     mut file: File,
+    owners: crate::package::ModuleOwners,
 ) -> Result<(File, annotations::Annotations), Vec<Diagnostic>> {
     let prelude = crate::types::prelude::source_declarations();
     file.items.extend(
         prelude
             .items
             .iter()
-            .filter(|i| matches!(i.kind, ItemKind::Interface(_) | ItemKind::InterfaceAlias(_)))
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    ItemKind::Interface(_) | ItemKind::InterfaceAlias(_) | ItemKind::Marker(_)
+                )
+            })
             .cloned(),
     );
-    let mut registry = Registry::collect(&file)?;
+    let mut registry = Registry::collect_in(&file, owners)?;
     for item in &prelude.items {
         if let ItemKind::Impl(decl) = &item.kind {
-            registry.register_frame_step(decl).map_err(|e| vec![e])?;
+            if matches!(&decl.interface.segments[..], [op] if op.name == "next") {
+                registry.register_frame_step(decl).map_err(|e| vec![e])?;
+            }
         }
     }
     let mut this = Elaborator {
@@ -342,6 +350,7 @@ impl Elaborator {
                 *item = fn_item(f);
             }
             ItemKind::Impl(_) | ItemKind::InterfaceAlias(_) => return Ok(false),
+            ItemKind::Marker(_) | ItemKind::MarkerImpl(_) => {}
             ItemKind::Fn(f) | ItemKind::Destructor(f) => {
                 self.function(f, Bindings::new(), false)?
             }
@@ -495,7 +504,7 @@ impl Elaborator {
         let expected = scope.result.clone();
         self.block(&mut f.body, &mut scope, expected.as_ref())?;
         f.generics = if generic {
-            generics_with_hidden(&f.generics)
+            self.registry.lowered_parameters(&f.generics)?
         } else {
             vec![]
         };

@@ -1,0 +1,44 @@
+// Owned operations accept implementations from the operation or receiver package.
+export owned interface<T> fn clone(value: &T) -> T = .clone;
+export interface Clone = clone;
+
+// A callable copy requires positive Copy evidence. Its absence also covers
+// erased representations for which neither Copy nor !Copy can be proved.
+owned interface<T> fn copy_value(value: &T) -> T;
+impl<T: Copy> copy_value(value: &T) -> T { *value }
+impl<T: Copy> clone(value: &T) -> T { copy_value(value) }
+
+impl<T: Clone> clone(value: &Box<T>) -> Box<T> {
+    boxed(clone(&**value))
+}
+
+impl<T: Clone> clone(value: &Array<T>) -> Array<T> {
+    let @result = array::<T>();
+    for (item in &value[..]) {
+        push(&mut result, clone(item));
+    }
+    move result
+}
+
+impl<T: Clone + !copy_value> clone(value: &Option<T>) -> Option<T> {
+    match (value) {
+        Option::Some(item) => Option::Some(clone(item)),
+        Option::None => Option::None,
+    }
+}
+
+fn clone_result<T: Clone, E: Clone>(value: &Result<T, E>) -> Result<T, E> {
+    match (value) {
+        Result::Ok(item) => Result::Ok(clone(item)),
+        Result::Err(error) => Result::Err(clone(error)),
+    }
+}
+
+impl<T: Clone + !copy_value, E: Clone> clone(value: &Result<T, E>) -> Result<T, E> {
+    clone_result(value)
+}
+impl<T: Copy, E: Clone + !copy_value> clone(value: &Result<T, E>) -> Result<T, E> {
+    clone_result(value)
+}
+
+impl<T> clone(value: &Shared<T>) -> Shared<T> { retain(value) }

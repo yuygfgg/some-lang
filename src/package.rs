@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::ids::FileId;
 use crate::native::DarwinTarget;
 
 pub(crate) const MANIFEST: &str = "some.toml";
@@ -272,6 +273,48 @@ impl Manifest {
         }
         self.package.root = root;
         Ok(self)
+    }
+}
+
+/// Package identity for source declarations, independent of module aliases.
+#[derive(Default)]
+pub(crate) struct ModuleOwners(BTreeMap<FileId, PathBuf>);
+
+impl ModuleOwners {
+    pub(crate) fn same_package(&self, left: FileId, right: FileId) -> bool {
+        left == right
+            || self
+                .0
+                .get(&left)
+                .is_some_and(|owner| Some(owner) == self.0.get(&right))
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        file: FileId,
+        path: &Path,
+        packages: &Packages,
+        entry: &Path,
+        sdk_root: &Path,
+    ) {
+        // A nested dependency has its own package even when the project root contains it.
+        let owner = path.ancestors().skip(1).find(|parent| {
+            *parent == sdk_root
+                || *parent == Path::new(sdk::ROOT)
+                || packages
+                    .manifests
+                    .values()
+                    .any(|m| m.package.root == *parent)
+                || parent.join(MANIFEST).is_file()
+        });
+        let owner = owner.unwrap_or_else(|| {
+            if path.starts_with(entry) {
+                entry
+            } else {
+                path.parent().unwrap_or(path)
+            }
+        });
+        self.0.insert(file, owner.to_path_buf());
     }
 }
 

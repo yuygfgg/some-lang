@@ -327,10 +327,10 @@ fn compile_loaded(
     } else {
         Prelude::new(&mut types)
     };
-    let (parsed, uses_interfaces) =
+    let (parsed, uses_interfaces, owners) =
         modules::load(sources, file, path, std_root, &prelude, &mut packages)?;
     let (parsed, interface_arguments) = if uses_interfaces {
-        crate::frontend::interfaces::elaborate(parsed)
+        crate::frontend::interfaces::elaborate(parsed, owners)
             .map_err(|errors| CompileFailure::new(CompileStage::Check, errors))?
     } else {
         (parsed, Default::default())

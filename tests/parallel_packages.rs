@@ -77,7 +77,7 @@ fn publish_makes_the_updated_payload_available_to_another_handle() {
     let src = r#"
 fn main() -> void {
     let first = shared(4);
-    let other = retain(&first);
+    let other = first.clone();
     match (try_claim(&first)) {
         Option::Some(@c) => {
             match (try_claim(&other)) {

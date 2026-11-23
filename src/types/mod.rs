@@ -4,6 +4,7 @@ pub mod definitions;
 pub mod ffi;
 pub mod infer;
 pub mod interner;
+pub mod markers;
 #[path = "../prelude/mod.rs"]
 pub mod prelude;
 pub mod properties;

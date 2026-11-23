@@ -345,6 +345,31 @@ Owned types — `Array<T>`, `Box<T>`, `&mut T`, generator frames, types with a d
 
 A move leaves its source vacant (whether a local, struct field, or array element). Reading a vacant place before reinitializing it is a compile-time error.
 
+A `Copy` bound makes the same rule available in a generic function. Each read
+of `*x` in this example produces a separate value. The caller keeps the original.
+
+```text
+fn twice<T: Copy>(x: &T) -> (T, T) { (*x, *x) }
+```
+
+Use `impl !Copy for Permit;` in the package that defines `Permit` to require
+explicit moves even when all fields are copyable. Shared references to a
+`Permit` still copy. An explicit positive `Copy` implementation must satisfy
+the same field and destructor rules as an inferred implementation.
+
+Use `clone(&x)` or `x.clone()` to request a second value explicitly. Every
+`Copy` type has a standard `Clone` implementation. Cloning a `Box<T>`
+allocates a new box and clones its payload. Cloning an `Array<T>` allocates a
+separate array and clones each element. Cloning a `Shared<T>` retains the same
+shared storage. A package can implement `clone` for its own type. To keep a
+type unique, restrict its construction, exclude `Copy`, and omit `clone`.
+If a local declaration uses the name `clone`, use `import /clone as copying;`
+and call `copying::clone(&x)` to select the standard operation.
+
+A stored `fn(...)` can carry a closure. Its signature alone supplies no
+`Copy`, `Send`, or `Sync` guarantee. An ordinary read or a task capture can
+still use the properties of the actual closure environment.
+
 ### Shared and Exclusive Borrows
 
 Borrowing is explicit:
@@ -1104,6 +1129,18 @@ impl<T: fmt::Format> fmt::format(pair: &Pair<T>, out: &mut fmt::Formatter) {
 
 The compiler collects all `impl` blocks across every module in the import graph. A call must match exactly one applicable `impl`; overlapping implementations are ambiguous regardless of import order.
 
+The qualifier `owned` on an interface operation restricts its implementations
+to the package that defines the operation or the package that defines the
+receiver type. The standard `clone` operation uses this rule.
+
+A marker interface has no methods. Declare one with `interface Tag;`.
+A marker can appear in a generic bound or a constraint alias. A package can
+declare `impl Tag for Record;` or `impl !Tag for Record;` for its own record.
+A declaration such as `impl<T> !Copy for Permit<T>;` applies to all
+instantiations. A negative implementation is a decision by the type owner.
+A negative bound such as `T: !Copy` asks the compiler to prove that decision
+or establish the negative property from the type's structure.
+
 ### Functional Dependencies
 
 An interface can declare output types determined by its inputs using `->`. In `<C -> Item>`, each receiver type `C` uniquely determines `Item`:
@@ -1300,6 +1337,32 @@ For a full end-to-end example combining matrices, row partitioning, checked stri
   - The native runtime runs tasks on a multi-threaded worker pool using growable segmented stacks (starting at 1 KiB). Each worker executes its ready queue in FIFO order; blocking on `join`, `/wait`, or `/io` parks the task so its worker can run another task. Busy loops do not yield, so a spinning task can delay other tasks on the same worker. Purely scalar programs can run directly on the process stack without starting the scheduler.
   - Configure the native worker pool with `SOME_WORKERS` (`1`–`256`, default `2`) and print shutdown metrics with `SOME_SCHEDULER_STATS=1`.
 
+### Transferring and Sharing Values
+
+`T: Send` guarantees that a task can transfer ownership of a value of type
+`T` across a thread boundary. This includes running its destructor on the
+destination thread. `T: Sync` guarantees that tasks on different threads can
+use shared references to the same `T`. Sending `&T` requires shared access
+to its target. Sending `&mut T` transfers exclusive access. The caller must
+keep the target alive in both cases.
+
+`Shared<T>` provides both guarantees when `T: Send`. Each task must obtain
+an exclusive claim before it can access the payload. Publishing the claim
+makes the updated payload available to the next claimant.
+
+The compiler derives these properties from stored fields. A library can
+exclude either marker independently. A library that knows an external resource
+supports transfer can declare `unsafe impl Send for Decoder;`. If the
+resource permits access from only one thread at a time, the library can also
+declare `impl !Sync for Decoder;`. The author of an unsafe implementation
+must verify the native operations, ownership protocol, and destruction rules.
+
+A generic bound describes all values of its type. At a task boundary, the
+checker also tracks the actual captures, active variants, and returned loans.
+An empty `Option` can cross the boundary even when its payload type contains
+a thread-bound handle. A joined result that carries a borrow keeps the lender
+borrowed until the result releases it.
+
 ### Scalar Atomics
 
 `Atomic<T>` supports `bool` and integer scalars with **sequential consistency** across shared references (`&Atomic<T>`):
@@ -1362,7 +1425,7 @@ fn main() -> void {
 
 ### The Prelude
 
-Every module automatically sees the built-in prelude ([std/prelude/prelude.lang](../std/prelude/prelude.lang)):
+Every module has access to the built-in types and operations. The compiler embeds the [built-in declarations](../std/prelude/builtins/). The prelude also supplies ordinary library bodies for cloning and output.
 
 | Area | Operations |
 | --- | --- |
@@ -1458,7 +1521,7 @@ Note that a blocking C call still occupies its worker thread; for asynchronous C
 **Opaque handle rules**:
 - An opaque handle is a nullable, typed, copyable C pointer (`void *`). Test for null with `ffi_is_null(handle)`.
 - Wrap raw handles as `private` fields inside an owning struct with a `drop` destructor.
-- Handles are thread-affine: the checker rejects moving a handle across tasks or storing it in `Shared<T>`.
+- Raw handles have thread affinity by default. A local `Shared<T>` retains that affinity. Transferring the handle across tasks requires the applicable `Send` or `Sync` guarantee.
 
 **C ABI mapping** (the compiler generates a C prototype header and includes it when compiling `--c-shim` files so Clang catches signature mismatches):
 

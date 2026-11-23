@@ -24,6 +24,31 @@ pub(super) struct Layout {
     args: Vec<Type>,
 }
 
+pub(super) fn aggregate_parts(
+    kind: &mut ItemKind,
+) -> Option<(&mut String, &mut Vec<GenericParam>, Vec<&mut Type>)> {
+    Some(match kind {
+        ItemKind::Struct(s) => (
+            &mut s.name,
+            &mut s.generics,
+            s.fields.iter_mut().map(|f| &mut f.ty).collect(),
+        ),
+        ItemKind::Enum(e) => (
+            &mut e.name,
+            &mut e.generics,
+            e.variants
+                .iter_mut()
+                .filter_map(|v| match &mut v.payload {
+                    VariantPayload::Tuple(ts) => Some(ts),
+                    _ => None,
+                })
+                .flatten()
+                .collect(),
+        ),
+        _ => return None,
+    })
+}
+
 fn receiver(f: &FnDef) -> Option<&TypePathSegment> {
     let [p] = f.params.as_slice() else {
         return None;
@@ -139,26 +164,8 @@ impl Elaborator {
     }
 
     pub(super) fn aggregate(&mut self, item: &mut Item, layout: Option<&Layout>) -> Outcome<()> {
-        let (name, params, fields): (_, _, Vec<&mut Type>) = match &mut item.kind {
-            ItemKind::Struct(s) => (
-                &mut s.name,
-                &mut s.generics,
-                s.fields.iter_mut().map(|f| &mut f.ty).collect(),
-            ),
-            ItemKind::Enum(e) => (
-                &mut e.name,
-                &mut e.generics,
-                e.variants
-                    .iter_mut()
-                    .filter_map(|v| match &mut v.payload {
-                        VariantPayload::Tuple(ts) => Some(ts),
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect(),
-            ),
-            _ => unreachable!("aggregate declaration"),
-        };
+        let (name, params, fields) =
+            aggregate_parts(&mut item.kind).expect("aggregate declaration");
         let mut scope = Scope::default();
         if let Some(layout) = layout {
             *name = layout.name.clone();
@@ -172,7 +179,7 @@ impl Elaborator {
             params.clear();
         } else {
             scope.assumptions = params.clone();
-            *params = generics_with_hidden(params);
+            *params = self.registry.lowered_parameters(params)?;
         }
         for field in fields {
             *field = self.lower_ty(field, &scope)?;
@@ -198,6 +205,10 @@ impl Elaborator {
         };
         self.aggregate(&mut item, Some(&layout))?;
         out.push(item);
+        out.extend(
+            self.registry
+                .specialized_markers(&layout.original, &named(&layout.name, vec![], span)),
+        );
 
         if let Some(mut hook) = self.layouts.hooks.get(&layout.original).cloned() {
             let head = receiver(&hook).unwrap();

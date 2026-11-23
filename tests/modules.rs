@@ -558,3 +558,65 @@ fn splitting_the_row_pipeline_preserves_its_output() {
     p.write("main.lang", &format!("import processing;\nfn main(){main}"));
     assert_eq!(p.success(&["run", "--test-output"]), expected);
 }
+
+#[test]
+fn default_clone_preserves_values_and_allocates_distinct_owners() {
+    let p = Project::new(&[(
+        "main.lang",
+        r#"
+        fn duplicate_option<T: Clone>(value: &Option<T>) -> Option<T> { clone(value) }
+        fn duplicate_result<T: Clone, E: Clone>(value: &Result<T, E>) -> Result<T, E> {
+            clone(value)
+        }
+
+        fn main() -> void {
+            let original: Array<Box<i64>> = [boxed(7)];
+            let @copy = original.clone();
+            *copy[0] = 9;
+            print_i64(*original[0]);
+            print_i64(*copy[0]);
+
+            let some: Option<Box<i64>> = Option::Some(boxed(3));
+            match (duplicate_option(&some)) {
+                Option::Some(value) => { print_i64(*value); },
+                Option::None => { abort(); },
+            }
+            let result: Result<i64, Box<i64>> = Result::Err(boxed(5));
+            match (duplicate_result(&result)) {
+                Result::Ok(_) => { abort(); },
+                Result::Err(value) => { print_i64(*value); },
+            }
+            let plain = Option::Some(8);
+            match (plain.clone()) {
+                Option::Some(n) => { print_i64(n); },
+                Option::None => { abort(); },
+            }
+        }
+    "#,
+    )]);
+    p.success(&["check"]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"79358");
+}
+
+#[test]
+fn a_negative_clone_constraint_observes_default_implementations() {
+    let p = Project::new(&[(
+        "main.lang",
+        r#"
+        fn unique<T: !Clone>(x: &T) -> void {}
+        fn main() -> void { let scalar = 8; unique(&scalar); }
+    "#,
+    )]);
+    p.rejected_at("main.lang", "negative bound");
+}
+
+#[test]
+fn a_local_clone_can_use_the_qualified_library_operation() {
+    let p = Project::new(&[(
+        "main.lang",
+        "import /clone as copying;
+         fn clone(value: &i64) -> i64 { copying::clone(value) + 1 }
+         fn main() -> void { let x = 5; print_i64(clone(&x)); print_i64(x.clone()); }",
+    )]);
+    assert_eq!(p.success(&["run", "--test-output"]), b"65");
+}

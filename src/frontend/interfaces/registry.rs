@@ -1,5 +1,6 @@
 //! Whole-program interface selection over module-resolved source types.
 mod bounds;
+mod markers;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -24,12 +25,12 @@ struct Implementation {
     signature_bindings: Bindings,
 }
 
-#[derive(Default)]
 pub(crate) struct Registry {
     frame_step: Option<(String, Span)>,
     operations: BTreeMap<String, InterfaceDef>,
     aliases: BTreeMap<String, InterfaceAlias>,
     impls: BTreeMap<String, Vec<Implementation>>,
+    markers: markers::Markers,
 }
 
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -97,8 +98,22 @@ impl Registry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn collect(file: &File) -> Result<Self, Vec<Diagnostic>> {
-        let mut r = Self::default();
+        Self::collect_in(file, Default::default())
+    }
+
+    pub(crate) fn collect_in(
+        file: &File,
+        owners: crate::package::ModuleOwners,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let mut r = Self {
+            frame_step: None,
+            operations: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            impls: BTreeMap::new(),
+            markers: markers::Markers::collect(file, owners)?,
+        };
         let mut diagnostics = Vec::new();
         let mut names = BTreeMap::new();
         let reserved: BTreeSet<_> = crate::types::prelude::source_declarations()
@@ -129,6 +144,7 @@ impl Registry {
                     r.aliases.insert(alias.name.clone(), alias.clone());
                     (&alias.name, alias.name_span, true)
                 }
+                ItemKind::Marker(marker) => (&marker.name, marker.name_span, true),
                 ItemKind::Struct(v) => (&v.name, v.name_span, false),
                 ItemKind::Enum(v) => (&v.name, v.name_span, false),
                 ItemKind::Fn(v) => (&v.name, v.name_span, false),
@@ -174,6 +190,8 @@ impl Registry {
                 ItemKind::Interface(f) => &f.function.generics,
                 ItemKind::InterfaceAlias(f) => &f.generics,
                 ItemKind::Impl(f) => &f.function.generics,
+                ItemKind::MarkerImpl(i) => &i.generics,
+                ItemKind::Marker(_) => continue,
                 ItemKind::Gen(f) => &f.generics,
                 ItemKind::Invalid => continue,
             };
@@ -187,6 +205,11 @@ impl Registry {
                 if let Err(e) = r.add_impl(i) {
                     diagnostics.push(e);
                 }
+            }
+        }
+        if diagnostics.is_empty() {
+            if let Err(e) = r.collect_shapes(file) {
+                diagnostics.push(e);
             }
         }
         // Bounds on an operation's own parameters are part of its signature.
@@ -317,6 +340,22 @@ impl Registry {
             .into_iter()
             .map(|p| p.name.clone())
             .collect();
+        if op.owned {
+            let receiver = head.first().ok_or_else(|| {
+                error(
+                    sig.span,
+                    "an owned interface needs a receiver type parameter",
+                )
+            })?;
+            if !self.markers.owns_operation_or_receiver(
+                imp.span.file,
+                sig.span.file,
+                receiver,
+                &vars,
+            ) {
+                return Err(error(imp.span, "an owned interface implementation must belong to the operation's or receiver's package"));
+            }
+        }
         let mut known = BTreeSet::new();
         for t in head.iter().take(op.determined_from.unwrap_or(head.len())) {
             names_in(t, &mut known);

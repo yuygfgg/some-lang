@@ -7,6 +7,7 @@ use super::registry::{same_type, substitute, type_key, Bindings, Registry};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::ast::*;
 use crate::ids::Span;
+use crate::types::{markers::Marker, RefMode};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -24,6 +25,8 @@ struct Layout {
     mutable: bool,
     parameters: Vec<GenericParam>,
     receivers: Vec<Type>,
+    /// Missing thread guarantees stay inaccessible after erasure.
+    excluded_markers: Vec<&'static str>,
 }
 
 impl Layout {
@@ -319,6 +322,17 @@ impl DynamicViews {
             .map(|arg| self.lower_type(arg, assumptions, reg, &mut specializes))
             .collect::<Result<Vec<_>, _>>()?;
         let erased = super::named(&name, arguments, ty.span);
+        let markers = reg.view_marker_facts(path, ty.span)?;
+        let mode = if mutable {
+            RefMode::Exclusive
+        } else {
+            RefMode::Shared
+        };
+        let excluded_markers = [Marker::Send, Marker::Sync]
+            .into_iter()
+            .filter(|m| markers.get(m.through_reference(mode).name()) != Some(&true))
+            .map(Marker::name)
+            .collect();
         self.layouts.entry(name.clone()).or_insert_with(|| Layout {
             span: ty.span,
             mutable,
@@ -330,6 +344,7 @@ impl DynamicViews {
                 })
                 .collect(),
             receivers: vec![],
+            excluded_markers,
         });
         let index = self.views.len();
         self.indices.insert(type_key(ty), index);
@@ -717,6 +732,20 @@ impl DynamicViews {
                 exported: false,
                 span,
             });
+            for &marker in &layout.excluded_markers {
+                let args = layout
+                    .parameters
+                    .iter()
+                    .map(|p| ident_type(&p.name, span))
+                    .collect();
+                items.push(super::build::marker_impl(
+                    marker,
+                    super::named(name, args, span),
+                    layout.parameters.clone(),
+                    false,
+                    true,
+                ));
+            }
         }
         for (index, view) in self.views.iter().enumerate() {
             let span = view.syntax.span;

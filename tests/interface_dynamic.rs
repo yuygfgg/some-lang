@@ -34,6 +34,41 @@ const MEASURE: &str = r#"
 "#;
 
 #[test]
+fn shared_dynamic_receivers_carry_their_declared_thread_guarantees() {
+    let header = r#"
+        interface<T> fn read(x: &T) -> i64;
+        interface Worker = read + Sync;
+        interface Local = Worker - Sync;
+        struct Packet { value: &dyn Worker; }
+        impl read(x: &i64) -> i64 { *x }
+        fn transferable<T: Send>(x: &T) -> void {}
+    "#;
+    expect_output(
+        &format!(
+            r#"{header}
+        fn main() -> void {{
+            let n = 41;
+            let v: &dyn Worker = &n;
+            let packet = Packet {{ value: v }};
+            transferable(&packet);
+            transferable(&v);
+            let t = spawn(|| with (value=v) read(value));
+            print_i64(join(move t));
+        }}"#
+        ),
+        b"41",
+    );
+    let source = format!(
+        "{header} fn bad(v: &dyn Local) -> void {{ transferable(&v); }} fn main() -> void {{}}"
+    );
+    let diagnostics = compile_mir_test_source("view.lang", &source).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("Send")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn generic_aggregate_fields_preserve_dynamic_arguments() {
     expect_output(
         r#"

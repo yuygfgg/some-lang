@@ -18,7 +18,7 @@ fn main() -> void {
     print_index(w::select(&both));
     w::add(&both, &first);
     w::add(&both, &second);
-    let sender = w::retain_event(&second);
+    let sender = second.clone();
     let task = spawn(|| with (e = move sender) {
         w::signal(&e);
         w::signal(&e);
@@ -29,7 +29,7 @@ fn main() -> void {
 
     let other = w::selector();
     w::add(&other, &first);
-    let cancel = w::retain_selector(&other);
+    let cancel = other.clone();
     let stop = spawn(|| with (s = move cancel) w::cancel(&s));
     print_index(w::select(&other));
     join(move stop);

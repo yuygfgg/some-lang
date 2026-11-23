@@ -36,13 +36,6 @@ use crate::types::ffi::ForeignValue;
 use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
 
-fn contains_thread_bound_value(state: &AbstractState) -> bool {
-    state
-        .iter()
-        .filter_map(|(_, base)| base.may())
-        .any(|may| may.iter().any(MayFact::requires_current_thread))
-}
-
 mod container_drops;
 mod destructors;
 mod parking;
@@ -825,7 +818,7 @@ impl<'a> ProgramSolver<'a> {
                         return false;
                     }
                     may.iter().any(|holder| match holder {
-                        MayFact::HeldBy(candidate, holder)
+                        MayFact::HeldBy(candidate, holder, _)
                             if candidate == loan
                                 && shape.frame_value(*holder).is_none()
                                 && shape.frame_value_owner(*holder).is_some() =>
@@ -1796,11 +1789,19 @@ impl<'a> ProgramSolver<'a> {
                     return Ok(());
                 }
             };
-            if *target == CallTarget::Spawn && contains_thread_bound_value(&callee_entry) {
+            if *target == CallTarget::Spawn
+                && callable_slot.is_some_and(|slot| {
+                    super::thread::blocks_send(
+                        &self.context_shapes[&context],
+                        &input,
+                        &BTreeSet::from([slot]),
+                    )
+                })
+            {
                 self.mark_bad_at(
                     context,
                     point,
-                    "a worker cannot capture a thread-bound C handle",
+                    "the capture is thread-bound: crossing into a worker requires Send for ownership and Sync for shared access",
                 );
                 return Ok(());
             }
@@ -2388,7 +2389,7 @@ impl<'a> ProgramSolver<'a> {
                 let receiver_holds_internal = may.iter().any(|fact| {
                     matches!(
                         fact,
-                        MayFact::HeldBy(loan, holder)
+                        MayFact::HeldBy(loan, holder, _)
                             if *holder == receiver && *loan == internal
                     )
                 });
@@ -2798,7 +2799,7 @@ impl<'a> ProgramSolver<'a> {
                 context,
                 point,
                 if call == IntrinsicCall::SharedPublish {
-                    "cannot publish: the payload must be full and all retained loans must satisfy the group's publication contract".to_owned()
+                    "cannot publish: the payload must be full, transferable with Send, and all retained loans must satisfy the group's publication contract".to_owned()
                 } else {
                     format!("intrinsic call {call:?} rejected its arguments")
                 },
@@ -2971,14 +2972,23 @@ impl<'a> ProgramSolver<'a> {
             .iter()
             .map(|(label, state)| (*label, state.clone()))
             .collect();
+        let returned =
+            matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn)).then(|| {
+                super::thread::returned_slots(
+                    &callee_shape.shape,
+                    &callee_data.key().entry,
+                    waiter.mapping.callee_return_slot,
+                )
+            });
         for (label, exit) in &exits {
-            if matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn))
-                && contains_thread_bound_value(exit)
+            if returned
+                .as_ref()
+                .is_some_and(|roots| super::thread::blocks_send(&callee_shape.shape, exit, roots))
             {
                 self.mark_bad_at(
                     waiter.caller,
                     waiter.call_point,
-                    "a worker cannot return a thread-bound C handle to its caller",
+                    "the worker would return a thread-bound value: crossing back requires Send for ownership and Sync for shared access",
                 );
                 return Ok(());
             }
@@ -3410,7 +3420,7 @@ fn yielded_dependency_facts(
                 continue;
             };
             for fact in may {
-                if let MayFact::HeldBy(loan, holder) = fact {
+                if let MayFact::HeldBy(loan, holder, _) = fact {
                     if holders.contains(holder) {
                         loans.insert(*loan);
                     }
@@ -3652,7 +3662,7 @@ fn frame_state_may(
             continue;
         };
         for fact in may {
-            if let MayFact::HeldBy(loan, holder) = fact {
+            if let MayFact::HeldBy(loan, holder, _) = fact {
                 if yielded_slots.contains(holder) {
                     yielded_loans.insert(*loan);
                 }
@@ -3687,7 +3697,7 @@ fn frame_state_may(
             continue;
         };
         for fact in may {
-            let MayFact::HeldBy(loan, holder) = fact else {
+            let MayFact::HeldBy(loan, holder, _) = fact else {
                 continue;
             };
             if *loan == internal
@@ -3820,7 +3830,7 @@ fn strip_frame_must(
 fn loan_fact_id(fact: &MayFact) -> Option<crate::ids::LoanRoleId> {
     match fact {
         MayFact::LiveLoan(loan)
-        | MayFact::HeldBy(loan, _)
+        | MayFact::HeldBy(loan, _, _)
         | MayFact::Targets(loan, _)
         | MayFact::NeedsAddress(loan, _)
         | MayFact::NeedsLifetime(loan, _)
@@ -3852,7 +3862,7 @@ fn strip_frame_state_facts(
     for fact in may.iter() {
         if let MayFact::LiveLoan(loan) = fact {
             let held_in_frame = may.iter().any(|candidate| {
-                matches!(candidate, MayFact::HeldBy(candidate, holder)
+                matches!(candidate, MayFact::HeldBy(candidate, holder, _)
                     if candidate == loan && frame_slots.contains(holder))
             });
             let targets_frame = may.iter().any(|candidate| match candidate {
@@ -3884,7 +3894,7 @@ fn strip_frame_state_facts(
             // on this frame value. Otherwise it is a sibling frame's yielded
             // child and must survive this resume.
             let child_in_frame = may.iter().any(|candidate| {
-                matches!(candidate, MayFact::HeldBy(loan, holder)
+                matches!(candidate, MayFact::HeldBy(loan, holder, _)
                     if loan == child && frame_slots.contains(holder))
             });
             let child_depends_on_frame = may.iter().any(|candidate| {
@@ -3906,7 +3916,7 @@ fn strip_frame_state_facts(
     let sibling_internal_holder = may.iter().any(|candidate| {
         matches!(
             candidate,
-            MayFact::HeldBy(held, holder)
+            MayFact::HeldBy(held, holder, _)
                 if *held == schema.internal
                     && !frame_slots.contains(holder)
                     && shape.is_generator_frame_slot(*holder)
@@ -3917,7 +3927,7 @@ fn strip_frame_state_facts(
         // constructed frame is a distinct runtime instance. A sibling frame
         // with the same body keeps its own `HeldBy(internal, frame)` anchor;
         // stripping this frame's state must not erase that other instance.
-        if let MayFact::HeldBy(loan, holder) = fact {
+        if let MayFact::HeldBy(loan, holder, _) = fact {
             if *loan == schema.internal
                 && !frame_slots.contains(holder)
                 && shape.is_generator_frame_slot(*holder)
@@ -3996,7 +4006,7 @@ fn surviving_other_frame_loan(
         .filter(|storage| !root_storage.contains(storage))
         .collect();
     may.iter().any(|fact| match fact {
-        MayFact::HeldBy(loan, holder) => {
+        MayFact::HeldBy(loan, holder, _) => {
             let has_targets = may.iter().any(
                 |target| matches!(target, MayFact::Targets(candidate, _) if *candidate == *loan),
             );
@@ -4077,7 +4087,7 @@ fn surviving_outward_child_loan(
         })
         .collect();
     may.iter().any(|fact| {
-        let MayFact::HeldBy(loan, holder) = fact else {
+        let MayFact::HeldBy(loan, holder, _) = fact else {
             return false;
         };
         if !owned.contains(loan) || *loan == internal {
@@ -4172,7 +4182,7 @@ fn place_is_generator_frame(
 fn reference_targets(may: &BTreeSet<MayFact>, reference: SlotId) -> BTreeSet<SlotId> {
     let mut loans = BTreeSet::new();
     for fact in may {
-        if let MayFact::HeldBy(loan, holder) = fact {
+        if let MayFact::HeldBy(loan, holder, _) = fact {
             if *holder == reference {
                 loans.insert(*loan);
             }
@@ -4202,7 +4212,7 @@ fn release_loan_holder(
     let directly_held: BTreeSet<crate::ids::LoanRoleId> = may
         .iter()
         .filter_map(|fact| match fact {
-            MayFact::HeldBy(loan, candidate) if *candidate == holder => Some(*loan),
+            MayFact::HeldBy(loan, candidate, _) if *candidate == holder => Some(*loan),
             _ => None,
         })
         .collect();
@@ -4211,7 +4221,7 @@ fn release_loan_holder(
         .copied()
         .filter(|loan| {
             may.iter().any(|fact| {
-                matches!(fact, MayFact::HeldBy(candidate, other) if candidate == loan && *other != holder)
+                matches!(fact, MayFact::HeldBy(candidate, other, _) if candidate == loan && *other != holder)
             })
         })
         .collect();
@@ -4233,7 +4243,7 @@ fn release_loan_holder(
     let released: BTreeSet<crate::ids::LoanRoleId> =
         released.difference(&ending).copied().collect();
     for loan in &released {
-        may.remove(&MayFact::held_by(*loan, holder));
+        super::transfer::remove_loan_holder(may, *loan, holder);
     }
 
     let mut targeted = BTreeSet::new();
@@ -4253,7 +4263,7 @@ fn release_loan_holder(
         let still_targeted = may.iter().any(|fact| match fact {
             MayFact::LiveLoan(loan) => {
                 let self_held = may.iter().any(|held| {
-                    matches!(held, MayFact::HeldBy(candidate, holder) if candidate == loan && *holder == slot)
+                    matches!(held, MayFact::HeldBy(candidate, holder, _) if candidate == loan && *holder == slot)
                 });
                 !self_held
                     && may.iter().any(|target_fact| {

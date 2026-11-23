@@ -13,7 +13,7 @@ use std::fmt;
 
 use crate::ids::{
     AllocationRoleId, BoundaryPortId, DomainPortId, ImplementationId, LoanRoleId, LocalId, SlotId,
-    StorageRoleId,
+    StorageRoleId, TypeId,
 };
 
 /// An affine value carries its protocol obligation across moves and calls.
@@ -34,8 +34,10 @@ pub enum DependencyTarget {
     Loan(LoanRoleId),
     /// A formal input-capability port.
     Input(BoundaryPortId),
-    /// A foreign value is valid only on the thread on which it was obtained.
+    /// Ownership of this value cannot cross a thread boundary.
     CurrentThread,
+    /// Shared access to this value cannot cross a thread boundary.
+    ThreadLocalSharing,
 }
 
 impl fmt::Display for DependencyTarget {
@@ -46,6 +48,7 @@ impl fmt::Display for DependencyTarget {
             DependencyTarget::Loan(role) => write!(f, "Loan({role})"),
             DependencyTarget::Input(port) => write!(f, "Input({port})"),
             DependencyTarget::CurrentThread => f.write_str("CurrentThread"),
+            DependencyTarget::ThreadLocalSharing => f.write_str("ThreadLocalSharing"),
         }
     }
 }
@@ -409,6 +412,17 @@ pub enum DropGuard {
     Field,
 }
 
+/// Public guarantees that enclosed a loan before its field layout was erased.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SharedLoanSummary {
+    /// Type of the complete value that received the erased fields.
+    pub container: TypeId,
+    /// The public Send contract covers this shared loan.
+    pub send: bool,
+    /// The public Sync contract covers this shared loan.
+    pub sync: bool,
+}
+
 /// A possible fact. `may` sets are not guarantees.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum MayFact {
@@ -420,8 +434,9 @@ pub enum MayFact {
     SuspendsExclusive(LoanRoleId),
     /// Protection on an exclusive access path, including a forwarded reborrow.
     DropGuard(LoanRoleId, DropGuard),
-    /// A loan may be held by a slot.
-    HeldBy(LoanRoleId, SlotId),
+    /// A slot retains a loan. An optional summary describes the public
+    /// thread guarantees that cover the loan while the value stays whole.
+    HeldBy(LoanRoleId, SlotId, Option<SharedLoanSummary>),
     /// A loan may target a slot.
     Targets(LoanRoleId, SlotId),
     /// A loan may have a parent loan.
@@ -464,7 +479,7 @@ impl MayFact {
     pub(super) fn ends_with_loans(&self, ending: &BTreeSet<LoanRoleId>) -> bool {
         match self {
             Self::LiveLoan(loan)
-            | Self::HeldBy(loan, _)
+            | Self::HeldBy(loan, _, _)
             | Self::Targets(loan, _)
             | Self::NeedsAddress(loan, _)
             | Self::NeedsLifetime(loan, _)
@@ -484,10 +499,6 @@ impl MayFact {
         }
     }
 
-    pub(super) fn requires_current_thread(&self) -> bool {
-        matches!(self, Self::Depends(_, DependencyTarget::CurrentThread))
-    }
-
     /// Construct a dependency fact.
     pub const fn depends(slot: SlotId, target: DependencyTarget) -> Self {
         Self::Depends(slot, target)
@@ -500,7 +511,7 @@ impl MayFact {
 
     /// Construct a holder fact.
     pub const fn held_by(loan: LoanRoleId, slot: SlotId) -> Self {
-        Self::HeldBy(loan, slot)
+        Self::HeldBy(loan, slot, None)
     }
 
     /// Construct a target fact.
@@ -580,7 +591,10 @@ impl fmt::Display for MayFact {
             MayFact::LiveLoan(loan) => write!(f, "LiveLoan({loan})"),
             MayFact::SuspendsExclusive(loan) => write!(f, "SuspendsExclusive({loan})"),
             MayFact::DropGuard(loan, guard) => write!(f, "DropGuard({loan}, {guard:?})"),
-            MayFact::HeldBy(loan, slot) => write!(f, "HeldBy({loan}, {slot})"),
+            MayFact::HeldBy(loan, slot, None) => write!(f, "HeldBy({loan}, {slot})"),
+            MayFact::HeldBy(loan, slot, Some(summary)) => {
+                write!(f, "HeldBy({loan}, {slot}, {summary:?})")
+            }
             MayFact::Targets(loan, slot) => write!(f, "Targets({loan}, {slot})"),
             MayFact::Parent(loan, parent) => write!(f, "Parent({loan}, {parent})"),
             MayFact::NeedsAddress(loan, storage) => {
