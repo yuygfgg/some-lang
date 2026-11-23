@@ -15,7 +15,9 @@ use some_lang::analysis::{
     analyze_program, prepare_body_shape, AnalysisFailure, PreparedBodyShapeTable, RoleAllocator,
 };
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, dump_program, execute_checked, run_cli};
+use some_lang::driver::{
+    check_main, compile_mir_test_source, dump_program, execute_checked, run_cli,
+};
 use some_lang::dump::DumpMode;
 use some_lang::ids::BodyId;
 use some_lang::mir::{BodyKind, CleanupReason, Operand, TypedBody};
@@ -881,10 +883,9 @@ fn repro_generated_seed_6840227780730312343_shared_drop_then_exclusive() {
                 let p = &mut x;\n\
                 drop p;\n\
                 }\n";
-    let program =
-        compile_mir_test_source(&format!("repro_{seed}.lang"), text).unwrap_or_else(|diagnostics| {
-            panic!("seed {seed}: source failed to compile: {diagnostics:#?}")
-        });
+    let program = compile_mir_test_source(&format!("repro_{seed}.lang"), text).unwrap_or_else(
+        |diagnostics| panic!("seed {seed}: source failed to compile: {diagnostics:#?}"),
+    );
     match check_main(program, &AnalysisLimits::default()) {
         Ok(_) => {}
         Err(diagnostics) => panic!(

@@ -203,8 +203,8 @@ impl fmt::Write for BadWriter {
 
 #[test]
 fn schema_dump_preserves_writer_errors() {
-    let program =
-        compile_mir_test_source("writer.lang", "fn main() -> void {}\n").expect("empty main compiles");
+    let program = compile_mir_test_source("writer.lang", "fn main() -> void {}\n")
+        .expect("empty main compiles");
 
     let mut mir = BadWriter;
     assert!(matches!(

@@ -1546,11 +1546,14 @@ impl<'d> TypeInference<'d> {
                 span,
                 definition: *definition,
             })?;
-        let field_def = def.field(field).filter(|field| field.visible_at(span)).ok_or(InferenceError::UnknownField {
-            span,
-            definition: *definition,
-            field,
-        })?;
+        let field_def = def
+            .field(field)
+            .filter(|field| field.visible_at(span))
+            .ok_or(InferenceError::UnknownField {
+                span,
+                definition: *definition,
+                field,
+            })?;
         let substitution = self.definition_substitution(*definition, arguments, span)?;
         let ty = TypeTerm::from_type(field_def.ty, types);
         Ok((*definition, substitute_parameters(&ty, &substitution)))
@@ -1581,17 +1584,18 @@ impl<'d> TypeInference<'d> {
                 span,
                 definition: *definition,
             })?;
-        let field_def =
-            def.field_by_symbol(name).filter(|field| field.visible_at(span))
-                .ok_or_else(|| InferenceError::UnknownFieldName {
-                    span,
-                    definition: *definition,
-                    name: self
-                        .definitions
-                        .symbol_name(name)
-                        .unwrap_or("<unknown>")
-                        .to_owned(),
-                })?;
+        let field_def = def
+            .field_by_symbol(name)
+            .filter(|field| field.visible_at(span))
+            .ok_or_else(|| InferenceError::UnknownFieldName {
+                span,
+                definition: *definition,
+                name: self
+                    .definitions
+                    .symbol_name(name)
+                    .unwrap_or("<unknown>")
+                    .to_owned(),
+            })?;
         let substitution = self.definition_substitution(*definition, arguments, span)?;
         let ty = TypeTerm::from_type(field_def.ty, types);
         Ok((

@@ -333,8 +333,12 @@ fn callable_item(item: &ast::Item) -> Option<(&str, &[ast::Parameter], &ast::Blo
             &definition.body,
             definition.span,
         )),
-        ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Interface(_)
-        | ast::ItemKind::InterfaceAlias(_) | ast::ItemKind::Impl(_) | ast::ItemKind::Invalid => None,
+        ast::ItemKind::Struct(_)
+        | ast::ItemKind::Enum(_)
+        | ast::ItemKind::Interface(_)
+        | ast::ItemKind::InterfaceAlias(_)
+        | ast::ItemKind::Impl(_)
+        | ast::ItemKind::Invalid => None,
     }
 }
 
@@ -2347,9 +2351,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.emit_drop(base, CleanupReason::Temporary, span);
         } else {
             // A projected borrow can outlive the expression that created its owner.
-            let frame = self.scopes.iter_mut().rev().find(|frame| {
-                frame.array_argument_spans.is_empty() || frame.array_argument_spans.contains(&span)
-            }).expect("a lexical scope owns every borrowed temporary");
+            let frame = self
+                .scopes
+                .iter_mut()
+                .rev()
+                .find(|frame| {
+                    frame.array_argument_spans.is_empty()
+                        || frame.array_argument_spans.contains(&span)
+                })
+                .expect("a lexical scope owns every borrowed temporary");
             frame.locals.push(base);
             self.initialized.insert(base);
         }
@@ -2911,8 +2921,16 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             }
             ast::ExprKind::Generic(generic) => {
                 let base = strip_parens(&generic.base);
-                if let Some((definition, variant, arguments)) = self.enum_variant_from_expression(expression) {
-                    return self.lower_unit_variant(definition, variant, arguments, expected, expression.span);
+                if let Some((definition, variant, arguments)) =
+                    self.enum_variant_from_expression(expression)
+                {
+                    return self.lower_unit_variant(
+                        definition,
+                        variant,
+                        arguments,
+                        expected,
+                        expression.span,
+                    );
                 }
                 if let ast::ExprKind::Path(path) = &base.kind {
                     if let [segment] = path.segments.as_slice() {
@@ -3816,7 +3834,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     fn enum_variant_from_expression(
         &mut self,
         expression: &ast::Expr,
-    ) -> Option<(crate::ids::TypeDefId, crate::types::VariantDef, Option<Vec<TypeTerm>>)> {
+    ) -> Option<(
+        crate::ids::TypeDefId,
+        crate::types::VariantDef,
+        Option<Vec<TypeTerm>>,
+    )> {
         let (expression, arguments) = match &strip_parens(expression).kind {
             ast::ExprKind::Generic(generic) => (strip_parens(&generic.base), Some(&generic.args)),
             _ => (strip_parens(expression), None),
@@ -3828,8 +3850,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return None;
         };
         self.definitions.type_def_id(&type_segment.name)?;
-        let (definition, variant) = self.resolve_enum_variant(type_segment, variant_segment, path.span)?;
-        let arguments = arguments.map(|args| args.iter().map(|t|self.resolve_annotation(t)).collect());
+        let (definition, variant) =
+            self.resolve_enum_variant(type_segment, variant_segment, path.span)?;
+        let arguments =
+            arguments.map(|args| args.iter().map(|t| self.resolve_annotation(t)).collect());
         Some((definition, variant, arguments))
     }
 
@@ -3861,7 +3885,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 DiagnosticCode::Type(TypeCode::ArityMismatch),
                 format!(
                     "variant `{}` expects {} payload value(s)",
-                    self.definitions.symbol_name(variant.name).unwrap_or("<variant>"),
+                    self.definitions
+                        .symbol_name(variant.name)
+                        .unwrap_or("<variant>"),
                     variant.payload.len()
                 ),
                 span,
@@ -3869,12 +3895,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return self.dummy(span);
         }
         let base_ty = self.nominal_for_definition(definition_id, arguments, &expected, span);
-        self.inference.equalize(
-            base_ty.clone(),
-            expected,
-            span,
-            ExpectedSource::Contextual,
-        );
+        self.inference
+            .equalize(base_ty.clone(), expected, span, ExpectedSource::Contextual);
         self.build_variant(base_ty, &variant, Vec::new(), span)
     }
 
@@ -4125,7 +4147,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             let mut probe = self.scope.clone();
             // Interface selection has already resolved a frame's next operation.
             // Exclude that generated callee from closure capture discovery.
-            probe.add_global(crate::frontend::interfaces::frames::FRAME_NEXT, DefId::from_u32(0));
+            probe.add_global(
+                crate::frontend::interfaces::frames::FRAME_NEXT,
+                DefId::from_u32(0),
+            );
             match probe.resolve_closure_expr(closure) {
                 Ok(captures) => captures,
                 Err(diagnostic) => {
@@ -4678,7 +4703,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.lower_expr(argument, expectation)
     }
 
-
     /// Lower the prelude frame implementation to a MIR resume with result `Option<Y>`.
     fn lower_resume(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
         let span = call.span;
@@ -4703,8 +4727,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
         let value = self.lower_resume_receiver(&argument.expr);
         let Some((body, frame_arguments, _)) = self.exclusive_generator_frame(&value.ty) else {
-            self.diagnostics.push(Diagnostic::new(DiagnosticCode::Type(TypeCode::Mismatch),
-                "`next` requires an exclusive reference to the selected frame", argument.expr.span));
+            self.diagnostics.push(Diagnostic::new(
+                DiagnosticCode::Type(TypeCode::Mismatch),
+                "`next` requires an exclusive reference to the selected frame",
+                argument.expr.span,
+            ));
             return self.failed(expected, span);
         };
         let Some(yielded) = self.generator_yielded_term(body, &frame_arguments) else {
@@ -4829,7 +4856,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_call(&mut self, call: &ast::CallExpr, expected: TypeTerm) -> Value {
-        let arrays: Vec<_> = call.args.iter().filter_map(|arg| borrowed_array_span(&arg.expr)).collect();
+        let arrays: Vec<_> = call
+            .args
+            .iter()
+            .filter_map(|arg| borrowed_array_span(&arg.expr))
+            .collect();
         if arrays.is_empty() {
             return self.lower_call_body(call, expected);
         }
@@ -4848,7 +4879,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         if self.is_generator_resume_call(call) {
             return self.lower_resume(call, expected);
         }
-        if let Some((definition_id, variant, arguments)) = self.enum_variant_from_expression(&call.callee) {
+        if let Some((definition_id, variant, arguments)) =
+            self.enum_variant_from_expression(&call.callee)
+        {
             return self.lower_variant_call(definition_id, variant, arguments, call, expected);
         }
 
@@ -5914,11 +5947,17 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    fn lower_borrowed_array(&mut self, elements: &[ast::Expr], span: Span, expected: TypeTerm) -> Value {
+    fn lower_borrowed_array(
+        &mut self,
+        elements: &[ast::Expr],
+        span: Span,
+        expected: TypeTerm,
+    ) -> Value {
         let element = match self.structural_term(&expected) {
             TypeTerm::Reference { target, .. } => self.sequence_element(&target),
             _ => None,
-        }.unwrap_or_else(|| self.fresh_var(span, "borrowed array element"));
+        }
+        .unwrap_or_else(|| self.fresh_var(span, "borrowed array element"));
         let array = TypeTerm::InlineArray {
             length: elements.len() as u64,
             element: Box::new(element.clone()),
@@ -5927,13 +5966,25 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         if self.is_never_term(&storage.ty) {
             return storage;
         }
-        let owner = PlaceRef { place: self.value_place(&storage, span), ty: storage.ty };
+        let owner = PlaceRef {
+            place: self.value_place(&storage, span),
+            ty: storage.ty,
+        };
         let slice = PlaceRef {
-            place: self.project_place_ref(&owner, Projection::Subslice { start: None, end: None }),
-            ty: TypeTerm::Slice { element: Box::new(element) },
+            place: self.project_place_ref(
+                &owner,
+                Projection::Subslice {
+                    start: None,
+                    end: None,
+                },
+            ),
+            ty: TypeTerm::Slice {
+                element: Box::new(element),
+            },
         };
         let value = self.borrow_place(slice, RefMode::Shared, span);
-        self.inference.equalize(value.ty.clone(), expected, span, ExpectedSource::Contextual);
+        self.inference
+            .equalize(value.ty.clone(), expected, span, ExpectedSource::Contextual);
         value
     }
 
@@ -8653,8 +8704,12 @@ pub(super) fn substitute_term(
 
 fn borrowed_array_span(expression: &ast::Expr) -> Option<Span> {
     match &strip_parens(expression).kind {
-        ast::ExprKind::Unary(u) if u.op == ast::UnaryOp::Ref
-            && matches!(strip_parens(&u.expr).kind, ast::ExprKind::Array(_)) => Some(u.expr.span),
+        ast::ExprKind::Unary(u)
+            if u.op == ast::UnaryOp::Ref
+                && matches!(strip_parens(&u.expr).kind, ast::ExprKind::Array(_)) =>
+        {
+            Some(u.expr.span)
+        }
         _ => None,
     }
 }

@@ -10,7 +10,8 @@ use some_lang::driver::{
 };
 
 fn rejects(name: &str, source: &str) {
-    let diagnostics = compile_mir_test_source(name, source).expect_err("expected a source rejection");
+    let diagnostics =
+        compile_mir_test_source(name, source).expect_err("expected a source rejection");
     assert!(
         diagnostics
             .iter()
@@ -186,8 +187,8 @@ fn top_level_never_parameter_controls_are_unchanged() {
 fn inference_constraint_limit_is_a_resource_limit() {
     let elements = vec!["1"; 50_000].join(", ");
     let source = format!("fn main() -> void {{ let a: Array<i64> = [{elements}]; drop a; }}");
-    let diagnostics =
-        compile_mir_test_source("fix2_constraint_limit.lang", &source).expect_err("expected incomplete");
+    let diagnostics = compile_mir_test_source("fix2_constraint_limit.lang", &source)
+        .expect_err("expected incomplete");
     assert!(
         diagnostics
             .iter()

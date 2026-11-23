@@ -816,7 +816,6 @@ pub enum PointRef<'a, Op> {
 }
 
 impl<'a, Op> PointRef<'a, Op> {
-
     /// Return the operation when the point is not a terminator.
     pub const fn as_operation(self) -> Option<&'a Op> {
         match self {

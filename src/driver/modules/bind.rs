@@ -185,8 +185,10 @@ impl<'a> Binder<'a> {
 
     fn item(&mut self, item: &mut Item) {
         self.locals.clear();
-        *self.uses_interfaces |= matches!(&item.kind, ItemKind::Interface(_) | ItemKind::Impl(_) | ItemKind::InterfaceAlias(_))
-            || matches!(&item.kind, ItemKind::Fn(f) if f.selector.is_some())
+        *self.uses_interfaces |= matches!(
+            &item.kind,
+            ItemKind::Interface(_) | ItemKind::Impl(_) | ItemKind::InterfaceAlias(_)
+        ) || matches!(&item.kind, ItemKind::Fn(f) if f.selector.is_some())
             || matches!(&item.kind, ItemKind::Gen(g) if g.selector.is_some());
         let generics = match &mut item.kind {
             ItemKind::Fn(f) | ItemKind::Destructor(f) => &mut f.generics,
@@ -287,7 +289,9 @@ impl<'a> Binder<'a> {
                         for arg in &mut segment.args {
                             if let TypeKind::Path(producer) = &mut arg.kind {
                                 for part in &mut producer.segments {
-                                    for ty in &mut part.args { self.ty(ty); }
+                                    for ty in &mut part.args {
+                                        self.ty(ty);
+                                    }
                                 }
                                 self.path(&mut producer.segments, Namespace::Value);
                             }
@@ -475,7 +479,8 @@ impl<'a> Binder<'a> {
                 if let FieldName::Named { name, span } = &expr.field {
                     match self.visible_selectors(name, *span, &expr.qualifier) {
                         Ok(candidates) => {
-                            *self.uses_interfaces |= !candidates.is_empty() || !expr.qualifier.is_empty();
+                            *self.uses_interfaces |=
+                                !candidates.is_empty() || !expr.qualifier.is_empty();
                             expr.candidates = Some(candidates);
                         }
                         Err(error) => self.diagnostics.push(error),

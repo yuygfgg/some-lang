@@ -11,7 +11,8 @@ fn generic_callbacks_across_two_yields_preserve_frame_drop_order() {
     use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
     let source = include_str!("support/higher_order_generator.lang");
-    let program = some_lang::driver::compile_mir_test_source("higher_order_generator.lang", source).unwrap();
+    let program =
+        some_lang::driver::compile_mir_test_source("higher_order_generator.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let expected = b"12|a34|a5b6|a17b29c..";
     assert!(matches!(

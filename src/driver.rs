@@ -28,9 +28,7 @@ use crate::diagnostic::{
 };
 use crate::dump::DumpMode;
 pub use crate::dump::{dump_analysis, dump_analysis_named, dump_program, dump_schema, DumpError};
-use crate::ids::{
-    BodyId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, Span, TypeId,
-};
+use crate::ids::{BodyId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, Span, TypeId};
 use crate::mir::finalize::{DiagnosticOrigin, FinalizeOutput, RecoveryReport, VerificationStatus};
 use crate::mir::{
     build_cleanup_sets, finalize_program, lower_program, BodyKind, CleanupSetTable, ConstantPool,
@@ -98,7 +96,13 @@ impl CompiledProgram {
     /// Pair each foreign model body with its binding and source declaration.
     pub(crate) fn foreign_functions(
         &self,
-    ) -> impl Iterator<Item = (BodyId, &crate::frontend::ast::ForeignBinding, &crate::types::ValueDef)> {
+    ) -> impl Iterator<
+        Item = (
+            BodyId,
+            &crate::frontend::ast::ForeignBinding,
+            &crate::types::ValueDef,
+        ),
+    > {
         self.definitions.values().filter_map(|value| {
             let binding = value.foreign.as_ref()?;
             Some((self.body_of[&value.def_id], binding, value))
@@ -318,8 +322,13 @@ fn compile_loaded(
 ) -> Result<CompiledProgram, CompileFailure> {
     let mut types = TypeInterner::new();
     use crate::types::prelude::Prelude;
-    let prelude = if test_output { Prelude::for_mir_tests(&mut types) } else { Prelude::new(&mut types) };
-    let (parsed, uses_interfaces) = modules::load(sources, file, path, std_root, &prelude, &mut packages)?;
+    let prelude = if test_output {
+        Prelude::for_mir_tests(&mut types)
+    } else {
+        Prelude::new(&mut types)
+    };
+    let (parsed, uses_interfaces) =
+        modules::load(sources, file, path, std_root, &prelude, &mut packages)?;
     let (parsed, interface_arguments) = if uses_interfaces {
         crate::frontend::interfaces::elaborate(parsed)
             .map_err(|errors| CompileFailure::new(CompileStage::Check, errors))?
@@ -804,9 +813,11 @@ pub(crate) fn prepare_program(
     let mut allocator = RoleAllocator::new();
     let mut prepared = PreparedBodyShapeTable::new();
     for (id, binding, declaration) in program.foreign_functions() {
-        if declaration.params.iter().any(|param| {
-            crate::types::as_callable(&program.types, param.ty).is_some()
-        }) {
+        if declaration
+            .params
+            .iter()
+            .any(|param| crate::types::as_callable(&program.types, param.ty).is_some())
+        {
             prepared.foreign_callbacks.insert(id);
         }
         if !binding.no_park {
@@ -1165,7 +1176,6 @@ pub struct CliOutcome {
 }
 
 impl CliOutcome {
-
     /// Plain deterministic text for stderr. Diagnostics render first, then the
     /// usage block when one applies.
     pub fn render(&self, sources: &SourceMap) -> String {
@@ -1475,7 +1485,10 @@ fn run_dump_command(
         },
         DumpMode::Analysis => match analyze_main(&compiled, &AnalysisLimits::default()) {
             Ok(report) => {
-                let source_name = compiled.sources.file_name(compiled.file).unwrap_or_else(|| path.to_str().unwrap_or("<source>"));
+                let source_name = compiled
+                    .sources
+                    .file_name(compiled.file)
+                    .unwrap_or_else(|| path.to_str().unwrap_or("<source>"));
                 if crate::dump::dump_analysis_named(&report, source_name, &mut rendered).is_err() {
                     return CliOutcome::command_error(Diagnostic::new(
                         DiagnosticCode::Internal(InternalCode::InvariantViolation),

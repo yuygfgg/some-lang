@@ -424,8 +424,8 @@ impl Parser {
         if !opaque && self.expect(&TokenKind::LBrace, "`{`") {
             while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
                 let field_start = self.current().span;
-                let private = self.peek(1).kind.is_ident()
-                    && self.eat(&TokenKind::Ident("private".into()));
+                let private =
+                    self.peek(1).kind.is_ident() && self.eat(&TokenKind::Ident("private".into()));
                 let (field_name, field_name_span) = self.expect_ident("a field name");
                 self.expect(&TokenKind::Colon, "`:`");
                 let ty = self.parse_type();

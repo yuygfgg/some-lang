@@ -357,8 +357,8 @@ fn compiled_program_does_not_retain_the_ast() {
 
 #[test]
 fn missing_main_is_reported_by_the_check_pipeline() {
-    let diagnostics =
-        compile_mir_test_source("no-main.lang", "fn other() -> void {}\n").expect("source itself compiles");
+    let diagnostics = compile_mir_test_source("no-main.lang", "fn other() -> void {}\n")
+        .expect("source itself compiles");
     let diagnostics = check_main(diagnostics, &AnalysisLimits::default())
         .expect_err("missing main must be rejected");
     assert!(diagnostics

@@ -35,17 +35,17 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
     for item in &file.items {
         match &item.kind {
             ast::ItemKind::Fn(function) | ast::ItemKind::Destructor(function) => {
-                checker.check_body(
-                    &function.params,
-                    &function.body,
-                    function.foreign.is_some(),
-                );
+                checker.check_body(&function.params, &function.body, function.foreign.is_some());
             }
             ast::ItemKind::Gen(generator) => {
                 checker.check_body(&generator.params, &generator.body, false);
             }
-            ast::ItemKind::Struct(_) | ast::ItemKind::Enum(_) | ast::ItemKind::Interface(_)
-            | ast::ItemKind::InterfaceAlias(_) | ast::ItemKind::Impl(_) | ast::ItemKind::Invalid => {}
+            ast::ItemKind::Struct(_)
+            | ast::ItemKind::Enum(_)
+            | ast::ItemKind::Interface(_)
+            | ast::ItemKind::InterfaceAlias(_)
+            | ast::ItemKind::Impl(_)
+            | ast::ItemKind::Invalid => {}
         }
     }
     checker.diagnostics
@@ -202,10 +202,14 @@ impl SourceChecker<'_> {
             ExprKind::Unary(unary) => {
                 let borrowable = is_place_expr(&unary.expr)
                     || matches!(strip_parens(&unary.expr).kind, ExprKind::Slice(_))
-                    || (unary.op == ast::UnaryOp::Ref && matches!(strip_parens(&unary.expr).kind, ExprKind::Array(_)));
+                    || (unary.op == ast::UnaryOp::Ref
+                        && matches!(strip_parens(&unary.expr).kind, ExprKind::Array(_)));
                 if matches!(
                     unary.op,
-                    ast::UnaryOp::Move | ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView
+                    ast::UnaryOp::Move
+                        | ast::UnaryOp::Ref
+                        | ast::UnaryOp::RefMut
+                        | ast::UnaryOp::ReborrowView
                 ) && borrowable
                 {
                     self.check_place_root(&unary.expr);
@@ -249,7 +253,9 @@ impl SourceChecker<'_> {
                 }
 
                 match unary.op {
-                    ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView => Some(Shape::Reference),
+                    ast::UnaryOp::Ref | ast::UnaryOp::RefMut | ast::UnaryOp::ReborrowView => {
+                        Some(Shape::Reference)
+                    }
                     ast::UnaryOp::Deref => None,
                     ast::UnaryOp::Move => operand,
                     _ => Some(Shape::Plain),
@@ -624,7 +630,9 @@ impl SourceChecker<'_> {
                     Some(Shape::Plain)
                 }
             }
-            ast::TypeKind::Dyn(_) | ast::TypeKind::GeneratorFrame { .. } | ast::TypeKind::Invalid => None,
+            ast::TypeKind::Dyn(_)
+            | ast::TypeKind::GeneratorFrame { .. }
+            | ast::TypeKind::Invalid => None,
         }
     }
 
@@ -698,14 +706,18 @@ impl SourceChecker<'_> {
         if self.in_foreign_model {
             return;
         }
-        if let Some(intrinsic) = self.global_value(path)
+        if let Some(intrinsic) = self
+            .global_value(path)
             .and_then(|value| value.intrinsic)
             .and_then(|id| self.definitions.intrinsic(id))
         {
             if intrinsic.intrinsic_kind == IntrinsicKind::ModelUnknown {
                 self.diagnostics.push(Diagnostic::new(
                     DiagnosticCode::Type(TypeCode::Mismatch),
-                    format!("{} is only available in the model of an extern function", intrinsic.name),
+                    format!(
+                        "{} is only available in the model of an extern function",
+                        intrinsic.name
+                    ),
                     path.span,
                 ));
             }

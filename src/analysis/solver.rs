@@ -55,7 +55,13 @@ fn charge_fact_visits(
     point: ProgramPoint,
 ) -> Result<(), AnalysisFailure> {
     *total = total.saturating_add(visits);
-    limits.check(super::limits::LimitKind::FactVisits, *total, Some(body), Some(point))
+    limits
+        .check(
+            super::limits::LimitKind::FactVisits,
+            *total,
+            Some(body),
+            Some(point),
+        )
         .map_err(AnalysisFailure::Incomplete)
 }
 
@@ -294,8 +300,17 @@ impl<'a> Solver<'a> {
     }
 
     fn process_point(&mut self, point: ProgramPoint) -> Result<(), AnalysisFailure> {
-        if let Some((visits, may_abort)) = self.node_states.advance_scalar(self.shape, self.body, point) {
-            charge_fact_visits(&mut self.fact_visits, visits, self.limits, self.body.id, point)?;
+        if let Some((visits, may_abort)) = self
+            .node_states
+            .advance_scalar(self.shape, self.body, point)
+        {
+            charge_fact_visits(
+                &mut self.fact_visits,
+                visits,
+                self.limits,
+                self.body.id,
+                point,
+            )?;
             self.may_abort |= may_abort;
             let next = ProgramPoint::new(point.block, point.operation + 1);
             self.queued.insert(next);
@@ -305,7 +320,13 @@ impl<'a> Solver<'a> {
         let Some(input) = self.node_states.load(&point) else {
             return Err(self.internal("work item has no joined state", Some(point)));
         };
-        charge_fact_visits(&mut self.fact_visits, input.fact_count(), self.limits, self.body.id, point)?;
+        charge_fact_visits(
+            &mut self.fact_visits,
+            input.fact_count(),
+            self.limits,
+            self.body.id,
+            point,
+        )?;
         let Some(block) = self.body.block(point.block) else {
             return Err(self.internal("program point names a missing block", Some(point)));
         };
@@ -838,7 +859,10 @@ impl<'a> ProgramSolver<'a> {
             .ok_or_else(|| self.internal("body has no prepared shape", body, None))?;
         let shape = prepared
             .instantiate_with_fields(
-                &canonical, self.types, self.definitions, prepared.shape.env_capacity(),
+                &canonical,
+                self.types,
+                self.definitions,
+                prepared.shape.env_capacity(),
                 &mut self.field_allocator,
             )
             .map_err(|error| prepare_failure(error, body))?;
@@ -1164,13 +1188,20 @@ impl<'a> ProgramSolver<'a> {
         if !shape.scalar_locals.is_empty() {
             let nodes = &mut self.contexts.get_mut(context).expect("known context").nodes;
             let old_facts = nodes.fact_count();
-            if let Some((visits, may_abort)) = nodes.advance_scalar(&shape, &self.bodies[&body_id], point) {
+            if let Some((visits, may_abort)) =
+                nodes.advance_scalar(&shape, &self.bodies[&body_id], point)
+            {
                 self.usage.facts = self.usage.facts - old_facts + nodes.fact_count();
                 self.usage.replace_entries(None, 1);
                 charge_fact_visits(&mut self.fact_visits, visits, self.limits, body_id, point)?;
-                if may_abort { self.mark_may_abort(context, point.block); }
+                if may_abort {
+                    self.mark_may_abort(context, point.block);
+                }
                 let next = ProgramPoint::new(point.block, point.operation + 1);
-                self.enqueue(WorkItem::Visit { context, point: next });
+                self.enqueue(WorkItem::Visit {
+                    context,
+                    point: next,
+                });
                 return self.check_limits(body_id, next);
             }
         }
@@ -1181,7 +1212,13 @@ impl<'a> ProgramSolver<'a> {
         else {
             return Err(self.internal("work item has no joined state", body_id, Some(point)));
         };
-        charge_fact_visits(&mut self.fact_visits, input.fact_count(), self.limits, body_id, point)?;
+        charge_fact_visits(
+            &mut self.fact_visits,
+            input.fact_count(),
+            self.limits,
+            body_id,
+            point,
+        )?;
         let Some(body) = self.bodies.get(&body_id) else {
             return Err(self.internal(
                 "body is missing from the program map",
@@ -1223,13 +1260,16 @@ impl<'a> ProgramSolver<'a> {
         } else {
             let owner = &self.bodies[&body_id];
             let op = &owner.operation_at(point).expect("verified operation").kind;
-            if let Some(reason) = input.iter().find_map(|(_, base)|
-                super::transfer::destructor_access_failure(shape, owner, op, base)) {
+            if let Some(reason) = input.iter().find_map(|(_, base)| {
+                super::transfer::destructor_access_failure(shape, owner, op, base)
+            }) {
                 self.mark_bad_at(context, point, reason);
                 return Ok(());
             }
             let state = self.apply_destructors(context, body_id, point, shape, input)?;
-            if state.is_unreachable() { return Ok(()); }
+            if state.is_unreachable() {
+                return Ok(());
+            }
             state
         };
         let closure_body = {
@@ -1476,11 +1516,18 @@ impl<'a> ProgramSolver<'a> {
         }
         let caller = self.contexts.get(context).expect("active context").key();
         let bindings = crate::types::TypeSubstitution::from_pairs(
-            self.prepared.get(caller_body).expect("prepared caller").generic_params.iter()
-                .copied().zip(caller.type_arguments.iter().copied())
+            self.prepared
+                .get(caller_body)
+                .expect("prepared caller")
+                .generic_params
+                .iter()
+                .copied()
+                .zip(caller.type_arguments.iter().copied()),
         );
-        let call_args: Vec<_> = type_arguments.iter()
-            .map(|argument| self.types.substitute(*argument, &bindings)).collect();
+        let call_args: Vec<_> = type_arguments
+            .iter()
+            .map(|argument| self.types.substitute(*argument, &bindings))
+            .collect();
         if let CallTarget::GeneratorConstructor(generator) = target {
             return self.process_generator_constructor(
                 context,
@@ -1535,8 +1582,11 @@ impl<'a> ProgramSolver<'a> {
                 DispatchKind::Direct,
                 vec![CallPlan {
                     body: *callee_body,
-                    canonical_args: call_args.into_iter()
-                        .map(|ty| super::prepare::direct_argument_shape(self.types, self.definitions, ty))
+                    canonical_args: call_args
+                        .into_iter()
+                        .map(|ty| {
+                            super::prepare::direct_argument_shape(self.types, self.definitions, ty)
+                        })
                         .collect(),
                     implementation: None,
                 }],
@@ -2430,7 +2480,9 @@ impl<'a> ProgramSolver<'a> {
                     &local_storage,
                     frame_schema.as_ref(),
                 ));
-                if caller_shape.is_owned_array_slot(frame_slot) || caller_shape.is_element_slot(frame_slot) {
+                if caller_shape.is_owned_array_slot(frame_slot)
+                    || caller_shape.is_element_slot(frame_slot)
+                {
                     // Retain only addresses that remain saved after yielding.
                     let saved: BTreeSet<_> = frame_may
                         .iter()
@@ -2652,7 +2704,8 @@ impl<'a> ProgramSolver<'a> {
             .definitions
             .intrinsic(intrinsic)
             .map(|definition| definition.intrinsic_kind);
-        let input = self.container_intrinsic_input(context, caller_body, point, kind, arguments, input)?;
+        let input =
+            self.container_intrinsic_input(context, caller_body, point, kind, arguments, input)?;
         let Some(call) = intrinsic_call_for_kind(kind) else {
             if self.deferred_intrinsic.is_none() {
                 self.deferred_intrinsic = Some(UnsupportedOp::new(
@@ -3250,7 +3303,10 @@ impl<'a> ProgramSolver<'a> {
     fn notify_waiters(&mut self, context: ContextId) {
         if let Some(sites) = self.destructor_sites.get(&context).cloned() {
             for (caller, point) in sites {
-                self.enqueue(WorkItem::Visit { context: caller, point });
+                self.enqueue(WorkItem::Visit {
+                    context: caller,
+                    point,
+                });
             }
         }
         let waiters: Vec<WaiterId> = self
@@ -4479,7 +4535,8 @@ fn translate_partitions(
 
 fn prepare_failure(error: PrepareError, body: BodyId) -> AnalysisFailure {
     match error {
-        PrepareError::IdOverflow { .. } | PrepareError::InlineArrayTooLarge { .. }
+        PrepareError::IdOverflow { .. }
+        | PrepareError::InlineArrayTooLarge { .. }
         | PrepareError::EnvironmentTooLarge => AnalysisFailure::Preparation { body, error },
         _ => AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None)),
     }

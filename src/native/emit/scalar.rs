@@ -146,12 +146,10 @@ pub(super) fn candidates(
                     TerminatorKind::Call {
                         target: CallTarget::Intrinsic(id),
                         ..
-                    } => p.definitions.intrinsic(*id).is_some_and(|i| {
-                        matches!(
-                            i.intrinsic_kind,
-                            IntrinsicKind::BitCast
-                        )
-                    }),
+                    } => p
+                        .definitions
+                        .intrinsic(*id)
+                        .is_some_and(|i| matches!(i.intrinsic_kind, IntrinsicKind::BitCast)),
                     TerminatorKind::Goto(_)
                     | TerminatorKind::Branch { .. }
                     | TerminatorKind::Return

@@ -172,7 +172,11 @@ fn generate(
         declarations.push("void".into());
     }
     let symbol = &binding.symbol;
-    let prototypes = if binding.runtime { &mut *source } else { header };
+    let prototypes = if binding.runtime {
+        &mut *source
+    } else {
+        header
+    };
     writeln!(
         prototypes,
         "{} {symbol}({});",

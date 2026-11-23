@@ -65,7 +65,8 @@ fn iteration_items_check_the_whole_pattern() {
             "gen pairs() -> ((i64, i64), i64) {{ yield ((1, 2), 3); }}
              fn main() -> void {{ {setup} for ({pattern} in {iter}) {{}} }}"
         );
-        let errors = compile_mir_test_source("items.lang", &source).expect_err("incompatible item shape");
+        let errors =
+            compile_mir_test_source("items.lang", &source).expect_err("incompatible item shape");
         assert!(
             has_message(&errors, "tuple pattern does not match"),
             "{source}: {errors:?}"
@@ -84,7 +85,8 @@ fn inferred_destructuring_constrains_tuple_arity() {
         )
     };
     compile_mir_test_source("pair.lang", &source("(1, 2)")).expect("exact pair");
-    let errors = compile_mir_test_source("triple.lang", &source("(1, 2, 3)")).expect_err("wrong arity");
+    let errors =
+        compile_mir_test_source("triple.lang", &source("(1, 2, 3)")).expect_err("wrong arity");
     assert!(
         errors
             .iter()
@@ -375,13 +377,10 @@ fn source_errors_do_not_erase_invariant_violations() {
         finalized.diagnostics
     );
     assert!(
-        finalized
-            .diagnostics
-            .iter()
-            .any(|diagnostic| matches!(
-                diagnostic.code,
-                DiagnosticCode::Internal(some_lang::diagnostic::InternalCode::InvariantViolation)
-            )),
+        finalized.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.code,
+            DiagnosticCode::Internal(some_lang::diagnostic::InternalCode::InvariantViolation)
+        )),
         "an InvariantViolation must survive alongside a source error: {:?}",
         finalized.diagnostics
     );

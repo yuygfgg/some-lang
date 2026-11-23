@@ -84,7 +84,12 @@ impl Elaborator {
             _ => None,
         }
     }
-    pub(super) fn bind_pattern(&mut self, p: &mut Pattern, value: Option<Type>, scope: &mut Scope) -> Outcome<()> {
+    pub(super) fn bind_pattern(
+        &mut self,
+        p: &mut Pattern,
+        value: Option<Type>,
+        scope: &mut Scope,
+    ) -> Outcome<()> {
         match &mut p.kind {
             PatternKind::Binding { name, .. } => {
                 scope.locals.remove(name);
@@ -120,10 +125,7 @@ impl Elaborator {
                     self.bind_pattern(&mut f.pattern, t, scope)?;
                 }
             }
-            PatternKind::Variant {
-                path,
-                payload,
-            } => {
+            PatternKind::Variant { path, payload } => {
                 let view = value.as_ref().and_then(|t| {
                     if let TypeKind::Reference { mutable, target } = &t.kind {
                         Some((*mutable, &**target))
@@ -146,7 +148,8 @@ impl Elaborator {
                         e.variants
                             .iter()
                             .find(|v| Some(&v.name) == path.segments.last().map(|s| &s.name))
-                    }).cloned();
+                    })
+                    .cloned();
                 self.lower_pattern_path(path, base, scope)?;
                 for (i, p) in payload.iter_mut().flatten().enumerate() {
                     let t = variant

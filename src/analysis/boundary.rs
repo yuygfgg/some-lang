@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::analysis::context::ExitLabel;
-use crate::analysis::facts::{DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, MayFact, MustFact};
+use crate::analysis::facts::{
+    DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, MayFact, MustFact,
+};
 use crate::analysis::prepare::PreparedBodyShape;
 use crate::analysis::query::{
     definitely_full, has_access, AccessKind, ExitObligationKind, FactCheck,
@@ -390,7 +392,9 @@ fn include_may(fact: &MayFact, sets: &Component) -> bool {
         MayFact::Depends(slot, target) => {
             sets.slots.contains(slot) || target_selected(*target, sets)
         }
-        MayFact::LiveLoan(loan) | MayFact::DropGuard(loan, _) | MayFact::SuspendsExclusive(loan) => sets.loans.contains(loan),
+        MayFact::LiveLoan(loan)
+        | MayFact::DropGuard(loan, _)
+        | MayFact::SuspendsExclusive(loan) => sets.loans.contains(loan),
         MayFact::HeldBy(loan, slot) => sets.loans.contains(loan) || sets.slots.contains(slot),
         MayFact::Targets(loan, slot) => sets.loans.contains(loan) || sets.slots.contains(slot),
         MayFact::Parent(child, parent) => sets.loans.contains(child) || sets.loans.contains(parent),
@@ -518,7 +522,11 @@ fn add_must_roles(fact: &MustFact, sets: &mut Component) {
 
 /// Facts connected to an implicitly borrowed destructor receiver. Slot and
 /// loan identities are global, just as for ordinary reference parameters.
-pub(super) fn receiver_component(base: &BaseState, shape: &ContextShape, slot: SlotId) -> BaseState {
+pub(super) fn receiver_component(
+    base: &BaseState,
+    shape: &ContextShape,
+    slot: SlotId,
+) -> BaseState {
     let component = collect_component(base, shape, None, &BTreeSet::from([slot]), &BTreeSet::new());
     BaseState::reachable(component.may, component.must)
 }
@@ -1080,7 +1088,10 @@ fn callee_role_sets(
     BTreeSet<LoanRoleId>,
     BTreeSet<AllocationRoleId>,
 ) {
-    let slots: BTreeSet<SlotId> = callee.local_slots.values().copied()
+    let slots: BTreeSet<SlotId> = callee
+        .local_slots
+        .values()
+        .copied()
         .chain(callee.parameter_slots.iter().copied())
         .chain(std::iter::once(callee.return_slot))
         .flat_map(|root| super::transfer::subtree_slots(&callee.shape, root))
@@ -1116,7 +1127,12 @@ fn callee_role_sets(
         allocations.insert(roles.allocation);
     }
     // The prepared role for a literal names program-lifetime storage.
-    for literal in callee.shape.borrows().values().filter(|roles| roles.static_target.is_some()) {
+    for literal in callee
+        .shape
+        .borrows()
+        .values()
+        .filter(|roles| roles.static_target.is_some())
+    {
         for role in &literal.storage {
             storage.remove(role);
         }
@@ -1345,8 +1361,11 @@ pub fn enter_call_with_suspended(
                 for field in callee.shape.field_descendants(parameter) {
                     // Only the active variant has payload storage. The argument
                     // component below supplies presence for its active payload.
-                    if callee.shape.field_path(field).is_some_and(|path|
-                        path.steps.iter().any(|step| step.variant().is_some())) {
+                    if callee
+                        .shape
+                        .field_path(field)
+                        .is_some_and(|path| path.steps.iter().any(|step| step.variant().is_some()))
+                    {
                         continue;
                     }
                     base.insert_must(MustFact::field_full(field));
@@ -1667,13 +1686,19 @@ pub fn enter_call_with_suspended(
                     if overlaps_activation && !callee_loans.contains(&root) {
                         // The parent holders belong to earlier activations. The
                         // callee sees the grant passed through this argument.
-                        let requirements: Vec<_> = component.may.iter().filter_map(|fact| match fact {
-                            MayFact::NeedsAddress(loan, role) if *loan == root =>
-                                Some(MayFact::needs_address(*child, *role)),
-                            MayFact::NeedsLifetime(loan, role) if *loan == root =>
-                                Some(MayFact::needs_lifetime(*child, *role)),
-                            _ => None,
-                        }).collect();
+                        let requirements: Vec<_> = component
+                            .may
+                            .iter()
+                            .filter_map(|fact| match fact {
+                                MayFact::NeedsAddress(loan, role) if *loan == root => {
+                                    Some(MayFact::needs_address(*child, *role))
+                                }
+                                MayFact::NeedsLifetime(loan, role) if *loan == root => {
+                                    Some(MayFact::needs_lifetime(*child, *role))
+                                }
+                                _ => None,
+                            })
+                            .collect();
                         component
                             .may
                             .retain(|f| !fact_mentions_loans(f, &ancestors)
@@ -1683,7 +1708,11 @@ pub fn enter_call_with_suspended(
                         // chain. Its local holders belong to the suspended call.
                         component = collect_component(
                             &BaseState::reachable(component.may, component.must),
-                            caller_shape, None, &seed_slots, &seed_loans);
+                            caller_shape,
+                            None,
+                            &seed_slots,
+                            &seed_loans,
+                        );
                         suspended_ancestors.extend(ancestors);
                         entry_rename.insert(*child, root);
                         entry_loan_aliases.insert(root, *child);
@@ -1744,7 +1773,9 @@ pub fn enter_call_with_suspended(
             && !caller_shape.slot_is_temporary(argument_slot);
         if !shared_binding {
             let mut remove_slots: BTreeSet<SlotId> =
-                super::transfer::subtree_slots(caller_shape, argument_slot).into_iter().collect();
+                super::transfer::subtree_slots(caller_shape, argument_slot)
+                    .into_iter()
+                    .collect();
             if reference_mode.is_none() {
                 remove_slots.extend(caller_shape.frame_storage_subtree_slots(argument_slot));
             }
@@ -2338,7 +2369,9 @@ pub(super) fn observation_pairs(
                 destination.variant_position_for_slot(right),
             ) {
                 let labels = source.variant_labels(a);
-                if labels.iter().any(|l| matches!(l, super::partitions::ObservationLabel::Tag(_)))
+                if labels
+                    .iter()
+                    .any(|l| matches!(l, super::partitions::ObservationLabel::Tag(_)))
                     && labels == destination.variant_labels(b)
                 {
                     pairs.push((a, b));
@@ -2400,9 +2433,9 @@ fn field_may_fact(
     let maps_target = |target: DependencyTarget| match target {
         DependencyTarget::Cell(role) => storage.contains_key(&role),
         DependencyTarget::Allocation(role) => allocations.contains_key(&role),
-        DependencyTarget::Loan(_) | DependencyTarget::Input(_) | DependencyTarget::CurrentThread => {
-            false
-        }
+        DependencyTarget::Loan(_)
+        | DependencyTarget::Input(_)
+        | DependencyTarget::CurrentThread => false,
     };
     let mentions = match fact {
         MayFact::Depends(slot, target) => slots.contains_key(slot) || maps_target(*target),
@@ -3023,12 +3056,19 @@ pub fn apply_exit_labeled(
         if let Some(BaseState::Reachable { may, must }) = result.get_mut(key) {
             // A loan imported with an aggregate can reach past the immediate
             // parameter target (for example through a stored &mut bool).
-            let targets = may.iter().filter_map(|fact| match fact {
-                MayFact::Targets(loan, target) if mapping.shared_loans.contains(loan) => Some(*target),
-                _ => None,
-            }).collect::<BTreeSet<_>>();
-            must.retain(|fact| !matches!(fact, MustFact::BoolValue(slot, _)
-                if mapping.shared_targets.contains(slot) || targets.contains(slot)));
+            let targets = may
+                .iter()
+                .filter_map(|fact| match fact {
+                    MayFact::Targets(loan, target) if mapping.shared_loans.contains(loan) => {
+                        Some(*target)
+                    }
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            must.retain(|fact| {
+                !matches!(fact, MustFact::BoolValue(slot, _)
+                if mapping.shared_targets.contains(slot) || targets.contains(slot))
+            });
         }
     }
     let translated;
@@ -3063,7 +3103,9 @@ pub fn apply_exit_labeled(
     // its argument loans on the caller's dead temporary slots and poisons every
     // later borrow of the targets.
     let callee_preserved: BTreeSet<SlotId> =
-        super::transfer::subtree_slots(&callee.shape, mapping.callee_return_slot).into_iter().collect();
+        super::transfer::subtree_slots(&callee.shape, mapping.callee_return_slot)
+            .into_iter()
+            .collect();
     let mut callee_removed: BTreeSet<SlotId> = mapping
         .callee_local_roles
         .difference(&callee_preserved)
@@ -3231,7 +3273,8 @@ pub fn apply_exit_labeled(
             rename_component_with_roles(&component, &slot_map, &storage_map, &allocation_map);
         let (preserve_slots, preserve_storage, mut preserve_allocations) = preserve_sets(
             caller_shape,
-            super::transfer::subtree_slots(caller_shape, mapping.caller_destination_slot).into_iter()
+            super::transfer::subtree_slots(caller_shape, mapping.caller_destination_slot)
+                .into_iter()
                 .chain(mapping.shared_targets.iter().copied()),
         );
         // A returned view keeps its domain allocation alive across the call.

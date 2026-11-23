@@ -289,8 +289,9 @@ fn dump_analysis_labels_a_bad_root_as_rejected_without_a_checked_header() {
 
 #[test]
 fn a_missing_analysis_root_is_a_structured_internal_error() {
-    let program = compile_mir_test_source("audit_driver_missing_root.lang", "fn main() -> void {}\n")
-        .expect("empty main compiles");
+    let program =
+        compile_mir_test_source("audit_driver_missing_root.lang", "fn main() -> void {}\n")
+            .expect("empty main compiles");
     let analysis = ProgramAnalysis {
         contexts: ContextTable::new(),
         waiters: WaiterTable::new(),

@@ -52,7 +52,11 @@ impl Tasks {
     }
 
     pub(super) fn returned_environment(&self, activation: ActivationId) -> Option<CellId> {
-        self.entries.get(&activation)?.child.as_ref().map(|c| c.environment)
+        self.entries
+            .get(&activation)?
+            .child
+            .as_ref()
+            .map(|c| c.environment)
     }
 
     pub(super) fn check_owner_return(&self, owner: ActivationId) -> ExecResult<()> {
@@ -372,7 +376,10 @@ mod tests {
         tasks.start_root(b);
         tasks.entries.get_mut(&a).unwrap().state = TaskState::Waiting(b);
         tasks.entries.get_mut(&b).unwrap().state = TaskState::Waiting(a);
-        assert!(matches!(tasks.schedule(&mut Vec::new()), Err(InterpreterError::Stalled)));
+        assert!(matches!(
+            tasks.schedule(&mut Vec::new()),
+            Err(InterpreterError::Stalled)
+        ));
         assert_eq!(tasks.entries[&a].state, TaskState::Waiting(b));
         assert_eq!(tasks.entries[&b].state, TaskState::Waiting(a));
     }

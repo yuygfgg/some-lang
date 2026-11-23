@@ -1535,7 +1535,10 @@ impl ContextShape {
 
     pub(super) fn is_selected_row_loan(&self, loan: LoanRoleId) -> bool {
         self.selected_row_loans.contains(&loan)
-            || self.foreign_schema.as_ref().is_some_and(|schema| schema.selected_row_loans.contains(&loan))
+            || self
+                .foreign_schema
+                .as_ref()
+                .is_some_and(|schema| schema.selected_row_loans.contains(&loan))
     }
 
     /// All prepared loan-role origins in role order.
@@ -2176,7 +2179,10 @@ impl ContextShape {
 
     pub fn is_claim_slot(&self, slot: SlotId) -> bool {
         self.claim_slots.contains(&slot)
-            || self.foreign_schema.as_ref().is_some_and(|schema| schema.claim_slots.contains(&slot))
+            || self
+                .foreign_schema
+                .as_ref()
+                .is_some_and(|schema| schema.claim_slots.contains(&slot))
     }
 
     /// Whether a slot stores a generator frame, directly or behind a box.

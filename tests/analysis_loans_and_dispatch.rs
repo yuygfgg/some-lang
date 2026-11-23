@@ -162,7 +162,10 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("atomic_load", IntrinsicKind::AtomicLoad),
         ("atomic_store", IntrinsicKind::AtomicStore),
         ("atomic_exchange", IntrinsicKind::AtomicExchange),
-        ("atomic_compare_exchange", IntrinsicKind::AtomicCompareExchange),
+        (
+            "atomic_compare_exchange",
+            IntrinsicKind::AtomicCompareExchange,
+        ),
         ("atomic_fetch_add", IntrinsicKind::AtomicFetchAdd),
         ("atomic_fetch_sub", IntrinsicKind::AtomicFetchSub),
         ("spawn", IntrinsicKind::Spawn),

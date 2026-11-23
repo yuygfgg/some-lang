@@ -996,8 +996,10 @@ impl Definitions {
                         span: definition.span,
                     });
                 }
-                ast::ItemKind::Interface(_) | ast::ItemKind::InterfaceAlias(_)
-                | ast::ItemKind::Impl(_) | ast::ItemKind::Invalid => {}
+                ast::ItemKind::Interface(_)
+                | ast::ItemKind::InterfaceAlias(_)
+                | ast::ItemKind::Impl(_)
+                | ast::ItemKind::Invalid => {}
             }
         }
 
@@ -1564,8 +1566,16 @@ impl TypeResolver<'_> {
         match &ty.kind {
             ast::TypeKind::Primitive(primitive) => self.types.primitive(*primitive),
             ast::TypeKind::Path(path) => self.path(path),
-            ast::TypeKind::GeneratorFrame { generator, arguments, .. } => {
-                let Some(value) = self.definitions.value(generator).filter(|v| v.kind == ValueKind::Generator) else {
+            ast::TypeKind::GeneratorFrame {
+                generator,
+                arguments,
+                ..
+            } => {
+                let Some(value) = self
+                    .definitions
+                    .value(generator)
+                    .filter(|v| v.kind == ValueKind::Generator)
+                else {
                     self.diagnostics.push(Diagnostic::new(
                         DiagnosticCode::Type(TypeCode::UnknownName),
                         format!("unknown generator `{generator}`"),

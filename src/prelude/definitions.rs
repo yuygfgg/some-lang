@@ -203,9 +203,7 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("model_unknown", IntrinsicKind::ModelUnknown),
 ];
 
-pub(super) const TEST_OUTPUT: &[(&str, IntrinsicKind)] = &[
-    ("test_emit", IntrinsicKind::TestEmit),
-];
+pub(super) const TEST_OUTPUT: &[(&str, IntrinsicKind)] = &[("test_emit", IntrinsicKind::TestEmit)];
 
 pub const OUTPUT_NAMES: [&str; 2] = ["print", "print_i64"];
 pub(crate) const OUTPUT_MODULE: &str = "<prelude-output>";
@@ -246,7 +244,8 @@ impl IntrinsicKind {
     /// use [`Prelude::kind`] or [`Prelude::kind_by_name`].
     pub fn from_registered_name(name: &str) -> Self {
         INTRINSIC_REGISTRY
-            .iter().chain(TEST_OUTPUT)
+            .iter()
+            .chain(TEST_OUTPUT)
             .find_map(|(candidate, kind)| (*candidate == name).then_some(*kind))
             .unwrap_or(Self::Other)
     }
@@ -287,7 +286,6 @@ pub struct IntrinsicDef {
 }
 
 impl IntrinsicDef {
-
     pub fn generic_ids(&self) -> Vec<GenericParamId> {
         self.generics.iter().map(|generic| generic.id).collect()
     }

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked, run_cli, CheckedProgram,
-    CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked, run_cli,
+    CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};

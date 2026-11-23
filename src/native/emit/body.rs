@@ -103,9 +103,16 @@ impl<'m, 'a> Function<'m, 'a> {
         env: Value,
         args: Value,
     ) {
-        let proved = self.module.no_park_calls.get(&self.body.id)
+        let proved = self
+            .module
+            .no_park_calls
+            .get(&self.body.id)
             .is_some_and(|sites| sites.contains(&site));
-        let gate = if proved { "sl_on_worker_stack" } else { "sl_call_on_stacklet" };
+        let gate = if proved {
+            "sl_on_worker_stack"
+        } else {
+            "sl_call_on_stacklet"
+        };
         self.module.ir.call(gate, Void, &[out, env, args, target]);
     }
     pub fn emit(mut self) -> Result<()> {

@@ -1,7 +1,9 @@
 //! Execute typed task MIR independently of the capability checker.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked,
+};
 use some_lang::ids::ActivationId;
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};

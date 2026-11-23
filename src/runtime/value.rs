@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use crate::ids::{
-    ActivationId, AllocationId, BodyId, CellId, CleanupSetId, DomainInstanceId, FieldId, FrameStateId,
-    GroupInstanceId, Idx, LoanInstanceId, ScopeId, TypeDefId, TypeId, VariantId,
+    ActivationId, AllocationId, BodyId, CellId, CleanupSetId, DomainInstanceId, FieldId,
+    FrameStateId, GroupInstanceId, Idx, LoanInstanceId, ScopeId, TypeDefId, TypeId, VariantId,
 };
 
 use super::matrix::{LayoutError, MatrixValue, RowLayoutValue, RowViewValue};

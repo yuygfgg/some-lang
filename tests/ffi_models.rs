@@ -178,7 +178,8 @@ fn buffer_marshalling_requires_all_bytes_within_the_view() {
         drop a[0];
         let n = unsafe { examine(&a[1..3]) };
     }"#;
-    let program = compile_mir_test_source("ffi_disjoint.lang", &format!("{model} {caller}")).unwrap();
+    let program =
+        compile_mir_test_source("ffi_disjoint.lang", &format!("{model} {caller}")).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
     let program = compile_mir_test_source(
         "ffi_hole.lang",

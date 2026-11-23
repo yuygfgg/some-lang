@@ -92,7 +92,11 @@ pub enum TraceEventKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceEvent {
     /// The ordered claim and publish events identify which publication a claim acquired.
-    PackageHandoff { payload: CellId, task: crate::ids::ActivationId, claimed: bool },
+    PackageHandoff {
+        payload: CellId,
+        task: crate::ids::ActivationId,
+        claimed: bool,
+    },
     /// A new allocation was created.
     Allocation {
         /// The new allocation.

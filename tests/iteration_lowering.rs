@@ -420,8 +420,9 @@ fn nested_slice_loops_produce_the_cartesian_sum() {
 
 #[test]
 fn non_iterable_source_is_rejected() {
-    let diagnostics = compile_mir_test_source("iteration.lang", "fn main() -> void { for (x in 5) { } }\n")
-        .expect_err("integer source is not iterable");
+    let diagnostics =
+        compile_mir_test_source("iteration.lang", "fn main() -> void { for (x in 5) { } }\n")
+            .expect_err("integer source is not iterable");
     assert!(
         diagnostics
             .iter()

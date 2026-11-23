@@ -1,7 +1,9 @@
 //! Source-level checks for scalar atomics and package handoff.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{
+    build_runtime_program, check_main, compile_mir_test_source, execute_checked,
+};
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 

@@ -175,8 +175,11 @@ fn abort_notice_span_is_remapped_to_the_callers_source_map() {
         .add_file("filler.lang", "// filler\n")
         .expect("filler file");
 
-    let outcome =
-        SomeLangDriver::new(&mut sources, ["run".to_owned(), "--test-output".to_owned(), path.clone()].into_iter()).run();
+    let outcome = SomeLangDriver::new(
+        &mut sources,
+        ["run".to_owned(), "--test-output".to_owned(), path.clone()].into_iter(),
+    )
+    .run();
 
     assert_eq!(outcome.code, EXIT_SOURCE_ABORT);
     let notice = outcome.notice.as_ref().expect("abort notice");
@@ -198,8 +201,8 @@ fn abort_notice_span_is_remapped_to_the_callers_source_map() {
 
 #[test]
 fn dump_program_reports_schema_and_analysis_failures_as_err() {
-    let program =
-        compile_mir_test_source("expanding_main.lang", EXPANDING_FROM_MAIN).expect("program compiles");
+    let program = compile_mir_test_source("expanding_main.lang", EXPANDING_FROM_MAIN)
+        .expect("program compiles");
 
     let mut schema = String::new();
     assert!(

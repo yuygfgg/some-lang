@@ -177,7 +177,9 @@ pub(super) fn resolve(types: &mut TypeInterner, test_output: bool) -> Prelude {
                     yielded: value.yielded,
                 });
             }
-            ast::ItemKind::Interface(_) | ast::ItemKind::InterfaceAlias(_) | ast::ItemKind::Impl(_) => {}
+            ast::ItemKind::Interface(_)
+            | ast::ItemKind::InterfaceAlias(_)
+            | ast::ItemKind::Impl(_) => {}
             _ => panic!("unsupported declaration in std/prelude/prelude.lang"),
         }
     }

@@ -198,9 +198,12 @@ fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
     "#,
     )]);
     assert_eq!(p.success(&["run", "--test-output"]), b"14146");
-    p.write("main.lang", "gen numbers() -> i64 { yield 1; }
+    p.write(
+        "main.lang",
+        "gen numbers() -> i64 { yield 1; }
         fn doubled(n: &i64) -> i64 = .twice { *n + *n }
-        fn main() -> void { let g = numbers(); print_i64(g.twice()); }");
+        fn main() -> void { let g = numbers(); print_i64(g.twice()); }",
+    );
     p.rejected_at("main.lang", "no selector `twice` accepts this receiver");
 }
 
@@ -288,7 +291,13 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
     assert_eq!(p.success(&["run", "--test-output"]), b"8");
     let (outcome, sources) = p.invoke(&["check"]);
     assert_eq!(outcome.code, EXIT_SUCCESS);
-    assert_eq!(sources.iter_files().filter(|(_, f)| f.name().ends_with("/common.lang")).count(), 1);
+    assert_eq!(
+        sources
+            .iter_files()
+            .filter(|(_, f)| f.name().ends_with("/common.lang"))
+            .count(),
+        1
+    );
     p.write(
         "main.lang",
         "import left; import right; fn main() -> void { collide(); }",
@@ -524,7 +533,9 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
     let program =
         some_lang::compile_file(&mut sources, &p.0.path().join("main.lang"), Some(&sdk)).unwrap();
     assert_eq!(program.entry_main().unwrap().span.file, program.file);
-    assert!(sources.iter_files().any(|(_, f)| f.name().ends_with("/sdk/std/output.lang")));
+    assert!(sources
+        .iter_files()
+        .any(|(_, f)| f.name().ends_with("/sdk/std/output.lang")));
 }
 
 #[test]

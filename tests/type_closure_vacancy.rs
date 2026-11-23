@@ -8,7 +8,8 @@ use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::compile_mir_test_source;
 
 fn rejects(name: &str, source: &str) {
-    let diagnostics = compile_mir_test_source(name, source).expect_err("expected a source rejection");
+    let diagnostics =
+        compile_mir_test_source(name, source).expect_err("expected a source rejection");
     assert!(
         diagnostics
             .iter()

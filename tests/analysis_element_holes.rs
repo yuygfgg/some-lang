@@ -81,7 +81,10 @@ fn nested_owned_array_writes_restore_only_the_selected_element() {
             a[0][1] = 9;
             print_i64(x); print(" "); print_i64(a[0][1]); print("\n");
         }"#;
-    assert_eq!(accepts_and_runs("nested_owned_array.lang", source), b"2 9\n");
+    assert_eq!(
+        accepts_and_runs("nested_owned_array.lang", source),
+        b"2 9\n"
+    );
     for other in ["a[0][0]", "a[1][1]"] {
         rejects(
             "nested_owned_array_wrong_cell.lang",

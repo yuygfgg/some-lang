@@ -16,8 +16,8 @@ use std::process::Command;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, TypeCode};
 use some_lang::driver::{
-    check_main, compile_mir_test_source, dump_program, execute_checked, CheckedProgram, CompiledProgram,
-    SomeLangDriver, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
+    check_main, compile_mir_test_source, dump_program, execute_checked, CheckedProgram,
+    CompiledProgram, SomeLangDriver, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
 };
 use some_lang::dump::DumpMode;
 use some_lang::ids::{BodyId, Span, TypeId};
@@ -969,7 +969,11 @@ fn run_valid(
             };
             let path = path_text(&fixture_path(case.path));
             let mut sources = SourceMap::new();
-            let cli = SomeLangDriver::new(&mut sources, ["run".to_owned(), "--test-output".to_owned(), path]).run();
+            let cli = SomeLangDriver::new(
+                &mut sources,
+                ["run".to_owned(), "--test-output".to_owned(), path],
+            )
+            .run();
             if cli.code != expected_exit {
                 return Err(CaseFailure::from_diagnostics(
                     class,

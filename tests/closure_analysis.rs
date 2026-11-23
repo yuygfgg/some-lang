@@ -27,9 +27,11 @@ use some_lang::types::{InternalType, ParameterContract};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("regression_closures_analysis.lang", text).unwrap_or_else(|diagnostics| {
-        panic!("expected a compiled closure program, got {diagnostics:?}");
-    })
+    compile_mir_test_source("regression_closures_analysis.lang", text).unwrap_or_else(
+        |diagnostics| {
+            panic!("expected a compiled closure program, got {diagnostics:?}");
+        },
+    )
 }
 
 fn checked(text: &str) -> CheckedProgram {

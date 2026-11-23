@@ -1,6 +1,7 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_file, compile_mir_test_source as compile_source, execute_checked, CheckedProgram,
+    check_main, compile_file, compile_mir_test_source as compile_source, execute_checked,
+    CheckedProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::source::SourceMap;
@@ -14,8 +15,14 @@ fn assert_output(checked: &CheckedProgram, expected: &[u8]) {
     let outcome = execute_checked(checked, ExecutionLimits::unlimited());
     match outcome {
         ExecutionOutcome::Returned { output, .. } => assert_eq!(output, expected),
-        ExecutionOutcome::Unsupported { feature: some_lang::runtime::UnsupportedFeature::ForeignCall, .. }
-            if checked.program.definitions.values().any(|v| v.foreign.as_ref().is_some_and(|f| f.symbol == "sl_std_fd_write")) => {},
+        ExecutionOutcome::Unsupported {
+            feature: some_lang::runtime::UnsupportedFeature::ForeignCall,
+            ..
+        } if checked.program.definitions.values().any(|v| {
+            v.foreign
+                .as_ref()
+                .is_some_and(|f| f.symbol == "sl_std_fd_write")
+        }) => {}
         other => panic!("unexpected MIR outcome: {other:?}"),
     }
     #[cfg(feature = "native")]

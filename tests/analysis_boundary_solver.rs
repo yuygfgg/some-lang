@@ -10,7 +10,9 @@ use some_lang::driver::check_main;
 
 #[test]
 fn owned_arguments_preserve_active_variant_fields_and_callable_storage() {
-    accepts("owned_argument.lang", r#"
+    accepts(
+        "owned_argument.lang",
+        r#"
 struct P { f: fn() -> i64; }
 fn read(s: (Result<i64, i64>, P)) -> i64 {
     let v = move s.0;
@@ -21,12 +23,15 @@ fn main() -> void {
     print_i64(read((Result::Ok(5), p)));
     print_i64(read((Result::Err(3), p)));
 }
-"#);
+"#,
+    );
 }
 
 #[test]
 fn recursion_keeps_the_original_grant_and_suspends_local_reborrow_holders() {
-    accepts("recursive_local.lang", r#"
+    accepts(
+        "recursive_local.lang",
+        r#"
 fn rec(n: i64, r: &mut i64) -> void {
     if (n > 0) {
         let q = &mut *r;
@@ -35,7 +40,8 @@ fn rec(n: i64, r: &mut i64) -> void {
     }
 }
 fn main() -> void { let @x = 0; rec(3, &mut x); print_i64(x); }
-"#);
+"#,
+    );
 }
 
 #[test]
@@ -57,7 +63,9 @@ fn main() -> void {
 
 #[test]
 fn generic_value_transfers_preserve_callable_layouts() {
-    accepts("forward_callables.lang", r#"
+    accepts(
+        "forward_callables.lang",
+        r#"
 struct P { f: fn() -> i64; }
 fn id<T>(x: T) -> T { move x }
 fn main() -> void {
@@ -70,7 +78,8 @@ fn main() -> void {
     let b = id(move a);
     print_i64(b[0]());
 }
-"#);
+"#,
+    );
 }
 
 #[test]
@@ -87,16 +96,22 @@ fn main() -> void {
     n = 2;
 }"#;
     accepts("nested_forward.lang", source);
-    rejects("nested_forward_lender.lang", &source.replace("drop p;", "n = 3; drop p;"));
+    rejects(
+        "nested_forward_lender.lang",
+        &source.replace("drop p;", "n = 3; drop p;"),
+    );
 }
 
 #[test]
 fn concrete_generic_layout_exceeding_the_preparation_budget_is_incomplete() {
-    let source = "fn prepare<T>() -> void { let @x: T; } fn main() -> void { prepare::<[u8; 4097]>(); }";
+    let source =
+        "fn prepare<T>() -> void { let @x: T; } fn main() -> void { prepare::<[u8; 4097]>(); }";
     let program = compile("oversized_generic_layout.lang", source);
     let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
-    assert_eq!(errors[0].code, DiagnosticCode::ResourceLimit(
-        some_lang::diagnostic::ResourceLimitCode::Preparation));
+    assert_eq!(
+        errors[0].code,
+        DiagnosticCode::ResourceLimit(some_lang::diagnostic::ResourceLimitCode::Preparation)
+    );
 }
 
 #[test]
@@ -112,7 +127,10 @@ fn main() -> void {
 }"#;
     let errors = rejects("consumed_capture.lang", source);
     assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].primary.start as usize, source.rfind("f()").unwrap());
+    assert_eq!(
+        errors[0].primary.start as usize,
+        source.rfind("f()").unwrap()
+    );
     assert_eq!(errors[0].related.len(), 1);
 }
 
@@ -359,8 +377,9 @@ fn reborrowing_a_subslice_preserves_its_origin() {
         "let t = &mut s[1..2]; drop t[0]; drop t;",
         "take(&mut s[1..2]);",
     ] {
-        let program = |index| format!(
-            "fn take(s: &mut [i64]) -> void {{ drop s[0]; }}
+        let program = |index| {
+            format!(
+                "fn take(s: &mut [i64]) -> void {{ drop s[0]; }}
              fn main() -> void {{
                  let @a: Array<i64> = [10, 20, 30, 40];
                  let s = &mut a[1..4];
@@ -370,7 +389,8 @@ fn reborrowing_a_subslice_preserves_its_origin() {
                  drop result;
                  drop a;
              }}"
-        );
+            )
+        };
         rejects("nested_subslice_moved.lang", &program(2));
         accepts("nested_subslice_prefix.lang", &program(1));
     }

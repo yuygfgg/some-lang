@@ -17,8 +17,8 @@ use crate::analysis::partitions::ObservationLabel;
 use crate::analysis::prepare::PreparedBodyShapeTable;
 use crate::analysis::shape::FieldStep;
 use crate::ids::{
-    ActivationId, AllocationId, AllocationRoleId, BodyId, CellId, LoanInstanceId, LoanOriginId, LoanRoleId,
-    LocalId, ProgramPoint, SlotId, StorageRoleId,
+    ActivationId, AllocationId, AllocationRoleId, BodyId, CellId, LoanInstanceId, LoanOriginId,
+    LoanRoleId, LocalId, ProgramPoint, SlotId, StorageRoleId,
 };
 use crate::runtime::loans::{LoanStore, PermissionStore};
 use crate::runtime::machine::Machine;
@@ -906,7 +906,13 @@ pub struct PackageObservation {
 pub struct ConcreteObservation {
     pub packages: BTreeMap<CellId, PackageObservation>,
     /// Each active or parked task and its current MIR location, if any.
-    pub tasks: BTreeMap<ActivationId, (crate::runtime::machine::TaskState, Option<(BodyId, ProgramPoint)>)>,
+    pub tasks: BTreeMap<
+        ActivationId,
+        (
+            crate::runtime::machine::TaskState,
+            Option<(BodyId, ProgramPoint)>,
+        ),
+    >,
     /// Possible facts derived from concrete state.
     pub may: MayObs,
     /// Guaranteed facts derived from concrete state.
@@ -1007,20 +1013,25 @@ pub fn observe_with(
         interpretation,
         config,
     );
-    observation.tasks = machine.tasks().map(|(id, state, stack)| {
-        (id, (state, stack.last().map(|a| (a.body, a.point))))
-    }).collect();
+    observation.tasks = machine
+        .tasks()
+        .map(|(id, state, stack)| (id, (state, stack.last().map(|a| (a.body, a.point)))))
+        .collect();
     for (&cell, &slot) in &interpretation.cell_slots {
         use crate::analysis::facts::CompletionObligation;
         let obligation = match machine.storage().value(cell) {
             Ok(RuntimeValue::Claim(_)) => CompletionObligation::Publish,
             Ok(RuntimeValue::Task(task)) => {
-                let Some((body, point)) = machine.spawn_site(*task) else { continue };
+                let Some((body, point)) = machine.spawn_site(*task) else {
+                    continue;
+                };
                 CompletionObligation::Join(body, point)
             }
             _ => continue,
         };
-        observation.may.insert(MayFact::Outstanding(slot, obligation));
+        observation
+            .may
+            .insert(MayFact::Outstanding(slot, obligation));
     }
     observation
 }
@@ -1047,11 +1058,14 @@ pub fn observe_parts(
             _ => continue,
         };
         let payload = group.storage.payload;
-        let entry = observation.packages.entry(payload).or_insert_with(|| PackageObservation {
-            claimed: group.is_claimed(),
-            payload_live: storage.is_live(payload),
-            ..PackageObservation::default()
-        });
+        let entry = observation
+            .packages
+            .entry(payload)
+            .or_insert_with(|| PackageObservation {
+                claimed: group.is_claimed(),
+                payload_live: storage.is_live(payload),
+                ..PackageObservation::default()
+            });
         if controller {
             entry.controllers.insert(cell);
         } else {

@@ -290,7 +290,10 @@ impl RuntimeProgram {
     }
 
     pub(crate) fn register_destructor(
-        &mut self, definition: TypeDefId, body: BodyId, variants: impl Iterator<Item = VariantId>,
+        &mut self,
+        definition: TypeDefId,
+        body: BodyId,
+        variants: impl Iterator<Item = VariantId>,
     ) {
         self.destructors.insert(definition, body);
         self.variant_destructors.extend(variants.map(|v| (v, body)));
@@ -363,7 +366,6 @@ impl RuntimeProgram {
         self.intrinsics = intrinsics;
         self
     }
-
 
     /// Replace the intrinsic registry in place.
     pub fn set_intrinsics(&mut self, intrinsics: BTreeMap<IntrinsicId, IntrinsicKind>) {

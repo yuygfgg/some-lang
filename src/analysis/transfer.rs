@@ -76,7 +76,9 @@ pub enum UnsupportedFeature {
 impl fmt::Display for UnsupportedFeature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnsupportedFeature::OpaqueDestructor => f.write_str("destructor effects on an external resource through summarized container elements"),
+            UnsupportedFeature::OpaqueDestructor => f.write_str(
+                "destructor effects on an external resource through summarized container elements",
+            ),
             UnsupportedFeature::Call => f.write_str("call"),
             UnsupportedFeature::Cleanup => f.write_str("cleanup-set"),
             UnsupportedFeature::SwitchTag => f.write_str("switch-tag"),
@@ -790,9 +792,10 @@ pub fn transfer_intrinsic_call(
         }
         if call == IntrinsicCall::TakeRow {
             if let Some(slot) = slot_for_place(shape, body, destination) {
-                if let (Some(position), Some(none)) =
-                    (shape.variant_position_for_slot(slot), shape.take_none_variant(slot))
-                {
+                if let (Some(position), Some(none)) = (
+                    shape.variant_position_for_slot(slot),
+                    shape.take_none_variant(slot),
+                ) {
                     let present = BaseState::reachable(may, must);
                     for &label in shape.variant_labels(position) {
                         if let ObservationLabel::Tag(variant) = label {
@@ -801,7 +804,10 @@ pub fn transfer_intrinsic_call(
                             } else {
                                 present.clone()
                             };
-                            output.insert_join(key.with_label_at(position, label), state.normalized());
+                            output.insert_join(
+                                key.with_label_at(position, label),
+                                state.normalized(),
+                            );
                         }
                     }
                     continue;
@@ -1497,10 +1503,12 @@ fn array_elements_pinned(
         return true;
     }
     // Only a saved address or a surviving yielded item pins a suspended frame.
-    may.iter().any(|fact| matches!(fact,
+    may.iter().any(|fact| {
+        matches!(fact,
         MayFact::Depends(slot, crate::analysis::facts::DependencyTarget::Cell(storage))
             if (*slot == array || shape.is_in_storage_subtree(*slot, array))
-                && shape.frame_values().values().any(|frame| frame.child_storage.contains(storage))))
+                && shape.frame_values().values().any(|frame| frame.child_storage.contains(storage)))
+    })
 }
 
 /// One inspected reference argument.
@@ -1840,7 +1848,9 @@ fn shared_operation(
                 for &child in &members {
                     if loans_held_by(may, child).into_iter().any(|loan| {
                         let targets = loan_targets(may, &[loan]);
-                        let frame_root = shape.frame_value(child).is_some_and(|frame| frame.internal == loan);
+                        let frame_root = shape
+                            .frame_value(child)
+                            .is_some_and(|frame| frame.internal == loan);
                         !admitted.contains(&loan)
                             && !frame_root
                             && (targets.is_empty() || !targets.is_subset(&members))
@@ -2920,19 +2930,15 @@ fn apply_recombine_slices(
     for fact in may.iter().copied() {
         match fact {
             MayFact::FamilyMemberMoved(slot, key) if slot == left_slot || slot == left_target => {
-                recombined_family_holes.push((
-                    left_target,
-                    key.shifted(offsets.map(|(left, _)| left)),
-                ));
+                recombined_family_holes
+                    .push((left_target, key.shifted(offsets.map(|(left, _)| left))));
             }
             MayFact::CursorMemberMoved(slot, key) if slot == left_slot || slot == left_target => {
                 recombined_cursor_holes.push((left_target, key));
             }
             MayFact::FamilyMemberMoved(slot, key) if slot == right_slot || slot == right_target => {
-                recombined_family_holes.push((
-                    right_target,
-                    key.shifted(offsets.map(|(_, right)| right)),
-                ));
+                recombined_family_holes
+                    .push((right_target, key.shifted(offsets.map(|(_, right)| right))));
             }
             MayFact::CursorMemberMoved(slot, key) if slot == right_slot || slot == right_target => {
                 recombined_cursor_holes.push((right_target, key));
@@ -4969,7 +4975,9 @@ fn strengthen_returned_loan_addresses(
         let targets: Vec<_> = may
             .iter()
             .filter_map(|fact| match fact {
-                MayFact::Targets(loan, target) if returned_loans.contains(loan) => Some((*loan, *target)),
+                MayFact::Targets(loan, target) if returned_loans.contains(loan) => {
+                    Some((*loan, *target))
+                }
                 _ => None,
             })
             .collect();
@@ -5210,55 +5218,96 @@ fn drop_guard(
     if access.protected_field {
         return Some(DropGuard::Field);
     }
-    if !access.indirect || !may.iter().any(|fact| matches!(fact, MayFact::DropGuard(..))) {
+    if !access.indirect
+        || !may
+            .iter()
+            .any(|fact| matches!(fact, MayFact::DropGuard(..)))
+    {
         return None;
     }
     let holder = if access.holder_is_base {
         shape.direct_local_slot(body.place(place)?.base)
     } else {
-        access.holder.and_then(|holder| place_slot(shape, body, may, must, holder).map(|(slot, _)| slot))
+        access
+            .holder
+            .and_then(|holder| place_slot(shape, body, may, must, holder).map(|(slot, _)| slot))
     };
     let loans = holder.map(|slot| holder_loans(shape, may, slot));
-    may.iter().filter_map(|fact| match fact {
-        MayFact::DropGuard(loan, guard) if loans.as_ref().is_none_or(|held| held.contains(loan)) => {
-            Some(if access.interior { DropGuard::Field } else { *guard })
-        }
-        _ => None,
-    }).min()
+    may.iter()
+        .filter_map(|fact| match fact {
+            MayFact::DropGuard(loan, guard)
+                if loans.as_ref().is_none_or(|held| held.contains(loan)) =>
+            {
+                Some(if access.interior {
+                    DropGuard::Field
+                } else {
+                    *guard
+                })
+            }
+            _ => None,
+        })
+        .min()
 }
 
-pub(super) fn destructor_access_failure(shape: &ContextShape, body: &TypedBody,
-    kind: &OperationKind, base: &BaseState) -> Option<&'static str> {
-    let BaseState::Reachable { may, must } = base else { return None };
+pub(super) fn destructor_access_failure(
+    shape: &ContextShape,
+    body: &TypedBody,
+    kind: &OperationKind,
+    base: &BaseState,
+) -> Option<&'static str> {
+    let BaseState::Reachable { may, must } = base else {
+        return None;
+    };
     let protected_access = |place| {
         // All possible incoming states still have an explicitly vacant
         // sibling. A complete outer object has never existed at this site.
-        let owner = shape.drop_access.get(&place).and_then(|access| access.construction_owner)
+        let owner = shape
+            .drop_access
+            .get(&place)
+            .and_then(|access| access.construction_owner)
             .and_then(|local| shape.direct_local_slot(local));
-        if owner.is_some_and(|slot| shape.field_children(slot).iter()
-            .any(|child| must.contains(&MustFact::field_vacant(*child)))) {
+        if owner.is_some_and(|slot| {
+            shape
+                .field_children(slot)
+                .iter()
+                .any(|child| must.contains(&MustFact::field_vacant(*child)))
+        }) {
             return None;
         }
         drop_guard(shape, body, place, may, must)
     };
     let removed = match kind {
         OperationKind::Move { source, .. } => protected_access(*source),
-        OperationKind::Drop { target, reason } if *reason != crate::mir::CleanupReason::AssignmentOverwrite =>
-            protected_access(*target),
+        OperationKind::Drop { target, reason }
+            if *reason != crate::mir::CleanupReason::AssignmentOverwrite =>
+        {
+            protected_access(*target)
+        }
         _ => None,
     };
     if let Some(guard) = removed {
         return Some(match guard {
-            super::facts::DropGuard::Receiver => "cannot move or destroy the active destructor receiver",
-            super::facts::DropGuard::Field => "cannot move or destroy a field of a value with a destructor",
+            super::facts::DropGuard::Receiver => {
+                "cannot move or destroy the active destructor receiver"
+            }
+            super::facts::DropGuard::Field => {
+                "cannot move or destroy a field of a value with a destructor"
+            }
         });
     }
     let destination = match kind {
-        OperationKind::Copy { destination, .. } | OperationKind::Move { destination, .. }
-        | OperationKind::Construct { destination, .. } | OperationKind::Constant { destination, .. }
-        | OperationKind::Borrow { destination, .. } | OperationKind::Unary { destination, .. }
-        | OperationKind::Binary { destination, .. } | OperationKind::Convert { destination, .. } => Some(*destination),
-        OperationKind::Drop { target, reason: crate::mir::CleanupReason::AssignmentOverwrite } => Some(*target),
+        OperationKind::Copy { destination, .. }
+        | OperationKind::Move { destination, .. }
+        | OperationKind::Construct { destination, .. }
+        | OperationKind::Constant { destination, .. }
+        | OperationKind::Borrow { destination, .. }
+        | OperationKind::Unary { destination, .. }
+        | OperationKind::Binary { destination, .. }
+        | OperationKind::Convert { destination, .. } => Some(*destination),
+        OperationKind::Drop {
+            target,
+            reason: crate::mir::CleanupReason::AssignmentOverwrite,
+        } => Some(*target),
         _ => None,
     };
     (destination.and_then(protected_access) == Some(super::facts::DropGuard::Receiver))
@@ -5578,7 +5627,11 @@ fn indexed_copy_tags(
     kind: &OperationKind,
     base: &BaseState,
 ) -> Option<(usize, BTreeSet<crate::ids::VariantId>)> {
-    let OperationKind::Copy { source, destination } = *kind else {
+    let OperationKind::Copy {
+        source,
+        destination,
+    } = *kind
+    else {
         return None;
     };
     let position = direct_carrier_position(shape, body, destination)?;
@@ -5592,7 +5645,10 @@ fn indexed_copy_tags(
         return None;
     }
     let selected = indexed_child(shape, body, may, must, root, source, element.index);
-    let candidates = selected.as_ref().map(std::slice::from_ref).unwrap_or(children);
+    let candidates = selected
+        .as_ref()
+        .map(std::slice::from_ref)
+        .unwrap_or(children);
     let tags = candidates
         .iter()
         .map(|c| active_field_variant(shape, must, *c))
@@ -6115,7 +6171,10 @@ fn copy(
         must.insert(MustFact::can_write(destination));
     }
     transfer_env_fields(shape, source, destination, may, must, false);
-    if let Some(element) = shape.element_place(source_place).filter(|_| source == conflict_base) {
+    if let Some(element) = shape
+        .element_place(source_place)
+        .filter(|_| source == conflict_base)
+    {
         let selected = indexed_child(shape, body, may, must, source, source_place, element.index);
         let member = selected.unwrap_or(source);
         copy_family_value_facts(shape, may, member, destination);
@@ -6124,7 +6183,9 @@ fn copy(
         // index can select any prepared member. Copy each possible holder to
         // its matching field without adding definite initialization facts.
         if !shape.field_children(destination).is_empty() {
-            let candidates = selected.as_ref().map(std::slice::from_ref)
+            let candidates = selected
+                .as_ref()
+                .map(std::slice::from_ref)
                 .unwrap_or_else(|| shape.field_children(source));
             for &item in candidates {
                 for (from, to) in shape.field_pairs(item, destination) {
@@ -9780,7 +9841,10 @@ fn drop_slot(
                 for fact in must.iter() {
                     if let MustFact::BelongsTo(slot, candidate) = fact {
                         if *candidate == port {
-                            may.insert(MayFact::family_member_moved(*slot, coverage_loss_key(port)));
+                            may.insert(MayFact::family_member_moved(
+                                *slot,
+                                coverage_loss_key(port),
+                            ));
                         }
                     }
                 }
@@ -10142,8 +10206,14 @@ pub(super) fn place_slot(
     // Indexing reads each containing handle, including on an overwrite.
     // The selected element itself can be vacant and accept a replacement.
     for (position, step) in place_data.projections.iter().enumerate() {
-        if matches!(step, Projection::Index(_) | Projection::IndexCursor(_) | Projection::Subslice { .. }) {
-            let prefix = crate::mir::Place::new(place_data.base, place_data.projections[..position].to_vec());
+        if matches!(
+            step,
+            Projection::Index(_) | Projection::IndexCursor(_) | Projection::Subslice { .. }
+        ) {
+            let prefix = crate::mir::Place::new(
+                place_data.base,
+                place_data.projections[..position].to_vec(),
+            );
             if let Some(slot) = resolve_place_path_slot(shape, may, must, &prefix) {
                 if shape.is_owned_array_slot(slot)
                     && !slot_initialized(shape, must, slot)
@@ -10177,8 +10247,10 @@ pub(super) fn place_slot(
     let base = shape.slot_for_place(place, place_data)?;
     // A stored reference starts another access path. Resolve through the
     // intermediate field to its loan before checking the final projection.
-    if place_data.projections.windows(2).any(|pair|
-        pair[1] == Projection::Dereference && pair[0] != Projection::Dereference)
+    if place_data
+        .projections
+        .windows(2)
+        .any(|pair| pair[1] == Projection::Dereference && pair[0] != Projection::Dereference)
     {
         if let Some(resolved) = resolve_place_path(shape, may, must, place_data) {
             return Some(resolved);

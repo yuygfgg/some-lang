@@ -77,7 +77,6 @@ pub struct FactEvidence {
     pub partitions: BTreeSet<PartitionKey>,
 }
 
-
 /// The result of a definite fact query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FactCheck {

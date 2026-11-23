@@ -206,7 +206,6 @@ fn test_output_dispatches_by_id_with_a_never_destination() {
         |builder| Some(Operand::Constant(builder.byte_string_constant(b"hello"))),
     );
     assert_eq!(output_of(print_outcome), b"hello");
-
 }
 
 #[test]

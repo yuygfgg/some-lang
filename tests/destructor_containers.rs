@@ -22,7 +22,11 @@ fn run(program: &str, output: &[u8]) {
     let mut sources = SourceMap::new();
     let result = SomeLangDriver::new(
         &mut sources,
-        ["run".to_owned(), "--test-output".to_owned(), path.to_str().unwrap().to_owned()],
+        [
+            "run".to_owned(),
+            "--test-output".to_owned(),
+            path.to_str().unwrap().to_owned(),
+        ],
     )
     .run();
     assert_eq!(result.code, EXIT_SUCCESS, "{}", result.render(&sources));

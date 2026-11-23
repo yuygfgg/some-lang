@@ -491,7 +491,8 @@ fn range_for_main_checks_and_runs_and_compute_returns_ten() {
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
     assert!(matches!(outcome, ExecutionOutcome::Returned { .. }));
 
-    let program = compile_mir_test_source("for_range.lang", source).expect("compile compute program");
+    let program =
+        compile_mir_test_source("for_range.lang", source).expect("compile compute program");
     assert_integer(&run_compute(program), IntType::I64, 10);
 }
 

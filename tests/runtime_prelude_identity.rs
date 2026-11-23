@@ -288,8 +288,8 @@ fn registered_intrinsic_helpers_are_name_based_and_deterministic() {
     );
     let registry = intrinsic_registry(&first.definitions, &["test_emit", "abort"]);
     assert_eq!(registry.len(), 2);
-    assert!(registry.values().any(|kind| *kind == IntrinsicKind::TestEmit));
     assert!(registry
         .values()
-        .any(|kind| *kind == IntrinsicKind::Abort));
+        .any(|kind| *kind == IntrinsicKind::TestEmit));
+    assert!(registry.values().any(|kind| *kind == IntrinsicKind::Abort));
 }

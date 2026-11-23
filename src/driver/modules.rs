@@ -141,7 +141,11 @@ pub(super) fn load(
     // An in-memory entry can import real modules next to its supplied filename.
     let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let entry_dir = parent(&path).to_owned();
-    let output_name = if test_output { "prelude/test_output.lang" } else { "prelude/output.lang" };
+    let output_name = if test_output {
+        "prelude/test_output.lang"
+    } else {
+        "prelude/output.lang"
+    };
     let output_path = std_root
         .and_then(|root| root.join(output_name).canonicalize().ok())
         .unwrap_or_else(|| Path::new(sdk::ROOT).join(output_name));
@@ -271,7 +275,11 @@ pub(super) fn load(
         for item in &crate::types::prelude::source_declarations().items {
             if let ast::ItemKind::Interface(op) = &item.kind {
                 if let Some(selector) = &op.function.selector {
-                    visible.selectors.entry(selector.name.clone()).or_default().insert(op.function.name.clone());
+                    visible
+                        .selectors
+                        .entry(selector.name.clone())
+                        .or_default()
+                        .insert(op.function.name.clone());
                 }
             }
         }
@@ -286,7 +294,11 @@ pub(super) fn load(
         for item in &mut declarations {
             let selector = match &item.kind {
                 ast::ItemKind::Fn(f) => f.selector.as_ref().map(|s| (&f.name, s)),
-                ast::ItemKind::Interface(op) => op.function.selector.as_ref().map(|s| (&op.function.name, s)),
+                ast::ItemKind::Interface(op) => op
+                    .function
+                    .selector
+                    .as_ref()
+                    .map(|s| (&op.function.name, s)),
                 ast::ItemKind::Gen(g) => g.selector.as_ref().map(|s| (&g.name, s)),
                 _ => None,
             };
@@ -341,7 +353,13 @@ pub(super) fn load(
             }
             visible.insert(space, name, file_id, span);
             if crate::frontend::interfaces::frames::reserved(name) {
-                return Err(CompileFailure::new(CompileStage::Collect, vec![name_error(span, format!("name `{name}` is reserved by the prelude"))]));
+                return Err(CompileFailure::new(
+                    CompileStage::Collect,
+                    vec![name_error(
+                        span,
+                        format!("name `{name}` is reserved by the prelude"),
+                    )],
+                ));
             }
             if item.exported {
                 public.insert(space, name, file_id, span);
@@ -370,9 +388,12 @@ pub(super) fn load(
             });
         }
     }
-    Ok((ast::File {
-        imports: Vec::new(),
-        items,
-        span,
-    }, uses_interfaces))
+    Ok((
+        ast::File {
+            imports: Vec::new(),
+            items,
+            span,
+        },
+        uses_interfaces,
+    ))
 }

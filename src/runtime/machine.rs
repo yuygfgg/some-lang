@@ -4,12 +4,12 @@
 //! implemented with recursive host calls. The interpreter consumes typed MIR
 //! directly and performs its own storage, loan, and permission checks.
 
-mod tasks;
 mod destruction;
-pub use tasks::TaskState;
-use tasks::Tasks;
+mod tasks;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+pub use tasks::TaskState;
+use tasks::Tasks;
 
 use crate::ids::{
     ActivationId, AllocationId, BlockId, BodyId, CellId, DomainInstanceId, DomainOriginId,
@@ -471,7 +471,9 @@ impl<'a> Machine<'a> {
 
     fn make_activation(&mut self, body_id: BodyId) -> ExecResult<Activation> {
         if self.program.is_foreign_body(body_id) {
-            return Err(InterpreterError::Unsupported(UnsupportedFeature::ForeignCall));
+            return Err(InterpreterError::Unsupported(
+                UnsupportedFeature::ForeignCall,
+            ));
         }
         if let Some(limit) = self.limits.max_activations {
             if (self.activations.len() + self.tasks.parked_activations()) as u64 >= limit {
@@ -815,16 +817,31 @@ impl<'a> Machine<'a> {
         data: &CleanupSet,
         root_cells: &[CellId],
     ) -> ExecResult<Vec<usize>> {
-        self.dependency_order(root_cells).ok_or_else(|| InterpreterError::Resource(
-            ResourceError::new(ResourceErrorKind::ExternalSurvivor,
-                format!("cleanup set {} has no verified dependency-valid destruction order", data.id))
-            .with_point(self.current_point())))
+        self.dependency_order(root_cells).ok_or_else(|| {
+            InterpreterError::Resource(
+                ResourceError::new(
+                    ResourceErrorKind::ExternalSurvivor,
+                    format!(
+                        "cleanup set {} has no verified dependency-valid destruction order",
+                        data.id
+                    ),
+                )
+                .with_point(self.current_point()),
+            )
+        })
     }
 
     fn dependency_order(&self, root_cells: &[CellId]) -> Option<Vec<usize>> {
-        let regions: Vec<_> = root_cells.iter().map(|cell| self.storage.cells_in_tree(*cell)).collect();
-        let root_by_cell: BTreeMap<_, _> = root_cells.iter().copied().enumerate()
-            .map(|(index, cell)| (cell, index)).collect();
+        let regions: Vec<_> = root_cells
+            .iter()
+            .map(|cell| self.storage.cells_in_tree(*cell))
+            .collect();
+        let root_by_cell: BTreeMap<_, _> = root_cells
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, cell)| (cell, index))
+            .collect();
         let mut first_root = BTreeMap::new();
         let mut holder_roots: BTreeMap<ValueOccurrenceId, usize> = BTreeMap::new();
         for (index, cell) in root_cells.iter().enumerate() {
@@ -839,8 +856,10 @@ impl<'a> Machine<'a> {
         for (parent, region) in regions.iter().enumerate() {
             for cell in region {
                 first_root.entry(*cell).or_insert(parent);
-                if let Some(&child) = root_by_cell.get(cell).filter(|&&child|
-                    !regions[child].contains(&root_cells[parent])) {
+                if let Some(&child) = root_by_cell
+                    .get(cell)
+                    .filter(|&&child| !regions[child].contains(&root_cells[parent]))
+                {
                     edges.entry(child).or_default().insert(parent);
                 }
             }
@@ -849,7 +868,12 @@ impl<'a> Machine<'a> {
             if !loan.is_live() {
                 continue;
             }
-            let target_root = loan.target.cells().iter().filter_map(|cell| first_root.get(cell).copied()).min();
+            let target_root = loan
+                .target
+                .cells()
+                .iter()
+                .filter_map(|cell| first_root.get(cell).copied())
+                .min();
             let Some(target_root) = target_root else {
                 continue;
             };
@@ -1987,9 +2011,16 @@ impl<'a> Machine<'a> {
         if source.cell == destination.cell {
             return Ok(());
         }
-        if self.activations.iter().any(|frame| frame.drop_receiver == Some(source.cell)) {
-            return Err(ResourceError::new(ResourceErrorKind::MoveBlockedByLoan,
-                "cannot move an active destructor receiver").into());
+        if self
+            .activations
+            .iter()
+            .any(|frame| frame.drop_receiver == Some(source.cell))
+        {
+            return Err(ResourceError::new(
+                ResourceErrorKind::MoveBlockedByLoan,
+                "cannot move an active destructor receiver",
+            )
+            .into());
         }
         self.ensure_vacant(destination)?;
         if !source.authority.is_empty() {
@@ -2293,9 +2324,18 @@ impl<'a> Machine<'a> {
             Some(value) => value,
             None => self.take_store_input(index, cell, incoming, span)?,
         };
-        if self.storage.cell(cell).is_some_and(|entry| entry.is_present()) {
+        if self
+            .storage
+            .cell(cell)
+            .is_some_and(|entry| entry.is_present())
+        {
             self.cleanup_cell(
-                cell, CleanupReason::AssignmentOverwrite, false, false, &BTreeSet::new(), span,
+                cell,
+                CleanupReason::AssignmentOverwrite,
+                false,
+                false,
+                &BTreeSet::new(),
+                span,
             )?;
         }
         self.check_access(cell, true, &BTreeSet::new())?;
@@ -2305,8 +2345,13 @@ impl<'a> Machine<'a> {
         self.debug_validate()
     }
 
-    fn take_store_input(&mut self, index: usize, cell: CellId, incoming: crate::mir::Operand, span: Span)
-        -> ExecResult<RuntimeValue> {
+    fn take_store_input(
+        &mut self,
+        index: usize,
+        cell: CellId,
+        incoming: crate::mir::Operand,
+        span: Span,
+    ) -> ExecResult<RuntimeValue> {
         let allocation = self
             .storage
             .cell(cell)
@@ -2842,9 +2887,13 @@ impl<'a> Machine<'a> {
             RuntimeValue::Bool(value) => Ok(RuntimeValue::Bool(*value)),
             RuntimeValue::Unit => Ok(RuntimeValue::Unit),
             RuntimeValue::Bytes(bytes) => Ok(RuntimeValue::Bytes(bytes.clone())),
-            RuntimeValue::Atomic(_) | RuntimeValue::Shared(_) | RuntimeValue::Claim(_) =>
-                Err(ResourceError::new(ResourceErrorKind::ExclusiveConflict,
-                    "an atomic cell or a shared package handle cannot be copied").into()),
+            RuntimeValue::Atomic(_) | RuntimeValue::Shared(_) | RuntimeValue::Claim(_) => {
+                Err(ResourceError::new(
+                    ResourceErrorKind::ExclusiveConflict,
+                    "an atomic cell or a shared package handle cannot be copied",
+                )
+                .into())
+            }
             RuntimeValue::Task(_) => Err(InterpreterError::Resource(ResourceError::new(
                 ResourceErrorKind::ExclusiveConflict,
                 "a task handle cannot be copied",
@@ -2945,8 +2994,11 @@ impl<'a> Machine<'a> {
             },
             RuntimeValue::Aggregate(aggregate) => {
                 if self.program.destructor(&aggregate.shape).is_some() {
-                    return Err(ResourceError::new(ResourceErrorKind::ExclusiveConflict,
-                        "a value with a user destructor cannot be copied").into());
+                    return Err(ResourceError::new(
+                        ResourceErrorKind::ExclusiveConflict,
+                        "a value with a user destructor cannot be copied",
+                    )
+                    .into());
                 }
                 let types = aggregate.shape.component_types().map_err(|error| {
                     InterpreterError::Runtime(RuntimeError::new(
@@ -3094,10 +3146,13 @@ impl<'a> Machine<'a> {
                             self.release_group(group, reason, span)?;
                             stack.push(Task::Finish(current));
                         }
-                        RuntimeValue::Claim(_) => return Err(ResourceError::new(
-                            ResourceErrorKind::ExclusiveConflict,
-                            "a live package claim must be published before cleanup",
-                        ).into()),
+                        RuntimeValue::Claim(_) => {
+                            return Err(ResourceError::new(
+                                ResourceErrorKind::ExclusiveConflict,
+                                "a live package claim must be published before cleanup",
+                            )
+                            .into())
+                        }
                         RuntimeValue::Task(_) => {
                             return Err(InterpreterError::Resource(ResourceError::new(
                                 ResourceErrorKind::ExternalSurvivor,
@@ -3224,14 +3279,30 @@ impl<'a> Machine<'a> {
             return Err(InterpreterError::Unsupported(UnsupportedFeature::Intrinsic));
         };
         match kind {
-            IntrinsicKind::AtomicNew | IntrinsicKind::AtomicLoad | IntrinsicKind::AtomicStore
-            | IntrinsicKind::AtomicExchange | IntrinsicKind::AtomicCompareExchange
-            | IntrinsicKind::AtomicFetchAdd | IntrinsicKind::AtomicFetchSub => {
+            IntrinsicKind::AtomicNew
+            | IntrinsicKind::AtomicLoad
+            | IntrinsicKind::AtomicStore
+            | IntrinsicKind::AtomicExchange
+            | IntrinsicKind::AtomicCompareExchange
+            | IntrinsicKind::AtomicFetchAdd
+            | IntrinsicKind::AtomicFetchSub => {
                 self.execute_atomic(kind, caller_index, body, arguments, destination, span)?;
             }
-            IntrinsicKind::SharedNew | IntrinsicKind::SharedRetain | IntrinsicKind::SharedTryClaim
-            | IntrinsicKind::ClaimMut | IntrinsicKind::SharedPublish | IntrinsicKind::SharedRelease => {
-                self.execute_shared(kind, caller_index, body, arguments, destination, type_arguments, span)?;
+            IntrinsicKind::SharedNew
+            | IntrinsicKind::SharedRetain
+            | IntrinsicKind::SharedTryClaim
+            | IntrinsicKind::ClaimMut
+            | IntrinsicKind::SharedPublish
+            | IntrinsicKind::SharedRelease => {
+                self.execute_shared(
+                    kind,
+                    caller_index,
+                    body,
+                    arguments,
+                    destination,
+                    type_arguments,
+                    span,
+                )?;
             }
             IntrinsicKind::Abort => {
                 return Err(InterpreterError::Abort {
@@ -4022,13 +4093,26 @@ impl<'a> Machine<'a> {
         let destination = self.resolve_place(body, index, destination)?;
         self.ensure_vacant(&destination)
             .map_err(|error| attach_resource_point(error, span))?;
-        let handle = self.allocate_payload(index, argument, payload_ty, AllocationKind::BoxPayload, &destination, span)?;
+        let handle = self.allocate_payload(
+            index,
+            argument,
+            payload_ty,
+            AllocationKind::BoxPayload,
+            &destination,
+            span,
+        )?;
         self.install_simple(&destination, RuntimeValue::Box(handle), span)
     }
 
-    fn allocate_payload(&mut self, index: usize, argument: &crate::mir::CallArgument,
-        payload_ty: TypeId, kind: AllocationKind, destination: &PlaceRef,
-        span: Span) -> ExecResult<BoxHandle> {
+    fn allocate_payload(
+        &mut self,
+        index: usize,
+        argument: &crate::mir::CallArgument,
+        payload_ty: TypeId,
+        kind: AllocationKind,
+        destination: &PlaceRef,
+        span: Span,
+    ) -> ExecResult<BoxHandle> {
         let allocation = self
             .storage
             .allocate_allocation(kind, Some(destination.cell))?;
@@ -4043,7 +4127,11 @@ impl<'a> Machine<'a> {
         self.storage
             .put(payload_cell, value)
             .map_err(InterpreterError::Resource)?;
-        Ok(BoxHandle { allocation, payload: payload_cell, payload_ty })
+        Ok(BoxHandle {
+            allocation,
+            payload: payload_cell,
+            payload_ty,
+        })
     }
 
     fn unbox_intrinsic(
@@ -5974,10 +6062,15 @@ impl<'a> Machine<'a> {
             return Err(invalid("try_row_layout expects the registered RowLayout record").into());
         };
         if *definition != layout.definition {
-            return Err(invalid("try_row_layout record is not the registered RowLayout definition").into());
+            return Err(invalid(
+                "try_row_layout record is not the registered RowLayout definition",
+            )
+            .into());
         }
         let read = |id| -> ExecResult<u64> {
-            let cell = fields.iter().position(|(field, _)| *field == id)
+            let cell = fields
+                .iter()
+                .position(|(field, _)| *field == id)
                 .and_then(|index| aggregate.components.get(index))
                 .ok_or_else(|| invalid("RowLayout is missing a registered field"))?;
             let value = self.storage.value(*cell)?;
@@ -6384,7 +6477,14 @@ impl<'a> Machine<'a> {
             crate::mir::Operand::Local(local) => {
                 let cell = self.local_cell(index, local)?;
                 let result = read(self, self.storage.value(cell)?)?;
-                self.cleanup_cell(cell, CleanupReason::Temporary, false, false, &BTreeSet::new(), span)?;
+                self.cleanup_cell(
+                    cell,
+                    CleanupReason::Temporary,
+                    false,
+                    false,
+                    &BTreeSet::new(),
+                    span,
+                )?;
                 Ok(result)
             }
         }
@@ -7129,8 +7229,13 @@ impl<'a> Machine<'a> {
         self.build_variant_payload(allocation, layout.some_variant, payload_ty, value)
     }
 
-    fn build_variant_payload(&mut self, allocation: AllocationId, variant: crate::ids::VariantId,
-        payload_ty: TypeId, value: RuntimeValue) -> ExecResult<RuntimeValue> {
+    fn build_variant_payload(
+        &mut self,
+        allocation: AllocationId,
+        variant: crate::ids::VariantId,
+        payload_ty: TypeId,
+        value: RuntimeValue,
+    ) -> ExecResult<RuntimeValue> {
         let payload_cell = self.storage.allocate_cell(allocation, payload_ty, true)?;
         self.trace.push(TraceEvent::Allocation {
             allocation,
@@ -7283,10 +7388,24 @@ impl<'a> Machine<'a> {
         }
         let body_id = match target {
             CallTarget::Spawn => {
-                return self.spawn_task(caller_index, caller_body, arguments, destination, continuation, span);
+                return self.spawn_task(
+                    caller_index,
+                    caller_body,
+                    arguments,
+                    destination,
+                    continuation,
+                    span,
+                );
             }
             CallTarget::Join => {
-                return self.join_task(caller_index, caller_body, arguments, destination, continuation, span);
+                return self.join_task(
+                    caller_index,
+                    caller_body,
+                    arguments,
+                    destination,
+                    continuation,
+                    span,
+                );
             }
             CallTarget::Direct(body_id) => *body_id,
             CallTarget::Callable(place) => {
