@@ -18,8 +18,8 @@ pub struct File {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Import {
+    /// The written module path, including its namespace or relative prefix.
     pub path: String,
-    pub absolute: bool,
     pub alias: Option<String>,
     pub exported: bool,
     pub span: Span,

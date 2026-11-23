@@ -48,7 +48,7 @@ manifest_version = 1
 name = "bridge"
 kind = "library"
 [some.exports]
-"/bridge" = "api.lang"
+"bridge" = "api.lang"
 [[native.cmake]]
 path = "CMakeLists.txt"
 target = "bridge"
@@ -66,7 +66,7 @@ fn entry_discovery_and_library_exports_work_without_native_tools() {
     write(
         dir,
         "src/app.lang",
-        "import /bridge as b; fn main() -> void { print_i64(b::answer()); }",
+        "import bridge as b; fn main() -> void { print_i64(b::answer()); }",
     );
     write(dir, "packages/bridge/some.toml", LIBRARY);
     write(
@@ -94,6 +94,40 @@ fn entry_discovery_and_library_exports_work_without_native_tools() {
 }
 
 #[test]
+fn import_prefix_selects_the_sdk_package_or_sibling_with_the_same_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(dir, "packages/bridge/some.toml", LIBRARY);
+    write(
+        dir,
+        "packages/bridge/api.lang",
+        "export fn value() -> i64 { 2 }",
+    );
+    write(dir, "src/bridge.lang", "export fn value() -> i64 { 3 }");
+    write(dir, "sdk/bridge.lang", "export fn value() -> i64 { 1 }");
+    write(
+        dir,
+        "src/app.lang",
+        r#"import /bridge as standard;
+        import bridge as package;
+        import ./bridge as sibling;
+        fn main() -> void {
+            print_i64(standard::value());
+            print_i64(package::value());
+            print_i64(sibling::value());
+        }"#,
+    );
+    assert_eq!(
+        success(cli(dir, &["--std-root", "sdk", "run", "--test-output"])),
+        b"123"
+    );
+    let missing = cli(dir, &["check"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot resolve import '/bridge'"));
+}
+
+#[test]
 fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -101,7 +135,7 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
     write(
         dir,
         "src/app.lang",
-        "import /bridge as b; fn main() -> void { print_i64(b::answer()); }",
+        "import bridge as b; fn main() -> void { print_i64(b::answer()); }",
     );
     let bridge = dir.join("packages/bridge");
     write(
@@ -112,7 +146,7 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
     write(
         &bridge,
         "api.lang",
-        "import /math as m; export fn answer() -> i64 { m::answer() }",
+        "import math as m; export fn answer() -> i64 { m::answer() }",
     );
     let math = dir.join("packages/math");
     let manifest = r#"
@@ -122,7 +156,7 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
         kind = "library"
         root = "source"
         [some.exports]
-        "/math" = "values.lang"
+        "math" = "values.lang"
     "#;
     write(&math, "some.toml", manifest);
     write(
@@ -133,7 +167,17 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
     assert_eq!(success(cli(dir, &["run", "--test-output"])), b"19");
     for (invalid, expected) in [
         (
-            manifest.replace("/math", "/bridge"),
+            manifest.replace(r#""math" ="#, r#""/math" ="#),
+            "reserved for the standard library",
+        ),
+        (
+            manifest
+                .replace("kind = \"library\"", "kind = \"stdlib\"")
+                .replace(r#""math" ="#, r#""/math" ="#),
+            "expected a library package",
+        ),
+        (
+            manifest.replace(r#""math" ="#, r#""bridge" ="#),
             "duplicate package export",
         ),
         (
@@ -161,7 +205,7 @@ fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     write(
         &dir,
         "src/app.lang",
-        r#"import /bridge as b;
+        r#"import bridge as b;
         fn main() -> void { let t = spawn(b::answer); print_i64(join(move t) as i64); }"#,
     );
     write(&dir, "other.lang", "fn main() -> void {}");

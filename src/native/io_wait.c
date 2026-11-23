@@ -1,5 +1,6 @@
 // This module is part of the checked task bitcode. The byte buffers belong
 // to the caller's FFI adapter until the operation signals completion.
+#include <stdbool.h>
 #include "scheduler.h"
 #include "some_event.h"
 #include "io_darwin.h"
@@ -40,4 +41,8 @@ int32_t sl_std_fd_open(const uint8_t *path, size_t size, int32_t mode) {
 
 int32_t sl_std_fd_close(int32_t fd) {
     return (int32_t)perform(SL_IO_CLOSE, fd, NULL, 0);
+}
+
+int32_t sl_std_fd_wait(int32_t fd, bool writable) {
+    return (int32_t)perform(writable ? SL_IO_WRITABLE : SL_IO_READABLE, fd, NULL, 0);
 }

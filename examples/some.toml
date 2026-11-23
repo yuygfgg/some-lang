@@ -11,3 +11,8 @@ default = "row_pipeline"
 row_pipeline = "row_pipeline.lang"
 println = "println.lang"
 destructors = "destructors/main.lang"
+sqlite-demo = "sqlite_notes.lang"
+tcp-notes = "tcp_notes.lang"
+
+[dependencies.sqlite]
+path = "../packages/sqlite"

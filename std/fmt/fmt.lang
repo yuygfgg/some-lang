@@ -1,8 +1,8 @@
-import fmt_decimal as decimal;
-import fmt_float as floats;
+import ./decimal as decimal;
+import ./float as floats;
 
-import io as io;
-export import fmt_sink;
+import /io as io;
+export import ./sink;
 
 export interface<T> fn format(value: &T, out: &mut Formatter) -> void;
 export interface Format = format;

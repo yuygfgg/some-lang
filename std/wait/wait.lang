@@ -1,5 +1,5 @@
-import task_abi as task;
-export import wait_handle;
+import ../runtime/task_abi as task;
+export import ../runtime/wait_handle;
 
 extern "C" fn some_wait_key(handle: Handle) -> usize no_park model { model_unknown::<usize>() }
 extern "C" fn some_wait_handle(key: usize) -> Handle no_park model { model_unknown::<Handle>() }

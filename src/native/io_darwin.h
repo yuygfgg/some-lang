@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum sl_io_kind { SL_IO_READ, SL_IO_WRITE, SL_IO_OPEN, SL_IO_CLOSE };
+enum sl_io_kind { SL_IO_READ, SL_IO_WRITE, SL_IO_OPEN, SL_IO_CLOSE, SL_IO_READABLE, SL_IO_WRITABLE };
 
 typedef struct sl_io_request {
     void *done;

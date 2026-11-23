@@ -1,5 +1,5 @@
-export import database;
-export import scoped;
+export import ./database;
+export import ./scoped;
 
 // Compatibility helper. Leave dst unchanged when the whole blob does not fit.
 fn first_blob(sql: &[u8], input: &[u8], dst: &mut [u8]) -> Result<i32, SqliteError> {

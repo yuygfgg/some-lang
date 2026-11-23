@@ -5,6 +5,10 @@ use std::process::{Command, Output};
 
 const CLI: &str = env!("CARGO_BIN_EXE_some-lang");
 
+#[allow(dead_code)]
+#[path = "support/native.rs"]
+mod native;
+
 fn success(output: Output) -> Vec<u8> {
     assert!(
         output.status.success(),
@@ -16,23 +20,52 @@ fn success(output: Output) -> Vec<u8> {
     output.stdout
 }
 
+fn links_network(executable: &Path) -> bool {
+    let symbols = success(
+        Command::new("nm")
+            .arg("-g")
+            .arg(executable)
+            .output()
+            .unwrap(),
+    );
+    String::from_utf8(symbols).unwrap().contains("_some_net_")
+}
+
 #[test]
 fn sqlite_project_inserts_and_reads_notes() {
     let dir = tempfile::tempdir().unwrap();
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sqlite");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let executable = dir.path().join("sqlite-example");
     success(
         Command::new(CLI)
             .current_dir(&example)
-            .args(["build", "-O2", "-o"])
+            .args(["build", "--entry", "sqlite-demo", "-O2", "-o"])
             .arg(&executable)
             .output()
             .unwrap(),
     );
+    assert!(!links_network(&executable));
     assert_eq!(
         success(Command::new(executable).output().unwrap()),
         b"1 first note\n2 second note\n"
     );
+}
+
+#[test]
+fn sqlite_returns_the_inserted_note_over_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("tcp-notes");
+    success(
+        Command::new(CLI)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples"))
+            .args(["build", "--entry", "tcp-notes", "-O2", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap(),
+    );
+    assert!(links_network(&exe));
+    let output = native::run_command(Command::new(exe).env("SOME_WORKERS", "1")).unwrap();
+    assert_eq!(success(output), b"note 1: hello over TCP\n");
 }
 
 #[test]
@@ -46,7 +79,7 @@ fn sqlite_package_supports_persistence_values_scopes_and_transactions() {
             .arg("build")
             .arg(root.join("tests/fixtures/sqlite.lang"))
             .arg("--package-root")
-            .arg(root.join("examples/sqlite/binding"))
+            .arg(root.join("packages/sqlite"))
             .arg("-o")
             .arg(&executable)
             .output()
@@ -71,7 +104,7 @@ fn live_statement_keeps_its_connection_borrowed() {
     std::fs::write(
         dir.path().join("main.lang"),
         r#"
-        import /sqlite as db;
+        import sqlite as db;
         fn invalid() -> Result<void, db::SqliteError> {
             let conn = db::open_memory()?;
             let stmt = db::prepare(&conn, "SELECT 1")?;
@@ -86,7 +119,7 @@ fn live_statement_keeps_its_connection_borrowed() {
     let result = Command::new(CLI)
         .current_dir(dir.path())
         .args(["check", "main.lang", "--package-root"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/sqlite/binding"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/sqlite"))
         .output()
         .unwrap();
     assert!(!result.status.success());

@@ -1,0 +1,33 @@
+export extern "C" fn some_net_address(ip: &[u8], port: u16, out: &mut [u8]) -> i32 no_park model {
+    for (i in 0..len(&*out)) { out[i] = model_unknown::<u8>(); }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_net_port(address: &[u8]) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn some_net_ip(address: &[u8], dst: &mut [u8]) -> i32 no_park model {
+    for (i in 0..len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+    }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_net_name(fd: i32, peer: bool, out: &mut [u8]) -> i32 no_park model {
+    for (i in 0..len(&*out)) { out[i] = model_unknown::<u8>(); }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_net_shutdown_write(fd: i32) -> i32 no_park model { model_unknown::<i32>() }
+
+export extern "C" fn some_net_bind(address: &[u8], datagram: bool) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn some_net_stream_socket(address: &[u8]) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn some_net_connect(fd: i32, address: &[u8]) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn some_net_finish_connect(fd: i32) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn some_net_accept(fd: i32) -> i32 no_park model { model_unknown::<i32>() }
+export extern "C" fn some_net_would_block(code: i64) -> bool no_park model { model_unknown::<bool>() }
+export extern "C" fn some_net_send_to(fd: i32, src: &[u8], address: &[u8]) -> i64 no_park model { model_unknown::<i64>() }
+export extern "C" fn some_net_recv_from(fd: i32, dst: &mut [u8], address: &mut [u8]) -> i64 no_park model {
+    for (i in 0..len(&*dst)) {
+        if (model_unknown::<bool>()) { break; }
+        dst[i] = model_unknown::<u8>();
+    }
+    for (i in 0..len(&*address)) { address[i] = model_unknown::<u8>(); }
+    model_unknown::<i64>()
+}

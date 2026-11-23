@@ -1,0 +1,108 @@
+import /io as io;
+import /net as net;
+import /wait as wait;
+
+fn tcp_client(target: net::SocketAddr) -> Result<void, io::IoError> {
+    wait::sleep_ms(10);
+    let stream = net::connect(&target)?;
+    let peer = net::peer_addr(&stream)?;
+    if (net::port(&peer) != net::port(&target)) { abort(); }
+    {
+        let fd = net::descriptor(&stream);
+        io::write_all(fd, "a")?;
+        io::write_all(fd, "bc")?;
+        net::shutdown_write(&stream)?;
+        let @reply: [u8; 3] = [0,0,0];
+        io::read_exact(fd, &mut reply[..])?;
+        if (reply[0] != 97 || reply[1] != 98 || reply[2] != 99) { abort(); }
+    }
+    net::close(move stream)
+}
+
+fn tcp_server(listener: net::TcpListener) -> Result<void, io::IoError> {
+    let stream = net::accept(&listener)?;
+    {
+        let fd = net::descriptor(&stream);
+        let @payload: [u8; 3] = [0,0,0];
+        io::read_exact(fd, &mut payload[..])?;
+        let @extra: [u8; 1] = [1];
+        if (io::read(fd, &mut extra[..])? != 0 || extra[0] != 1) { abort(); }
+        io::write_all(fd, &payload[..])?;
+    }
+    net::close(move stream)
+}
+
+fn tcp(addr: &net::SocketAddr) -> Result<void, io::IoError> {
+    let listener = net::listen(addr)?;
+    let target = net::local_addr(&listener)?;
+    if (net::port(&target) == 0) { abort(); }
+    match (net::listen(&target)) {
+        Result::Err(io::IoError::Os(n)) => { if (n <= 0) { abort(); } },
+        _ => abort(),
+    }
+    let client = spawn(|| with (a = move target) tcp_client(move a));
+    let served = tcp_server(move listener);
+    join(move client)?;
+    served
+}
+
+fn udp_echo(socket: net::UdpSocket) -> Result<void, io::IoError> {
+    let @data: [u8; 1] = [42];
+    let empty = net::recv_from(&socket, &mut data[..])?;
+    if (empty.size != 0 || data[0] != 42) { abort(); }
+    let packet = net::recv_from(&socket, &mut data[..])?;
+    if (packet.size != 1 || data[0] != 255 || net::port(&packet.peer) != net::port(&empty.peer)) { abort(); }
+    net::send_to(&socket, &data[..], &packet.peer)?;
+    Result::Ok(())
+}
+
+fn udp_client(socket: net::UdpSocket, target: &net::SocketAddr) -> Result<void, io::IoError> {
+    wait::sleep_ms(10);
+    if (net::send_to(&socket, "", target)? != 0) { abort(); }
+    let two: [u8; 2] = [255,0];
+    if (net::send_to(&socket, &two[..], target)? != 2) { abort(); }
+    let @reply: [u8; 2] = [0,42];
+    let packet = net::recv_from(&socket, &mut reply[..])?;
+    if (packet.size != 1 || reply[0] != 255 || reply[1] != 42) { abort(); }
+    if (net::port(&packet.peer) != net::port(target)) { abort(); }
+    net::close(move socket)
+}
+
+fn udp(addr: &net::SocketAddr) -> Result<void, io::IoError> {
+    let server = net::udp_bind(addr)?;
+    let target = net::local_addr(&server)?;
+    let socket = net::udp_bind(addr)?;
+    let client = spawn(|| with (s = move socket, a = move target) udp_client(move s, &a));
+    let served = udp_echo(move server);
+    join(move client)?;
+    served
+}
+
+fn exercise(ip: &[u8]) -> Result<void, io::IoError> {
+    let addr = net::address(ip, 0)?;
+    let @text: [u8; 9] = [0,0,0,0,0,0,0,0,0];
+    let count = net::write_ip(&addr, &mut text[..])?;
+    if (count != len(ip)) { abort(); }
+    for (i in 0..count) { if (text[i] != ip[i]) { abort(); } }
+    match (net::write_ip(&addr, &mut text[..1])) {
+        Result::Err(io::IoError::Os(_)) => {}, _ => abort(),
+    }
+    tcp(&addr)?;
+    let listener = net::listen(&addr)?;
+    let closed = net::local_addr(&listener)?;
+    net::close(move listener)?;
+    match (net::connect(&closed)) {
+        Result::Err(io::IoError::Os(n)) => { if (n <= 0) { abort(); } },
+        _ => abort(),
+    }
+    udp(&addr)
+}
+
+fn main() -> void {
+    let bad: [u8; 4] = [58,58,49,0];
+    match (net::address(&bad[..], 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
+    match (net::address("localhost", 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
+    match (exercise("127.0.0.1")) { Result::Ok(_) => {}, _ => abort(), }
+    match (exercise("::1")) { Result::Ok(_) => {}, _ => abort(), }
+    print("ok\n");
+}

@@ -70,8 +70,8 @@ fn a_descriptor_keeps_its_file_borrowed_and_its_number_private() {
 fn short_writes_retry_the_unwritten_suffix() {
     let program = check(
         r#"
-        import /io_bytes as bytes;
-        import /io_error;
+        import /io/bytes as bytes;
+        import /io/error;
         fn partial(src: &[u8]) -> Result<usize, IoError> {
             if (len(src) == 3 && src[0] == 97) { return Result::Ok(2); }
             if (len(src) == 1 && src[0] == 99) { return Result::Ok(1); }

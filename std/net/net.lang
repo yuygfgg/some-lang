@@ -1,0 +1,111 @@
+import /io as io;
+import ./raw as c;
+
+export struct SocketAddr { private storage: [u8; 28]; }
+export struct TcpListener { private fd: io::File; }
+export struct TcpStream { private fd: io::File; }
+export struct UdpSocket { private fd: io::File; }
+export struct Datagram { size: usize; peer: SocketAddr; }
+
+fn empty_address() -> SocketAddr {
+    SocketAddr { storage: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
+}
+
+fn acquired(raw: i32) -> Result<io::File, io::IoError> {
+    io::acquire(|slot: io::FdSlot| with (fd = raw) unsafe { io::some_fd_store(slot, fd); })
+}
+
+fn count(code: i64) -> Result<usize, io::IoError> {
+    if (code < 0) { return Result::Err(io::IoError::Os((-code) as i32)); }
+    Result::Ok(code as usize)
+}
+
+fn status(code: i32) -> Result<void, io::IoError> {
+    if (code < 0) { return Result::Err(io::IoError::Os(-code)); }
+    Result::Ok(())
+}
+
+export fn address(ip: &[u8], port: u16) -> Result<SocketAddr, io::IoError> {
+    let @addr = empty_address();
+    status(unsafe { c::some_net_address(ip, port, &mut addr.storage[..]) })?;
+    Result::Ok(move addr)
+}
+export fn port(addr: &SocketAddr) -> u16 {
+    unsafe { c::some_net_port(&(*addr).storage[..]) as u16 }
+}
+export fn write_ip(addr: &SocketAddr, dst: &mut [u8]) -> Result<usize, io::IoError> {
+    count(unsafe { c::some_net_ip(&(*addr).storage[..], &mut *dst) } as i64)
+}
+fn socket_name(fd: &io::File, peer: bool) -> Result<SocketAddr, io::IoError> {
+    let @addr = empty_address();
+    status(unsafe { c::some_net_name(io::raw_fd(fd), peer, &mut addr.storage[..]) })?;
+    Result::Ok(move addr)
+}
+export interface<T> fn local_addr(socket: &T) -> Result<SocketAddr, io::IoError>;
+impl local_addr(socket: &TcpListener) -> Result<SocketAddr, io::IoError> { socket_name(&(*socket).fd, false) }
+impl local_addr(socket: &TcpStream) -> Result<SocketAddr, io::IoError> { socket_name(&(*socket).fd, false) }
+impl local_addr(socket: &UdpSocket) -> Result<SocketAddr, io::IoError> { socket_name(&(*socket).fd, false) }
+export fn peer_addr(stream: &TcpStream) -> Result<SocketAddr, io::IoError> { socket_name(&(*stream).fd, true) }
+
+export fn listen(addr: &SocketAddr) -> Result<TcpListener, io::IoError> {
+    Result::Ok(TcpListener { fd: acquired(unsafe { c::some_net_bind(&(*addr).storage[..], false) })? })
+}
+export fn connect(addr: &SocketAddr) -> Result<TcpStream, io::IoError> {
+    let address = &(*addr).storage[..];
+    let file = acquired(unsafe { c::some_net_stream_socket(address) })?;
+    {
+        let fd = io::descriptor(&file);
+        let raw = io::raw_fd(&file);
+        let code = unsafe { c::some_net_connect(raw, address) };
+        if (code == 1) {
+            io::wait_writable(fd)?;
+            status(unsafe { c::some_net_finish_connect(raw) })?;
+        } else { status(code)?; }
+    }
+    Result::Ok(TcpStream { fd: move file })
+}
+export fn accept(listener: &TcpListener) -> Result<TcpStream, io::IoError> {
+    let fd = io::descriptor(&(*listener).fd);
+    while (true) {
+        let client = unsafe { c::some_net_accept(io::raw_fd(&(*listener).fd)) };
+        if (!unsafe { c::some_net_would_block(client as i64) }) {
+            return Result::Ok(TcpStream { fd: acquired(client)? });
+        }
+        io::wait_readable(fd)?;
+    }
+    abort()
+}
+export fn descriptor(stream: &TcpStream) -> io::Fd { io::descriptor(&(*stream).fd) }
+export fn shutdown_write(stream: &TcpStream) -> Result<void, io::IoError> {
+    status(unsafe { c::some_net_shutdown_write(io::raw_fd(&(*stream).fd)) })
+}
+
+export fn udp_bind(addr: &SocketAddr) -> Result<UdpSocket, io::IoError> {
+    Result::Ok(UdpSocket { fd: acquired(unsafe { c::some_net_bind(&(*addr).storage[..], true) })? })
+}
+export fn send_to(socket: &UdpSocket, src: &[u8], peer: &SocketAddr) -> Result<usize, io::IoError> {
+    let fd = io::descriptor(&(*socket).fd);
+    while (true) {
+        let n = unsafe { c::some_net_send_to(io::raw_fd(&(*socket).fd), src, &(*peer).storage[..]) };
+        if (!unsafe { c::some_net_would_block(n) }) { return count(n); }
+        io::wait_writable(fd)?;
+    }
+    abort()
+}
+export fn recv_from(socket: &UdpSocket, dst: &mut [u8]) -> Result<Datagram, io::IoError> {
+    let fd = io::descriptor(&(*socket).fd);
+    let @peer = empty_address();
+    while (true) {
+        let n = unsafe { c::some_net_recv_from(io::raw_fd(&(*socket).fd), &mut *dst, &mut peer.storage[..]) };
+        if (!unsafe { c::some_net_would_block(n) }) {
+            return Result::Ok(Datagram { size: count(n)?, peer: move peer });
+        }
+        io::wait_readable(fd)?;
+    }
+    abort()
+}
+
+export interface<T> fn close(socket: T) -> Result<void, io::IoError>;
+impl close(socket: TcpListener) -> Result<void, io::IoError> { io::close(move socket.fd) }
+impl close(socket: TcpStream) -> Result<void, io::IoError> { io::close(move socket.fd) }
+impl close(socket: UdpSocket) -> Result<void, io::IoError> { io::close(move socket.fd) }

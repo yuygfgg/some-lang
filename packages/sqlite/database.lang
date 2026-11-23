@@ -1,4 +1,4 @@
-import raw as c;
+import ./raw as c;
 
 export enum OpenMode { ReadWriteCreate, ReadOnly, ReadWrite }
 export enum Step { Row, Done }

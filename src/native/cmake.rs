@@ -1,7 +1,7 @@
 //! Link compiler-owned objects with the package-owned CMake target graph.
 
 use super::{run_tool, BuildOptions, LinkInputs, NativeObjects};
-use crate::package::CmakeTarget;
+use crate::package::{sdk, CmakeTarget, PackageSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -56,14 +56,28 @@ fn inputs_file(
     }
     let mut dirs = BTreeSet::new();
     let mut names = BTreeMap::new();
+    // CMake requires a real source tree. Keep the bundled SDK in this output's
+    // locked build cache so incremental builds see stable paths and timestamps.
+    let sdk_dir = root.join("sdk").join(env!("SOME_LANG_SDK_ID"));
+    if targets.iter().any(|t| t.source == PackageSource::Bundled) {
+        for (name, contents) in sdk::FILES {
+            let file = sdk_dir.join(name);
+            fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+            write_changed(&file, contents)?;
+        }
+    }
     for target in targets {
-        if !target.path.is_file() {
+        let path = match target.source {
+            PackageSource::Local | PackageSource::LocalSdk => target.path.clone(),
+            PackageSource::Bundled => sdk_dir.join(target.path.strip_prefix(sdk::ROOT).unwrap()),
+        };
+        if !path.is_file() {
             return Err(format!(
                 "missing CMake build file '{}'",
                 target.path.display()
             ));
         }
-        let source_dir = target.path.parent().unwrap();
+        let source_dir = path.parent().unwrap();
         let directory = source_dir
             .canonicalize()
             .map_err(|e| format!("{}: {e}", source_dir.display()))?;
@@ -114,6 +128,14 @@ fn inputs_file(
         )
         .unwrap();
     }
+    let runtime = object_dir.join(objects.runtime.file_name().unwrap());
+    sync_file(&objects.runtime, &runtime)?;
+    writeln!(
+        script,
+        "target_link_libraries(some_program PRIVATE {})",
+        path_arg(&runtime)?
+    )
+    .unwrap();
     for flag in objects.target.runtime_link_flags() {
         writeln!(
             script,

@@ -231,8 +231,8 @@ pub fn compile_mir_test_source(name: &str, text: &str) -> Result<CompiledProgram
 }
 
 /// Compile an entry and its transitive imports. The caller retains the source
-/// map for rendering diagnostics on failure. Absolute imports start at
-/// `std_root`, or at the entry's directory when the root is omitted.
+/// map for rendering diagnostics on failure. Standard imports use the SDK at
+/// `std_root` or the bundled SDK when the caller omits the root.
 pub fn compile_file(
     sources: &mut SourceMap,
     entry: &Path,
@@ -256,21 +256,29 @@ fn compile_file_with_sdk(
     std_root: Option<&Path>,
     test_output: bool,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    let packages = source_packages(entry, std_root).map_err(CompileFailure::into_diagnostics)?;
+    compile_path(sources, entry, std_root, test_output, packages)
+        .map_err(CompileFailure::into_diagnostics)
+}
+
+fn source_packages(entry: &Path, std_root: Option<&Path>) -> Result<Packages, CompileFailure> {
     let selection = Selection {
         std_root: std_root.map(Path::to_owned),
         ..Default::default()
     };
-    let input = selection
+    selection
         .resolve(Some(entry.to_owned()))
+        .map(|input| input.packages)
         .map_err(|message| {
-            vec![Diagnostic::new(
-                DiagnosticCode::Internal(InternalCode::Io),
-                message,
-                Span::synthetic(),
-            )]
-        })?;
-    compile_path(sources, entry, std_root, test_output, input.packages)
-        .map_err(CompileFailure::into_diagnostics)
+            CompileFailure::new(
+                CompileStage::Source,
+                vec![Diagnostic::new(
+                    DiagnosticCode::Internal(InternalCode::Io),
+                    message,
+                    Span::synthetic(),
+                )],
+            )
+        })
 }
 
 /// Run the pipeline while retaining the structured stage and finalization
@@ -295,14 +303,9 @@ pub(crate) fn compile_source_detailed(
         }
     };
 
-    compile_loaded(
-        &mut sources,
-        file,
-        std::path::Path::new(name),
-        None,
-        test_output,
-        Packages::default(),
-    )
+    let path = Path::new(name);
+    let packages = source_packages(path, None)?;
+    compile_loaded(&mut sources, file, path, None, test_output, packages)
 }
 
 fn compile_loaded(

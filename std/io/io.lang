@@ -1,6 +1,6 @@
-import task_abi as task;
-import io_bytes as bytes;
-export import io_error;
+import ../runtime/task_abi as task;
+import ./bytes as bytes;
+export import ./error;
 
 // The reference keeps the file borrowed until the last copy of its Fd expires.
 export struct Fd { private raw: i32; private owner: Option<&File>; }
@@ -10,11 +10,35 @@ export fn stdin() -> Fd { Fd { raw: 0, owner: Option::None } }
 export fn stdout() -> Fd { Fd { raw: 1, owner: Option::None } }
 export fn stderr() -> Fd { Fd { raw: 2, owner: Option::None } }
 
-fn open_mode(path: &[u8], mode: i32) -> Result<File, IoError> {
-    let raw = unsafe { task::sl_std_fd_open(path, mode) };
+fn file_result(raw: i32) -> Result<File, IoError> {
     if (raw < 0) { return Result::Err(IoError::Os(-raw)); }
     Result::Ok(File { raw: raw })
 }
+
+fn open_mode(path: &[u8], mode: i32) -> Result<File, IoError> {
+    file_result(unsafe { task::sl_std_fd_open(path, mode) })
+}
+
+// A native producer writes a new descriptor or a negative errno into the slot.
+// The slot is valid only during the callback.
+export extern "C" type FdSlot;
+export extern "C" fn some_fd_store(slot: FdSlot, raw: i32) -> void no_park model {}
+extern "C" fn some_fd_acquire(init: fn(FdSlot) -> void) -> i32 no_park model {
+    init(model_unknown::<FdSlot>());
+    model_unknown::<i32>()
+}
+export fn acquire(init: fn(FdSlot) -> void) -> Result<File, IoError> {
+    file_result(unsafe { some_fd_acquire(move init) })
+}
+export fn raw_fd(file: &File) -> i32 { (*file).raw }
+
+fn wait_fd(fd: Fd, writable: bool) -> Result<void, IoError> {
+    let code = unsafe { task::sl_std_fd_wait(fd.raw, writable) };
+    if (code < 0) { return Result::Err(IoError::Os(-code)); }
+    Result::Ok(())
+}
+export fn wait_readable(fd: Fd) -> Result<void, IoError> { wait_fd(fd, false) }
+export fn wait_writable(fd: Fd) -> Result<void, IoError> { wait_fd(fd, true) }
 
 export fn open_read(path: &[u8]) -> Result<File, IoError> { open_mode(path, 0) }
 export fn create(path: &[u8]) -> Result<File, IoError> { open_mode(path, 1) }

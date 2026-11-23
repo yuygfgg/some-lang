@@ -847,7 +847,7 @@ fn parse_i64(text: &[u8]) -> Result<i64, ParseError>;
 fn abort() -> never;
 ```
 
-`print` and `print_i64` have ordinary library bodies in `std/output.lang`.
+`print` and `print_i64` have ordinary library bodies in `std/prelude/output.lang`.
 The other signatures above bind compiler operations. Allocation, indexing, and invalid partition bounds
 abort in the PoC. Indices accept integer values and check sign and range; explicit
 function parameters still require their declared numeric types. Fallible library

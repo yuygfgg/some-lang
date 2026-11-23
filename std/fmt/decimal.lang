@@ -1,5 +1,5 @@
-import digits as digits;
-import fmt_sink as sink;
+import ./digits as digits;
+import ./sink as sink;
 
 export fn write_unsigned(out: &mut sink::Formatter, value: u64) -> void {
     let @digits: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];

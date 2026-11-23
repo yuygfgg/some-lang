@@ -1,4 +1,4 @@
-import /sqlite as db;
+import sqlite as db;
 
 fn require(ok: bool) -> void { if (!ok) { abort(); } }
 fn same(bytes: &[u8], expected: &[u8]) -> bool {

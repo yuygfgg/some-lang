@@ -508,7 +508,7 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
             "export fn emit() -> void { print(\"sdk\"); }",
         ),
     ]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"default");
+    p.rejected_at("nested/lib.lang", "cannot resolve import");
     let sdk = p.0.path().join("sdk");
     assert_eq!(
         p.success(&["--std-root", sdk.to_str().unwrap(), "run", "--test-output"]),
@@ -517,7 +517,7 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
     let entry = p.0.path().join("unsaved.lang");
     compile_source(
         entry.to_str().unwrap(),
-        "import nested/lib; fn main() -> void { go(); }",
+        "import ./std/output; import /iter; fn main() -> void { emit(); }",
     )
     .unwrap();
     let mut sources = SourceMap::new();

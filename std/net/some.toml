@@ -1,0 +1,13 @@
+manifest_version = 1
+
+[package]
+name = "net"
+kind = "stdlib"
+
+[some.exports]
+"/net" = "net.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_net"
+when = { os = ["darwin"] }

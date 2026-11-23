@@ -1,5 +1,7 @@
 //! Local package manifests and the public module names used by the driver.
 
+pub(crate) mod sdk;
+
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,7 +10,37 @@ use std::path::{Component, Path, PathBuf};
 use crate::native::DarwinTarget;
 
 pub(crate) const MANIFEST: &str = "some.toml";
-pub(crate) const STD_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/std");
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PackageSource {
+    #[default]
+    Local,
+    LocalSdk,
+    Bundled,
+}
+
+impl PackageSource {
+    fn path(self, path: &Path) -> Result<PathBuf, String> {
+        match self {
+            Self::Local | Self::LocalSdk => canonical(path),
+            Self::Bundled => {
+                let root = Path::new(sdk::ROOT);
+                member(root, path.strip_prefix(root).map_err(|e| e.to_string())?)
+            }
+        }
+    }
+
+    fn load(self, path: &Path) -> Result<Manifest, String> {
+        match self {
+            Self::Local | Self::LocalSdk => Manifest::load(path),
+            Self::Bundled => Manifest::parse(
+                path,
+                sdk::text(path)
+                    .ok_or_else(|| format!("missing bundled manifest '{}'", path.display()))?,
+            ),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +105,8 @@ struct Native {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CmakeTarget {
+    #[serde(skip)]
+    pub source: PackageSource,
     pub path: PathBuf,
     pub target: String,
     #[serde(default)]
@@ -184,15 +218,27 @@ impl Manifest {
         }
         if let Some(some) = &mut self.some {
             for (name, path) in &mut some.exports {
-                let valid = name.strip_prefix('/').is_some_and(|rest| {
-                    rest.split('/').all(|part| {
+                if self.package.kind == Kind::Library && name.starts_with('/') {
+                    return Err(format!(
+                        "module export '{name}' is reserved for the standard library"
+                    ));
+                }
+                if self.package.kind == Kind::Stdlib && !name.starts_with('/') {
+                    return Err(format!(
+                        "standard library export '{name}' must start with '/'"
+                    ));
+                }
+                let valid = name
+                    .strip_prefix('/')
+                    .unwrap_or(name)
+                    .split('/')
+                    .all(|part| {
                         let mut chars = part.chars();
                         chars
                             .next()
                             .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
                             && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-                    })
-                });
+                    });
                 if !valid {
                     return Err(format!("invalid module export '{name}'"));
                 }
@@ -238,8 +284,15 @@ pub(crate) struct Packages {
 }
 
 impl Packages {
-    pub fn export(&self, name: &str) -> Option<&PathBuf> {
-        self.exports.get(name)
+    pub fn resolve_import(&self, name: &str, directory: &Path, std_root: &Path) -> PathBuf {
+        if let Some(path) = self.exports.get(name) {
+            return path.clone();
+        }
+        match name.strip_prefix('/') {
+            Some(path) => std_root.join(path),
+            None => directory.join(name),
+        }
+        .with_extension("lang")
     }
 
     pub fn visit(&mut self, source: &Path) {
@@ -259,15 +312,28 @@ impl Packages {
         inputs
     }
 
-    fn register(&mut self, path: PathBuf, manifest: Manifest) -> Result<(), String> {
+    fn register(
+        &mut self,
+        path: PathBuf,
+        mut manifest: Manifest,
+        source: PackageSource,
+    ) -> Result<(), String> {
+        for target in &mut manifest.native.cmake {
+            target.source = source;
+        }
         if manifest.project.is_some() {
             self.active.insert(path.clone());
         }
         if let Some(some) = &manifest.some {
             for (name, file) in &some.exports {
-                let file = file.canonicalize().unwrap_or_else(|_| file.clone());
+                let file = match source {
+                    PackageSource::Local | PackageSource::LocalSdk => {
+                        file.canonicalize().unwrap_or_else(|_| file.clone())
+                    }
+                    PackageSource::Bundled => file.clone(),
+                };
                 if self.owners.insert(file.clone(), path.clone()).is_some()
-                    || self.exports.insert(name[1..].into(), file).is_some()
+                    || self.exports.insert(name.clone(), file).is_some()
                 {
                     return Err(format!(
                         "{}: duplicate package export '{name}' or source",
@@ -295,10 +361,12 @@ impl PackageInputs {
     #[cfg(feature = "native")]
     pub fn contains(&self, path: &Path) -> bool {
         self.manifests.contains(path)
-            || self
-                .native
-                .iter()
-                .any(|target| target.path.canonicalize().ok().as_deref() == Some(path))
+            || self.native.iter().any(|target| match target.source {
+                PackageSource::Local | PackageSource::LocalSdk => {
+                    target.path.canonicalize().ok().as_deref() == Some(path)
+                }
+                PackageSource::Bundled => sdk::contains(path),
+            })
     }
 }
 
@@ -322,7 +390,11 @@ impl Selection {
             return Err("choose a source file or --entry".into());
         }
         let mut packages = Packages::default();
-        let mut libraries: Vec<_> = self.libraries.iter().map(|p| (None, p.clone())).collect();
+        let mut libraries: Vec<_> = self
+            .libraries
+            .iter()
+            .map(|p| (None, p.clone(), PackageSource::Local))
+            .collect();
         let (source, project_output) = match self.project_path(file.as_deref())? {
             None => (file.expect("a direct source was selected"), None),
             Some(path) => {
@@ -341,8 +413,8 @@ impl Selection {
                         )
                     }
                 };
-                libraries.extend(dependencies(&project));
-                packages.register(path, project)?;
+                libraries.extend(dependencies(&project, PackageSource::Local));
+                packages.register(path, project, PackageSource::Local)?;
                 input
             }
         };
@@ -353,37 +425,31 @@ impl Selection {
                     .try_exists()
                     .map_err(|e| format!("{}: {e}", path.display()))?
                 {
-                    let path = canonical(&path)?;
-                    Some((Manifest::load(&path)?, path))
+                    Some((PackageSource::LocalSdk, canonical(&path)?))
                 } else {
                     None
                 }
             }
-            None if !packages.manifests.is_empty() => {
-                let path = Path::new(STD_ROOT).join(MANIFEST);
-                Some((
-                    Manifest::parse(&path, include_str!("../std/some.toml"))?,
-                    path,
-                ))
-            }
-            None => None,
+            None => Some((PackageSource::Bundled, Path::new(sdk::ROOT).join(MANIFEST))),
         };
-        if let Some((sdk, path)) = sdk {
+        if let Some((source, path)) = sdk {
+            let sdk = source.load(&path)?;
             if sdk.package.kind != Kind::Stdlib {
                 return Err(format!("{}: expected a stdlib package", path.display()));
             }
-            libraries.extend(dependencies(&sdk));
-            packages.register(path, sdk)?;
+            libraries.extend(dependencies(&sdk, source));
+            packages.register(path, sdk, source)?;
         }
-        while let Some((expected, dir)) = libraries.pop() {
-            let path = canonical(&dir.join(MANIFEST))?;
+        while let Some((expected, dir, source)) = libraries.pop() {
+            let path = source.path(&dir.join(MANIFEST))?;
             if !packages.manifests.contains_key(&path) {
-                let lib = Manifest::load(&path)?;
-                libraries.extend(dependencies(&lib));
-                packages.register(path.clone(), lib)?;
+                let lib = source.load(&path)?;
+                libraries.extend(dependencies(&lib, source));
+                packages.register(path.clone(), lib, source)?;
             }
             let package = &packages.manifests[&path].package;
-            if package.kind != Kind::Library {
+            let sdk_component = source != PackageSource::Local && package.kind == Kind::Stdlib;
+            if package.kind != Kind::Library && !sdk_component {
                 return Err(format!("{}: expected a library package", path.display()));
             }
             if let Some(name) = expected {
@@ -440,11 +506,14 @@ impl Entries {
     }
 }
 
-fn dependencies(manifest: &Manifest) -> impl Iterator<Item = (Option<String>, PathBuf)> + '_ {
+fn dependencies(
+    manifest: &Manifest,
+    source: PackageSource,
+) -> impl Iterator<Item = (Option<String>, PathBuf, PackageSource)> + '_ {
     manifest
         .dependencies
         .iter()
-        .map(|(name, dep)| (Some(name.clone()), dep.path.clone()))
+        .map(move |(name, dep)| (Some(name.clone()), dep.path.clone(), source))
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {

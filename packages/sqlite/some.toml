@@ -5,7 +5,7 @@ name = "sqlite"
 kind = "library"
 
 [some.exports]
-"/sqlite" = "sqlite.lang"
+"sqlite" = "sqlite.lang"
 
 [[native.cmake]]
 path = "CMakeLists.txt"

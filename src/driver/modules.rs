@@ -13,21 +13,15 @@ use crate::source::{display_name, SourceMap};
 use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
 use crate::types::prelude::Prelude;
 
-use crate::package::STD_ROOT;
-const TASK_ABI: &str = include_str!("../../std/task_abi.lang");
-
-// Project imports and the implicit prelude also work with a relocated compiler.
-fn bundled_source(path: &Path) -> Option<&'static str> {
-    let name = path.strip_prefix(STD_ROOT).ok()?.to_str()?;
-    include!(concat!(env!("OUT_DIR"), "/std_sources.rs"))
-}
+use crate::package::sdk;
+const TASK_ABI: &str = include_str!("../../std/runtime/task_abi.lang");
 
 fn load_module(
     sources: &mut SourceMap,
     path: &Path,
     bundled_sdk: bool,
 ) -> Result<FileId, Diagnostic> {
-    if let Some(text) = bundled_source(path).filter(|_| bundled_sdk) {
+    if let Some(text) = sdk::text(path).filter(|_| bundled_sdk) {
         return sources
             .add_file(path.to_string_lossy(), text)
             .map_err(|err| {
@@ -147,15 +141,15 @@ pub(super) fn load(
     // An in-memory entry can import real modules next to its supplied filename.
     let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let entry_dir = parent(&path).to_owned();
-    let output_name = if test_output { "test_output.lang" } else { "output.lang" };
+    let output_name = if test_output { "prelude/test_output.lang" } else { "prelude/output.lang" };
     let output_path = std_root
         .and_then(|root| root.join(output_name).canonicalize().ok())
-        .unwrap_or_else(|| Path::new(STD_ROOT).join(output_name));
+        .unwrap_or_else(|| Path::new(sdk::ROOT).join(output_name));
     let bundled_sdk = std_root
         .and_then(|root| root.canonicalize().ok())
         .as_deref()
-        != Some(Path::new(STD_ROOT));
-    let std_root = std_root.unwrap_or(&entry_dir);
+        != Some(Path::new(sdk::ROOT));
+    let std_root = std_root.unwrap_or(Path::new(sdk::ROOT));
     let mut ids = BTreeMap::from([(path.clone(), entry)]);
     let mut stack = vec![Module {
         file,
@@ -190,32 +184,20 @@ pub(super) fn load(
                     ));
                 }
             }
-            let requested = if import.absolute {
-                packages
-                    .export(&import.path)
-                    .cloned()
-                    .unwrap_or_else(|| std_root.join(&import.path).with_extension("lang"))
-            } else {
-                parent(&module.path)
-                    .join(&import.path)
-                    .with_extension("lang")
-            };
-            let path = if bundled_sdk && bundled_source(&requested).is_some() {
-                requested.clone()
-            } else {
-                requested.canonicalize().map_err(|err| {
-                    CompileFailure::new(
-                        CompileStage::Collect,
-                        vec![name_error(
-                            import.span,
-                            format!(
-                                "cannot resolve import '{}': {err}",
-                                display_name(&requested.to_string_lossy())
-                            ),
-                        )],
-                    )
-                })?
-            };
+            let requested = packages.resolve_import(&import.path, parent(&module.path), std_root);
+            let path = sdk::module_path(&requested, bundled_sdk).map_err(|err| {
+                CompileFailure::new(
+                    CompileStage::Collect,
+                    vec![name_error(
+                        import.span,
+                        format!(
+                            "cannot resolve import '{}' at '{}': {err}",
+                            import.path,
+                            display_name(&requested.to_string_lossy())
+                        ),
+                    )],
+                )
+            })?;
             if let Some(&target) = ids.get(&path) {
                 if !exports.contains_key(&target) {
                     let mut error = name_error(

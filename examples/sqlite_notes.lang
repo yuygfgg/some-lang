@@ -1,4 +1,4 @@
-import /sqlite as sqlite;
+import sqlite as sqlite;
 
 fn add_notes(db: &sqlite::Connection) -> Result<void, sqlite::SqliteError> {
     let stmt = sqlite::prepare(db, "INSERT INTO notes(title) VALUES (:title)")?;

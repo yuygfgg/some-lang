@@ -156,6 +156,7 @@ struct NativeObjects {
     target: DarwinTarget,
     files: Vec<PathBuf>,
     include: PathBuf,
+    runtime: PathBuf,
 }
 
 #[cfg(feature = "native")]
@@ -174,6 +175,7 @@ impl NativeObjects {
         }
         run_tool(
             clang
+                .arg(&self.runtime)
                 .args(self.target.runtime_link_flags())
                 .arg("-o")
                 .arg(output),
@@ -197,17 +199,21 @@ fn prepare(
     });
     let adapters = ffi::adapters(checked)?;
     let (bitcode, shims) = compile_shims(dir, adapters, target, options, inputs)?;
-    let runtime = artifact::write(checked, target, options, &module, bitcode.as_deref())?;
+    let gates = artifact::write(checked, target, options, &module, bitcode.as_deref())?;
     if options.emit_llvm {
         return Ok(Product::Llvm(module));
     }
     let mut files = vec![module];
     files.extend(shims);
-    files.extend(runtime);
+    files.extend(gates);
+    let archive = dir.join("libsome_runtime.a");
+    fs::write(&archive, target::runtime_file!(target, "libsome_runtime.a"))
+        .map_err(|e| format!("cannot stage native runtime: {e}"))?;
     Ok(Product::Objects(NativeObjects {
         target,
         files,
         include: dir.join("include"),
+        runtime: archive,
     }))
 }
 

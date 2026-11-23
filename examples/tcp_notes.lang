@@ -1,0 +1,75 @@
+import /io as io;
+import /net as net;
+import sqlite as sqlite;
+
+fn save_note(note: &[u8]) -> Result<Array<u8>, sqlite::SqliteError> {
+    let db = sqlite::open_memory()?;
+    sqlite::exec(&db, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
+    let stmt = sqlite::prepare(&db,
+        "INSERT INTO notes(body) VALUES (?1) RETURNING printf('note %d: %s', id, body)")?;
+    sqlite::bind_text(&stmt, 0, note)?;
+    match (sqlite::step(&stmt)?) {
+        sqlite::Step::Row => {},
+        sqlite::Step::Done => abort(),
+    }
+    let receipt = sqlite::column_text(&stmt, 0)?;
+    sqlite::step(&stmt)?;
+    sqlite::finalize(move stmt)?;
+    sqlite::close(move db)?;
+    Result::Ok(move receipt)
+}
+
+fn serve(stream: net::TcpStream) -> Result<void, io::IoError> {
+    let fd = net::descriptor(&stream);
+    let @size: [u8; 1] = [0];
+    io::read_exact(fd, &mut size[..])?;
+    let @note = array::<u8>();
+    for (i in 0..(size[0] as usize)) { push(&mut note, 0); }
+    io::read_exact(fd, &mut note[..])?;
+    match (save_note(&note[..])) {
+        Result::Ok(receipt) => io::write_all(fd, &receipt[..]),
+        Result::Err(error) => {
+            let message = sqlite::error_message(&error);
+            io::write_all(io::stderr(), &message[..])?;
+            abort()
+        },
+    }
+}
+
+fn exchange(client: net::TcpStream) -> Result<Array<u8>, io::IoError> {
+    let fd = net::descriptor(&client);
+    let note = "hello over TCP";
+    let size: [u8; 1] = [len(note) as u8];
+    io::write_all(fd, &size[..])?;
+    io::write_all(fd, note)?;
+    let @scratch: [u8; 4] = [0,0,0,0];
+    io::read_to_end(fd, &mut scratch[..])
+}
+
+fn run() -> Result<void, io::IoError> {
+    let loopback = net::address("127.0.0.1", 0)?;
+    let listener = net::listen(&loopback)?;
+    let bound = net::local_addr(&listener)?;
+    let client = net::connect(&bound)?;
+    let stream = net::accept(&listener)?;
+    let server = spawn(|| with (s = move stream) serve(move s));
+
+    let reply = exchange(move client);
+    join(move server)?;
+    let receipt = (move reply)?;
+    io::write_all(io::stdout(), &receipt[..])?;
+    io::write_all(io::stdout(), "\n")
+}
+
+fn main() -> void {
+    match (run()) {
+        Result::Ok(_) => {},
+        Result::Err(io::IoError::Os(code)) => {
+            print("OS error ");
+            print_i64(code as i64);
+            print("\n");
+            abort()
+        },
+        Result::Err(_) => abort(),
+    }
+}

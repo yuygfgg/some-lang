@@ -1,7 +1,7 @@
 //! Darwin stack gates use the frame report from the same llc invocation that
 //! writes the object. References to code (including pointers in C vtables)
 //! name a gate. Only its assembly veneer can name the implementation.
-use super::{run_tool, target::runtime_file, BuildOptions, DarwinTarget};
+use super::{run_tool, BuildOptions, DarwinTarget};
 use llvm_sys::{
     bit_writer::LLVMWriteBitcodeToFile, core::*, prelude::*, LLVMLinkage, LLVMVisibility,
 };
@@ -183,7 +183,7 @@ pub(super) unsafe fn write(
     target: DarwinTarget,
     options: BuildOptions,
     output: &Path,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<PathBuf, String> {
     let mut gates = split_entries(module)?;
     let input = output.with_extension("bc");
     let path = CString::new(input.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
@@ -279,17 +279,5 @@ pub(super) unsafe fn write(
             .arg(&gates_object),
         "assemble Darwin frame gates",
     )?;
-    let mut objects = vec![gates_object];
-    for (name, bytes) in [
-        ("scheduler.o", runtime_file!(target, "scheduler.o")),
-        ("io.o", runtime_file!(target, "io.o")),
-        ("io_darwin.o", runtime_file!(target, "io_darwin.o")),
-        ("stacklet.o", runtime_file!(target, "stacklet.o")),
-        ("stack_entry.o", runtime_file!(target, "stack_entry.o")),
-    ] {
-        let object = output.with_file_name(name);
-        fs::write(&object, bytes).map_err(|e| e.to_string())?;
-        objects.push(object);
-    }
-    Ok(objects)
+    Ok(gates_object)
 }

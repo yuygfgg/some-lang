@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Cassio Neri's Teju Jagua (2021-2025), teju/src/teju.h.
-// See fmt_float.LICENSE. Both source precisions use 64-bit integer arithmetic.
-import fmt_powers as powers;
-import fmt_sink as sink;
-import fmt_decimal as decimal;
+// See float.LICENSE. Both source precisions use 64-bit integer arithmetic.
+import ./powers as powers;
+import ./sink as sink;
+import ./decimal as decimal;
 
 // Compute the high and low words of the full 128-bit product.
 fn product(a: u64, b: u64) -> (u64, u64) {

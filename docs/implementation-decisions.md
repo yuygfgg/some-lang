@@ -25,9 +25,9 @@ requirements.
 The native backend produces single-architecture Mach-O executables for
 `aarch64-apple-darwin` and `x86_64-apple-darwin`. Building the compiler
 requires LLVM 23.1 with both target backends, Clang 23, and the macOS SDK.
-Cargo builds a separate set of runtime bitcode and objects for each target
-and embeds both sets in the compiler. Each build links the set that matches
-the selected target. See the [native build options](language-guide.md#build-a-native-executable).
+Cargo embeds runtime bitcode and a static host runtime archive for each target.
+The linker uses the archive for the selected architecture. Imported packages
+supply their native libraries through their CMake targets. See the [native build options](language-guide.md#build-a-native-executable).
 
 Each target has its own assembly routines for entering a task, growing its
 stack, and switching back to its worker. See the

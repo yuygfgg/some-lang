@@ -5,7 +5,10 @@ name = "std"
 kind = "stdlib"
 
 [some.exports]
-"/fmt" = "fmt.lang"
-"/io" = "io.lang"
-"/iter" = "iter.lang"
-"/wait" = "wait.lang"
+"/fmt" = "fmt/fmt.lang"
+"/io" = "io/io.lang"
+"/iter" = "iter/iter.lang"
+"/wait" = "wait/wait.lang"
+
+[dependencies.net]
+path = "net"

@@ -1,6 +1,6 @@
 // Shared POSIX write path for the prelude and the public descriptor API.
-import io_error;
-import task_abi as task;
+import ./error;
+import ../runtime/task_abi as task;
 
 export fn some_async_fd_write(fd: i32, src: &[u8]) -> i64 {
     unsafe { task::sl_std_fd_write(fd, src) }

@@ -12,6 +12,16 @@
 #include <string.h>
 #include <unistd.h>
 
+void some_fd_store(void *slot, int32_t raw) {
+    *(int32_t *)slot = raw;
+}
+
+int32_t some_fd_acquire(void (*init)(void *, void *), void *context) {
+    int32_t descriptor = -EINVAL;
+    init(context, &descriptor);
+    return descriptor;
+}
+
 int64_t some_fd_read(int32_t fd, uint8_t *dst, size_t size) {
     ssize_t n;
     do {

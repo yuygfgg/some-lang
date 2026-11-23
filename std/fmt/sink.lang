@@ -1,4 +1,4 @@
-import io as io;
+import /io as io;
 
 // Keep the first write error across nested format implementations.
 export struct Formatter { private fd: io::Fd; private error: Option<io::IoError>; }

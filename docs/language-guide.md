@@ -130,11 +130,13 @@ fn main() -> void { print_i64(math::answer()); }
 
 Build and run with `some-lang build main.lang -o example && ./example`.
 
-Module resolution rules:
-- **Unaliased imports**: `import math;` and `import ./math;` both load `math.lang` next to the importing file and expose its exported names directly.
+Import paths omit `.lang`. The prefix selects the module source.
+
+- `import /fmt;` loads a standard library module. The compiler uses the bundled SDK by default. Use `--std-root DIR` to select another SDK. The compiler checks the SDK exports first, then looks for the source path under the SDK root.
+- `import sqlite;` loads the declared package export named `sqlite`. If no package exports that name, the compiler looks for `sqlite.lang` next to the importing file.
+- `import ./math;` always loads `math.lang` next to the importing file. Use `../` to start in the parent directory.
 - **Aliased imports**: `import ./math as math;` exposes exports only under the qualifier `math::`.
 - **Re-exports**: `export import math;` forwards all exports of `math`; `export import math as m;` forwards the namespace `m`.
-- **Leading-slash imports**: Import paths omit `.lang`. The driver first looks up the absolute name in the selected package exports. For an unlisted name it searches the entry directory, or `DIR` when `--std-root DIR` is passed (for example, `some-lang --std-root std build main.lang` resolves `import /fmt as fmt;` to `std/fmt.lang`).
 - **Ambiguity and shadowing**: Two distinct visible declarations with the same bare name are ambiguous at the point of use (disambiguate with an alias). Multiple paths to the same declaration are valid. Local bindings can shadow imported names. A qualifier like `E::F` must name a single type or module alias.
 - **Whole-program checking**: Import cycles are rejected. The compiler type-checks every declaration in the import graph and checks ownership and loans starting from the entry file's `main`. Every module shares the same built-in prelude.
 
@@ -1022,7 +1024,7 @@ Output:
 
 ### Declaring and Implementing Interfaces
 
-An interface separates **operations** from **constraint aliases**. For example, `std/fmt.lang` declares:
+An interface separates **operations** from **constraint aliases**. For example, `std/fmt/fmt.lang` declares:
 
 ```text
 export interface<T> fn format(value: &T, out: &mut Formatter) -> void;
@@ -1360,7 +1362,7 @@ fn main() -> void {
 
 ### The Prelude
 
-Every module automatically sees the built-in prelude ([std/prelude.lang](../std/prelude.lang)):
+Every module automatically sees the built-in prelude ([std/prelude/prelude.lang](../std/prelude/prelude.lang)):
 
 | Area | Operations |
 | --- | --- |
@@ -1374,7 +1376,7 @@ Every module automatically sees the built-in prelude ([std/prelude.lang](../std/
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Projects can import `/fmt`, `/io`, `/iter`, and `/wait` from the bundled standard library. Direct source builds can use `--std-root std`.
+Projects and standalone source files can import `/fmt`, `/io`, `/iter`, `/net`, and `/wait` from the bundled standard library.
 
 ### Formatting (`/fmt`)
 
@@ -1427,6 +1429,10 @@ fn report(path: &[u8], n: i64) -> Result<void, io::IoError> {
 
 Native builds can call C functions directly. The MIR interpreter checks and analyzes FFI programs, but halts with an unsupported-operation error if execution reaches a C call.
 
+A native package can give a newly opened POSIX descriptor to `/io`. Call `io::acquire(init)`. The callback receives an opaque `io::FdSlot`. During that callback, call `unsafe { io::some_fd_store(slot, raw); }` once with an owned descriptor or a negative errno. A successful acquisition returns an `io::File` that closes the descriptor. The slot expires when the callback returns.
+
+Use `io::raw_fd(&file)` to borrow the descriptor number for a system call. Keep the file alive during that call. After a nonblocking operation reports that it would block, use `io::wait_readable(fd)` or `io::wait_writable(fd)` on the borrowed `io::Fd`. Retry the operation after the wait.
+
 ### Declarations and C Shims
 
 Declare opaque C handles with `extern "C" type` and C functions with a `model` block:
@@ -1468,11 +1474,18 @@ Note that a blocking C call still occupies its worker thread; for asynchronous C
 
 some-lang does not expose C struct layouts; use a thin C shim to interact with C structs or platform-specific types. Byte slices are copied into contiguous storage before the C call (and copied back on return for `&mut [u8]`); C code must not retain slice or callback pointers after returning. Callback arguments and returns must be scalars or opaque handles (or `void` return).
 
-The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../examples/sqlite/binding/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
+The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../packages/sqlite/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
 
 ```sh
-some-lang build --manifest-path examples/sqlite/some.toml
-examples/sqlite/build/sqlite-demo
+some-lang build --manifest-path examples/some.toml --entry sqlite-demo
+examples/build/sqlite-demo
+```
+
+The `tcp-notes` entry uses the standard library network module and the SQLite package. It starts a TCP listener on a temporary loopback port, receives a length-prefixed note, and returns the row that SQLite inserted. Both tasks finish after one request. See the [network module guide](../std/net/README.md).
+
+```sh
+some-lang build --manifest-path examples/some.toml --entry tcp-notes
+examples/build/tcp-notes
 ```
 
 For a direct source build, pass a shim with `--c-shim file.c`, header directories with `-I`, library directories with `-L`, and libraries with `-l`. CLI paths start at the working directory.
@@ -1597,7 +1610,7 @@ path = "../sqlite"
 
 Use `some-lang build --entry client` to select a named entry. A project with one entry can omit `project.default`. A project with multiple entries needs either a default or an explicit selection. Entry paths, exported source files, native build files, and local dependency paths start at `package.root`. The root defaults to the manifest directory. A dependency path names a directory containing the library's `some.toml`. Its package name must match the dependency key. Use repeated `--package-root DIR` options to supply additional library packages from the command line.
 
-A library maps public import names to source files. Its private modules can use relative imports. A package can declare its own local dependencies. The following library makes `import /sqlite as sqlite;` available:
+A library maps public import names to source files. Only the selected SDK and its `stdlib` components can export names that start with `/`. A library can use relative imports for its private modules and declare local dependencies in its manifest. The following library exports `sqlite` for use with `import sqlite as sqlite;`.
 
 ```toml
 manifest_version = 1
@@ -1607,7 +1620,7 @@ name = "sqlite"
 kind = "library"
 
 [some.exports]
-"/sqlite" = "sqlite.lang"
+"sqlite" = "sqlite.lang"
 
 [[native.cmake]]
 path = "CMakeLists.txt"

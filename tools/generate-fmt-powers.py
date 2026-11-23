@@ -1,4 +1,4 @@
-"""Generate the constant multiplier pages in std/fmt_powers.lang."""
+"""Generate the constant multiplier pages in std/fmt/powers.lang."""
 from fractions import Fraction
 from pathlib import Path
 
@@ -40,5 +40,5 @@ def source():
 
 
 if __name__ == "__main__":
-    output = Path(__file__).resolve().parents[1] / "std" / "fmt_powers.lang"
+    output = Path(__file__).resolve().parents[1] / "std" / "fmt" / "powers.lang"
     output.write_text(source(), encoding="ascii")

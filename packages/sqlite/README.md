@@ -1,15 +1,15 @@
 # SQLite
 
-The `/sqlite` package builds SQLite 3.53.2 from the included C source. The build enables FTS5, R*Tree, and SQLite math functions. It requires CMake 3.20 or later and a C toolchain.
+The `sqlite` package builds SQLite 3.53.2 from the included C source. The build enables FTS5, R*Tree, and SQLite math functions. It requires CMake 3.20 or later and a C toolchain.
 
 Add the library to the application's `some.toml`. Set the path relative to that manifest.
 
 ```toml
 [dependencies.sqlite]
-path = "../some-lang/examples/sqlite/binding"
+path = "../some-lang/packages/sqlite"
 ```
 
-Import the package with `import /sqlite as sqlite;`. Build the project with `some-lang build`. The [notes example](../main.lang) creates a table, reuses an insert statement, and reads the rows in order.
+Import the package with `import sqlite as sqlite;`. Build the project with `some-lang build`. The [notes example](../../examples/sqlite_notes.lang) creates a table, reuses an insert statement, and reads the rows in order.
 
 ## Connections and statements
 

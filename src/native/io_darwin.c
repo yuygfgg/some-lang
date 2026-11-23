@@ -93,27 +93,22 @@ static void cancelled(void *context) {
 static void ready(void *context) {
     watcher *w = context;
     if (dispatch_source_testcancel(w->source)) return;
+    sl_io_request *r = w->request;
     bool retry = false;
-    int64_t result = try_io(w->request, w->socket, &retry);
+    r->result = (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE)
+        ? 0 : try_io(r, w->socket, &retry);
     if (retry) return;
-    w->request->result = result;
     dispatch_source_cancel(w->source);
 }
 
-static void submit_stream(sl_io_request *r, bool socket) {
-    bool retry = false;
-    int64_t result = try_io(r, socket, &retry);
-    if (!retry) {
-        complete(r, result);
-        return;
-    }
+static void watch(sl_io_request *r, bool socket) {
+    dispatch_source_type_t type = r->kind == SL_IO_READ || r->kind == SL_IO_READABLE
+        ? DISPATCH_SOURCE_TYPE_READ : DISPATCH_SOURCE_TYPE_WRITE;
     watcher *w = malloc(sizeof(*w));
     if (!w) {
         complete(r, -ENOMEM);
         return;
     }
-    dispatch_source_type_t type = r->kind == SL_IO_READ
-        ? DISPATCH_SOURCE_TYPE_READ : DISPATCH_SOURCE_TYPE_WRITE;
     w->source = dispatch_source_create(type, (uintptr_t)r->fd, 0, reactor);
     if (!w->source) {
         free(w);
@@ -128,6 +123,13 @@ static void submit_stream(sl_io_request *r, bool socket) {
     dispatch_resume(w->source);
 }
 
+static void submit_stream(sl_io_request *r, bool socket) {
+    bool retry = false;
+    int64_t result = try_io(r, socket, &retry);
+    if (retry) watch(r, socket);
+    else complete(r, result);
+}
+
 static void *blocking_operation(void *context) {
     pthread_detach(pthread_self());
     file_operation(context);
@@ -136,6 +138,11 @@ static void *blocking_operation(void *context) {
 
 static void submit(void *context) {
     sl_io_request *r = context;
+    if (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE) {
+        if (fcntl(r->fd, F_GETFD) < 0) complete(r, -errno);
+        else watch(r, false);
+        return;
+    }
     // Any path can resolve to a FIFO. Its blocking open must leave the
     // peer free to open even when all serial file queues are busy.
     bool needs_peer = r->kind == SL_IO_OPEN;

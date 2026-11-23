@@ -382,21 +382,29 @@ impl Parser {
 
     fn parse_import(&mut self, exported: bool) -> Import {
         let start = self.bump().span.start;
-        let absolute = self.eat(&TokenKind::Slash);
-        if !absolute && self.eat(&TokenKind::Dot) {
+        let mut path = String::new();
+        if self.eat(&TokenKind::Slash) {
+            path.push('/');
+        } else if self.eat(&TokenKind::Dot) {
             self.expect(&TokenKind::Slash, "`/`");
+            path.push_str("./");
+        } else {
+            while self.eat(&TokenKind::DotDot) {
+                self.expect(&TokenKind::Slash, "`/`");
+                path.push_str("../");
+            }
         }
-        let mut parts = vec![self.expect_ident("a module path component").0];
+        path.push_str(&self.expect_ident("a module path component").0);
         while self.eat(&TokenKind::Slash) {
-            parts.push(self.expect_ident("a module path component").0);
+            path.push('/');
+            path.push_str(&self.expect_ident("a module path component").0);
         }
         let alias = self
             .eat_keyword(Keyword::As)
             .then(|| self.expect_ident("a module alias").0);
         self.expect(&TokenKind::Semi, "`;`");
         Import {
-            path: parts.join("/"),
-            absolute,
+            path,
             alias,
             exported,
             span: Span::new(self.file, start, self.consumed_end()),

@@ -185,9 +185,22 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
     let sdk = dir.path().join("sdk");
     std::fs::create_dir(&sdk).unwrap();
     let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
-    for name in ["task_abi.lang", "wait_handle.lang", "wait.lang"] {
+    std::fs::create_dir(sdk.join("runtime")).unwrap();
+    std::fs::create_dir(sdk.join("wait")).unwrap();
+    for name in ["runtime/task_abi.lang", "runtime/wait_handle.lang", "wait/wait.lang"] {
         std::fs::copy(std.join(name), sdk.join(name)).unwrap();
     }
+    std::fs::write(
+        sdk.join("some.toml"),
+        r#"manifest_version = 1
+        [package]
+        name = "std"
+        kind = "stdlib"
+        [some.exports]
+        "/wait" = "wait/wait.lang"
+        "#,
+    )
+    .unwrap();
     let entry = dir.path().join("main.lang");
     std::fs::write(
         &entry,
@@ -199,16 +212,16 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
 
     std::fs::write(
         &entry,
-        "import sdk/wait as wait; fn main() -> void { wait::sleep_ms(0); }",
+        "import ./sdk/wait/wait as wait; fn main() -> void { wait::sleep_ms(0); }",
     )
     .unwrap();
     compile_file(&mut SourceMap::new(), &entry, None).unwrap();
 
     let custom = r#"export extern "C" fn fd_close(fd: i32) -> i32 model { 42 }"#;
-    std::fs::write(sdk.join("task_abi.lang"), custom).unwrap();
+    std::fs::write(sdk.join("runtime/task_abi.lang"), custom).unwrap();
     std::fs::write(
         &entry,
-        "import /task_abi as abi; fn main() -> void { unsafe { abi::fd_close(-1); } }",
+        "import /runtime/task_abi as abi; fn main() -> void { unsafe { abi::fd_close(-1); } }",
     )
     .unwrap();
     let program = compile().unwrap();
@@ -218,8 +231,8 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
         .is_some_and(|binding| binding.symbol == "fd_close")));
 
     let forged = r#"extern "C" fn sl_std_fd_close() -> i32 no_park model { 42 }"#;
-    std::fs::write(sdk.join("task_abi.lang"), forged).unwrap();
-    std::fs::write(&entry, "import /task_abi as abi; fn main() -> void {}").unwrap();
+    std::fs::write(sdk.join("runtime/task_abi.lang"), forged).unwrap();
+    std::fs::write(&entry, "import /runtime/task_abi as abi; fn main() -> void {}").unwrap();
     let errors = compile().unwrap_err();
     assert!(errors
         .iter()

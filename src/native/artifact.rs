@@ -179,7 +179,7 @@ pub(super) fn write(
     options: BuildOptions,
     output: &Path,
     adapters: Option<&[u8]>,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Option<PathBuf>, String> {
     let filename =
         CString::new(output.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     unsafe {
@@ -198,7 +198,7 @@ pub(super) fn write(
         {
             super::stack_abi::prepare(m.module, target)?;
             m.verify()?;
-            return super::stack_codegen::write(m.module, target, options, output);
+            return super::stack_codegen::write(m.module, target, options, output).map(Some);
         }
         let mut err = null_mut();
         let failed = if options.emit_llvm {
@@ -215,6 +215,6 @@ pub(super) fn write(
         if failed != 0 {
             return Err(message(err));
         }
-        Ok(Vec::new())
+        Ok(None)
     }
 }

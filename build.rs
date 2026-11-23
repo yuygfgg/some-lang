@@ -45,30 +45,47 @@ fn clang_for(config: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-// Generate the embedded SDK from the same module directory as the source distribution.
-fn bundle_std() -> std::io::Result<()> {
-    use std::fmt::Write;
-    println!("cargo:rerun-if-changed=std");
-    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("std");
-    let mut modules = std::fs::read_dir(&root)?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    modules.sort();
-    let mut table = String::from("match name {\n");
-    for module in modules {
-        if module.extension() == Some(OsStr::new("lang")) {
-            writeln!(
-                table,
-                "{:?} => Some(include_str!({:?})),",
-                module.file_name().unwrap(),
-                module
-            )
-            .unwrap();
+// Keep SDK paths relative so manifests, module imports and CMake use the same tree.
+fn sdk_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() && name != OsStr::new("build") {
+            sdk_files(&entry.path(), files)?;
+        } else if kind.is_file() {
+            files.push(entry.path());
         }
     }
-    table.push_str("_ => None,\n}\n");
+    Ok(())
+}
+
+fn bundle_std() -> std::io::Result<()> {
+    use std::fmt::Write;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    println!("cargo:rerun-if-changed=std");
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("std");
+    let mut files = Vec::new();
+    sdk_files(&root, &mut files)?;
+    files.sort();
+    let mut table = String::from("&[\n");
+    let mut fingerprint = DefaultHasher::new();
+    for file in files {
+        let relative = file.strip_prefix(&root).unwrap();
+        relative.hash(&mut fingerprint);
+        std::fs::read(&file)?.hash(&mut fingerprint);
+        writeln!(table, "({relative:?}, include_bytes!({file:?})),").unwrap();
+    }
+    println!(
+        "cargo:rustc-env=SOME_LANG_SDK_ID={:016x}",
+        fingerprint.finish()
+    );
+    table.push_str("]\n");
     std::fs::write(
-        Path::new(&env::var_os("OUT_DIR").unwrap()).join("std_sources.rs"),
+        Path::new(&env::var_os("OUT_DIR").unwrap()).join("std_files.rs"),
         table,
     )
 }
@@ -120,6 +137,7 @@ fn main() -> Result<(), String> {
 
 fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let mut objects = Vec::new();
     for file in [
         "stack_runtime.h",
         "scheduler.h",
@@ -147,12 +165,23 @@ fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Resul
             .args(["-pthread", "-fPIC", "-O2", "-c"])
             .arg(&path)
             .arg("-o")
-            .arg(object)
+            .arg(&object)
             .status()
             .map_err(|e| e.to_string())?;
         if !status.success() {
             return Err(format!("cannot compile {} for {target}", path.display()));
         }
+        objects.push(object);
+    }
+    let archive = out.join("libsome_runtime.a");
+    let status = Command::new("xcrun")
+        .args(["libtool", "-static", "-o"])
+        .arg(&archive)
+        .args(&objects)
+        .status()
+        .map_err(|e| format!("cannot archive runtime objects: {e}"))?;
+    if !status.success() {
+        return Err(format!("cannot create {} for {target}", archive.display()));
     }
     for file in [
         "rt.h",
