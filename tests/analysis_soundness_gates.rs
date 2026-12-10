@@ -81,6 +81,29 @@ fn assert_no_accepted_resource_violation(name: &str, source: &str) -> Option<Exe
 }
 
 #[test]
+fn a_borrowed_boolean_only_prunes_a_branch_when_all_targets_agree() {
+    for (left, right, condition, may_abort) in [
+        ("true", "false", "!*r", true),
+        ("false", "true", "*r", true),
+        ("true", "unsafe { unknown() }", "!*r", true),
+        ("true", "true", "!*r", false),
+        ("false", "false", "*r", false),
+    ] {
+        let source = format!(
+            "extern \"C\" fn unknown() -> bool model {{ model_unknown() }}
+             fn main() -> void {{
+                 let a = {left};
+                 let b = {right};
+                 let r = if (unsafe {{ unknown() }}) {{ &a }} else {{ &b }};
+                 if ({condition}) {{ abort(); }}
+             }}"
+        );
+        let program = checked("borrowed_boolean.lang", &source);
+        assert_eq!(program.report.analysis.may_abort, may_abort, "{source}");
+    }
+}
+
+#[test]
 fn mutable_parameters_are_not_global_constants() {
     rejects(
         "soundness_f1_mutable_bool_param.lang",

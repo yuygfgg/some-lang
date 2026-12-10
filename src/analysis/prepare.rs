@@ -502,6 +502,10 @@ impl PreparedBodyShape {
             .clone_from(&self.shape.safe_arithmetic);
         builder
             .shape
+            .scalar_dereferences
+            .clone_from(&self.shape.scalar_dereferences);
+        builder
+            .shape
             .scalar_locals
             .clone_from(&self.shape.scalar_locals);
         builder
@@ -3608,6 +3612,12 @@ pub fn prepare_body_shape_with_constants(
         ));
     }
 
+    let is_scalar = |ty| {
+        matches!(
+            types.get(ty),
+            Some(TypeKind::Bool | TypeKind::Void | TypeKind::Integer(_) | TypeKind::Float(_))
+        )
+    };
     let mut capture_place_fields: BTreeMap<PlaceId, (SlotId, u32)> = BTreeMap::new();
     for (place, path) in body.iter_places() {
         let Some(slot) = local_slots.get(&path.base).copied() else {
@@ -3685,6 +3695,9 @@ pub fn prepare_body_shape_with_constants(
         };
         builder = builder.place(place, exact_slot);
         if let Some(value_type) = resolve_place_value_type(types, definitions, body, path) {
+            if path.projections == [Projection::Dereference] && is_scalar(value_type) {
+                builder.shape.scalar_dereferences.insert(place);
+            }
             let copyable =
                 crate::types::properties::is_copyable_shape(definitions, types, value_type);
             builder = builder
@@ -4031,15 +4044,7 @@ pub fn prepare_body_shape_with_constants(
     if body.kind == BodyKind::Function {
         builder.shape.scalar_locals = body
             .iter_locals()
-            .filter_map(|(id, local)| {
-                matches!(
-                    types.get(local.ty),
-                    Some(
-                        TypeKind::Bool | TypeKind::Void | TypeKind::Integer(_) | TypeKind::Float(_)
-                    )
-                )
-                .then_some(id)
-            })
+            .filter_map(|(id, local)| is_scalar(local.ty).then_some(id))
             .collect();
     }
     builder.shape.drop_access = prepare_drop_access(body, types, definitions);

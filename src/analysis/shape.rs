@@ -799,6 +799,7 @@ pub struct ContextShape {
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
     pub(super) safe_arithmetic: BTreeSet<ProgramPoint>,
     pub(super) scalar_locals: BTreeSet<LocalId>,
+    pub(super) scalar_dereferences: BTreeSet<PlaceId>,
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
     place_copyable: BTreeMap<PlaceId, bool>,

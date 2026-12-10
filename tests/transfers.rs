@@ -86,6 +86,74 @@ fn base_must_has(state: &AbstractState, fact: MustFact) -> bool {
 }
 
 #[test]
+fn a_scalar_write_joins_the_effect_on_each_possible_target() {
+    use some_lang::analysis::{prepare_body_shape, RoleAllocator};
+    use some_lang::types::definitions::Definitions;
+
+    let mut builder = ProgramBuilder::new();
+    let boolean = builder.bool_type();
+    let reference = builder.reference_type(RefMode::Exclusive, boolean);
+    let signature = builder.register_signature(Vec::new(), boolean, BodyKind::Function);
+    let mut bb = builder.body_builder(signature, BodyKind::Function);
+    let scope = bb.root_scope();
+    bb.return_local(boolean, scope);
+    let a = bb.binding(boolean, scope);
+    let b = bb.binding(boolean, scope);
+    let incoming = bb.binding(boolean, scope);
+    let holder = bb.binding(reference, scope);
+    let source = bb.direct_place(incoming);
+    let destination = bb.place(holder, vec![Projection::Dereference]);
+    let block = bb.block();
+    bb.emit_copy(source, destination);
+    bb.return_();
+    let body = bb.finish();
+    let shape = prepare_body_shape(
+        &body,
+        builder.types(),
+        &Definitions::new(),
+        &mut RoleAllocator::new(),
+    )
+    .expect("prepare scalar write")
+    .shape;
+    let [a, b, incoming, holder] =
+        [a, b, incoming, holder].map(|id| shape.direct_local_slot(id).unwrap());
+    let mut state = state_with(
+        [
+            MayFact::live_loan(loan(0)),
+            MayFact::held_by(loan(0), holder),
+            MayFact::targets(loan(0), a),
+            MayFact::live_loan(loan(1)),
+            MayFact::held_by(loan(1), holder),
+            MayFact::targets(loan(1), b),
+        ],
+        [
+            MustFact::full(holder),
+            MustFact::can_write(holder),
+            MustFact::full(a),
+            MustFact::full(b),
+            MustFact::full(incoming),
+            MustFact::can_read(incoming),
+            MustFact::BoolValue(incoming, false),
+            MustFact::BoolValue(a, false),
+            MustFact::BoolValue(b, true),
+        ],
+    );
+
+    let after = step_ok(transfer_operation(&shape, &body, point(block, 0), &state));
+    assert!(base_must_has(&after, MustFact::BoolValue(a, false)));
+    for value in [false, true] {
+        assert!(!base_must_has(&after, MustFact::BoolValue(b, value)));
+    }
+
+    // Suspending only the grant to b must block the entire write.
+    let base = state.get_mut(&PartitionKey::empty()).unwrap();
+    base.insert_may(MayFact::live_loan(loan(2)));
+    base.insert_may(MayFact::parent(loan(2), loan(1)));
+    base.insert_may(MayFact::targets(loan(2), b));
+    step_bad(transfer_operation(&shape, &body, point(block, 0), &state));
+}
+
+#[test]
 fn integer_move_leaves_the_source_vacant() {
     let mut builder = ProgramBuilder::new();
     let i64_ty = builder.integer_type(IntType::I64);

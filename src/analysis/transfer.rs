@@ -856,7 +856,17 @@ pub(super) fn park_worker(
         let BaseState::Reachable { mut may, mut must } = base.clone() else {
             continue;
         };
-        if !move_value(shape, body, point, source, destination, &mut may, &mut must) {
+        let target = place_slot(shape, body, &may, &must, destination);
+        if !move_value(
+            shape,
+            body,
+            point,
+            source,
+            destination,
+            target,
+            &mut may,
+            &mut must,
+        ) {
             return None;
         }
         may.insert(MayFact::Outstanding(
@@ -4867,7 +4877,10 @@ fn suspend_edges(
             let Some(place) = direct_place_for_local(body, local) else {
                 return CheckedEdges::bad();
             };
-            if !drop_place(shape, body, place, false, false, false, &mut may, &mut must) {
+            let target = place_slot(shape, body, &may, &must, place);
+            if !drop_place(
+                shape, body, place, target, false, false, false, &mut may, &mut must,
+            ) {
                 return CheckedEdges::bad();
             }
         }
@@ -5125,6 +5138,7 @@ fn update_bool_value(
     body: &TypedBody,
     op: &OperationKind,
     input: &BaseState,
+    write_target: Option<SlotId>,
     output: &mut MustSet,
 ) {
     let BaseState::Reachable { may, must } = input else {
@@ -5138,6 +5152,13 @@ fn update_bool_value(
             resolve_place_path_slot(shape, may, must, place)?
         };
         (place.is_direct() || shape.is_boolean_slot(resolved)).then_some(resolved)
+    };
+    let written_slot = |id| {
+        if shape.scalar_dereferences.contains(&id) {
+            write_target.filter(|s| shape.is_boolean_slot(*s))
+        } else {
+            slot(id)
+        }
     };
     let operand = |value: Operand| match value {
         Operand::Constant(id) => shape.boolean_literals.get(&id).copied(),
@@ -5163,19 +5184,27 @@ fn update_bool_value(
             destination,
             source,
         } => {
-            let src = slot(source);
-            let value = src.and_then(|s| bool_fact(must, s)).or_else(|| {
-                let p = body.place(source)?;
-                p.is_direct()
-                    .then(|| shape.branch_constant(p.base))
-                    .flatten()
+            let value = body.place(source).and_then(|place| {
+                if place.is_direct() {
+                    return slot(source)
+                        .and_then(|s| bool_fact(must, s))
+                        .or_else(|| shape.branch_constant(place.base));
+                }
+                let targets = possible_place_slots(shape, may, must, place)?;
+                let value = bool_fact(must, *targets.first()?)?;
+                targets
+                    .iter()
+                    .all(|&s| {
+                        shape.is_boolean_slot(s) && must.contains(&MustFact::BoolValue(s, value))
+                    })
+                    .then_some(value)
             });
             if matches!(op, OperationKind::Move { .. }) {
-                if let Some(s) = src {
+                if let Some(s) = slot(source) {
                     forget(output, s);
                 }
             }
-            (slot(destination), value)
+            (written_slot(destination), value)
         }
         OperationKind::Store {
             destination,
@@ -5192,7 +5221,7 @@ fn update_bool_value(
         | OperationKind::Binary { destination, .. }
         | OperationKind::Convert { destination, .. } => (slot(destination), None),
         OperationKind::StorageDead(local) => (shape.direct_local_slot(local), None),
-        OperationKind::Drop { target, .. } => (slot(target), None),
+        OperationKind::Drop { target, .. } => (written_slot(target), None),
         _ => return,
     };
     if let Some(s) = dst {
@@ -5330,6 +5359,58 @@ fn apply_operation(
     let BaseState::Reachable { may, must } = base else {
         return Applied::Continue(BaseState::Unreachable);
     };
+    let destination = match *kind {
+        OperationKind::Copy { destination, .. } | OperationKind::Move { destination, .. } => {
+            Some(destination)
+        }
+        OperationKind::Drop { target, .. } => Some(target),
+        _ => None,
+    };
+    let apply =
+        |target| apply_operation_to_slot(shape, body, point, kind, base, implementation, target);
+    if let Some((holder, targets)) =
+        destination.and_then(|id| scalar_dereference_targets(shape, body, may, must, id))
+    {
+        if targets.len() == 1 {
+            return apply(targets.first().map(|&target| (target, Some(holder))));
+        }
+        // Check each possible write with all loans intact. Only effects common
+        // to every choice can become guarantees about the written storage.
+        let mut joined = BaseState::Unreachable;
+        for target in targets {
+            if access_path_uses_shared_loan(shape, may, must, target, Some(holder))
+                || (matches!(
+                    kind,
+                    OperationKind::Drop {
+                        reason: crate::mir::CleanupReason::ExplicitDrop,
+                        ..
+                    }
+                ) && !slot_initialized(shape, must, target))
+            {
+                return Applied::Bad;
+            }
+            match apply(Some((target, Some(holder)))) {
+                Applied::Continue(next) => joined = joined.join(&next),
+                failure => return failure,
+            }
+        }
+        return Applied::Continue(joined);
+    }
+    apply(destination.and_then(|id| place_slot(shape, body, may, must, id)))
+}
+
+fn apply_operation_to_slot(
+    shape: &ContextShape,
+    body: &TypedBody,
+    point: ProgramPoint,
+    kind: &OperationKind,
+    base: &BaseState,
+    implementation: Option<ImplementationId>,
+    write_target: Option<(SlotId, Option<SlotId>)>,
+) -> Applied {
+    let BaseState::Reachable { may, must } = base else {
+        return Applied::Continue(BaseState::Unreachable);
+    };
     let mut may = may.clone();
     let mut must = must.clone();
 
@@ -5377,22 +5458,30 @@ fn apply_operation(
         OperationKind::Copy {
             source,
             destination,
-        } => copy(shape, body, *source, *destination, &mut may, &mut must),
+        } => copy(
+            shape,
+            body,
+            *source,
+            *destination,
+            write_target,
+            &mut may,
+            &mut must,
+        ),
         OperationKind::Move {
             source,
             destination,
         } => {
-            let target = place_slot(shape, body, &may, &must, *destination);
             let moved = move_value(
                 shape,
                 body,
                 point,
                 *source,
                 *destination,
+                write_target,
                 &mut may,
                 &mut must,
             );
-            if let Some((slot, Some(holder))) = target {
+            if let Some((slot, Some(holder))) = write_target {
                 if moved
                     && slot != holder
                     && access_conflicts_with_child_loan(shape, &may, slot, None, false)
@@ -5459,7 +5548,7 @@ fn apply_operation(
             // presence. Explicit `drop` of vacant storage is still a double
             // drop and remains rejected below.
             if matches!(reason, crate::mir::CleanupReason::AssignmentOverwrite) {
-                if let Some((target_slot, base)) = place_slot(shape, body, &may, &must, *target) {
+                if let Some((target_slot, base)) = write_target {
                     // Declaration-time vacancy has no explicit `Vacant` fact
                     // and keeps the ordinary cleanup path. Only a value that
                     // was provably moved or dropped out of this slot is safe
@@ -5504,7 +5593,7 @@ fn apply_operation(
             // and stays an allowed no-op; a moved/dropped value is definitely
             // vacant and must not be destroyed again.
             if matches!(reason, crate::mir::CleanupReason::ExplicitDrop) {
-                if let Some((target_slot, _)) = place_slot(shape, body, &may, &must, *target) {
+                if let Some((target_slot, _)) = write_target {
                     let vacant = if shape.is_field_slot(target_slot) {
                         must.contains(&MustFact::field_vacant(target_slot))
                     } else {
@@ -5527,7 +5616,7 @@ fn apply_operation(
                 }
             }
             let payload = if matches!(reason, crate::mir::CleanupReason::ExplicitDrop) {
-                place_slot(shape, body, &may, &must, *target)
+                write_target
                     .filter(|(slot, holder)| {
                         holder.is_some() && selects_box_payload(shape, body, *slot, *target)
                     })
@@ -5539,6 +5628,7 @@ fn apply_operation(
                 shape,
                 body,
                 *target,
+                write_target,
                 matches!(
                     reason,
                     crate::mir::CleanupReason::AssignmentOverwrite
@@ -5577,12 +5667,21 @@ fn apply_operation(
         | OperationKind::Copy { destination, .. } = kind
         {
             if let Some(contract) = shape.thread_places.get(destination) {
-                if let Some((slot, _)) = place_slot(shape, body, &may, &must, *destination) {
+                if let Some((slot, _)) =
+                    write_target.or_else(|| place_slot(shape, body, &may, &must, *destination))
+                {
                     contract.introduce(slot, &mut may);
                 }
             }
         }
-        update_bool_value(shape, body, kind, base, &mut must);
+        update_bool_value(
+            shape,
+            body,
+            kind,
+            base,
+            write_target.map(|(slot, _)| slot),
+            &mut must,
+        );
         Applied::Continue(BaseState::reachable(may, must))
     } else {
         Applied::Bad
@@ -5942,6 +6041,22 @@ fn indirect_value_place(shape: &ContextShape, body: &TypedBody, id: PlaceId) -> 
     })
 }
 
+/// A plain scalar dereference can be checked independently for every target.
+fn scalar_dereference_targets(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    place: PlaceId,
+) -> Option<(SlotId, BTreeSet<SlotId>)> {
+    if !shape.scalar_dereferences.contains(&place) {
+        return None;
+    }
+    let holder = shape.direct_local_slot(body.place(place)?.base)?;
+    let targets = dereference_targets(shape, may, must, holder, |_, loans| loans.clone())?;
+    Some((holder, targets))
+}
+
 /// Reading a scalar transfers no loans to the destination. A reference with
 /// several possible targets can be read when every target is readable.
 fn copy_aliased_scalar(
@@ -5952,17 +6067,10 @@ fn copy_aliased_scalar(
     may: &MaySet,
     must: &mut MustSet,
 ) -> Option<bool> {
-    let output = body.place(destination)?;
-    if !output.is_direct() || !shape.scalar_locals.contains(&output.base) {
+    if !body.place(destination)?.is_direct() {
         return None;
     }
-    let input = body.place(source)?;
-    if input.projections.as_slice() != [Projection::Dereference] {
-        return None;
-    }
-    let holder = shape.direct_local_slot(input.base)?;
-    let loans = holder_loans(shape, may, holder);
-    let targets = loan_targets(may, &loans.into_iter().collect::<Vec<_>>());
+    let (holder, targets) = scalar_dereference_targets(shape, body, may, must, source)?;
     if targets.len() < 2 {
         return None;
     }
@@ -5983,6 +6091,7 @@ fn copy(
     body: &TypedBody,
     source: PlaceId,
     destination: PlaceId,
+    destination_slot: Option<(SlotId, Option<SlotId>)>,
     may: &mut MaySet,
     must: &mut MustSet,
 ) -> bool {
@@ -5997,10 +6106,7 @@ fn copy(
     if let Some(copied) = copy_aliased_scalar(shape, body, source, destination, may, must) {
         return copied;
     }
-    let (source_slot, destination_slot) = (
-        place_slot(shape, body, may, must, source),
-        place_slot(shape, body, may, must, destination),
-    );
+    let source_slot = place_slot(shape, body, may, must, source);
     let (Some((source, source_base)), Some((destination, destination_base))) =
         (source_slot, destination_slot)
     else {
@@ -6272,6 +6378,7 @@ fn move_value(
     point: ProgramPoint,
     source: PlaceId,
     destination: PlaceId,
+    destination_slot: Option<(SlotId, Option<SlotId>)>,
     may: &mut MaySet,
     must: &mut MustSet,
 ) -> bool {
@@ -6281,11 +6388,11 @@ fn move_value(
     let source_element = shape.element_place(source_place_id);
     let field_index = field_projection_index(body, source);
     let src_slot = place_slot(shape, body, may, must, source);
-    let dst_slot = place_slot(shape, body, may, must, destination);
     if place_family_access_conflicts(shape, body, may, must, source_place_id) {
         return false;
     }
-    let (Some((source, source_base)), Some((destination, destination_base))) = (src_slot, dst_slot)
+    let (Some((source, source_base)), Some((destination, destination_base))) =
+        (src_slot, destination_slot)
     else {
         return false;
     };
@@ -7325,7 +7432,17 @@ fn resolve_place_path_slot(
     must: &MustSet,
     place: &crate::mir::Place,
 ) -> Option<SlotId> {
-    resolve_place_path(shape, may, must, place).map(|(target, _)| target)
+    resolve_place_path(shape, may, must, place)
+        .ok()
+        .map(|(target, _)| target)
+}
+
+// Coarse projections may use an enclosing slot. An ambiguous dereference
+// must propagate through those fallbacks because it selects different storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnresolvedPlace {
+    Unknown,
+    Ambiguous,
 }
 
 fn resolve_place_path(
@@ -7333,18 +7450,18 @@ fn resolve_place_path(
     may: &MaySet,
     must: &MustSet,
     place: &crate::mir::Place,
-) -> Option<(SlotId, Option<SlotId>)> {
-    let (mut current, path) = place_path_start(shape, place)?;
+) -> Result<(SlotId, Option<SlotId>), UnresolvedPlace> {
+    let (mut current, path) = place_path_start(shape, place).ok_or(UnresolvedPlace::Unknown)?;
     let mut holder = None;
     for step in path {
         current = if *step == Projection::Dereference {
             holder = Some(current);
             dereference_target_slot(shape, may, must, current)?
         } else {
-            project_component(shape, current, step)?
+            project_component(shape, current, step).ok_or(UnresolvedPlace::Unknown)?
         };
     }
-    Some((current, holder))
+    Ok((current, holder))
 }
 
 fn place_path_start<'a>(
@@ -7391,8 +7508,7 @@ fn project_component(shape: &ContextShape, slot: SlotId, step: &Projection) -> O
     shape.field_child(slot, field)
 }
 
-/// Tag evidence must cover every possible target at every dereference. An
-/// unresolved projection prevents both branch pruning and carrier refinement.
+/// Collect every possible slot at each projection before using a value as branch evidence.
 fn possible_place_slots(
     shape: &ContextShape,
     may: &MaySet,
@@ -7417,24 +7533,21 @@ fn possible_place_slots(
     Some(slots)
 }
 
-/// Resolve one dereference to the target reached by the holder's loan.
+/// Resolve a dereference only when its loans identify a unique target slot.
 fn dereference_target_slot(
     shape: &ContextShape,
     may: &MaySet,
     must: &MustSet,
     holder: SlotId,
-) -> Option<SlotId> {
+) -> Result<SlotId, UnresolvedPlace> {
     let targets = dereference_targets(shape, may, must, holder, |parent, loans| {
         select_child_loans(shape, may, parent, holder, loans)
-    })?;
-    if targets.len() == 1
-        || targets
-            .iter()
-            .all(|target| must.contains(&MustFact::full(*target)))
-    {
-        return targets.first().copied();
+    })
+    .ok_or(UnresolvedPlace::Unknown)?;
+    if targets.len() > 1 {
+        return Err(UnresolvedPlace::Ambiguous);
     }
-    None
+    targets.first().copied().ok_or(UnresolvedPlace::Unknown)
 }
 
 fn dereference_targets(
@@ -7577,12 +7690,14 @@ fn indexed_family(
     position: usize,
 ) -> Option<(SlotId, Option<SlotId>)> {
     let prefix = crate::mir::Place::new(place.base, place.projections[..position].to_vec());
-    let (slot, holder) = resolve_place_path(shape, may, must, &prefix)?;
+    let (slot, holder) = resolve_place_path(shape, may, must, &prefix).ok()?;
     if shape.slot_convention(slot) == Some(crate::analysis::shape::OwnershipConvention::Reference) {
-        return Some((
-            dereference_target_slot(shape, may, must, slot).unwrap_or(slot),
-            Some(slot),
-        ));
+        let target = match dereference_target_slot(shape, may, must, slot) {
+            Ok(target) => target,
+            Err(UnresolvedPlace::Unknown) => slot,
+            Err(UnresolvedPlace::Ambiguous) => return None,
+        };
+        return Some((target, Some(slot)));
     }
     // A view offset applies to the sequence immediately behind the reference.
     // A subsequent field or index starts a different sequence.
@@ -9207,7 +9322,8 @@ fn cleanup_region(
     let data = validate_cleanup_set(shape, body, set).map_err(|error| error.to_string())?;
     let order = ordered_cleanup_roots(shape, data, may).map_err(|error| error.to_string())?;
     for root in order {
-        if !drop_place(shape, body, root, false, false, false, may, must) {
+        let target = place_slot(shape, body, may, must, root);
+        if !drop_place(shape, body, root, target, false, false, false, may, must) {
             return Err("cannot destroy a value while an external borrow survives".to_owned());
         }
     }
@@ -9371,6 +9487,7 @@ fn drop_place(
     shape: &ContextShape,
     body: &TypedBody,
     target: PlaceId,
+    resolved: Option<(SlotId, Option<SlotId>)>,
     clear_replaced: bool,
     overwrite: bool,
     rebase_children: bool,
@@ -9380,7 +9497,7 @@ fn drop_place(
     let projected_element = indirect_value_place(shape, body, target);
     let target_place_id = target;
     let compound_field = field_projection_index(body, target).is_some();
-    let Some((target, base)) = place_slot(shape, body, may, must, target) else {
+    let Some((target, base)) = resolved else {
         return false;
     };
     // The hidden receiver is a reference to the caller's environment. Its
@@ -10312,13 +10429,23 @@ pub(super) fn place_slot(
                 place_data.base,
                 place_data.projections[..position].to_vec(),
             );
-            if let Some(slot) = resolve_place_path_slot(shape, may, must, &prefix) {
-                if shape.is_owned_array_slot(slot)
-                    && !slot_initialized(shape, must, slot)
-                    && !(shape.is_field_slot(slot) && field_is_full(shape, must, slot))
-                {
-                    return None;
-                }
+            let slot = match resolve_place_path(shape, may, must, &prefix) {
+                Ok((slot, _)) => slot,
+                Err(UnresolvedPlace::Ambiguous) => return None,
+                Err(UnresolvedPlace::Unknown) => continue,
+            };
+            if shape.slot_convention(slot)
+                == Some(crate::analysis::shape::OwnershipConvention::Reference)
+                && dereference_target_slot(shape, may, must, slot)
+                    == Err(UnresolvedPlace::Ambiguous)
+            {
+                return None;
+            }
+            if shape.is_owned_array_slot(slot)
+                && !slot_initialized(shape, must, slot)
+                && !(shape.is_field_slot(slot) && field_is_full(shape, must, slot))
+            {
+                return None;
             }
         }
     }
@@ -10335,9 +10462,9 @@ pub(super) fn place_slot(
                     place_data.projections.split_last()
                 {
                     let family = crate::mir::Place::new(place_data.base, prefix.to_vec());
-                    return resolve_place_path(shape, may, must, &family);
+                    return resolve_place_path(shape, may, must, &family).ok();
                 }
-                return resolve_place_path(shape, may, must, place_data);
+                return resolve_place_path(shape, may, must, place_data).ok();
             }
         }
         return Some((field, None));
@@ -10350,8 +10477,10 @@ pub(super) fn place_slot(
         .windows(2)
         .any(|pair| pair[1] == Projection::Dereference && pair[0] != Projection::Dereference)
     {
-        if let Some(resolved) = resolve_place_path(shape, may, must, place_data) {
-            return Some(resolved);
+        match resolve_place_path(shape, may, must, place_data) {
+            Ok(resolved) => return Some(resolved),
+            Err(UnresolvedPlace::Ambiguous) => return None,
+            Err(UnresolvedPlace::Unknown) => {}
         }
     }
     if !place_data
@@ -10360,14 +10489,14 @@ pub(super) fn place_slot(
     {
         return Some((base, None));
     }
-    let mut target = dereference_target_slot(shape, may, must, base)?;
+    let mut target = dereference_target_slot(shape, may, must, base).ok()?;
     let after_first = place_data
         .projections
         .iter()
         .skip_while(|step| **step != Projection::Dereference)
         .skip(1);
     for _ in after_first.take_while(|step| **step == Projection::Dereference) {
-        target = dereference_target_slot(shape, may, must, target)?;
+        target = dereference_target_slot(shape, may, must, target).ok()?;
     }
     let Some(steps) = structural_steps_after_dereference(place_data) else {
         return Some((target, Some(base)));
@@ -11509,6 +11638,60 @@ pub fn join_edges(edges: &[(BlockId, AbstractState)]) -> BTreeMap<BlockId, Abstr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_field_dereference_cannot_fall_back_to_the_outer_slot() {
+        use crate::analysis::{prepare_body_shape, RoleAllocator};
+
+        let program = crate::driver::compile_source(
+            "nested_dereference.lang",
+            "struct Record { flag: &bool; }
+             fn read(outer: &Record, record: Record, a: bool, b: bool) -> bool { *(*outer).flag }",
+        )
+        .unwrap();
+        let body = &program.bodies[0];
+        let prepared = prepare_body_shape(
+            body,
+            &program.types,
+            &program.definitions,
+            &mut RoleAllocator::new(),
+        )
+        .unwrap();
+        let shape = &prepared.shape;
+        let [outer, record, a, b] = prepared.parameter_slots[..] else {
+            panic!("expected four parameters")
+        };
+        let field = shape.field_children(record)[0];
+        let (place, _) = body
+            .iter_places()
+            .find(|(_, p)| {
+                matches!(
+                    p.projections.as_slice(),
+                    [
+                        Projection::Dereference,
+                        Projection::Field(_),
+                        Projection::Dereference
+                    ]
+                )
+            })
+            .unwrap();
+        let outer_loan = LoanRoleId::from_u32(0);
+        let field_loan = LoanRoleId::from_u32(1);
+        let must = MustSet::from([MustFact::full(a), MustFact::full(b)]);
+        let mut may = MaySet::from([
+            MayFact::held_by(outer_loan, outer),
+            MayFact::targets(outer_loan, record),
+            MayFact::held_by(field_loan, field),
+            MayFact::targets(field_loan, a),
+        ]);
+
+        assert_eq!(
+            place_slot(shape, body, &may, &must, place),
+            Some((a, Some(field)))
+        );
+        may.insert(MayFact::targets(field_loan, b));
+        assert_eq!(place_slot(shape, body, &may, &must, place), None);
+    }
 
     #[test]
     fn bad_dominates_preserved_may_abort() {
