@@ -122,7 +122,7 @@ fn retained_handles_publish_updates_between_workers() {
     );
 }
 
-#[path = "support/macos/scheduler_fixture.rs"]
+#[path = "support/native/scheduler_fixture.rs"]
 mod scheduler_fixture;
 
 #[test]

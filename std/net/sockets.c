@@ -1,5 +1,4 @@
-// Darwin Internet sockets. The address buffer holds one sockaddr_in or sockaddr_in6.
-#define _DARWIN_C_SOURCE
+// The SocketAddr buffer holds one native sockaddr_in or sockaddr_in6.
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -8,6 +7,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,16 +18,25 @@ typedef union {
     struct sockaddr_in6 v6;
 } address;
 
-_Static_assert(sizeof(address) == 28, "SocketAddr storage must fit both Darwin address families");
+_Static_assert(sizeof(address) == 28, "SocketAddr storage must fit both address families");
+
+static socklen_t address_length(const address *addr) {
+    switch (addr->sa.sa_family) {
+    case AF_INET:  return sizeof(addr->v4);
+    case AF_INET6: return sizeof(addr->v6);
+    default:       return 0;
+    }
+}
 
 static int unpack(address *out, const uint8_t *src, size_t size) {
     if (size != sizeof(*out)) return -EINVAL;
     memcpy(out, src, size);
-    switch (out->sa.sa_family) {
-    case AF_INET:  return out->sa.sa_len == sizeof(out->v4) ? 0 : -EINVAL;
-    case AF_INET6: return out->sa.sa_len == sizeof(out->v6) ? 0 : -EINVAL;
-    default:       return -EAFNOSUPPORT;
-    }
+    socklen_t length = address_length(out);
+    if (!length) return -EAFNOSUPPORT;
+#ifdef __APPLE__
+    if (out->sa.sa_len != length) return -EINVAL;
+#endif
+    return 0;
 }
 
 int32_t some_net_address(const uint8_t *host, size_t length, uint16_t port,
@@ -70,10 +79,15 @@ int32_t some_net_ip(const uint8_t *src, size_t size, uint8_t *out, size_t capaci
     if (rc < 0) return rc;
     // Allow a percent sign and a decimal uint32_t scope ID after an IPv6 literal.
     char text[INET6_ADDRSTRLEN + 11];
-    rc = getnameinfo(&addr.sa, addr.sa.sa_len, text, sizeof(text), NULL, 0,
-                     NI_NUMERICHOST | NI_NUMERICSCOPE);
-    if (rc) return rc == EAI_SYSTEM ? -errno : -EINVAL;
+    const void *ip = addr.sa.sa_family == AF_INET ? (const void *)&addr.v4.sin_addr
+                                                 : (const void *)&addr.v6.sin6_addr;
+    if (!inet_ntop(addr.sa.sa_family, ip, text, sizeof(text))) return -errno;
     size_t length = strlen(text);
+    if (addr.sa.sa_family == AF_INET6 && addr.v6.sin6_scope_id) {
+        int n = snprintf(text + length, sizeof(text) - length, "%%%u", addr.v6.sin6_scope_id);
+        if (n < 0 || (size_t)n >= sizeof(text) - length) return -EINVAL;
+        length += (size_t)n;
+    }
     if (length > capacity) return -ENOSPC;
     memcpy(out, text, length);
     return (int32_t)length;
@@ -114,7 +128,7 @@ int32_t some_net_bind(const uint8_t *src, size_t size, bool datagram) {
         if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) < 0)
             return close_error(fd, errno);
     }
-    if (bind(fd, &addr.sa, addr.sa.sa_len) < 0 || (!datagram && listen(fd, SOMAXCONN) < 0))
+    if (bind(fd, &addr.sa, address_length(&addr)) < 0 || (!datagram && listen(fd, SOMAXCONN) < 0))
         return close_error(fd, errno);
     return fd;
 }
@@ -137,7 +151,7 @@ int32_t some_net_connect(int32_t fd, const uint8_t *src, size_t size) {
     address addr;
     int rc = unpack(&addr, src, size);
     if (rc < 0) return rc;
-    if (connect(fd, &addr.sa, addr.sa.sa_len) == 0) return blocking_stream(fd);
+    if (connect(fd, &addr.sa, address_length(&addr)) == 0) return blocking_stream(fd);
     return errno == EINPROGRESS || errno == EINTR ? 1 : -errno;
 }
 
@@ -169,7 +183,7 @@ int64_t some_net_send_to(int32_t fd, const uint8_t *src, size_t size,
     if (rc < 0) return rc;
     ssize_t n;
     do {
-        n = sendto(fd, src, size, MSG_NOSIGNAL, &addr.sa, addr.sa.sa_len);
+        n = sendto(fd, src, size, MSG_NOSIGNAL, &addr.sa, address_length(&addr));
     } while (n < 0 && errno == EINTR);
     return n < 0 ? -errno : n;
 }

@@ -1,13 +1,13 @@
-# Darwin networking
+# Networking
 
-The standard library provides TCP streams and UDP datagrams on macOS through `/net`. Both protocols support IPv4 and IPv6. A native build compiles the socket shim with CMake when the program imports `/net`.
+The standard library provides TCP streams and UDP datagrams through `/net` on macOS and x86-64 Linux. Both protocols support IPv4 and IPv6. A native build compiles the socket shim with CMake when the program imports `/net`.
 
 ```text
 import /net as net;
 import /io as io;
 ```
 
-Socket operations return `Result` with `io::IoError`. An OS error contains a positive Darwin `errno`.
+Socket operations return `Result` with `io::IoError`. An OS error contains the platform's positive `errno` value.
 
 ## Addresses
 

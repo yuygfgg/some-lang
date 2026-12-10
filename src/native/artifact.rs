@@ -15,7 +15,7 @@ use llvm_sys::target_machine::*;
 use llvm_sys::transforms::pass_builder::*;
 use llvm_sys::LLVMLinkage;
 
-use super::{debug::DebugInfo, emit, target::runtime_file, BuildOptions, DarwinTarget};
+use super::{debug::DebugInfo, emit, target::runtime_file, BuildOptions, NativeTarget};
 use crate::driver::CheckedProgram;
 
 struct Module {
@@ -48,7 +48,7 @@ unsafe fn message(raw: *mut std::ffi::c_char) -> String {
 impl Module {
     unsafe fn link_runtime(
         &self,
-        target: DarwinTarget,
+        target: NativeTarget,
         adapters: Option<&[u8]>,
     ) -> Result<(), String> {
         let runtime: &[(&CStr, &[u8])] = &[
@@ -108,16 +108,19 @@ impl Module {
     }
 
     unsafe fn new(
-        target: DarwinTarget,
+        target: NativeTarget,
         optimized: bool,
         adapters: Option<&[u8]>,
     ) -> Result<Self, String> {
         static INITIALIZED: OnceLock<()> = OnceLock::new();
         INITIALIZED.get_or_init(|| {
-            LLVMInitializeAArch64TargetInfo();
-            LLVMInitializeAArch64Target();
-            LLVMInitializeAArch64TargetMC();
-            LLVMInitializeAArch64AsmPrinter();
+            #[cfg(target_os = "macos")]
+            {
+                LLVMInitializeAArch64TargetInfo();
+                LLVMInitializeAArch64Target();
+                LLVMInitializeAArch64TargetMC();
+                LLVMInitializeAArch64AsmPrinter();
+            }
             LLVMInitializeX86TargetInfo();
             LLVMInitializeX86Target();
             LLVMInitializeX86TargetMC();
@@ -173,16 +176,24 @@ impl Module {
         Ok(())
     }
 
-    /// Demand a frame rule at each call, including calls in generated ABI thunks.
-    unsafe fn require_unwind_tables(&self) {
+    unsafe fn prepare_backtrace(&self, target: NativeTarget) {
         let key = c"uwtable";
         let kind = LLVMGetEnumAttributeKindForName(key.as_ptr(), key.to_bytes().len());
         let sync = LLVMCreateEnumAttribute(self.context, kind, 1);
         let index = llvm_sys::LLVMAttributeFunctionIndex;
         let mut f = LLVMGetFirstFunction(self.module);
         while !f.is_null() {
-            if LLVMIsDeclaration(f) == 0 && LLVMGetEnumAttributeAtIndex(f, index, kind).is_null() {
-                LLVMAddAttributeAtIndex(f, index, sync);
+            if LLVMIsDeclaration(f) == 0 {
+                // Demand a frame rule at each call, including calls in generated ABI thunks.
+                if LLVMGetEnumAttributeAtIndex(f, index, kind).is_null() {
+                    LLVMAddAttributeAtIndex(f, index, sync);
+                }
+                // ELF relocatable sections each start at zero. Keep source frames
+                // in the single .text address space consumed by the trace builder,
+                // even when LLVM would place a cold function in .text.unlikely.
+                if target == NativeTarget::LinuxX86_64 && !LLVMGetSubprogram(f).is_null() {
+                    LLVMSetSection(f, c".text".as_ptr());
+                }
             }
             f = LLVMGetNextFunction(f);
         }
@@ -191,7 +202,7 @@ impl Module {
 
 pub(super) fn write(
     checked: &CheckedProgram,
-    target: DarwinTarget,
+    target: NativeTarget,
     options: BuildOptions,
     output: &Path,
     adapters: Option<&[u8]>,
@@ -220,7 +231,7 @@ pub(super) fn write(
             m.verify()?;
             super::stack_abi::prepare(m.module, target)?;
         }
-        m.require_unwind_tables();
+        m.prepare_backtrace(target);
         m.verify()?;
         if task_stacks {
             return super::stack_codegen::write(m.module, target, options, output).map(Some);

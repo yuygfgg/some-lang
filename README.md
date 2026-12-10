@@ -1,9 +1,9 @@
 # some-lang
 
-An experimental compiler with whole-program ownership and borrow checking, a MIR interpreter, and an LLVM native backend for macOS (`arm64` / `x86_64`).
+An experimental compiler with whole-program ownership and borrow checking, a MIR interpreter, and an LLVM native backend for macOS (`arm64` / `x86_64`) and x86-64 Linux (glibc).
 
 ```sh
-cargo build --release                        # native + interpreter (macOS, LLVM 23.1)
+cargo build --release                        # native + interpreter (Linux: LLVM 22.1, macOS: LLVM 23.1)
 cargo build --release --no-default-features  # interpreter only
 target/release/some-lang build --manifest-path examples/some.toml
 examples/build/row_pipeline
@@ -20,4 +20,4 @@ examples/build/tcp-notes
 # note 1: hello over TCP
 ```
 
-See the [Darwin networking guide](std/net/README.md) and the [SQLite package](packages/sqlite/README.md).
+See the [networking guide](std/net/README.md) and the [SQLite package](packages/sqlite/README.md).

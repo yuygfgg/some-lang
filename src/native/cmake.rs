@@ -207,13 +207,15 @@ pub(super) fn link(
         .arg(&root)
         .arg("-B")
         .arg(&build)
-        .arg(definition("CMAKE_BUILD_TYPE", profile))
-        .arg(definition("CMAKE_OSX_ARCHITECTURES", objects.target.arch()));
-    for (key, env) in [
-        ("CMAKE_OSX_SYSROOT", "SDKROOT"),
-        ("CMAKE_OSX_DEPLOYMENT_TARGET", "MACOSX_DEPLOYMENT_TARGET"),
-    ] {
-        configure.arg(definition(key, std::env::var_os(env).unwrap_or_default()));
+        .arg(definition("CMAKE_BUILD_TYPE", profile));
+    if objects.target.is_darwin() {
+        configure.arg(definition("CMAKE_OSX_ARCHITECTURES", objects.target.arch()));
+        for (key, env) in [
+            ("CMAKE_OSX_SYSROOT", "SDKROOT"),
+            ("CMAKE_OSX_DEPLOYMENT_TARGET", "MACOSX_DEPLOYMENT_TARGET"),
+        ] {
+            configure.arg(definition(key, std::env::var_os(env).unwrap_or_default()));
+        }
     }
     if let Some(clang) = std::env::var_os("SOME_LANG_CLANG") {
         configure.arg(definition("CMAKE_C_COMPILER", clang));

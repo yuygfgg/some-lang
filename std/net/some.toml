@@ -10,4 +10,4 @@ kind = "stdlib"
 [[native.cmake]]
 path = "CMakeLists.txt"
 target = "some_net"
-when = { os = ["darwin"] }
+when = { os = ["darwin", "linux"] }

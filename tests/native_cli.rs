@@ -204,14 +204,11 @@ fn failed_check_or_link_preserves_the_executable() {
     assert_eq!(success(Command::new(&exe).output().unwrap()), b"5");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn debug_rebuild_updates_the_dsym_and_preserves_imported_source_lines() {
+fn debug_rebuild_preserves_imported_source_lines() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let dump = std::env::var_os("LLVM_SYS_231_PREFIX")
-        .map(|prefix| Path::new(&prefix).join("bin/llvm-dwarfdump"))
-        .unwrap_or_else(|| "llvm-dwarfdump".into());
+    let dump = Path::new(env!("SOME_LANG_LLC")).with_file_name("llvm-dwarfdump");
     fs::write(
         dir.join("main.lang"),
         "import ./lib as lib;\nfn main() -> void { lib::show(); }",
@@ -228,7 +225,11 @@ fn debug_rebuild_updates_the_dsym_and_preserves_imported_source_lines() {
             success(Command::new(dir.join("sample")).output().unwrap()),
             value.to_string().as_bytes()
         );
-        let dwarf = "sample.dSYM/Contents/Resources/DWARF/sample";
+        let dwarf = if cfg!(target_os = "macos") {
+            "sample.dSYM/Contents/Resources/DWARF/sample"
+        } else {
+            "sample"
+        };
         let inspect = |flag: &str, file: &str| {
             String::from_utf8(success(
                 Command::new(&dump)
@@ -240,11 +241,13 @@ fn debug_rebuild_updates_the_dsym_and_preserves_imported_source_lines() {
             .unwrap()
         };
         inspect("--verify", dwarf);
-        let uuid = |s: String| s.split_whitespace().nth(1).unwrap().to_owned();
-        assert_eq!(
-            uuid(inspect("--uuid", "sample")),
-            uuid(inspect("--uuid", dwarf))
-        );
+        if cfg!(target_os = "macos") {
+            let uuid = |s: String| s.split_whitespace().nth(1).unwrap().to_owned();
+            assert_eq!(
+                uuid(inspect("--uuid", "sample")),
+                uuid(inspect("--uuid", dwarf))
+            );
+        }
         let lines = inspect("--debug-line", dwarf);
         for name in ["lib.lang", "main.lang"] {
             assert!(lines.contains(name), "{lines}");

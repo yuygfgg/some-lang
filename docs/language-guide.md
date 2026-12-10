@@ -31,7 +31,14 @@ This guide walks through the language from your first compiled program to genera
 
 ### Building the Compiler
 
-The default build includes the native LLVM backend (macOS arm64 and x86-64) and requires LLVM 23.1, its development libraries, Clang 23, and the macOS SDK. Put `llvm-config` and `clang` on `PATH`, or set `LLVM_SYS_231_PREFIX` to your LLVM installation directory:
+The default build includes the native LLVM backend. Install the development headers, libraries, and command-line tools for the host toolchain.
+
+| Host | Native toolchain | Optional LLVM installation prefix |
+| --- | --- | --- |
+| x86-64 Linux (glibc) | LLVM 22.1, Clang 22, glibc development headers and system linker | `LLVM_SYS_221_PREFIX` |
+| macOS arm64 or x86-64 | LLVM 23.1, Clang 23 and the macOS SDK | `LLVM_SYS_231_PREFIX` |
+
+Put `llvm-config` and the matching Clang on `PATH`, or set the prefix for your host. Native packages such as `/net` and SQLite also require CMake 3.20 or later and a C/C++ toolchain.
 
 ```sh
 cargo build --release
@@ -94,9 +101,13 @@ In `--test-output` mode, `test_emit(bytes)` and `test_emit_i64(n)` (and `print`/
 
 See [native targets and build requirements](implementation-decisions.md#native-targets) for toolchain internals.
 
-`build` defaults to the host architecture (`aarch64-apple-darwin` on Apple silicon, `x86_64-apple-darwin` on Intel Macs). Select another target for a single build with `--target`, or set `SOME_LANG_TARGET` as a default (`--target` takes precedence):
+`build` defaults to the host architecture (`x86_64-unknown-linux-gnu` on x86-64 Linux, `aarch64-apple-darwin` on Apple silicon, `x86_64-apple-darwin` on Intel Macs). Select a target supplied by the host toolchain for a single build with `--target`, or set `SOME_LANG_TARGET` as a default (`--target` takes precedence):
 
 ```sh
+# On x86-64 Linux
+some-lang build hello.lang --target x86_64-unknown-linux-gnu -O2 -o hello-linux
+
+# On macOS
 some-lang build hello.lang --target x86_64-apple-darwin -O2 -o hello-intel
 ```
 
@@ -105,7 +116,7 @@ You can run `./hello-intel` on an Intel Mac or on Apple silicon with Rosetta ins
 Useful `build` flags:
 - `-o <path>` — Output executable path. A direct file build uses the source path without its extension. A project build uses `build/<entry-name>` under the package root.
 - `-O0` / `-O2` — Optimization level (default: `-O0`).
-- `-g` — Emit debug information for a debugger. Native builds use `dsymutil` to write a matching `.dSYM` bundle next to the executable. Every native executable includes source locations for abort reports.
+- `-g` — Emit debug information for a debugger. Linux embeds DWARF in the ELF executable. macOS uses `dsymutil` to write a matching `.dSYM` bundle next to the executable. Every native executable includes source locations for abort reports.
 - `--emit-llvm` — Write the verified LLVM IR module (including reachable runtime bitcode) to a `.ll` file. Note that this precedes machine-frame measurement and stack-gate assembly; use a normal build to run task programs.
 - `--c-shim`, `-I`, `-L`, `-l` — C FFI compilation and linking options (see [Section 16](#16-c-ffi-unsafe-calls-and-shadow-functions)).
 
@@ -1484,7 +1495,7 @@ fn report(path: &[u8], n: i64) -> Result<void, io::IoError> {
 
 `copy`, `read_to_end`, and `read_file` return `IoError::EmptyBuffer` if `buf` is empty. Failed writes may leave partial output. Task cancellation is cooperative and does not interrupt an in-flight transfer.
 
-> **Platform note (macOS)**: Pipe and socket waits use Darwin dispatch sources; writes to readerless pipes return `IoError::Os(EPIPE)` without raising `SIGPIPE` (`F_SETNOSIGPIPE` on pipes, per-call suppression on sockets). Nonblocking descriptors return `EAGAIN` when they would block.
+Pipe and socket waits suspend the calling task. Linux monitors readiness with `epoll` and macOS uses dispatch sources. Writes to a readerless pipe return `IoError::Os(EPIPE)` and preserve the host’s `SIGPIPE` policy. Nonblocking descriptors return `EAGAIN` when they would block.
 
 ---
 
@@ -1690,7 +1701,7 @@ path = "CMakeLists.txt"
 target = "sqlite_binding"
 ```
 
-A project can also declare native targets. A build selects the project's targets and the targets of libraries reached by imports. An optional `when = { os = ["macos"], arch = ["arm64", "x86_64"] }` filters a table by the output platform. Each specified dimension must match. Use multiple tables to select multiple targets.
+A project can also declare native targets. A build selects the project's targets and the targets of libraries reached by imports. An optional `when = { os = ["linux", "macos"], arch = ["x86_64"] }` filters a table by the output platform. Each specified dimension must match. Use multiple tables to select multiple targets.
 
 Install CMake 3.20 or later and a C/C++ toolchain for builds that select a native target. Each build file defines a linkable target. Use ordinary CMake commands to select platform sources, locate dependencies, or link C++ libraries. Use the driver's helper to compile C sources that implement some-lang FFI declarations. For example, a package that uses a system SQLite installation can define its target as follows.
 
@@ -1700,14 +1711,14 @@ some_add_c_shim(sqlite_binding shim.c)
 target_link_libraries(sqlite_binding PRIVATE SQLite::SQLite3)
 ```
 
-The helper compiles the shim with the generated C prototypes and exposes `some_event.h`. LLVM emits the program objects and task-stack objects. CMake links these objects with the package targets and their transitive dependencies. The driver passes the target architecture and honors `SDKROOT` and `MACOSX_DEPLOYMENT_TARGET`. Package build products live in `.some-build/` beside the output executable. Keep this directory with executables that load shared libraries from the package build tree. Static packages only need the final executable. The `check`, `run`, `dump`, and `build --emit-llvm` commands do not configure or execute package CMake projects.
+The helper compiles the shim with the generated C prototypes and exposes `some_event.h`. LLVM emits the program objects and task-stack objects. CMake links these objects with the package targets and their transitive dependencies. On macOS the driver passes the target architecture and honors `SDKROOT` and `MACOSX_DEPLOYMENT_TARGET`. Package build products live in `.some-build/` beside the output executable. Keep this directory with executables that load shared libraries from the package build tree. Static packages only need the final executable. The `check`, `run`, `dump`, and `build --emit-llvm` commands do not configure or execute package CMake projects.
 
 ### Environment Variables
 
 | Variable | Purpose |
 | --- | --- |
-| `LLVM_SYS_231_PREFIX` | LLVM 23.1 installation prefix when building the compiler (if `llvm-config` is not on `PATH`) |
-| `SOME_LANG_TARGET` | Default target triple for `build` (`aarch64-apple-darwin` or `x86_64-apple-darwin`); overridden by `--target` |
+| `LLVM_SYS_221_PREFIX` / `LLVM_SYS_231_PREFIX` | LLVM installation prefix for Linux (22.1) or macOS (23.1) |
+| `SOME_LANG_TARGET` | Default target triple for `build` (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`), overridden by `--target` |
 | `SOME_LANG_CLANG` | Clang driver for a direct native link, or the C compiler for a package CMake build |
 | `SOME_LANG_BITCODE_CLANG` | Override the Clang driver used for FFI/bitcode compilation if it moved since compiler build |
 | `SOME_WORKERS` | Native task scheduler worker thread count (`1`–`256`, default `2`) |
@@ -1804,7 +1815,7 @@ Each dump starts with a stable header identifying the mode, source, and format. 
 
 Features not yet implemented in some-lang:
 
-- **Native target support**: Native LLVM compilation currently targets macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`). Use `--no-default-features` on other platforms for the frontend, analyzer, and MIR interpreter.
+- **Native target support**: Native LLVM compilation targets x86-64 GNU/Linux and macOS on arm64 or x86-64. Use `--no-default-features` on other platforms for the frontend, analyzer, and MIR interpreter.
 - **Standard library collections & strings**: Available collections are `Array<T>`, `[T; N]`, `Matrix<T>`, and `RowView<T>` (plus `/iter` adapters `map`, `take`, `fold`). There are no standard hash maps, sets, or `String` manipulation APIs yet — use `&[u8]` byte slices for text.
 - **Language ergonomics**: No automatic interface derivation, operator overloading, macros, default arguments, variadic functions, or struct-like enum variants (enum payloads use tuple-style syntax).
 - **Control flow & low-level features**: No `async`/`await` syntax (concurrency uses `spawn`/`join` and `/wait`), no source-level raw pointers outside `extern "C"` opaque handles, and no exceptions or stack unwinding.

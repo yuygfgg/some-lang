@@ -1,4 +1,8 @@
+#if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#elif defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include "stack_runtime.h"
 
 #include <pthread.h>
@@ -121,8 +125,8 @@ static void put_initial(sl_stacklet *slot) {
 }
 
 /* The gate performs this lookup before its first store to a task stack.
-   Darwin's TLV resolver can allocate on first use, so the gate uses only
-   the thread identifier register. Slots stay at fixed addresses and are
+   A thread-local resolver can allocate on first use, so the gate reads the
+   platform thread pointer directly. Slots stay at fixed addresses and are
    reused after thread exit. Only the registered thread reads its worker. */
 typedef struct thread_slot {
     _Atomic(uintptr_t) thread;
@@ -142,7 +146,11 @@ struct sl_stack_registration {
 };
 
 static uintptr_t thread_token(void) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(__linux__)
+    uintptr_t token;
+    __asm__("movq %%fs:0, %0" : "=r"(token));
+    return token;
+#elif defined(__x86_64__)
     return (uintptr_t)pthread_self();
 #else
     uintptr_t token;
@@ -189,8 +197,10 @@ void sl_stack_worker_leave(sl_worker_stack *worker) {
     struct sl_stack_registration *reg = worker->registration;
     if (worker->running) fail("worker left with a running task");
     atomic_store_explicit(&reg->slot->thread, 0, memory_order_release);
+#if defined(__APPLE__)
     /* Darwin checks the size even when asked to disable the stack. */
     if (reg->previous.ss_flags & SS_DISABLE) reg->previous.ss_size = MINSIGSTKSZ;
+#endif
     if (sigaltstack(&reg->previous, NULL)) fail("cannot restore worker signal stack");
     free(reg->signal_memory);
     free(reg);

@@ -196,11 +196,11 @@ fn closed_stdout_pipe_returns_epipe_for_write_and_write_all() {
     }
 }
 
-#[cfg(all(feature = "native", target_os = "macos"))]
-fn darwin_fixture(inputs: &[&str]) {
+#[cfg(feature = "native")]
+fn io_fixture(inputs: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("fixture");
-    let target = some_lang::native::DarwinTarget::from_env().unwrap();
+    let target = some_lang::native::NativeTarget::from_env().unwrap();
     let clang = std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into());
     let result = std::process::Command::new(clang)
         .args(["-target", target.triple()])
@@ -221,18 +221,26 @@ fn darwin_fixture(inputs: &[&str]) {
     assert!(output.status.success(), "{output:?}");
 }
 
-#[cfg(all(feature = "native", target_os = "macos"))]
+#[cfg(feature = "native")]
 #[test]
-fn darwin_write_preserves_host_sigpipe_policy() {
-    darwin_fixture(&["tests/support/macos/native_sigpipe.c"]);
+fn write_preserves_host_sigpipe_policy() {
+    io_fixture(&["tests/support/native/native_sigpipe.c"]);
 }
 
-#[cfg(all(feature = "native", target_os = "macos"))]
+#[cfg(feature = "native")]
 #[test]
-fn concurrent_darwin_io_preserves_descriptor_state_and_short_counts() {
-    darwin_fixture(&[
-        "tests/support/macos/native_async_io.c",
-        "src/native/io_darwin.c",
+fn concurrent_io_preserves_descriptor_state_and_short_counts() {
+    let target = some_lang::native::NativeTarget::from_env().unwrap();
+    let backend = if target.is_darwin() {
+        "src/native/io_darwin.c"
+    } else {
+        "src/native/io_linux.c"
+    };
+    io_fixture(&[
+        "tests/support/native/native_async_io.c",
+        "src/native/io_async.c",
+        backend,
+        "-lutil",
     ]);
 }
 

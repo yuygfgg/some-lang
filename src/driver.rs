@@ -1281,7 +1281,7 @@ impl<'a> SomeLangDriver<'a> {
         };
         use cli::Command;
         if matches!(invocation.command, Command::Build) && invocation.build.target.is_none() {
-            invocation.build.target = match crate::native::DarwinTarget::from_env() {
+            invocation.build.target = match crate::native::NativeTarget::from_env() {
                 Ok(target) => Some(target),
                 Err(message) => return CliOutcome::usage_error(message),
             };

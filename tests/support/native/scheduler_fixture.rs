@@ -2,10 +2,12 @@ use std::path::Path;
 use std::process::Command;
 
 pub fn compile(binary: &Path, optimize: bool) {
-    let target = some_lang::native::DarwinTarget::from_env().unwrap();
+    let target = some_lang::native::NativeTarget::from_env().unwrap();
     let arch = target.arch();
+    let os = target.os();
     let clang = std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into());
-    let output = Command::new(clang)
+    let mut command = Command::new(clang);
+    command
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["-target", target.triple()])
         .arg(if optimize { "-O2" } else { "-O0" })
@@ -13,16 +15,15 @@ pub fn compile(binary: &Path, optimize: bool) {
             "-std=c11",
             "-pthread",
             "-Isrc/native",
-            "tests/support/macos/native_scheduler.c",
-            &format!("tests/support/macos_{arch}/scheduler_task.S"),
-            "src/native/stacklet.c",
-            "src/native/abort.c",
-            &format!("src/native/stack_darwin_{arch}.S"),
-            "-o",
+            "tests/support/native/native_scheduler.c",
         ])
-        .arg(binary)
-        .output()
-        .unwrap();
+        .arg(format!("tests/support/{os}_{arch}/scheduler_task.S"))
+        .args(["src/native/stacklet.c", "src/native/abort.c"])
+        .arg(format!("src/native/{}", target.stack_source()));
+    if !target.is_darwin() {
+        command.arg("-ldl");
+    }
+    let output = command.arg("-o").arg(binary).output().unwrap();
     assert!(
         output.status.success(),
         "{}",

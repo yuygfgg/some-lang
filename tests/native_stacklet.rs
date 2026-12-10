@@ -1,4 +1,7 @@
-#![cfg(all(target_os = "macos", feature = "native"))]
+#![cfg(all(
+    feature = "native",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 #[path = "support/native.rs"]
 #[allow(dead_code)]
@@ -17,7 +20,7 @@ fn compile(command: &mut Command) {
 
 #[test]
 fn live_segments_registers_and_worker_stack_survive_suspend() {
-    let target = some_lang::native::DarwinTarget::from_env().unwrap();
+    let target = some_lang::native::NativeTarget::from_env().unwrap();
     let arch = target.arch();
     for level in ["-O0", "-O2"] {
         let tmp = tempfile::tempdir().unwrap();
@@ -32,9 +35,10 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
                     "-std=c11",
                     "-fstack-usage",
                     "-fno-stack-protector",
+                    "-pthread",
                     "-Isrc/native",
                     "-c",
-                    "tests/support/macos/native_stacklet.c",
+                    "tests/support/native/native_stacklet.c",
                     "-o",
                 ])
                 .arg(&object),
@@ -50,23 +54,31 @@ fn live_segments_registers_and_worker_stack_survive_suspend() {
                 })
                 .unwrap()
         };
+        let support = if target.is_darwin() {
+            format!("tests/support/macos_{arch}/native_stacklet.S")
+        } else {
+            format!("tests/support/linux_{arch}/native_stacklet.S")
+        };
+        let stack = format!("src/native/{}", target.stack_source());
+        let mut link = Command::new(clang);
+        link.args(["-target", target.triple()])
+            .arg(level)
+            .arg(format!("-DWALK_BYTES={}", size("walk_impl")))
+            .arg(format!("-DLARGE_BYTES={}", size("large_impl")))
+            .arg(format!("-DBAD_PARK_BYTES={}", size("bad_park_impl")))
+            .arg(format!("-DMIXED_BYTES={}", size("mixed_impl")))
+            .arg(format!("-DINDIRECT_BYTES={}", size("indirect_impl")));
+        if !target.is_darwin() {
+            link.arg("-rdynamic");
+        }
         compile(
-            Command::new(clang)
-                .args(["-target", target.triple()])
-                .arg(level)
-                .arg(format!("-DWALK_BYTES={}", size("walk_impl")))
-                .arg(format!("-DLARGE_BYTES={}", size("large_impl")))
-                .arg(format!("-DBAD_PARK_BYTES={}", size("bad_park_impl")))
-                .arg(format!("-DMIXED_BYTES={}", size("mixed_impl")))
-                .arg(format!("-DINDIRECT_BYTES={}", size("indirect_impl")))
-                .args([
-                    "-Isrc/native",
-                    &format!("tests/support/macos_{arch}/native_stacklet.S"),
-                    "src/native/stacklet.c",
-                    "src/native/abort.c",
-                    &format!("src/native/stack_darwin_{arch}.S"),
-                ])
+            link.args(["-pthread", "-Isrc/native", "src/native/abort.c"])
+                .arg(&stack)
+                .arg("src/native/stacklet.c")
+                .arg(&support)
                 .arg(&object)
+                .arg("-lm")
+                .args((!target.is_darwin()).then_some("-ldl"))
                 .arg("-o")
                 .arg(&binary),
         );

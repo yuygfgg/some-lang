@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::ids::FileId;
-use crate::native::DarwinTarget;
+use crate::native::NativeTarget;
 
 pub(crate) const MANIFEST: &str = "some.toml";
 
@@ -122,16 +122,16 @@ struct When {
 }
 
 impl CmakeTarget {
-    fn matches(&self, target: DarwinTarget) -> bool {
-        self.when
-            .os
-            .as_ref()
-            .is_none_or(|os| os.iter().any(|o| matches!(o.as_str(), "macos" | "darwin")))
-            && self.when.arch.as_ref().is_none_or(|arch| {
-                arch.iter().any(|a| {
-                    a == target.arch() || (a == "aarch64" && target == DarwinTarget::Arm64)
-                })
+    fn matches(&self, target: NativeTarget) -> bool {
+        self.when.os.as_ref().is_none_or(|os| {
+            os.iter().any(|o| match o.as_str() {
+                "darwin" => target.is_darwin(),
+                name => name == target.os(),
             })
+        }) && self.when.arch.as_ref().is_none_or(|arch| {
+            arch.iter()
+                .any(|a| a == target.arch() || (a == "aarch64" && target.arch() == "arm64"))
+        })
     }
 }
 
@@ -397,7 +397,7 @@ pub(crate) struct PackageInputs {
 }
 
 impl PackageInputs {
-    pub fn targets(&self, target: DarwinTarget) -> Vec<&CmakeTarget> {
+    pub fn targets(&self, target: NativeTarget) -> Vec<&CmakeTarget> {
         self.native.iter().filter(|t| t.matches(target)).collect()
     }
 

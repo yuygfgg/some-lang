@@ -145,7 +145,6 @@ fn callbacks_round_trip_opaque_handles_and_null() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_wide_foreign_call_rebuilds_stack_arguments_after_a_join() {
     expect_binding(

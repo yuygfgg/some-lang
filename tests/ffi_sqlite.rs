@@ -28,7 +28,11 @@ fn links_network(executable: &Path) -> bool {
             .output()
             .unwrap(),
     );
-    String::from_utf8(symbols).unwrap().contains("_some_net_")
+    String::from_utf8(symbols).unwrap().lines().any(|line| {
+        line.split_whitespace()
+            .last()
+            .is_some_and(|name| name.trim_start_matches('_').starts_with("some_net_"))
+    })
 }
 
 #[test]

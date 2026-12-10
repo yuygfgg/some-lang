@@ -1,6 +1,7 @@
-#ifndef SOME_LANG_IO_DARWIN_H
-#define SOME_LANG_IO_DARWIN_H
+#ifndef SOME_LANG_IO_H
+#define SOME_LANG_IO_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -13,7 +14,16 @@ typedef struct sl_io_request {
     void *bytes;
     size_t size;
     int64_t result;
+#ifdef __linux__
+    struct sl_io_request *next; /* Linux file worker queue. */
+#endif
 } sl_io_request;
+
+enum sl_io_dispatch { SL_IO_DONE, SL_IO_WATCH, SL_IO_FILE, SL_IO_PEER };
+enum sl_io_dispatch sl_io_begin(sl_io_request *request, bool *socket);
+int64_t sl_io_try_stream(sl_io_request *request, bool socket, bool *retry);
+void sl_io_complete(sl_io_request *request, int64_t result);
+void sl_io_file_operation(void *context);
 
 void sl_io_submit(sl_io_request *request);
 

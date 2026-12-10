@@ -55,7 +55,7 @@ target = "bridge"
 [[native.cmake]]
 path = "unselected/CMakeLists.txt"
 target = "unused"
-when = { os = ["linux"] }
+when = { os = ["linux"], arch = ["aarch64"] }
 "#;
 
 #[test]
@@ -254,29 +254,32 @@ fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     assert!(!collision.status.success());
     assert!(String::from_utf8_lossy(&collision.stderr).contains("overwrite C shim"));
 
-    let (other, arch) = if cfg!(target_arch = "aarch64") {
+    let (triple, arch) = if cfg!(target_os = "linux") {
+        ("x86_64-unknown-linux-gnu", "x86_64")
+    } else if cfg!(target_arch = "aarch64") {
         ("x86_64-apple-darwin", "x86_64")
     } else {
         ("aarch64-apple-darwin", "arm64")
     };
-    let condition = format!("\n[[native.cmake]]\npath = \"cross/CMakeLists.txt\"\ntarget = \"arch_check\"\nwhen = {{ arch = [\"{arch}\"] }}\n");
+    let os = std::env::consts::OS;
+    let condition = format!("\n[[native.cmake]]\npath = \"cross/CMakeLists.txt\"\ntarget = \"arch_check\"\nwhen = {{ os = [\"{os}\"], arch = [\"{arch}\"] }}\n");
     write(&lib, "some.toml", &format!("{LIBRARY}{condition}"));
-    let missing = cli(&dir, &["build", "--target", other, "-o", "cross-app"]);
+    let missing = cli(&dir, &["build", "--target", triple, "-o", "cross-app"]);
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cross/CMakeLists.txt"));
     write(
         &lib,
         "cross/CMakeLists.txt",
         "add_library(arch_check INTERFACE)",
     );
-    success(cli(&dir, &["build", "--target", other, "-o", "cross-app"]));
-    let architectures = success(
-        Command::new("lipo")
-            .arg("-archs")
-            .arg(dir.join("cross-app"))
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(String::from_utf8(architectures).unwrap().trim(), arch);
+    success(cli(&dir, &["build", "--target", triple, "-o", "cross-app"]));
+    use object::Object;
+    let bytes = fs::read(dir.join("cross-app")).unwrap();
+    let executable = object::File::parse(bytes.as_slice()).unwrap();
+    let architecture = match arch {
+        "arm64" => object::Architecture::Aarch64,
+        _ => object::Architecture::X86_64,
+    };
+    assert_eq!(executable.architecture(), architecture);
     write(&lib, "bridge.c", "double sample_answer(void) { return 0; }");
     let mismatch = cli(&dir, &["build"]);
     assert!(!mismatch.status.success());

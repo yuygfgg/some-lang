@@ -17,7 +17,8 @@ mod stack_codegen;
 mod target;
 #[cfg(feature = "native")]
 mod trace;
-pub use target::DarwinTarget;
+pub use target::NativeTarget;
+pub type DarwinTarget = NativeTarget;
 
 #[cfg(feature = "native")]
 use std::fs;
@@ -29,7 +30,7 @@ use crate::driver::CheckedProgram;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions {
-    pub target: Option<DarwinTarget>,
+    pub target: Option<NativeTarget>,
     pub emit_llvm: bool,
     pub debug: bool,
     pub optimize: bool,
@@ -56,7 +57,13 @@ pub fn build_with_inputs(
     let target = options
         .target
         .map(Ok)
-        .unwrap_or_else(DarwinTarget::from_env)?;
+        .unwrap_or_else(NativeTarget::from_env)?;
+    if !target.supported_on_host() {
+        return Err(format!(
+            "cannot build the {} runtime on this host",
+            target.triple()
+        ));
+    }
     let targets = checked.program.package_inputs.targets(target);
     link_program(checked, output, options, inputs, target, &targets)
 }
@@ -67,7 +74,7 @@ fn link_program(
     _: &Path,
     _: BuildOptions,
     _: &LinkInputs,
-    _: DarwinTarget,
+    _: NativeTarget,
     _: &[&crate::package::CmakeTarget],
 ) -> Result<(), String> {
     Err("native compilation requires the native Cargo feature".into())
@@ -79,7 +86,7 @@ fn link_program(
     output: &Path,
     options: BuildOptions,
     inputs: &LinkInputs,
-    target: DarwinTarget,
+    target: NativeTarget,
     targets: &[&crate::package::CmakeTarget],
 ) -> Result<(), String> {
     let parent = output
@@ -155,7 +162,7 @@ enum Product {
 
 #[cfg(feature = "native")]
 struct NativeObjects {
-    target: DarwinTarget,
+    target: NativeTarget,
     debug: bool,
     files: Vec<PathBuf>,
     include: PathBuf,
@@ -169,6 +176,7 @@ impl NativeObjects {
         // DWARF object is gone after the build, so omit the linker debug map.
         ["-pthread", "-lm"]
             .into_iter()
+            .chain((self.target == NativeTarget::LinuxX86_64).then_some("-ldl"))
             .chain((!self.debug).then_some("-Wl,-S"))
     }
 
@@ -199,7 +207,7 @@ impl NativeObjects {
 fn prepare(
     dir: &Path,
     checked: &CheckedProgram,
-    target: DarwinTarget,
+    target: NativeTarget,
     options: BuildOptions,
     inputs: &LinkInputs,
 ) -> Result<Product, String> {
@@ -235,7 +243,7 @@ fn prepare(
 fn compile_shims(
     dir: &Path,
     adapters: Option<ffi::AdapterSource>,
-    target: DarwinTarget,
+    target: NativeTarget,
     options: BuildOptions,
     inputs: &LinkInputs,
 ) -> Result<(Option<Vec<u8>>, Vec<PathBuf>), String> {

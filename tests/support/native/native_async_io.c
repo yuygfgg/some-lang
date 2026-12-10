@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE
-#include "../../../src/native/io_darwin.h"
+#define _DEFAULT_SOURCE
+#include "../../../src/native/io.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,7 +13,11 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
 #include <util.h>
+#else
+#include <pty.h>
+#endif
 
 typedef struct {
     bool ready;
@@ -37,7 +42,8 @@ void some_event_release(void *context) {
 }
 
 static void submit(operation *op, enum sl_io_kind kind, int fd, void *bytes, size_t size) {
-    *op = (operation){ .request = { op, kind, fd, bytes, size, 0 } };
+    *op = (operation){ .request = { .done = op, .kind = kind, .fd = fd,
+                                    .bytes = bytes, .size = size } };
     sl_io_submit(&op->request);
 }
 
@@ -122,6 +128,12 @@ static void fifo_open(int mode, int peer_mode) {
     assert(unlink(path) == 0);
 }
 
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
 static void terminal_read(void) {
     int master, slave;
     assert(openpty(&master, &slave, NULL, NULL, NULL) == 0);
@@ -134,10 +146,10 @@ static void terminal_read(void) {
 
     operation reader;
     char byte;
-    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t start = monotonic_ns();
     submit(&reader, SL_IO_READ, slave, &byte, 1);
     assert(await_io(&reader) == 0);
-    assert(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start >= 500000000);
+    assert(monotonic_ns() - start >= 500000000);
 
     submit(&reader, SL_IO_READ, slave, &byte, 1);
     usleep(100000);
@@ -178,12 +190,20 @@ int main(void) {
     submit(&file, SL_IO_OPEN, 1, path, strlen(path));
     int fd = (int)await_io(&file);
     assert(fd >= 0);
+#ifdef __linux__
+    submit(&file, SL_IO_WRITABLE, fd, NULL, 0);
+    assert(await_io(&file) == 0);
+#endif
     submit(&file, SL_IO_WRITE, fd, (void *)"x", 1);
     assert(await_io(&file) == 1);
     submit(&file, SL_IO_CLOSE, fd, NULL, 0);
     assert(await_io(&file) == 0);
     submit(&file, SL_IO_OPEN, 0, path, strlen(path));
     fd = (int)await_io(&file);
+#ifdef __linux__
+    submit(&file, SL_IO_READABLE, fd, NULL, 0);
+    assert(await_io(&file) == 0);
+#endif
     char got = 0;
     submit(&file, SL_IO_READ, fd, &got, 1);
     assert(await_io(&file) == 1 && got == 'x');

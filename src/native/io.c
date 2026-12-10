@@ -1,4 +1,4 @@
-// macOS byte I/O for the standard library. Return a negative errno on failure.
+// POSIX byte I/O for the standard library. Return a negative errno on failure.
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
 #include <sys/socket.h>
@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -38,6 +40,7 @@ static int64_t write_bytes(int fd, const uint8_t *src, size_t size) {
     return n < 0 ? -errno : n;
 }
 
+#if defined(__APPLE__)
 // Darwin sends SIGPIPE to the process. F_SETNOSIGPIPE covers the open file
 // description, including duplicate descriptors. Serialize overlapping writes
 // to the same pipe while its option is temporarily enabled.
@@ -83,6 +86,31 @@ static int64_t write_pipe(int fd, const struct stat *st, const uint8_t *src, siz
     pthread_mutex_unlock(&writers_lock);
     return result;
 }
+
+#else
+// On Linux a pipe write sends SIGPIPE to the writing thread. Leave the
+// process disposition and any previously pending signal alone.
+static int64_t write_pipe(int fd, const struct stat *st, const uint8_t *src, size_t size) {
+    (void)st;
+    sigset_t pipe, old, pending;
+    sigemptyset(&pipe);
+    sigaddset(&pipe, SIGPIPE);
+    int error = pthread_sigmask(SIG_BLOCK, &pipe, &old);
+    if (error) return -error;
+    int64_t result;
+    if (sigpending(&pending) < 0) {
+        result = -errno;
+    } else {
+        result = write_bytes(fd, src, size);
+        if (result == -EPIPE && !sigismember(&pending, SIGPIPE)) {
+            struct timespec immediate = {0};
+            while (sigtimedwait(&pipe, NULL, &immediate) < 0 && errno == EINTR) {}
+        }
+    }
+    error = pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return error ? -error : result;
+}
+#endif
 
 int64_t some_fd_write(int32_t fd, const uint8_t *src, size_t size) {
     struct stat st;

@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include "scheduler.h"
 #include "some_event.h"
-#include "io_darwin.h"
+#include "io.h"
 
 void sl_std_event_wait(void *event) {
     sl_task_stack *task = sl_scheduler_wait_event(event);

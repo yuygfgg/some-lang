@@ -2,12 +2,17 @@
 #define SOME_LANG_STACK_RUNTIME_H
 
 /* Shared by C and preprocessed assembly. */
-#if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || !defined(__MACH__)
-#error "The stacklet ABI requires macOS Mach-O."
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && defined(__MACH__)
+#define SL_PLATFORM_DARWIN 1
+#elif defined(__linux__) && defined(__ELF__)
+#define SL_PLATFORM_LINUX 1
+#else
+#error "The stacklet ABI requires Mach-O or ELF."
 #endif
 
 #define SL_CONTEXT_SP 0
-#if defined(__arm64__) && !defined(__arm64e__)
+#if (defined(__arm64__) || defined(__aarch64__)) && defined(SL_PLATFORM_DARWIN) \
+    && !defined(__arm64e__)
 #define SL_CONTEXT_BYTES 168
 #elif defined(__x86_64__)
 #define SL_CONTEXT_RBX 8
@@ -21,7 +26,7 @@
 #define SL_CONTEXT_X87CW 68
 #define SL_CONTEXT_BYTES 72
 #else
-#error "The stacklet ABI requires macOS arm64 or x86-64."
+#error "The stacklet ABI supports macOS arm64, macOS x86-64 and Linux x86-64."
 #endif
 
 /* These offsets are checked against the C layouts in stacklet.c. */
@@ -40,7 +45,7 @@
 #define SL_MAX_WORKERS 256
 #define SL_INITIAL_CAPACITY 1024
 
-/* Includes the Darwin red zone and the gate's old/new frame records. */
+/* Includes the x86-64 red zone and the gate's old/new frame records. */
 #define SL_STACK_RESERVE 192
 
 #ifndef __ASSEMBLER__

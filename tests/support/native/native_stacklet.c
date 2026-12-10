@@ -1,5 +1,9 @@
-// macOS fixture for the stack switch and Darwin alternate signal stack.
+// Stack-switch ABI, alternate signal stack and unwind coverage.
+#if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#else
+#define _GNU_SOURCE
+#endif
 #include "stack_runtime.h"
 
 #include <assert.h>
@@ -113,10 +117,13 @@ static int native_recurse(fixture *f, int n) {
 
 #if defined(__x86_64__)
 static void check_rounding(int expected) {
-    fenv_t fp;
-    assert(fegetenv(&fp) == 0);
-    assert((fp.__control & FE_TOWARDZERO) == expected);
-    assert(((fp.__mxcsr >> 3) & FE_TOWARDZERO) == (unsigned)expected);
+    unsigned csr;
+    uint16_t cw;
+    __asm__ volatile("stmxcsr %0" : "=m"(csr));
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    unsigned control = ((unsigned)expected >> 10) & 3;
+    assert(((cw >> 10) & 3) == control);
+    assert(((csr >> 13) & 3) == control);
 }
 
 static void check_task_rounding(rt_cell *out, rt_cell *env, rt_cell **args) {
@@ -199,6 +206,22 @@ void bad_park_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
     sl_on_worker_stack(out, env, args, illegal_borrow);
 }
 
+static void worker_stack_bounds(uintptr_t *low, uintptr_t *high) {
+#if defined(__APPLE__)
+    *high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    *low = *high - pthread_get_stacksize_np(pthread_self());
+#else
+    pthread_attr_t attr;
+    assert(pthread_getattr_np(pthread_self(), &attr) == 0);
+    void *base;
+    size_t size;
+    assert(pthread_attr_getstack(&attr, &base, &size) == 0);
+    assert(pthread_attr_destroy(&attr) == 0);
+    *low = (uintptr_t)base;
+    *high = *low + size;
+#endif
+}
+
 int main(int argc, char **argv) {
     abort_on_resume = argc > 1 && strcmp(argv[1], "abort") == 0;
     struct sigaction action = { .sa_handler = handler, .sa_flags = SA_ONSTACK };
@@ -217,8 +240,7 @@ int main(int argc, char **argv) {
 
     for (unsigned i = 0; i < 2; ++i) {
         fixture *f = &tasks[i];
-        f->worker_high = (uintptr_t)pthread_get_stackaddr_np(receiver);
-        f->worker_low = f->worker_high - pthread_get_stacksize_np(receiver);
+        worker_stack_bounds(&f->worker_low, &f->worker_high);
         sl_func entry = argc > 1 && strcmp(argv[1], "bad-park") == 0 ? bad_park : walk;
 #if defined(__x86_64__)
         f->rounding = i == 0 ? FE_DOWNWARD : FE_UPWARD;

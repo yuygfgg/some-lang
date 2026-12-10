@@ -1,4 +1,4 @@
-#![cfg(all(feature = "native", target_os = "macos"))]
+#![cfg(feature = "native")]
 
 use std::fs;
 use std::path::Path;
@@ -6,6 +6,7 @@ use std::process::Command;
 
 const ARM: &str = "aarch64-apple-darwin";
 const INTEL: &str = "x86_64-apple-darwin";
+const LINUX: &str = "x86_64-unknown-linux-gnu";
 
 fn build(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_some-lang"));
@@ -57,16 +58,40 @@ fn target_selection_controls_the_executable_runtime_and_c_shim() {
     let host_intel = cfg!(target_arch = "x86_64");
     let host = dir.join("host");
     success(build(dir).args(["--c-shim", "arch.c", "-o"]).arg(&host));
-    let host_arch = if host_intel { "x86_64" } else { "arm64" };
-    let archs = |path: &Path| {
-        String::from_utf8(success(Command::new("lipo").arg("-archs").arg(path))).unwrap()
-    };
-    assert_eq!(archs(&host).trim(), host_arch);
     assert_eq!(
         success(&mut Command::new(&host)),
         if host_intel { b"1" } else { b"0" }
     );
 
+    if cfg!(target_os = "linux") {
+        let check_elf = |path: &Path| {
+            let exe = fs::read(path).unwrap();
+            assert_eq!(&exe[..6], b"\x7fELF\x02\x01");
+            assert_eq!(u16::from_le_bytes([exe[18], exe[19]]), 62); // EM_X86_64
+        };
+        check_elf(&host);
+        let linux = dir.join("linux");
+        success(
+            build(dir)
+                .env("SOME_LANG_TARGET", ARM)
+                .args(["--target", LINUX, "--c-shim", "arch.c", "-o"])
+                .arg(&linux),
+        );
+        check_elf(&linux);
+        assert_eq!(success(&mut Command::new(linux)), b"1");
+        success(build(dir).env("SOME_LANG_TARGET", LINUX).arg("--emit-llvm"));
+        let module = fs::read_to_string(dir.join("main.ll")).unwrap();
+        assert!(module
+            .lines()
+            .any(|line| line == format!("target triple = \"{LINUX}\"")));
+        return;
+    }
+
+    let host_arch = if host_intel { "x86_64" } else { "arm64" };
+    let archs = |path: &Path| {
+        String::from_utf8(success(Command::new("lipo").arg("-archs").arg(path))).unwrap()
+    };
+    assert_eq!(archs(&host).trim(), host_arch);
     let intel = dir.join("intel");
     success(
         build(dir)
@@ -114,12 +139,13 @@ fn invalid_targets_report_the_input_and_preserve_the_output() {
     let dir = temp.path();
     fs::write(dir.join("main.lang"), "fn main() -> void {}").unwrap();
     fs::write(dir.join("main"), b"previous output").unwrap();
+    let other_os = if cfg!(target_os = "linux") {
+        INTEL
+    } else {
+        LINUX
+    };
     for (args, env_target, diagnostic) in [
-        (
-            vec!["--target", "x86_64-unknown-linux-gnu"],
-            ARM,
-            "x86_64-unknown-linux-gnu",
-        ),
+        (vec!["--target", other_os], ARM, other_os),
         (vec![], "invalid-env-target", "invalid-env-target"),
         (vec!["--target"], INTEL, "--target requires a target triple"),
         (

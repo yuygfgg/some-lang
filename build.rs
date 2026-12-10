@@ -99,13 +99,14 @@ fn main() -> Result<(), String> {
     let target = env::var("TARGET").map_err(|e| e.to_string())?;
     if !matches!(
         target.as_str(),
-        "aarch64-apple-darwin" | "x86_64-apple-darwin"
+        "aarch64-apple-darwin" | "x86_64-apple-darwin" | "x86_64-unknown-linux-gnu"
     ) {
         return Err(format!(
-            "native compilation requires macOS arm64 or x86-64, got {target}. Use --no-default-features for the interpreter."
+            "native compilation requires macOS arm64, macOS x86-64, or Linux x86-64, got {target}. Use --no-default-features for the interpreter."
         ));
     }
-    let config = env::var_os("DEP_LLVM_23_CONFIG_PATH")
+    let config = env::var_os("DEP_LLVM_22_CONFIG_PATH")
+        .or_else(|| env::var_os("DEP_LLVM_23_CONFIG_PATH"))
         .ok_or("llvm-sys did not supply its llvm-config path")?;
     let clang = clang_for(Path::new(&config))?;
     println!(
@@ -121,30 +122,32 @@ fn main() -> Result<(), String> {
     for var in ["PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    for (arch, triple) in [
-        ("arm64", "aarch64-apple-darwin"),
-        ("x86_64", "x86_64-apple-darwin"),
-    ] {
-        compile_runtime(
-            &clang,
-            triple,
-            &format!("stack_darwin_{arch}.S"),
-            &out.join(triple),
-        )?;
+    let targets: &[(&str, &str)] = if target == "x86_64-unknown-linux-gnu" {
+        &[("x86_64-unknown-linux-gnu", "stack_linux_x86_64.S")]
+    } else {
+        &[
+            ("aarch64-apple-darwin", "stack_darwin_arm64.S"),
+            ("x86_64-apple-darwin", "stack_darwin_x86_64.S"),
+        ]
+    };
+    for &(triple, entry) in targets {
+        compile_runtime(&clang, triple, entry, &out.join(triple))?;
     }
     Ok(())
 }
 
 fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Result<(), String> {
+    let darwin = target.ends_with("-darwin");
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut objects = Vec::new();
     for file in [
         "stack_runtime.h",
         "scheduler.h",
         "some_event.h",
-        "io_darwin.h",
-        "io_darwin.c",
+        "io.h",
+        if darwin { "io_darwin.c" } else { "io_linux.c" },
         "io.c",
+        "io_async.c",
         "abort.c",
         "stacklet.c",
         "scheduler.c",
@@ -175,8 +178,16 @@ fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Resul
         objects.push(object);
     }
     let archive = out.join("libsome_runtime.a");
-    let status = Command::new("xcrun")
-        .args(["libtool", "-static", "-o"])
+    let mut ar = if darwin {
+        let mut command = Command::new("xcrun");
+        command.args(["libtool", "-static", "-o"]);
+        command
+    } else {
+        let mut command = Command::new("ar");
+        command.arg("crs");
+        command
+    };
+    let status = ar
         .arg(&archive)
         .args(&objects)
         .status()

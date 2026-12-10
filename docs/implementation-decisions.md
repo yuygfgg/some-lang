@@ -22,17 +22,19 @@ requirements.
 
 ## Native targets
 
-The native backend produces single-architecture Mach-O executables for
-`aarch64-apple-darwin` and `x86_64-apple-darwin`. Building the compiler
-requires LLVM 23.1 with both target backends, Clang 23, and the macOS SDK.
+The Linux backend produces x86-64 ELF executables for `x86_64-unknown-linux-gnu`
+using LLVM and Clang 22.1 and the glibc development headers. On macOS the backend
+produces Mach-O executables for `aarch64-apple-darwin` and `x86_64-apple-darwin`
+using LLVM 23.1 with both target backends, Clang 23, and the macOS SDK.
 Cargo embeds runtime bitcode and a static host runtime archive for each target.
 The linker uses the archive for the selected architecture. Imported packages
 supply their native libraries through their CMake targets. See the [native build options](language-guide.md#build-a-native-executable).
 
 Each target has its own assembly routines for entering a task, growing its
 stack, and switching back to its worker. See the
-[arm64 implementation](../src/native/stack_darwin_arm64.S) and the
-[x86-64 implementation](../src/native/stack_darwin_x86_64.S).
+[arm64 implementation](../src/native/stack_darwin_arm64.S), the
+[Darwin x86-64 implementation](../src/native/stack_darwin_x86_64.S), and the
+[Linux x86-64 implementation](../src/native/stack_linux_x86_64.S).
 For an interpreter-only build, use `cargo build --no-default-features`.
 
 ## Task stacks
@@ -52,8 +54,9 @@ Destructors, generator cleanup and indirect calls keep their own ABI.
 See [call summaries](semantics.md) and [worker configuration](language-guide.md#tasks-and-shared-state).
 
 After LLVM optimization, the backend routes calls and stored code pointers
-through assembly entries. The same `llc` invocation emits the object
-and its static frame sizes. Each entry checks capacity before the target
+through assembly entries. A single LLVM backend invocation emits the object
+and its static frame sizes. Linux invokes the backend through Clang and macOS
+invokes `llc` directly. Each entry checks capacity before the target
 prologue. The check includes space for the ABI red zone and the bridge.
 The bridge allocates on the worker stack, keeps the old segment live, and
 returns to the old stack before recycling the new segment. A task can cache
@@ -70,12 +73,12 @@ realignment above 16 bytes, and unknown machine library calls. Native builds
 use the matching LLVM installation's `llc`, `llvm-nm`, `llvm-objcopy`, and
 Clang. The `--emit-llvm` output precedes these target-specific steps.
 
-On a source abort, Darwin libunwind reads the call frames on the worker and
+On a source abort, the platform unwinder reads the call frames on the worker and
 task stacks. The stack gate's DWARF CFI describes the caller's saved registers
 on the old stack. The task entry marks its return address as undefined. The
 walker stops there after visiting every active stack segment. At build time,
 the compiler reads DWARF from the generated object. It stores function-relative
-PC ranges, inline callers, and source locations in a read-only Mach-O section.
+PC ranges, inline callers, and source locations in a read-only section of the ELF or Mach-O executable.
 The linker resolves the function addresses. The abort reporter reads the table
 in process. The walk reads active frames and then the process exits with code 3.
 Normal calls and stack switches require no trace bookkeeping.

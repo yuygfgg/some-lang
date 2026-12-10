@@ -1,9 +1,8 @@
 //! Reduce the generated object's DWARF to the read-only tables used by abort.c.
 //! The linker resolves each function-relative address, including in package builds.
 use addr2line::{gimli, Context};
-use object::read::macho::MachOFile64;
 use object::{
-    macho, write, Architecture, Object, ObjectSection, ObjectSymbol, SectionKind, SymbolScope,
+    elf, macho, write, Architecture, Object, ObjectSection, ObjectSymbol, SectionKind, SymbolScope,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -72,7 +71,7 @@ struct Range {
 }
 
 fn build(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let object = MachOFile64::parse(bytes)?;
+    let object = object::File::parse(bytes)?;
     let dwarf = gimli::Dwarf::load(|id| -> Result<_, object::Error> {
         let (bytes, relocations) = match object.section_by_name(id.name()) {
             Some(section) => (section.data()?, section.relocation_map()?),
@@ -154,27 +153,42 @@ fn words(data: &mut Vec<u8>, values: &[u32]) {
 }
 
 fn emit(
-    input: &MachOFile64<'_>,
+    input: &object::File<'_>,
     ranges: &BTreeMap<&str, Vec<Range>>,
     map: &SourceMap,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let arch = input.architecture();
-    let mut output = write::Object::new(object::BinaryFormat::MachO, arch, input.endianness());
-    if let Some(version) = input.build_version()? {
-        let mut info = write::MachOBuildVersion::default();
-        info.platform = version.platform.get(input.endian());
-        info.minos = version.minos.get(input.endian());
-        info.sdk = version.sdk.get(input.endian());
-        output.set_macho_build_version(info);
-    }
+    let mut output = write::Object::new(input.format(), arch, input.endianness());
     output.set_mangling(write::Mangling::None);
-    let section = output.add_section(
-        b"__TEXT".to_vec(),
-        b"__sl_trace".to_vec(),
-        SectionKind::ReadOnlyData,
-    );
-    output.section_mut(section).flags = object::SectionFlags::MachO {
-        flags: macho::S_ATTR_NO_DEAD_STRIP,
+    let (section, table_name) = match input {
+        object::File::MachO64(input) => {
+            if let Some(version) = input.build_version()? {
+                let mut info = write::MachOBuildVersion::default();
+                info.platform = version.platform.get(input.endian());
+                info.minos = version.minos.get(input.endian());
+                info.sdk = version.sdk.get(input.endian());
+                output.set_macho_build_version(info);
+            }
+            let section = output.add_section(
+                b"__TEXT".to_vec(),
+                b"__sl_trace".to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            output.section_mut(section).flags = object::SectionFlags::MachO {
+                flags: macho::S_ATTR_NO_DEAD_STRIP,
+            };
+            (section, "_sl_trace")
+        }
+        object::File::Elf64(_) if arch == Architecture::X86_64 => {
+            output.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Other);
+            let section = output.add_section(
+                Vec::new(),
+                b".rodata.sl_trace".to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            (section, "sl_trace")
+        }
+        _ => return Err("unsupported trace table object format".into()),
     };
 
     // All offsets originate at the section start. The only relocations are the
@@ -217,15 +231,10 @@ fn emit(
         flags: object::SymbolFlags::None,
     };
     let base = output.add_symbol(symbol(
-        "_sl_trace",
+        table_name,
         object::SymbolKind::Data,
         write::SymbolSection::Section(section),
     ));
-    let subtractor = match arch {
-        Architecture::Aarch64 => macho::ARM64_RELOC_SUBTRACTOR,
-        Architecture::X86_64 => macho::X86_64_RELOC_SUBTRACTOR,
-        _ => return Err("unsupported trace table architecture".into()),
-    };
     // A Mach-O subtractor/unsigned pair encodes function - table at link time.
     // Emit pairs in descending address order, as required by the Darwin linker.
     for (offset, name) in references.into_iter().rev() {
@@ -234,6 +243,27 @@ fn emit(
             object::SymbolKind::Text,
             write::SymbolSection::Undefined,
         ));
+        if input.format() == object::BinaryFormat::Elf {
+            // PC64 computes S + A - P. P is table + offset, so using offset
+            // as the addend leaves the function address relative to the table.
+            output.add_relocation(
+                section,
+                write::Relocation {
+                    offset,
+                    symbol: function,
+                    addend: i64::try_from(offset)?,
+                    flags: object::RelocationFlags::Elf {
+                        r_type: elf::R_X86_64_PC64,
+                    },
+                },
+            )?;
+            continue;
+        }
+        let subtractor = match arch {
+            Architecture::Aarch64 => macho::ARM64_RELOC_SUBTRACTOR,
+            Architecture::X86_64 => macho::X86_64_RELOC_SUBTRACTOR,
+            _ => return Err("unsupported trace table architecture".into()),
+        };
         for (target, kind) in [(base, subtractor), (function, 0)] {
             output.add_relocation(
                 section,

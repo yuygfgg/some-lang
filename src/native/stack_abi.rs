@@ -1,7 +1,7 @@
-//! Make stack switches preserve the Darwin argument ABI after LLVM optimization.
+//! Make stack switches preserve the native argument ABI after LLVM optimization.
 //! Wide host calls rebuild their outgoing argument area on the worker stack.
 
-use super::DarwinTarget;
+use super::NativeTarget;
 use llvm_sys::core::*;
 use llvm_sys::debuginfo::{LLVMInstructionGetDebugLoc, LLVMInstructionSetDebugLoc};
 use llvm_sys::prelude::*;
@@ -60,10 +60,11 @@ unsafe fn x86_register_result(ty: LLVMTypeRef) -> bool {
 
 /// Account for the two independent register banks. Aggregate arguments and
 /// unusual integer widths go through a record or produce a diagnostic.
-unsafe fn register_call(arch: DarwinTarget, call: LLVMValueRef) -> bool {
+unsafe fn register_call(arch: NativeTarget, call: LLVMValueRef) -> bool {
     let signature = LLVMGetCalledFunctionType(call);
+    let x86_64 = matches!(arch, NativeTarget::DarwinX86_64 | NativeTarget::LinuxX86_64);
     if LLVMIsFunctionVarArg(signature) != 0
-        || (arch == DarwinTarget::X86_64 && !x86_register_result(LLVMGetReturnType(signature)))
+        || (x86_64 && !x86_register_result(LLVMGetReturnType(signature)))
     {
         return false;
     }
@@ -84,7 +85,7 @@ unsafe fn register_call(arch: DarwinTarget, call: LLVMValueRef) -> bool {
         {
             return false;
         }
-        if arch == DarwinTarget::Arm64 && attribute(call, i + 1, c"sret") {
+        if arch == NativeTarget::DarwinArm64 && attribute(call, i + 1, c"sret") {
             continue; // x8
         }
         let Some((gp, fp)) = scalar_registers(LLVMTypeOf(LLVMGetOperand(call, i))) else {
@@ -94,8 +95,8 @@ unsafe fn register_call(arch: DarwinTarget, call: LLVMValueRef) -> bool {
         vector += fp;
     }
     let gp_limit = match arch {
-        DarwinTarget::Arm64 => 8,
-        DarwinTarget::X86_64 => 6,
+        NativeTarget::DarwinArm64 => 8,
+        NativeTarget::DarwinX86_64 | NativeTarget::LinuxX86_64 => 6,
     };
     integer <= gp_limit && vector <= 8
 }
@@ -189,7 +190,7 @@ unsafe fn record_call(
     Ok(())
 }
 
-pub(super) unsafe fn prepare(module: LLVMModuleRef, arch: DarwinTarget) -> Result<(), String> {
+pub(super) unsafe fn prepare(module: LLVMModuleRef, arch: NativeTarget) -> Result<(), String> {
     let mut calls = Vec::new();
     let layout = LLVMGetModuleDataLayout(module);
     let mut function = LLVMGetFirstFunction(module);
@@ -325,10 +326,12 @@ mod tests {
             assert_eq!(LLVMParseIRInContext2(ctx, buf, &mut module, null_mut()), 0);
             LLVMDisposeMemoryBuffer(buf);
             let caller = LLVMGetNamedFunction(module, c"caller".as_ptr());
-            let mut call = LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(caller));
-            for fits in [true, false, false] {
-                assert_eq!(register_call(DarwinTarget::X86_64, call), fits);
-                call = LLVMGetNextInstruction(call);
+            for arch in [NativeTarget::DarwinX86_64, NativeTarget::LinuxX86_64] {
+                let mut call = LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(caller));
+                for fits in [true, false, false] {
+                    assert_eq!(register_call(arch, call), fits);
+                    call = LLVMGetNextInstruction(call);
+                }
             }
             LLVMDisposeModule(module);
             LLVMContextDispose(ctx);
