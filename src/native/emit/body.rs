@@ -1,6 +1,6 @@
 use super::{
-    llvm::{Abi::*, Block, Value},
-    Module, Result,
+    llvm::{Abi::*, Block, Ir, Value},
+    scalar, Module, Result,
 };
 use crate::ids::*;
 use crate::mir::*;
@@ -10,6 +10,41 @@ use crate::types::{TypeKind, TypeSubstitution};
 mod operation;
 #[path = "place.rs"]
 mod place;
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Cell(Value),
+    Bits(Value),
+}
+
+impl Slot {
+    fn read(self, ir: &mut Ir, take: bool) -> Value {
+        match self {
+            Self::Bits(slot) => ir.load_bits(slot),
+            Self::Cell(cell) => {
+                ir.call(if take { "rt_take_bits" } else { "rt_bits" }, I64, &[cell])
+            }
+        }
+    }
+
+    fn write(self, ir: &mut Ir, value: Value) {
+        match self {
+            Self::Bits(slot) => ir.store_bits(slot, value),
+            Self::Cell(cell) => {
+                ir.call("rt_scalar", Void, &[cell, value]);
+            }
+        }
+    }
+
+    fn transfer(self, ir: &mut Ir, src: Self, take: bool) {
+        if let (Self::Cell(dst), Self::Cell(src)) = (self, src) {
+            ir.call(if take { "rt_move" } else { "rt_copy" }, Void, &[dst, src]);
+        } else {
+            let bits = src.read(ir, take);
+            self.write(ir, bits);
+        }
+    }
+}
 
 pub(super) struct Function<'m, 'a> {
     module: &'m mut Module<'a>,
@@ -21,7 +56,7 @@ pub(super) struct Function<'m, 'a> {
     done: Block,
     suspended: Option<Block>,
     blocks: Vec<Block>,
-    locals: Vec<Value>,
+    locals: Vec<Slot>,
     scratch: Vec<Value>,
     next_scratch: usize,
     args: Value,
@@ -65,7 +100,18 @@ impl<'m, 'a> Function<'m, 'a> {
         }
     }
     fn local(&self, id: LocalId) -> Value {
-        self.locals[id.index()]
+        match self.locals[id.index()] {
+            Slot::Cell(cell) => cell,
+            Slot::Bits(_) => unreachable!("address requested for an unaddressed scalar"),
+        }
+    }
+    fn slot(&mut self, id: PlaceId) -> Result<Slot> {
+        let place = &self.body.places[id];
+        if place.is_direct() {
+            Ok(self.locals[place.base.index()])
+        } else {
+            Ok(Slot::Cell(self.place(id)?.0))
+        }
     }
     fn concrete(&mut self, ty: TypeId) -> TypeId {
         self.module.types.substitute(ty, &self.substitution)
@@ -115,37 +161,67 @@ impl<'m, 'a> Function<'m, 'a> {
         };
         self.module.ir.call(gate, Void, &[out, env, args, target]);
     }
+    fn allocate_locals(&mut self) {
+        // A scalar with observable storage identity needs an addressable cell.
+        // Generator locals also retain their frame representation across yields.
+        let mut addressed = vec![false; self.body.locals.len()];
+        for (_, block) in self.body.iter_blocks() {
+            for op in &block.operations {
+                if let OperationKind::Borrow { source, .. }
+                | OperationKind::ResolvePlace { source, .. } = op.kind
+                {
+                    addressed[self.body.places[source].base.index()] = true;
+                }
+            }
+            if matches!(block.terminator.kind, TerminatorKind::Call { target: CallTarget::Direct(id), .. } if self.module.scalars.contains_key(&id))
+            {
+                continue;
+            }
+            visit_terminator_places(&block.terminator.kind, &mut |p| {
+                addressed[self.body.places[p].base.index()] = true;
+            });
+        }
+        let mut param = 0;
+        for (id, decl) in self.body.iter_locals() {
+            let slot = if self.suspended.is_some() {
+                let ir = &mut self.module.ir;
+                Slot::Cell(ir.call(
+                    "sl_frame_local",
+                    Ptr,
+                    &[ir.param(self.func, 0), ir.i32(id.index())],
+                ))
+            } else {
+                let ty = self.concrete(decl.ty);
+                let ir = &mut self.module.ir;
+                let slot = if !addressed[id.index()]
+                    && matches!(
+                        self.module.types.resolve(ty),
+                        TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Bool
+                    ) {
+                    Slot::Bits(ir.bits_slot())
+                } else {
+                    let cell = ir.cell_slot();
+                    if decl.role == LocalRole::Environment {
+                        ir.call("rt_ref", Void, &[cell, ir.param(self.func, 1)]);
+                    }
+                    Slot::Cell(cell)
+                };
+                if decl.role == LocalRole::Parameter {
+                    let src = ir.array_get(ir.param(self.func, 2), param);
+                    slot.transfer(ir, Slot::Cell(src), true);
+                    param += 1;
+                }
+                slot
+            };
+            self.locals.push(slot);
+        }
+    }
     pub fn emit(mut self) -> Result<()> {
         self.module
             .debug
             .function(self.func, self.body.id, self.module.checked);
         self.module.ir.position(self.entry);
-        let mut param = 0;
-        for (id, decl) in self.body.iter_locals() {
-            let ir = &mut self.module.ir;
-            let cell = if self.suspended.is_some() {
-                ir.call(
-                    "sl_frame_local",
-                    Ptr,
-                    &[ir.param(self.func, 0), ir.i32(id.index())],
-                )
-            } else {
-                let cell = ir.cell_slot();
-                match decl.role {
-                    LocalRole::Environment => {
-                        ir.call("rt_ref", Void, &[cell, ir.param(self.func, 1)]);
-                    }
-                    LocalRole::Parameter => {
-                        let src = ir.array_get(ir.param(self.func, 2), param);
-                        ir.call("rt_move", Void, &[cell, src]);
-                        param += 1;
-                    }
-                    _ => {}
-                }
-                cell
-            };
-            self.locals.push(cell);
-        }
+        self.allocate_locals();
         for (id, block) in self.body.iter_blocks() {
             self.module.ir.position(self.blocks[id.index()]);
             for op in &block.operations {
@@ -173,8 +249,10 @@ impl<'m, 'a> Function<'m, 'a> {
                 self.module.ir.call("rt_drop", Void, &[cell]);
             }
             if self.suspended.is_none() {
-                for &cell in self.locals.iter().rev() {
-                    self.module.ir.call("rt_drop", Void, &[cell]);
+                for slot in self.locals.iter().rev() {
+                    if let Slot::Cell(cell) = *slot {
+                        self.module.ir.call("rt_drop", Void, &[cell]);
+                    }
                 }
                 self.module.ir.ret(None);
             } else {
@@ -201,6 +279,37 @@ impl<'m, 'a> Function<'m, 'a> {
             let state = self.module.ir.call("sl_frame_state", I32, &[self.frame()]);
             self.module.ir.switch(state, self.done, &cases);
         }
+        Ok(())
+    }
+    fn call_scalar(&mut self, id: BodyId, args: &[CallArgument], dst: Slot) -> Result<()> {
+        self.module.instance(id, vec![])?;
+        let body = self.module.bodies[&id];
+        let callee = scalar::declare(self.module, body);
+        let params = body
+            .iter_locals()
+            .filter(|(_, l)| l.role == LocalRole::Parameter);
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, (_, param)) in args.iter().zip(params) {
+            let ty = scalar::scalar_type(self.module, param.ty);
+            let value = match arg.operand {
+                Operand::Local(id) => match self.locals[id.index()] {
+                    Slot::Cell(cell) => ty.take_cell(&mut self.module.ir, cell),
+                    Slot::Bits(slot) => {
+                        ty.from_bits(&self.module.ir, self.module.ir.load_bits(slot))
+                    }
+                },
+                constant => {
+                    let bits = self.bits(constant)?;
+                    ty.from_bits(&self.module.ir, bits)
+                }
+            };
+            values.push(value);
+        }
+        let ty = scalar::scalar_type(self.module, body.locals[body.return_local].ty);
+        let ir = &mut self.module.ir;
+        let result = ir.invoke(callee, &values);
+        let bits = ty.bits(ir, result);
+        dst.write(ir, bits);
         Ok(())
     }
     fn terminator(&mut self, term: &Terminator) -> Result<()> {
@@ -240,6 +349,14 @@ impl<'m, 'a> Function<'m, 'a> {
                 type_arguments,
                 ..
             } => {
+                if let CallTarget::Direct(id) = target {
+                    if self.module.scalars.contains_key(id) {
+                        let dst = self.slot(*destination)?;
+                        self.call_scalar(*id, arguments, dst)?;
+                        self.module.ir.br(self.blocks[continuation.index()]);
+                        return Ok(());
+                    }
+                }
                 let dest = self.place(*destination)?.0;
                 let types: Vec<_> = type_arguments.iter().map(|&ty| self.concrete(ty)).collect();
                 let args = arguments
@@ -283,7 +400,8 @@ impl<'m, 'a> Function<'m, 'a> {
                     }
                     CallTarget::GeneratorResume { frame } => {
                         let owner = self.place(*frame)?.0;
-                        self.module.ir.call("sl_resume", Void, &[dest, owner]);
+                        let item = self.scratch();
+                        self.module.ir.call("sl_resume", Void, &[dest, owner, item]);
                     }
                     CallTarget::Spawn => {
                         self.module.ir.call("sl_spawn", Void, &[dest, args[0]]);
@@ -336,10 +454,10 @@ impl<'m, 'a> Function<'m, 'a> {
             }
             Return | CompleteGenerator => {
                 if self.suspended.is_none() {
-                    self.module.ir.call(
-                        "rt_move",
-                        Void,
-                        &[self.out(), self.local(self.body.return_local)],
+                    Slot::Cell(self.out()).transfer(
+                        &mut self.module.ir,
+                        self.locals[self.body.return_local.index()],
+                        true,
                     );
                 }
                 self.module.ir.br(self.done);

@@ -12,6 +12,7 @@ typedef struct {
 } rt_ops;
 
 rt_cell *rt_new(void);
+rt_cell **rt_new_slots(size_t count);
 void rt_free(rt_cell *);
 void rt_drop(rt_cell *);
 void rt_cleanup(uint64_t count, rt_cell **cells);
@@ -30,6 +31,7 @@ void rt_ensure(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook)
 int32_t rt_tag(rt_cell *);
 void rt_scalar(rt_cell *, uint64_t bits);
 uint64_t rt_bits(rt_cell *);
+uint64_t rt_take_bits(rt_cell *);
 uint8_t *rt_ffi_read_bytes(rt_cell *view, size_t *len);
 void rt_ffi_write_bytes(rt_cell *view, const uint8_t *bytes);
 uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result);

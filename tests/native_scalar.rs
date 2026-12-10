@@ -150,3 +150,63 @@ fn scalar_functions_keep_checked_overflow_and_nan_semantics() {
         assert_eq!(output.stdout, b"nan127");
     }
 }
+
+#[test]
+fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() {
+    let source = r#"
+        struct Pair { x: i64; y: i64; }
+        fn inc(n: i64) -> i64 { n + 1 }
+        fn read(p: &Pair) -> i64 { (*p).x + (*p).y }
+        fn measure(n: i64) -> i64 {
+            let a = Pair { x: n, y: 2 };
+            let b = a;
+            let local = Pair { x: n, y: inc(n) };
+            let copy = local;
+            read(&b) + copy.x + local.y
+        }
+        fn main() -> void { print_i64(measure(7)); }
+    "#;
+    let checked = check_main(
+        compile_source("mixed.lang", source).unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let id = |name| {
+        checked.program.body_of[&checked.program.definitions.value(name).unwrap().def_id].index()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mixed.ll");
+    build(
+        &checked,
+        &path,
+        BuildOptions {
+            emit_llvm: true,
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ir = std::fs::read_to_string(path).unwrap();
+    let name = format!("@sl_body_{}_", id("measure"));
+    let body = ir
+        .split("\ndefine ")
+        .find(|f| f.lines().next().unwrap_or("").contains(&name))
+        .unwrap()
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert_eq!(body.matches("call void @rt_agg(").count(), 1, "{body}");
+    assert!(
+        body.contains(&format!("call i64 @sl_scalar_{}(", id("inc"))),
+        "{body}"
+    );
+    for optimized in [false, true] {
+        let output = native::run(&checked, optimized).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"24");
+    }
+}

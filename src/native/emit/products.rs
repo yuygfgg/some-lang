@@ -39,35 +39,43 @@ fn shape(program: &CompiledProgram, ty: TypeId) -> Option<Shape> {
     .then_some(fields)
 }
 
-/// Keep every local of a type in the same representation within a body. A
-/// single whole-value escape therefore excludes all its copies as well.
-fn eligible(program: &CompiledProgram, b: &TypedBody) -> BTreeMap<TypeId, Shape> {
-    let mut shapes = b
+/// Whole-local transfers must use the same representation on both sides.
+fn eligible<'a>(
+    b: &TypedBody,
+    shapes: &'a BTreeMap<TypeId, Shape>,
+) -> BTreeMap<LocalId, &'a Shape> {
+    let mut locals: BTreeMap<_, _> = b
         .iter_locals()
-        .map(|(_, d)| d.ty)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|ty| shape(program, ty).map(|s| (ty, s)))
-        .collect::<BTreeMap<_, _>>();
-    for (_, d) in b.iter_locals() {
-        if !matches!(d.role, LocalRole::Binding | LocalRole::Temporary) {
-            shapes.remove(&d.ty);
-        }
+        .filter_map(|(id, d)| {
+            shapes
+                .get(&d.ty)
+                .filter(|_| matches!(d.role, LocalRole::Binding | LocalRole::Temporary))
+                .map(|shape| (id, shape))
+        })
+        .collect();
+    if locals.is_empty() {
+        return locals;
     }
+    let mut transfers: BTreeMap<LocalId, Vec<LocalId>> = BTreeMap::new();
+    let mut connect = |left: LocalId, right: LocalId| {
+        if shapes.contains_key(&b.locals[left].ty) && left != right {
+            transfers.entry(left).or_default().push(right);
+            transfers.entry(right).or_default().push(left);
+        }
+    };
+    let mut exclude = |id: LocalId| {
+        locals.remove(&id);
+    };
     for (_, p) in b.iter_places() {
-        let ty = b.locals[p.base].ty;
         if !p.is_direct()
-            && shapes.get(&ty).is_some_and(|s| {
+            && shapes.get(&b.locals[p.base].ty).is_some_and(|s| {
                 !s.iter()
                     .any(|(step, _)| p.projections.as_slice() == std::slice::from_ref(step))
             })
         {
-            shapes.remove(&ty);
+            exclude(p.base);
         }
     }
-    let mut exclude = |local: LocalId| {
-        shapes.remove(&b.locals[local].ty);
-    };
     for (_, block) in b.iter_blocks() {
         for op in &block.operations {
             use OperationKind::*;
@@ -75,7 +83,10 @@ fn eligible(program: &CompiledProgram, b: &TypedBody) -> BTreeMap<TypeId, Shape>
                 Store {
                     destination,
                     incoming: Operand::Local(src),
-                } if b.locals[*destination].ty == b.locals[*src].ty => continue,
+                } if b.locals[*destination].ty == b.locals[*src].ty => {
+                    connect(*destination, *src);
+                    continue;
+                }
                 Copy {
                     source,
                     destination,
@@ -88,7 +99,8 @@ fn eligible(program: &CompiledProgram, b: &TypedBody) -> BTreeMap<TypeId, Shape>
                     && b.locals[b.places[*source].base].ty
                         == b.locals[b.places[*destination].base].ty =>
                 {
-                    continue
+                    connect(b.places[*source].base, b.places[*destination].base);
+                    continue;
                 }
                 Drop { .. } | CheckPlace(_) => continue,
                 Borrow { source, .. } | ResolvePlace { source, .. } => {
@@ -127,21 +139,42 @@ fn eligible(program: &CompiledProgram, b: &TypedBody) -> BTreeMap<TypeId, Shape>
             }
         });
     }
-    shapes
+    // Parameters and return locals start in the cell ABI. Propagate those
+    // and every other escape only through the affected copies and moves.
+    let mut excluded: Vec<_> = transfers
+        .keys()
+        .filter(|id| !locals.contains_key(id))
+        .copied()
+        .collect();
+    while let Some(id) = excluded.pop() {
+        for other in transfers.remove(&id).into_iter().flatten() {
+            if locals.remove(&other).is_some() {
+                excluded.push(other);
+            }
+        }
+    }
+    locals
 }
 
 pub(super) fn replace(program: &CompiledProgram, body: &TypedBody) -> Result<Option<TypedBody>> {
     if body.kind != BodyKind::Function {
         return Ok(None);
     }
-    let shapes = eligible(program, body);
-    if shapes.is_empty() {
+    let shapes = body
+        .iter_locals()
+        .map(|(_, d)| d.ty)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|ty| shape(program, ty).map(|shape| (ty, shape)))
+        .collect();
+    let eligible = eligible(body, &shapes);
+    if eligible.is_empty() {
         return Ok(None);
     }
     let mut result = body.clone();
     let mut fields = BTreeMap::<LocalId, Vec<(LocalId, PlaceId)>>::new();
     for (id, d) in body.iter_locals() {
-        let Some(shape) = shapes.get(&d.ty) else {
+        let Some(shape) = eligible.get(&id) else {
             continue;
         };
         let mut entries = Vec::new();
@@ -170,7 +203,7 @@ pub(super) fn replace(program: &CompiledProgram, body: &TypedBody) -> Result<Opt
     }
     for (id, p) in body.iter_places() {
         if let (Some(entries), [step]) = (fields.get(&p.base), p.projections.as_slice()) {
-            let i = shapes[&body.locals[p.base].ty]
+            let i = eligible[&p.base]
                 .iter()
                 .position(|(s, _)| s == step)
                 .expect("checked product field");

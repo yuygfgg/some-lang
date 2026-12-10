@@ -22,9 +22,7 @@ typedef struct {
 
 static slots make_slots(int32_t count) {
     if (count < 0) fail(4, "invalid frame layout");
-    slots s = { count, allocate((size_t)count, sizeof(rt_cell *)) };
-    for (int32_t i = 0; i < count; ++i) s.cells[i] = rt_new();
-    return s;
+    return (slots){ count, rt_new_slots((size_t)count) };
 }
 
 static rt_cell *get_slot(slots *s, int32_t index) {
@@ -34,7 +32,6 @@ static rt_cell *get_slot(slots *s, int32_t index) {
 
 static void release_slots(slots *s) {
     rt_cleanup_components((uint64_t)s->count, s->cells);
-    for (int32_t i = 0; i < s->count; ++i) rt_free(s->cells[i]);
     free(s->cells);
     *s = (slots){0};
 }
@@ -142,7 +139,7 @@ void sl_frame_set_state(void *frame, int32_t state) {
     ((generator *)frame)->state = state;
 }
 
-void sl_resume(rt_cell *out, rt_cell *receiver) {
+void sl_resume(rt_cell *out, rt_cell *receiver, rt_cell *item) {
     rt_cell *owner = rt_unwrap_ref(receiver);
     generator *g = rt_external_get(owner, &frame_ops);
     if (owner != receiver) rt_drop(receiver);
@@ -150,14 +147,13 @@ void sl_resume(rt_cell *out, rt_cell *receiver) {
         rt_opt(out, NULL);
         return;
     }
-    rt_cell *item = rt_new();
     if (g->step(g, item)) {
         rt_opt(out, item);
     } else {
         finish_frame(g);
         rt_opt(out, NULL);
     }
-    rt_free(item);
+    rt_drop(item);
 }
 
 static void unjoined_task(void *p) {

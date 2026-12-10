@@ -16,7 +16,7 @@ void *sl_generator(rt_cell *dst, sl_step step, sl_frame_cleanup cleanup, int32_t
 rt_cell *sl_frame_local(void *frame, int32_t local);
 int32_t sl_frame_state(void *frame);
 void sl_frame_set_state(void *frame, int32_t state);
-void sl_resume(rt_cell *out, rt_cell *frame);
+void sl_resume(rt_cell *out, rt_cell *frame, rt_cell *item);
 
 void sl_spawn(rt_cell *out, rt_cell *work);
 void sl_join(rt_cell *out, rt_cell *handle);

@@ -1,7 +1,7 @@
 // Native numeric ABI. Integer values occupy their low N bits. Floating values
 // retain their IEEE bit patterns when stored in a language cell.
 #include "rt.h"
-#include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
 typedef __int128 wide_int;
@@ -21,9 +21,10 @@ static int signed_type(int kind) { return kind >= I8 && kind <= I64; }
 
 static wide_int unpack(int kind, uint64_t bits) {
     int n = width(kind);
-    wide_int limit = (wide_int)1 << n;
-    wide_int value = (wide_int)bits & (limit - 1);
-    return signed_type(kind) && value >= limit / 2 ? value - limit : value;
+    int shift = 64 - n;
+    if (signed_type(kind))
+        return (int64_t)(bits << shift) >> shift;
+    return bits & (UINT64_MAX >> shift);
 }
 
 static uint64_t pack(int kind, wide_int value, const char *error) {
@@ -186,16 +187,22 @@ __attribute__((always_inline)) uint64_t rt_cast(int from, int to, uint64_t bits)
             return f32_bits((float)f);
         if (to == F64)
             return f64_bits(f);
-        double high = ldexp(1.0, width(to) - signed_type(to));
-        double n = trunc(f);
-        if (!(n >= (signed_type(to) ? -high : 0.0) && n < high))
+        int n = width(to);
+        bool sign = signed_type(to);
+        double half = (double)(UINT64_C(1) << (n - 1));
+        double high = sign ? half : 2.0 * half;
+        double low = sign ? -half : 0.0;
+        // The cast truncates toward zero. For i64, low - 1 rounds back to
+        // low in binary64, so include low explicitly.
+        if (!(f < high && (f >= low || f > low - 1.0)))
             rt_abort("conversion out of range");
-        return pack(to, (wide_int)n, "conversion out of range");
+        uint64_t value = sign ? (uint64_t)(int64_t)f : (uint64_t)f;
+        return value & (UINT64_MAX >> (64 - n));
     }
     wide_int n = unpack(from, bits);
     if (to == F32)
-        return f32_bits((float)n);
+        return f32_bits(signed_type(from) ? (float)(int64_t)n : (float)(uint64_t)n);
     if (to == F64)
-        return f64_bits((double)n);
+        return f64_bits(signed_type(from) ? (double)(int64_t)n : (double)(uint64_t)n);
     return pack(to, n, "conversion out of range");
 }

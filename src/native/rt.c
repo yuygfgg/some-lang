@@ -21,7 +21,8 @@ enum kind {
     ATOMIC_CELL,
     SHARED,
     CLAIM,
-    EXTERNAL
+    EXTERNAL,
+    EMPTY_VARIANT
 };
 enum shape { TUPLE, INLINE, ARRAY, RECORD, VARIANT, BOX };
 typedef struct {
@@ -43,11 +44,7 @@ typedef struct {
     size_t len;
     size_t *indices;
 } rowview;
-typedef struct {
-    atomic_size_t refs;
-    atomic_bool claimed;
-    rt_cell *payload;
-} group;
+typedef struct group group;
 // Only slice loans need a runtime identity. Recombination observes whether a
 // descendant still holds part of either input, even through an element borrow.
 typedef struct loan {
@@ -75,6 +72,12 @@ struct rt_cell {
             const rt_ops *ops;
         } ext;
     } v;
+};
+
+struct group {
+    atomic_size_t refs;
+    atomic_bool claimed;
+    rt_cell payload;
 };
 
 static int32_t opt_some, opt_none, result_ok, result_err, parse_invalid, layout_error,
@@ -140,8 +143,22 @@ void rt_free(rt_cell *cell) {
         free(cell);
     }
 }
+// Fixed slots share one allocation while each cell keeps a stable address.
+static rt_cell **init_slots(void *storage, size_t count) {
+    _Static_assert(_Alignof(rt_cell *) >= _Alignof(rt_cell), "misaligned slots");
+    rt_cell **slots = storage;
+    rt_cell *cells = (rt_cell *)(slots + count);
+    for (size_t i = 0; i < count; ++i)
+        slots[i] = &cells[i];
+    return slots;
+}
+rt_cell **rt_new_slots(size_t count) {
+    if (!count)
+        return NULL;
+    return init_slots(allocate(count, sizeof(rt_cell *) + sizeof(rt_cell)), count);
+}
 static sequence *make_sequence(size_t n, bool growable) {
-    // Fixed values own one block: header, aligned cells, then the field index.
+    // Fixed values own the slot index and cells immediately after the header.
     size_t size = sizeof(sequence);
     if (!growable) {
         _Static_assert(_Alignof(sequence) >= _Alignof(rt_cell), "misaligned fixed fields");
@@ -160,10 +177,7 @@ static sequence *make_sequence(size_t n, bool growable) {
                 s->items[i] = rt_new();
         }
     } else {
-        rt_cell *fields = (rt_cell *)(s + 1);
-        s->items = (rt_cell **)(fields + n);
-        for (size_t i = 0; i < n; i++)
-            s->items[i] = &fields[i];
+        s->items = init_slots(s + 1, n);
     }
     return s;
 }
@@ -205,11 +219,13 @@ static bool full(const rt_cell *cell) {
 }
 static void release_group(group *g) {
     if (atomic_fetch_sub(&g->refs, 1) == 1) {
-        rt_free(g->payload);
+        rt_drop(&g->payload);
         free(g);
     }
 }
 void rt_drop(rt_cell *c) {
+    if (c->kind == VACANT)
+        return;
     if (c->hook && full(c))
         c->hook(c);
     switch (c->kind) {
@@ -272,6 +288,10 @@ void rt_copy(rt_cell *dst, rt_cell *src) {
             rt_abort("cannot copy an owned value");
         copy.v.ext.ptr = src->v.ext.ops->clone(src->v.ext.ptr);
         break;
+    case EMPTY_VARIANT:
+        if (src->hook)
+            rt_abort("cannot copy an owned aggregate");
+        break;
     case SEQUENCE:
         if (src->hook || src->shape == ARRAY || src->shape == BOX)
             rt_abort("cannot copy an owned aggregate");
@@ -300,7 +320,11 @@ rt_cell *rt_deref(rt_cell *cell) {
 }
 void rt_agg(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook hook) {
     rt_cell value = {
-        .kind = SEQUENCE, .shape = kind, .tag = tag, .hook = hook, .v.seq = make_sequence(count, kind == ARRAY)};
+        .kind = SEQUENCE, .shape = kind, .tag = tag, .hook = hook};
+    if (kind == VARIANT && !count)
+        value.kind = EMPTY_VARIANT;
+    else
+        value.v.seq = make_sequence(count, kind == ARRAY);
     rt_move(dst, &value);
 }
 void rt_ensure(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook hook) {
@@ -313,18 +337,26 @@ rt_cell *rt_field(rt_cell *cell, uint64_t pos) {
     return cell->v.seq->items[pos];
 }
 int32_t rt_tag(rt_cell *cell) {
-    if (cell->kind != SEQUENCE || cell->shape != VARIANT)
+    if (cell->kind != EMPTY_VARIANT && (cell->kind != SEQUENCE || cell->shape != VARIANT))
         rt_abort("invalid enum tag");
     return cell->tag;
 }
 void rt_scalar(rt_cell *dst, uint64_t bits) {
-    rt_cell value = {.kind = SCALAR, .v.bits = bits};
-    rt_move(dst, &value);
+    // Vacant and scalar cells own no hook, loan or payload.
+    if (dst->kind != VACANT && dst->kind != SCALAR)
+        rt_drop(dst);
+    dst->kind = SCALAR;
+    dst->v.bits = bits;
 }
 uint64_t rt_bits(rt_cell *cell) {
     if (cell->kind != SCALAR)
         rt_abort("expected a scalar");
     return cell->v.bits;
+}
+uint64_t rt_take_bits(rt_cell *cell) {
+    uint64_t bits = rt_bits(cell);
+    cell->kind = VACANT;
+    return bits;
 }
 static slice view(rt_cell *c) {
     c = rt_unwrap_ref(c);
@@ -354,18 +386,14 @@ void rt_ffi_write_bytes(rt_cell *destination, const uint8_t *bytes) {
 }
 uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result) {
     // The generated trampoline fixes count to its number of scalar parameters.
-    rt_cell *inputs = allocate(count, sizeof(*inputs));
-    rt_cell **args = allocate(count, sizeof(*args));
+    rt_cell **args = rt_new_slots(count);
     rt_cell result = {0};
-    for (size_t i = 0; i < count; ++i) {
-        inputs[i] = (rt_cell){.kind = SCALAR, .v.bits = bits[i]};
-        args[i] = &inputs[i];
-    }
+    for (size_t i = 0; i < count; ++i)
+        rt_scalar(args[i], bits[i]);
     sl_call(&result, closure, args);
     uint64_t returned = has_result ? rt_bits(&result) : 0;
     rt_drop(&result);
     free(args);
-    free(inputs);
     return returned;
 }
 void prelude_ffi_is_null(rt_cell *dst, rt_cell *handle) {
@@ -497,7 +525,7 @@ static void collect_dependencies(rt_cell *c, void *context) {
         }
         if (c->kind == CLAIM || !atomic_load(&g->claimed)) {
             add_address(&d->owned, g);
-            collect_dependencies(g->payload, d);
+            collect_dependencies(&g->payload, d);
         }
         if (acquire) {
             d->scanning_groups = false;
@@ -841,8 +869,7 @@ void prelude_shared(rt_cell *dst, rt_cell *item) {
     group *g = allocate(1, sizeof(*g));
     atomic_init(&g->refs, 1);
     atomic_init(&g->claimed, false);
-    g->payload = rt_new();
-    rt_move(g->payload, item);
+    rt_move(&g->payload, item);
     rt_cell value = {.kind = SHARED, .v.group = g};
     rt_move(dst, &value);
 }
@@ -870,7 +897,7 @@ void prelude_try_claim(rt_cell *dst, rt_cell *handle) {
 }
 
 void prelude_claim_mut(rt_cell *dst, rt_cell *claim) {
-    rt_ref(dst, group_at(claim, CLAIM)->payload);
+    rt_ref(dst, &group_at(claim, CLAIM)->payload);
 }
 
 void prelude_release(rt_cell *dst, rt_cell *owner) {

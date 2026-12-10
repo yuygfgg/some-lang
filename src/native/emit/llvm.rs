@@ -61,6 +61,17 @@ impl Ir {
         LLVMDisposeBuilder(entry);
         slot
     }
+    pub fn bits_slot(&self) -> Value {
+        unsafe { self.fixed_slot(self.ty(Abi::I64), self.i64(1), c"bits") }
+    }
+    pub fn load_bits(&self, slot: Value) -> Value {
+        unsafe { LLVMBuildLoad2(self.builder, self.ty(Abi::I64), slot, c"".as_ptr()) }
+    }
+    pub fn store_bits(&self, slot: Value, bits: Value) {
+        unsafe {
+            LLVMBuildStore(self.builder, bits, slot);
+        }
+    }
     pub fn cell_slot(&self) -> Value {
         unsafe {
             let slot = self.fixed_slot(self.cell, self.i64(1), c"cell");
@@ -216,7 +227,10 @@ impl Ir {
         }
     }
     pub fn array_slot(&self, n: usize) -> Value {
-        unsafe { self.fixed_slot(self.ty(Abi::Ptr), self.i64(n.max(1) as u64), c"argv") }
+        if n == 0 {
+            return self.null();
+        }
+        unsafe { self.fixed_slot(self.ty(Abi::Ptr), self.i64(n as u64), c"argv") }
     }
     fn ptr_at(&self, p: Value, n: usize) -> Value {
         unsafe {

@@ -1,39 +1,55 @@
 use super::*;
-use crate::native::emit::scalar::numeric;
+use crate::native::emit::scalar::{constant_bits, numeric};
 
 impl Function<'_, '_> {
     pub(super) fn operand(&mut self, op: Operand) -> Result<Value> {
         match op {
-            Operand::Local(id) => Ok(self.local(id)),
+            Operand::Local(id) => match self.locals[id.index()] {
+                Slot::Cell(cell) => Ok(cell),
+                src @ Slot::Bits(_) => {
+                    let dst = self.scratch();
+                    Slot::Cell(dst).transfer(&mut self.module.ir, src, false);
+                    Ok(dst)
+                }
+            },
             Operand::Constant(id) => {
                 let dst = self.scratch();
-                self.constant(dst, id)?;
+                self.constant(Slot::Cell(dst), id)?;
                 Ok(dst)
             }
         }
     }
-    fn constant(&mut self, dst: Value, id: ConstantId) -> Result<()> {
+    fn constant(&mut self, dst: Slot, id: ConstantId) -> Result<()> {
         let pool = &self.module.checked.program.constants;
+        let constant = pool.get(id).ok_or("missing constant")?;
         let ir = &mut self.module.ir;
-        let bits = match pool.get(id).ok_or("missing constant")? {
-            Constant::Unit => 0,
-            Constant::Bool(b) => u64::from(*b),
-            Constant::Float32Bits(bits) => u64::from(*bits),
-            Constant::Float64Bits(bits) => *bits,
-            Constant::Int { bits, .. } => *bits as u64,
-            Constant::ByteString { .. } => {
-                let bytes = pool.bytes(id).ok_or("missing constant bytes")?;
-                let data = ir.bytes(bytes);
-                ir.call("rt_bytes", Void, &[dst, data, ir.i64(bytes.len() as u64)]);
-                return Ok(());
-            }
-        };
-        ir.call("rt_scalar", Void, &[dst, ir.i64(bits)]);
+        if let Some(bits) = constant_bits(constant) {
+            dst.write(ir, ir.i64(bits));
+        } else {
+            let Slot::Cell(cell) = dst else {
+                return Err("byte string in a scalar slot".into());
+            };
+            let bytes = pool.bytes(id).ok_or("missing constant bytes")?;
+            let data = ir.bytes(bytes);
+            ir.call("rt_bytes", Void, &[cell, data, ir.i64(bytes.len() as u64)]);
+        }
         Ok(())
     }
     pub(super) fn bits(&mut self, op: Operand) -> Result<Value> {
-        let cell = self.operand(op)?;
-        Ok(self.module.ir.call("rt_bits", I64, &[cell]))
+        match op {
+            Operand::Local(id) => Ok(self.locals[id.index()].read(&mut self.module.ir, false)),
+            Operand::Constant(id) => {
+                let bits = self
+                    .module
+                    .checked
+                    .program
+                    .constants
+                    .get(id)
+                    .and_then(constant_bits)
+                    .ok_or("expected numeric constant")?;
+                Ok(self.module.ir.i64(bits))
+            }
+        }
     }
     fn scalar_kind(&mut self, op: Operand) -> Result<usize> {
         let ty = match op {
@@ -54,10 +70,12 @@ impl Function<'_, '_> {
         match operation {
             StorageLive(_) => {}
             StorageDead(id) => {
-                self.module.ir.call("rt_drop", Void, &[self.local(*id)]);
+                if let Slot::Cell(cell) = self.locals[id.index()] {
+                    self.module.ir.call("rt_drop", Void, &[cell]);
+                }
             }
             CheckPlace(id) => {
-                self.place(*id)?;
+                self.slot(*id)?;
             }
             ResolvePlace { source, handle } => {
                 let src = self.place(*source)?.0;
@@ -66,7 +84,7 @@ impl Function<'_, '_> {
                     .call("rt_ref", Void, &[self.local(*handle), src]);
             }
             Constant { value, destination } => {
-                let dst = self.place(*destination)?.0;
+                let dst = self.slot(*destination)?;
                 self.constant(dst, *value)?;
             }
             Borrow {
@@ -92,14 +110,9 @@ impl Function<'_, '_> {
                 source,
                 destination,
             } => {
-                let src = self.place(*source)?.0;
-                let dst = self.place(*destination)?.0;
-                let name = if matches!(operation, Copy { .. }) {
-                    "rt_copy"
-                } else {
-                    "rt_move"
-                };
-                self.module.ir.call(name, Void, &[dst, src]);
+                let src = self.slot(*source)?;
+                let dst = self.slot(*destination)?;
+                dst.transfer(&mut self.module.ir, src, matches!(operation, Move { .. }));
             }
             Construct {
                 kind,
@@ -172,10 +185,10 @@ impl Function<'_, '_> {
             } => {
                 let ty = self.scalar_kind(*argument)?;
                 let v = self.bits(*argument)?;
-                let dst = self.place(*destination)?.0;
+                let dst = self.slot(*destination)?;
                 let ir = &mut self.module.ir;
                 let result = ir.call("rt_unary", I64, &[ir.i32(*op as usize), ir.i32(ty), v]);
-                ir.call("rt_scalar", Void, &[dst, result]);
+                dst.write(ir, result);
             }
             Binary {
                 op,
@@ -186,10 +199,10 @@ impl Function<'_, '_> {
                 let ty = self.scalar_kind(*left)?;
                 let a = self.bits(*left)?;
                 let b = self.bits(*right)?;
-                let dst = self.place(*destination)?.0;
+                let dst = self.slot(*destination)?;
                 let ir = &mut self.module.ir;
                 let result = ir.call("rt_binary", I64, &[ir.i32(*op as usize), ir.i32(ty), a, b]);
-                ir.call("rt_scalar", Void, &[dst, result]);
+                dst.write(ir, result);
             }
             Convert {
                 argument,
@@ -199,23 +212,27 @@ impl Function<'_, '_> {
                 let from = self.scalar_kind(*argument)?;
                 let to = numeric(&target.type_kind())?;
                 let v = self.bits(*argument)?;
-                let dst = self.place(*destination)?.0;
+                let dst = self.slot(*destination)?;
                 let ir = &mut self.module.ir;
                 let result = ir.call("rt_cast", I64, &[ir.i32(from), ir.i32(to), v]);
-                ir.call("rt_scalar", Void, &[dst, result]);
+                dst.write(ir, result);
             }
             Store {
                 destination,
                 incoming,
             } => {
-                let src = self.operand(*incoming)?;
-                self.module
-                    .ir
-                    .call("rt_move", Void, &[self.local(*destination), src]);
+                let dst = self.locals[destination.index()];
+                match *incoming {
+                    Operand::Local(src) => {
+                        dst.transfer(&mut self.module.ir, self.locals[src.index()], true)
+                    }
+                    Operand::Constant(id) => self.constant(dst, id)?,
+                }
             }
             Drop { target, .. } => {
-                let cell = self.place(*target)?.0;
-                self.module.ir.call("rt_drop", Void, &[cell]);
+                if let Slot::Cell(cell) = self.slot(*target)? {
+                    self.module.ir.call("rt_drop", Void, &[cell]);
+                }
             }
             Cleanup { set, .. } => {
                 let set = self
@@ -225,17 +242,26 @@ impl Function<'_, '_> {
                     .cleanup_sets
                     .get(*set)
                     .ok_or("missing MIR cleanup set")?;
-                let roots = set
-                    .roots
-                    .iter()
-                    .map(|&id| self.place(id).map(|p| p.0))
-                    .collect::<Result<Vec<_>>>()?;
-                let argv = self.argv(&roots);
-                self.module.ir.call(
-                    "rt_cleanup",
-                    Void,
-                    &[self.module.ir.i64(roots.len() as u64), argv],
-                );
+                let mut roots = Vec::new();
+                for &id in &set.roots {
+                    if let Slot::Cell(cell) = self.slot(id)? {
+                        roots.push(cell);
+                    }
+                }
+                match roots.as_slice() {
+                    [] => {}
+                    [cell] => {
+                        self.module.ir.call("rt_drop", Void, &[*cell]);
+                    }
+                    _ => {
+                        let argv = self.argv(&roots);
+                        self.module.ir.call(
+                            "rt_cleanup",
+                            Void,
+                            &[self.module.ir.i64(roots.len() as u64), argv],
+                        );
+                    }
+                }
             }
         }
         Ok(())

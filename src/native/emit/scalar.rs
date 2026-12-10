@@ -13,7 +13,7 @@ use llvm_sys::core::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scalar {
+pub(super) enum Scalar {
     Unit,
     Bool,
     Int(IntType),
@@ -50,7 +50,7 @@ impl Scalar {
 
     // The shared numeric runtime takes the low bits at the operand's width.
     // Conversions between these carriers are bit casts, including for NaNs.
-    fn from_bits(self, ir: &Ir, bits: Value) -> Value {
+    pub(super) fn from_bits(self, ir: &Ir, bits: Value) -> Value {
         unsafe {
             let narrow = LLVMBuildIntCast2(
                 ir.builder,
@@ -63,7 +63,20 @@ impl Scalar {
         }
     }
 
-    fn bits(self, ir: &Ir, value: Value) -> Value {
+    pub(super) fn take_cell(self, ir: &mut Ir, cell: Value) -> Value {
+        let bits = if self == Self::Unit {
+            ir.call("rt_drop", Abi::Void, &[cell]);
+            ir.i64(0)
+        } else {
+            ir.call("rt_take_bits", Abi::I64, &[cell])
+        };
+        self.from_bits(ir, bits)
+    }
+
+    pub(super) fn bits(self, ir: &Ir, value: Value) -> Value {
+        if self == Self::Unit {
+            return ir.i64(0);
+        }
         unsafe {
             let integer = LLVMBuildBitCast(
                 ir.builder,
@@ -91,6 +104,17 @@ pub(super) fn numeric(kind: &TypeKind) -> Result<usize> {
         .filter(|s| *s != Scalar::Unit)
         .map(Scalar::number)
         .ok_or_else(|| format!("native arithmetic needs a concrete scalar, got {kind:?}"))
+}
+
+pub(super) fn constant_bits(constant: &Constant) -> Option<u64> {
+    Some(match constant {
+        Constant::Unit => 0,
+        Constant::Bool(b) => u64::from(*b),
+        Constant::Int { bits, .. } => *bits as u64,
+        Constant::Float32Bits(bits) => u64::from(*bits),
+        Constant::Float64Bits(bits) => *bits,
+        Constant::ByteString { .. } => return None,
+    })
 }
 
 /// A recursive call group can keep its scalar ABI if every member qualifies.
@@ -174,7 +198,7 @@ pub(super) fn candidates(
     result
 }
 
-fn scalar_type(module: &Module<'_>, ty: TypeId) -> Scalar {
+pub(super) fn scalar_type(module: &Module<'_>, ty: TypeId) -> Scalar {
     Scalar::of(module.types.resolve(ty)).expect("scalar body has only scalar locals")
 }
 
@@ -217,20 +241,10 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
     {
         let cell = module.ir.array_get(module.ir.param(wrapper, 2), args.len());
         let ty = scalar_type(module, local.ty);
-        let bits = if ty == Scalar::Unit {
-            module.ir.i64(0)
-        } else {
-            module.ir.call("rt_bits", Abi::I64, &[cell])
-        };
-        args.push(ty.from_bits(&module.ir, bits));
-        module.ir.call("rt_drop", Abi::Void, &[cell]);
+        args.push(ty.take_cell(&mut module.ir, cell));
     }
     let ret = module.ir.invoke(function, &args);
-    let bits = if result == Scalar::Unit {
-        module.ir.i64(0)
-    } else {
-        result.bits(&module.ir, ret)
-    };
+    let bits = result.bits(&module.ir, ret);
     module
         .ir
         .call("rt_scalar", Abi::Void, &[module.ir.param(wrapper, 0), bits]);
@@ -370,14 +384,7 @@ impl Frame<'_, '_> {
             .constants
             .get(id)
             .ok_or("missing scalar constant")?;
-        let bits = match constant {
-            Constant::Unit => 0,
-            Constant::Bool(b) => *b as u64,
-            Constant::Int { bits, .. } => *bits as u64,
-            Constant::Float32Bits(bits) => *bits as u64,
-            Constant::Float64Bits(bits) => *bits,
-            Constant::ByteString { .. } => return Err("invalid scalar constant".into()),
-        };
+        let bits = constant_bits(constant).ok_or("invalid scalar constant")?;
         let ty = scalar_type(
             self.module,
             constant

@@ -168,6 +168,8 @@ fn float_casts_check_the_truncated_integer() {
         b"127 -128 0 -9223372036854775808 1",
     );
     for expression in [
+        "(-1.0) as u64",
+        "(-9223372036854777856.0) as i64",
         "128.0 as i8",
         "(-129.0) as i8",
         "18446744073709551616.0 as u64",
@@ -203,4 +205,21 @@ fn nan_is_unordered_at_both_float_widths() {
             b"0100001",
         );
     }
+}
+
+#[test]
+fn unsigned_64_bit_float_conversions_round_once_at_the_target_width() {
+    expect(
+        r#"
+        fn main() -> void {
+            let max = ~(0 as u64);
+            if ((max as f32) == 18446744073709551616.0) { print("F"); }
+            if ((max as f64) == 18446744073709551616.0) { print("D"); }
+            let tie: u64 = 9007199254740993;
+            print_i64((tie as f64) as i64);
+        }
+        "#,
+        0,
+        b"FD9007199254740992",
+    );
 }
