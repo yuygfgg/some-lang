@@ -290,7 +290,6 @@ fn finalized_mir_contains_only_concrete_operations() {
                     OperationKind::StorageLive(_)
                         | OperationKind::CheckPlace(_)
                         | OperationKind::StorageDead(_)
-                        | OperationKind::ResolvePlace { .. }
                         | OperationKind::Constant { .. }
                         | OperationKind::Copy { .. }
                         | OperationKind::Move { .. }

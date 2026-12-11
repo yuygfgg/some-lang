@@ -211,8 +211,23 @@ pub fn finalize_program(
         }
     }
 
-    let frame_layouts = build_frame_layouts(&typed_bodies, &request_map);
-    let cleanup_sets = build_cleanup_sets(typed_bodies.iter(), &frame_layouts);
+    let mut frame_layouts = build_frame_layouts(&typed_bodies, &request_map);
+    let mut cleanup_sets = build_cleanup_sets(typed_bodies.iter(), &frame_layouts);
+    if diagnostics.is_empty() && super::call_results::has_projected_calls(&typed_bodies) {
+        if let Err(errors) = super::call_results::expand_projected_calls(
+            &mut typed_bodies,
+            definitions,
+            types,
+            &signatures,
+            &mut frame_layouts,
+            &mut cleanup_sets,
+            &constants,
+        ) {
+            for error in errors {
+                diagnostics.push(error);
+            }
+        }
+    }
 
     // Verification asserts internal MIR invariants. It is skipped only when
     // every rejection is an explicit recovery placeholder; a real source error
@@ -1126,7 +1141,6 @@ fn written_place(kind: &OperationKind) -> Option<(PlaceId, Option<PlaceId>)> {
         OperationKind::StorageLive(_)
         | OperationKind::CheckPlace(_)
         | OperationKind::StorageDead(_)
-        | OperationKind::ResolvePlace { .. }
         | OperationKind::Store { .. }
         | OperationKind::Drop { .. }
         | OperationKind::Cleanup { .. } => None,
@@ -1322,11 +1336,14 @@ mod tests {
         let inference = inference_with(&[(3, i64_ty)]);
         let term = TypeTerm::Tuple(vec![
             TypeTerm::Var(TypeVarId::from_u32(3)),
-            TypeTerm::Internal(crate::types::InternalType::PlaceHandle),
+            TypeTerm::Internal(crate::types::InternalType::IteratorState),
         ]);
         let ty = materialize(&term, Some(&inference), &mut types).unwrap();
-        let handle = types.internal(crate::types::InternalType::PlaceHandle);
-        assert_eq!(types.get(ty), Some(&TypeKind::Tuple(vec![i64_ty, handle])));
+        let iterator = types.internal(crate::types::InternalType::IteratorState);
+        assert_eq!(
+            types.get(ty),
+            Some(&TypeKind::Tuple(vec![i64_ty, iterator]))
+        );
         let unbound = materialize(
             &TypeTerm::Var(TypeVarId::from_u32(9)),
             Some(&inference),

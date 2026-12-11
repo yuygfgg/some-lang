@@ -263,8 +263,6 @@ pub enum UnsupportedFeature {
     Suspend,
     /// Generator completion.
     CompleteGenerator,
-    /// Callable values.
-    Callable,
     /// Generator construction or resumption.
     GeneratorResume,
     /// A prepared generator frame layout is unavailable.
@@ -277,8 +275,6 @@ pub enum UnsupportedFeature {
     ForeignCall,
     /// An unsupported call argument convention.
     CallArgument,
-    /// An unsupported projection or aggregate.
-    Projection,
     /// An unsupported constant form.
     Constant,
     /// An unsupported body kind.
@@ -292,7 +288,6 @@ impl UnsupportedFeature {
             UnsupportedFeature::CleanupSet => "prepared cleanup sets are not implemented",
             UnsupportedFeature::Suspend => "generator suspension is not implemented",
             UnsupportedFeature::CompleteGenerator => "generator completion is not implemented",
-            UnsupportedFeature::Callable => "callable values are not implemented",
             UnsupportedFeature::GeneratorResume => "generator resume is not implemented",
             UnsupportedFeature::GeneratorFrameLayout => {
                 "a prepared generator frame layout is not available"
@@ -303,7 +298,6 @@ impl UnsupportedFeature {
             UnsupportedFeature::Intrinsic => "intrinsic dispatch is not implemented",
             UnsupportedFeature::ForeignCall => "a C function was called; use the native backend",
             UnsupportedFeature::CallArgument => "this call argument convention is not implemented",
-            UnsupportedFeature::Projection => "this projection is not implemented",
             UnsupportedFeature::Constant => "this constant form is not implemented",
             UnsupportedFeature::BodyKind => "this body kind is not implemented",
         }

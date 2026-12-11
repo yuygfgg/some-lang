@@ -381,15 +381,6 @@ pub fn transfer_operation_with_implementation(
     let Some(operation) = body.operation_at(point) else {
         return CheckedStep::bad();
     };
-    if matches!(
-        &operation.kind,
-        OperationKind::Construct {
-            kind: AggregateKind::CallableEnvironment(_),
-            ..
-        }
-    ) {
-        return CheckedStep::unsupported();
-    }
     if let OperationKind::Cleanup { set, .. } = &operation.kind {
         if shape.cleanup_set(*set).is_none() {
             return CheckedStep::unsupported();
@@ -4392,9 +4383,6 @@ fn operation_mentions_local(
             *candidate == local
         }
         OperationKind::CheckPlace(source) => place_mentions(*source),
-        OperationKind::ResolvePlace { source, handle } => {
-            place_mentions(*source) || *handle == local
-        }
         OperationKind::Constant { destination, .. }
         | OperationKind::Construct { destination, .. }
         | OperationKind::Borrow { destination, .. } => place_mentions(*destination),
@@ -5116,7 +5104,6 @@ fn is_supported_operation(kind: &OperationKind) -> bool {
         OperationKind::StorageLive(_)
             | OperationKind::CheckPlace(_)
             | OperationKind::StorageDead(_)
-            | OperationKind::ResolvePlace { .. }
             | OperationKind::Constant { .. }
             | OperationKind::Copy { .. }
             | OperationKind::Move { .. }
@@ -5329,7 +5316,13 @@ pub(super) fn destructor_access_failure(
             }
         });
     }
-    let destination = match kind {
+    let destination = assignment_destination(kind);
+    (destination.and_then(protected_access) == Some(super::facts::DropGuard::Receiver))
+        .then_some("cannot overwrite the active destructor receiver")
+}
+
+fn assignment_destination(kind: &OperationKind) -> Option<PlaceId> {
+    match kind {
         OperationKind::Copy { destination, .. }
         | OperationKind::Move { destination, .. }
         | OperationKind::Construct { destination, .. }
@@ -5343,9 +5336,7 @@ pub(super) fn destructor_access_failure(
             reason: crate::mir::CleanupReason::AssignmentOverwrite,
         } => Some(*target),
         _ => None,
-    };
-    (destination.and_then(protected_access) == Some(super::facts::DropGuard::Receiver))
-        .then_some("cannot overwrite the active destructor receiver")
+    }
 }
 
 fn apply_operation(
@@ -5359,6 +5350,29 @@ fn apply_operation(
     let BaseState::Reachable { may, must } = base else {
         return Applied::Continue(BaseState::Unreachable);
     };
+    // A vacant component can still be covered by a live loan of its parent.
+    // Check the owned path before overwrite cleanup can discard field facts.
+    let owned_field = assignment_destination(kind).and_then(|id| {
+        let path = body.place(id)?;
+        if path.is_direct()
+            || !path.projections.iter().all(|step| {
+                matches!(
+                    step,
+                    Projection::Field(_)
+                        | Projection::TupleField(_)
+                        | Projection::VariantPayload(_, _)
+                )
+            })
+        {
+            return None;
+        }
+        shape.slot_for_place(id, path)
+    });
+    if owned_field
+        .is_some_and(|field| access_conflicts_with_child_loan(shape, may, field, None, true))
+    {
+        return Applied::Bad;
+    }
     let destination = match *kind {
         OperationKind::Copy { destination, .. } | OperationKind::Move { destination, .. } => {
             Some(destination)
@@ -5433,7 +5447,7 @@ fn apply_operation_to_slot(
     let ok = match kind {
         OperationKind::StorageLive(local) => storage_live(shape, *local, &mut must),
         OperationKind::StorageDead(local) => storage_dead(shape, *local, &mut may, &mut must),
-        OperationKind::CheckPlace(_) | OperationKind::ResolvePlace { .. } => true,
+        OperationKind::CheckPlace(_) => true,
         OperationKind::Constant { destination, .. } => {
             if let Some((roles, target)) = shape
                 .borrow_roles(point)
@@ -5838,9 +5852,7 @@ fn key_after_operation(
 ) -> PartitionKey {
     let key = shape.canonical_partition_key(key);
     match kind {
-        OperationKind::StorageLive(_)
-        | OperationKind::CheckPlace(_)
-        | OperationKind::ResolvePlace { .. } => key,
+        OperationKind::StorageLive(_) | OperationKind::CheckPlace(_) => key,
         OperationKind::StorageDead(local) => match shape.direct_local_slot(*local) {
             Some(slot) => match shape.variant_position_for_slot(slot) {
                 Some(position) => key.with_label_at(position, ObservationLabel::Inactive),

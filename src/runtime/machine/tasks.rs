@@ -148,6 +148,7 @@ impl Machine<'_> {
             RuntimeError::new(RuntimeErrorKind::InvalidIdentity, "task storage is missing")
         })?;
         Ok(PlaceRef {
+            ty: entry.ty,
             cell,
             allocation: entry.allocation,
             footprint: self.storage.inline_footprint(cell),
@@ -175,9 +176,15 @@ impl Machine<'_> {
             .as_local()
             .ok_or_else(|| task_type_error("spawn requires an owned worker"))?;
         let worker = self.local_cell(index, local)?;
-        let RuntimeValue::Closure { body: target, .. } = self.storage.value(worker)? else {
+        let RuntimeValue::Closure {
+            body: target,
+            bindings,
+            ..
+        } = self.storage.value(worker)?
+        else {
             return Err(task_type_error("spawn expects a nullary callable"));
         };
+        let bindings = bindings.clone();
         let target = self
             .program
             .body(*target)
@@ -195,7 +202,7 @@ impl Machine<'_> {
         }
         let destination = self.resolve_place(body, index, destination)?;
         self.ensure_vacant(&destination)?;
-        let activation = self.make_activation(target.id)?;
+        let activation = self.make_activation(target.id, bindings)?;
         let environment = self
             .storage
             .allocate_root(self.storage.cell(worker).unwrap().ty)?;
@@ -326,9 +333,8 @@ impl Machine<'_> {
         &mut self,
         kind: IntrinsicKind,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         if kind == IntrinsicKind::RequestCancel {
@@ -351,9 +357,8 @@ impl Machine<'_> {
                 return Err(task_type_error("cancel_requested takes no arguments"));
             }
             let value = self.tasks.entries[&self.current_task()].cancelled;
-            let destination = self.resolve_place(body, index, destination)?;
-            self.clear_intrinsic_result(&destination);
-            self.install_simple(&destination, RuntimeValue::Bool(value), span)?;
+
+            self.install_simple(destination, RuntimeValue::Bool(value), span)?;
         }
         Ok(())
     }

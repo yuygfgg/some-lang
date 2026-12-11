@@ -17,11 +17,11 @@ use some_lang::mir::{
     LocalRole, Operand, OperationKind, Place, Projection, TerminatorKind,
 };
 use some_lang::runtime::{
-    AbortReasonKind, AggregateShape, ExecutionLimit, ExecutionLimits, ExecutionOutcome,
-    FieldLayout, Machine, ObservedValue, RecordLayout, ResourceErrorKind, RuntimeErrorKind,
-    RuntimeLayouts, RuntimeProgram, TraceEvent, TraceEventKind, TraceSink, VariantLayout,
+    AbortReasonKind, AggregateShape, ExecutionLimit, ExecutionLimits, ExecutionOutcome, Machine,
+    ObservedValue, ResourceErrorKind, RuntimeErrorKind, RuntimeLayouts, RuntimeProgram, TraceEvent,
+    TraceEventKind, TraceSink, VariantLayout,
 };
-use some_lang::types::{IntType, RefMode, TypeDefKind, TypeKind};
+use some_lang::types::{IntType, RefMode, TypeKind};
 
 use program::{body_id, returned};
 use support::mir_builder::{value_argument, ProgramBuilder};
@@ -39,29 +39,7 @@ fn compile_and_analyze(text: &str) -> CompiledProgram {
 }
 
 fn runtime_for(program: CompiledProgram) -> RuntimeProgram {
-    let mut layouts = RuntimeLayouts::new();
-    for (_, id) in program.definitions.type_names() {
-        let Some(definition) = program.definitions.type_def(id) else {
-            continue;
-        };
-        match &definition.kind {
-            TypeDefKind::Struct { fields } => {
-                layouts.add_record(RecordLayout::new(
-                    definition.id,
-                    fields
-                        .iter()
-                        .map(|field| FieldLayout::new(field.id, field.ty))
-                        .collect(),
-                ));
-            }
-            TypeDefKind::Enum { variants } => {
-                for variant in variants {
-                    layouts.add_variant(VariantLayout::new(variant.id, variant.payload.clone()));
-                }
-            }
-            TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {}
-        }
-    }
+    let layouts = some_lang::driver::build_layouts(&program.definitions, &program.types);
     RuntimeProgram::new(
         program.signatures,
         program.constants,

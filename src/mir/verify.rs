@@ -140,10 +140,9 @@ impl<'a> VerifyContext<'a> {
                         "reachable control flow ends in Unreachable",
                     )),
                     TerminatorKind::Call { destination, .. }
-                        if body
-                            .place(*destination)
-                            .and_then(|p| body.local_type(p.base))
-                            .and_then(|ty| types.get(*ty))
+                        if self
+                            .place_type(body, *destination)
+                            .and_then(|ty| types.get(ty))
                             == Some(&TypeKind::Never) => {}
                     kind => pending.extend(super::successors(kind)),
                 }
@@ -486,13 +485,6 @@ impl<'a> VerifyContext<'a> {
                 self.check_local(body, *local, source, issues);
             }
             OperationKind::CheckPlace(place) => self.check_place_id(body, *place, source, issues),
-            OperationKind::ResolvePlace {
-                source: place,
-                handle,
-            } => {
-                self.check_place_id(body, *place, source, issues);
-                self.check_local(body, *handle, source, issues);
-            }
             OperationKind::Constant { value, destination } => {
                 self.check_place_id(body, *destination, source, issues);
                 let operand = Operand::Constant(*value);
@@ -1619,7 +1611,6 @@ impl<'a> VerifyContext<'a> {
                         .collect(),
                 )
             }
-            (AggregateKind::CallableEnvironment(_), _) => return,
             _ => None,
         };
         if !expected.is_some_and(|items| {

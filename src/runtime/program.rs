@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ids::{BodyId, FieldId, IntrinsicId, TypeDefId, TypeId, VariantId};
+use crate::ids::{BodyId, FieldId, GenericParamId, IntrinsicId, TypeDefId, TypeId, VariantId};
 use crate::mir::FrameLayouts;
 use crate::mir::{
     build_cleanup_sets, CleanupSet, CleanupSetTable, ConstantPool, SignatureTable, TypedBody,
@@ -14,12 +14,12 @@ use crate::mir::{
 use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
 
-/// One record field and its concrete type.
+/// One record field and its declared type template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldLayout {
     /// The declared field identity.
     pub field: FieldId,
-    /// The resolved field type used to allocate component cells.
+    /// The field type before substitution of the enclosing record parameters.
     pub ty: TypeId,
 }
 
@@ -56,7 +56,7 @@ impl RecordLayout {
 pub struct VariantLayout {
     /// The variant identity.
     pub variant: VariantId,
-    /// Payload component types in order.
+    /// Payload type templates in declaration order.
     pub payload: Vec<TypeId>,
 }
 
@@ -70,6 +70,7 @@ impl VariantLayout {
 /// Explicit aggregate layout inputs for the concrete interpreter.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeLayouts {
+    parameters: BTreeMap<TypeDefId, Vec<GenericParamId>>,
     records: BTreeMap<TypeDefId, RecordLayout>,
     variants: BTreeMap<VariantId, VariantLayout>,
     boxes: BTreeMap<TypeId, TypeId>,
@@ -79,6 +80,15 @@ impl RuntimeLayouts {
     /// Create empty layouts.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Register the nominal parameters used in field and variant payload declarations.
+    pub fn set_parameters(&mut self, definition: TypeDefId, parameters: Vec<GenericParamId>) {
+        self.parameters.insert(definition, parameters);
+    }
+
+    pub(super) fn parameters(&self, definition: TypeDefId) -> &[GenericParamId] {
+        self.parameters.get(&definition).map_or(&[], Vec::as_slice)
     }
 
     /// Register a record layout.

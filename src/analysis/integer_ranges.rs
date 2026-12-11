@@ -195,7 +195,7 @@ impl BlockState {
                 self.forget(place(target).base);
                 return;
             }
-            StorageDead(local) | StorageLive(local) | ResolvePlace { handle: local, .. } => {
+            StorageDead(local) | StorageLive(local) => {
                 self.forget(local);
                 return;
             }
@@ -303,8 +303,7 @@ pub(super) fn prove(
                 } => {
                     safe.insert(ProgramPoint::new(id, index as u32));
                 }
-                OperationKind::Borrow { source, .. }
-                | OperationKind::ResolvePlace { source, .. } => {
+                OperationKind::Borrow { source, .. } => {
                     aliased.insert(body.place(source).expect("verified place").base);
                 }
                 _ => {}

@@ -204,8 +204,6 @@ pub enum AggregateShape {
         variant: VariantId,
         payload_types: Vec<TypeId>,
     },
-    /// A callable environment aggregate.
-    CallableEnvironment { definition: TypeDefId },
 }
 
 impl AggregateShape {
@@ -222,7 +220,6 @@ impl AggregateShape {
                 usize::try_from(*length).map_err(|_| LayoutError::Overflow)?
             }
             AggregateShape::Variant { payload_types, .. } => payload_types.len(),
-            AggregateShape::CallableEnvironment { .. } => 0,
         };
         let mut component_types = Vec::new();
         component_types
@@ -241,7 +238,6 @@ impl AggregateShape {
             AggregateShape::Variant { payload_types, .. } => {
                 component_types.extend(payload_types.iter().copied())
             }
-            AggregateShape::CallableEnvironment { .. } => {}
         }
         Ok(component_types)
     }
@@ -306,6 +302,8 @@ pub enum RuntimeValue {
     /// the closure body that projects those fields through its hidden
     /// environment parameter.
     Closure {
+        /// Concrete generic bindings retained by this instance.
+        bindings: crate::types::TypeSubstitution,
         /// The closure body that owns this environment.
         body: BodyId,
         /// Capture field cells in explicit-then-implicit order.
@@ -320,6 +318,8 @@ pub enum RuntimeValue {
     /// references. `outward_loans` records loans created by the most recent
     /// yielded value while that value is held outside the frame.
     GeneratorFrame {
+        /// Concrete generic bindings retained by this instance.
+        bindings: crate::types::TypeSubstitution,
         /// The generator body that owns this frame.
         body: BodyId,
         /// The current prepared frame state.

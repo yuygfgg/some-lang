@@ -511,11 +511,6 @@ impl<'a> BodyBuilder<'a> {
         self.emit(OperationKind::StorageDead(local));
     }
 
-    /// Emit `ResolvePlace`.
-    pub fn emit_resolve_place(&mut self, source: PlaceId, handle: LocalId) {
-        self.emit(OperationKind::ResolvePlace { source, handle });
-    }
-
     /// Emit `Constant`.
     pub fn emit_constant(&mut self, value: ConstantId, destination: PlaceId) {
         self.emit(OperationKind::Constant { value, destination });

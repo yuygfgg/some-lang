@@ -162,7 +162,7 @@ impl Proof<'_> {
                 return;
             }
             CheckPlace(_) => return,
-            StorageLive(local) | StorageDead(local) | ResolvePlace { handle: local, .. } => {
+            StorageLive(local) | StorageDead(local) => {
                 self.take(state, field, &Place::direct(local));
                 return;
             }
@@ -311,8 +311,7 @@ pub(super) fn prove(
         }
         for (index, operation) in block.operations.iter().enumerate() {
             match operation.kind {
-                OperationKind::Borrow { source, .. }
-                | OperationKind::ResolvePlace { source, .. } => {
+                OperationKind::Borrow { source, .. } => {
                     if let Some(place) = body.place(source) {
                         aliased.insert(place.base);
                     }

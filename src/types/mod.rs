@@ -135,7 +135,6 @@ pub enum RefMode {
 /// Compiler-internal types with a fixed open set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InternalType {
-    PlaceHandle,
     IteratorState,
     /// A callable environment package transported through a closure body's
     /// hidden first parameter and a callable call's hidden first argument.

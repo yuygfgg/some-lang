@@ -1495,6 +1495,17 @@ impl<'a> ProgramSolver<'a> {
                 Some(point),
             ));
         };
+        if !self.bodies[&caller_body]
+            .place(*destination)
+            .is_some_and(|place| place.is_direct())
+        {
+            self.mark_bad_at(
+                context,
+                point,
+                "call result requires a local carrier".to_owned(),
+            );
+            return Ok(());
+        }
         if let CallTarget::Intrinsic(intrinsic) = target {
             return self.process_intrinsic(
                 context,
@@ -4556,7 +4567,7 @@ fn unsupported_operation_feature(kind: &OperationKind) -> UnsupportedFeature {
     match kind {
         OperationKind::Cleanup { .. } => UnsupportedFeature::Cleanup,
         OperationKind::Construct {
-            kind: AggregateKind::ClosureEnvironment { .. } | AggregateKind::CallableEnvironment(_),
+            kind: AggregateKind::ClosureEnvironment { .. },
             ..
         } => UnsupportedFeature::Callable,
         OperationKind::Unary { .. }

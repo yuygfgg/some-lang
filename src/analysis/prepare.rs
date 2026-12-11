@@ -1016,9 +1016,6 @@ fn local_write_sources(
                     };
                     record(*destination, source);
                 }
-                OperationKind::ResolvePlace { handle, .. } => {
-                    record(*handle, LocalWriteSource::Other);
-                }
                 OperationKind::Borrow {
                     source,
                     mode: RefMode::Exclusive,
@@ -1244,7 +1241,7 @@ fn analyze_array_lengths(
                         record(local, LengthSource::Other);
                     }
                 }
-                OperationKind::CheckPlace(_) | OperationKind::ResolvePlace { .. } => {}
+                OperationKind::CheckPlace(_) => {}
                 OperationKind::StorageLive(_)
                 | OperationKind::StorageDead(_)
                 | OperationKind::Drop { .. }
@@ -1512,7 +1509,6 @@ fn analyze_array_path_lengths(
                     }
                 }
                 OperationKind::CheckPlace(_)
-                | OperationKind::ResolvePlace { .. }
                 | OperationKind::StorageLive(_)
                 | OperationKind::StorageDead(_)
                 | OperationKind::Drop { .. }

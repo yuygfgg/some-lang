@@ -162,7 +162,6 @@ fn straight_line_let_assignment_order_and_local_shape() {
             OperationKind::StorageLive(_) => "StorageLive",
             OperationKind::StorageDead(_) => "StorageDead",
             OperationKind::CheckPlace(_) => "CheckPlace",
-            OperationKind::ResolvePlace { .. } => "ResolvePlace",
             OperationKind::Cleanup { .. } => "Cleanup",
         })
         .collect();

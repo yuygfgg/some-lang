@@ -727,14 +727,6 @@ impl RoleInterpretation {
             };
             let fields: &[CellId] = match value {
                 Ok(RuntimeValue::Closure { fields, .. }) => fields,
-                Ok(RuntimeValue::Aggregate(value))
-                    if matches!(
-                        value.shape,
-                        crate::runtime::value::AggregateShape::CallableEnvironment { .. }
-                    ) =>
-                {
-                    &value.components
-                }
                 _ => &[],
             };
             for (&slot, &cell) in slots.iter().zip(fields) {
@@ -1124,10 +1116,6 @@ pub fn observe_parts(
             if live && can_write {
                 let controls_environment = match storage.value(root) {
                     Ok(RuntimeValue::Closure { .. }) => true,
-                    Ok(RuntimeValue::Aggregate(value)) => matches!(
-                        value.shape,
-                        crate::runtime::value::AggregateShape::CallableEnvironment { .. }
-                    ),
                     Ok(RuntimeValue::Reference(reference))
                         if reference.mode == RefMode::Exclusive =>
                     {

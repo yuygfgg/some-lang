@@ -26,7 +26,6 @@ pub fn visit_operands(kind: &OperationKind, f: &mut impl FnMut(&Operand)) {
         OperationKind::StorageLive(_)
         | OperationKind::CheckPlace(_)
         | OperationKind::StorageDead(_)
-        | OperationKind::ResolvePlace { .. }
         | OperationKind::Constant { .. }
         | OperationKind::Copy { .. }
         | OperationKind::Move { .. }
@@ -58,9 +57,7 @@ pub fn visit_terminator_operands(kind: &TerminatorKind, f: &mut impl FnMut(&Oper
 /// Visit place references in one operation.
 pub fn visit_places(kind: &OperationKind, f: &mut impl FnMut(PlaceId)) {
     match kind {
-        OperationKind::CheckPlace(source) | OperationKind::ResolvePlace { source, .. } => {
-            f(*source)
-        }
+        OperationKind::CheckPlace(source) => f(*source),
         OperationKind::Constant { destination, .. } => f(*destination),
         OperationKind::Copy {
             source,

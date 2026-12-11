@@ -167,9 +167,7 @@ impl<'m, 'a> Function<'m, 'a> {
         let mut addressed = vec![false; self.body.locals.len()];
         for (_, block) in self.body.iter_blocks() {
             for op in &block.operations {
-                if let OperationKind::Borrow { source, .. }
-                | OperationKind::ResolvePlace { source, .. } = op.kind
-                {
+                if let OperationKind::Borrow { source, .. } = op.kind {
                     addressed[self.body.places[source].base.index()] = true;
                 }
             }

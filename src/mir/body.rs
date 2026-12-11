@@ -44,11 +44,7 @@ pub enum LocalRole {
     Parameter,
     /// A source binding.
     Binding,
-    /// A compiler temporary, including resolved-place handles.
-    ///
-    /// A `PlaceHandle` is a temporary whose type is
-    /// `types::InternalType::PlaceHandle`; it records an evaluated destination
-    /// without granting access and has no separate lowering representation here.
+    /// A compiler temporary.
     Temporary,
     /// The body's return carrier.
     Return,
@@ -189,10 +185,6 @@ pub enum OperationKind {
     StorageDead(LocalId),
     /// Evaluate a projection for its bounds and address checks, without reading its value.
     CheckPlace(PlaceId),
-    /// Evaluate a place into a saved `PlaceHandle` local.
-    ///
-    /// The handle local has role `Temporary` and the internal place-handle type.
-    ResolvePlace { source: PlaceId, handle: LocalId },
     /// Install a constant into a destination place.
     Constant {
         value: ConstantId,
@@ -269,8 +261,6 @@ pub enum AggregateKind {
     Record(TypeDefId),
     /// One variant and its payload arity.
     Variant(VariantId, u32),
-    /// A callable environment aggregate.
-    CallableEnvironment(TypeDefId),
     /// A closure environment aggregate owned by one closure body.
     ///
     /// The fields are the capture values in explicit-then-implicit environment
@@ -489,6 +479,16 @@ impl CleanupSetTable {
         self.entries.insert(set.id, set)
     }
 
+    pub(super) fn add_scoped_root(&mut self, body: BodyId, scope: ScopeId, place: PlaceId) {
+        for set in self.entries.values_mut() {
+            if set.body == body
+                && (set.scope == Some(scope) || set.scope_boundaries.contains(&scope))
+            {
+                set.roots.push(place);
+            }
+        }
+    }
+
     /// Resolve one cleanup set.
     pub fn get(&self, id: CleanupSetId) -> Option<&CleanupSet> {
         self.entries.get(&id)
@@ -655,7 +655,9 @@ pub enum TerminatorKind {
     /// Call a direct body, callable place, generator operation, or intrinsic.
     ///
     /// `type_arguments` records the instantiated generic arguments in callee
-    /// declaration order. It is empty for a non-generic callee.
+    /// declaration order. It is empty for a non-generic callee. Capability analysis
+    /// transports the result through a local. A field assignment uses a separate
+    /// checked move on the continuation edge (see `call_results`).
     Call {
         site: CallSiteId,
         target: CallTarget,

@@ -22,11 +22,11 @@ use some_lang::driver::{
 use some_lang::dump::DumpMode;
 use some_lang::ids::{BodyId, Span, TypeId};
 use some_lang::runtime::{
-    ExecutionLimits, ExecutionOutcome, FieldLayout, Machine, ObservedValue, ParseI64Layout,
-    RecordLayout, RuntimeLayouts, RuntimePrelude, RuntimeProgram, VariantLayout,
+    ExecutionLimits, ExecutionOutcome, Machine, ObservedValue, ParseI64Layout, RuntimePrelude,
+    RuntimeProgram,
 };
 use some_lang::source::SourceMap;
-use some_lang::types::definitions::{Definitions, TypeDefKind};
+use some_lang::types::definitions::Definitions;
 use some_lang::types::{IntType, TypeKind};
 
 const CORPUS_ROOT: &str = "tests/cases/regression";
@@ -1226,29 +1226,7 @@ fn execute_body(machine: &mut Machine<'_>, body: BodyId) -> Result<ObservedValue
 }
 
 fn runtime_for(program: CompiledProgram) -> RuntimeProgram {
-    let mut layouts = RuntimeLayouts::new();
-    for (_, id) in program.definitions.type_names() {
-        let Some(definition) = program.definitions.type_def(id) else {
-            continue;
-        };
-        match &definition.kind {
-            TypeDefKind::Struct { fields } => {
-                layouts.add_record(RecordLayout::new(
-                    definition.id,
-                    fields
-                        .iter()
-                        .map(|field| FieldLayout::new(field.id, field.ty))
-                        .collect(),
-                ));
-            }
-            TypeDefKind::Enum { variants } => {
-                for variant in variants {
-                    layouts.add_variant(VariantLayout::new(variant.id, variant.payload.clone()));
-                }
-            }
-            TypeDefKind::Builtin(_) | TypeDefKind::ForeignHandle => {}
-        }
-    }
+    let layouts = some_lang::driver::build_layouts(&program.definitions, &program.types);
     let prelude = RuntimePrelude {
         parse_i64: parse_i64_layout(&program.definitions),
         result_definition: program.definitions.prelude_type_ids().map(|ids| ids.result),

@@ -22,7 +22,7 @@ use crate::mir::{
     UnaryOp,
 };
 use crate::types::prelude::IntrinsicKind;
-use crate::types::{IntType, RefMode, TypeKind};
+use crate::types::{IntType, RefMode, TypeInterner, TypeKind, TypeSubstitution};
 
 use super::domains::DomainStore;
 use super::error::{
@@ -54,8 +54,8 @@ pub struct Activation {
     pub id: ActivationId,
     /// The executing body.
     pub body: BodyId,
-    /// Admitted type arguments for this activation.
-    pub type_arguments: Vec<TypeId>,
+    /// Enclosing or declared parameters bound to concrete runtime types.
+    pub bindings: TypeSubstitution,
     /// Root local cells indexed by `LocalId`.
     pub locals: Vec<CellId>,
     /// The next operation or terminator in this activation.
@@ -117,6 +117,7 @@ enum Step {
 }
 
 struct PlaceRef {
+    ty: TypeId,
     cell: CellId,
     allocation: AllocationId,
     footprint: BTreeSet<CellId>,
@@ -151,6 +152,7 @@ struct ArraySnapshot {
 /// A cloned generator frame header used while the storage value is borrowed.
 #[derive(Debug, Clone)]
 struct FrameSnapshot {
+    bindings: TypeSubstitution,
     body: BodyId,
     state: FrameStateId,
     locals: Vec<CellId>,
@@ -241,6 +243,7 @@ struct ProgramConstant {
 /// The complete concrete machine.
 pub struct Machine<'a> {
     program: &'a RuntimeProgram,
+    types: TypeInterner,
     /// Concrete storage.
     pub storage: Storage,
     /// Ownership and delegation tokens.
@@ -284,6 +287,7 @@ impl<'a> Machine<'a> {
     pub fn new(program: &'a RuntimeProgram, limits: ExecutionLimits) -> Self {
         Self {
             program,
+            types: program.types.clone(),
             storage: Storage::new(),
             permissions: PermissionStore::new(),
             loans: LoanStore::new(),
@@ -364,7 +368,10 @@ impl<'a> Machine<'a> {
                 return self.outcome_incomplete(ExecutionLimit::Instructions, point);
             }
         }
-        let activation = match self.make_activation(entry) {
+        let activation = match self
+            .body_bindings(entry, &[])
+            .and_then(|bindings| self.make_activation(entry, bindings))
+        {
             Ok(activation) => activation,
             Err(error) => {
                 return self.outcome_error(error, ProgramPoint::new(BlockId::from_u32(0), 0))
@@ -414,6 +421,11 @@ impl<'a> Machine<'a> {
     /// Access the runtime program.
     pub fn program(&self) -> &'a RuntimeProgram {
         self.program
+    }
+
+    /// Type table for concrete cells, including instances created during execution.
+    pub fn types(&self) -> &TypeInterner {
+        &self.types
     }
 
     /// Access the concrete storage.
@@ -469,7 +481,38 @@ impl<'a> Machine<'a> {
             .set_site(loan, activation.body, activation.point, output);
     }
 
-    fn make_activation(&mut self, body_id: BodyId) -> ExecResult<Activation> {
+    fn body_bindings(&self, body_id: BodyId, arguments: &[TypeId]) -> ExecResult<TypeSubstitution> {
+        let signature = self
+            .program
+            .body(body_id)
+            .and_then(|body| self.program.signatures.get(body.signature))
+            .ok_or_else(|| {
+                RuntimeError::new(
+                    RuntimeErrorKind::UnknownBody,
+                    format!("missing signature for body {body_id}"),
+                )
+            })?;
+        if signature.generic_params.len() != arguments.len() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::TypeMismatch,
+                format!("wrong type argument count for body {body_id}"),
+            )
+            .into());
+        }
+        Ok(TypeSubstitution::from_pairs(
+            signature
+                .generic_params
+                .iter()
+                .copied()
+                .zip(arguments.iter().copied()),
+        ))
+    }
+
+    fn make_activation(
+        &mut self,
+        body_id: BodyId,
+        bindings: TypeSubstitution,
+    ) -> ExecResult<Activation> {
         if self.program.is_foreign_body(body_id) {
             return Err(InterpreterError::Unsupported(
                 UnsupportedFeature::ForeignCall,
@@ -501,7 +544,8 @@ impl<'a> Machine<'a> {
             while locals.len() <= index {
                 locals.push(CellId::from_u64(u64::MAX));
             }
-            let cell = self.storage.allocate_root(decl.ty)?;
+            let ty = self.types.substitute(decl.ty, &bindings);
+            let cell = self.storage.allocate_root(ty)?;
             let allocation = self
                 .storage
                 .cell(cell)
@@ -515,7 +559,7 @@ impl<'a> Machine<'a> {
             self.trace.push(TraceEvent::Allocation {
                 allocation,
                 cell,
-                ty: decl.ty,
+                ty,
             });
             locals[index] = cell;
         }
@@ -523,7 +567,7 @@ impl<'a> Machine<'a> {
         Ok(Activation {
             id,
             body: body_id,
-            type_arguments: Vec::new(),
+            bindings,
             locals,
             point: ProgramPoint::new(body.entry, 0),
             return_to: None,
@@ -606,9 +650,6 @@ impl<'a> Machine<'a> {
                 self.resolve_place(body, index, *place)?;
                 Ok(())
             }
-            OperationKind::ResolvePlace { .. } => Err(InterpreterError::Unsupported(
-                UnsupportedFeature::Projection,
-            )),
             OperationKind::Constant { value, destination } => {
                 let value = self.constant_value(*value)?;
                 let destination = self.resolve_place(body, index, *destination)?;
@@ -648,7 +689,6 @@ impl<'a> Machine<'a> {
             } => {
                 let destination_ref = self.resolve_place(body, index, *destination)?;
                 self.construct(
-                    body,
                     index,
                     kind,
                     fields,
@@ -1084,7 +1124,7 @@ impl<'a> Machine<'a> {
                 | Projection::Index(_)
                 | Projection::IndexCursor(_)
                 | Projection::Subslice { .. } => {
-                    self.ensure_aggregate_skeleton(cell)?;
+                    self.ensure_aggregate_skeleton(cell, &authority)?;
                 }
                 Projection::VariantPayload(_, _) | Projection::Dereference => {}
             }
@@ -1327,12 +1367,54 @@ impl<'a> Machine<'a> {
             None => self.storage.inline_footprint(cell),
         };
         Ok(PlaceRef {
+            ty: entry.ty,
             cell,
             allocation,
             footprint,
             authority,
             sequence,
             temporary,
+        })
+    }
+
+    fn layout_bindings(&self, ty: TypeId) -> ExecResult<TypeSubstitution> {
+        let Some(TypeKind::Nominal {
+            definition,
+            arguments,
+        }) = self.types.get(ty)
+        else {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidLayout,
+                "expected a nominal aggregate type",
+            )
+            .into());
+        };
+        let parameters = self.program.layouts.parameters(*definition);
+        if parameters.len() != arguments.len() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidLayout,
+                format!("wrong number of layout parameters for {definition}"),
+            )
+            .into());
+        }
+        Ok(TypeSubstitution::from_pairs(
+            parameters.iter().copied().zip(arguments.iter().copied()),
+        ))
+    }
+
+    fn record_shape(
+        &mut self,
+        layout: &super::program::RecordLayout,
+        ty: TypeId,
+    ) -> ExecResult<AggregateShape> {
+        let bindings = self.layout_bindings(ty)?;
+        Ok(AggregateShape::Record {
+            definition: layout.definition,
+            fields: layout
+                .fields
+                .iter()
+                .map(|field| (field.field, self.types.substitute(field.ty, &bindings)))
+                .collect(),
         })
     }
 
@@ -1343,7 +1425,11 @@ impl<'a> Machine<'a> {
     /// before a field or inline-index projection can name a component. Every
     /// component starts vacant; dropping or moving the aggregate later only
     /// touches components that actually hold a value.
-    fn ensure_aggregate_skeleton(&mut self, cell: CellId) -> ExecResult<()> {
+    fn ensure_aggregate_skeleton(
+        &mut self,
+        cell: CellId,
+        authority: &BTreeSet<LoanInstanceId>,
+    ) -> ExecResult<()> {
         if !self.storage.is_live(cell) {
             return Ok(());
         }
@@ -1355,7 +1441,7 @@ impl<'a> Machine<'a> {
         }
         let ty = entry.ty;
         let allocation = entry.allocation;
-        let shape = match self.program.types.get(ty) {
+        let shape = match self.types.get(ty) {
             Some(TypeKind::Tuple(element_types)) => AggregateShape::Tuple {
                 element_types: element_types.clone(),
             },
@@ -1367,18 +1453,12 @@ impl<'a> Machine<'a> {
                 definition,
                 arguments: _,
             }) => match self.program.layouts.record(*definition) {
-                Some(layout) => AggregateShape::Record {
-                    definition: *definition,
-                    fields: layout
-                        .fields
-                        .iter()
-                        .map(|field| (field.field, field.ty))
-                        .collect(),
-                },
+                Some(layout) => self.record_shape(layout, ty)?,
                 None => return Ok(()),
             },
             _ => return Ok(()),
         };
+        self.check_access(cell, true, authority)?;
         let component_types = shape
             .component_types()
             .map_err(|_| InterpreterError::Limit(ExecutionLimit::Capacity))?;
@@ -1401,6 +1481,7 @@ impl<'a> Machine<'a> {
                 RuntimeValue::Aggregate(AggregateValue { shape, components }),
             )
             .map_err(InterpreterError::Resource)?;
+        self.extend_authorized_targets(cell, authority);
         self.trace.push(TraceEvent::CellWrite { cell });
         Ok(())
     }
@@ -1729,7 +1810,7 @@ impl<'a> Machine<'a> {
         })?;
         match constant {
             Constant::Int { ty, bits } => {
-                let ty = match self.program.types.get(*ty) {
+                let ty = match self.types.get(*ty) {
                     Some(TypeKind::Integer(ty)) => *ty,
                     _ => {
                         return Err(InterpreterError::Runtime(RuntimeError::new(
@@ -1849,7 +1930,7 @@ impl<'a> Machine<'a> {
                 "runtime prelude is missing the exact interned u8 type",
             )));
         };
-        match self.program.types.get(id) {
+        match self.types.get(id) {
             Some(TypeKind::Integer(IntType::U8)) => Ok(id),
             _ => Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::InvalidLayout,
@@ -1926,7 +2007,7 @@ impl<'a> Machine<'a> {
         let Some(target) =
             self.storage
                 .cell(cell)
-                .and_then(|entry| match self.program.types.get(entry.ty) {
+                .and_then(|entry| match self.types.get(entry.ty) {
                     Some(TypeKind::Integer(ty)) => Some(*ty),
                     _ => None,
                 })
@@ -2374,7 +2455,6 @@ impl<'a> Machine<'a> {
 
     fn construct(
         &mut self,
-        body: &TypedBody,
         index: usize,
         kind: &AggregateKind,
         fields: &[crate::mir::Operand],
@@ -2395,7 +2475,13 @@ impl<'a> Machine<'a> {
                     )));
                 }
                 let shape = AggregateShape::Tuple {
-                    element_types: types.clone(),
+                    element_types: types
+                        .iter()
+                        .map(|ty| {
+                            self.types
+                                .substitute(*ty, &self.activations[index].bindings)
+                        })
+                        .collect(),
                 };
                 self.construct_aggregate(shape, fields, index, destination, span)
             }
@@ -2416,14 +2502,7 @@ impl<'a> Machine<'a> {
                         ),
                     )));
                 }
-                let shape = AggregateShape::Record {
-                    definition: *definition,
-                    fields: layout
-                        .fields
-                        .iter()
-                        .map(|field| (field.field, field.ty))
-                        .collect(),
-                };
+                let shape = self.record_shape(layout, destination.ty)?;
                 self.construct_aggregate(shape, fields, index, destination, span)
             }
             AggregateKind::Variant(variant, arity) => {
@@ -2439,9 +2518,14 @@ impl<'a> Machine<'a> {
                         format!("variant {variant} payload arity does not match"),
                     )));
                 }
+                let bindings = self.layout_bindings(destination.ty)?;
                 let shape = AggregateShape::Variant {
                     variant: *variant,
-                    payload_types: layout.payload.clone(),
+                    payload_types: layout
+                        .payload
+                        .iter()
+                        .map(|ty| self.types.substitute(*ty, &bindings))
+                        .collect(),
                 };
                 self.construct_aggregate(shape, fields, index, destination, span)
             }
@@ -2455,8 +2539,11 @@ impl<'a> Machine<'a> {
                         ),
                     )));
                 }
+                let element = self
+                    .types
+                    .substitute(*element, &self.activations[index].bindings);
                 let shape = AggregateShape::InlineArray {
-                    element: *element,
+                    element,
                     length: *length,
                 };
                 self.construct_aggregate(shape, fields, index, destination, span)
@@ -2468,16 +2555,19 @@ impl<'a> Machine<'a> {
                         "box construction expects exactly one field",
                     )));
                 }
+                let payload_ty = self
+                    .types
+                    .substitute(*payload_ty, &self.activations[index].bindings);
                 let payload_allocation = self
                     .storage
                     .allocate_allocation(AllocationKind::BoxPayload, Some(destination.cell))?;
                 let payload_cell =
                     self.storage
-                        .allocate_cell(payload_allocation, *payload_ty, true)?;
+                        .allocate_cell(payload_allocation, payload_ty, true)?;
                 self.trace.push(TraceEvent::Allocation {
                     allocation: payload_allocation,
                     cell: payload_cell,
-                    ty: *payload_ty,
+                    ty: payload_ty,
                 });
                 let value = self.take_operand_value(index, fields[0], payload_allocation, span)?;
                 if self
@@ -2500,7 +2590,7 @@ impl<'a> Machine<'a> {
                         RuntimeValue::Box(BoxHandle {
                             allocation: payload_allocation,
                             payload: payload_cell,
-                            payload_ty: *payload_ty,
+                            payload_ty,
                         }),
                     )
                     .map_err(InterpreterError::Resource)?;
@@ -2511,17 +2601,20 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             AggregateKind::Array { element } => {
+                let element = self
+                    .types
+                    .substitute(*element, &self.activations[index].bindings);
                 let allocation = self
                     .storage
                     .allocate_allocation(AllocationKind::ArrayBacking, Some(destination.cell))?;
                 let mut elements = Vec::with_capacity(fields.len());
                 for field in fields {
                     let value = self.take_operand_value(index, *field, allocation, span)?;
-                    let cell = self.storage.allocate_cell(allocation, *element, true)?;
+                    let cell = self.storage.allocate_cell(allocation, element, true)?;
                     self.trace.push(TraceEvent::Allocation {
                         allocation,
                         cell,
-                        ty: *element,
+                        ty: element,
                     });
                     self.storage
                         .put(cell, value)
@@ -2535,7 +2628,7 @@ impl<'a> Machine<'a> {
                         RuntimeValue::Array(ArrayHandle {
                             allocation,
                             elements,
-                            element_ty: *element,
+                            element_ty: element,
                             capacity: length,
                         }),
                     )
@@ -2553,10 +2646,7 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             AggregateKind::ClosureEnvironment { body: closure_body } => {
-                self.construct_closure(body, *closure_body, fields, index, destination, span)
-            }
-            AggregateKind::CallableEnvironment(_) => {
-                Err(InterpreterError::Unsupported(UnsupportedFeature::Callable))
+                self.construct_closure(*closure_body, fields, index, destination, span)
             }
         }
     }
@@ -2564,7 +2654,6 @@ impl<'a> Machine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn construct_closure(
         &mut self,
-        caller_body: &TypedBody,
         body_id: BodyId,
         fields: &[crate::mir::Operand],
         index: usize,
@@ -2586,7 +2675,10 @@ impl<'a> Machine<'a> {
         let mut cells = Vec::with_capacity(fields.len());
         for field in fields {
             let field_ty = match field {
-                crate::mir::Operand::Local(local) => caller_body.local_type(*local).copied(),
+                crate::mir::Operand::Local(local) => self
+                    .storage
+                    .cell(self.local_cell(index, *local)?)
+                    .map(|c| c.ty),
                 crate::mir::Operand::Constant(constant) => self.constant_type_id(*constant),
             }
             .ok_or_else(|| {
@@ -2613,6 +2705,7 @@ impl<'a> Machine<'a> {
             .put(
                 destination.cell,
                 RuntimeValue::Closure {
+                    bindings: self.activations[index].bindings.clone(),
                     body: body_id,
                     fields: cells,
                 },
@@ -2626,7 +2719,7 @@ impl<'a> Machine<'a> {
     }
 
     fn constant_type_id(&self, id: ConstantId) -> Option<TypeId> {
-        self.program.constants.get(id)?.type_id(&self.program.types)
+        self.program.constants.get(id)?.type_id(&self.types)
     }
 
     fn construct_aggregate(
@@ -2696,10 +2789,9 @@ impl<'a> Machine<'a> {
                 // void-returning closure call is bound). Reading such a local is
                 // the unit move, not a use-after-move.
                 let local_is_void = self
-                    .program
-                    .body(self.activations[index].body)
-                    .and_then(|body| body.local_type(local).copied())
-                    .and_then(|ty| self.program.types.get(ty))
+                    .storage
+                    .cell(cell)
+                    .and_then(|cell| self.types.get(cell.ty))
                     .is_some_and(|kind| matches!(kind, TypeKind::Void));
                 let local_is_present = self
                     .storage
@@ -2826,7 +2918,11 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Storage::aggregate_value(aggregate.shape, components))
             }
-            RuntimeValue::Closure { body, fields } => {
+            RuntimeValue::Closure {
+                body,
+                fields,
+                bindings,
+            } => {
                 let mut relocated_fields = Vec::with_capacity(fields.len());
                 for old_cell in fields {
                     let ty = self
@@ -2867,6 +2963,7 @@ impl<'a> Machine<'a> {
                     relocated_fields.push(new_cell);
                 }
                 Ok(RuntimeValue::Closure {
+                    bindings,
                     body,
                     fields: relocated_fields,
                 })
@@ -2914,8 +3011,13 @@ impl<'a> Machine<'a> {
                 ResourceErrorKind::ExclusiveConflict,
                 "a RowView is not copyable",
             ))),
-            RuntimeValue::Closure { body, fields } => {
+            RuntimeValue::Closure {
+                body,
+                fields,
+                bindings,
+            } => {
                 let body = *body;
+                let bindings = bindings.clone();
                 let old_fields = fields.clone();
                 let mut copied_fields = Vec::with_capacity(old_fields.len());
                 for old_cell in old_fields {
@@ -2955,6 +3057,7 @@ impl<'a> Machine<'a> {
                     copied_fields.push(new_cell);
                 }
                 Ok(RuntimeValue::Closure {
+                    bindings,
                     body,
                     fields: copied_fields,
                 })
@@ -3204,6 +3307,7 @@ impl<'a> Machine<'a> {
                             }
                         }
                         RuntimeValue::GeneratorFrame {
+                            bindings,
                             body,
                             state,
                             locals,
@@ -3214,6 +3318,7 @@ impl<'a> Machine<'a> {
                             ..
                         } => {
                             let snapshot = FrameSnapshot {
+                                bindings,
                                 body,
                                 state,
                                 locals,
@@ -3278,6 +3383,14 @@ impl<'a> Machine<'a> {
         let Some(kind) = self.intrinsic_kind(intrinsic) else {
             return Err(InterpreterError::Unsupported(UnsupportedFeature::Intrinsic));
         };
+        let destination = self.resolve_place(body, caller_index, destination)?;
+        if destination.sequence.is_some() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidProjection,
+                "a subslice is not a call result cell",
+            )
+            .into());
+        }
         match kind {
             IntrinsicKind::AtomicNew
             | IntrinsicKind::AtomicLoad
@@ -3286,7 +3399,7 @@ impl<'a> Machine<'a> {
             | IntrinsicKind::AtomicCompareExchange
             | IntrinsicKind::AtomicFetchAdd
             | IntrinsicKind::AtomicFetchSub => {
-                self.execute_atomic(kind, caller_index, body, arguments, destination, span)?;
+                self.execute_atomic(kind, caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::SharedNew
             | IntrinsicKind::SharedRetain
@@ -3297,9 +3410,8 @@ impl<'a> Machine<'a> {
                 self.execute_shared(
                     kind,
                     caller_index,
-                    body,
                     arguments,
-                    destination,
+                    &destination,
                     type_arguments,
                     span,
                 )?;
@@ -3335,7 +3447,7 @@ impl<'a> Machine<'a> {
                     RuntimeValue::Integer(v) => v.bits(),
                     _ => return Err(invalid()),
                 };
-                let result = match self.program.types.get(*target) {
+                let result = match self.types.get(*target) {
                     Some(TypeKind::Integer(i)) => {
                         RuntimeValue::Integer(IntegerValue::from_bits(*i, bits.into()))
                     }
@@ -3347,20 +3459,18 @@ impl<'a> Machine<'a> {
                     }
                     _ => return Err(invalid()),
                 };
-                let destination = self.resolve_place(body, caller_index, destination)?;
-                self.clear_intrinsic_result(&destination);
+
                 self.install_simple(&destination, result, span)?;
             }
             IntrinsicKind::Array => {
                 let element = self
-                    .intrinsic_element_type(body, destination, type_arguments)
+                    .intrinsic_element_type(destination.ty, type_arguments)
                     .ok_or_else(|| {
                         InterpreterError::Runtime(RuntimeError::new(
                             RuntimeErrorKind::TypeMismatch,
                             "array construction needs an element type",
                         ))
                     })?;
-                let destination = self.resolve_place(body, caller_index, destination)?;
                 self.ensure_vacant(&destination)
                     .map_err(|error| attach_resource_point(error, span))?;
                 let allocation = self
@@ -3396,8 +3506,7 @@ impl<'a> Machine<'a> {
                     ))
                 })?;
                 let length = self.take_len_argument(caller_index, argument, span)?;
-                let destination = self.resolve_place(body, caller_index, destination)?;
-                self.clear_intrinsic_result(&destination);
+
                 self.install_simple(
                     &destination,
                     RuntimeValue::Integer(IntegerValue::from_u128(IntType::Usize, length as u128)),
@@ -3408,39 +3517,31 @@ impl<'a> Machine<'a> {
                 self.push_intrinsic(caller_index, arguments, span)?;
             }
             IntrinsicKind::Remove => {
-                self.remove_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.remove_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::Clear => {
                 self.clear_intrinsic(caller_index, arguments, span)?;
             }
             IntrinsicKind::Boxed => {
-                self.boxed_intrinsic(
-                    caller_index,
-                    body,
-                    arguments,
-                    destination,
-                    type_arguments,
-                    span,
-                )?;
+                self.boxed_intrinsic(caller_index, arguments, &destination, type_arguments, span)?;
             }
             IntrinsicKind::Unbox => {
-                self.unbox_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.unbox_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::MatrixFromValues => {
                 self.matrix_from_values_intrinsic(
                     caller_index,
                     body,
                     arguments,
-                    destination,
+                    &destination,
                     span,
                 )?;
             }
             IntrinsicKind::MatrixRows => {
-                self.matrix_rows_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.matrix_rows_intrinsic(caller_index, body, arguments, &destination, span)?;
             }
             IntrinsicKind::RowCount => {
                 let count = self.row_metadata_intrinsic(caller_index, arguments, span, true)?;
-                let destination = self.resolve_place(body, caller_index, destination)?;
                 self.install_simple(
                     &destination,
                     RuntimeValue::Integer(IntegerValue::from_u128(IntType::Usize, count as u128)),
@@ -3449,7 +3550,6 @@ impl<'a> Machine<'a> {
             }
             IntrinsicKind::ColumnCount => {
                 let count = self.row_metadata_intrinsic(caller_index, arguments, span, false)?;
-                let destination = self.resolve_place(body, caller_index, destination)?;
                 self.install_simple(
                     &destination,
                     RuntimeValue::Integer(IntegerValue::from_u128(IntType::Usize, count as u128)),
@@ -3457,76 +3557,56 @@ impl<'a> Machine<'a> {
                 )?;
             }
             IntrinsicKind::SplitRows => {
-                self.split_rows_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.split_rows_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::SplitAt => {
-                self.split_at_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.split_at_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::RecombineSlices => {
-                self.recombine_slices_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.recombine_slices_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::TakeRow => {
-                self.take_row_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.take_row_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::AppendRows => {
                 self.append_rows_intrinsic(caller_index, arguments, span)?;
             }
             IntrinsicKind::TryRowLayout => {
-                self.try_row_layout_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.try_row_layout_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::ElementMut => {
-                self.element_mut_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.element_mut_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::RecombineRows => {
-                self.recombine_rows_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.recombine_rows_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::ParseI64 => {
-                self.parse_i64_intrinsic(caller_index, body, arguments, destination, span)?;
+                self.parse_i64_intrinsic(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::RequestCancel | IntrinsicKind::CancelRequested => {
-                self.cancel_intrinsic(kind, caller_index, body, arguments, destination, span)?;
+                self.cancel_intrinsic(kind, caller_index, arguments, &destination, span)?;
             }
             _ => return Err(InterpreterError::Unsupported(UnsupportedFeature::Intrinsic)),
         }
-        if matches!(
-            self.destination_type(body, destination)
-                .and_then(|id| self.program.types.get(id)),
-            Some(TypeKind::Void)
-        ) {
-            let place = self.resolve_place(body, caller_index, destination)?;
-            self.install_unit_result(&place, span)?;
+        if matches!(self.types.get(destination.ty), Some(TypeKind::Void)) {
+            self.install_unit_result(&destination, span)?;
         }
         self.activations[caller_index].point = ProgramPoint::new(continuation, 0);
         Ok(())
     }
 
-    fn destination_type(&self, body: &TypedBody, destination: PlaceId) -> Option<TypeId> {
-        let place = body.place(destination)?;
-        body.local_type(place.base).copied()
-    }
-
     fn intrinsic_element_type(
         &self,
-        body: &TypedBody,
-        destination: PlaceId,
+        result_ty: TypeId,
         type_arguments: &[TypeId],
     ) -> Option<TypeId> {
-        type_arguments.first().copied().or_else(|| {
-            let ty = self.destination_type(body, destination)?;
-            match self.program.types.get(ty)? {
+        type_arguments
+            .first()
+            .copied()
+            .or_else(|| match self.types.get(result_ty)? {
                 TypeKind::Nominal { arguments, .. } => arguments.first().copied(),
                 _ => None,
-            }
-        })
-    }
-
-    fn intrinsic_value_type(
-        &self,
-        body: &TypedBody,
-        destination: PlaceId,
-        type_arguments: &[TypeId],
-    ) -> Option<TypeId> {
-        self.intrinsic_element_type(body, destination, type_arguments)
+            })
     }
 
     fn validate_reference(&self, reference: &ReferenceValue) -> ExecResult<()> {
@@ -3683,18 +3763,12 @@ impl<'a> Machine<'a> {
     }
 
     fn install_unit_result(&mut self, destination: &PlaceRef, span: Span) -> ExecResult<()> {
-        self.clear_intrinsic_result(destination);
-        self.install_simple(destination, RuntimeValue::Unit, span)
-    }
-
-    fn clear_intrinsic_result(&mut self, destination: &PlaceRef) {
-        // A scalar intrinsic result temporary can be reused by a loop's next
-        // evaluation before source cleanup runs. The previous value is a
-        // compiler temporary, so replacing it is not an overwrite of a live
-        // source binding.
-        if self.storage.is_live(destination.cell) {
-            self.storage.clear(destination.cell);
+        // A forwarded void result may already contain unit. It has no owned
+        // components, but even an idempotent write requires write authority.
+        if matches!(self.storage.value(destination.cell), Ok(RuntimeValue::Unit)) {
+            return self.check_access(destination.cell, true, &destination.authority);
         }
+        self.install_simple(destination, RuntimeValue::Unit, span)
     }
 
     fn intrinsic_usize(
@@ -3889,9 +3963,8 @@ impl<'a> Machine<'a> {
     fn remove_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let array_argument = arguments.first().ok_or_else(|| {
@@ -3956,8 +4029,8 @@ impl<'a> Machine<'a> {
                 .with_point(self.current_point()),
             ));
         }
-        let destination = self.resolve_place(body, index, destination)?;
-        self.ensure_vacant(&destination)
+
+        self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
         let removed =
             self.take_and_relocate(snapshot.elements[position], destination.allocation)?;
@@ -3990,7 +4063,7 @@ impl<'a> Machine<'a> {
         self.trace.push(TraceEvent::CellWrite {
             cell: taken.target_cell,
         });
-        self.install_simple(&destination, removed, span)?;
+        self.install_simple(destination, removed, span)?;
         self.end_reference(taken.holder, &taken.loans);
         self.debug_validate()?;
         Ok(())
@@ -4070,9 +4143,8 @@ impl<'a> Machine<'a> {
     fn boxed_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         type_arguments: &[TypeId],
         span: Span,
     ) -> ExecResult<()> {
@@ -4083,25 +4155,25 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let payload_ty = self
-            .intrinsic_value_type(body, destination, type_arguments)
+            .intrinsic_element_type(destination.ty, type_arguments)
             .ok_or_else(|| {
                 InterpreterError::Runtime(RuntimeError::new(
                     RuntimeErrorKind::TypeMismatch,
                     "boxed needs a payload type",
                 ))
             })?;
-        let destination = self.resolve_place(body, index, destination)?;
-        self.ensure_vacant(&destination)
+
+        self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
         let handle = self.allocate_payload(
             index,
             argument,
             payload_ty,
             AllocationKind::BoxPayload,
-            &destination,
+            destination,
             span,
         )?;
-        self.install_simple(&destination, RuntimeValue::Box(handle), span)
+        self.install_simple(destination, RuntimeValue::Box(handle), span)
     }
 
     fn allocate_payload(
@@ -4137,9 +4209,8 @@ impl<'a> Machine<'a> {
     fn unbox_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let argument = arguments.first().ok_or_else(|| {
@@ -4167,8 +4238,8 @@ impl<'a> Machine<'a> {
                 format!("box payload cell {} is no longer live", handle.payload),
             )));
         }
-        let destination = self.resolve_place(body, index, destination)?;
-        self.ensure_vacant(&destination)
+
+        self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
         let footprint = self.storage.relocation_footprint(handle.payload);
         let blocked = self.loans.loans_blocking_relocation(&footprint);
@@ -4318,25 +4389,18 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn tuple2_types(&self, body: &TypedBody, destination: PlaceId) -> Option<(TypeId, TypeId)> {
-        let ty = self.destination_type(body, destination)?;
-        match self.program.types.get(ty)? {
+    fn tuple2_types(&self, ty: TypeId) -> Option<(TypeId, TypeId)> {
+        match self.types.get(ty)? {
             TypeKind::Tuple(elements) if elements.len() == 2 => Some((elements[0], elements[1])),
             _ => None,
         }
     }
 
-    fn option_payload_type(&self, body: &TypedBody, destination: PlaceId) -> ExecResult<TypeId> {
-        let ty = self.destination_type(body, destination).ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "Option destination has no concrete type",
-            ))
-        })?;
+    fn option_payload_type(&self, ty: TypeId) -> ExecResult<TypeId> {
         let Some(TypeKind::Nominal {
             definition,
             arguments,
-        }) = self.program.types.get(ty)
+        }) = self.types.get(ty)
         else {
             return Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
@@ -4535,7 +4599,7 @@ impl<'a> Machine<'a> {
         index: usize,
         body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let rows_argument = arguments.first().ok_or_else(|| {
@@ -4558,8 +4622,8 @@ impl<'a> Machine<'a> {
         })?;
         let rows = self.intrinsic_usize(index, rows_argument, span)?;
         let columns = self.intrinsic_usize(index, columns_argument, span)?;
-        let destination = self.resolve_place(body, index, destination)?;
-        self.ensure_vacant(&destination)
+
+        self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
         let value = self.take_intrinsic_argument(index, values_argument, span)?;
         let RuntimeValue::Array(handle) = value else {
@@ -4694,7 +4758,7 @@ impl<'a> Machine<'a> {
         index: usize,
         body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let argument = arguments.first().ok_or_else(|| {
@@ -4760,8 +4824,8 @@ impl<'a> Machine<'a> {
             indices,
             vec![dependency],
         )?;
-        let destination = self.resolve_place(body, index, destination)?;
-        self.install_row_view(&destination, view, span)
+
+        self.install_row_view(destination, view, span)
     }
 
     fn row_metadata_intrinsic(
@@ -4796,9 +4860,8 @@ impl<'a> Machine<'a> {
     fn split_rows_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let view_argument = arguments.first().ok_or_else(|| {
@@ -4869,15 +4932,15 @@ impl<'a> Machine<'a> {
             dependencies,
         )?;
         self.release_index_table(&old_layout, old_group)?;
-        let (first_ty, second_ty) = self.tuple2_types(body, destination).ok_or_else(|| {
+        let (first_ty, second_ty) = self.tuple2_types(destination.ty).ok_or_else(|| {
             InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
                 "split_rows destination is not a pair",
             ))
         })?;
-        let destination = self.resolve_place(body, index, destination)?;
+
         self.install_tuple2(
-            &destination,
+            destination,
             RuntimeValue::RowView(prefix),
             RuntimeValue::RowView(suffix),
             first_ty,
@@ -4889,9 +4952,8 @@ impl<'a> Machine<'a> {
     fn recombine_slices_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         if arguments.len() != 2 {
@@ -4904,7 +4966,7 @@ impl<'a> Machine<'a> {
             return Err(InterpreterError::Unsupported(UnsupportedFeature::Intrinsic));
         };
         let result_arguments = self
-            .result_type_arguments(body, destination)
+            .result_type_arguments(destination.ty)
             .map_err(|error| match error {
                 InterpreterError::Runtime(mut runtime) => {
                     runtime.message = "recombine_slices destination is not Result<T, E>".to_owned();
@@ -4912,8 +4974,7 @@ impl<'a> Machine<'a> {
                 }
                 other => other,
             })?;
-        let Some(TypeKind::Tuple(error_elements)) =
-            self.program.types.get(result_arguments[1]).cloned()
+        let Some(TypeKind::Tuple(error_elements)) = self.types.get(result_arguments[1]).cloned()
         else {
             return Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::InvalidLayout,
@@ -4930,7 +4991,7 @@ impl<'a> Machine<'a> {
         let error_ty = result_arguments[1];
         let left = self.take_recombine_reference(index, &arguments[0], span)?;
         let right = self.take_recombine_reference(index, &arguments[1], span)?;
-        let destination = self.resolve_place(body, index, destination)?;
+
         let plan = if left.mode == RefMode::Exclusive && right.mode == RefMode::Exclusive {
             self.slice_recombine_plan(&left, &right)
         } else {
@@ -4938,7 +4999,7 @@ impl<'a> Machine<'a> {
         };
         let Some(plan) = plan else {
             return self.install_slice_recombine_err(
-                &destination,
+                destination,
                 result_layout,
                 left,
                 right,
@@ -5033,7 +5094,7 @@ impl<'a> Machine<'a> {
         };
         self.end_reference(left.holder, &left.loans);
         self.end_reference(right.holder, &right.loans);
-        self.install_slice_recombine_ok(&destination, result_layout, reference, view_ty, span)
+        self.install_slice_recombine_ok(destination, result_layout, reference, view_ty, span)
     }
 
     fn take_recombine_reference(
@@ -5218,9 +5279,8 @@ impl<'a> Machine<'a> {
     fn split_at_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let whole_argument = arguments.first().ok_or_else(|| {
@@ -5321,15 +5381,15 @@ impl<'a> Machine<'a> {
             }
         };
         self.end_reference(taken.holder, &taken.loans);
-        let (first_ty, second_ty) = self.tuple2_types(body, destination).ok_or_else(|| {
+        let (first_ty, second_ty) = self.tuple2_types(destination.ty).ok_or_else(|| {
             InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
                 "split_at destination is not a pair",
             ))
         })?;
-        let destination = self.resolve_place(body, index, destination)?;
+
         self.install_tuple2(
-            &destination,
+            destination,
             RuntimeValue::Reference(prefix),
             RuntimeValue::Reference(suffix),
             first_ty,
@@ -5451,9 +5511,8 @@ impl<'a> Machine<'a> {
     fn take_row_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let argument = arguments.first().ok_or_else(|| {
@@ -5477,20 +5536,18 @@ impl<'a> Machine<'a> {
                 return Err(error);
             }
         };
-        let payload_ty =
-            self.option_payload_type(body, destination)
-                .map_err(|error| match error {
-                    InterpreterError::Runtime(mut runtime) => {
-                        runtime.message =
-                            "take_row destination is not Option<RowView<T>>".to_owned();
-                        InterpreterError::Runtime(runtime)
-                    }
-                    other => other,
-                })?;
+        let payload_ty = self
+            .option_payload_type(destination.ty)
+            .map_err(|error| match error {
+                InterpreterError::Runtime(mut runtime) => {
+                    runtime.message = "take_row destination is not Option<RowView<T>>".to_owned();
+                    InterpreterError::Runtime(runtime)
+                }
+                other => other,
+            })?;
         if snapshot.indices.is_empty() {
-            let destination = self.resolve_place(body, index, destination)?;
             let value = self.build_option_none()?;
-            self.install_simple(&destination, value, span)?;
+            self.install_simple(destination, value, span)?;
             self.end_reference(taken.holder, &taken.loans);
             return Ok(());
         }
@@ -5519,13 +5576,13 @@ impl<'a> Machine<'a> {
         self.trace.push(TraceEvent::CellWrite {
             cell: taken.target_cell,
         });
-        let destination = self.resolve_place(body, index, destination)?;
+
         let value = self.build_option_some(
             destination.allocation,
             RuntimeValue::RowView(first),
             payload_ty,
         )?;
-        self.install_simple(&destination, value, span)?;
+        self.install_simple(destination, value, span)?;
         self.end_reference(taken.holder, &taken.loans);
         Ok(())
     }
@@ -5650,9 +5707,8 @@ impl<'a> Machine<'a> {
     fn try_row_layout_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let view_argument = arguments.first().ok_or_else(|| {
@@ -5671,7 +5727,7 @@ impl<'a> Machine<'a> {
             return Err(InterpreterError::Unsupported(UnsupportedFeature::Intrinsic));
         };
         let result_arguments = self
-            .result_type_arguments(body, destination)
+            .result_type_arguments(destination.ty)
             .map_err(|error| match error {
                 InterpreterError::Runtime(mut runtime) => {
                     runtime.message = "try_row_layout destination is not Result<T, E>".to_owned();
@@ -5679,7 +5735,7 @@ impl<'a> Machine<'a> {
                 }
                 other => other,
             })?;
-        let error_ty = match self.program.types.get(result_arguments[1]) {
+        let error_ty = match self.types.get(result_arguments[1]) {
             Some(TypeKind::Tuple(elements)) if elements.len() == 2 => elements[1],
             _ => {
                 return Err(InterpreterError::Runtime(RuntimeError::new(
@@ -5704,10 +5760,10 @@ impl<'a> Machine<'a> {
                 error.to_string(),
             ))
         })?;
-        let destination = self.resolve_place(body, index, destination)?;
+
         if self.domains.get(view.source).is_none() {
             return self.install_result_err(
-                &destination,
+                destination,
                 result_layout,
                 view,
                 LayoutError::SourceMismatch,
@@ -5740,7 +5796,7 @@ impl<'a> Machine<'a> {
                     table,
                     released: table,
                 });
-                self.install_result_ok(&destination, result_layout, compact, view_ty, span)
+                self.install_result_ok(destination, result_layout, compact, view_ty, span)
             }
             Err(error) => {
                 self.trace.push(TraceEvent::RowLayoutConverted {
@@ -5750,7 +5806,7 @@ impl<'a> Machine<'a> {
                     released: None,
                 });
                 self.install_result_err(
-                    &destination,
+                    destination,
                     result_layout,
                     view,
                     error,
@@ -5766,9 +5822,8 @@ impl<'a> Machine<'a> {
     fn element_mut_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let view_argument = arguments.first().ok_or_else(|| {
@@ -5996,8 +6051,8 @@ impl<'a> Machine<'a> {
             length: None,
             element_ty: Some(snapshot.element_ty),
         });
-        let destination = self.resolve_place(body, index, destination)?;
-        self.install_simple(&destination, reference, span)
+
+        self.install_simple(destination, reference, span)
     }
 
     fn note_source_cell_write(&mut self, destination: &PlaceRef) -> ExecResult<()> {
@@ -6099,9 +6154,8 @@ impl<'a> Machine<'a> {
     fn recombine_rows_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let left_argument = arguments.first().ok_or_else(|| {
@@ -6190,16 +6244,15 @@ impl<'a> Machine<'a> {
         )?;
         self.release_index_table(&left.layout, left.permission)?;
         self.release_index_table(&right.layout, right.permission)?;
-        let destination = self.resolve_place(body, index, destination)?;
-        self.install_row_view(&destination, combined, span)
+
+        self.install_row_view(destination, combined, span)
     }
 
     fn parse_i64_intrinsic(
         &mut self,
         index: usize,
-        body: &TypedBody,
         arguments: &[crate::mir::CallArgument],
-        destination: PlaceId,
+        destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         let Some(layout) = self.program.prelude().parse_i64 else {
@@ -6213,7 +6266,7 @@ impl<'a> Machine<'a> {
         })?;
         let bytes = self.take_parse_bytes(index, argument, span)?;
         let result_arguments = self
-            .result_type_arguments(body, destination)
+            .result_type_arguments(destination.ty)
             .map_err(|error| match error {
                 InterpreterError::Runtime(mut runtime) => {
                     runtime.message = "parse_i64 destination is not Result<T, E>".to_owned();
@@ -6221,8 +6274,8 @@ impl<'a> Machine<'a> {
                 }
                 other => other,
             })?;
-        let destination = self.resolve_place(body, index, destination)?;
-        self.ensure_vacant(&destination)
+
+        self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
         let parsed = parse_i64_bytes(&bytes);
         let value = match parsed {
@@ -6333,21 +6386,11 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn result_type_arguments(
-        &self,
-        body: &TypedBody,
-        destination: PlaceId,
-    ) -> ExecResult<Vec<TypeId>> {
-        let ty = self.destination_type(body, destination).ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "Result destination has no concrete type",
-            ))
-        })?;
+    fn result_type_arguments(&self, ty: TypeId) -> ExecResult<Vec<TypeId>> {
         let Some(TypeKind::Nominal {
             definition,
             arguments,
-        }) = self.program.types.get(ty)
+        }) = self.types.get(ty)
         else {
             return Err(InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
@@ -6521,6 +6564,7 @@ impl<'a> Machine<'a> {
         caller_index: usize,
         caller_body: &TypedBody,
         generator_body: BodyId,
+        type_arguments: &[TypeId],
         arguments: &[crate::mir::CallArgument],
         destination: PlaceId,
         continuation: BlockId,
@@ -6565,19 +6609,19 @@ impl<'a> Machine<'a> {
         let allocation = self
             .storage
             .allocate_allocation(AllocationKind::Frame, Some(destination_ref.cell))?;
+        let bindings = self.body_bindings(generator_body, type_arguments)?;
         let mut locals = Vec::new();
         for (local, declaration) in body.iter_locals() {
             let index = local.index();
             while locals.len() <= index {
                 locals.push(CellId::from_u64(u64::MAX));
             }
-            let cell = self
-                .storage
-                .allocate_cell(allocation, declaration.ty, false)?;
+            let ty = self.types.substitute(declaration.ty, &bindings);
+            let cell = self.storage.allocate_cell(allocation, ty, false)?;
             self.trace.push(TraceEvent::Allocation {
                 allocation,
                 cell,
-                ty: declaration.ty,
+                ty,
             });
             locals[index] = cell;
         }
@@ -6636,6 +6680,7 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let frame = RuntimeValue::GeneratorFrame {
+            bindings,
             body: generator_body,
             state,
             locals,
@@ -6778,7 +6823,7 @@ impl<'a> Machine<'a> {
             body: snapshot.body,
             pending_cleanup: None,
             drop_receiver: None,
-            type_arguments: Vec::new(),
+            bindings: snapshot.bindings,
             locals: snapshot.locals,
             point: ProgramPoint::new(resume_block, 0),
             return_to: Some(ReturnContinuation {
@@ -6835,7 +6880,10 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let payload_ty = match yielded {
-            crate::mir::Operand::Local(local) => body.local_type(local).copied(),
+            crate::mir::Operand::Local(local) => self
+                .storage
+                .cell(self.local_cell(index, local)?)
+                .map(|c| c.ty),
             crate::mir::Operand::Constant(constant) => self.constant_type_id(constant),
         }
         .ok_or_else(|| {
@@ -7078,6 +7126,7 @@ impl<'a> Machine<'a> {
     fn frame_snapshot_at(&self, cell: CellId) -> ExecResult<Option<FrameSnapshot>> {
         match self.storage.value(cell) {
             Ok(RuntimeValue::GeneratorFrame {
+                bindings,
                 body,
                 state,
                 locals,
@@ -7087,6 +7136,7 @@ impl<'a> Machine<'a> {
                 allocation,
                 ..
             }) => Ok(Some(FrameSnapshot {
+                bindings: bindings.clone(),
                 body: *body,
                 state: *state,
                 locals: locals.clone(),
@@ -7374,6 +7424,13 @@ impl<'a> Machine<'a> {
         type_arguments: &[TypeId],
         span: Span,
     ) -> ExecResult<()> {
+        let type_arguments: Vec<_> = type_arguments
+            .iter()
+            .map(|ty| {
+                self.types
+                    .substitute(*ty, &self.activations[caller_index].bindings)
+            })
+            .collect();
         if let CallTarget::Intrinsic(intrinsic) = target {
             return self.execute_intrinsic(
                 caller_index,
@@ -7382,7 +7439,7 @@ impl<'a> Machine<'a> {
                 arguments,
                 destination,
                 continuation,
-                type_arguments,
+                &type_arguments,
                 span,
             );
         }
@@ -7424,6 +7481,7 @@ impl<'a> Machine<'a> {
                     caller_index,
                     caller_body,
                     *body_id,
+                    &type_arguments,
                     arguments,
                     destination,
                     continuation,
@@ -7466,7 +7524,8 @@ impl<'a> Machine<'a> {
                 ),
             )));
         }
-        let mut callee = self.make_activation(body_id)?;
+        let mut callee =
+            self.make_activation(body_id, self.body_bindings(body_id, &type_arguments)?)?;
         for ((local, _ty), argument) in parameter_locals.iter().zip(arguments.iter()) {
             let parameter_cell = callee.locals.get(local.index()).copied().ok_or_else(|| {
                 InterpreterError::Runtime(RuntimeError::new(
@@ -7561,8 +7620,8 @@ impl<'a> Machine<'a> {
                 format!("callable target cell {} is not live", callable.cell),
             )));
         }
-        let closure_body = match self.storage.value(callable.cell)? {
-            RuntimeValue::Closure { body, .. } => *body,
+        let (closure_body, bindings) = match self.storage.value(callable.cell)? {
+            RuntimeValue::Closure { body, bindings, .. } => (*body, bindings.clone()),
             _ => {
                 return Err(InterpreterError::Runtime(RuntimeError::new(
                     RuntimeErrorKind::TypeMismatch,
@@ -7651,7 +7710,7 @@ impl<'a> Machine<'a> {
             )));
         }
 
-        let mut callee = self.make_activation(closure_body)?;
+        let mut callee = self.make_activation(closure_body, bindings)?;
         let environment_cell = callee
             .locals
             .get(environment_local.index())
@@ -7760,12 +7819,11 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let return_cell = self.local_cell(index, body.return_local)?;
-        let result_is_void = program
-            .signatures
-            .get(body.signature)
-            .and_then(|signature| program.types.get(signature.result))
-            .map(|kind| matches!(kind, TypeKind::Void))
-            .unwrap_or(false);
+        let result_is_void = self
+            .storage
+            .cell(return_cell)
+            .and_then(|cell| self.types.get(cell.ty))
+            == Some(&TypeKind::Void);
         let has_value = self.storage.is_live(return_cell)
             && self
                 .storage

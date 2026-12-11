@@ -77,12 +77,6 @@ impl Function<'_, '_> {
             CheckPlace(id) => {
                 self.slot(*id)?;
             }
-            ResolvePlace { source, handle } => {
-                let src = self.place(*source)?.0;
-                self.module
-                    .ir
-                    .call("rt_ref", Void, &[self.local(*handle), src]);
-            }
             Constant { value, destination } => {
                 let dst = self.slot(*destination)?;
                 self.constant(dst, *value)?;
@@ -146,9 +140,7 @@ impl Function<'_, '_> {
                         AggregateKind::Tuple(_) => (0, 0),
                         AggregateKind::InlineArray { .. } => (1, 0),
                         AggregateKind::Array { .. } => (2, 0),
-                        AggregateKind::Record(id) | AggregateKind::CallableEnvironment(id) => {
-                            (3, id.index())
-                        }
+                        AggregateKind::Record(id) => (3, id.index()),
                         AggregateKind::Variant(id, _) => (4, id.index()),
                         AggregateKind::Box(_) => (5, 0),
                         AggregateKind::ClosureEnvironment { .. } => unreachable!(),

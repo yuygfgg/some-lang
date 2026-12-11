@@ -896,9 +896,30 @@ fn resource_limit_code(kind: LimitKind) -> ResourceLimitCode {
 
 /// Freeze a successful `main` analysis into a checked result.
 pub fn check_main(
-    program: CompiledProgram,
+    mut program: CompiledProgram,
     limits: &AnalysisLimits,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    if crate::mir::call_results::has_projected_calls(&program.bodies) {
+        let issues = crate::mir::VerifyContext::new(&program.signatures)
+            .with_types(&program.types)
+            .with_definitions(&program.definitions)
+            .with_constants(&program.constants)
+            .with_frames(&program.frame_layouts)
+            .with_cleanup_sets(&program.cleanup_sets)
+            .verify_bodies(&program.bodies);
+        if !issues.is_empty() {
+            return Err(issues);
+        }
+        crate::mir::call_results::expand_projected_calls(
+            &mut program.bodies,
+            &program.definitions,
+            &mut program.types,
+            &program.signatures,
+            &mut program.frame_layouts,
+            &mut program.cleanup_sets,
+            &program.constants,
+        )?;
+    }
     let report = analyze_main(&program, limits)?;
     Ok(CheckedProgram { program, report })
 }
@@ -1098,12 +1119,19 @@ fn parse_i64_layout(definitions: &Definitions) -> Option<ParseI64Layout> {
     })
 }
 
-fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> RuntimeLayouts {
+/// Build runtime aggregate templates and their declared type parameters.
+pub fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> RuntimeLayouts {
     let mut layouts = RuntimeLayouts::new();
     for (_, definition_id) in definitions.type_names() {
         let Some(definition) = definitions.type_def(definition_id) else {
             continue;
         };
+        if !definition.generics.is_empty() {
+            layouts.set_parameters(
+                definition.id,
+                definition.generics.iter().map(|p| p.id).collect(),
+            );
+        }
         match &definition.kind {
             crate::types::TypeDefKind::Struct { fields } => {
                 layouts.add_record(RecordLayout::new(

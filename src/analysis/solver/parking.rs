@@ -247,9 +247,7 @@ impl ProgramSolver<'_> {
                 | TypeKind::Never
                 | TypeKind::Integer(_)
                 | TypeKind::Float(_)
-                | TypeKind::Internal(
-                    InternalType::PlaceHandle | InternalType::CallableEnvironment,
-                ) => {}
+                | TypeKind::Internal(InternalType::CallableEnvironment) => {}
                 _ => return None,
             }
         }

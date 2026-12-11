@@ -32,16 +32,15 @@ impl Machine<'_> {
         &mut self,
         kind: IntrinsicKind,
         index: usize,
-        body: &TypedBody,
         args: &[CallArgument],
-        destination: PlaceId,
+        dest: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
         use IntrinsicKind::*;
-        let dest = self.resolve_place(body, index, destination)?;
+
         if let (AtomicNew, [arg]) = (kind, args) {
             let value = self.take_scalar(index, arg, span)?;
-            return self.install_simple(&dest, RuntimeValue::Atomic(AtomicCell::new(value)), span);
+            return self.install_simple(dest, RuntimeValue::Atomic(AtomicCell::new(value)), span);
         }
         let (first, rest) = args
             .split_first()
@@ -80,7 +79,7 @@ impl Machine<'_> {
                 } else {
                     layout.err_variant
                 };
-                let types = self.result_type_arguments(body, destination)?;
+                let types = self.result_type_arguments(dest.ty)?;
                 Some(self.build_variant_payload(
                     dest.allocation,
                     variant,
@@ -100,7 +99,7 @@ impl Machine<'_> {
         };
         self.end_reference(taken.holder, &taken.loans);
         if let Some(value) = value {
-            self.install_simple(&dest, value, span)?;
+            self.install_simple(dest, value, span)?;
         }
         Ok(())
     }
@@ -109,9 +108,8 @@ impl Machine<'_> {
         &mut self,
         kind: IntrinsicKind,
         index: usize,
-        body: &TypedBody,
         args: &[CallArgument],
-        destination: PlaceId,
+        dest: &PlaceRef,
         types: &[TypeId],
         span: Span,
     ) -> ExecResult<()> {
@@ -119,23 +117,23 @@ impl Machine<'_> {
         let [arg] = args else {
             return Err(type_error("expected one shared package operand"));
         };
-        let dest = self.resolve_place(body, index, destination)?;
+
         match kind {
             SharedNew => {
                 let payload_ty = self
-                    .intrinsic_value_type(body, destination, types)
+                    .intrinsic_element_type(dest.ty, types)
                     .ok_or_else(|| type_error("missing shared package type"))?;
                 let storage = self.allocate_payload(
                     index,
                     arg,
                     payload_ty,
                     AllocationKind::SharedPayload,
-                    &dest,
+                    dest,
                     span,
                 )?;
                 self.check_package_full(storage.payload)?;
                 self.install_simple(
-                    &dest,
+                    dest,
                     RuntimeValue::Shared(Arc::new(SharedGroup::new(storage))),
                     span,
                 )
@@ -155,13 +153,13 @@ impl Machine<'_> {
                         claimed: true,
                     });
                     let claim = RuntimeValue::Claim(Arc::clone(group));
-                    let ty = self.option_payload_type(body, destination)?;
+                    let ty = self.option_payload_type(dest.ty)?;
                     self.build_option_some(dest.allocation, claim, ty)?
                 } else {
                     self.build_option_none()?
                 };
                 self.end_reference(taken.holder, &taken.loans);
-                self.install_simple(&dest, value, span)
+                self.install_simple(dest, value, span)
             }
             ClaimMut => {
                 let taken = self.take_reference_argument(index, arg, span)?;
@@ -174,6 +172,7 @@ impl Machine<'_> {
                 };
                 let payload = group.storage;
                 let source = PlaceRef {
+                    ty: payload.payload_ty,
                     cell: payload.payload,
                     allocation: payload.allocation,
                     footprint: self.storage.inline_footprint(payload.payload),
@@ -181,7 +180,7 @@ impl Machine<'_> {
                     sequence: None,
                     temporary: false,
                 };
-                self.borrow_place(&source, RefMode::Exclusive, &dest, span)?;
+                self.borrow_place(&source, RefMode::Exclusive, dest, span)?;
                 self.end_reference(taken.holder, &taken.loans);
                 Ok(())
             }

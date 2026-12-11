@@ -692,7 +692,7 @@ impl Storage {
                     .flat_map(|dependency| dependency.loans.iter().copied())
                     .collect(),
             },
-            RuntimeValue::Closure { body, fields } => ObservedValue::Closure {
+            RuntimeValue::Closure { body, fields, .. } => ObservedValue::Closure {
                 body: *body,
                 fields: fields
                     .iter()

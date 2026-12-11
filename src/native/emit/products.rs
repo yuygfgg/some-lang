@@ -103,9 +103,7 @@ fn eligible<'a>(
                     continue;
                 }
                 Drop { .. } | CheckPlace(_) => continue,
-                Borrow { source, .. } | ResolvePlace { source, .. } => {
-                    exclude(b.places[*source].base)
-                }
+                Borrow { source, .. } => exclude(b.places[*source].base),
                 Store { destination, .. } => exclude(*destination),
                 _ => {}
             }

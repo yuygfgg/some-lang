@@ -175,7 +175,22 @@ impl Machine<'_> {
                 )
             })?
             .0;
-        let mut activation = self.make_activation(hook)?;
+        let arguments = match self
+            .storage
+            .cell(receiver.cell)
+            .and_then(|cell| self.types.get(cell.ty))
+        {
+            Some(TypeKind::Nominal { arguments, .. }) => arguments,
+            _ => {
+                return Err(RuntimeError::new(
+                    RuntimeErrorKind::InvalidLayout,
+                    "destructor receiver has no nominal type",
+                )
+                .into())
+            }
+        };
+        let bindings = self.body_bindings(hook, arguments)?;
+        let mut activation = self.make_activation(hook, bindings)?;
         activation.drop_receiver = Some(receiver.cell);
         let cell = activation.locals[parameter.index()];
         self.storage.mark_live(cell)?;
