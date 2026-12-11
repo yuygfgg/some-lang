@@ -15,6 +15,11 @@ fn expect_binding(source: &str, c_source: &str, expected: &[u8]) {
         c_shims: vec![shim],
         ..Default::default()
     };
+    let mir = some_lang::driver::execute_checked_with_inputs(&checked, Default::default(), &inputs);
+    assert!(
+        matches!(&mir,some_lang::runtime::ExecutionOutcome::Returned{output,..} if output==expected),
+        "{mir:?}"
+    );
     for optimize in [false, true] {
         let executable = dir.path().join("test");
         build_with_inputs(

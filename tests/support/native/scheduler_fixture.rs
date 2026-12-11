@@ -18,7 +18,11 @@ pub fn compile(binary: &Path, optimize: bool) {
             "tests/support/native/native_scheduler.c",
         ])
         .arg(format!("tests/support/{os}_{arch}/scheduler_task.S"))
-        .args(["src/native/stacklet.c", "src/native/abort.c"])
+        .args([
+            "src/native/stacklet.c",
+            "src/native/abort.c",
+            "src/native/events.c",
+        ])
         .arg(format!("src/native/{}", target.stack_source()));
     if !target.is_darwin() {
         command.arg("-ldl");

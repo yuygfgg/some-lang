@@ -143,6 +143,8 @@ fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Resul
     for file in [
         "stack_runtime.h",
         "scheduler.h",
+        "events.h",
+        "events.c",
         "some_event.h",
         "io.h",
         if darwin { "io_darwin.c" } else { "io_linux.c" },

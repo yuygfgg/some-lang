@@ -50,7 +50,7 @@ impl Machine<'_> {
             PointRef::Operation(op) => op.source.primary,
             PointRef::Terminator(term) => term.source.primary,
         };
-        let mut work = match self.activations[index].pending_cleanup.take() {
+        let work = match self.activations[index].pending_cleanup.take() {
             Some(work) => work,
             None => {
                 let roots = self.cleanup_targets(index, body, point)?;
@@ -77,6 +77,41 @@ impl Machine<'_> {
                 roots.into_iter().rev().map(Work::Visit).collect()
             }
         };
+        self.run_cleanup_work(index, span, work)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn foreign_cleanup(
+        &mut self,
+        index: usize,
+        parameters: &[CellId],
+        span: Span,
+    ) -> ExecResult<bool> {
+        let work = match self.activations[index].pending_cleanup.take() {
+            Some(work) => work,
+            None => {
+                let order = self.dependency_order(parameters).ok_or_else(|| {
+                    ResourceError::new(
+                        ResourceErrorKind::ExternalSurvivor,
+                        "cyclic cleanup dependencies in C arguments",
+                    )
+                })?;
+                let roots: Vec<_> = order
+                    .into_iter()
+                    .map(|i| Root::new(parameters[i], CleanupReason::Return))
+                    .collect();
+                self.validate_cleanup_roots(&roots)?;
+                roots.into_iter().rev().map(Work::Visit).collect()
+            }
+        };
+        self.run_cleanup_work(index, span, work)
+    }
+    fn run_cleanup_work(
+        &mut self,
+        index: usize,
+        span: Span,
+        mut work: Vec<Work>,
+    ) -> ExecResult<bool> {
         while let Some(item) = work.pop() {
             match item {
                 Work::Visit(root) => {

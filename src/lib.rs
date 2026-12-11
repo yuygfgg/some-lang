@@ -20,8 +20,8 @@ pub mod validation;
 
 pub use driver::{
     analyze_main, check_main, compile_file, compile_source, dump_analysis, dump_analysis_named,
-    dump_program, dump_schema, execute_checked, AnalysisReport, CheckedProgram, CompiledProgram,
-    DumpError,
+    dump_program, dump_schema, execute_checked, execute_checked_with_inputs, AnalysisReport,
+    CheckedProgram, CompiledProgram, DumpError,
 };
 pub use mir::{finalize_program, FinalizeOutput};
 pub use validation::{

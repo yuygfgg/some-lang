@@ -41,7 +41,7 @@ struct Module<'a> {
     hooks: BTreeMap<Value, Value>,
     frame_cleanups: BTreeMap<BodyId, Value>,
     foreign: BTreeSet<BodyId>,
-    unverified_callbacks: BTreeMap<BodyId, &'a str>,
+    unverified_callbacks: BTreeMap<BodyId, String>,
     scalars: BTreeMap<BodyId, Option<Value>>,
     no_park_calls: BTreeMap<BodyId, BTreeSet<CallSiteId>>,
 }
@@ -84,14 +84,10 @@ pub(super) fn emit(
     // Each synchronous callback returns into a live C frame. Check the work
     // described by its model independently of the opaque C implementation.
     let mut unverified_callbacks = BTreeMap::new();
-    let callback_bindings = &checked.report.bodies_prepared.foreign_callbacks;
     for (body, binding, _) in program.foreign_functions() {
-        if callback_bindings.contains(&body)
-            && contexts
-                .get(&body)
-                .is_none_or(|entries| entries.iter().any(|data| data.body_may_park))
-        {
-            unverified_callbacks.insert(body, binding.symbol.as_str());
+        let entries = contexts.get(&body).map(Vec::as_slice).unwrap_or_default();
+        if let Err(error) = checked.check_callback(body, &binding.symbol, entries) {
+            unverified_callbacks.insert(body, error);
         }
     }
     let scalars = scalar::candidates(checked, &bodies, &foreign);
@@ -284,10 +280,8 @@ impl Module<'_> {
         Ok(f)
     }
     fn instance(&mut self, body: BodyId, bindings: Vec<(GenericParamId, TypeId)>) -> Result<Value> {
-        if let Some(symbol) = self.unverified_callbacks.get(&body) {
-            return Err(format!(
-                "synchronous C callback in '{symbol}' can park on the worker stack"
-            ));
+        if let Some(error) = self.unverified_callbacks.get(&body) {
+            return Err(error.clone());
         }
         if self.foreign.contains(&body) {
             return self.ir.defined_function(&super::ffi::adapter_name(body));

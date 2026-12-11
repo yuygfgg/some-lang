@@ -7,6 +7,8 @@
 
 pub mod domains;
 pub mod error;
+#[cfg(unix)]
+pub(crate) mod host;
 pub mod loans;
 pub mod machine;
 pub mod matrix;

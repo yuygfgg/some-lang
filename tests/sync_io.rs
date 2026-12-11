@@ -1,7 +1,7 @@
 use some_lang::driver::{
     check_main, compile_file, compile_mir_test_source, compile_source, execute_checked,
 };
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, UnsupportedFeature};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::source::SourceMap;
 use std::path::Path;
 
@@ -40,7 +40,7 @@ fn only_mir_fixtures_can_emit_observations() {
     );
     let ordinary = check(r#"fn main() -> void { print("real"); }"#).unwrap();
     assert!(
-        matches!(execute_checked(&ordinary, ExecutionLimits::unlimited()), ExecutionOutcome::Unsupported { feature: UnsupportedFeature::ForeignCall, output, .. } if output.is_empty())
+        matches!(execute_checked(&ordinary, ExecutionLimits::unlimited()), ExecutionOutcome::Returned {output,..} if output==b"real")
     );
 }
 

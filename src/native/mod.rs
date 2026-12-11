@@ -8,8 +8,8 @@ mod cmake;
 mod debug;
 #[cfg(feature = "native")]
 mod emit;
-#[cfg(feature = "native")]
-mod ffi;
+pub(crate) mod ffi;
+pub(crate) mod package_link;
 #[cfg(feature = "native")]
 mod stack_abi;
 #[cfg(feature = "native")]
@@ -23,7 +23,6 @@ pub type DarwinTarget = NativeTarget;
 #[cfg(feature = "native")]
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "native")]
 use std::process::Command;
 
 use crate::driver::CheckedProgram;
@@ -216,7 +215,7 @@ fn prepare(
     } else {
         "program.o"
     });
-    let adapters = ffi::adapters(checked)?;
+    let adapters = ffi::adapters_for(checked, |_| true)?;
     let (bitcode, shims) = compile_shims(dir, adapters, target, options, inputs)?;
     let gates = artifact::write(checked, target, options, &module, bitcode.as_deref())?;
     if options.emit_llvm {
@@ -325,8 +324,7 @@ fn compile_shims(
     Ok((bitcode, objects))
 }
 
-#[cfg(feature = "native")]
-fn run_tool(command: &mut Command, step: &str) -> Result<(), String> {
+pub(crate) fn run_tool(command: &mut Command, step: &str) -> Result<(), String> {
     let result = command
         .output()
         .map_err(|error| format!("cannot start {step}: {error}"))?;

@@ -198,7 +198,7 @@ static sl_task_stack *race_two_signals(script *s) {
     }
     assert(s->calls == 1 && (selected[0] == 0 || selected[0] == 1));
     for (unsigned i = 0; i < 2; ++i) checked(pthread_join(racers[i], NULL));
-    assert(!running->subscriptions && !running->subscribed);
+    assert(!running->event.subscriptions && !running->event.subscribed);
     assert(sl_scheduler_select(set, &selected[0]) == NULL && selected[0] == 0);
     some_selector_release(set);
     return NULL;

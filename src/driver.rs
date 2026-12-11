@@ -66,7 +66,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file]\n",
-    "       some-lang run [--test-output] [file]\n",
+    "       some-lang run [--test-output] [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump mir|schema|analysis [file]\n",
     "       some-lang --help\n",
@@ -222,6 +222,30 @@ pub struct AnalysisReport {
 pub struct CheckedProgram {
     pub program: CompiledProgram,
     pub report: AnalysisReport,
+}
+
+impl CheckedProgram {
+    /// A synchronous C callback must return into the live C frame in every
+    /// reachable calling context, including calls made by implicit cleanup.
+    pub(crate) fn check_callback(
+        &self,
+        body: BodyId,
+        symbol: &str,
+        contexts: &[&crate::analysis::ContextData],
+    ) -> Result<(), String> {
+        if self
+            .report
+            .bodies_prepared
+            .foreign_callbacks
+            .contains(&body)
+            && (contexts.is_empty() || contexts.iter().any(|c| c.body_may_park))
+        {
+            return Err(format!(
+                "synchronous C callback in '{symbol}' can park on the worker stack"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Run the complete source-to-finalized-MIR pipeline for one source string.
@@ -961,12 +985,23 @@ pub fn build_runtime_program(program: &CompiledProgram) -> RuntimeProgram {
 
 /// Execute the checked `main` with the concrete interpreter.
 pub fn execute_checked(checked: &CheckedProgram, limits: ExecutionLimits) -> ExecutionOutcome {
-    execute_checked_with_location(checked, limits).0
+    execute_checked_with_inputs(checked, limits, &Default::default())
+}
+
+/// Execute checked MIR using the supplied C shims and package link inputs.
+pub fn execute_checked_with_inputs(
+    checked: &CheckedProgram,
+    limits: ExecutionLimits,
+    inputs: &crate::native::LinkInputs,
+) -> ExecutionOutcome {
+    execute_checked_with_location(checked, limits, inputs, true).0
 }
 
 fn execute_checked_with_location(
     checked: &CheckedProgram,
     limits: ExecutionLimits,
+    inputs: &crate::native::LinkInputs,
+    capture_output: bool,
 ) -> (ExecutionOutcome, Span) {
     let Some(root_body) = checked
         .report
@@ -989,7 +1024,32 @@ fn execute_checked_with_location(
     };
     let runtime = build_runtime_program(&checked.program);
     let mut machine = Machine::without_trace(&runtime, limits);
-    let outcome = machine.execute(root_body);
+    let host_error = |message: String| ExecutionOutcome::RuntimeError {
+        error: RuntimeError::new(RuntimeErrorKind::ForeignHost, message),
+        trace: TraceId::from_u64(0),
+        output: Vec::new(),
+    };
+    #[cfg(unix)]
+    match crate::runtime::host::Host::open(checked, inputs, capture_output) {
+        Ok(Some(host)) => machine.attach_host(host),
+        Ok(None) => {}
+        Err(message) => return (host_error(message), Span::synthetic()),
+    }
+    let mut outcome = machine.execute(root_body);
+    #[cfg(unix)]
+    match machine.finish_host(matches!(outcome, ExecutionOutcome::Returned { .. })) {
+        Ok(Some(bytes)) => match &mut outcome {
+            ExecutionOutcome::Returned { output, .. }
+            | ExecutionOutcome::Aborted { output, .. }
+            | ExecutionOutcome::Unsupported { output, .. }
+            | ExecutionOutcome::Incomplete { output, .. }
+            | ExecutionOutcome::Stalled { output, .. }
+            | ExecutionOutcome::RuntimeError { output, .. }
+            | ExecutionOutcome::ResourceViolation { output, .. } => *output = bytes,
+        },
+        Ok(None) => {}
+        Err(e) => outcome = host_error(e.to_string()),
+    }
     let span = machine
         .activations()
         .last()
@@ -1297,6 +1357,10 @@ impl<'a> SomeLangDriver<'a> {
     }
 
     pub fn run(self) -> CliOutcome {
+        self.run_with_output(true)
+    }
+
+    fn run_with_output(self, capture_output: bool) -> CliOutcome {
         let SomeLangDriver { sources, args } = self;
         let mut invocation = match cli::Invocation::parse(&args) {
             Ok(Some(invocation)) => invocation,
@@ -1336,6 +1400,8 @@ impl<'a> SomeLangDriver<'a> {
             Command::Run => execution_outcome(execute_checked_with_location(
                 &checked,
                 ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
+                &invocation.link,
+                capture_output,
             )),
             Command::Build => {
                 let ext = if invocation.build.emit_llvm {
@@ -1445,6 +1511,21 @@ fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcom
             notice: None,
             output,
         },
+        ExecutionOutcome::RuntimeError { error, output, .. }
+            if error.kind == RuntimeErrorKind::ForeignHost =>
+        {
+            CliOutcome {
+                code: EXIT_USAGE_IO_RESOURCE_LIMIT,
+                diagnostics: vec![Diagnostic::new(
+                    DiagnosticCode::Internal(InternalCode::Io),
+                    error.message,
+                    location,
+                )],
+                usage: None,
+                notice: None,
+                output,
+            }
+        }
         ExecutionOutcome::RuntimeError { error, output, .. } => CliOutcome {
             code: EXIT_INTERNAL_DEFECT,
             diagnostics: vec![Diagnostic::new(
@@ -1720,7 +1801,7 @@ pub fn run_cli_os(
             }
         }
     }
-    let mut outcome = SomeLangDriver::new(sources, utf8).run();
+    let mut outcome = SomeLangDriver::new(sources, utf8).run_with_output(false);
     emit_cli_output(&mut outcome);
     outcome
 }

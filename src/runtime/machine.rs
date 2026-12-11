@@ -5,6 +5,8 @@
 //! directly and performs its own storage, loan, and permission checks.
 
 mod destruction;
+#[cfg(unix)]
+mod foreign;
 mod tasks;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -255,6 +257,8 @@ pub struct Machine<'a> {
     /// Explicit activation stack.
     pub activations: Vec<Activation>,
     tasks: Tasks,
+    #[cfg(unix)]
+    foreign: foreign::ForeignExecution,
     /// Bytes emitted by runtime operations.
     pub output: Vec<u8>,
     /// Deterministic trace.
@@ -294,6 +298,8 @@ impl<'a> Machine<'a> {
             domains: DomainStore::new(),
             activations: Vec::new(),
             tasks: Tasks::default(),
+            #[cfg(unix)]
+            foreign: Default::default(),
             output: Vec::new(),
             trace: TraceSink::new(),
             limits,
@@ -400,7 +406,7 @@ impl<'a> Machine<'a> {
             self.instructions += 1;
             match self.step() {
                 Ok(Step::Continue) => {
-                    if let Err(error) = self.tasks.schedule(&mut self.activations) {
+                    if let Err(error) = self.schedule_after_step() {
                         return self.outcome_error(error, self.current_point());
                     }
                 }
@@ -416,6 +422,14 @@ impl<'a> Machine<'a> {
                 }
             }
         }
+    }
+
+    fn schedule_after_step(&mut self) -> ExecResult<()> {
+        #[cfg(unix)]
+        if self.foreign.host.is_some() {
+            return self.schedule_foreign();
+        }
+        self.tasks.schedule(&mut self.activations)
     }
 
     /// Access the runtime program.
@@ -508,12 +522,27 @@ impl<'a> Machine<'a> {
         ))
     }
 
+    fn has_binding(&self, body: BodyId) -> bool {
+        #[cfg(unix)]
+        {
+            self.foreign
+                .host
+                .as_ref()
+                .is_some_and(|h| h.bindings.contains_key(&body))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = body;
+            false
+        }
+    }
+
     fn make_activation(
         &mut self,
         body_id: BodyId,
         bindings: TypeSubstitution,
     ) -> ExecResult<Activation> {
-        if self.program.is_foreign_body(body_id) {
+        if self.program.is_foreign_body(body_id) && !self.has_binding(body_id) {
             return Err(InterpreterError::Unsupported(
                 UnsupportedFeature::ForeignCall,
             ));
@@ -593,6 +622,10 @@ impl<'a> Machine<'a> {
                 format!("body {body_id} is not in the runtime program"),
             ))
         })?;
+        #[cfg(unix)]
+        if self.program.is_foreign_body(body_id) {
+            return self.foreign_step(index, body);
+        }
         let point_ref = body.point_ref(point).ok_or_else(|| {
             InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::InvalidIdentity,
@@ -2981,6 +3014,7 @@ impl<'a> Machine<'a> {
         match value {
             RuntimeValue::Integer(value) => Ok(RuntimeValue::Integer(*value)),
             RuntimeValue::Float(value) => Ok(RuntimeValue::Float(*value)),
+            RuntimeValue::ForeignHandle(bits) => Ok(RuntimeValue::ForeignHandle(*bits)),
             RuntimeValue::Bool(value) => Ok(RuntimeValue::Bool(*value)),
             RuntimeValue::Unit => Ok(RuntimeValue::Unit),
             RuntimeValue::Bytes(bytes) => Ok(RuntimeValue::Bytes(bytes.clone())),
@@ -3430,7 +3464,32 @@ impl<'a> Machine<'a> {
                     ))
                 })?;
                 let bytes = self.take_intrinsic_bytes(caller_index, argument, span)?;
+                #[cfg(unix)]
+                if let Some(host) = &mut self.foreign.host {
+                    host.emit(&bytes).map_err(|e| {
+                        RuntimeError::new(RuntimeErrorKind::ForeignHost, e.to_string())
+                    })?;
+                }
                 self.output.extend_from_slice(&bytes);
+            }
+            IntrinsicKind::FfiIsNull => {
+                let [arg] = arguments else {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::TypeMismatch,
+                        "ffi_is_null requires a handle",
+                    )
+                    .into());
+                };
+                let RuntimeValue::ForeignHandle(bits) =
+                    self.take_intrinsic_argument(caller_index, arg, span)?
+                else {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::TypeMismatch,
+                        "expected an opaque handle",
+                    )
+                    .into());
+                };
+                self.install_simple(&destination, RuntimeValue::Bool(bits == 0), span)?;
             }
             IntrinsicKind::BitCast => {
                 let invalid = || {
@@ -7842,6 +7901,14 @@ impl<'a> Machine<'a> {
             let callee = self.activations.pop().expect("returning destructor");
             self.release_activation(callee)?;
             return Ok(Step::Continue);
+        }
+        #[cfg(unix)]
+        if self
+            .foreign
+            .callbacks
+            .contains_key(&self.activations[index].id)
+        {
+            return self.return_callback(index, return_cell);
         }
         let return_to = self.activations[index].return_to;
         match return_to {

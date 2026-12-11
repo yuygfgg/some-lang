@@ -89,10 +89,10 @@ hello
 **Native `build` vs. interpreter `run`:**
 - `check` parses, type-checks, and runs whole-program ownership analysis, exiting `0` silently on success.
 - `build` runs the same checks and compiles to a native executable that supports full I/O, tasks, and C FFI.
-- `run` runs the diagnostic MIR interpreter with runtime ownership validation. Because the interpreter stops if execution reaches an external C call (including real stdout/file I/O), pass `--test-output` to run programs that use `print` or `print_i64` in the interpreter:
+- `run` interprets checked MIR with runtime ownership validation and uses the host C bindings for standard I/O. Pass `--test-output` to select the diagnostic output prelude for a test fixture.
 
 ```sh
-some-lang run --test-output hello.lang
+some-lang run hello.lang
 ```
 
 In `--test-output` mode, `test_emit(bytes)` and `test_emit_i64(n)` (and `print`/`print_i64` as aliases) write into the interpreter's output buffer instead of calling the OS. The flag does not simulate files.
@@ -1501,7 +1501,9 @@ Pipe and socket waits suspend the calling task. Linux monitors readiness with `e
 
 ## 16. C FFI, Unsafe Calls, and Shadow Functions
 
-Native builds can call C functions directly. The MIR interpreter checks and analyzes FFI programs, but halts with an unsupported-operation error if execution reaches a C call.
+Both `run` and `build` execute checked C bindings. For example, `some-lang run main.lang --c-shim helper.c` compiles the shim and its typed C adapter for the host. Both commands accept `-I`, `-L`, `-l` and package CMake targets. An interpreter built with `--no-default-features` needs Clang for reachable foreign bindings and CMake for package targets. Pure MIR execution can run without either tool.
+
+During interpretation one C host process owns the package state, file descriptors, pointers and worker threads. `SOME_WORKERS` controls the number of ordinary workers. Each task keeps its worker across foreign calls, including calls nested inside a synchronous callback. Waiting on a standard-library event or pending I/O releases that worker. A blocking third-party call occupies it until the call returns. Language abort terminates all in-flight calls in the execution.
 
 A native package can give a newly opened POSIX descriptor to `/io`. Call `io::acquire(init)`. The callback receives an opaque `io::FdSlot`. During that callback, call `unsafe { io::some_fd_store(slot, raw); }` once with an owned descriptor or a negative errno. A successful acquisition returns an `io::File` that closes the descriptor. The slot expires when the callback returns.
 
@@ -1654,7 +1656,7 @@ The generated adapter passes the C function pointer and a `void *` context point
 
 ```sh
 some-lang [--std-root DIR] check [file]
-some-lang [--std-root DIR] run [--test-output] [file]
+some-lang [--std-root DIR] run [--test-output] [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] dump mir|schema|analysis [file]
 some-lang --help

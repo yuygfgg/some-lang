@@ -642,6 +642,7 @@ impl Storage {
                 ty: value.ty(),
                 bits: value.bits(),
             },
+            RuntimeValue::ForeignHandle(bits) => ObservedValue::ForeignHandle(*bits),
             RuntimeValue::Bool(value) => ObservedValue::Bool(*value),
             RuntimeValue::Unit => ObservedValue::Unit,
             RuntimeValue::Bytes(bytes) => ObservedValue::Bytes(bytes.clone()),

@@ -16,7 +16,7 @@ path = "src/main.rs"
 ariadne = "0.6"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
-tempfile = { version = "3", optional = true }
+tempfile = "3"
 unicode-width = "0.2"
 
 addr2line = { version = "0.25", features = ["std"], default-features = false, optional = true }
@@ -38,4 +38,4 @@ tempfile = "3"
 
 [features]
 default = ["native"]
-native = ["dep:addr2line", "dep:object", "dep:llvm-sys", "dep:tempfile"]
+native = ["dep:addr2line", "dep:object", "dep:llvm-sys"]

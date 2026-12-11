@@ -113,6 +113,8 @@ impl std::error::Error for ResourceError {}
 /// Malformed runtime input rather than a deliberate resource failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuntimeErrorKind {
+    /// Building, starting, or communicating with a foreign execution host failed.
+    ForeignHost,
     /// The requested body is not in the runtime program.
     UnknownBody,
     /// A local identity is outside the owning activation's local table.
@@ -139,6 +141,7 @@ impl RuntimeErrorKind {
     /// A stable short description.
     pub const fn message(self) -> &'static str {
         match self {
+            RuntimeErrorKind::ForeignHost => "foreign host error",
             RuntimeErrorKind::UnknownBody => "unknown body",
             RuntimeErrorKind::UnknownLocal => "unknown local",
             RuntimeErrorKind::UnknownPlace => "unknown place",
@@ -296,7 +299,9 @@ impl UnsupportedFeature {
                 "generator resume needs prelude Option variant metadata"
             }
             UnsupportedFeature::Intrinsic => "intrinsic dispatch is not implemented",
-            UnsupportedFeature::ForeignCall => "a C function was called; use the native backend",
+            UnsupportedFeature::ForeignCall => {
+                "a C call requires a checked program with a host binding"
+            }
             UnsupportedFeature::CallArgument => "this call argument convention is not implemented",
             UnsupportedFeature::Constant => "this constant form is not implemented",
             UnsupportedFeature::BodyKind => "this body kind is not implemented",

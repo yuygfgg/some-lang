@@ -1,6 +1,6 @@
 // All C in this translation unit runs on a native thread stack.
 #include "scheduler.h"
-#include "some_event.h"
+#include "events.h"
 
 #include <inttypes.h>
 #include <pthread.h>
@@ -15,31 +15,6 @@ typedef struct scheduler scheduler;
 
 typedef enum { READY, RUNNING, WAIT_JOIN, WAIT_EVENT, COMPLETED } task_state;
 
-typedef struct subscription subscription;
-typedef struct {
-    atomic_size_t refs;
-    bool ready;
-    subscription *head;
-} external_event;
-
-struct subscription {
-    external_event *source;
-    sl_task *task;
-    subscription **previous, *next;
-    int64_t index;
-};
-
-typedef struct {
-    atomic_size_t refs;
-    external_event *cancel;
-    external_event **members;
-    size_t count, capacity;
-} selector;
-
-// External producers can outlive all workers. Event lists never store a
-// scheduler pointer after wake. Lock order: event lists, scheduler, worker.
-static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
-
 struct sl_task {
     sl_task_stack stack;
     worker *owner;
@@ -48,9 +23,7 @@ struct sl_task {
     sl_task *joiner;
     atomic_bool cancel;
     rt_cell *result;
-    subscription single, *subscriptions;
-    size_t subscribed;
-    int64_t *winner;
+    sl_event_waiter event;
 };
 
 struct worker {
@@ -149,150 +122,36 @@ static sl_task_stack *join_locked(scheduler *pool, sl_task *child) {
     return &running->stack;
 }
 
-void *some_event_new(void) {
-    external_event *e = allocate(1, sizeof(*e));
-    atomic_init(&e->refs, 1);
-    return e;
-}
-
-void *some_event_retain(void *handle) {
-    external_event *e = handle;
-    atomic_fetch_add_explicit(&e->refs, 1, memory_order_relaxed);
-    return e;
-}
-
-void some_event_release(void *handle) {
-    external_event *e = handle;
-    if (atomic_fetch_sub(&e->refs, 1) == 1) free(e);
-}
-
-static void subscribe(sl_task *task, external_event *source, int64_t index) {
-    subscription *sub = &task->subscriptions[task->subscribed++];
-    *sub = (subscription){
-        .source = some_event_retain(source), .task = task, .index = index,
-        .previous = &source->head, .next = source->head,
-    };
-    if (sub->next) sub->next->previous = &sub->next;
-    source->head = sub;
-}
-
-static void unsubscribe_all(sl_task *task) {
-    for (size_t i = 0; i < task->subscribed; ++i) {
-        subscription *sub = &task->subscriptions[i];
-        *sub->previous = sub->next;
-        if (sub->next) sub->next->previous = sub->previous;
-        some_event_release(sub->source);
-    }
-    if (task->subscriptions != &task->single) free(task->subscriptions);
-    task->subscriptions = NULL;
-    task->subscribed = 0;
-    task->winner = NULL;
-}
-
-void some_event_signal(void *handle) {
-    external_event *source = handle;
-    pthread_mutex_lock(&event_lock);
-    source->ready = true;
-    while (source->head) {
-        subscription *sub = source->head;
-        sl_task *task = sub->task;
-        if (task->winner) *task->winner = sub->index;
-        unsubscribe_all(task);
-        scheduler *pool = task->owner->pool;
-        pthread_mutex_lock(&pool->lock);
-        ++pool->wakes;
-        enqueue(task);
-        pthread_mutex_unlock(&pool->lock);
-    }
-    pthread_mutex_unlock(&event_lock);
-}
-
-static sl_task_stack *wait_sources(external_event **members, size_t count,
-                                   external_event *cancel, int64_t *winner) {
-    if (!running) fail(4, "waiting on an event requires a running task");
-    if (!count || (cancel && cancel->ready)) return NULL;
-    for (size_t i = 0; i < count; ++i) {
-        if (members[i]->ready) {
-            if (winner) *winner = (int64_t)i;
-            return NULL;
-        }
-    }
-    size_t n = count + (cancel != NULL);
-    running->subscriptions = n == 1 ? &running->single : allocate(n, sizeof(subscription));
-    running->winner = winner;
-    // Prepend in reverse order so duplicate members choose the first index.
-    for (size_t i = count; i > 0; --i) subscribe(running, members[i - 1], (int64_t)(i - 1));
-    if (cancel) subscribe(running, cancel, -1);
-    scheduler *pool = running->owner->pool;
+static void park_event(sl_event_waiter *waiter) {
+    sl_task *task = waiter->context;
+    scheduler *pool = task->owner->pool;
     pthread_mutex_lock(&pool->lock);
-    running->state = WAIT_EVENT;
+    task->state = WAIT_EVENT;
     ++pool->event_parks;
     pthread_mutex_unlock(&pool->lock);
-    return &running->stack;
+}
+
+static void wake_event(sl_event_waiter *waiter) {
+    sl_task *task = waiter->context;
+    scheduler *pool = task->owner->pool;
+    pthread_mutex_lock(&pool->lock);
+    ++pool->wakes;
+    enqueue(task);
+    pthread_mutex_unlock(&pool->lock);
+}
+
+static sl_event_waiter *task_waiter(void) {
+    if (!running) fail(4, "waiting on an event requires a running task");
+    running->event = (sl_event_waiter){.context = running, .park = park_event, .wake = wake_event};
+    return &running->event;
 }
 
 sl_task_stack *sl_scheduler_wait_event(void *handle) {
-    external_event *e = handle;
-    pthread_mutex_lock(&event_lock);
-    sl_task_stack *ticket = wait_sources(&e, 1, NULL, NULL);
-    pthread_mutex_unlock(&event_lock);
-    return ticket;
+    return sl_event_subscribe(task_waiter(), handle) ? &running->stack : NULL;
 }
 
-void *some_selector_new(void) {
-    selector *s = allocate(1, sizeof(*s));
-    atomic_init(&s->refs, 1);
-    s->cancel = some_event_new();
-    return s;
-}
-
-void *some_selector_retain(void *handle) {
-    selector *s = handle;
-    atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
-    return s;
-}
-
-void some_selector_cancel(void *handle) {
-    some_event_signal(((selector *)handle)->cancel);
-}
-
-void some_selector_release(void *handle) {
-    selector *s = handle;
-    if (atomic_fetch_sub(&s->refs, 1) != 1) return;
-    some_selector_cancel(s);
-    some_event_release(s->cancel);
-    for (size_t i = 0; i < s->count; ++i) some_event_release(s->members[i]);
-    free(s->members);
-    free(s);
-}
-
-int64_t some_selector_add(void *handle, void *source) {
-    selector *s = handle;
-    pthread_mutex_lock(&event_lock);
-    int64_t index = -1;
-    if (!s->cancel->ready) {
-        if (s->count == s->capacity) {
-            if (s->capacity > SIZE_MAX / 2 / sizeof(*s->members)) rt_abort("selector is too large");
-            size_t n = s->capacity ? s->capacity * 2 : 4;
-            external_event **members = realloc(s->members, n * sizeof(*members));
-            if (!members) rt_abort("selector allocation failed");
-            s->members = members;
-            s->capacity = n;
-        }
-        index = (int64_t)s->count;
-        s->members[s->count++] = some_event_retain(source);
-    }
-    pthread_mutex_unlock(&event_lock);
-    return index;
-}
-
-sl_task_stack *sl_scheduler_select(void *handle, int64_t *winner) {
-    selector *s = handle;
-    *winner = -1;
-    pthread_mutex_lock(&event_lock);
-    sl_task_stack *ticket = wait_sources(s->members, s->count, s->cancel, winner);
-    pthread_mutex_unlock(&event_lock);
-    return ticket;
+sl_task_stack *sl_scheduler_select(void *selector, int64_t *winner) {
+    return sl_selector_subscribe(task_waiter(), selector, winner) ? &running->stack : NULL;
 }
 
 static void stop_workers(scheduler *pool) {

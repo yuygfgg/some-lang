@@ -2,7 +2,7 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, UnsupportedFeature};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 #[test]
 fn model_intrinsics_check_their_context_and_result_type() {
@@ -122,7 +122,7 @@ fn main() -> void { print_i64(1); unsafe { print_status(); } }"#;
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let outcome = execute_checked(&checked, ExecutionLimits::default());
     assert!(
-        matches!(outcome, ExecutionOutcome::Unsupported { feature: UnsupportedFeature::ForeignCall, ref output, .. } if output == b"1"),
+        matches!(outcome, ExecutionOutcome::RuntimeError {ref error,ref output,..} if error.message.contains("print_status") && output.is_empty()),
         "{outcome:?}"
     );
 }

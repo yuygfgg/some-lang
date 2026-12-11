@@ -273,6 +273,8 @@ pub struct AggregateValue {
 /// The affine runtime value stored in a present cell.
 #[derive(Debug)]
 pub enum RuntimeValue {
+    /// Opaque pointer bits, meaningful only in this execution's C host.
+    ForeignHandle(u64),
     Atomic(super::sync::AtomicCell),
     Shared(std::sync::Arc<super::sync::SharedGroup>),
     Claim(std::sync::Arc<super::sync::SharedGroup>),
@@ -371,6 +373,7 @@ impl RuntimeValue {
 /// A cloneable, execution-inert snapshot of one runtime value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservedValue {
+    ForeignHandle(u64),
     Atomic(super::sync::Scalar),
     Shared(CellId),
     Claim(CellId),

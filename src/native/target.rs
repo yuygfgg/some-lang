@@ -67,18 +67,22 @@ impl NativeTarget {
         }
     }
 
-    /// Default output target for the CLI and library.
-    pub fn from_env() -> Result<Self, String> {
-        match std::env::var("SOME_LANG_TARGET") {
-            Ok(s) => s.parse(),
-            Err(std::env::VarError::NotPresent) => match (std::env::consts::OS, std::env::consts::ARCH) {
+    pub(crate) fn host() -> Result<Self, String> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
                 ("macos", "aarch64") => Ok(Self::DarwinArm64),
                 ("macos", "x86_64") => Ok(Self::DarwinX86_64),
                 ("linux", "x86_64") => Ok(Self::LinuxX86_64),
                 (os, arch) => Err(format!(
                     "native compilation is not supported on {os}/{arch}; use --no-default-features for the interpreter"
                 )),
-            },
+            }
+    }
+
+    /// Default output target for the CLI and library.
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("SOME_LANG_TARGET") {
+            Ok(s) => s.parse(),
+            Err(std::env::VarError::NotPresent) => Self::host(),
             Err(e) => Err(format!("invalid SOME_LANG_TARGET: {e}")),
         }
     }

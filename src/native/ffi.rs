@@ -7,16 +7,19 @@ use crate::types::ffi::{ForeignParam, ForeignSignature, ForeignValue};
 use crate::types::{FloatType, IntType, IntTypeExt, RefMode};
 use std::fmt::Write;
 
-pub(super) struct AdapterSource {
-    pub(super) header: String,
-    pub(super) source: String,
+pub(crate) struct AdapterSource {
+    pub(crate) header: String,
+    pub(crate) source: String,
 }
 
-pub(super) fn adapter_name(body: BodyId) -> String {
+pub(crate) fn adapter_name(body: BodyId) -> String {
     format!("sl_ffi_adapter_{}", body.index())
 }
 
-pub(super) fn adapters(checked: &CheckedProgram) -> Result<Option<AdapterSource>, String> {
+pub(crate) fn adapters_for(
+    checked: &CheckedProgram,
+    reachable: impl Fn(BodyId) -> bool,
+) -> Result<Option<AdapterSource>, String> {
     let program = &checked.program;
     let mut header = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n");
     let mut source =
@@ -24,7 +27,13 @@ pub(super) fn adapters(checked: &CheckedProgram) -> Result<Option<AdapterSource>
     let mut empty = true;
     for (body, binding, def) in program.foreign_functions() {
         let sig = ForeignSignature::from_value(&program.types, &program.definitions, def)?;
-        generate(&mut header, &mut source, &adapter_name(body), binding, &sig);
+        let mut discarded = String::new();
+        let output = if reachable(body) {
+            &mut source
+        } else {
+            &mut discarded
+        };
+        generate(&mut header, output, &adapter_name(body), binding, &sig);
         empty = false;
     }
     Ok((!empty).then_some(AdapterSource { header, source }))

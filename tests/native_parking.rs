@@ -252,6 +252,11 @@ fn dead_calls_do_not_require_a_synchronous_callback_proof_or_a_c_symbol() {
         c_shims: vec![shim],
         ..Default::default()
     };
+    let mir = some_lang::driver::execute_checked_with_inputs(&checked, Default::default(), &inputs);
+    assert!(
+        matches!(&mir,some_lang::runtime::ExecutionOutcome::Aborted{output,..} if output==b"811"),
+        "{mir:?}"
+    );
     for optimize in [false, true] {
         let exe = dir.path().join("program");
         build_with_inputs(
@@ -294,6 +299,11 @@ fn synchronous_c_callback_cannot_park_with_a_live_c_frame() {
             &Default::default(),
         )
         .unwrap();
+        let mir = some_lang::execute_checked(&program, Default::default());
+        assert!(
+            matches!(&mir,some_lang::runtime::ExecutionOutcome::RuntimeError{error,..} if error.message.contains("synchronous C callback in 'invoke' can park")),
+            "{mir:?}"
+        );
         let dir = tempfile::tempdir().unwrap();
         let error = build(
             &program,

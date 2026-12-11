@@ -37,6 +37,19 @@ fn tcp_and_udp_loopback_share_one_worker() {
     "#,
     )
     .unwrap();
+    let mir = native::run_command(
+        Command::new(env!("CARGO_BIN_EXE_some-lang"))
+            .current_dir(dir.path())
+            .arg("run")
+            .env("SOME_WORKERS", "1"),
+    )
+    .unwrap();
+    assert!(
+        mir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mir.stderr)
+    );
+    assert_eq!(mir.stdout, b"ok\n");
     let mut local_sdk = compiler("build");
     local_sdk.arg(dir.path().join("main.lang"));
     let mut bundled_sdk = Command::new(env!("CARGO_BIN_EXE_some-lang"));

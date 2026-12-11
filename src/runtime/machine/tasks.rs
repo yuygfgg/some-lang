@@ -8,10 +8,12 @@ use std::collections::VecDeque;
 pub enum TaskState {
     Runnable,
     Waiting(ActivationId),
+    WaitingForeign,
     Completed(CellId),
 }
 
 struct Task {
+    worker: usize,
     stack: Vec<Activation>,
     state: TaskState,
     cancelled: bool,
@@ -29,15 +31,21 @@ struct Child {
 pub(super) struct Tasks {
     pub(super) current: Option<ActivationId>,
     ready: VecDeque<ActivationId>,
+    next_worker: usize,
+    #[cfg(unix)]
+    running_workers: BTreeMap<usize, ActivationId>,
     entries: BTreeMap<ActivationId, Task>,
 }
 
 impl Tasks {
     pub(super) fn start_root(&mut self, id: ActivationId) {
         self.current = Some(id);
+        #[cfg(unix)]
+        self.running_workers.insert(0, id);
         self.entries.insert(
             id,
             Task {
+                worker: 0,
                 stack: Vec::new(),
                 state: TaskState::Runnable,
                 cancelled: false,
@@ -94,6 +102,73 @@ impl Tasks {
         *active = std::mem::take(&mut self.entries.get_mut(&next).unwrap().stack);
         self.current = Some(next);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn worker(&self, task: ActivationId, count: usize) -> usize {
+        self.entries[&task].worker % count
+    }
+
+    #[cfg(unix)]
+    pub(super) fn wait_foreign(&mut self) {
+        self.entries.get_mut(&self.current.unwrap()).unwrap().state = TaskState::WaitingForeign;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn wake_foreign(&mut self, id: ActivationId) {
+        let task = self.entries.get_mut(&id).unwrap();
+        debug_assert_eq!(task.state, TaskState::WaitingForeign);
+        task.state = TaskState::Runnable;
+        if self.current != Some(id) {
+            self.ready.push_back(id);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn release_worker(&mut self, task: ActivationId, workers: usize) {
+        let slot = self.worker(task, workers);
+        if self.running_workers.get(&slot) == Some(&task) {
+            self.running_workers.remove(&slot);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn schedule_available(
+        &mut self,
+        active: &mut Vec<Activation>,
+        workers: usize,
+    ) -> bool {
+        let current = self.current.unwrap();
+        if matches!(
+            self.entries[&current].state,
+            TaskState::Waiting(_) | TaskState::Completed(_)
+        ) {
+            self.release_worker(current, workers);
+        }
+        let available = |id| {
+            self.running_workers
+                .get(&self.worker(id, workers))
+                .is_none_or(|&owner| owner == id)
+        };
+        let Some(position) = self.ready.iter().position(|&id| available(id)) else {
+            if self.entries[&current].state != TaskState::Runnable || !available(current) {
+                return false;
+            }
+            self.running_workers
+                .insert(self.worker(current, workers), current);
+            return true;
+        };
+        let next = self.ready.remove(position).unwrap();
+        self.running_workers
+            .insert(self.worker(next, workers), next);
+        let old = self.entries.get_mut(&current).unwrap();
+        old.stack = std::mem::take(active);
+        if old.state == TaskState::Runnable {
+            self.ready.push_back(current);
+        }
+        *active = std::mem::take(&mut self.entries.get_mut(&next).unwrap().stack);
+        self.current = Some(next);
+        true
     }
 
     pub(super) fn select(
@@ -219,9 +294,11 @@ impl Machine<'_> {
         )?;
         let id = activation.id;
         self.storage.put(destination.cell, RuntimeValue::Task(id))?;
+        self.tasks.next_worker = self.tasks.next_worker.wrapping_add(1);
         self.tasks.entries.insert(
             id,
             Task {
+                worker: self.tasks.next_worker,
                 state: TaskState::Runnable,
                 cancelled: false,
                 stack: vec![activation],

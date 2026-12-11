@@ -1,0 +1,193 @@
+//! Compile the same typed adapters and package targets as the native backend.
+//! Only C is compiled here. Language functions and callbacks stay in MIR.
+use crate::{
+    driver::CheckedProgram,
+    ids::BodyId,
+    native::{
+        ffi,
+        package_link::{append_packages, path_arg},
+        run_tool, LinkInputs, NativeTarget,
+    },
+    types::ffi::ForeignSignature,
+};
+use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path, process::Command};
+
+pub(crate) struct Binding {
+    pub signature: ForeignSignature,
+    pub waiting: bool,
+}
+
+pub(crate) fn bindings(checked: &CheckedProgram) -> Result<BTreeMap<BodyId, Binding>, String> {
+    let mut result = BTreeMap::new();
+    let mut by_body = BTreeMap::<_, Vec<_>>::new();
+    for (_, context) in checked.report.analysis.contexts.iter() {
+        by_body.entry(context.key().body).or_default().push(context);
+    }
+    for (id, binding, def) in checked.program.foreign_functions() {
+        let Some(contexts) = by_body.get(&id) else {
+            continue;
+        };
+        checked.check_callback(id, &binding.symbol, contexts)?;
+        result.insert(
+            id,
+            Binding {
+                signature: ForeignSignature::from_value(
+                    &checked.program.types,
+                    &checked.program.definitions,
+                    def,
+                )?,
+                waiting: binding.runtime,
+            },
+        );
+    }
+    Ok(result)
+}
+
+pub(crate) fn compile(
+    checked: &CheckedProgram,
+    inputs: &LinkInputs,
+    bindings: &BTreeMap<BodyId, Binding>,
+    root: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let mut adapters = ffi::adapters_for(checked, |id| bindings.contains_key(&id))?
+        .expect("host has foreign bindings");
+    adapters.source.push_str(
+        "void sl_host_invoke(uint64_t body, rt_cell *out, rt_cell **args) { switch(body) {\n",
+    );
+    for &body in bindings.keys() {
+        writeln!(
+            adapters.source,
+            "case {}: {}(out, NULL, args); return;",
+            body.index(),
+            ffi::adapter_name(body)
+        )
+        .unwrap();
+    }
+    adapters.source.push_str("default: abort(); } }\n");
+    let target = NativeTarget::host()?;
+    let reactor = if target.is_darwin() {
+        include_str!("../../native/io_darwin.c")
+    } else {
+        include_str!("../../native/io_linux.c")
+    };
+    let write = |name: &str, contents: &str| {
+        fs::write(root.join(name), contents).map_err(|e| e.to_string())
+    };
+    for (name, contents) in [
+        ("adapters.c", adapters.source.as_str()),
+        ("some_lang_ffi.h", adapters.header.as_str()),
+        ("rt.h", include_str!("rt.h")),
+        ("host.c", include_str!("host.c")),
+        ("some_event.h", include_str!("../../native/some_event.h")),
+        ("events.h", include_str!("../../native/events.h")),
+        ("events.c", include_str!("../../native/events.c")),
+        ("io_wait.c", include_str!("../../native/io_wait.c")),
+        ("io.h", include_str!("../../native/io.h")),
+        ("io.c", include_str!("../../native/io.c")),
+        ("io_async.c", include_str!("../../native/io_async.c")),
+        ("reactor.c", reactor),
+    ] {
+        write(name, contents)?;
+    }
+    let sources = [
+        "adapters.c",
+        "host.c",
+        "events.c",
+        "io_wait.c",
+        "io.c",
+        "io_async.c",
+        "reactor.c",
+    ];
+    let compiler = std::env::var_os("SOME_LANG_CLANG").unwrap_or_else(|| "clang".into());
+    let targets = checked.program.package_inputs.targets(target);
+    let executable = root.join("host");
+    let mut objects = Vec::new();
+    for (index, file) in inputs.c_shims.iter().enumerate() {
+        let object = root.join(format!("shim-{index}.o"));
+        let mut cc = Command::new(&compiler);
+        cc.args(["-target", target.triple(), "-x", "c", "-std=c11"])
+            .arg("-pthread")
+            .arg("-I")
+            .arg(root)
+            .arg("-include")
+            .arg(root.join("some_lang_ffi.h"));
+        for path in &inputs.include_dirs {
+            cc.arg("-I").arg(path);
+        }
+        run_tool(
+            cc.arg("-c")
+                .arg(std::path::absolute(file).map_err(|e| e.to_string())?)
+                .arg("-o")
+                .arg(&object),
+            "compile interpreter C shim",
+        )?;
+        objects.push(object);
+    }
+    if targets.is_empty() {
+        let mut cmd = Command::new(&compiler);
+        cmd.current_dir(root)
+            .args([
+                "-target",
+                target.triple(),
+                "-std=gnu11",
+                "-DSL_INTERPRETER_HOST",
+                "-pthread",
+                "-I",
+                ".",
+            ])
+            .args(sources)
+            .args(&objects);
+        for path in &inputs.library_dirs {
+            cmd.arg("-L")
+                .arg(std::path::absolute(path).map_err(|e| e.to_string())?);
+        }
+        for lib in &inputs.libraries {
+            cmd.arg(format!("-l{lib}"));
+        }
+        run_tool(
+            cmd.arg("-lm").arg("-o").arg(&executable),
+            "link interpreter C host",
+        )?;
+        return Ok(executable);
+    }
+    write("CMakeLists.txt", include_str!("../../native/link.cmake"))?;
+    let mut script = format!(
+        "set(SOME_FFI_INCLUDE_DIR {})\ntarget_sources(some_program PRIVATE {})\n",
+        path_arg(root)?,
+        sources.join(" ")
+    );
+    script.push_str("target_compile_definitions(some_program PRIVATE SL_INTERPRETER_HOST)\ntarget_link_libraries(some_program PRIVATE -pthread -lm)\n");
+    for object in objects {
+        writeln!(
+            script,
+            "target_sources(some_program PRIVATE {})",
+            path_arg(&object)?
+        )
+        .unwrap();
+    }
+    append_packages(&mut script, root, &targets, inputs)?;
+    write("inputs.cmake", &script)?;
+    let build = root.join("build");
+    let mut configure = Command::new("cmake");
+    configure
+        .arg("-S")
+        .arg(root)
+        .arg("-B")
+        .arg(&build)
+        .arg("-DCMAKE_BUILD_TYPE=Debug")
+        .env("CC", compiler);
+    if target.is_darwin() {
+        configure.arg(format!("-DCMAKE_OSX_ARCHITECTURES={}", target.arch()));
+    }
+    run_tool(&mut configure, "configure interpreter packages")?;
+    run_tool(
+        Command::new("cmake").arg("--build").arg(&build).args([
+            "--config",
+            "Debug",
+            "--target",
+            "some_program",
+        ]),
+        "link interpreter packages",
+    )?;
+    Ok(build.join("out/Debug/some_program"))
+}

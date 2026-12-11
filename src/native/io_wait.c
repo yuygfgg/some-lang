@@ -1,10 +1,15 @@
 // This module is part of the checked task bitcode. The byte buffers belong
 // to the caller's FFI adapter until the operation signals completion.
 #include <stdbool.h>
+#ifndef SL_INTERPRETER_HOST
 #include "scheduler.h"
+#endif
 #include "some_event.h"
 #include "io.h"
 
+#ifdef SL_INTERPRETER_HOST
+void sl_std_event_wait(void *event);
+#else
 void sl_std_event_wait(void *event) {
     sl_task_stack *task = sl_scheduler_wait_event(event);
     if (task) sl_stack_suspend(task);
@@ -16,6 +21,8 @@ int64_t sl_std_selector_wait(void *selector) {
     if (task) sl_stack_suspend(task);
     return winner;
 }
+
+#endif
 
 static int64_t perform(enum sl_io_kind kind, int fd, void *bytes, size_t size) {
     sl_io_request request = {

@@ -74,26 +74,32 @@ impl Invocation {
                     })
                 }
                 "--test-output" if matches!(command, Some(Command::Run)) => test_output = true,
+                "--c-shim" if matches!(command, Some(Command::Build | Command::Run)) => {
+                    link.c_shims.push(value()?.into())
+                }
+                flag if matches!(command, Some(Command::Build | Command::Run))
+                    && ["-I", "-L", "-l"]
+                        .iter()
+                        .any(|prefix| flag.starts_with(prefix)) =>
+                {
+                    let (option, attached) = flag.split_at(2);
+                    let val = if attached.is_empty() {
+                        value()?
+                    } else {
+                        attached
+                    };
+                    match option {
+                        "-I" => link.include_dirs.push(val.into()),
+                        "-L" => link.library_dirs.push(val.into()),
+                        _ => link.libraries.push(val.into()),
+                    }
+                }
                 _ if matches!(command, Some(Command::Build)) && arg.starts_with('-') => match arg {
                     "-g" => build.debug = true,
                     "-O0" => build.optimize = false,
                     "-O2" => build.optimize = true,
                     "--emit-llvm" => build.emit_llvm = true,
-                    "--c-shim" => link.c_shims.push(value()?.into()),
                     "-o" if output.is_none() => output = Some(value()?.into()),
-                    flag if ["-I", "-L", "-l"].iter().any(|p| flag.starts_with(p)) => {
-                        let (flag, attached) = flag.split_at(2);
-                        let val = if attached.is_empty() {
-                            value()?
-                        } else {
-                            attached
-                        };
-                        match flag {
-                            "-I" => link.include_dirs.push(val.into()),
-                            "-L" => link.library_dirs.push(val.into()),
-                            _ => link.libraries.push(val.into()),
-                        }
-                    }
                     _ => return Err(format!("unknown or repeated build option '{arg}'")),
                 },
                 _ if !arg.starts_with('-') && file.is_none() => file = Some(arg.into()),
