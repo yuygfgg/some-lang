@@ -55,13 +55,10 @@ fn execute_function(program: CompiledProgram, name: &str) -> ObservedValue {
     returned(machine.execute(body))
 }
 
-fn is_capability_rejection(diagnostics: &[Diagnostic]) -> bool {
-    diagnostics.iter().any(|diagnostic| {
-        matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )
-    })
+fn has_capability(diagnostics: &[Diagnostic], code: CapabilityCode) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::Capability(code))
 }
 
 #[test]
@@ -80,10 +77,10 @@ fn main() -> void {
         "print_i64(relay(&a[1..3]));",
         "print_i64(relay(&a[1..3])); print_i64(a[0]);",
     );
-    assert!(is_capability_rejection(&rejects(
-        "subslice_owner_hole.lang",
-        &hole
-    )));
+    assert!(has_capability(
+        &rejects("subslice_owner_hole.lang", &hole),
+        CapabilityCode::PartialInitialization
+    ));
 }
 
 #[test]
@@ -244,7 +241,7 @@ fn surviving_external_shared_loan_still_blocks_the_move() {
          }\n",
     );
     assert!(
-        is_capability_rejection(&diagnostics),
+        has_capability(&diagnostics, CapabilityCode::ConflictingBorrow),
         "expected a capability rejection, got {diagnostics:?}"
     );
     assert!(
@@ -270,7 +267,7 @@ fn exclusive_parameter_that_leaves_target_vacant_is_rejected() {
          }\n",
     );
     assert!(
-        is_capability_rejection(&diagnostics),
+        has_capability(&diagnostics, CapabilityCode::VacancyViolation),
         "expected a capability rejection, got {diagnostics:?}"
     );
     assert!(
@@ -283,7 +280,7 @@ fn exclusive_parameter_that_leaves_target_vacant_is_rejected() {
         diagnostics
             .iter()
             .any(|diagnostic| !diagnostic.primary.is_synthetic()),
-        "C001 should name the offending body/point with a real source span, got {diagnostics:?}"
+        "the vacancy diagnostic should point to the failing call, got {diagnostics:?}"
     );
 }
 

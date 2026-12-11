@@ -13,7 +13,7 @@ use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::analysis::{
     analyze_program, prepare_body_shape, PreparedBodyShapeTable, RoleAllocator,
 };
-use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, InternalCode};
+use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
     check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
 };
@@ -54,16 +54,10 @@ fn output_of(text: &str) -> Vec<u8> {
     }
 }
 
-fn capability_rejection(diagnostics: &[some_lang::diagnostic::Diagnostic]) -> bool {
-    diagnostics.iter().any(|diagnostic| {
-        matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        ) || matches!(
-            diagnostic.code,
-            DiagnosticCode::Internal(InternalCode::NotImplemented)
-        )
-    })
+fn has_capability(diagnostics: &[Diagnostic], code: CapabilityCode) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::Capability(code))
 }
 
 #[test]
@@ -101,7 +95,10 @@ fn consumed_capture_second_call_is_rejected() {
                       let second: i64 = f();\n\
                   }\n";
     let diagnostics = reject(source);
-    assert!(capability_rejection(&diagnostics), "{diagnostics:?}");
+    assert!(
+        has_capability(&diagnostics, CapabilityCode::ConsumedCapture),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]
@@ -114,7 +111,10 @@ fn moved_callable_use_is_rejected() {
                       let second: i64 = f(2);\n\
                   }\n";
     let diagnostics = reject(source);
-    assert!(capability_rejection(&diagnostics), "{diagnostics:?}");
+    assert!(
+        has_capability(&diagnostics, CapabilityCode::UseAfterMove),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]

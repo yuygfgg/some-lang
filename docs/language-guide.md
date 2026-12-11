@@ -1765,7 +1765,33 @@ Diagnostics are written to stderr with stable prefixes:
 - `R` — Resource limits (analysis or execution budgets)
 - `I` — CLI usage, I/O, unsupported features, and internal checks
 
-Example ownership rejection:
+### Ownership and Borrowing Diagnostics
+
+The code identifies the failed rule. For example, accessing an exclusively
+borrowed variable produces `C008`. Destroying its storage while a reference
+still needs it produces `C002`.
+
+| Code | What went wrong |
+| --- | --- |
+| `C001` | The access lacks permission, such as writing through a shared reference. |
+| `C002` | A reference or other dependency would outlive the storage it needs. |
+| `C003` | An ownership transfer is invalid, such as copying a noncopyable closure. |
+| `C004` | The value may be uninitialized. |
+| `C005` | A value is used after a move, possibly on another path or loop iteration. |
+| `C006` | A value is used or dropped again after an earlier `drop`. |
+| `C007` | A required field or array element may be missing. |
+| `C008` | An access conflicts with a live borrow. |
+| `C009` | Evaluating the right-hand side may invalidate the assignment destination. |
+| `C010` | An argument violates a `vacant` contract or a borrowed target was not restored. |
+| `C011` | A closure call needs a capture consumed by a previous call. |
+| `C012` | A live borrow prevents resuming, moving or destroying a generator or its yielded value. |
+| `C013` | A row view operation cannot establish matrix identity, disjointness or coverage. |
+| `C014` | A task must be joined before its handle is destroyed or its spawning function returns. |
+| `C015` | A shared claim is missing, left unpublished or retains a disallowed reference. |
+| `C016` | A cross-thread operation requires `Send` or `Sync`. |
+| `C017` | An operation would invalidate a destructor receiver or one of its protected fields. |
+
+The following example uses a value after moving it.
 
 ```text
 fn main() -> void {
@@ -1776,11 +1802,28 @@ fn main() -> void {
 }
 ```
 
-Running `some-lang check` exits `1` with:
+Running `some-lang check ownership.lang` on this file exits with status `1`.
+The first marker points to the failed read. The related marker shows where
+ownership changed.
 
 ```text
-error[C001]: copy requires a readable value
+error[C005]: cannot read this value because it has already been moved
+  --> ownership.lang:4:18
+  |
+4 |     let z: i64 = x;
+  |                  ^
+  = related: ownership.lang:3:18: value moved here
+  |
+3 |     let y: i64 = move x;
+  |                  ^^^^^^
+  = note: use the value before it is consumed or reinitialize it before this use
 ```
+
+Here `i64` is copyable. Writing `let y: i64 = x;` keeps `x` available for
+the next line. For a noncopyable value, read it before moving it or use the
+new owner. When the cause depends on a branch, a loop, or a dynamic index,
+the checker may report a possible move. Each path reaching the use must
+leave the value initialized.
 
 ### Runtime Aborts and Limits
 

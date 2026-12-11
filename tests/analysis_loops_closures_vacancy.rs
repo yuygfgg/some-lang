@@ -2,7 +2,7 @@
 //!
 //! Each accepted program below currently checks and runs under the concrete
 //! interpreter. Invalid controls exercise the same feature area and must stay
-//! C001 rejections. The disjoint array-removal probe is intentionally kept as a
+//! capability rejections. The disjoint array-removal probe is intentionally kept as a
 //! rejection because the concrete runtime reports an exclusive-access conflict
 //! for that program rather than accepting it.
 

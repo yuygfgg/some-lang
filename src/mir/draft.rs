@@ -286,6 +286,8 @@ impl BodyRequests {
 pub struct SavedAssignment {
     pub body: BodyId,
     pub place: PlaceId,
+    /// Source assignments have an explicit destination, synthesized calls may not.
+    pub lhs: Option<crate::ids::Span>,
     pub rhs: crate::ids::Span,
 }
 

@@ -117,7 +117,7 @@ fn main() -> void {
             outcome.diagnostics
         );
     };
-    assert_eq!(error.code.code(), "C001");
+    assert_eq!(error.code.code(), "C008");
     assert!(error.message.contains("exclusively a second time"));
     assert_eq!(error.primary.start as usize, text.rfind("&mut x").unwrap());
     assert_eq!(sources.span_text(error.primary), Some("&mut x"));

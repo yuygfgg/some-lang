@@ -9,7 +9,7 @@
 #[path = "support/program.rs"]
 pub mod program;
 
-use program::{capability_rejection as rejects_with_c001, compile, run as accepts_and_runs};
+use program::{capability_rejection, compile, run as accepts_and_runs};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{DiagnosticCode, TypeCode};
 use some_lang::driver::{check_main, compile_source, execute_checked};
@@ -104,7 +104,7 @@ fn moved_box_payload_can_be_restored_by_assignment() {
 fn documented_conservatism_stays_rejected_because_the_runtime_rejects_it() {
     // c10: moving a suspended box-yielding frame while its yielded item lives
     // is blocked by the concrete frame-drop rule.
-    rejects_with_c001(
+    capability_rejection(
         "stability_c10_gen_move_frame_box_yield.lang",
         "gen g() -> &mut i64 {\n\
             let @b = boxed(1);\n\
@@ -124,7 +124,7 @@ fn documented_conservatism_stays_rejected_because_the_runtime_rejects_it() {
 
     // The concrete interpreter reports an exclusive-access conflict for this
     // disjoint-looking array removal, so keep it statically rejected.
-    rejects_with_c001(
+    capability_rejection(
         "stability_probe_array_remove_disjoint.lang",
         "fn main() -> void {\n\
             let @arr = array::<Matrix<i64>>();\n\
@@ -143,7 +143,7 @@ fn generator_growth_and_reentry_with_a_live_child_are_rejected() {
     // Growing an array that already stores a suspended self-borrowing frame
     // would relocate the frame's inline storage while the body still requires
     // its address. The concrete runtime blocks the relocation.
-    rejects_with_c001(
+    capability_rejection(
         "stability_array_growth_suspended_self_borrow.lang",
         "gen scratch_mut() -> &mut i64 {\n\
             let @scratch: [i64; 1] = [0];\n\
@@ -163,7 +163,7 @@ fn generator_growth_and_reentry_with_a_live_child_are_rejected() {
     // A second resume while the first yielded item is still live is blocked by
     // the concrete runtime's surviving-child rule, including for an external
     // yielded target.
-    rejects_with_c001(
+    capability_rejection(
         "stability_resume_external_live_child.lang",
         "gen each_mut(xs: &mut [i64; 3]) -> &mut i64 {\n\
             let @i: usize = 0;\n\

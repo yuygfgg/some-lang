@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 use coverage::{analyze, body_cover_masks, body_ids_by_name, cover_facts, main_body};
 use program::{capability_rejection as check_rejected, checked as check_ok};
 use some_lang::analysis::{AbstractState, BaseState, GroupMask, MustFact};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::AnalysisReport;
 use some_lang::ids::{BodyId, ProgramPoint};
 use some_lang::mir::{CallTarget, Operand, TerminatorKind};
@@ -286,9 +287,8 @@ fn missing_a_b_group_after_a_loop_is_rejected_statically() {
      }\n";
     let diagnostics = check_rejected("coverage_loop_missing_group.lang", source);
     assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("RecombineRows")),
+        diagnostics.iter().any(|diagnostic| diagnostic.code
+            == DiagnosticCode::Capability(CapabilityCode::InvalidRowView)),
         "the returned masks must reject the incomplete recombine: {diagnostics:?}"
     );
 }
@@ -338,9 +338,8 @@ fn released_nonempty_residual_invalidates_exact_recombination() {
      }\n";
     let diagnostics = check_rejected("coverage_loop_released_residual.lang", source);
     assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("RecombineRows")),
+        diagnostics.iter().any(|diagnostic| diagnostic.code
+            == DiagnosticCode::Capability(CapabilityCode::InvalidRowView)),
         "a released nonempty residual must invalidate exact recombine: {diagnostics:?}"
     );
 }

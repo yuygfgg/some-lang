@@ -1,6 +1,6 @@
 //! Final adversarial analysis regressions.
 //!
-//! Invalid programs must be rejected by `check` (C001) before any concrete
+//! Invalid programs must be rejected by capability analysis before any concrete
 //! resource rule can fire at run time. Valid programs must both check and
 //! execute normally. The matrix cases also confirm that a rejected program is
 //! one the concrete runtime would reject.

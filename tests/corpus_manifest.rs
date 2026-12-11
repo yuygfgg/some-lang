@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::diagnostic::{Diagnostic, DiagnosticCode, InternalCode, TypeCode};
+use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode, InternalCode, TypeCode};
 use some_lang::driver::{
     check_main, compile_source, dump_program, execute_checked, CheckedProgram, CompiledProgram,
     SomeLangDriver, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
@@ -102,7 +102,7 @@ enum Stage {
 enum RejectClass {
     Syntax,
     Type,
-    Capability,
+    Capability(CapabilityCode),
     ResourceLimit,
     MissingMain,
     Unsupported,
@@ -622,7 +622,7 @@ const MANIFEST: &[Case] = &[
         path: "invalid/use_after_move_exclusive_ref.lang",
         expectation: Expectation::Invalid {
             stage: Stage::Check,
-            class: RejectClass::Capability,
+            class: RejectClass::Capability(CapabilityCode::UseAfterMove),
             needle: None,
         },
     },
@@ -667,7 +667,7 @@ const MANIFEST: &[Case] = &[
         path: "invalid/abort_prior_bad.lang",
         expectation: Expectation::Invalid {
             stage: Stage::Check,
-            class: RejectClass::Capability,
+            class: RejectClass::Capability(CapabilityCode::UseAfterMove),
             needle: Some("move requires an initialized value"),
         },
     },
@@ -1390,7 +1390,7 @@ fn reject_class(code: DiagnosticCode) -> RejectClass {
         DiagnosticCode::Syntax(_) => RejectClass::Syntax,
         DiagnosticCode::Type(TypeCode::MissingMain) => RejectClass::MissingMain,
         DiagnosticCode::Type(_) => RejectClass::Type,
-        DiagnosticCode::Capability(_) => RejectClass::Capability,
+        DiagnosticCode::Capability(code) => RejectClass::Capability(code),
         DiagnosticCode::ResourceLimit(_) => RejectClass::ResourceLimit,
         DiagnosticCode::Internal(InternalCode::NotImplemented) => RejectClass::Unsupported,
         DiagnosticCode::Internal(_) => RejectClass::Internal,

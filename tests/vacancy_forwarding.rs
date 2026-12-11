@@ -13,7 +13,7 @@
 pub mod program;
 
 use program::{capability_rejection as rejected, checked as accepted};
-use some_lang::diagnostic::Diagnostic;
+use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 
 fn forwarding_violation<'a>(
     diagnostics: &'a [Diagnostic],
@@ -29,11 +29,12 @@ fn forwarding_violation<'a>(
         .unwrap_or(source.len() as u32);
     let label = diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.primary.start >= start && diagnostic.primary.end <= end)
-        .map(|diagnostic| diagnostic.message.as_str())
-        .find(|label| {
-            label.contains("ordinary exclusive-reference parameter") && label.contains("vacant")
+        .find(|diagnostic| {
+            diagnostic.code == DiagnosticCode::Capability(CapabilityCode::VacancyViolation)
+                && diagnostic.primary.start >= start
+                && diagnostic.primary.end <= end
         })
+        .map(|diagnostic| diagnostic.message.as_str())
         .unwrap_or_else(|| {
             panic!("expected a vacancy diagnosis inside `{function}`, got {diagnostics:?}")
         });

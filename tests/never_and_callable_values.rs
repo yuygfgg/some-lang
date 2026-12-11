@@ -48,10 +48,9 @@ fn rejects_without_unsupported(name: &str, source: &str) -> Vec<some_lang::diagn
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-                | DiagnosticCode::Type(TypeCode::Mismatch)
+            DiagnosticCode::Capability(_) | DiagnosticCode::Type(TypeCode::Mismatch)
         )),
-        "expected `{name}` to fail with C001/T001, got {diagnostics:?}"
+        "expected `{name}` to fail with a capability diagnostic or T001, got {diagnostics:?}"
     );
     diagnostics
 }
@@ -206,9 +205,9 @@ fn calling_a_moved_callable_is_a_resource_rejection() {
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
+            DiagnosticCode::Capability(CapabilityCode::UseAfterMove)
         )),
-        "expected the moved callable call to be a C001 resource rejection: {diagnostics:?}"
+        "expected a use-after-move diagnostic for the callable: {diagnostics:?}"
     );
 }
 

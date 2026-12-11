@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use some_lang::analysis::{
     prepare_body_shape, AnalysisLimits, PreparedBodyShapeTable, RoleAllocator,
 };
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
 use some_lang::driver::{
     check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
 };
@@ -33,14 +33,17 @@ pub fn capability_rejection(name: &str, source: &str) -> Vec<Diagnostic> {
     let diagnostics = check_main(compile(name, source), &AnalysisLimits::default())
         .err()
         .unwrap_or_else(|| panic!("expected {name} to fail with a capability rejection"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected {name} to fail with C001, got {diagnostics:?}"
-    );
+    assert_capability(name, &diagnostics);
     diagnostics
+}
+
+pub fn assert_capability(name: &str, diagnostics: &[Diagnostic]) {
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.code, DiagnosticCode::Capability(_))),
+        "expected {name} to fail with a capability diagnostic, got {diagnostics:?}"
+    );
 }
 
 pub fn returned(outcome: ExecutionOutcome) -> ObservedValue {

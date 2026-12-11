@@ -11,6 +11,7 @@
 pub mod program;
 
 use program::{capability_rejection as rejected, checked as accepted};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 
 fn generic_try_update() -> &'static str {
     r#"
@@ -222,9 +223,8 @@ fn main() -> void {
 "#;
     let diagnostics = rejected("row_try_update_stale_full.lang", source);
     assert!(
-        diagnostics.iter().any(|diagnostic| diagnostic
-            .message
-            .contains("move requires an initialized value")),
+        diagnostics.iter().any(|diagnostic| diagnostic.code
+            == DiagnosticCode::Capability(CapabilityCode::UseAfterMove)),
         "expected the second move from the still-vacant referent to be Bad: {diagnostics:?}"
     );
 }

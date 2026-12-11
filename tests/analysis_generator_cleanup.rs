@@ -17,7 +17,7 @@ use some_lang::analysis::{
     FieldStep, FrameValueSchema, InitAlternative, MayFact, MustFact, ObservationLabel,
     PartitionKey, RestorationContractId,
 };
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use some_lang::diagnostic::Diagnostic;
 use some_lang::driver::{check_main, compile_source};
 use some_lang::ids::{
     AllocationRoleId, BlockId, BodyId, CleanupSetId, FieldId, FrameStateId, IntrinsicId,
@@ -34,24 +34,14 @@ fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
     let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
-            assert_c001(name, &diagnostics);
+            program::assert_capability(name, &diagnostics);
             return diagnostics;
         }
     };
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err(&format!("expected `{name}` to be rejected"));
-    assert_c001(name, &diagnostics);
+    program::assert_capability(name, &diagnostics);
     diagnostics
-}
-
-fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
 }
 
 fn slot(raw: u32) -> SlotId {

@@ -9,30 +9,19 @@ pub mod program;
 
 use program::run as accepts_and_runs;
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{check_main, compile_source};
-
-fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
-}
 
 fn rejects(name: &str, source: &str) {
     let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
-            assert_c001(name, &diagnostics);
+            program::assert_capability(name, &diagnostics);
             return;
         }
     };
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err(&format!("expected `{name}` to be rejected"));
-    assert_c001(name, &diagnostics);
+    program::assert_capability(name, &diagnostics);
 }
 
 #[test]

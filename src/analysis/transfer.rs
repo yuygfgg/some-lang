@@ -34,6 +34,7 @@ use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::query;
 use crate::analysis::shape::{BorrowRoles, ContextShape, FieldStep};
 use crate::analysis::state::{AbstractState, BaseState};
+use crate::diagnostic::CapabilityCode as Code;
 use crate::ids::{
     BlockId, BodyId, DomainPortId, FrameStateId, ImplementationId, LoanRoleId, LocalId, PlaceId,
     ProgramPoint, SlotId, Span, StorageRoleId,
@@ -43,6 +44,8 @@ use crate::mir::{
     OperationKind, Projection, TerminatorKind, TypedBody, UnaryOp,
 };
 use crate::types::RefMode;
+
+pub(super) mod diagnostics;
 
 type MaySet = BTreeSet<MayFact>;
 type MustSet = BTreeSet<MustFact>;
@@ -129,16 +132,24 @@ impl fmt::Display for UnsupportedOp {
 /// Source evidence for a failed capability requirement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FailureReason {
+    pub code: Code,
     pub message: String,
     /// A source operation that established the failing obligation.
     pub origin: Option<(Span, &'static str)>,
+    /// A way to satisfy this requirement, when the rule can suggest one.
+    pub note: Option<&'static str>,
+    /// A loan from another body, resolved by the program solver on failure.
+    pub(crate) imported_loan: Option<LoanRoleId>,
 }
 
-impl<T: Into<String>> From<T> for FailureReason {
-    fn from(message: T) -> Self {
+impl FailureReason {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
         Self {
+            code,
             message: message.into(),
             origin: None,
+            note: None,
+            imported_loan: None,
         }
     }
 }
@@ -178,12 +189,12 @@ impl CheckedStep {
     }
 
     /// The absorbing unsafe step with a specific reason.
-    pub fn bad_with_reason(reason: impl Into<FailureReason>) -> Self {
+    pub fn bad_with_reason(reason: FailureReason) -> Self {
         Self {
             successor: None,
             bad: true,
             may_abort: false,
-            reason: Some(reason.into()),
+            reason: Some(reason),
         }
     }
 
@@ -283,7 +294,7 @@ pub struct CheckedEdges {
     /// The structured unsupported terminator, when present.
     pub unsupported: Option<UnsupportedOp>,
     /// The failed terminator precondition, when known.
-    pub reason: Option<&'static str>,
+    pub reason: Option<FailureReason>,
 }
 
 impl CheckedEdges {
@@ -306,6 +317,13 @@ impl CheckedEdges {
         Self {
             bad: true,
             ..Self::success(Vec::new())
+        }
+    }
+
+    fn bad_with_reason(reason: FailureReason) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::bad()
         }
     }
 
@@ -378,6 +396,17 @@ pub fn transfer_operation_with_implementation(
     input: &AbstractState,
     implementation: Option<ImplementationId>,
 ) -> CheckedStep {
+    transfer_operation_in_context(shape, body, point, input, implementation, None)
+}
+
+pub(super) fn transfer_operation_in_context(
+    shape: &ContextShape,
+    body: &TypedBody,
+    point: ProgramPoint,
+    input: &AbstractState,
+    implementation: Option<ImplementationId>,
+    history: Option<&super::point_states::PointStates>,
+) -> CheckedStep {
     let Some(operation) = body.operation_at(point) else {
         return CheckedStep::bad();
     };
@@ -410,7 +439,7 @@ pub fn transfer_operation_with_implementation(
     }
     let mut output = AbstractState::new();
     for (key, base) in grouped {
-        let fallback =
+        let reason =
             match apply_operation(shape, body, point, &operation.kind, &base, implementation) {
                 Applied::Continue(next) => {
                     if let Some((position, tags)) =
@@ -427,124 +456,51 @@ pub fn transfer_operation_with_implementation(
                     }
                     continue;
                 }
-                Applied::Bad => None,
-                Applied::BadWithReason(reason) => Some(reason.into()),
+                Applied::Bad => diagnostics::operation_failure(
+                    shape,
+                    body,
+                    point,
+                    &operation.kind,
+                    &base,
+                    history,
+                ),
+                Applied::BadWithReason(reason) => reason,
             };
-        let reason = match operation.kind {
-            OperationKind::Borrow { source, mode, .. } => {
-                direct_borrow_conflict(shape, body, &base, source, mode)
-            }
-            OperationKind::Drop { .. } | OperationKind::Cleanup { .. } => {
-                cleanup_obligation_failure(shape, body, &operation.kind, &base)
-            }
-            _ => None,
-        };
-        return reason
-            .or(fallback)
-            .map_or_else(CheckedStep::bad, CheckedStep::bad_with_reason);
+        return CheckedStep::bad_with_reason(reason);
     }
     CheckedStep::success(output).preserve(false, may_abort)
-}
-
-/// Identify a conflicting borrow of the same direct local in this body.
-fn direct_borrow_conflict(
-    shape: &ContextShape,
-    body: &TypedBody,
-    base: &BaseState,
-    source: PlaceId,
-    mode: RefMode,
-) -> Option<FailureReason> {
-    let place = body.place(source)?;
-    if !place.is_direct() {
-        return None;
-    }
-    let slot = shape.direct_local_slot(place.base)?;
-    let may = base.may()?;
-    for loan in loans_targeting(may, slot) {
-        if !may.contains(&MayFact::live_loan(loan)) {
-            continue;
-        }
-        let Some(super::shape::LoanOriginSite::Borrow(point)) = shape
-            .loan_origin(loan)
-            .and_then(|origin| shape.loan_origin_site(origin))
-        else {
-            continue;
-        };
-        // A boundary can import another body's loan facts.
-        if !shape
-            .borrow_roles(*point)
-            .is_some_and(|roles| roles.loan == loan)
-        {
-            continue;
-        }
-        let operation = body.operation_at(*point)?;
-        let OperationKind::Borrow {
-            source: prior,
-            mode: previous,
-            ..
-        } = operation.kind
-        else {
-            continue;
-        };
-        if body.place(prior) != Some(place)
-            || (mode == RefMode::Shared && previous == RefMode::Shared)
-        {
-            continue;
-        }
-        let message = match (mode, previous) {
-            (RefMode::Exclusive, RefMode::Exclusive) => {
-                "cannot borrow this value exclusively a second time"
-            }
-            (RefMode::Exclusive, _) => {
-                "cannot borrow this value exclusively while a shared borrow may be active"
-            }
-            _ => "cannot borrow this value for reading while an exclusive borrow may be active",
-        };
-        return Some(FailureReason {
-            message: message.to_owned(),
-            origin: Some((operation.source.primary, "conflicting borrow starts here")),
-        });
-    }
-    None
 }
 
 fn cleanup_obligation_failure(
     shape: &ContextShape,
     body: &TypedBody,
-    kind: &OperationKind,
-    state: &BaseState,
+    slot: SlotId,
+    may: &MaySet,
 ) -> Option<FailureReason> {
-    let may = state.may()?;
-    let roots = match kind {
-        OperationKind::Cleanup { set, .. } => shape.cleanup_set(*set)?.roots.as_slice(),
-        OperationKind::Drop { target, .. } => std::slice::from_ref(target),
-        _ => return None,
-    };
-    for root in roots {
-        let Some(slot) = slot_for_place(shape, body, *root) else {
+    let slots = subtree_slots(shape, slot);
+    for fact in may {
+        let MayFact::Outstanding(holder, obligation) = fact else {
             continue;
         };
-        let slots = subtree_slots(shape, slot);
-        for fact in may {
-            let MayFact::Outstanding(holder, obligation) = fact else {
-                continue;
-            };
-            if !slots.contains(holder) {
-                continue;
-            }
-            return Some(match obligation {
-                super::facts::CompletionObligation::Join(owner, point) => FailureReason {
-                    message: "join this task before its handle is destroyed".into(),
-                    origin: (*owner == body.id)
-                        .then(|| body.terminator_at(*point))
-                        .flatten()
-                        .map(|t| (t.source.primary, "task spawned here")),
-                },
-                super::facts::CompletionObligation::Publish => {
-                    "publish this claim before its handle is destroyed".into()
-                }
-            });
+        if !slots.contains(holder) {
+            continue;
         }
+        return Some(match obligation {
+            super::facts::CompletionObligation::Join(owner, point) => FailureReason {
+                code: Code::UnjoinedTask,
+                message: "join this task before its handle is destroyed".into(),
+                note: None,
+                imported_loan: None,
+                origin: (*owner == body.id)
+                    .then(|| body.terminator_at(*point))
+                    .flatten()
+                    .map(|t| (t.source.primary, "task spawned here")),
+            },
+            super::facts::CompletionObligation::Publish => FailureReason::new(
+                Code::InvalidClaim,
+                "publish this claim before its handle is destroyed",
+            ),
+        });
     }
     None
 }
@@ -738,7 +694,7 @@ pub fn transfer_intrinsic_call(
         let input_may = &may;
         let mut may = may.clone();
         let mut must = must.clone();
-        if !apply_intrinsic(
+        if let Err(reason) = apply_intrinsic(
             shape,
             body,
             point,
@@ -748,7 +704,7 @@ pub fn transfer_intrinsic_call(
             &mut may,
             &mut must,
         ) {
-            return CheckedEdges::bad();
+            return CheckedEdges::bad_with_reason(reason);
         }
         install_intrinsic_result_fields(shape, body, destination, &mut must);
         if call == IntrinsicCall::SharedTryClaim {
@@ -928,12 +884,13 @@ fn apply_intrinsic(
     destination: PlaceId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
-    match call {
+) -> Result<(), FailureReason> {
+    let failure = || call.failure();
+    let accepted = match call {
         IntrinsicCall::Abort => false,
         IntrinsicCall::ForeignHandle => {
             let Some(slot) = slot_for_place(shape, body, destination) else {
-                return false;
+                return Err(failure());
             };
             install_reserved_slot(must, slot, false);
             if let Some(contract) = shape.thread_places.get(&destination) {
@@ -947,7 +904,7 @@ fn apply_intrinsic(
         | IntrinsicCall::ClaimMut
         | IntrinsicCall::SharedPublish
         | IntrinsicCall::SharedRelease => {
-            shared_operation(shape, body, call, arguments, destination, may, must)
+            return shared_operation(shape, body, call, arguments, destination, may, must);
         }
         IntrinsicCall::OpaqueValue
         | IntrinsicCall::AtomicNew
@@ -962,62 +919,69 @@ fn apply_intrinsic(
                     let Some(reference) =
                         inspect_reference_argument(shape, may, must, argument, mode)
                     else {
-                        return false;
+                        return Err(failure());
                     };
                     finish_reference_argument(shape, may, must, &reference, mode);
                 } else if !consume_intrinsic_argument(shape, argument, may, must) {
-                    return false;
+                    return Err(failure());
                 }
             }
             intrinsic_result(shape, body, destination, must, false)
         }
         IntrinsicCall::Array => {
             if !arguments.is_empty() {
-                return false;
+                return Err(failure());
             }
             intrinsic_result(shape, body, destination, must, true)
         }
         IntrinsicCall::Len => {
             let Some(argument) = arguments.first() else {
-                return false;
+                return Err(failure());
             };
             if arguments.len() != 1 {
-                return false;
+                return Err(failure());
             }
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, argument, RefMode::Shared)
                     .or_else(|| inspect_length_reference_argument(shape, may, must, argument))
             else {
-                return false;
+                return Err(failure());
             };
             finish_reference_argument(shape, may, must, &reference, RefMode::Shared);
             intrinsic_result(shape, body, destination, must, false)
         }
         IntrinsicCall::Push => {
             if arguments.len() != 2 {
-                return false;
+                return Err(failure());
             }
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
             else {
-                return false;
+                return Err(failure());
             };
             let Some(array) = single_reference_target(&reference) else {
-                return false;
+                return Err(failure());
             };
             if array_elements_pinned(shape, may, array, &reference) {
-                return false;
+                return Err(diagnostics::pinned_array());
             }
             let Some(item) = inspect_value_argument(shape, &arguments[1], must) else {
-                return false;
+                return Err(failure());
             };
             if let Some(item) = item {
                 // The appended index is unknown. A hole inside the item cannot
                 // be assigned to a specific prepared element of the array.
-                if yielded_reference_escape(shape, may, item)
-                    || subtree_has_hole(shape, must, may, item)
-                {
-                    return false;
+                if yielded_reference_escape(shape, may, item) {
+                    return Err(FailureReason::new(
+                        Code::GeneratorBorrow,
+                        "cannot append a reference that still depends on a suspended generator",
+                    ));
+                }
+                if subtree_has_hole(shape, must, may, item) {
+                    return Err(FailureReason::new(
+                        Code::PartialInitialization,
+                        "cannot append a partially initialized value to the array",
+                    ));
                 }
                 let element = shape
                     .array_edit_lengths()
@@ -1062,21 +1026,21 @@ fn apply_intrinsic(
         }
         IntrinsicCall::Remove => {
             if arguments.len() != 2 {
-                return false;
+                return Err(failure());
             }
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
             else {
-                return false;
+                return Err(failure());
             };
             let Some(array) = single_reference_target(&reference) else {
-                return false;
+                return Err(failure());
             };
             if array_elements_pinned(shape, may, array, &reference) {
-                return false;
+                return Err(diagnostics::pinned_array());
             }
             let Some(index) = inspect_value_argument(shape, &arguments[1], must) else {
-                return false;
+                return Err(failure());
             };
             let index_constant = match arguments[1].operand {
                 Operand::Local(local) => shape.constant_local(local),
@@ -1091,7 +1055,13 @@ fn apply_intrinsic(
             if member_may_be_moved(may, array, index_constant)
                 || (!empty_box && prepared_member_may_be_vacant(shape, must, array, index_constant))
             {
-                return false;
+                return Err(diagnostics::missing_array_element(
+                    shape,
+                    body,
+                    point,
+                    array,
+                    &arguments[1],
+                ));
             }
             // A nested hole changes position as later elements shift. Until
             // the element package can represent that shift, keep the array.
@@ -1101,14 +1071,17 @@ fn apply_intrinsic(
                     && subtree_has_hole(shape, must, may, *child)
                     && !must.contains(&MustFact::field_vacant(*child))
             }) {
-                return false;
+                return Err(FailureReason::new(
+                    Code::PartialInitialization,
+                    "cannot shift partially initialized elements during removal",
+                ));
             }
             if let Some(index) = index {
                 consume_slot_facts(may, must, index);
             }
             let result = match slot_for_place(shape, body, destination) {
                 Some(result) => result,
-                None => return false,
+                None => return Err(failure()),
             };
             install_reserved_slot(must, result, false);
             if empty_box {
@@ -1125,13 +1098,13 @@ fn apply_intrinsic(
             {
                 for from in index..*length {
                     let Some(source) = shape.element_child(array, from) else {
-                        return false;
+                        return Err(failure());
                     };
                     let target = if from == index {
                         result
                     } else {
                         let Some(prior) = shape.element_child(array, from - 1) else {
-                            return false;
+                            return Err(failure());
                         };
                         prior
                     };
@@ -1177,37 +1150,38 @@ fn apply_intrinsic(
         }
         IntrinsicCall::Clear => {
             if arguments.len() != 1 {
-                return false;
+                return Err(failure());
             }
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
             else {
-                return false;
+                return Err(failure());
             };
             let Some(array) = single_reference_target(&reference) else {
-                return false;
+                return Err(failure());
             };
-            let members = subtree_slots(shape, array);
-            if may
-                .iter()
-                .any(|fact| matches!(fact, MayFact::Outstanding(slot, _) if members.contains(slot)))
-            {
-                return false;
+            if let Some(mut reason) = cleanup_obligation_failure(shape, body, array, may) {
+                reason.message = format!(
+                    "Clearing this array would destroy a required handle, so {}",
+                    reason.message
+                );
+                return Err(reason);
             }
             if array_elements_pinned(shape, may, array, &reference) {
-                return false;
+                return Err(diagnostics::pinned_array());
             }
             // End loans held by the array's element package. Loans that other
             // holders still hold survive, so external survivors stay tracked.
-            if frame_outward_loan_survives_drop(shape, may, array) {
-                return false;
+            if let Some(loan) = outward_frame_loan(shape, may, array) {
+                return Err(FailureReason::new(Code::GeneratorBorrow, "Clearing this array would destroy a generator still borrowed by a yielded value")
+                    .with_loan(shape, body, loan));
             }
             let members = std::iter::once(array).chain(shape.field_descendants(array));
             for holder in members.flat_map(|slot| {
                 std::iter::once(slot).chain(shape.env_field_slots(slot).iter().copied())
             }) {
                 if !release_holder_loans(shape, may, must, holder) {
-                    return false;
+                    return Err(failure());
                 }
                 if holder != array {
                     consume_slot_facts(may, must, holder);
@@ -1235,24 +1209,22 @@ fn apply_intrinsic(
         }
         IntrinsicCall::Boxed | IntrinsicCall::Unbox => {
             if arguments.len() != 1 {
-                return false;
+                return Err(failure());
             }
             let Some(source) = inspect_value_argument(shape, &arguments[0], must) else {
-                return false;
+                return Err(failure());
             };
             let result = match slot_for_place(shape, body, destination) {
                 Some(result) => result,
-                None => return false,
+                None => return Err(failure()),
             };
             if let Some(source) = source {
                 // Relocating a box payload while an external or frame-internal
                 // self-borrow still requires its address is not supported. A
                 // generator's own reserved internal loan may move with the
                 // frame; every other surviving loan blocks the unbox.
-                if matches!(call, IntrinsicCall::Unbox)
-                    && !unbox_payload_relocatable(shape, may, must, source)
-                {
-                    return false;
+                if matches!(call, IntrinsicCall::Unbox) {
+                    check_unbox_payload(shape, body, may, must, source)?;
                 }
                 transfer_subtree_holder_facts(shape, may, must, source, result);
                 transfer_env_fields(shape, source, result, may, must, true);
@@ -1278,12 +1250,12 @@ fn apply_intrinsic(
         }
         IntrinsicCall::ParseI64 | IntrinsicCall::HostExchange => {
             if arguments.len() != 1 {
-                return false;
+                return Err(failure());
             }
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Shared)
             else {
-                return false;
+                return Err(failure());
             };
             finish_reference_argument(shape, may, must, &reference, RefMode::Shared);
             // The result is independent of the request. A host reply is an
@@ -1311,7 +1283,7 @@ fn apply_intrinsic(
         IntrinsicCall::TakeRow => {
             apply_take_row(shape, body, point, arguments, destination, may, must)
         }
-        IntrinsicCall::AppendRows => apply_append_rows(shape, point, arguments, may, must),
+        IntrinsicCall::AppendRows => return apply_append_rows(shape, point, arguments, may, must),
         IntrinsicCall::TryRowLayout => {
             apply_try_row_layout(shape, body, point, arguments, destination, may, must)
         }
@@ -1319,7 +1291,8 @@ fn apply_intrinsic(
             apply_element_mut(shape, body, point, arguments, destination, may, must)
         }
         IntrinsicCall::RecombineRows => {
-            apply_recombine_rows(shape, body, point, arguments, destination, may, must)
+            return apply_recombine_rows(shape, body, point, arguments, destination, may, must)
+                .map_err(|message| FailureReason::new(Code::InvalidRowView, message));
         }
         IntrinsicCall::SplitAt => {
             apply_split_at(shape, body, point, arguments, destination, may, must)
@@ -1327,21 +1300,23 @@ fn apply_intrinsic(
         IntrinsicCall::RecombineSlices => {
             apply_recombine_slices(shape, body, arguments, destination, may, must)
         }
-    }
+    };
+    accepted.then_some(()).ok_or_else(failure)
 }
 
-/// Whether an unbox may relocate a payload without invalidating a live loan.
+/// Check that unboxing can relocate the payload without invalidating a live loan.
 ///
 /// The generator's reserved internal self-loan can move with the frame. Any
 /// other loan aimed into the payload — a yielded child, a saved self-borrow, or
 /// an ordinary reference — requires a stable payload address and blocks the
 /// relocation.
-fn unbox_payload_relocatable(
+fn check_unbox_payload(
     shape: &ContextShape,
+    body: &TypedBody,
     may: &MaySet,
     must: &MustSet,
     source: SlotId,
-) -> bool {
+) -> Result<(), FailureReason> {
     let live = live_loans(may);
     let resume_loans: BTreeSet<LoanRoleId> = shape
         .resume_loans()
@@ -1422,13 +1397,24 @@ fn unbox_payload_relocatable(
         if (targets_payload || (has_payload_requirement && !has_any_target))
             && !frame_owned.contains(loan)
         {
-            return false;
+            return Err(FailureReason::new(
+                Code::SurvivingDependency,
+                "cannot unbox this value while its contents may still be borrowed",
+            )
+            .with_loan(shape, body, *loan)
+            .with_note("end the borrow before moving the contents out of the box"));
         }
     }
     // A suspended generator frame still has to execute its completion cleanup;
     // a saved self-borrow descendant pins the payload until the frame is
     // completed. The reserved internal self-loan itself moves with the frame.
-    !has_frame_descendant || completed_frame
+    if has_frame_descendant && !completed_frame {
+        return Err(FailureReason::new(
+            Code::GeneratorBorrow,
+            "finish the suspended generator before unboxing its borrowed frame",
+        ));
+    }
+    Ok(())
 }
 
 /// Transfer a call to an intrinsic whose specific contract is not modeled yet.
@@ -1723,25 +1709,30 @@ fn shared_operation(
     destination: PlaceId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
+) -> Result<(), FailureReason> {
     use super::facts::CompletionObligation;
-    let [arg] = args else { return false };
+    let failure = || call.failure();
+    let [arg] = args else { return Err(failure()) };
     let Some(result) = slot_for_place(shape, body, destination) else {
-        return false;
+        return Err(failure());
     };
     match call {
         IntrinsicCall::SharedNew => {
             let Some(source) = inspect_value_argument(shape, arg, must) else {
-                return false;
+                return Err(failure());
             };
             if let Some(source) = source {
-                if subtree_has_hole(shape, must, may, source)
-                    || subtree_slots(shape, source).iter().any(|s| {
-                        may.iter()
-                            .any(|f| matches!(f, MayFact::Outstanding(holder, _) if holder == s))
-                    })
-                {
-                    return false;
+                if subtree_has_hole(shape, must, may, source) {
+                    return Err(FailureReason::new(
+                        Code::PartialInitialization,
+                        "initialize every part of the value before sharing it",
+                    ));
+                }
+                if subtree_slots(shape, source).iter().any(|s| {
+                    may.iter()
+                        .any(|f| matches!(f, MayFact::Outstanding(holder, _) if holder == s))
+                }) {
+                    return Err(FailureReason::new(Code::InvalidTransfer, "join pending tasks and publish outstanding claims before sharing this value"));
                 }
                 // A retained handle shares the entire package, including any
                 // closures and borrowed values reachable through its payload.
@@ -1755,11 +1746,11 @@ fn shared_operation(
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, arg, RefMode::Shared)
             else {
-                return false;
+                return Err(failure());
             };
             let dest = if call == IntrinsicCall::SharedTryClaim {
                 let [claim] = shape.field_children(result) else {
-                    return false;
+                    return Err(failure());
                 };
                 *claim
             } else {
@@ -1772,7 +1763,7 @@ fn shared_operation(
             if call == IntrinsicCall::SharedTryClaim {
                 install_field_full(must, dest);
                 let [payload] = shape.field_children(dest) else {
-                    return false;
+                    return Err(failure());
                 };
                 install_field_full(must, *payload);
                 install_field_storage(shape, must, *payload);
@@ -1784,16 +1775,16 @@ fn shared_operation(
             let Some(reference) =
                 inspect_reference_argument(shape, may, must, arg, RefMode::Exclusive)
             else {
-                return false;
+                return Err(failure());
             };
             let Some(holder) = reference.slot else {
-                return false;
+                return Err(failure());
             };
             let Some(claim) = single_reference_target(&reference) else {
-                return false;
+                return Err(failure());
             };
             let [payload] = shape.field_children(claim) else {
-                return false;
+                return Err(failure());
             };
             let loans = loans_held_by(may, holder);
             for loan in loans {
@@ -1805,25 +1796,36 @@ fn shared_operation(
         }
         IntrinsicCall::SharedPublish | IntrinsicCall::SharedRelease => {
             let Some(Some(slot)) = inspect_value_argument(shape, arg, must) else {
-                return false;
+                return Err(failure());
             };
             if call == IntrinsicCall::SharedPublish {
-                if subtree_has_hole(shape, must, may, slot)
-                    || !may.remove(&MayFact::Outstanding(slot, CompletionObligation::Publish))
-                {
-                    return false;
+                if subtree_has_hole(shape, must, may, slot) {
+                    return Err(FailureReason::new(
+                        Code::PartialInitialization,
+                        "restore all moved or missing fields before publishing this claim",
+                    ));
+                }
+                if !may.remove(&MayFact::Outstanding(slot, CompletionObligation::Publish)) {
+                    return Err(FailureReason::new(
+                        Code::InvalidClaim,
+                        "only an outstanding claim can be published",
+                    ));
                 }
                 let [payload] = shape.field_children(slot) else {
-                    return false;
+                    return Err(failure());
                 };
                 // Other retained handles can already belong to another thread.
                 if !super::thread::can_send(shape, may, must, *payload) {
-                    return false;
+                    return Err(FailureReason::new(
+                        Code::ThreadSafety,
+                        "cannot publish a payload that does not satisfy Send",
+                    )
+                    .with_note("other threads may already hold a handle to the shared value"));
                 }
                 let admitted = loans_held_by(may, slot);
                 let members: BTreeSet<_> = subtree_slots(shape, *payload).into_iter().collect();
                 for &child in &members {
-                    if loans_held_by(may, child).into_iter().any(|loan| {
+                    if let Some(loan) = loans_held_by(may, child).into_iter().find(|&loan| {
                         let targets = loan_targets(may, &[loan]);
                         let frame_root = shape
                             .frame_value(child)
@@ -1832,21 +1834,35 @@ fn shared_operation(
                             && !frame_root
                             && (targets.is_empty() || !targets.is_subset(&members))
                     }) {
-                        return false;
+                        return Err(FailureReason::new(
+                            Code::InvalidClaim,
+                            "cannot publish a new reference to storage outside the shared value",
+                        )
+                        .with_loan(shape, body, loan)
+                        .with_note(
+                            "store an owned value or use a reference already held by the group",
+                        ));
                     }
                 }
-                if frame_outward_loan_survives_drop(shape, may, *payload) {
-                    return false;
+                if let Some(loan) = outward_frame_loan(shape, may, *payload) {
+                    return Err(FailureReason::new(
+                        Code::GeneratorBorrow,
+                        "cannot publish while a yielded value still borrows the generator",
+                    )
+                    .with_loan(shape, body, loan));
                 }
             }
             if !drop_slot(shape, slot, &BTreeSet::new(), true, true, may, must) {
-                return false;
+                return Err(FailureReason::new(
+                    Code::SurvivingDependency,
+                    "cannot release the handle while another value depends on its storage",
+                ));
             }
         }
         _ => unreachable!(),
     }
     install_reserved_slot(must, result, true);
-    true
+    Ok(())
 }
 
 fn intrinsic_result(
@@ -3088,30 +3104,37 @@ fn apply_append_rows(
     arguments: &[CallArgument],
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
+) -> Result<(), FailureReason> {
+    let failure = || IntrinsicCall::AppendRows.failure();
     if arguments.len() != 2 {
-        return false;
+        return Err(failure());
     }
     let Some(roles) = shape.matrix_roles(point) else {
-        return false;
+        return Err(failure());
     };
     let Some(reference) =
         inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
     else {
-        return false;
+        return Err(failure());
     };
     let Some(target) = single_reference_target(&reference) else {
-        return false;
+        return Err(failure());
     };
     let Some(incoming) = inspect_value_argument(shape, &arguments[1], must).flatten() else {
-        return false;
+        return Err(failure());
     };
     // A shared fixed port is only an allocation-site identity. Two calls to
     // the same constructor share the port but are distinct source instances;
     // appending across them would splice unrelated matrices. Require explicit
     // same-source evidence or a common live domain target.
     if !same_source_instance(shape, may, must, target, incoming) {
-        return false;
+        return Err(FailureReason::new(
+            Code::InvalidRowView,
+            "`append_rows` requires both views to come from the same matrix",
+        )
+        .with_note(
+            "use views split from one matrix, even when two matrices have identical dimensions",
+        ));
     }
     let port = port_of(must, target)
         .or_else(|| port_of(must, incoming))
@@ -3214,7 +3237,7 @@ fn apply_append_rows(
     may.insert(MayFact::cardinality(target, CardinalityClass::Many));
     close_same_source(must);
     finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
-    true
+    Ok(())
 }
 
 /// First descendant row-view group carried inside an aggregate result.
@@ -3377,18 +3400,18 @@ fn apply_recombine_rows(
     destination: PlaceId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> bool {
+) -> Result<(), &'static str> {
     if arguments.len() != 2 {
-        return false;
+        return Err("`recombine_rows` requires two row views");
     }
     let Some(roles) = shape.matrix_roles(point) else {
-        return false;
+        return Err("`recombine_rows` cannot determine the source matrix of these views");
     };
     let Some(left) = inspect_value_argument(shape, &arguments[0], must).flatten() else {
-        return false;
+        return Err("`recombine_rows` requires an initialized, owned first view");
     };
     let Some(right) = inspect_value_argument(shape, &arguments[1], must).flatten() else {
-        return false;
+        return Err("`recombine_rows` requires an initialized, owned second view");
     };
     // A `take_row` residual that is now known empty has had some of its rows
     // consumed. Recombining it with another group cannot prove that every
@@ -3399,7 +3422,7 @@ fn apply_recombine_rows(
     if (take_residuals.contains(&left) && slot_known_empty(may, left))
         || (take_residuals.contains(&right) && slot_known_empty(may, right))
     {
-        return false;
+        return Err("`recombine_rows` cannot establish complete coverage after extracting rows with `take_row`");
     }
     let known_port = port_of(must, left).or_else(|| port_of(must, right));
     if let Some(port) = known_port {
@@ -3416,7 +3439,7 @@ fn apply_recombine_rows(
                 .is_some_and(|slot| slot_known_empty(may, slot))
         });
         if has_coverage_loss(may, port) && !all_empty {
-            return false;
+            return Err("`recombine_rows` cannot restore rows that may have been discarded");
         }
     }
     // A shared constructor port is only an allocation-site identity. Two
@@ -3427,10 +3450,10 @@ fn apply_recombine_rows(
     // A live element-child loan still restricts one of the views. Recombining
     // before it ends would duplicate or discard held authority.
     if has_live_target_loan(may, left) || has_live_target_loan(may, right) {
-        return false;
+        return Err("`recombine_rows` requires all element borrows of both views to end first");
     }
     let Some(result) = slot_for_place(shape, body, destination) else {
-        return false;
+        return Err("`recombine_rows` cannot store the combined view here");
     };
     let left_role = shape.group_role(left);
     let right_role = shape.group_role(right);
@@ -3478,7 +3501,7 @@ fn apply_recombine_rows(
                 slot.is_some_and(|slot| !slot_known_empty(may, slot))
             });
         if extra_nonempty {
-            return false;
+            return Err("`recombine_rows` would omit another nonempty group of rows");
         }
     }
     // Source identity must be a real instance witness. An explicit
@@ -3516,20 +3539,20 @@ fn apply_recombine_rows(
     let instance_witness =
         same_source_instance(shape, may, must, left, right) || unique_present_source;
     if !instance_witness {
-        return false;
+        return Err("`recombine_rows` requires both views to come from the same matrix");
     }
     // Without an exact coverage witness, two views may only be recombined when
     // they are explicitly separate groups of the same instance. With an exact
     // witness the distinct role set proves the same thing.
     if cover.is_none() && !separate_group(shape, must, left, right) {
-        return false;
+        return Err("`recombine_rows` requires two disjoint groups of rows");
     }
     if let Some(cover) = cover {
         let (Some(left_role), Some(right_role)) = (left_role, right_role) else {
-            return false;
+            return Err("`recombine_rows` cannot determine which rows these views cover");
         };
         if left_role == right_role {
-            return false;
+            return Err("`recombine_rows` cannot use the same group of rows twice");
         }
         let mut present = GroupMask::empty();
         for (role, slot) in [(left_role, left), (right_role, right)] {
@@ -3618,7 +3641,9 @@ fn apply_recombine_rows(
                     || renamed_stale_witness
                     || empty_split_recombine)
             {
-                return false;
+                return Err(
+                    "`recombine_rows` requires the two views to cover every original row exactly once",
+                );
             }
         }
     }
@@ -3634,7 +3659,9 @@ fn apply_recombine_rows(
     let matrix = match possible_targets.len() {
         0 => None,
         1 => possible_targets.iter().next().copied(),
-        _ => return false,
+        _ => {
+            return Err("`recombine_rows` cannot determine a unique source matrix for these views")
+        }
     };
     // The combined view holds the same matrix dependencies as its inputs.
     // Other views can still share those loan roles.
@@ -3670,7 +3697,7 @@ fn apply_recombine_rows(
         must.insert(MustFact::separate(result, other));
     }
     close_same_source(must);
-    true
+    Ok(())
 }
 
 /// Move a value into a slot shared by several possible layouts or indices.
@@ -3940,24 +3967,34 @@ fn access_path_uses_shared_loan(
     target: SlotId,
     holder: Option<SlotId>,
 ) -> bool {
-    let Some(holder) = holder else {
-        return false;
-    };
-    may.iter().any(|fact| {
+    shared_access_loan(shape, may, must, target, holder).is_some()
+}
+
+fn shared_access_loan(
+    shape: &ContextShape,
+    may: &MaySet,
+    must: &MustSet,
+    target: SlotId,
+    holder: Option<SlotId>,
+) -> Option<LoanRoleId> {
+    let holder = holder?;
+    may.iter().find_map(|fact| {
         let MayFact::HeldBy(loan, candidate, _) = fact else {
-            return false;
+            return None;
         };
         if *candidate != holder
             || loan_access_mode(shape, may, must, holder, *loan) != RefMode::Shared
         {
-            return false;
+            return None;
         }
-        may.iter().any(|target_fact| match target_fact {
-            MayFact::Targets(candidate, loan_target) if candidate == loan => {
-                *loan_target == target || slot_is_in_subtree(shape, target, *loan_target)
-            }
-            _ => false,
-        })
+        may.iter()
+            .any(|target_fact| match target_fact {
+                MayFact::Targets(candidate, loan_target) if candidate == loan => {
+                    *loan_target == target || slot_is_in_subtree(shape, target, *loan_target)
+                }
+                _ => false,
+            })
+            .then_some(*loan)
     })
 }
 
@@ -4034,9 +4071,20 @@ fn access_conflicts_with_child_loan(
     holder: Option<SlotId>,
     writing: bool,
 ) -> bool {
+    conflicting_loan(shape, may, target, holder, writing).is_some()
+}
+
+// Keep the witness selected by the permission check available to diagnostics.
+fn conflicting_loan(
+    shape: &ContextShape,
+    may: &MaySet,
+    target: SlotId,
+    holder: Option<SlotId>,
+    writing: bool,
+) -> Option<LoanRoleId> {
     let live = live_loans(may);
     if live.is_empty() {
-        return false;
+        return None;
     }
     let mut authorizing = BTreeSet::new();
     let mut exact_access = BTreeSet::new();
@@ -4092,7 +4140,7 @@ fn access_conflicts_with_child_loan(
                 .iter()
                 .any(|parent| loan_descends_from(may, loan, *parent))
         {
-            return true;
+            return Some(loan);
         }
         for fact in may {
             let MayFact::Targets(candidate, loan_target) = fact else {
@@ -4106,13 +4154,13 @@ fn access_conflicts_with_child_loan(
                 // same slot, but a live child reborrow still suspends that
                 // exact path until the child ends.
                 if exact_access.is_empty() {
-                    return true;
+                    return Some(loan);
                 }
                 let child_of_access = exact_access
                     .iter()
                     .any(|parent| loan_descends_from(may, loan, *parent));
                 if child_of_access {
-                    return true;
+                    return Some(loan);
                 }
                 continue;
             }
@@ -4122,11 +4170,11 @@ fn access_conflicts_with_child_loan(
             if slot_is_in_subtree(shape, *loan_target, target)
                 || (holder.is_none() && slot_is_in_subtree(shape, target, *loan_target))
             {
-                return true;
+                return Some(loan);
             }
         }
     }
-    false
+    None
 }
 
 /// Whether `loan` is a transitive child of `ancestor` through recorded
@@ -4715,12 +4763,25 @@ pub fn transfer_terminator(
             }
         }
         TerminatorKind::Return => {
-            if input.iter().filter_map(|(_, base)| base.may()).any(|may| may.iter().any(|fact|
-                matches!(fact, MayFact::Outstanding(_, super::facts::CompletionObligation::Join(owner, _)) if *owner == body.id))) {
-                return CheckedEdges {
-                    reason: Some("join this task before returning from its spawning function"),
-                    ..CheckedEdges::bad()
-                };
+            for may in input.iter().filter_map(|(_, base)| base.may()) {
+                for fact in may {
+                    if let MayFact::Outstanding(
+                        _,
+                        super::facts::CompletionObligation::Join(owner, spawn),
+                    ) = fact
+                    {
+                        if *owner == body.id {
+                            let mut reason = FailureReason::new(
+                                Code::UnjoinedTask,
+                                "join this task before returning from its spawning function",
+                            );
+                            if let Some(span) = body.source_span(*spawn) {
+                                reason = reason.with_origin(span, "task spawned here");
+                            }
+                            return CheckedEdges::bad_with_reason(reason);
+                        }
+                    }
+                }
             }
             if body.kind == BodyKind::Generator {
                 // A generator `return` has no payload; it is the same cleanup
@@ -4737,27 +4798,31 @@ pub fn transfer_terminator(
             let mut adjusted = input.clone();
             strengthen_returned_loan_addresses(shape, body, &mut adjusted);
             let input = &adjusted;
-            if return_escapes_local_reference(shape, body, input) {
-                return CheckedEdges {
-                    reason: Some("the returned reference would outlive local storage"),
-                    ..CheckedEdges::bad()
-                };
+            if let Some(loan) = escaping_return_loan(shape, body, input) {
+                let reason = FailureReason::new(
+                    Code::SurvivingDependency,
+                    "the returned reference would outlive local storage",
+                )
+                .with_note("return an owned value or borrow from storage that outlives the call");
+                return CheckedEdges::bad_with_reason(reason.with_loan(shape, body, loan));
             }
             let exits = return_exits(shape, body, input);
-            let valid = exits.iter().all(|(label, state)| {
+            for (label, state) in &exits {
                 let allow_error_vacancy = matches!(label, ExitLabel::Err);
-                return_obligations_hold(state, shape.exit_obligations(), allow_error_vacancy)
-            });
-            if valid {
-                let mut edges = CheckedEdges::success(Vec::new());
-                edges.exits = exits;
-                edges
-            } else {
-                CheckedEdges {
-                    reason: Some("the function returned without restoring the borrowed target"),
-                    ..CheckedEdges::bad()
+                if let Some(slot) =
+                    unrestored_parameter(state, shape.exit_obligations(), allow_error_vacancy)
+                {
+                    return CheckedEdges::bad_with_reason(diagnostics::restoration_failure(
+                        shape,
+                        body,
+                        Some(slot),
+                        *label,
+                    ));
                 }
             }
+            let mut edges = CheckedEdges::success(Vec::new());
+            edges.exits = exits;
+            edges
         }
         TerminatorKind::Abort => CheckedEdges::abort(),
         TerminatorKind::Unreachable => CheckedEdges::bad(),
@@ -4887,14 +4952,12 @@ fn direct_place_for_local(body: &TypedBody, local: LocalId) -> Option<PlaceId> {
 /// storage cell from this body. Such a lender's storage dies with the frame, so
 /// the escape is rejected even when the reference is nested in a tuple, record,
 /// array, box, or closure environment.
-fn return_escapes_local_reference(
+fn escaping_return_loan(
     shape: &ContextShape,
     body: &TypedBody,
     input: &AbstractState,
-) -> bool {
-    let Some(result_slot) = shape.direct_local_slot(body.return_local) else {
-        return false;
-    };
+) -> Option<LoanRoleId> {
+    let result_slot = shape.direct_local_slot(body.return_local)?;
     let result_slots: BTreeSet<SlotId> = subtree_slots(shape, result_slot).into_iter().collect();
     let mut local_roles = BTreeMap::new();
     for (local, declaration) in body.iter_locals() {
@@ -4932,12 +4995,12 @@ fn return_escapes_local_reference(
                     .get(&base)
                     .is_some_and(|role| *role != crate::mir::LocalRole::Parameter)
                 {
-                    return true;
+                    return Some(*loan);
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// Add address requirements for live loans carried by the returned value.
@@ -5044,11 +5107,11 @@ fn return_exits(
 /// callee ended the incoming loan (for example by dropping the parameter), the
 /// caller boundary verifies the original target, so there is no callee-local
 /// slot to check here.
-fn return_obligations_hold(
+fn unrestored_parameter(
     state: &AbstractState,
     obligations: &[query::ExitObligation],
     allow_error_vacancy: bool,
-) -> bool {
+) -> Option<SlotId> {
     for obligation in obligations {
         let allow_vacant = allow_error_vacancy && obligation.permits_error_vacancy();
         for (_, base) in state.iter() {
@@ -5084,12 +5147,12 @@ fn return_obligations_hold(
                     if allow_vacant && must.contains(&MustFact::vacant(*target)) {
                         continue;
                     }
-                    return false;
+                    return Some(obligation.slot);
                 }
             }
         }
     }
-    true
+    None
 }
 
 fn is_supported_operation(kind: &OperationKind) -> bool {
@@ -5216,7 +5279,7 @@ fn update_bool_value(
 enum Applied {
     Continue(BaseState),
     Bad,
-    BadWithReason(String),
+    BadWithReason(FailureReason),
 }
 
 /// Access follows ownership across fields and owned containers. A borrow
@@ -5614,9 +5677,7 @@ fn apply_operation_to_slot(
                         && !retained_box
                         && shape.variant_position_for_slot(target_slot).is_none()
                     {
-                        return Applied::BadWithReason(
-                            "explicit drop of vacant storage".to_string(),
-                        );
+                        return Applied::Bad;
                     }
                 }
             }
@@ -9202,7 +9263,7 @@ fn ordinary_reference_restoration_reason(
     place: PlaceId,
     may: &MaySet,
     must: &MustSet,
-) -> Option<String> {
+) -> Option<FailureReason> {
     let place_data = body.place(place)?;
     if !place_data.projections.is_empty() {
         return None;
@@ -9221,7 +9282,14 @@ fn ordinary_reference_restoration_reason(
             if reference_target_full(shape, must, target) {
                 continue;
             }
-            return Some("ordinary exclusive-reference parameter leaves its borrowed target vacant; restore the target before returning".to_owned());
+            let mut reason = FailureReason::new(Code::VacancyViolation, "ordinary exclusive-reference parameter leaves its borrowed target vacant. You must restore the target before returning");
+            if let Some(local) = body.local(place_data.base) {
+                reason = reason.with_origin(
+                    local.source.primary,
+                    "this parameter requires a fully initialized target on return",
+                );
+            }
+            return Some(reason);
         }
     }
     None
@@ -9298,9 +9366,16 @@ fn cleanup_region(
     set: crate::ids::CleanupSetId,
     may: &mut MaySet,
     must: &mut MustSet,
-) -> Result<(), String> {
-    let data = validate_cleanup_set(shape, body, set).map_err(|error| error.to_string())?;
-    let order = ordered_cleanup_roots(shape, data, may).map_err(|error| error.to_string())?;
+) -> Result<(), FailureReason> {
+    let data = validate_cleanup_set(shape, body, set)
+        .map_err(|error| FailureReason::new(Code::InvalidTransfer, error.to_string()))?;
+    let order = ordered_cleanup_roots(shape, data, may).map_err(|error| match error {
+        super::cleanup::CleanupSetError::UnsupportedCycle { .. } => FailureReason::new(
+            Code::SurvivingDependency,
+            "cannot end this scope because its values borrow each other in a cycle",
+        ),
+        other => FailureReason::new(Code::InvalidTransfer, other.to_string()),
+    })?;
     for root in order {
         let target = place_slot(shape, body, may, must, root);
         if !drop_place(
@@ -9312,7 +9387,7 @@ fn cleanup_region(
             may,
             must,
         ) {
-            return Err("cannot destroy a value while an external borrow survives".to_owned());
+            return Err(diagnostics::cleanup_failure(shape, body, root, target, may));
         }
     }
     Ok(())
@@ -9322,7 +9397,7 @@ fn cleanup_region(
 /// has a holder outside the frame, even when the yielded item points at an
 /// external buffer rather than the frame's own inline payload. Ending the
 /// frame ends the loan and would leave that outward item dangling.
-fn frame_outward_loan_survives_drop(shape: &ContextShape, may: &MaySet, target: SlotId) -> bool {
+fn outward_frame_loan(shape: &ContextShape, may: &MaySet, target: SlotId) -> Option<LoanRoleId> {
     let members: BTreeSet<SlotId> = subtree_slots(shape, target).into_iter().collect();
     let mut internals: BTreeSet<LoanRoleId> = BTreeSet::new();
     let mut frame_allocations: BTreeSet<crate::ids::AllocationRoleId> = BTreeSet::new();
@@ -9342,7 +9417,7 @@ fn frame_outward_loan_survives_drop(shape: &ContextShape, may: &MaySet, target: 
         }
     }
     if internals.is_empty() {
-        return false;
+        return None;
     }
     let live = live_loans(may);
     let mut owned = internals.clone();
@@ -9359,7 +9434,7 @@ fn frame_outward_loan_survives_drop(shape: &ContextShape, may: &MaySet, target: 
             break;
         }
     }
-    live.iter().any(|loan| {
+    live.into_iter().find(|loan| {
         if internals.contains(loan) {
             return false;
         }
@@ -9519,8 +9594,7 @@ fn drop_place(
             }
         }
     }
-    if slot_initialized(shape, must, target) && frame_outward_loan_survives_drop(shape, may, target)
-    {
+    if slot_initialized(shape, must, target) && outward_frame_loan(shape, may, target).is_some() {
         return false;
     }
     if projected_element

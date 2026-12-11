@@ -166,9 +166,9 @@ fn a_bad_callable_root_stays_a_capability_rejection() {
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
+            DiagnosticCode::Capability(CapabilityCode::UseAfterMove)
         )),
-        "the Bad root must stay C001: {diagnostics:?}"
+        "the root must report the use after move: {diagnostics:?}"
     );
     assert!(
         !diagnostics.iter().any(|diagnostic| matches!(
@@ -283,7 +283,7 @@ fn dump_analysis_labels_a_bad_root_as_rejected_without_a_checked_header() {
     assert!(!String::from_utf8_lossy(&outcome.output).contains("some-lang dump analysis"));
     assert!(has_code(
         &outcome,
-        DiagnosticCode::Capability(CapabilityCode::MissingPermission)
+        DiagnosticCode::Capability(CapabilityCode::UseAfterMove)
     ));
 }
 

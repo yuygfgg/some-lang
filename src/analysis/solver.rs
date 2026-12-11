@@ -22,10 +22,11 @@ use crate::analysis::prepare::{canonicalize_type_args, PrepareError, PreparedBod
 use crate::analysis::shape::{ContextShape, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState};
 use crate::analysis::transfer::{
-    transfer_intrinsic_call, transfer_operation, transfer_operation_with_implementation,
+    diagnostics, transfer_intrinsic_call, transfer_operation, transfer_operation_in_context,
     transfer_terminator, FailureReason, FrameSuspension, IntrinsicCall, UnsupportedFeature,
     UnsupportedOp,
 };
+use crate::diagnostic::CapabilityCode as Code;
 use crate::ids::{
     BlockId, BodyId, ContextId, FrameStateId, GenericParamId, IdCounter, ImplementationId,
     ProgramPoint, SlotId, WaiterId,
@@ -784,37 +785,31 @@ impl<'a> ProgramSolver<'a> {
         })
     }
 
-    fn frame_child_lender_survives_drop(
+    fn surviving_frame_borrow(
         shape: &ContextShape,
         body: &TypedBody,
         input: &AbstractState,
         point: ProgramPoint,
-    ) -> bool {
-        let Some(operation) = body.operation_at(point) else {
-            return false;
-        };
+    ) -> Option<crate::ids::LoanRoleId> {
+        let operation = body.operation_at(point)?;
         let OperationKind::Drop { target, .. } = &operation.kind else {
-            return false;
+            return None;
         };
-        let Some(place) = body.place(*target) else {
-            return false;
-        };
-        let Some(target_slot) = shape.slot_for_place(*target, place) else {
-            return false;
-        };
+        let place = body.place(*target)?;
+        let target_slot = shape.slot_for_place(*target, place)?;
         // A frame value or one of its inline cells is the cleanup subject itself;
         // the ordinary frame release rules already cover it.
         if shape.is_generator_frame_slot(target_slot)
             || shape.frame_value_owner(target_slot).is_some()
         {
-            return false;
+            return None;
         }
         let mut destroyed: BTreeSet<crate::ids::StorageRoleId> = BTreeSet::new();
         for slot in std::iter::once(target_slot).chain(shape.field_descendants(target_slot)) {
             destroyed.extend(shape.footprint(slot).iter().copied());
         }
         if destroyed.is_empty() {
-            return false;
+            return None;
         }
         let live: BTreeSet<crate::ids::LoanRoleId> = input
             .iter()
@@ -824,29 +819,33 @@ impl<'a> ProgramSolver<'a> {
                 _ => None,
             })
             .collect();
-        input.iter().any(|(_, base)| {
-            let Some(may) = base.may() else {
-                return false;
-            };
-            may.iter().any(|fact| match fact {
+        input.iter().find_map(|(_, base)| {
+            let may = base.may()?;
+            may.iter().find_map(|fact| match fact {
                 MayFact::NeedsAddress(loan, storage) if live.contains(loan) => {
                     if !destroyed.contains(storage) {
-                        return false;
+                        return None;
                     }
-                    may.iter().any(|holder| match holder {
-                        MayFact::HeldBy(candidate, holder, _)
-                            if candidate == loan
-                                && shape.frame_value(*holder).is_none()
-                                && shape.frame_value_owner(*holder).is_some() =>
-                        {
-                            *holder != target_slot
-                                && !shape.is_in_storage_subtree(*holder, target_slot)
-                                && !Self::holder_frame_is_in_subtree(shape, *holder, target_slot)
-                        }
-                        _ => false,
-                    })
+                    may.iter()
+                        .any(|holder| match holder {
+                            MayFact::HeldBy(candidate, holder, _)
+                                if candidate == loan
+                                    && shape.frame_value(*holder).is_none()
+                                    && shape.frame_value_owner(*holder).is_some() =>
+                            {
+                                *holder != target_slot
+                                    && !shape.is_in_storage_subtree(*holder, target_slot)
+                                    && !Self::holder_frame_is_in_subtree(
+                                        shape,
+                                        *holder,
+                                        target_slot,
+                                    )
+                            }
+                            _ => false,
+                        })
+                        .then_some(*loan)
                 }
-                _ => false,
+                _ => None,
             })
         })
     }
@@ -1271,6 +1270,7 @@ impl<'a> ProgramSolver<'a> {
             let op = &owner.operation_at(point).expect("verified operation").kind;
             if let Some(reason) = input.iter().find_map(|(_, base)| {
                 super::transfer::destructor_access_failure(shape, owner, op, base)
+                    .map(|message| FailureReason::new(Code::DestructorRestriction, message))
             }) {
                 self.mark_bad_at(context, point, reason);
                 return Ok(());
@@ -1314,7 +1314,7 @@ impl<'a> ProgramSolver<'a> {
             }
             None => None,
         };
-        let (step, feature, reason, foreign_frame_lender) = {
+        let (step, feature, owner) = {
             let body = self.bodies.get(&body_id).ok_or_else(|| {
                 self.internal("body is missing from the program map", body_id, Some(point))
             })?;
@@ -1349,48 +1349,53 @@ impl<'a> ProgramSolver<'a> {
                     self.mark_bad_at(
                         context,
                         point,
-                        "move required for a noncopyable closure environment",
+                        FailureReason::new(
+                            Code::InvalidTransfer,
+                            "move required for a noncopyable closure environment",
+                        )
+                        .with_declaration(body, source)
+                        .with_note(
+                            "use `move` to transfer the closure and its captures to the new owner",
+                        ),
                     );
                     return Ok(());
                 }
             }
             (
-                transfer_operation_with_implementation(shape, body, point, &input, implementation),
+                transfer_operation_in_context(
+                    shape,
+                    body,
+                    point,
+                    &input,
+                    implementation,
+                    self.contexts.get(context).map(|data| &data.nodes),
+                ),
                 unsupported_operation_feature(&operation.kind),
-                match operation.kind {
-                    OperationKind::Move { .. } => {
-                        "move requires an initialized value with no conflicting borrow"
-                    }
-                    OperationKind::Copy { .. } => "copy requires a readable value",
-                    OperationKind::Borrow { .. } => {
-                        "borrow conflicts with the current access permissions"
-                    }
-                    OperationKind::Drop { .. } | OperationKind::Cleanup { .. } => {
-                        "cannot destroy a value while its storage is required"
-                    }
-                    OperationKind::Store { .. } => {
-                        "assignment requires a writable destination and an available value"
-                    }
-                    _ => {
-                        "operation requires an available value with the required access permissions"
-                    }
-                }
-                .to_owned(),
                 body,
             )
         };
 
-        if Self::frame_child_lender_survives_drop(shape, foreign_frame_lender, &input, point) {
+        if let Some(loan) = Self::surviving_frame_borrow(shape, owner, &input, point) {
             self.mark_bad_at(
                 context,
                 point,
-                "drop would destroy storage still borrowed by a suspended frame",
+                FailureReason::new(
+                    Code::GeneratorBorrow,
+                    "drop would destroy storage still borrowed by a suspended frame",
+                )
+                .with_loan(shape, owner, loan)
+                .with_note("finish or drop the generator before destroying the borrowed value"),
             );
             return Ok(());
         }
-        let (step, feature, reason) = (step, feature, reason);
         if step.bad {
-            let reason = step.reason.unwrap_or_else(|| reason.into());
+            let reason = step.reason.ok_or_else(|| {
+                self.internal(
+                    "rejected operation has no failure reason",
+                    body_id,
+                    Some(point),
+                )
+            })?;
             self.mark_bad_at(context, point, reason);
             if step.may_abort {
                 self.mark_may_abort(context, point.block);
@@ -1457,9 +1462,20 @@ impl<'a> ProgramSolver<'a> {
             self.mark_bad_at(
                 context,
                 point,
-                edges
-                    .reason
-                    .unwrap_or("control flow requires an available value"),
+                edges.reason.unwrap_or_else(|| match terminator.kind {
+                    TerminatorKind::Suspend { .. } => FailureReason::new(
+                        Code::GeneratorBorrow,
+                        "cannot yield this value while a borrow still depends on its storage",
+                    ),
+                    TerminatorKind::SwitchTag { .. } => FailureReason::new(
+                        Code::MissingPermission,
+                        "cannot select a match arm for this value",
+                    ),
+                    _ => FailureReason::new(
+                        Code::InvalidTransfer,
+                        "execution can reach a point that must be unreachable",
+                    ),
+                }),
             );
             if edges.may_abort {
                 self.mark_may_abort(context, point.block);
@@ -1518,7 +1534,10 @@ impl<'a> ProgramSolver<'a> {
             self.mark_bad_at(
                 context,
                 point,
-                "call result requires a local carrier".to_owned(),
+                FailureReason::new(
+                    Code::InvalidTransfer,
+                    "call result requires a local carrier",
+                ),
             );
             return Ok(());
         }
@@ -1626,12 +1645,26 @@ impl<'a> ProgramSolver<'a> {
                     .place(*callable_place)
                     .and_then(|place| caller_shape.slot_for_place(*callable_place, place))
                 else {
-                    self.mark_bad_at(context, point, "callable place has no prepared slot");
+                    self.mark_bad_at(
+                        context,
+                        point,
+                        FailureReason::new(
+                            Code::MissingPermission,
+                            "callable place has no prepared slot",
+                        ),
+                    );
                     return Ok(());
                 };
                 let implementations = self.implementations_on(caller_shape, &input, callable_slot);
                 if !self.callable_slot_available(caller_shape, &input, callable_slot) {
-                    self.mark_bad_at(context, point, "callable value is vacant or not owned");
+                    let reason = diagnostics::callable_failure(
+                        caller_shape,
+                        caller,
+                        point,
+                        *callable_place,
+                        self.contexts.get(context).map(|data| &data.nodes),
+                    );
+                    self.mark_bad_at(context, point, reason);
                     return Ok(());
                 }
                 if implementations.is_empty() {
@@ -1685,7 +1718,9 @@ impl<'a> ProgramSolver<'a> {
                         self.mark_bad_at(
                             context,
                             point,
-                            "cannot call a mutating closure through an immutable binding",
+                            FailureReason::new(Code::MissingPermission, "cannot call a mutating closure through an immutable binding")
+                                .with_declaration(caller, *callable_place)
+                                .with_note("mark the binding or parameter with `@` to allow the closure to update its captures"),
                         );
                         return Ok(());
                     }
@@ -1812,7 +1847,14 @@ impl<'a> ProgramSolver<'a> {
             let ((callee_entry, suspended_caller, mapping), callable_slot) = match call {
                 Ok(call) => call,
                 Err(error) => {
-                    self.mark_bad_at(context, point, error.to_string());
+                    let reason = diagnostics::call_failure(
+                        &self.context_shapes[&context],
+                        &self.bodies[&caller_body],
+                        &input,
+                        arguments,
+                        error,
+                    );
+                    self.mark_bad_at(context, point, reason);
                     return Ok(());
                 }
             };
@@ -1828,7 +1870,7 @@ impl<'a> ProgramSolver<'a> {
                 self.mark_bad_at(
                     context,
                     point,
-                    "the capture is thread-bound: crossing into a worker requires Send for ownership and Sync for shared access",
+                    FailureReason::new(Code::ThreadSafety, "the capture is thread-bound. Workers require Send for ownership and Sync for shared access"),
                 );
                 return Ok(());
             }
@@ -1945,7 +1987,14 @@ impl<'a> ProgramSolver<'a> {
                 *destination,
             ) {
                 Some(next) => self.join_node(context, ProgramPoint::new(*continuation, 0), next)?,
-                None => self.mark_bad_at(context, point, "cannot transfer this worker to a task"),
+                None => self.mark_bad_at(
+                    context,
+                    point,
+                    FailureReason::new(
+                        Code::InvalidTransfer,
+                        "cannot transfer this worker to a task",
+                    ),
+                ),
             }
             self.mark_may_abort(context, point.block);
         }
@@ -2000,7 +2049,10 @@ impl<'a> ProgramSolver<'a> {
             self.mark_bad_at(
                 context,
                 point,
-                "generator constructor destination has no slot",
+                FailureReason::new(
+                    Code::InvalidTransfer,
+                    "generator constructor destination has no slot",
+                ),
             );
             return Ok(());
         };
@@ -2020,11 +2072,9 @@ impl<'a> ProgramSolver<'a> {
         ) {
             Ok(call) => call,
             Err(error) => {
-                self.mark_bad_at(
-                    context,
-                    point,
-                    format!("generator constructor boundary rejected its arguments: {error}"),
-                );
+                let reason =
+                    diagnostics::call_failure(&caller_shape, body, &input, arguments, error);
+                self.mark_bad_at(context, point, reason);
                 return Ok(());
             }
         };
@@ -2176,11 +2226,22 @@ impl<'a> ProgramSolver<'a> {
             ));
         };
         let Some(destination_slot) = slot_for_place(&caller_shape, body, destination) else {
-            self.mark_bad_at(context, point, "generator resume destination has no slot");
+            self.mark_bad_at(
+                context,
+                point,
+                FailureReason::new(
+                    Code::InvalidTransfer,
+                    "generator resume destination has no slot",
+                ),
+            );
             return Ok(());
         };
         let Some(base_slot) = slot_for_place(&caller_shape, body, frame) else {
-            self.mark_bad_at(context, point, "generator resume frame has no slot");
+            self.mark_bad_at(
+                context,
+                point,
+                FailureReason::new(Code::InvalidTransfer, "generator resume frame has no slot"),
+            );
             return Ok(());
         };
         // A boxed frame is resumed through the dereferenced payload place.
@@ -2308,7 +2369,10 @@ impl<'a> ProgramSolver<'a> {
             self.mark_bad_at(
                 context,
                 point,
-                "the generator suspensions disagree on the yielded value",
+                FailureReason::new(
+                    Code::InvalidTransfer,
+                    "the generator suspensions disagree on the yielded value",
+                ),
             );
             return Ok(());
         }
@@ -2367,7 +2431,7 @@ impl<'a> ProgramSolver<'a> {
             let completed =
                 completed_label || must.contains(&MustFact::frame_completed(frame_slot));
             let frame_slot_set = frame_slots_for_schema(&frame_schema, frame_slot);
-            if surviving_other_frame_loan(
+            let conflict = surviving_other_frame_loan(
                 &caller_shape,
                 may,
                 must,
@@ -2376,19 +2440,25 @@ impl<'a> ProgramSolver<'a> {
                 internal,
                 &frame_all_storage,
                 &frame_slot_set,
-            ) || surviving_outward_child_loan(
-                may,
-                must,
-                frame_slot,
-                receiver,
-                internal,
-                &frame_allocations,
-                &frame_slot_set,
-            ) {
+            )
+            .or_else(|| {
+                surviving_outward_child_loan(
+                    may,
+                    must,
+                    frame_slot,
+                    receiver,
+                    internal,
+                    &frame_allocations,
+                    &frame_slot_set,
+                )
+            });
+            if let Some(loan) = conflict {
                 self.mark_bad_at(
                     context,
                     point,
-                    "resume while a yielded child loan still targets the frame",
+                    FailureReason::new(Code::GeneratorBorrow, "cannot resume this generator while a yielded value still borrows its frame")
+                        .with_loan(&caller_shape, &self.bodies[&caller_body], loan)
+                        .with_note("finish using and drop the yielded value before calling `next` again"),
                 );
                 return Ok(());
             }
@@ -2774,7 +2844,7 @@ impl<'a> ProgramSolver<'a> {
                 self.mark_bad_at(
                     context,
                     point,
-                    "deferred intrinsic rejected its arguments".to_owned(),
+                    FailureReason::new(Code::SurvivingDependency, "cannot release a reference argument after this call while another borrow depends on it"),
                 );
             }
             for (target, state) in edges.edges {
@@ -2825,11 +2895,7 @@ impl<'a> ProgramSolver<'a> {
             self.mark_bad_at(
                 context,
                 point,
-                if call == IntrinsicCall::SharedPublish {
-                    "cannot publish: the payload must be full, transferable with Send, and all retained loans must satisfy the group's publication contract".to_owned()
-                } else {
-                    format!("intrinsic call {call:?} rejected its arguments")
-                },
+                edges.reason.unwrap_or_else(|| call.failure()),
             );
             if edges.may_abort {
                 self.mark_may_abort(context, point.block);
@@ -3015,16 +3081,25 @@ impl<'a> ProgramSolver<'a> {
                 self.mark_bad_at(
                     waiter.caller,
                     waiter.call_point,
-                    "the worker would return a thread-bound value: crossing back requires Send for ownership and Sync for shared access",
+                    FailureReason::new(Code::ThreadSafety, "the worker would return a thread-bound value. Returning ownership requires Send and returning shared access requires Sync"),
                 );
                 return Ok(());
             }
-            if missing_exit_target(exit, &waiter.mapping, &caller_shape, *label).is_some() {
-                self.mark_bad_at(
-                    waiter.caller,
-                    waiter.call_point,
-                    "the called function returned without restoring the borrowed target",
+            if let Some(target) = missing_exit_target(exit, &waiter.mapping, &caller_shape, *label)
+            {
+                let parameter = waiter
+                    .mapping
+                    .argument_targets
+                    .iter()
+                    .zip(&waiter.mapping.parameter_pairs)
+                    .find_map(|(targets, &(_, param))| targets.contains(&target).then_some(param));
+                let reason = diagnostics::restoration_failure(
+                    &callee_shape.shape,
+                    &self.bodies[&callee_data.key().body],
+                    parameter,
+                    *label,
                 );
+                self.mark_bad_at(waiter.caller, waiter.call_point, reason);
                 self.check_limits(caller_body_id, waiter.call_point)?;
                 return Ok(());
             }
@@ -3105,8 +3180,10 @@ impl<'a> ProgramSolver<'a> {
                         self.mark_bad_at(
                             waiter.caller,
                             waiter.call_point,
-                            "callee returned a group while a covered caller group was released"
-                                .to_owned(),
+                            FailureReason::new(
+                                Code::InvalidRowView,
+                                "callee returned a group while a covered caller group was released",
+                            ),
                         );
                         self.check_limits(caller_body_id, waiter.call_point)?;
                         return Ok(());
@@ -3121,7 +3198,10 @@ impl<'a> ProgramSolver<'a> {
                                 self.mark_bad_at(
                                     waiter.caller,
                                     waiter.call_point,
-                                    "worker cleanup would invalidate a live dependency",
+                                    FailureReason::new(
+                                        Code::SurvivingDependency,
+                                        "worker cleanup would invalidate a live dependency",
+                                    ),
                                 );
                                 return Ok(());
                             };
@@ -3295,13 +3375,14 @@ impl<'a> ProgramSolver<'a> {
         }
     }
 
-    fn mark_bad_at(
-        &mut self,
-        context: ContextId,
-        point: ProgramPoint,
-        reason: impl Into<FailureReason>,
-    ) {
-        self.record_bad_at(context, point, Some(reason.into()));
+    fn mark_bad_at(&mut self, context: ContextId, point: ProgramPoint, mut reason: FailureReason) {
+        if let Some(loan) = reason.imported_loan.take() {
+            // Loan roles are program-wide, but program points are body-local.
+            reason.origin = self.prepared.iter().find_map(|(id, prepared)| {
+                diagnostics::loan_origin(&prepared.shape, self.bodies.get(&id)?, loan)
+            });
+        }
+        self.record_bad_at(context, point, Some(reason));
     }
 
     fn record_bad_at(
@@ -4021,7 +4102,7 @@ fn surviving_other_frame_loan(
     internal: crate::ids::LoanRoleId,
     frame_storage: &BTreeSet<crate::ids::StorageRoleId>,
     frame_slots: &BTreeSet<SlotId>,
-) -> bool {
+) -> Option<crate::ids::LoanRoleId> {
     let mut child_slots = frame_slots.clone();
     child_slots.remove(&frame_slot);
     let root_storage: BTreeSet<crate::ids::StorageRoleId> =
@@ -4031,7 +4112,7 @@ fn surviving_other_frame_loan(
         .copied()
         .filter(|storage| !root_storage.contains(storage))
         .collect();
-    may.iter().any(|fact| match fact {
+    may.iter().find_map(|fact| match fact {
         MayFact::HeldBy(loan, holder, _) => {
             let has_targets = may.iter().any(
                 |target| matches!(target, MayFact::Targets(candidate, _) if *candidate == *loan),
@@ -4061,15 +4142,16 @@ fn surviving_other_frame_loan(
             } else {
                 needs_in_frame
             };
-            *loan != internal
+            (*loan != internal
                 && Some(*holder) != receiver
                 && !frame_slots.contains(holder)
                 && (must.contains(&MustFact::full(*holder))
                     || must.contains(&MustFact::field_full(*holder)))
                 && live_loan(may, *loan)
-                && targets_frame
+                && targets_frame)
+                .then_some(*loan)
         }
-        _ => false,
+        _ => None,
     })
 }
 
@@ -4086,7 +4168,7 @@ fn surviving_outward_child_loan(
     internal: crate::ids::LoanRoleId,
     frame_allocations: &BTreeSet<crate::ids::AllocationRoleId>,
     frame_slots: &BTreeSet<SlotId>,
-) -> bool {
+) -> Option<crate::ids::LoanRoleId> {
     let mut owned: BTreeSet<crate::ids::LoanRoleId> = BTreeSet::from([internal]);
     loop {
         let mut grew = false;
@@ -4112,21 +4194,21 @@ fn surviving_outward_child_loan(
             _ => None,
         })
         .collect();
-    may.iter().any(|fact| {
+    may.iter().find_map(|fact| {
         let MayFact::HeldBy(loan, holder, _) = fact else {
-            return false;
+            return None;
         };
         if !owned.contains(loan) || *loan == internal {
-            return false;
+            return None;
         }
         if frame_slots.contains(holder) || Some(*holder) == receiver {
-            return false;
+            return None;
         }
         if !live_loan(may, *loan)
             || !(must.contains(&MustFact::full(*holder))
                 || must.contains(&MustFact::field_full(*holder)))
         {
-            return false;
+            return None;
         }
         let explicit_child = may.iter().any(|target| {
             matches!(
@@ -4146,14 +4228,15 @@ fn surviving_outward_child_loan(
                 _ => false,
             });
         if !belongs_to_frame {
-            return false;
+            return None;
         }
         // A loan whose target is the frame root itself is the structural
         // outer borrow, not a yielded child.
-        !may.iter().any(|target| {
+        (!may.iter().any(|target| {
             matches!(target, MayFact::Targets(candidate, slot)
                 if *candidate == *loan && *slot == frame_slot)
-        }) && !frame_slots.contains(holder)
+        }) && !frame_slots.contains(holder))
+        .then_some(*loan)
     })
 }
 

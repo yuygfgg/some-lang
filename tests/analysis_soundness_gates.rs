@@ -10,7 +10,7 @@ use some_lang::analysis::{
     may_overlap, AbstractState, AnalysisLimits, BaseState, MissingReason, MustFact, Overlap,
     PartitionKey,
 };
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use some_lang::diagnostic::Diagnostic;
 use some_lang::driver::{
     check_main, compile_source, dump_analysis, execute_checked, CheckedProgram,
 };
@@ -21,24 +21,14 @@ fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
     let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
-            assert_c001(name, &diagnostics);
+            program::assert_capability(name, &diagnostics);
             return diagnostics;
         }
     };
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err(&format!("expected `{name}` to be rejected"));
-    assert_c001(name, &diagnostics);
+    program::assert_capability(name, &diagnostics);
     diagnostics
-}
-
-fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
 }
 
 fn analysis_text(checked: &CheckedProgram) -> String {
@@ -51,14 +41,14 @@ fn assert_no_accepted_resource_violation(name: &str, source: &str) -> Option<Exe
     let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
-            assert_c001(name, &diagnostics);
+            program::assert_capability(name, &diagnostics);
             return None;
         }
     };
     let checked = match check_main(program, &AnalysisLimits::default()) {
         Ok(checked) => checked,
         Err(diagnostics) => {
-            assert_c001(name, &diagnostics);
+            program::assert_capability(name, &diagnostics);
             return None;
         }
     };

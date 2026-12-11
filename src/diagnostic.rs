@@ -89,11 +89,27 @@ impl TypeCode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Stable capability diagnostic categories. Classify the failed requirement
+/// at the check site so that wording and source labels can change independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CapabilityCode {
     MissingPermission,
     SurvivingDependency,
     InvalidTransfer,
+    UninitializedValue,
+    UseAfterMove,
+    UseAfterDrop,
+    PartialInitialization,
+    ConflictingBorrow,
+    InvalidatedDestination,
+    VacancyViolation,
+    ConsumedCapture,
+    GeneratorBorrow,
+    InvalidRowView,
+    UnjoinedTask,
+    InvalidClaim,
+    ThreadSafety,
+    DestructorRestriction,
 }
 
 impl CapabilityCode {
@@ -102,6 +118,20 @@ impl CapabilityCode {
             CapabilityCode::MissingPermission => "C001",
             CapabilityCode::SurvivingDependency => "C002",
             CapabilityCode::InvalidTransfer => "C003",
+            CapabilityCode::UninitializedValue => "C004",
+            CapabilityCode::UseAfterMove => "C005",
+            CapabilityCode::UseAfterDrop => "C006",
+            CapabilityCode::PartialInitialization => "C007",
+            CapabilityCode::ConflictingBorrow => "C008",
+            CapabilityCode::InvalidatedDestination => "C009",
+            CapabilityCode::VacancyViolation => "C010",
+            CapabilityCode::ConsumedCapture => "C011",
+            CapabilityCode::GeneratorBorrow => "C012",
+            CapabilityCode::InvalidRowView => "C013",
+            CapabilityCode::UnjoinedTask => "C014",
+            CapabilityCode::InvalidClaim => "C015",
+            CapabilityCode::ThreadSafety => "C016",
+            CapabilityCode::DestructorRestriction => "C017",
         }
     }
 }

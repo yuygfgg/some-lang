@@ -2,7 +2,7 @@
 //!
 //! These cases reproduce the reported false rejections against the concrete
 //! runtime. Accepted programs must check and execute normally; invalid matrix
-//! and hole-transport controls must stay C001 rejections so no accepted program
+//! and hole-transport controls must stay capability rejections so no accepted program
 //! can turn into an `I004` resource violation.
 
 #[path = "support/program.rs"]

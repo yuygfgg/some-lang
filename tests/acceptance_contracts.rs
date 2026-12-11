@@ -1229,7 +1229,7 @@ fn a_consumed_callable_cannot_be_invoked_a_second_time() {
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
+            DiagnosticCode::Capability(CapabilityCode::ConsumedCapture)
         )),
         "the second invocation must be a capability rejection"
     );

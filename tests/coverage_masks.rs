@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use coverage::{analyze, cover_facts, main_body, CoverFact};
 use program::{capability_rejection as check_rejected, checked as check_ok};
 use some_lang::analysis::GROUP_MASK_BITS;
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::AnalysisReport;
 
 fn main_cover_facts(report: &AnalysisReport) -> BTreeSet<CoverFact> {
@@ -179,7 +180,8 @@ fn released_nonempty_group_invalidates_recombination() {
     let diagnostics = check_rejected("coverage_released_group.lang", source);
     assert!(diagnostics
         .iter()
-        .any(|diagnostic| diagnostic.message.contains("RecombineRows")));
+        .any(|diagnostic| diagnostic.code
+            == DiagnosticCode::Capability(CapabilityCode::InvalidRowView)));
 }
 
 #[test]

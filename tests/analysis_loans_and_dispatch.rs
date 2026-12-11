@@ -24,13 +24,10 @@ use some_lang::types::prelude::{IntrinsicKind, Prelude};
 use some_lang::types::{IntType, TypeInterner};
 use support::mir_builder::ProgramBuilder;
 
-fn capability_rejection(diagnostics: &[Diagnostic]) -> bool {
-    diagnostics.iter().any(|diagnostic| {
-        matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )
-    })
+fn has_capability(diagnostics: &[Diagnostic], code: CapabilityCode) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::Capability(code))
 }
 
 fn intrinsic_ids(program: &CompiledProgram) -> Vec<IntrinsicId> {
@@ -126,8 +123,8 @@ fn surviving_shared_borrow_blocks_exclusive_borrow() {
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err("a surviving shared loan must still block an exclusive borrow");
     assert!(
-        capability_rejection(&diagnostics),
-        "expected C001 for the blocked exclusive borrow, got {diagnostics:?}"
+        has_capability(&diagnostics, CapabilityCode::ConflictingBorrow),
+        "expected a borrow conflict for the blocked exclusive borrow, got {diagnostics:?}"
     );
 }
 
@@ -323,8 +320,8 @@ fn prior_bad_before_abort_remains_a_capability_rejection() {
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err("the Bad use-after-move must survive the later abort");
     assert!(
-        capability_rejection(&diagnostics),
-        "prior Bad must remain C001 even when a later abort may end execution: {diagnostics:?}"
+        has_capability(&diagnostics, CapabilityCode::UseAfterMove),
+        "the use after move must still be reported even when a later abort may end execution: {diagnostics:?}"
     );
 }
 

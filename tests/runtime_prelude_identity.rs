@@ -270,7 +270,7 @@ fn analysis_rejects_matrix_relation_failures_before_execution() {
         .expect_err("append_rows across source instances must be rejected");
     assert!(diagnostics.iter().any(|diagnostic| matches!(
         diagnostic.code,
-        DiagnosticCode::Capability(some_lang::diagnostic::CapabilityCode::MissingPermission)
+        DiagnosticCode::Capability(some_lang::diagnostic::CapabilityCode::InvalidRowView)
     )));
 }
 

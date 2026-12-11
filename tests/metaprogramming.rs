@@ -297,7 +297,7 @@ fn generated_code_cannot_escape_the_capability_checker() {
     "#,
     );
     p.write("genlib", TRANSFORMS);
-    p.reject("error[C");
+    p.reject("error[C005]");
 }
 
 #[test]

@@ -645,6 +645,7 @@ fn analyze_root(
                         })
                     })
                 }) {
+                    let mut reported_call = false;
                     for id in &data.waiters {
                         let Some(waiter) = analysis.waiters.get(*id) else {
                             continue;
@@ -656,39 +657,59 @@ fn analyze_root(
                         if let Some(call) =
                             caller.and_then(|body| body.source_span(waiter.call_point))
                         {
+                            reported_call = true;
                             failures
                                 .entry((
                                     call,
+                                    CapabilityCode::ConsumedCapture,
                                     "this call requires a capture that has already been consumed",
+                                    Some("a closure that moves out a capture must restore it before another call"),
                                 ))
                                 .or_insert_with(BTreeSet::new)
                                 .insert((span, "the closure uses the capture here"));
                         }
                     }
-                    if !data.waiters.is_empty() {
+                    if reported_call {
                         continue;
                     }
                 }
                 failures
-                    .entry((span, reason.message.as_str()))
+                    .entry((span, reason.code, reason.message.as_str(), reason.note))
                     .or_insert_with(BTreeSet::new)
                     .extend(reason.origin);
             }
         }
-        let code = DiagnosticCode::Capability(CapabilityCode::MissingPermission);
         if failures.is_empty() {
-            return Err(vec![Diagnostic::new(
-                code,
-                "the checker could not establish the required access permissions",
-                value.span,
-            )]);
+            // Propagated failures normally have a local cause in another
+            // context. Keep the call site if only propagation evidence exists.
+            let site = analysis.contexts.iter().find_map(|(_, data)| {
+                let body = bodies.get(&data.key().body)?;
+                data.bad_points
+                    .iter()
+                    .find_map(|&point| body.source_span(point))
+            });
+            let diagnostic = Diagnostic::new(
+                DiagnosticCode::Capability(CapabilityCode::InvalidTransfer),
+                "cannot verify that the called function preserves ownership and outstanding borrows",
+                site.unwrap_or(value.span),
+            )
+            .with_note(
+                "check that borrowed values remain initialized on return and that references do not outlive their owners",
+            );
+            return Err(vec![diagnostic]);
         }
         return Err(failures
             .into_iter()
-            .map(|((span, message), origins)| {
-                let mut diagnostic = Diagnostic::new(code, message, span);
+            .map(|((span, code, message, note), origins)| {
+                let mut diagnostic =
+                    Diagnostic::new(DiagnosticCode::Capability(code), message, span);
                 for (origin, label) in origins {
-                    diagnostic = diagnostic.with_related(origin, label);
+                    if origin != span && !origin.is_synthetic() {
+                        diagnostic = diagnostic.with_related(origin, label);
+                    }
+                }
+                if let Some(note) = note {
+                    diagnostic = diagnostic.with_note(note);
                 }
                 diagnostic
             })

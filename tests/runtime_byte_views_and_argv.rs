@@ -60,9 +60,7 @@ fn assert_resource_violation(text: &str) {
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code,
-            some_lang::diagnostic::DiagnosticCode::Capability(
-                some_lang::diagnostic::CapabilityCode::MissingPermission
-            )
+            some_lang::diagnostic::DiagnosticCode::Capability(_)
         )),
         "{diagnostics:?}"
     );

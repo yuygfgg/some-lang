@@ -1020,7 +1020,7 @@ fn call_destination(body: &TypedBody, point: ProgramPoint) -> Option<PlaceId> {
     }
 }
 
-fn reference_targets(state: &AbstractState, slot: SlotId) -> BTreeSet<SlotId> {
+pub(super) fn reference_targets(state: &AbstractState, slot: SlotId) -> BTreeSet<SlotId> {
     let mut loans = BTreeSet::new();
     let mut targets = BTreeSet::new();
     for (_, base) in state.iter() {

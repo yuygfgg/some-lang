@@ -3,7 +3,7 @@
 //!
 //! Accepted programs must check and execute with the concrete output shown.
 //! Programs that still read a vacant element (or that take the non-restoring
-//! branch of a conditional repair) remain C001 rejections.
+//! branch of a conditional repair) remain capability rejections.
 
 #[path = "support/program.rs"]
 pub mod program;

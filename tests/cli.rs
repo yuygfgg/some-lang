@@ -145,7 +145,7 @@ fn capability_violation_is_a_source_rejection() {
     assert_eq!(outcome.code, EXIT_SOURCE_REJECTED);
     assert!(outcome.diagnostics.iter().any(|diagnostic| matches!(
         diagnostic.code,
-        DiagnosticCode::Capability(some_lang::diagnostic::CapabilityCode::MissingPermission)
+        DiagnosticCode::Capability(some_lang::diagnostic::CapabilityCode::UseAfterMove)
     )));
 }
 

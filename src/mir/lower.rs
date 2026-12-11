@@ -6260,6 +6260,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_unary(&mut self, unary: &ast::UnaryExpr, expected: TypeTerm) -> Value {
+        let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
         match unary.op {
             ast::UnaryOp::Move => {
                 let Some(place) = self.lower_place(&unary.expr) else {
@@ -6271,7 +6272,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 if self.reject_slice_value(&place, unary.op_span) {
                     return self.poisoned(unary.op_span);
                 }
-                let (local, destination) = self.new_temp(place.ty.clone(), unary.op_span);
+                let (local, destination) = self.new_temp(place.ty.clone(), span);
                 // A moved field can carry an allocation borrowed by a sibling
                 // local. Resolve the cleanup order from the live loan targets.
                 if let Some(source) = self.builder.place(place.place) {
@@ -6282,7 +6283,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     }
                 }
                 self.builder.emit_concrete(
-                    unary.op_span,
+                    span,
                     OperationKind::Move {
                         source: place.place,
                         destination,
@@ -6324,7 +6325,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                         }
                     }
                 }
-                let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
                 let value = self.borrow_place(place, mode, span);
                 self.inference.equalize(
                     value.ty.clone(),
@@ -6339,7 +6339,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 span: unary.op_span,
             }) {
                 Some(place) => {
-                    let value = self.read_place(place.clone(), unary.op_span, ReadMode::Copy);
+                    let value = self.read_place(place.clone(), span, ReadMode::Copy);
                     self.drop_temporary_place_base(&place, unary.op_span);
                     value
                 }
@@ -6347,7 +6347,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 None => self.dummy(unary.op_span),
             },
             ast::UnaryOp::Neg => {
-                let span = Span::new(unary.op_span.file, unary.op_span.start, unary.expr.span.end);
                 if let ast::ExprKind::Int(literal) = &strip_parens(&unary.expr).kind {
                     return self.lower_int_literal(literal, true, span, expected);
                 }
@@ -8236,7 +8235,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         if let Some(compound) = assign.op {
             let current = self.read_place(target.clone(), assign.span, ReadMode::Copy);
             let rhs = self.lower_expr(&assign.value, target.ty.clone());
-            self.record_saved_assignment(target.place, &assign.value);
+            self.record_saved_assignment(target.place, assign);
             if self.is_never_term(&rhs.ty) {
                 return;
             }
@@ -8274,7 +8273,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         } else {
             self.check_indexed_place(target.place, assign.target.span);
             let rhs = self.lower_expr(&assign.value, target.ty.clone());
-            self.record_saved_assignment(target.place, &assign.value);
+            self.record_saved_assignment(target.place, assign);
             if self.is_never_term(&rhs.ty) {
                 return;
             }
@@ -8289,7 +8288,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.drop_temporary_place_base(&target, assign.span);
     }
 
-    fn record_saved_assignment(&mut self, place: PlaceId, rhs: &ast::Expr) {
+    fn record_saved_assignment(&mut self, place: PlaceId, assign: &ast::AssignStmt) {
         if self.builder.place(place).is_some_and(|p| !p.is_direct())
             || self.pending_field_projections.contains_key(&place)
         {
@@ -8297,7 +8296,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 .push(crate::mir::draft::SavedAssignment {
                     body: self.builder.id,
                     place,
-                    rhs: rhs.span,
+                    lhs: Some(assign.target.span),
+                    rhs: assign.value.span,
                 });
         }
     }

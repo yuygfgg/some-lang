@@ -3,7 +3,7 @@
 //! Each accepted program below was rejected by `check` but is valid under the
 //! documented owner-handle, external-loan, and returned-reborrow rules; the
 //! concrete runtime accepts and executes it. Invalid moved/dropped-storage
-//! programs remain rejected with C001, and the matrix-owner moves that the
+//! programs still fail capability analysis, and the matrix-owner moves that the
 //! runtime itself rejects stay conservative.
 
 #[path = "support/program.rs"]
@@ -11,24 +11,13 @@ pub mod program;
 
 use program::{compile, run as accepts_and_runs};
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::check_main;
-
-fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
-}
 
 fn rejects(name: &str, source: &str) {
     let program = compile(name, source);
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err(&format!("expected `{name}` to be rejected"));
-    assert_c001(name, &diagnostics);
+    program::assert_capability(name, &diagnostics);
 }
 
 #[test]

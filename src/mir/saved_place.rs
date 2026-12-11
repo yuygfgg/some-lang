@@ -325,7 +325,7 @@ pub(super) fn check(
             for target in &saved {
                 if let Some((steps, open)) = path.suffix(target) {
                     match *effect {
-                        Effect::Write => invalid = Some(*span),
+                        Effect::Write => invalid = Some((*span, None)),
                         Effect::Call(id, index) => pending.push((id, index, steps, open, *span)),
                     }
                 }
@@ -339,14 +339,14 @@ pub(super) fn check(
                 continue;
             }
             let Some(callee) = bodies.get(&id) else {
-                invalid = Some(span);
+                invalid = Some((span, None));
                 break;
             };
             let callee = summaries
                 .entry(id)
                 .or_insert_with(|| BodyEffects::new(callee, definitions, types));
             let Some(param) = callee.parameters.get(index) else {
-                invalid = Some(span);
+                invalid = Some((span, None));
                 break;
             };
             let mut projections = vec![Projection::Dereference];
@@ -355,7 +355,7 @@ pub(super) fn check(
                 place: Place::new(*param, projections),
                 open,
             };
-            for (_, path, effect) in &callee.events {
+            for (operation, path, effect) in &callee.events {
                 // Rebinding the callee's local parameter leaves its referent in place.
                 if path.place.is_direct() {
                     continue;
@@ -363,7 +363,7 @@ pub(super) fn check(
                 if let Some((steps, open)) = path.suffix(&target) {
                     match *effect {
                         Effect::Write => {
-                            invalid = Some(span);
+                            invalid = Some((span, Some(*operation)));
                             break;
                         }
                         Effect::Call(id, index) => pending.push((id, index, steps, open, span)),
@@ -371,11 +371,26 @@ pub(super) fn check(
                 }
             }
         }
-        if let Some(span) = invalid {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticCode::Capability(CapabilityCode::MissingPermission),
-                "the right-hand side invalidates the saved assignment destination",
+        if let Some((span, operation)) = invalid {
+            let mut diagnostic = Diagnostic::new(
+                DiagnosticCode::Capability(CapabilityCode::InvalidatedDestination),
+                "the right-hand side may invalidate the assignment destination before the write",
                 span,
+            );
+            if let Some(lhs) = assignment.lhs {
+                diagnostic = diagnostic.with_related(
+                    lhs,
+                    "the destination is selected here before evaluating the right-hand side",
+                );
+            }
+            if let Some(origin) = operation.filter(|s| *s != span && !s.is_synthetic()) {
+                diagnostic = diagnostic.with_related(
+                    origin,
+                    "the called function may change the destination's storage here",
+                );
+            }
+            diagnostics.push(diagnostic.with_note(
+                "evaluate the right-hand side in a separate binding first, then assign to a destination that is still valid",
             ));
         }
     }

@@ -52,7 +52,7 @@ pub(crate) fn expand_projected_calls(
             let decl = &body.locals[place.base];
             let reject = |message| {
                 vec![Diagnostic::new(
-                    DiagnosticCode::Capability(CapabilityCode::MissingPermission),
+                    DiagnosticCode::Capability(CapabilityCode::InvalidTransfer),
                     message,
                     source.primary,
                 )]
@@ -198,6 +198,7 @@ pub(crate) fn expand_projected_calls(
             saved.push(SavedAssignment {
                 body: body.id,
                 place: destination,
+                lhs: None,
                 rhs: source.primary,
             });
         }

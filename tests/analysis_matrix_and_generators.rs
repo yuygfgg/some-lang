@@ -1,6 +1,6 @@
 //! Residual adversarial analysis/lowering regressions.
 //!
-//! Each case either must be rejected with C001 or must check and execute
+//! Each case either must fail capability analysis or must check and execute
 //! without a concrete resource violation. Sources are copied from the
 //! confirmed repro corpus under /tmp/adversarial.
 
@@ -9,7 +9,7 @@ pub mod program;
 
 use program::compile;
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
+use some_lang::diagnostic::Diagnostic;
 use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
@@ -27,25 +27,13 @@ fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
     let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
-            assert!(
-                diagnostics.iter().any(|diagnostic| matches!(
-                    diagnostic.code,
-                    DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-                )),
-                "expected `{name}` to fail with C001, got {diagnostics:?}"
-            );
+            program::assert_capability(name, &diagnostics);
             return diagnostics;
         }
     };
     let diagnostics = check_main(program, &AnalysisLimits::default())
         .expect_err(&format!("expected `{name}` to be rejected"));
-    assert!(
-        diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic.code,
-            DiagnosticCode::Capability(CapabilityCode::MissingPermission)
-        )),
-        "expected `{name}` to fail with C001, got {diagnostics:?}"
-    );
+    program::assert_capability(name, &diagnostics);
     diagnostics
 }
 

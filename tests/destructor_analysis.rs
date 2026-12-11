@@ -1,5 +1,5 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::{Diagnostic, DiagnosticCode};
+use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{check_main, compile_source};
 
 fn checked(text: &str) -> Result<(), Vec<Diagnostic>> {
@@ -10,11 +10,11 @@ fn checked(text: &str) -> Result<(), Vec<Diagnostic>> {
 fn rejected(text: &str, message: &str) {
     let errors = checked(text).expect_err("expected a rejected destructor access");
     assert!(
-        errors
-            .iter()
-            .any(|error| matches!(error.code, DiagnosticCode::Capability(_))
-                && (error.message.contains(message)
-                    || error.notes.iter().any(|note| note.contains(message)))),
+        errors.iter().any(|error| matches!(
+            error.code,
+            DiagnosticCode::Capability(CapabilityCode::DestructorRestriction)
+        ) && (error.message.contains(message)
+            || error.notes.iter().any(|note| note.contains(message)))),
         "{errors:?}"
     );
 }
@@ -154,10 +154,11 @@ fn clearing_and_releasing_containers_follow_destructor_writes_to_an_external_fla
         );
         let errors = checked(&source).expect_err(&source);
         assert!(
-            errors
-                .iter()
-                .any(|err| matches!(err.code, DiagnosticCode::Capability(_))
-                    && err.primary.start as usize >= source.find("if (flag)").unwrap()),
+            errors.iter().any(|err| matches!(
+                err.code,
+                DiagnosticCode::Capability(CapabilityCode::UseAfterDrop)
+            ) && err.primary.start as usize
+                >= source.find("if (flag)").unwrap()),
             "{source}\n{errors:?}"
         );
     }
