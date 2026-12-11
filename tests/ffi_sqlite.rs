@@ -3,7 +3,6 @@ use std::process::{Command, Output};
 
 const CLI: &str = env!("CARGO_BIN_EXE_some-lang");
 
-#[allow(dead_code)]
 #[path = "support/native.rs"]
 mod native;
 

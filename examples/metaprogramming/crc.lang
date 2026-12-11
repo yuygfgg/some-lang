@@ -1,0 +1,31 @@
+import /meta as meta;
+
+// The reflected CRC-32 polynomial, evaluated by the checked MIR interpreter.
+fn word(i: u32) -> u32 {
+    let @v = i;
+    for (j in 0..8) {
+        if ((v & 1) != 0) { v = (v >> 1) ^ 0xedb88320; } else { v >>= 1; }
+    }
+    v
+}
+
+// Emit one ordinary inline array expression. The target supplies its type.
+export fn table(input: &meta::Fragment) -> Result<meta::Expansion, meta::Error> {
+    if (len(meta::bytes(input)) != 0) {
+        return Result::Err(meta::error_at(input, "expected an empty CRC table input"));
+    }
+    let @out: Array<u8> = [91]; // [
+    let hex = "0123456789abcdef";
+    for (i in 0..256) {
+        let n = word(i as u32);
+        push(&mut out, 48); // 0
+        push(&mut out, 120); // x
+        for (j in 0..8) {
+            let idx = (n >> ((7 - j) * 4) as u32) & 15;
+            push(&mut out, hex[idx as usize]);
+        }
+        push(&mut out, 44); // ,
+    }
+    push(&mut out, 93); // ]
+    meta::replace(meta::from_bytes(move out))
+}

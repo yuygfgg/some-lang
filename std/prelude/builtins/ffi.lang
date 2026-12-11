@@ -4,3 +4,6 @@
 fn ffi_is_null<T>(handle: T) -> bool;
 // Produce an independent unknown scalar or opaque handle in an extern model.
 fn model_unknown<T>() -> T;
+
+// Byte transport for /meta. Only a source expansion supplies this service.
+fn __meta_exchange(request: &[u8]) -> Array<u8>;

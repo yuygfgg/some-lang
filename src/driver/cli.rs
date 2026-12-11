@@ -64,17 +64,15 @@ impl Invocation {
                             let mode = value()?;
                             Command::Dump(DumpMode::parse(mode).ok_or_else(|| {
                                 format!(
-                                    "unknown dump mode '{mode}'; expected mir, schema, or analysis"
+                                    "unknown dump mode '{mode}'; expected expanded, mir, schema, or analysis"
                                 )
                             })?)
                         }
                         _ => return Err(format!("unknown subcommand '{arg}'")),
                     })
                 }
-                "--c-shim" if matches!(command, Some(Command::Build | Command::Run)) => {
-                    link.c_shims.push(value()?.into())
-                }
-                flag if matches!(command, Some(Command::Build | Command::Run))
+                "--c-shim" if command.is_some() => link.c_shims.push(value()?.into()),
+                flag if command.is_some()
                     && ["-I", "-L", "-l"]
                         .iter()
                         .any(|prefix| flag.starts_with(prefix)) =>

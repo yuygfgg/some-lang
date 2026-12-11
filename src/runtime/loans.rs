@@ -60,6 +60,13 @@ impl ConcreteFootprint {
     }
 }
 
+/// Borrowing a view can require stable addresses even for vacant cells
+/// that do not contribute to its access footprint.
+pub(crate) struct LoanTarget {
+    pub access: ConcreteFootprint,
+    pub address_requirements: BTreeSet<CellId>,
+}
+
 /// One restoration obligation retained by a loan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorationObligation {
@@ -157,16 +164,18 @@ impl LoanStore {
         holder: ValueOccurrenceId,
         restoration: Vec<RestorationObligation>,
     ) -> Result<LoanInstanceId, ResourceError> {
-        let address = target.cells().clone();
-        self.create_with_address(origin, mode, target, address, parents, holder, restoration)
+        let target = LoanTarget {
+            address_requirements: target.cells().clone(),
+            access: target,
+        };
+        self.create_for_target(origin, mode, target, parents, holder, restoration)
     }
 
-    pub(crate) fn create_with_address(
+    pub(crate) fn create_for_target(
         &mut self,
         origin: LoanOriginId,
         mode: RefMode,
-        target: ConcreteFootprint,
-        address_requirements: BTreeSet<CellId>,
+        target: LoanTarget,
         parents: BTreeSet<LoanInstanceId>,
         holder: ValueOccurrenceId,
         restoration: Vec<RestorationObligation>,
@@ -183,10 +192,10 @@ impl LoanStore {
                 origin,
                 site: None,
                 mode,
-                address_requirements,
+                address_requirements: target.address_requirements,
                 array_handle: false,
                 lifetime_requirements: Arc::default(),
-                target,
+                target: target.access,
                 parents,
                 holders,
                 restoration,
@@ -391,7 +400,10 @@ impl LoanStore {
                 continue;
             }
             if authority.contains(&loan.id) {
-                if self.has_children(loan.id) {
+                // Delegation suspends exclusive authority. A shared parent
+                // remains readable alongside its shared children, and
+                // check_borrow forbids delegating exclusive access from it.
+                if loan.mode == RefMode::Exclusive && self.has_children(loan.id) {
                     return Err(ResourceError::new(
                         ResourceErrorKind::SuspendedAuthority,
                         format!("loan {} is suspended by a live child", loan.id),

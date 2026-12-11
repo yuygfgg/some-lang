@@ -7,9 +7,12 @@
 mod destruction;
 #[cfg(unix)]
 mod foreign;
+mod services;
 mod tasks;
+pub use services::HostServices;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 pub use tasks::TaskState;
 use tasks::Tasks;
 
@@ -31,9 +34,9 @@ use super::error::{
     AbortReason, AbortReasonKind, ExecutionLimit, ExecutionLimits, ExecutionOutcome, ResourceError,
     ResourceErrorKind, RuntimeError, RuntimeErrorKind, UnsupportedFeature,
 };
-use super::loans::LoanOutput;
 use super::loans::{
-    ConcreteFootprint, Controller, LoanStore, PermissionStore, RestorationObligation,
+    ConcreteFootprint, Controller, LoanOutput, LoanStore, LoanTarget, PermissionStore,
+    RestorationObligation,
 };
 use super::matrix::{
     recombine_membership, validate_stride, LayoutError, LayoutErrorCategory, MatrixDependency,
@@ -245,6 +248,8 @@ struct ProgramConstant {
 /// The complete concrete machine.
 pub struct Machine<'a> {
     program: &'a RuntimeProgram,
+    services: Option<&'a mut dyn HostServices>,
+    deadline: Option<Instant>,
     types: TypeInterner,
     /// Concrete storage.
     pub storage: Storage,
@@ -289,6 +294,8 @@ impl<'a> Machine<'a> {
     pub fn new(program: &'a RuntimeProgram, limits: ExecutionLimits) -> Self {
         Self {
             program,
+            services: None,
+            deadline: None,
             types: program.types.clone(),
             storage: Storage::new(),
             permissions: PermissionStore::new(),
@@ -311,6 +318,16 @@ impl<'a> Machine<'a> {
             staged_stores: BTreeMap::new(),
             instructions: 0,
         }
+    }
+
+    /// Supply compiler services for this machine only.
+    pub fn attach_services(&mut self, services: &'a mut dyn HostServices) {
+        self.services = Some(services);
+    }
+
+    /// The driver passes the same deadline to the foreign host, if present.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
     }
 
     /// Execute one body. This is the explicit interpreter test entry.
@@ -359,11 +376,14 @@ impl<'a> Machine<'a> {
         F: FnMut(&Machine<'a>) -> Option<ActivationId>,
     {
         if self.tasks.current.is_some() {
-            *self = if self.trace.is_enabled() {
+            let mut next = if self.trace.is_enabled() {
                 Self::new(self.program, self.limits)
             } else {
                 Self::without_trace(self.program, self.limits)
             };
+            next.services = self.services.take();
+            next.deadline = self.deadline;
+            *self = next;
         }
         if let Some(limit) = self.limits.max_instructions {
             if limit == 0 {
@@ -383,6 +403,9 @@ impl<'a> Machine<'a> {
         self.tasks.start_root(activation.id);
         self.activations.push(activation);
         loop {
+            if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                return self.outcome_incomplete(ExecutionLimit::Deadline, self.current_point());
+            }
             if let Some(limit) = self.limits.max_instructions {
                 if self.instructions >= limit {
                     let point = self.current_point();
@@ -1897,28 +1920,7 @@ impl<'a> Machine<'a> {
                     cell,
                     ty,
                 });
-                let mut elements = Vec::new();
-                elements
-                    .try_reserve_exact(bytes.len())
-                    .map_err(|_| InterpreterError::Limit(ExecutionLimit::Capacity))?;
-                for byte in bytes {
-                    let element = self.storage.allocate_cell(allocation, ty, true)?;
-                    self.storage
-                        .put(
-                            element,
-                            RuntimeValue::Integer(IntegerValue::from_u128(
-                                IntType::U8,
-                                u128::from(*byte),
-                            )),
-                        )
-                        .map_err(InterpreterError::Resource)?;
-                    self.trace.push(TraceEvent::Allocation {
-                        allocation,
-                        cell: element,
-                        ty,
-                    });
-                    elements.push(element);
-                }
+                let elements = self.allocate_bytes(allocation, bytes)?;
                 let constant = ProgramConstant {
                     allocation,
                     cell,
@@ -1946,6 +1948,39 @@ impl<'a> Machine<'a> {
             length: Some(constant.elements.len() as u64),
             element_ty: Some(self.u8_type_id()?),
         })
+    }
+
+    /// Charge bytes before allocating the backing cells. A large literal or
+    /// service response can otherwise exceed the budget in a single MIR step.
+    fn allocate_bytes(
+        &mut self,
+        allocation: AllocationId,
+        bytes: &[u8],
+    ) -> ExecResult<Vec<CellId>> {
+        if self.limits.max_cells.is_some_and(|limit| {
+            bytes.len() as u64 > limit.saturating_sub(self.storage.cell_count())
+        }) {
+            return Err(InterpreterError::Limit(ExecutionLimit::Cells));
+        }
+        let ty = self.u8_type_id()?;
+        let mut elements = Vec::new();
+        elements
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| InterpreterError::Limit(ExecutionLimit::Capacity))?;
+        for byte in bytes {
+            let cell = self.storage.allocate_cell(allocation, ty, true)?;
+            self.storage.put(
+                cell,
+                RuntimeValue::Integer(IntegerValue::from_u128(IntType::U8, u128::from(*byte))),
+            )?;
+            self.trace.push(TraceEvent::Allocation {
+                allocation,
+                cell,
+                ty,
+            });
+            elements.push(cell);
+        }
+        Ok(elements)
     }
 
     fn u8_type_id(&self) -> ExecResult<TypeId> {
@@ -2337,7 +2372,10 @@ impl<'a> Machine<'a> {
         self.loans
             .check_borrow(&target_cells, mode, &source.authority)
             .map_err(InterpreterError::Resource)?;
-        let target = ConcreteFootprint::shared(target_cells.clone());
+        let target = LoanTarget {
+            access: ConcreteFootprint::shared(target_cells.clone()),
+            address_requirements,
+        };
         let origin = loan_origin(self.current_point());
         let holder = self.next_occurrence.alloc().map_err(|error| {
             InterpreterError::Resource(ResourceError::new(
@@ -2353,11 +2391,10 @@ impl<'a> Machine<'a> {
                 cells: target_cells.clone(),
             })
             .collect::<Vec<_>>();
-        let loan = self.loans.create_with_address(
+        let loan = self.loans.create_for_target(
             origin,
             mode,
             target,
-            address_requirements,
             source.authority.clone(),
             holder,
             restoration,
@@ -3617,6 +3654,9 @@ impl<'a> Machine<'a> {
             }
             IntrinsicKind::ParseI64 => {
                 self.parse_i64_intrinsic(caller_index, arguments, &destination, span)?;
+            }
+            IntrinsicKind::HostExchange => {
+                self.host_exchange(caller_index, arguments, &destination, span)?;
             }
             IntrinsicKind::RequestCancel | IntrinsicKind::CancelRequested => {
                 self.cancel_intrinsic(kind, caller_index, arguments, &destination, span)?;
@@ -6354,6 +6394,28 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Check both the descriptor and authority over every byte passed to
+    /// the C host or a compiler service.
+    fn validate_byte_access(&self, reference: &ReferenceValue, mode: RefMode) -> ExecResult<()> {
+        self.validate_reference(reference)?;
+        if reference.mode != mode {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::TypeMismatch,
+                "byte slice has the wrong borrow mode",
+            )
+            .into());
+        }
+        let authority = reference.loans.iter().copied().collect();
+        let cells = reference
+            .elements
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&reference.target.cell));
+        for &cell in cells {
+            self.check_access(cell, mode == RefMode::Exclusive, &authority)?;
+        }
+        Ok(())
+    }
+
     /// Read a byte sequence through a validated reference.
     ///
     /// A byte string constant is one cell holding `RuntimeValue::Bytes`. A
@@ -7351,7 +7413,7 @@ impl<'a> Machine<'a> {
             ))
         })?;
         if !completion && !allow_external_survivor {
-            if let Some(loan) = self.surviving_outward_loan(&snapshot) {
+            if let Some(loan) = self.surviving_outward_loan(snapshot) {
                 return Err(InterpreterError::Resource(
                     ResourceError::new(
                         ResourceErrorKind::ExternalSurvivor,

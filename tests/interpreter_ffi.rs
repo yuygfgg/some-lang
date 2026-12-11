@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::{fs, process::Command};
-#[allow(dead_code)]
 #[path = "support/native.rs"]
 mod runner;
 

@@ -548,7 +548,7 @@ fn row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit() {
         "the unmatched left projection is cleaned before the tail reborrows the cell"
     );
 
-    let outcome = execute_root(&compiled, "run_pipeline");
+    let outcome = execute_root(compiled, "run_pipeline");
     let report = match &outcome {
         ExecutionOutcome::Returned { value, .. } => value,
         other => panic!("run_pipeline did not return normally: {other:?}"),
@@ -626,7 +626,7 @@ fn recombined_groups_allow_a_fresh_full_view_without_rerunning_the_classifier() 
         "the fresh full view names each source cell exactly once"
     );
 
-    let outcome = execute_root(&compiled, "run_pipeline");
+    let outcome = execute_root(compiled, "run_pipeline");
     let report = match &outcome {
         ExecutionOutcome::Returned { value, .. } => value,
         other => panic!("run_pipeline did not return normally: {other:?}"),
@@ -643,7 +643,7 @@ fn recombined_groups_allow_a_fresh_full_view_without_rerunning_the_classifier() 
 fn row_pipeline_destroys_zip_before_children_and_children_before_view_reborrows() {
     let checked = checked_row_pipeline();
     let compiled = &checked.program;
-    let zip_body = body_of(&compiled, "zip");
+    let zip_body = body_of(compiled, "zip");
     let cells_body = body_of(compiled, "cells_mut");
 
     let mut seen_zip = false;

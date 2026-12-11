@@ -97,6 +97,43 @@ impl Drop for TempSource {
 }
 
 #[test]
+fn shared_reborrow_keeps_its_shared_parent_readable() {
+    assert_eq!(
+        run_checked(
+            r#"
+            struct Decl { tree: &[u8]; text: &[u8]; }
+            fn source(d: &Decl) -> &[u8] { &(*d).text[0..1] }
+            fn read(d: &Decl) -> void {
+                let name = source(d);
+                print((*d).tree);
+                print((*d).text);
+                print(name);
+            }
+            fn main() -> void {
+                let d = Decl { tree: "a", text: "bc" };
+                read(&d);
+            }
+            "#,
+        ),
+        b"abcb"
+    );
+}
+
+#[test]
+fn shared_reborrows_do_not_grant_write_or_override_exclusive_authority() {
+    for conflict in [
+        "let r = &x; let c = &mut *r;",
+        "let r = &x; let c = &*r; *r = 2;",
+        "let r = &mut x; let c = &*r; *r = 2;",
+        "let r = &mut x; let c = &mut *r; let v = *r;",
+    ] {
+        assert_resource_violation(&format!(
+            "fn main() -> void {{ let @x: i64 = 1; {conflict} drop c; drop r; }}"
+        ));
+    }
+}
+
+#[test]
 fn print_and_parse_accept_array_inline_and_subslice_byte_views() {
     assert_eq!(
         run_checked("fn main() -> void { let a: Array<u8> = [65, 66]; print(&a[..]); }\n"),

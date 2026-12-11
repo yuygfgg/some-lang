@@ -208,8 +208,7 @@ fn projected_result_preserves_outstanding_loans_and_sibling_vacancy() {
     ] {
         let program = projected_parse(source);
         let errors = check_main(program, &AnalysisLimits::default())
-            .err()
-            .expect("expected a capability rejection");
+            .expect_err("expected a capability rejection");
         assert!(
             errors
                 .iter()
@@ -237,7 +236,7 @@ fn rebuilding_generic_storage_preserves_vacancy_and_exclusive_authority() {
         let runtime = build_runtime_program(&program);
         let result = Machine::new(&runtime, ExecutionLimits::unlimited()).execute(main);
         assert!(matches!(result, ExecutionOutcome::ResourceViolation { .. }), "{result:?}");
-        let errors = check_main(program, &AnalysisLimits::default()).err().expect("expected a capability rejection");
+        let errors = check_main(program, &AnalysisLimits::default()).expect_err("expected a capability rejection");
         assert!(errors.iter().any(|error| matches!(error.code, some_lang::diagnostic::DiagnosticCode::Capability(_))), "{errors:?}");
     }
 }

@@ -17,8 +17,11 @@ use super::ast::{
     VariantPayload, WhileExpr,
 };
 use super::lexer;
+mod expansion;
 mod interfaces;
 use super::token::{IntBase, IntLiteral, Keyword, Token, TokenKind};
+pub(crate) use expansion::parse_skeleton_tokens;
+pub use expansion::{parse_fragment, parse_skeleton, Category, FragmentSyntax, Site};
 
 const BP_OR: u8 = 4;
 const BP_AND: u8 = 5;
@@ -39,8 +42,8 @@ const BP_PREFIX_OPERAND: u8 = 16;
 /// the frontend reports the resource limit first.
 const MAX_PARSE_DEPTH: usize = 128;
 
-// Iterative productions build a nested AST that subsequent passes traverse.
-const MAX_EXPRESSION_CHAIN: usize = crate::mir::DEFAULT_MAX_LOWER_DEPTH;
+// Iterative productions can build a much taller tree than the parse stack.
+const MAX_EXPRESSION_DEPTH: usize = crate::mir::DEFAULT_MAX_LOWER_DEPTH;
 
 /// Result of parsing one file.
 #[derive(Debug, Clone)]
@@ -81,12 +84,15 @@ pub fn parse_tokens(file: FileId, tokens: Vec<Token>) -> ParseOutput {
 
 struct Parser {
     prelude: bool,
+    sites: Option<Vec<Site>>,
     file: FileId,
     tokens: Vec<Token>,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
     prior_errors: bool,
     depth: usize,
+    /// Height in edges of the current expression's tallest branch.
+    expression_depth: usize,
     aborted: bool,
 }
 
@@ -107,12 +113,14 @@ impl Parser {
         }
         Self {
             prelude: false,
+            sites: None,
             file,
             tokens,
             pos: 0,
             diagnostics,
             prior_errors,
             depth: 0,
+            expression_depth: 0,
             aborted: false,
         }
     }
@@ -133,6 +141,18 @@ impl Parser {
 
     fn leave_nesting(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// A postfix or infix operator makes the entire expression so far its
+    /// child. Count that edge before parsing the operator's other children,
+    /// which are siblings.
+    fn extend_expression(&mut self) -> bool {
+        if self.expression_depth >= MAX_EXPRESSION_DEPTH {
+            self.abort_limit("expression chain exceeds the syntax tree depth limit");
+            return false;
+        }
+        self.expression_depth += 1;
+        true
     }
 
     fn abort_limit(&mut self, message: &'static str) {
@@ -161,16 +181,40 @@ impl Parser {
     }
 
     fn parse_file_output(mut self) -> ParseOutput {
+        let file = self.parse_file(false);
+        ParseOutput {
+            file,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    fn parse_file(&mut self, include_modifiers: bool) -> File {
         let start = self.current().span;
         let mut items = Vec::new();
         let mut imports = Vec::new();
         while !self.at(&TokenKind::Eof) {
+            if self.at_site() {
+                let span = self.parse_site(Category::Item);
+                items.push(Item {
+                    kind: ItemKind::Invalid,
+                    exported: false,
+                    span,
+                });
+                continue;
+            }
             let before = self.pos;
             let exported = self.eat_keyword(Keyword::Export);
             if self.at_keyword(Keyword::Import) {
-                imports.push(self.parse_import(exported));
+                let mut import = self.parse_import(exported);
+                if include_modifiers {
+                    import.span.start = self.tokens[before].span.start;
+                }
+                imports.push(import);
             } else {
                 let mut item = self.parse_item();
+                if include_modifiers {
+                    item.span.start = self.tokens[before].span.start;
+                }
                 if exported && matches!(item.kind, ItemKind::Impl(_) | ItemKind::MarkerImpl(_)) {
                     self.unexpected_at(
                         item.span,
@@ -187,14 +231,10 @@ impl Parser {
         }
         let end = self.current().span.end;
         let span = Span::new(self.file, start.start, end);
-        let file = File {
+        File {
             items,
             imports,
             span,
-        };
-        ParseOutput {
-            file,
-            diagnostics: self.diagnostics,
         }
     }
 
@@ -745,6 +785,13 @@ impl Parser {
     }
 
     fn parse_type_inner(&mut self) -> Type {
+        if self.at_site() {
+            return Type {
+                vacant: false,
+                kind: TypeKind::Invalid,
+                span: self.parse_site(Category::Type),
+            };
+        }
         let start = self.current().span;
         match self.current().kind.clone() {
             TokenKind::Amp | TokenKind::AmpAmp => {
@@ -1266,6 +1313,12 @@ impl Parser {
     }
 
     fn parse_pattern_inner(&mut self) -> Pattern {
+        if self.at_site() {
+            return Pattern {
+                kind: PatternKind::Invalid,
+                span: self.parse_site(Category::Pattern),
+            };
+        }
         let start = self.current().span;
         match self.current().kind.clone() {
             TokenKind::At => {
@@ -1545,7 +1598,15 @@ impl Parser {
                 span,
             };
         }
+        // Count all branches, including chains in parentheses, call
+        // arguments and right operands. A sibling contributes its height
+        // only if it becomes the deepest path through the parent.
+        let siblings = std::mem::take(&mut self.expression_depth);
         let expr = self.parse_expr_bp_inner(min_bp);
+        if self.expression_depth > MAX_EXPRESSION_DEPTH {
+            self.abort_limit("expression chain exceeds the syntax tree depth limit");
+        }
+        self.expression_depth = siblings.max(self.expression_depth + 1);
         self.leave_nesting();
         expr
     }
@@ -1555,15 +1616,12 @@ impl Parser {
         let mut lhs = self.parse_postfix(prefix);
         let mut seen_comparison = false;
         let mut seen_range = false;
-        let mut chain = 0usize;
         while let Some(infix) = infix_op(&self.current().kind) {
             let (lbp, rbp) = infix.binding_power();
             if lbp < min_bp {
                 break;
             }
-            chain += 1;
-            if chain > MAX_EXPRESSION_CHAIN {
-                self.abort_limit("expression chain exceeds the syntax tree depth limit");
+            if !self.extend_expression() {
                 return Expr {
                     kind: ExprKind::Invalid,
                     span: lhs.span,
@@ -1612,18 +1670,22 @@ impl Parser {
     }
 
     fn parse_cast(&mut self, expr: Expr) -> Expr {
-        let token = self.bump();
-        let target_span = token.span;
-        let target = match token.kind {
-            TokenKind::Primitive(primitive) if primitive.is_numeric() => Some(primitive),
-            _ => {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticCode::Syntax(SyntaxCode::UnexpectedToken),
-                    "`as` requires exactly one numeric primitive type name",
-                    target_span,
-                ));
-                None
-            }
+        let (target, target_span) = if self.at_site() {
+            (None, self.parse_site(Category::Type))
+        } else {
+            let token = self.bump();
+            let target = match token.kind {
+                TokenKind::Primitive(primitive) if primitive.is_numeric() => Some(primitive),
+                _ => {
+                    self.diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::Syntax(SyntaxCode::UnexpectedToken),
+                        "`as` requires exactly one numeric primitive type name",
+                        token.span,
+                    ));
+                    None
+                }
+            };
+            (target, token.span)
         };
         let span = Span::new(self.file, expr.span.start, target_span.end);
         Expr {
@@ -1778,26 +1840,18 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Expr {
-        let mut chain = 0usize;
         loop {
-            if matches!(
+            let postfix = matches!(
                 self.current().kind,
-                TokenKind::LParen
-                    | TokenKind::Dot
-                    | TokenKind::LBracket
-                    | TokenKind::Question
-                    | TokenKind::ColonColon
-            ) || (matches!(self.current().kind, TokenKind::LBrace)
-                && expr_is_path_like(&expr.kind))
-            {
-                chain += 1;
-                if chain > MAX_EXPRESSION_CHAIN {
-                    self.abort_limit("expression chain exceeds the syntax tree depth limit");
-                    return Expr {
-                        kind: ExprKind::Invalid,
-                        span: expr.span,
-                    };
-                }
+                TokenKind::LParen | TokenKind::Dot | TokenKind::LBracket | TokenKind::Question
+            ) || (self.at(&TokenKind::ColonColon)
+                && self.peek(1).kind == TokenKind::Lt)
+                || (self.at(&TokenKind::LBrace) && expr_is_path_like(&expr.kind));
+            if postfix && !self.extend_expression() {
+                return Expr {
+                    kind: ExprKind::Invalid,
+                    span: expr.span,
+                };
             }
             match self.current().kind {
                 TokenKind::LParen => {
@@ -2025,6 +2079,12 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Expr {
+        if self.at_site() {
+            return Expr {
+                kind: ExprKind::Invalid,
+                span: self.parse_site(Category::Expr),
+            };
+        }
         let start = self.current().span;
         match self.current().kind.clone() {
             TokenKind::Int(literal) => {

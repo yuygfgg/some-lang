@@ -14,8 +14,7 @@ use support::mir_builder::ProgramBuilder;
 
 fn errors(name: &str, text: &str) -> Vec<String> {
     compile_source(name, text)
-        .err()
-        .expect("expected source diagnostics")
+        .expect_err("expected source diagnostics")
         .into_iter()
         .flat_map(|diagnostic| std::iter::once(diagnostic.message).chain(diagnostic.notes))
         .collect()

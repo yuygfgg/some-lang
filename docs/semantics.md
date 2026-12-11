@@ -65,6 +65,27 @@ The following principles apply throughout this draft:
 | Shared lifetime | Track lifetime claims separately from access authority. |
 | Concurrency | Distribute compatible packages among execution frames and synchronize their handoffs. |
 
+### Staged source transformation
+
+Each [transformation](meta.md) has a separate checked execution root.
+The ordinary import closure of each root determines its interface
+implementations. Exposed imports include aliases and re-exports from the
+beginning of the current round. A header cannot implicitly capture target
+declarations or local bindings. Inner sites in a header expand in that
+header's compilation unit. Cyclic compilation dependencies are errors.
+
+The driver processes outermost sites in source order. Each header in a
+stack receives the current primary fragment. Extra items accumulate in
+site and header order at module scope. After committing a complete round,
+the driver discovers any new sites and imports. A failed transformation
+ends expansion. The driver reuses completed module expansions within one
+build. No interpreter allocation, foreign handle or loan crosses roots.
+
+Generated code has the lexical scope of the replacement site or, for
+added items, the containing module. Identifiers follow ordinary lookup
+without hygiene. Program checking includes the same visibility, interface,
+type, dependency and cleanup obligations as for handwritten code.
+
 ## 2. Types, Values, and Capability Terms
 
 ### 2.1 Ordinary Types and Per-Value State

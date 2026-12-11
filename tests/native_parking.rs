@@ -2,7 +2,6 @@ use some_lang::driver::{check_main, compile_source, CheckedProgram};
 use some_lang::native::{build, BuildOptions, LinkInputs};
 use std::collections::BTreeMap;
 use std::process::Command;
-#[allow(dead_code)]
 #[path = "support/native.rs"]
 mod native;
 

@@ -10,7 +10,10 @@ examples/build/row_pipeline
 ```
 
 - [Language Guide](docs/language-guide.md) — language tour, standard library, C FFI, and CLI
+- [Source transformations with `/meta`](docs/meta.md) — derive implementations and generate expressions with ordinary checked functions
 - [Syntax](docs/syntax.md) · [Semantics](docs/semantics.md) · [Implementation Decisions](docs/implementation-decisions.md) · [Conformance Map](docs/conformance-map.md)
+
+Compile trusted sources only. Source transformations may execute code and native dependencies during `check`, `dump`, `run` and `build`. To inspect the [CRC table example](examples/metaprogramming/main.lang), run `target/release/some-lang dump expanded --manifest-path examples/some.toml --entry crc`.
 
 The TCP notes example sends a note over a loopback connection. SQLite stores the note and returns its row ID and text to the client.
 

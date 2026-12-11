@@ -2133,17 +2133,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 let base = self.deref_reference_place(container);
                 self.check_indexed_place(base.place, slice_expr.base.span);
                 let start = match slice_expr.start.as_deref() {
-                    Some(bound) => match self.lower_slice_bound(bound, "slice start") {
-                        Some(local) => Some(local),
-                        None => return None,
-                    },
+                    Some(bound) => Some(self.lower_slice_bound(bound, "slice start")?),
                     None => None,
                 };
                 let end = match slice_expr.end.as_deref() {
-                    Some(bound) => match self.lower_slice_bound(bound, "slice end") {
-                        Some(local) => Some(local),
-                        None => return None,
-                    },
+                    Some(bound) => Some(self.lower_slice_bound(bound, "slice end")?),
                     None => None,
                 };
                 let result_ty =

@@ -1,0 +1,16 @@
+import ./crc as crc;
+
+fn crc32(data: &[u8]) -> u32 {
+    let table: [u32; 256] = @(crc::table) {};
+    let @state: u32 = 0xffffffff;
+    for (i in 0..len(data)) {
+        let index = (state ^ data[i] as u32) & 255;
+        state = (state >> 8) ^ table[index as usize];
+    }
+    ~state
+}
+
+fn main() -> void {
+    if (crc32("123456789") != 0xcbf43926) { abort(); }
+    print("CRC32 OK\n");
+}

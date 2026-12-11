@@ -21,20 +21,27 @@ type LoanRoleRecord = (
     Option<RefMode>,
 );
 
-/// The three required compiler dump modes.
+/// Compiler dump modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DumpMode {
+    Expanded,
     Mir,
     Schema,
     Analysis,
 }
 
 impl DumpMode {
-    pub const ALL: [DumpMode; 3] = [DumpMode::Mir, DumpMode::Schema, DumpMode::Analysis];
+    pub const ALL: [DumpMode; 4] = [
+        DumpMode::Expanded,
+        DumpMode::Mir,
+        DumpMode::Schema,
+        DumpMode::Analysis,
+    ];
 
     /// Parse the CLI spelling of a dump mode.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
+            "expanded" => Some(DumpMode::Expanded),
             "mir" => Some(DumpMode::Mir),
             "schema" => Some(DumpMode::Schema),
             "analysis" => Some(DumpMode::Analysis),
@@ -44,6 +51,7 @@ impl DumpMode {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            DumpMode::Expanded => "expanded",
             DumpMode::Mir => "mir",
             DumpMode::Schema => "schema",
             DumpMode::Analysis => "analysis",
@@ -142,6 +150,9 @@ pub fn dump_program(
     out: &mut dyn fmt::Write,
 ) -> Result<(), DumpError> {
     match mode {
+        DumpMode::Expanded => out
+            .write_str(program.sources.text(program.file).expect("compiled source"))
+            .map_err(DumpError::Writer),
         DumpMode::Mir => dump_mir(program, out).map_err(DumpError::Writer),
         DumpMode::Schema => dump_schema(program, out),
         DumpMode::Analysis => Err(DumpError::AnalysisRequiresReport),

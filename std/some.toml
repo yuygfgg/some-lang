@@ -9,6 +9,7 @@ kind = "stdlib"
 "/fmt" = "fmt/fmt.lang"
 "/io" = "io/io.lang"
 "/iter" = "iter/iter.lang"
+"/meta" = "meta/meta.lang"
 "/wait" = "wait/wait.lang"
 
 [dependencies.net]

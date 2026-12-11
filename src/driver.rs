@@ -46,8 +46,11 @@ use crate::types::prelude::IntrinsicKind;
 use crate::types::{IntType, TypeKind};
 
 mod cli;
+mod expansion;
 mod modules;
+mod services;
 use crate::package::{PackageInputs, Packages, Selection};
+use expansion::Session;
 
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_SOURCE_REJECTED: i32 = 1;
@@ -65,10 +68,10 @@ pub const EXIT_INTERNAL_DEFECT: i32 = 4;
 pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
-    "usage: some-lang check [file]\n",
+    "usage: some-lang check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang run [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
-    "       some-lang dump mir|schema|analysis [file]\n",
+    "       some-lang dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang --help\n",
     "       omit the source file to select a project entry from some.toml\n",
     "       project options: [--manifest-path FILE] [--entry NAME] [--package-root DIR]\n",
@@ -110,13 +113,17 @@ impl CompiledProgram {
     }
     /// The `main` declaration in the entry module, if present.
     pub fn entry_main(&self) -> Option<&crate::types::definitions::ValueDef> {
+        self.entry_value("main")
+    }
+
+    fn entry_value(&self, entry: &str) -> Option<&crate::types::definitions::ValueDef> {
         self.definitions.values().find(|value| {
             value.span.file == self.file
                 && self
                     .definitions
                     .symbol_name(value.name)
                     .and_then(|name| name.rsplit("::").next())
-                    == Some("main")
+                    == Some(entry)
         })
     }
 }
@@ -126,6 +133,7 @@ impl CompiledProgram {
 pub(crate) enum CompileStage {
     Source,
     Parse,
+    Expand,
     Collect,
     Check,
     Lower,
@@ -262,7 +270,12 @@ pub fn compile_file(
     std_root: Option<&Path>,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
     let packages = source_packages(entry, std_root).map_err(CompileFailure::into_diagnostics)?;
-    compile_path(sources, entry, std_root, packages).map_err(CompileFailure::into_diagnostics)
+    compile_path(
+        sources,
+        entry,
+        &mut Session::new(std_root, packages, &Default::default()),
+    )
+    .map_err(CompileFailure::into_diagnostics)
 }
 
 fn source_packages(entry: &Path, std_root: Option<&Path>) -> Result<Packages, CompileFailure> {
@@ -308,21 +321,38 @@ pub(crate) fn compile_source_detailed(
 
     let path = Path::new(name);
     let packages = source_packages(path, None)?;
-    compile_loaded(&mut sources, file, path, None, packages)
+    compile_loaded(
+        &mut sources,
+        file,
+        path,
+        &mut Session::new(None, packages, &Default::default()),
+    )
+    .map_err(|mut failure| {
+        // The string entry point drops its source map on failure. Resolve
+        // generated positions while their snapshots are still available.
+        for diagnostic in &mut failure.diagnostics {
+            if let std::borrow::Cow::Owned(resolved) = diagnostic.resolve_origins(&sources) {
+                *diagnostic = resolved;
+            }
+        }
+        failure
+    })
 }
 
 fn compile_loaded(
     sources: &mut SourceMap,
     file: FileId,
     path: &std::path::Path,
-    std_root: Option<&std::path::Path>,
-    mut packages: Packages,
+    session: &mut Session<'_>,
 ) -> Result<CompiledProgram, CompileFailure> {
+    // Package activation is local to each compilation root.
+    let mut packages = session.root_packages(file);
     let mut types = TypeInterner::new();
     use crate::types::prelude::Prelude;
     let prelude = Prelude::new(&mut types);
     let (parsed, uses_interfaces, owners) =
-        modules::load(sources, file, path, std_root, &prelude, &mut packages)?;
+        modules::load(sources, file, path, session, &prelude, &mut packages)?;
+    let file = parsed.span.file;
     let (parsed, interface_arguments) = if uses_interfaces {
         crate::frontend::interfaces::elaborate(parsed, owners)
             .map_err(|errors| CompileFailure::new(CompileStage::Check, errors))?
@@ -435,7 +465,25 @@ pub fn analyze_main(
     program: &CompiledProgram,
     limits: &AnalysisLimits,
 ) -> Result<AnalysisReport, Vec<Diagnostic>> {
-    let Some(value) = program.entry_main() else {
+    analyze_root(program, limits, Root::Target)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Root {
+    Target,
+    Expansion,
+}
+
+fn analyze_root(
+    program: &CompiledProgram,
+    limits: &AnalysisLimits,
+    execution: Root,
+) -> Result<AnalysisReport, Vec<Diagnostic>> {
+    let entry = match execution {
+        Root::Target => "main",
+        Root::Expansion => "<__invoke>",
+    };
+    let Some(value) = program.entry_value(entry) else {
         return Err(vec![Diagnostic::new(
             DiagnosticCode::Type(TypeCode::MissingMain),
             "no `main` value is declared",
@@ -647,6 +695,19 @@ pub fn analyze_main(
             .collect());
     }
 
+    if execution == Root::Target {
+        if let Some((body, point)) = analysis.host_call(&prepared) {
+            let span = bodies
+                .get(&body)
+                .and_then(|b| b.source_span(point))
+                .unwrap_or(value.span);
+            return Err(vec![Diagnostic::new(
+                DiagnosticCode::Type(TypeCode::Mismatch),
+                "compiler host services are only available during source expansion",
+                span,
+            )]);
+        }
+    }
     Ok(AnalysisReport {
         root,
         analysis,
@@ -890,8 +951,16 @@ fn resource_limit_code(kind: LimitKind) -> ResourceLimitCode {
 
 /// Freeze a successful `main` analysis into a checked result.
 pub fn check_main(
+    program: CompiledProgram,
+    limits: &AnalysisLimits,
+) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    check_root(program, limits, Root::Target)
+}
+
+fn check_root(
     mut program: CompiledProgram,
     limits: &AnalysisLimits,
+    execution: Root,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
     if crate::mir::call_results::has_projected_calls(&program.bodies) {
         let issues = crate::mir::VerifyContext::new(&program.signatures)
@@ -914,7 +983,7 @@ pub fn check_main(
             &program.constants,
         )?;
     }
-    let report = analyze_main(&program, limits)?;
+    let report = analyze_root(&program, limits, execution)?;
     Ok(CheckedProgram { program, report })
 }
 
@@ -964,7 +1033,7 @@ pub fn execute_checked_with_inputs(
     limits: ExecutionLimits,
     inputs: &crate::native::LinkInputs,
 ) -> ExecutionOutcome {
-    execute_checked_with_location(checked, limits, inputs, true, None).0
+    execute_checked_with_location(checked, limits, inputs, true, None, None).0
 }
 
 /// Observe checked execution before each instruction and once with the final outcome.
@@ -980,6 +1049,7 @@ pub fn execute_checked_with_observer(
         &Default::default(),
         true,
         Some(&mut observer),
+        None,
     )
     .0
 }
@@ -992,6 +1062,7 @@ fn execute_checked_with_location(
     inputs: &crate::native::LinkInputs,
     capture_output: bool,
     mut observer: Option<&mut ExecutionObserver<'_>>,
+    services: Option<(&mut dyn crate::runtime::HostServices, std::time::Instant)>,
 ) -> (ExecutionOutcome, Span) {
     let Some(root_body) = checked
         .report
@@ -1018,13 +1089,18 @@ fn execute_checked_with_location(
     } else {
         Machine::without_trace(&runtime, limits)
     };
+    let deadline = services.as_ref().map(|(_, d)| *d);
+    if let Some((services, deadline)) = services {
+        machine.attach_services(services);
+        machine.set_deadline(deadline);
+    }
     let host_error = |message: String| ExecutionOutcome::RuntimeError {
         error: RuntimeError::new(RuntimeErrorKind::ForeignHost, message),
         trace: TraceId::from_u64(0),
         output: Vec::new(),
     };
     #[cfg(unix)]
-    match crate::runtime::host::Host::open(checked, inputs, capture_output) {
+    match crate::runtime::host::Host::open_until(checked, inputs, capture_output, deadline) {
         Ok(Some(host)) => machine.attach_host(host),
         Ok(None) => {}
         Err(message) => return (host_error(message), Span::synthetic()),
@@ -1378,12 +1454,19 @@ impl<'a> SomeLangDriver<'a> {
                 Err(message) => return CliOutcome::usage_error(message),
             };
         }
-        let compiled = compile_path(
-            sources,
-            &input.source,
+        let mut session = Session::new(
             invocation.selection.std_root.as_deref(),
             input.packages,
+            &invocation.link,
         );
+        if matches!(invocation.command, Command::Dump(DumpMode::Expanded)) {
+            // The dump is useful even when the generated code fails name or type checking.
+            return match session.dump(sources, &input.source) {
+                Ok(text) => CliOutcome::success(text),
+                Err(failure) => rejected(failure.into_diagnostics()),
+            };
+        }
+        let compiled = compile_path(sources, &input.source, &mut session);
         if let Command::Dump(mode) = invocation.command {
             return run_dump_command(mode, &input.source, compiled);
         }
@@ -1401,6 +1484,7 @@ impl<'a> SomeLangDriver<'a> {
                 ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
                 &invocation.link,
                 capture_output,
+                None,
                 None,
             )),
             Command::Build => {
@@ -1551,7 +1635,7 @@ fn run_dump_command(
             let notice = match mode {
                 DumpMode::Analysis => Some(crate::dump::analysis_failure_notice_for(&failure)),
                 DumpMode::Schema => Some("schema dump incomplete\n"),
-                DumpMode::Mir => None,
+                DumpMode::Mir | DumpMode::Expanded => None,
             };
             let mut outcome = rejected(failure.diagnostics);
             if let Some(notice) = notice {
@@ -1564,7 +1648,7 @@ fn run_dump_command(
     let file = compiled.file;
     let mut rendered = String::new();
     match mode {
-        DumpMode::Mir => {
+        DumpMode::Mir | DumpMode::Expanded => {
             if dump_program(&compiled, mode, &mut rendered).is_err() {
                 return CliOutcome::command_error(Diagnostic::new(
                     DiagnosticCode::Internal(InternalCode::InvariantViolation),
@@ -1700,12 +1784,11 @@ pub fn classify_diagnostics(diagnostics: &[Diagnostic]) -> i32 {
 fn compile_path(
     sources: &mut SourceMap,
     path: &Path,
-    std_root: Option<&Path>,
-    packages: Packages,
+    session: &mut Session<'_>,
 ) -> Result<CompiledProgram, CompileFailure> {
     let file = load_file(sources, path)
         .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?;
-    compile_loaded(sources, file, path, std_root, packages)
+    compile_loaded(sources, file, path, session)
 }
 
 fn source_error_code(error: &crate::source::SourceError) -> DiagnosticCode {

@@ -1,0 +1,43 @@
+import ./json as json;
+import ./derive as derive;
+
+@(derive::encode)
+@(derive::decode)
+enum State { Ready, Failed(i64) }
+
+@(derive::rename)
+@(derive::encode)
+@(derive::decode)
+export struct User<T: Copy> {
+    private id: T;
+    state: State;
+}
+
+fn round_trip(text: &[u8]) -> void {
+    match (json::parse::<WireUser<i64>>(text)) {
+        Result::Ok(user) => {
+            let @bytes = array::<u8>();
+            json::encode(&user, &mut bytes);
+            print(&bytes[..]);
+            print("\n");
+        },
+        Result::Err(_) => abort(),
+    }
+}
+
+fn reject(text: &[u8]) -> void {
+    match (json::parse::<WireUser<i64>>(text)) {
+        Result::Ok(_) => abort(),
+        Result::Err(_) => {},
+    }
+}
+
+fn main() -> void {
+    round_trip(r#"{"id":42,"state":{"Failed":-17}}"#);
+    round_trip(r#"{"id":0,"state":{"Ready":null}}"#);
+    round_trip(r#"{"id":9223372036854775807,"state":{"Failed":-9223372036854775808}}"#);
+    reject(r#"{"id":0,"state":{"Other":null}}"#);
+    reject(r#"{"id":0,"state":{"Ready":null}}extra"#);
+    reject(r#"{"id":007,"state":{"Ready":null}}"#);
+    reject(r#"{"id":9223372036854775808,"state":{"Ready":null}}"#);
+}

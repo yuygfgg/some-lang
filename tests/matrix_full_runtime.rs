@@ -355,7 +355,7 @@ fn full_row_pipeline_executes_with_standard_output_and_a_concrete_trace() {
     // `main` destroys the Report before returning. Execute `run_pipeline` as a
     // second root to observe the complete returned Report, then read the matrix
     // and audit from that concrete value.
-    let report_run = execute_root(&compiled, body_of(&compiled, "run_pipeline"));
+    let report_run = execute_root(compiled, body_of(compiled, "run_pipeline"));
     let report_value = match &report_run {
         ExecutionOutcome::Returned { value, .. } => value,
         other => panic!("run_pipeline did not return normally: {other:?}"),
@@ -377,32 +377,32 @@ fn full_row_pipeline_executes_with_standard_output_and_a_concrete_trace() {
         .type_def_id("Audit")
         .expect("Audit type definition");
     let audit = find_record(report_value, audit_def).expect("returned Audit record is observable");
-    let routed = integer(record_field(audit, field_id(&compiled, "Audit", "routed")));
+    let routed = integer(record_field(audit, field_id(compiled, "Audit", "routed")));
     let zipped_pairs = integer(record_field(
         audit,
-        field_id(&compiled, "Audit", "zipped_pairs"),
+        field_id(compiled, "Audit", "zipped_pairs"),
     ));
     let fallbacks = integer(record_field(
         audit,
-        field_id(&compiled, "Audit", "layout_fallbacks"),
+        field_id(compiled, "Audit", "layout_fallbacks"),
     ));
-    let a_stats = record_field(audit, field_id(&compiled, "Audit", "a"));
-    let b_stats = record_field(audit, field_id(&compiled, "Audit", "b"));
+    let a_stats = record_field(audit, field_id(compiled, "Audit", "a"));
+    let b_stats = record_field(audit, field_id(compiled, "Audit", "b"));
     let a_writes = integer(record_field(
         a_stats,
-        field_id(&compiled, "GroupStats", "writes"),
+        field_id(compiled, "GroupStats", "writes"),
     ));
     let b_writes = integer(record_field(
         b_stats,
-        field_id(&compiled, "GroupStats", "writes"),
+        field_id(compiled, "GroupStats", "writes"),
     ));
     let a_total = integer(record_field(
         a_stats,
-        field_id(&compiled, "GroupStats", "total"),
+        field_id(compiled, "GroupStats", "total"),
     ));
     let b_total = integer(record_field(
         b_stats,
-        field_id(&compiled, "GroupStats", "total"),
+        field_id(compiled, "GroupStats", "total"),
     ));
     assert_eq!(routed, 5);
     assert_eq!(zipped_pairs, 8);
@@ -434,7 +434,7 @@ fn full_row_pipeline_executes_with_standard_output_and_a_concrete_trace() {
 
     // Zip yields eight pairs, and its children yield 17 cells (16 paired plus
     // the unmatched ninth left projection).
-    let zip_body = body_of(&compiled, "zip");
+    let zip_body = body_of(compiled, "zip");
     let zip_suspensions = run
         .trace
         .events()

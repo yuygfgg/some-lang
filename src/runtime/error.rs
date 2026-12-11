@@ -115,6 +115,8 @@ impl std::error::Error for ResourceError {}
 pub enum RuntimeErrorKind {
     /// Building, starting, or communicating with a foreign execution host failed.
     ForeignHost,
+    /// An execution-local compiler service rejected the request.
+    HostService,
     /// The requested body is not in the runtime program.
     UnknownBody,
     /// A local identity is outside the owning activation's local table.
@@ -142,6 +144,7 @@ impl RuntimeErrorKind {
     pub const fn message(self) -> &'static str {
         match self {
             RuntimeErrorKind::ForeignHost => "foreign host error",
+            RuntimeErrorKind::HostService => "host service request failed",
             RuntimeErrorKind::UnknownBody => "unknown body",
             RuntimeErrorKind::UnknownLocal => "unknown local",
             RuntimeErrorKind::UnknownPlace => "unknown place",
@@ -312,6 +315,8 @@ impl UnsupportedFeature {
 /// One execution limit category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExecutionLimit {
+    /// The execution's wall-clock deadline was reached.
+    Deadline,
     /// The instruction budget was exhausted.
     Instructions,
     /// The activation budget was exhausted.
@@ -328,6 +333,7 @@ impl ExecutionLimit {
     /// A stable short description.
     pub const fn message(self) -> &'static str {
         match self {
+            ExecutionLimit::Deadline => "execution deadline reached",
             ExecutionLimit::Instructions => "instruction limit reached",
             ExecutionLimit::Activations => "activation limit reached",
             ExecutionLimit::Cells => "cell limit reached",

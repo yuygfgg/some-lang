@@ -203,9 +203,11 @@ impl Machine<'_> {
 
     /// State and activation stack of each active, waiting or completed task.
     pub fn tasks(&self) -> impl Iterator<Item = (ActivationId, TaskState, &[Activation])> {
-        self.tasks.entries.iter().map(|(&id, task)| {
-            let stack = if Some(id) == self.tasks.current {
-                &self.activations
+        let current = self.tasks.current;
+        let active = &self.activations;
+        self.tasks.entries.iter().map(move |(&id, task)| {
+            let stack = if Some(id) == current {
+                active
             } else {
                 &task.stack
             };

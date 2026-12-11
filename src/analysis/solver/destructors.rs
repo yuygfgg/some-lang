@@ -117,12 +117,12 @@ impl ProgramSolver<'_> {
                     arguments,
                 }) = self.types.get(ty)
                 {
-                    if let Some(&(hook, loan)) = self.prepared.destructors.get(definition) {
+                    if let Some(&destructor) = self.prepared.destructors.get(definition) {
                         let arguments = arguments.clone();
                         let mut next = AbstractState::new();
                         for (partition, base) in current.iter() {
                             let effects = self.destructor_effects(
-                                hook, &arguments, loan, slot, shape, base, site,
+                                destructor, &arguments, slot, shape, base, site,
                             )?;
                             next.insert_join(partition.clone(), effects);
                         }
@@ -146,9 +146,8 @@ impl ProgramSolver<'_> {
 
     fn destructor_effects(
         &mut self,
-        hook: BodyId,
+        (hook, loan): (BodyId, LoanRoleId),
         arguments: &[TypeId],
-        loan: LoanRoleId,
         slot: SlotId,
         shape: &ContextShape,
         caller_state: &BaseState,

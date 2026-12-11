@@ -1,0 +1,59 @@
+// A codec for the canonical compact JSON emitted by the derives in this example.
+// Object fields are in declaration order and enum values are tagged objects.
+import /fmt/digits as digits;
+
+export interface<T> fn encode(v: &T, out: &mut Array<u8>) -> void;
+export interface<T> fn decode(c: &mut Cursor) -> Result<T, ParseError>;
+
+export fn write(out: &mut Array<u8>, data: &[u8]) -> void {
+    for (i in 0..len(data)) { push(out, data[i]); }
+}
+
+impl encode(v: &i64, out: &mut Array<u8>) {
+    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::signed(*v, &mut buf[..]);
+    write(out, &buf[start..]);
+}
+
+export struct Cursor { private data: &[u8]; private pos: usize; }
+
+export fn take(c: &mut Cursor, text: &[u8]) -> bool {
+    if (len(text) > len((*c).data) - (*c).pos) { return false; }
+    for (i in 0..len(text)) {
+        if ((*c).data[(*c).pos + i] != text[i]) { return false; }
+    }
+    (*c).pos += len(text);
+    true
+}
+
+export fn expect(c: &mut Cursor, text: &[u8]) -> Result<void, ParseError> {
+    if (take(c, text)) { return Result::Ok(()); }
+    Result::Err(ParseError::Invalid)
+}
+
+impl decode(c: &mut Cursor) -> Result<i64, ParseError> {
+    let start = (*c).pos;
+    take(c, "-");
+    if (!take(c, "0")) {
+        while ((*c).pos < len((*c).data)) {
+            let b = (*c).data[(*c).pos];
+            if (b < 48 || b > 57) { break; }
+            (*c).pos += 1;
+        }
+    }
+    parse_i64(&(*c).data[start..(*c).pos])
+}
+
+export fn read<T: decode>(c: &mut Cursor) -> Result<T, ParseError> { decode(c) }
+
+export fn field<T: decode>(c: &mut Cursor, key: &[u8]) -> Result<T, ParseError> {
+    expect(c, key)?;
+    read::<T>(c)
+}
+
+export fn parse<T: decode>(data: &[u8]) -> Result<T, ParseError> {
+    let @c = Cursor { data: data, pos: 0 };
+    let value = read::<T>(&mut c)?;
+    if (c.pos != len(data)) { return Result::Err(ParseError::Invalid); }
+    Result::Ok(move value)
+}

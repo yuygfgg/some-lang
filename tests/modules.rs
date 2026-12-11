@@ -414,7 +414,7 @@ fn import_errors_escape_controls_in_paths() {
         fs::write(&entry, format!("import {import};")).unwrap();
         let mut sources = SourceMap::new();
         let args = ["check".into(), entry.to_string_lossy().into_owned()];
-        let outcome = SomeLangDriver::new(&mut sources, args.into_iter()).run();
+        let outcome = SomeLangDriver::new(&mut sources, args).run();
         assert_eq!(outcome.code, EXIT_SOURCE_REJECTED);
         let message = &outcome.diagnostics[0].message;
         assert!(message.contains("line\\nbreak\\u{1b}"), "{message:?}");

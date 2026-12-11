@@ -114,7 +114,7 @@ fn frame_identity_and_source_declarations_are_checked() {
         ("interface Iterator = next<i64>; fn main()->void {}", "reserved"),
         ("gen one()->i64 { yield 1; } impl next<i64>(it:&mut Frame<one>) { Option::None } fn main()->void {}", "prelude"),
     ] {
-        let ds = compile_source("rejected.lang", src).err().expect(src);
+        let ds = compile_source("rejected.lang", src).expect_err(src);
         assert!(ds.iter().any(|d| d.message.contains(message)), "{ds:?}");
     }
 }
@@ -150,8 +150,7 @@ fn lending_adapter_keeps_the_outer_frame_borrowed() {
     "#;
     let compiled = compile_source("borrow.lang", src).unwrap();
     let diagnostics = check_main(compiled, &Default::default())
-        .err()
-        .expect("a live yielded reference must block re-entry");
+        .expect_err("a live yielded reference must block re-entry");
     assert!(
         diagnostics
             .iter()

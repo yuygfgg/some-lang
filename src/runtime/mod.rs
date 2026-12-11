@@ -28,7 +28,7 @@ pub use error::{
 pub use loans::{
     ConcreteFootprint, Controller, LoanInstance, LoanStore, PermissionStore, RestorationObligation,
 };
-pub use machine::{Activation, Machine, ReturnContinuation};
+pub use machine::{Activation, HostServices, Machine, ReturnContinuation};
 pub use matrix::{
     recombine_membership, validate_stride, LayoutError, LayoutErrorCategory, MatrixDependency,
     MatrixValue, RecombinationError, RowLayoutValue, RowViewValue,

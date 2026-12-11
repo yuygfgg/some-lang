@@ -175,8 +175,7 @@ fn abort_notice_span_is_remapped_to_the_callers_source_map() {
         .add_file("filler.lang", "// filler\n")
         .expect("filler file");
 
-    let outcome =
-        SomeLangDriver::new(&mut sources, ["run".to_owned(), path.clone()].into_iter()).run();
+    let outcome = SomeLangDriver::new(&mut sources, ["run".to_owned(), path.clone()]).run();
 
     assert_eq!(outcome.code, EXIT_SOURCE_ABORT);
     let notice = outcome.notice.as_ref().expect("abort notice");

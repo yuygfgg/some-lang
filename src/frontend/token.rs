@@ -203,6 +203,8 @@ pub enum TokenKind {
     Int(IntLiteral),
     Float(FloatLiteral),
     Str(StringLiteral),
+    /// Opaque transformation input. The inner span excludes its delimiters.
+    Fragment(Span),
     Keyword(Keyword),
     Primitive(PrimitiveType),
 
@@ -265,6 +267,7 @@ impl TokenKind {
             TokenKind::Int(literal) => format!("integer literal `{}`", literal.spelling),
             TokenKind::Float(literal) => format!("float literal `{}`", literal.spelling),
             TokenKind::Str(_) => "string literal".to_owned(),
+            TokenKind::Fragment(_) => "transformation input".to_owned(),
             TokenKind::Keyword(keyword) => format!("keyword `{}`", keyword.as_str()),
             TokenKind::Primitive(primitive) => format!("type name `{}`", primitive.as_str()),
             TokenKind::LParen => "`(`".to_owned(),

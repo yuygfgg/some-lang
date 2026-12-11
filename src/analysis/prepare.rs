@@ -3788,9 +3788,7 @@ pub fn prepare_body_shape_with_constants(
                         // A prepared element has its own target slot. Its lender
                         // allocation is the containing sequence across calls.
                         let storage_slot = match steps.as_deref() {
-                            Some([prefix @ .., FieldStep::Element(_)]) if prefix.is_empty() => {
-                                Some(base_slot)
-                            }
+                            Some([FieldStep::Element(_)]) => Some(base_slot),
                             Some([prefix @ .., FieldStep::Element(_)]) => {
                                 field_slot_index.get(&(base_slot, prefix.to_vec())).copied()
                             }

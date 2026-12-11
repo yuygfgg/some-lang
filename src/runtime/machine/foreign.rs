@@ -58,6 +58,9 @@ impl Machine<'_> {
     }
     fn host_error(&mut self, error: std::io::Error) -> InterpreterError {
         use std::os::unix::process::ExitStatusExt;
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            return InterpreterError::Limit(ExecutionLimit::Deadline);
+        }
         if matches!(
             error.kind(),
             std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
@@ -72,6 +75,12 @@ impl Machine<'_> {
                 }
                 return RuntimeError::new(RuntimeErrorKind::ForeignHost, message).into();
             }
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return InterpreterError::Limit(ExecutionLimit::Deadline);
         }
         RuntimeError::new(RuntimeErrorKind::ForeignHost, error.to_string()).into()
     }
@@ -124,22 +133,7 @@ impl Machine<'_> {
         let RuntimeValue::Reference(reference) = self.storage.value(cell)? else {
             return Err(invalid("C byte slice requires a reference"));
         };
-        self.validate_reference(reference)?;
-        if reference.mode != mode {
-            return Err(invalid("C byte slice has the wrong borrow mode"));
-        }
-        let authority = reference.loans.iter().copied().collect();
-        if let Some(elements) = &reference.elements {
-            for &cell in elements {
-                self.check_access(cell, mode == RefMode::Exclusive, &authority)?;
-            }
-        } else {
-            self.check_access(
-                reference.target.cell,
-                mode == RefMode::Exclusive,
-                &authority,
-            )?;
-        }
+        self.validate_byte_access(reference, mode)?;
         Ok(reference)
     }
 

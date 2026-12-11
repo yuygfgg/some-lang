@@ -56,7 +56,7 @@ The CLI executable is `target/release/some-lang`. Its main commands are:
 some-lang check [file]
 some-lang run [file]
 some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
-some-lang dump mir|schema|analysis [file]
+some-lang dump expanded|mir|schema|analysis [file]
 ```
 
 Omit the file to select an entry from a project manifest. Use `--std-root DIR` to select a standard library root. See [Section 17](#17-cli-environment-variables-and-diagnostics) for the complete CLI reference.
@@ -148,6 +148,30 @@ Import paths omit `.lang`. The prefix selects the module source.
 - **Re-exports**: `export import math;` forwards all exports of `math`; `export import math as m;` forwards the namespace `m`.
 - **Ambiguity and shadowing**: Two distinct visible declarations with the same bare name are ambiguous at the point of use (disambiguate with an alias). Multiple paths to the same declaration are valid. Local bindings can shadow imported names. A qualifier like `E::F` must name a single type or module alias.
 - **Whole-program checking**: Import cycles are rejected. The compiler type-checks every declaration in the import graph and checks ownership and loans starting from the entry file's `main`. Every module shares the same built-in prelude.
+
+### Source transformations
+
+A transformation runs an ordinary function in the checked MIR interpreter.
+The following example expands the right operand to `1 + 2` and prints `6`.
+
+```text
+import /meta as m;
+
+fn main() -> void {
+    let x = 2 * @(|input| m::replace(m::text("1 + 2"))) {};
+    print_i64(x);
+}
+```
+
+For reusable functions, import the generator module and write
+`@(generator::derive)` before a declaration. The header can use exposed
+imports. Target locals, generic parameters and declarations in the module
+being expanded become available when the compiler checks the generated code.
+See [the transformation guide](meta.md) for the protocol and examples.
+
+**Use trusted input.** All compiler commands that load source can execute
+transformations, including their C bindings. An expansion failure can leave
+external effects such as file writes in place.
 
 ---
 
@@ -1448,7 +1472,7 @@ Every module has access to the built-in types and operations. The compiler embed
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Projects and standalone source files can import `/fmt`, `/io`, `/iter`, `/net`, and `/wait` from the bundled standard library.
+Projects and standalone source files can import `/fmt`, `/io`, `/iter`, [`/meta`](meta.md), `/net`, and `/wait` from the bundled standard library.
 
 ### Formatting (`/fmt`)
 
@@ -1653,10 +1677,10 @@ The generated adapter passes the C function pointer and a `void *` context point
 ### Commands
 
 ```sh
-some-lang [--std-root DIR] check [file]
+some-lang [--std-root DIR] check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] run [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
-some-lang [--std-root DIR] dump mir|schema|analysis [file]
+some-lang [--std-root DIR] dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang --help
 ```
 
@@ -1711,7 +1735,7 @@ some_add_c_shim(sqlite_binding shim.c)
 target_link_libraries(sqlite_binding PRIVATE SQLite::SQLite3)
 ```
 
-The helper compiles the shim with the generated C prototypes and exposes `some_event.h`. LLVM emits the program objects and task-stack objects. CMake links these objects with the package targets and their transitive dependencies. On macOS the driver passes the target architecture and honors `SDKROOT` and `MACOSX_DEPLOYMENT_TARGET`. Package build products live in `.some-build/` beside the output executable. Keep this directory with executables that load shared libraries from the package build tree. Static packages only need the final executable. The `check`, `run`, `dump`, and `build --emit-llvm` commands do not configure or execute package CMake projects.
+The helper compiles the shim with the generated C prototypes and exposes `some_event.h`. LLVM emits the program objects and task-stack objects. CMake links these objects with the package targets and their transitive dependencies. On macOS the driver passes the target architecture and honors `SDKROOT` and `MACOSX_DEPLOYMENT_TARGET`. Package build products live in `.some-build/` beside the output executable. Keep this directory with executables that load shared libraries from the package build tree. Static packages only need the final executable. When a checked interpreter entry reaches C bindings, the compiler builds a C host for the local platform. This can configure and build package CMake projects during source expansion under any command, as well as during `run`. All four commands accept `--c-shim`, `-I`, `-L` and `-l` for this purpose. A native target build selects package targets separately for its output architecture.
 
 ### Environment Variables
 
@@ -1802,12 +1826,13 @@ error[R004]: instruction limit reached
 ### Inspection Dumps
 
 ```sh
+some-lang dump expanded [file]  # Entry module source after expansion
 some-lang dump mir [file]       # Lowered MIR program
 some-lang dump schema [file]    # Prepared body shapes (does not require passing analysis)
 some-lang dump analysis [file]  # Full ownership analysis of main
 ```
 
-Each dump starts with a stable header identifying the mode, source, and format. If `dump analysis` fails, stdout prints only `analysis rejected` or `analysis incomplete` while diagnostics go to stderr.
+`dump expanded` writes plain source before target name and type checking. The other dumps start with a stable header identifying the mode, source, and format. If `dump analysis` fails, stdout prints only `analysis rejected` or `analysis incomplete` while diagnostics go to stderr.
 
 ---
 
@@ -1817,6 +1842,6 @@ Features not yet implemented in some-lang:
 
 - **Native target support**: Native LLVM compilation targets x86-64 GNU/Linux and macOS on arm64 or x86-64. Use `--no-default-features` on other platforms for the frontend, analyzer, and MIR interpreter.
 - **Standard library collections & strings**: Available collections are `Array<T>`, `[T; N]`, `Matrix<T>`, and `RowView<T>` (plus `/iter` adapters `map`, `take`, `fold`). There are no standard hash maps, sets, or `String` manipulation APIs yet — use `&[u8]` byte slices for text.
-- **Language ergonomics**: No automatic interface derivation, operator overloading, macros, default arguments, variadic functions, or struct-like enum variants (enum payloads use tuple-style syntax).
+- **Language ergonomics**: No automatic interface derivation, operator overloading, token splicing, default arguments, variadic functions, or struct-like enum variants (enum payloads use tuple-style syntax).
 - **Control flow & low-level features**: No `async`/`await` syntax (concurrency uses `spawn`/`join` and `/wait`), no source-level raw pointers outside `extern "C"` opaque handles, and no exceptions or stack unwinding.
 - **Debug info**: `-g` emits files, function names, and line tables, but not local-variable or suspended-generator-frame debugger descriptions.

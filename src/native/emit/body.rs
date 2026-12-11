@@ -293,12 +293,12 @@ impl<'m, 'a> Function<'m, 'a> {
                 Operand::Local(id) => match self.locals[id.index()] {
                     Slot::Cell(cell) => ty.take_cell(&mut self.module.ir, cell),
                     Slot::Bits(slot) => {
-                        ty.from_bits(&self.module.ir, self.module.ir.load_bits(slot))
+                        ty.decode_bits(&self.module.ir, self.module.ir.load_bits(slot))
                     }
                 },
                 constant => {
                     let bits = self.bits(constant)?;
-                    ty.from_bits(&self.module.ir, bits)
+                    ty.decode_bits(&self.module.ir, bits)
                 }
             };
             values.push(value);
@@ -416,6 +416,13 @@ impl<'m, 'a> Function<'m, 'a> {
                             .intrinsic(*id)
                             .ok_or("unregistered intrinsic")?;
                         match intrinsic.name {
+                            // A non-invoked function can still need a code
+                            // pointer. The driver rejects reachable calls.
+                            "__meta_exchange" => {
+                                self.module
+                                    .abort("compiler services unavailable", term.source.primary);
+                                return Ok(());
+                            }
                             "abort" => {
                                 self.module.abort("explicit abort", term.source.primary);
                                 return Ok(());

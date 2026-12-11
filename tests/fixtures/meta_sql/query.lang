@@ -1,0 +1,56 @@
+// A query with one integer parameter and two integer columns. The binding
+// names in the generated expression belong to the calling module.
+import /meta as m;
+import sqlite as db;
+
+export fn schema(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    db::exec(conn, "CREATE TABLE users(id INTEGER PRIMARY KEY, score INTEGER NOT NULL)")
+}
+
+fn columns(query: &[u8]) -> Result<(Array<u8>, Array<u8>), db::SqliteError> {
+    let conn = db::open_memory()?;
+    schema(&conn)?;
+    let stmt = db::prepare(&conn, query)?;
+    if (db::bind_parameter_count(&stmt)? != 1 || db::result_column_count(&stmt)? != 2) {
+        return Result::Err(db::SqliteError { code: 1 });
+    }
+    Result::Ok((db::column_name(&stmt, 0)?, db::column_name(&stmt, 1)?))
+}
+
+fn simple_name(name: &[u8]) -> bool {
+    for (i in 0..len(name)) {
+        if (name[i] < 97 || name[i] > 122) { return false; }
+    }
+    len(name) > 0
+}
+
+export fn query(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    let sql = m::bytes(input);
+    for (i in 0..len(sql)) {
+        if (sql[i] == 35) { return Result::Err(m::error_at(input, "unexpected hash in SQL")); }
+    }
+    let (a, b) = match (columns(sql)) {
+        Result::Err(_) => { return Result::Err(m::error_at(input, "expected one parameter and two columns")); },
+        Result::Ok(names) => move names,
+    };
+    if (!simple_name(&a[..]) || !simple_name(&b[..])) {
+        return Result::Err(m::error_at(input, "expected lowercase column names"));
+    }
+    Result::Ok(generate(sql, m::fresh("Row"), &a[..], &b[..]))
+}
+
+fn generate(sql: &[u8], name: m::Fragment, a: &[u8], b: &[u8]) -> m::Expansion {
+    let row = m::into_bytes(move name);
+    let helper = m::concat([
+        m::text("struct "), m::text(&row[..]), m::text(" { "),
+        m::text(a), m::text(": i64; "), m::text(b), m::text(": i64; }")
+    ]);
+    let expr = m::concat([
+        m::text("{ let stmt = db::prepare(&conn, r#\""), m::text(sql),
+        m::text("\"#)?; db::bind_i64(&stmt, 0, wanted)?;"),
+        m::text("match (db::step(&stmt)?) { db::Step::Done => abort(), db::Step::Row => {}, } "),
+        m::text(&row[..]), m::text(" { "), m::text(a), m::text(": db::column_i64(&stmt, 0)?, "),
+        m::text(b), m::text(": db::column_i64(&stmt, 1)? } }")
+    ]);
+    m::Expansion { primary: Option::Some(move expr), items: [move helper] }
+}

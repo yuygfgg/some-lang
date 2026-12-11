@@ -6,7 +6,7 @@ use crate::{
     native::{
         ffi,
         package_link::{append_packages, path_arg},
-        run_tool, LinkInputs, NativeTarget,
+        LinkInputs, NativeTarget,
     },
     types::ffi::ForeignSignature,
 };
@@ -48,7 +48,9 @@ pub(crate) fn compile(
     inputs: &LinkInputs,
     bindings: &BTreeMap<BodyId, Binding>,
     root: &Path,
+    deadline: Option<std::time::Instant>,
 ) -> Result<std::path::PathBuf, String> {
+    let run_tool = |cmd: &mut Command, step: &str| super::process::run_tool(cmd, step, deadline);
     let mut adapters = ffi::adapters_for(checked, |id| bindings.contains_key(&id))?
         .expect("host has foreign bindings");
     adapters.source.push_str(

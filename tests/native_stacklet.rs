@@ -4,7 +4,6 @@
 ))]
 
 #[path = "support/native.rs"]
-#[allow(dead_code)]
 mod native;
 
 use std::{fs, process::Command};

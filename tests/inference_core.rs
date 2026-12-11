@@ -381,9 +381,25 @@ fn nominal_mismatch_and_arity_are_structured() {
         arguments: vec![TypeTerm::Resolved(i64_id), TypeTerm::Resolved(bool_id)],
     };
     let error = infer
-        .unify(pair_a, different, span(), ExpectedSource::Annotation)
+        .unify(
+            pair_a.clone(),
+            different.clone(),
+            span(),
+            ExpectedSource::Annotation,
+        )
         .unwrap_err();
-    assert!(matches!(error, InferenceError::Mismatch { .. }));
+    let diagnostic = error.to_diagnostic();
+    assert_eq!(diagnostic.code, DiagnosticCode::Type(TypeCode::Mismatch));
+    assert_eq!(diagnostic.primary, span());
+    assert_eq!(
+        diagnostic.message,
+        format!("type mismatch: {pair_a} and {different} (expected from annotation)")
+    );
+    let InferenceError::Mismatch { left, right, .. } = error else {
+        panic!("expected mismatched nominal types");
+    };
+    assert_eq!(left, pair_a);
+    assert_eq!(*right, different);
 
     let error = infer
         .unify(

@@ -145,13 +145,13 @@ impl<'a> Binder<'a> {
             } else {
                 space
             };
-            if index == 0 && remaining == 1 {
-                if namespace == Namespace::Value
+            if index == 0
+                && remaining == 1
+                && (namespace == Namespace::Value
                     && self.locals.iter().rev().any(|local| local == name)
-                    || namespace == Namespace::Type && self.generics.contains(name)
-                {
-                    return Ok(None);
-                }
+                    || namespace == Namespace::Type && self.generics.contains(name))
+            {
+                return Ok(None);
             }
             if let Some(candidates) = names.get(namespace, name) {
                 let file = unique(name, span, candidates)?;

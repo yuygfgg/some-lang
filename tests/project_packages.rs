@@ -51,7 +51,6 @@ kind = "library"
 "bridge" = "api.lang"
 "#;
 
-#[cfg(feature = "native")]
 const NATIVE_TARGETS: &str = r#"
 [[native.cmake]]
 path = "CMakeLists.txt"
@@ -61,6 +60,44 @@ path = "unselected/CMakeLists.txt"
 target = "unused"
 when = { os = ["linux"], arch = ["aarch64"] }
 "#;
+
+#[test]
+fn expansion_in_a_library_links_its_private_helpers_native_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(
+        dir,
+        "src/app.lang",
+        "import bridge as b; fn main() -> void { print_i64(b::answer()); }",
+    );
+    let lib = dir.join("packages/bridge");
+    write(&lib, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
+    write(
+        &lib,
+        "helper.lang",
+        r#"import /meta as m;
+        extern "C" fn sample_answer() -> i32 no_park model { model_unknown::<i32>() }
+        export fn generate(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+            if (unsafe { sample_answer() } != 42) { abort(); }
+            m::replace(m::text("42"))
+        }"#,
+    );
+    write(&lib, "CMakeLists.txt", "some_add_c_shim(bridge bridge.c)");
+    write(
+        &lib,
+        "bridge.c",
+        "int32_t sample_answer(void) { return 42; }",
+    );
+    let module = "import ./helper as h; export fn answer() -> i64 { @(h::generate){} }";
+    write(&lib, "api.lang", module);
+    assert_eq!(success(cli(dir, &["run"])), b"42");
+
+    // The containing module may itself be private to the library.
+    write(&lib, "api.lang", "export import ./private;");
+    write(&lib, "private.lang", module);
+    assert_eq!(success(cli(dir, &["run"])), b"42");
+}
 
 #[test]
 fn entry_discovery_and_library_exports_use_the_selected_project() {

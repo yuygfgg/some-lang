@@ -903,7 +903,7 @@ pub enum InferenceError {
         span: Span,
         expected: ExpectedSource,
         left: TypeTerm,
-        right: TypeTerm,
+        right: Box<TypeTerm>,
     },
     Occurs {
         span: Span,
@@ -1024,6 +1024,16 @@ pub enum InferenceError {
 pub type InferError = InferenceError;
 
 impl InferenceError {
+    fn mismatch(span: Span, expected: ExpectedSource, left: TypeTerm, right: TypeTerm) -> Self {
+        // Keep one term out of line so every inference Result stays compact.
+        Self::Mismatch {
+            span,
+            expected,
+            left,
+            right: Box::new(right),
+        }
+    }
+
     pub fn span(&self) -> Span {
         match self {
             InferenceError::Mismatch { span, .. }
@@ -1824,12 +1834,7 @@ impl<'d> TypeInference<'d> {
         }
         if self.is_never_term(&rhs) && !self.is_never_term(&lhs) && !matches!(lhs, TypeTerm::Var(_))
         {
-            return Err(InferenceError::Mismatch {
-                span,
-                expected: source,
-                left: lhs,
-                right: rhs,
-            });
+            return Err(InferenceError::mismatch(span, source, lhs, rhs));
         }
         match (lhs, rhs) {
             (TypeTerm::Var(left), TypeTerm::Var(right)) => {
@@ -1865,36 +1870,36 @@ impl<'d> TypeInference<'d> {
                 if left == right {
                     Ok(())
                 } else {
-                    Err(InferenceError::Mismatch {
+                    Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Resolved(left),
-                        right: TypeTerm::Resolved(right),
-                    })
+                        source,
+                        TypeTerm::Resolved(left),
+                        TypeTerm::Resolved(right),
+                    ))
                 }
             }
             (TypeTerm::Parameter(left), TypeTerm::Parameter(right)) => {
                 if left == right {
                     Ok(())
                 } else {
-                    Err(InferenceError::Mismatch {
+                    Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Parameter(left),
-                        right: TypeTerm::Parameter(right),
-                    })
+                        source,
+                        TypeTerm::Parameter(left),
+                        TypeTerm::Parameter(right),
+                    ))
                 }
             }
             (TypeTerm::Internal(left), TypeTerm::Internal(right)) => {
                 if left == right {
                     Ok(())
                 } else {
-                    Err(InferenceError::Mismatch {
+                    Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Internal(left),
-                        right: TypeTerm::Internal(right),
-                    })
+                        source,
+                        TypeTerm::Internal(left),
+                        TypeTerm::Internal(right),
+                    ))
                 }
             }
             (TypeTerm::Tuple(left), TypeTerm::Tuple(right)) => {
@@ -1911,18 +1916,18 @@ impl<'d> TypeInference<'d> {
                 },
             ) => {
                 if left_length != right_length {
-                    return Err(InferenceError::Mismatch {
+                    return Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::InlineArray {
+                        source,
+                        TypeTerm::InlineArray {
                             element: left,
                             length: left_length,
                         },
-                        right: TypeTerm::InlineArray {
+                        TypeTerm::InlineArray {
                             element: right,
                             length: right_length,
                         },
-                    });
+                    ));
                 }
                 self.unify(*left, *right, span, source)
             }
@@ -1940,18 +1945,18 @@ impl<'d> TypeInference<'d> {
                 },
             ) => {
                 if left_mode != right_mode {
-                    return Err(InferenceError::Mismatch {
+                    return Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Reference {
+                        source,
+                        TypeTerm::Reference {
                             mode: left_mode,
                             target: left_target,
                         },
-                        right: TypeTerm::Reference {
+                        TypeTerm::Reference {
                             mode: right_mode,
                             target: right_target,
                         },
-                    });
+                    ));
                 }
                 if left_mode == RefMode::Exclusive {
                     self.unify_invariant(*left_target, *right_target, span, source)
@@ -1970,18 +1975,18 @@ impl<'d> TypeInference<'d> {
                 },
             ) => {
                 if left_definition != right_definition {
-                    return Err(InferenceError::Mismatch {
+                    return Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Nominal {
+                        source,
+                        TypeTerm::Nominal {
                             definition: left_definition,
                             arguments: left_arguments,
                         },
-                        right: TypeTerm::Nominal {
+                        TypeTerm::Nominal {
                             definition: right_definition,
                             arguments: right_arguments,
                         },
-                    });
+                    ));
                 }
                 let expected = self.definitions.generic_arity(left_definition).ok_or(
                     InferenceError::UnknownTypeDef {
@@ -2049,20 +2054,20 @@ impl<'d> TypeInference<'d> {
                 },
             ) => {
                 if left_body != right_body {
-                    return Err(InferenceError::Mismatch {
+                    return Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Closure {
+                        source,
+                        TypeTerm::Closure {
                             body: left_body,
                             arguments: left_arguments,
                             vacancies: left_vacancies,
                         },
-                        right: TypeTerm::Closure {
+                        TypeTerm::Closure {
                             body: right_body,
                             arguments: right_arguments,
                             vacancies: right_vacancies,
                         },
-                    });
+                    ));
                 }
                 self.unify_vacancies(&left_vacancies, &right_vacancies, span)?;
                 self.unify_function_parameters(left_arguments, right_arguments, span, source)
@@ -2126,27 +2131,22 @@ impl<'d> TypeInference<'d> {
                 },
             ) => {
                 if left_body != right_body {
-                    return Err(InferenceError::Mismatch {
+                    return Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::GeneratorFrame {
+                        source,
+                        TypeTerm::GeneratorFrame {
                             body: left_body,
                             arguments: left_arguments,
                         },
-                        right: TypeTerm::GeneratorFrame {
+                        TypeTerm::GeneratorFrame {
                             body: right_body,
                             arguments: right_arguments,
                         },
-                    });
+                    ));
                 }
                 self.unify_same_arity(left_arguments, right_arguments, span, source)
             }
-            (left, right) => Err(InferenceError::Mismatch {
-                span,
-                expected: source,
-                left,
-                right,
-            }),
+            (left, right) => Err(InferenceError::mismatch(span, source, left, right)),
         }
     }
 
@@ -2158,12 +2158,12 @@ impl<'d> TypeInference<'d> {
         source: ExpectedSource,
     ) -> Result<(), InferenceError> {
         if left.len() != right.len() {
-            return Err(InferenceError::Mismatch {
+            return Err(InferenceError::mismatch(
                 span,
-                expected: source,
-                left: TypeTerm::Tuple(left),
-                right: TypeTerm::Tuple(right),
-            });
+                source,
+                TypeTerm::Tuple(left),
+                TypeTerm::Tuple(right),
+            ));
         }
         for (left, right) in left.into_iter().zip(right) {
             self.unify(left, right, span, source.clone())?;
@@ -2208,12 +2208,12 @@ impl<'d> TypeInference<'d> {
         source: ExpectedSource,
     ) -> Result<(), InferenceError> {
         if actual.len() != expected.len() {
-            return Err(InferenceError::Mismatch {
+            return Err(InferenceError::mismatch(
                 span,
-                expected: source,
-                left: TypeTerm::Tuple(actual),
-                right: TypeTerm::Tuple(expected),
-            });
+                source,
+                TypeTerm::Tuple(actual),
+                TypeTerm::Tuple(expected),
+            ));
         }
         for (actual, expected) in actual.into_iter().zip(expected) {
             self.unify_parameter_term(actual, expected, span, source.clone())?;
@@ -2250,22 +2250,17 @@ impl<'d> TypeInference<'d> {
         }
         if self.is_never_term(&actual) {
             // Only another `never` may satisfy an actual `never` parameter.
-            return Err(InferenceError::Mismatch {
-                span,
-                expected: source,
-                left: actual,
-                right: expected,
-            });
+            return Err(InferenceError::mismatch(span, source, actual, expected));
         }
         match (actual, expected) {
             (TypeTerm::Tuple(actual_elements), TypeTerm::Tuple(expected_elements)) => {
                 if actual_elements.len() != expected_elements.len() {
-                    return Err(InferenceError::Mismatch {
+                    return Err(InferenceError::mismatch(
                         span,
-                        expected: source,
-                        left: TypeTerm::Tuple(actual_elements),
-                        right: TypeTerm::Tuple(expected_elements),
-                    });
+                        source,
+                        TypeTerm::Tuple(actual_elements),
+                        TypeTerm::Tuple(expected_elements),
+                    ));
                 }
                 for (actual, expected) in actual_elements.into_iter().zip(expected_elements) {
                     self.unify_parameter_term(actual, expected, span, source.clone())?;
@@ -4212,12 +4207,12 @@ impl<'d> TypeInference<'d> {
                         )?;
                         Ok(Step::Done)
                     }
-                    (left, right) => Err(InferenceError::Mismatch {
+                    (left, right) => Err(InferenceError::mismatch(
                         span,
-                        expected: ExpectedSource::Other("closure expected".to_owned()),
+                        ExpectedSource::Other("closure expected".to_owned()),
                         left,
                         right,
-                    }),
+                    )),
                 }
             }
             Constraint::ClosureAnnotation {

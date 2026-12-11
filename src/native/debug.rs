@@ -120,6 +120,7 @@ impl DebugInfo {
                     .find(|s| !s.is_synthetic())
             })
             .unwrap_or_else(|| Span::empty(p.file, 0));
+        let span = p.sources.original_span(span);
         let file = self.files[&span.file];
         let line = p
             .sources
@@ -169,8 +170,10 @@ impl DebugInfo {
         if self.builder.is_null() || self.scope.is_null() {
             return;
         }
+        let sources = &checked.program.sources;
+        let span = sources.original_span(span);
         unsafe {
-            let pos = checked.program.sources.line_col(span.file, span.start);
+            let pos = sources.line_col(span.file, span.start);
             let loc = pos.map_or(null_mut(), |pos| {
                 LLVMDIBuilderCreateDebugLocation(
                     self.context,

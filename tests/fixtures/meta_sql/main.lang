@@ -1,0 +1,19 @@
+import sqlite as db;
+import ./query as sql;
+
+fn read(wanted: i64) -> Result<i64, db::SqliteError> {
+    let conn = db::open_memory()?;
+    sql::schema(&conn)?;
+    db::exec(&conn, "INSERT INTO users VALUES (1, 5), (2, 40)")?;
+    let row = @(sql::query) {
+        SELECT id AS member, score AS points FROM users WHERE id = ?
+    };
+    Result::Ok(row.member + row.points)
+}
+
+fn main() -> void {
+    match (read(2)) {
+        Result::Ok(value) => print_i64(value),
+        Result::Err(_) => abort(),
+    }
+}

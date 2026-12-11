@@ -5,9 +5,9 @@ mod bind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::{load_file, CompileFailure, CompileStage};
+use super::{expansion::Session, load_file, CompileFailure, CompileStage};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
-use crate::frontend::{ast, parse_source};
+use crate::frontend::ast;
 use crate::ids::{FileId, Span};
 use crate::source::{display_name, SourceMap};
 use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
@@ -117,13 +117,18 @@ impl Module {
     }
 }
 
-fn parse(sources: &SourceMap, file: FileId) -> Result<ast::File, CompileFailure> {
-    let parsed = parse_source(file, sources.text(file).expect("loaded source"));
-    if parsed.has_errors() {
-        Err(CompileFailure::new(CompileStage::Parse, parsed.diagnostics))
-    } else {
-        Ok(parsed.file)
-    }
+fn prepare_module(
+    session: &mut Session<'_>,
+    sources: &mut SourceMap,
+    path: &Path,
+    bundled_sdk: bool,
+) -> Result<ast::File, CompileFailure> {
+    let file = match session.completed.get(path) {
+        Some(&file) => file,
+        None => load_module(sources, path, bundled_sdk)
+            .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?,
+    };
+    session.prepare(sources, file, path)
 }
 
 fn name_error(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -138,20 +143,21 @@ pub(super) fn load(
     sources: &mut SourceMap,
     entry: FileId,
     path: &Path,
-    std_root: Option<&Path>,
+    session: &mut Session<'_>,
     prelude: &Prelude,
     packages: &mut crate::package::Packages,
 ) -> Result<(ast::File, bool, ModuleOwners), CompileFailure> {
-    let file = parse(sources, entry)?;
-    let mut uses_interfaces = false;
-    let single_entry = file.imports.is_empty();
-
-    let span = file.span;
     // An in-memory entry can import real modules next to its supplied filename.
     let path = path
         .canonicalize()
         .or_else(|_| std::path::absolute(path))
         .unwrap_or_else(|_| path.to_owned());
+    let file = session.prepare(sources, entry, &path)?;
+    let span = file.span;
+    let entry = span.file;
+    let mut uses_interfaces = false;
+    let single_entry = file.imports.is_empty();
+    let std_root = session.std_root;
     let entry_dir = parent(&path).to_owned();
     let mut owners = ModuleOwners::default();
     let prelude_path = |member: &str| {
@@ -175,9 +181,9 @@ pub(super) fn load(
     let default_id = if let Some(&id) = ids.get(&default_path) {
         id
     } else {
-        let id = load_module(sources, &default_path, bundled_sdk)
-            .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?;
-        stack.push(Module::new(parse(sources, id)?, default_path.clone()));
+        let file = prepare_module(session, sources, &default_path, bundled_sdk)?;
+        let id = file.span.file;
+        stack.push(Module::new(file, default_path.clone()));
         ids.insert(default_path.clone(), id);
         id
     };
@@ -257,19 +263,21 @@ pub(super) fn load(
                 module.targets.push(target);
                 continue;
             }
-            let target = load_module(sources, &path, bundled_sdk).map_err(|mut error| {
-                error.primary = import.span;
-                CompileFailure::new(CompileStage::Source, vec![error])
-            })?;
-            let file = parse(sources, target).map_err(|mut failure| {
-                for diagnostic in &mut failure.diagnostics {
-                    diagnostic.related.push(crate::diagnostic::RelatedSpan::new(
-                        import.span,
-                        "imported here",
-                    ));
-                }
-                failure
-            })?;
+            let file =
+                prepare_module(session, sources, &path, bundled_sdk).map_err(|mut failure| {
+                    for diagnostic in &mut failure.diagnostics {
+                        if diagnostic.primary.is_synthetic() {
+                            diagnostic.primary = import.span;
+                        } else {
+                            diagnostic.related.push(crate::diagnostic::RelatedSpan::new(
+                                import.span,
+                                "imported here",
+                            ));
+                        }
+                    }
+                    failure
+                })?;
+            let target = file.span.file;
             ids.insert(path.clone(), target);
             module.targets.push(target);
             stack.push(Module::new(file, path));
@@ -419,10 +427,10 @@ pub(super) fn load(
         }
         exports.insert(file_id, public);
         if stack.is_empty() && needs_output && !ids.contains_key(&output_path) {
-            let id = load_module(sources, &output_path, bundled_sdk)
-                .map_err(|err| CompileFailure::new(CompileStage::Source, vec![err]))?;
+            let file = prepare_module(session, sources, &output_path, bundled_sdk)?;
+            let id = file.span.file;
+            stack.push(Module::new(file, output_path.clone()));
             ids.insert(output_path.clone(), id);
-            stack.push(Module::new(parse(sources, id)?, output_path.clone()));
         }
     }
     if needs_defaults {

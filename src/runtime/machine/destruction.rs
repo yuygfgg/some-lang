@@ -367,17 +367,16 @@ impl Machine<'_> {
                         let operation = self.program.intrinsic_kind(*id);
                         if let Some(local) = arguments.first().and_then(|a| a.operand.as_local()) {
                             let cell = self.local_cell(index, local)?;
-                            match (operation, self.storage.value(cell)) {
-                                (Some(IntrinsicKind::Clear), Ok(RuntimeValue::Reference(r))) => {
-                                    let array = self.array_snapshot_at(r.target.cell)?;
-                                    let authority: BTreeSet<_> = r.loans.iter().copied().collect();
-                                    roots.extend(array.elements.into_iter().map(|cell| Root {
-                                        cell,
-                                        reason: CleanupReason::ExplicitDrop,
-                                        authority: authority.clone(),
-                                    }));
-                                }
-                                _ => {}
+                            if let (Some(IntrinsicKind::Clear), Ok(RuntimeValue::Reference(r))) =
+                                (operation, self.storage.value(cell))
+                            {
+                                let array = self.array_snapshot_at(r.target.cell)?;
+                                let authority: BTreeSet<_> = r.loans.iter().copied().collect();
+                                roots.extend(array.elements.into_iter().map(|cell| Root {
+                                    cell,
+                                    reason: CleanupReason::ExplicitDrop,
+                                    authority: authority.clone(),
+                                }));
                             }
                         }
                     }

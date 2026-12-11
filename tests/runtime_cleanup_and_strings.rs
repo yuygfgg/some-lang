@@ -52,8 +52,7 @@ fn run_direct(name: &str, text: &str) -> ExecutionOutcome {
     let runtime = build_runtime_program(&program);
     let main = body_id(&program, "main");
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-    let outcome = machine.execute(main);
-    outcome
+    machine.execute(main)
 }
 
 fn returned_output(outcome: &ExecutionOutcome) -> &[u8] {

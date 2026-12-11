@@ -39,8 +39,8 @@ use crate::ids::{
     ProgramPoint, SlotId, Span, StorageRoleId,
 };
 use crate::mir::{
-    AggregateKind, BinaryOp, BodyKind, CallArgument, CallTarget, Operand, OperationKind,
-    Projection, TerminatorKind, TypedBody, UnaryOp,
+    AggregateKind, BinaryOp, BodyKind, CallArgument, CallTarget, CleanupReason, Operand,
+    OperationKind, Projection, TerminatorKind, TypedBody, UnaryOp,
 };
 use crate::types::RefMode;
 
@@ -642,6 +642,8 @@ pub enum IntrinsicCall {
     Unbox,
     /// Parse an `i64` from a byte string.
     ParseI64,
+    /// Read a byte request and return a new array with no dependencies on it.
+    HostExchange,
     /// Stop with a source abort and no successor.
     Abort,
     /// Construct a matrix from row-major values.
@@ -806,16 +808,12 @@ pub fn transfer_intrinsic_call(
         }
         if call == IntrinsicCall::RecombineSlices {
             if let Some(result) = slot_for_place(shape, body, destination) {
-                if install_recombine_outcomes(
-                    shape,
-                    result,
-                    arguments,
-                    input_may,
-                    &key,
-                    &may,
-                    &must,
-                    &mut output,
-                ) {
+                if let Some(outcomes) =
+                    recombine_outcomes(shape, result, arguments, input_may, &key, &may, &must)
+                {
+                    for (partition, state) in outcomes {
+                        output.insert_join(partition, state);
+                    }
                     continue;
                 }
             }
@@ -850,8 +848,7 @@ pub(super) fn park_worker(
             shape,
             body,
             point,
-            source,
-            destination,
+            (source, destination),
             target,
             &mut may,
             &mut must,
@@ -870,7 +867,6 @@ pub(super) fn park_worker(
 /// Drop the now-completed worker after its result has been moved out.
 pub(super) fn finish_worker(
     shape: &ContextShape,
-    body: &TypedBody,
     input: AbstractState,
     worker: SlotId,
 ) -> Option<AbstractState> {
@@ -882,7 +878,6 @@ pub(super) fn finish_worker(
         may.retain(|fact| !matches!(fact, MayFact::Outstanding(s, super::facts::CompletionObligation::Join(..)) if *s == worker));
         if !drop_slot(
             shape,
-            body,
             worker,
             &BTreeSet::new(),
             true,
@@ -952,7 +947,7 @@ fn apply_intrinsic(
         | IntrinsicCall::ClaimMut
         | IntrinsicCall::SharedPublish
         | IntrinsicCall::SharedRelease => {
-            shared_operation(shape, body, point, call, arguments, destination, may, must)
+            shared_operation(shape, body, call, arguments, destination, may, must)
         }
         IntrinsicCall::OpaqueValue
         | IntrinsicCall::AtomicNew
@@ -1281,7 +1276,7 @@ fn apply_intrinsic(
             install_reserved_slot(must, result, false);
             true
         }
-        IntrinsicCall::ParseI64 => {
+        IntrinsicCall::ParseI64 | IntrinsicCall::HostExchange => {
             if arguments.len() != 1 {
                 return false;
             }
@@ -1291,9 +1286,15 @@ fn apply_intrinsic(
                 return false;
             };
             finish_reference_argument(shape, may, must, &reference, RefMode::Shared);
-            // A defined `Err` is an ordinary value outcome, not an abort. The
-            // result slot is full regardless of which variant it carries.
-            intrinsic_result(shape, body, destination, must, false)
+            // The result is independent of the request. A host reply is an
+            // owned array with the same permissions as an array constructor.
+            intrinsic_result(
+                shape,
+                body,
+                destination,
+                must,
+                call == IntrinsicCall::HostExchange,
+            )
         }
         IntrinsicCall::MatrixFromValues => {
             apply_matrix_from_values(shape, body, point, arguments, destination, may, must)
@@ -1714,11 +1715,9 @@ fn finish_reference_argument(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn shared_operation(
     shape: &ContextShape,
     body: &TypedBody,
-    _point: ProgramPoint,
     call: IntrinsicCall,
     args: &[CallArgument],
     destination: PlaceId,
@@ -1840,7 +1839,7 @@ fn shared_operation(
                     return false;
                 }
             }
-            if !drop_slot(shape, body, slot, &BTreeSet::new(), true, true, may, must) {
+            if !drop_slot(shape, slot, &BTreeSet::new(), true, true, may, must) {
                 return false;
             }
         }
@@ -2817,7 +2816,7 @@ fn split_view_offsets(
 
 /// The failure tuple contains the original descriptors in argument order.
 /// Loan role order depends on where the views originated and can differ.
-fn install_recombine_outcomes(
+fn recombine_outcomes(
     shape: &ContextShape,
     result: SlotId,
     arguments: &[CallArgument],
@@ -2825,31 +2824,23 @@ fn install_recombine_outcomes(
     key: &PartitionKey,
     may: &MaySet,
     must: &MustSet,
-    output: &mut AbstractState,
-) -> bool {
-    let Some(position) = shape.variant_position_for_slot(result) else {
-        return false;
-    };
+) -> Option<[(PartitionKey, BaseState); 2]> {
+    let position = shape.variant_position_for_slot(result)?;
     let [ok, err] = shape.field_children(result) else {
-        return false;
+        return None;
     };
     let [left, right] = shape.field_children(*err) else {
-        return false;
+        return None;
     };
-    let (Some(ok_tag), Some(err_tag)) = (shape.field_variant(*ok), shape.field_variant(*err))
-    else {
-        return false;
-    };
+    let ok_tag = shape.field_variant(*ok)?;
+    let err_tag = shape.field_variant(*err)?;
     let mut error_may = may.clone();
     let mut error_must = must.clone();
     for (argument, field) in arguments.iter().zip([left, right]) {
-        let Some(slot) = argument
+        let slot = argument
             .operand
             .as_local()
-            .and_then(|id| shape.direct_local_slot(id))
-        else {
-            return false;
-        };
+            .and_then(|id| shape.direct_local_slot(id))?;
         for loan in loans_held_by(input, slot) {
             remove_loan_holder(&mut error_may, loan, result);
             error_may.insert(MayFact::held_by(loan, *field));
@@ -2857,15 +2848,16 @@ fn install_recombine_outcomes(
         install_field_full(&mut error_must, *field);
     }
     install_field_full(&mut error_must, *err);
-    output.insert_join(
-        key.with_label_at(position, ObservationLabel::Tag(err_tag)),
-        BaseState::reachable(error_may, error_must).normalized(),
-    );
-    output.insert_join(
-        key.with_label_at(position, ObservationLabel::Tag(ok_tag)),
-        BaseState::reachable(may.clone(), must.clone()).normalized(),
-    );
-    true
+    Some([
+        (
+            key.with_label_at(position, ObservationLabel::Tag(err_tag)),
+            BaseState::reachable(error_may, error_must).normalized(),
+        ),
+        (
+            key.with_label_at(position, ObservationLabel::Tag(ok_tag)),
+            BaseState::reachable(may.clone(), must.clone()).normalized(),
+        ),
+    ])
 }
 
 fn apply_recombine_slices(
@@ -4226,9 +4218,8 @@ pub(super) fn range_excludes_holes(
                 // A nested child index is relative to its inner array. Only
                 // the element index at the level of this view decides whether
                 // the view exposes the hole.
-                match outer_element_index(shape, target, slot) {
-                    Some(index) => holes.push(index),
-                    None => {}
+                if let Some(index) = outer_element_index(shape, target, slot) {
+                    holes.push(index);
                 }
             }
             MayFact::CursorMemberMoved(slot, _)
@@ -4864,7 +4855,13 @@ fn suspend_edges(
             };
             let target = place_slot(shape, body, &may, &must, place);
             if !drop_place(
-                shape, body, place, target, false, false, false, &mut may, &mut must,
+                shape,
+                body,
+                place,
+                target,
+                CleanupReason::ScopeExit,
+                &mut may,
+                &mut must,
             ) {
                 return CheckedEdges::bad();
             }
@@ -5296,9 +5293,7 @@ pub(super) fn destructor_access_failure(
     };
     let removed = match kind {
         OperationKind::Move { source, .. } => protected_access(*source),
-        OperationKind::Drop { target, reason }
-            if *reason != crate::mir::CleanupReason::AssignmentOverwrite =>
-        {
+        OperationKind::Drop { target, reason } if *reason != CleanupReason::AssignmentOverwrite => {
             protected_access(*target)
         }
         _ => None,
@@ -5330,7 +5325,7 @@ fn assignment_destination(kind: &OperationKind) -> Option<PlaceId> {
         | OperationKind::Convert { destination, .. } => Some(*destination),
         OperationKind::Drop {
             target,
-            reason: crate::mir::CleanupReason::AssignmentOverwrite,
+            reason: CleanupReason::AssignmentOverwrite,
         } => Some(*target),
         _ => None,
     }
@@ -5393,7 +5388,7 @@ fn apply_operation(
                 || (matches!(
                     kind,
                     OperationKind::Drop {
-                        reason: crate::mir::CleanupReason::ExplicitDrop,
+                        reason: CleanupReason::ExplicitDrop,
                         ..
                     }
                 ) && !slot_initialized(shape, must, target))
@@ -5486,8 +5481,7 @@ fn apply_operation_to_slot(
                 shape,
                 body,
                 point,
-                *source,
-                *destination,
+                (*source, *destination),
                 write_target,
                 &mut may,
                 &mut must,
@@ -5558,7 +5552,7 @@ fn apply_operation_to_slot(
             // the following store installs the replacement and re-establishes
             // presence. Explicit `drop` of vacant storage is still a double
             // drop and remains rejected below.
-            if matches!(reason, crate::mir::CleanupReason::AssignmentOverwrite) {
+            if matches!(reason, CleanupReason::AssignmentOverwrite) {
                 if let Some((target_slot, base)) = write_target {
                     // Declaration-time vacancy has no explicit `Vacant` fact
                     // and keeps the ordinary cleanup path. Only a value that
@@ -5603,7 +5597,7 @@ fn apply_operation_to_slot(
             // is a double drop. Declaration-time vacancy has no `Vacant` fact
             // and stays an allowed no-op; a moved/dropped value is definitely
             // vacant and must not be destroyed again.
-            if matches!(reason, crate::mir::CleanupReason::ExplicitDrop) {
+            if matches!(reason, CleanupReason::ExplicitDrop) {
                 if let Some((target_slot, _)) = write_target {
                     let vacant = if shape.is_field_slot(target_slot) {
                         must.contains(&MustFact::field_vacant(target_slot))
@@ -5626,7 +5620,7 @@ fn apply_operation_to_slot(
                     }
                 }
             }
-            let payload = if matches!(reason, crate::mir::CleanupReason::ExplicitDrop) {
+            let payload = if matches!(reason, CleanupReason::ExplicitDrop) {
                 write_target
                     .filter(|(slot, holder)| {
                         holder.is_some() && selects_box_payload(shape, body, *slot, *target)
@@ -5640,16 +5634,7 @@ fn apply_operation_to_slot(
                 body,
                 *target,
                 write_target,
-                matches!(
-                    reason,
-                    crate::mir::CleanupReason::AssignmentOverwrite
-                        | crate::mir::CleanupReason::ExplicitDrop
-                ),
-                matches!(reason, crate::mir::CleanupReason::AssignmentOverwrite),
-                matches!(
-                    reason,
-                    crate::mir::CleanupReason::Return | crate::mir::CleanupReason::Temporary
-                ),
+                *reason,
                 &mut may,
                 &mut must,
             );
@@ -6400,8 +6385,7 @@ fn move_value(
     shape: &ContextShape,
     body: &TypedBody,
     point: ProgramPoint,
-    source: PlaceId,
-    destination: PlaceId,
+    (source, destination): (PlaceId, PlaceId),
     destination_slot: Option<(SlotId, Option<SlotId>)>,
     may: &mut MaySet,
     must: &mut MustSet,
@@ -6979,10 +6963,10 @@ fn move_field_value(
     if live_loan_needs_address_except(may, &footprint, &exempt) {
         return false;
     }
-    if shape.is_element_slot(destination) {
-        if !field_write_authorized(shape, may, must, destination, destination_base) {
-            return false;
-        }
+    if shape.is_element_slot(destination)
+        && !field_write_authorized(shape, may, must, destination, destination_base)
+    {
+        return false;
     }
     let source_is_field = slot_is_field(shape, must, source);
     let destination_is_field = slot_is_field(shape, must, destination);
@@ -7050,15 +7034,7 @@ fn move_field_value(
             .map(|base| loans_held_by(may, base))
             .unwrap_or_default();
         if must.contains(&MustFact::field_full(destination))
-            && !drop_field_slot(
-                shape,
-                body,
-                destination,
-                &destination_exempt,
-                true,
-                may,
-                must,
-            )
+            && !drop_field_slot(shape, destination, &destination_exempt, true, may, must)
         {
             return false;
         }
@@ -8964,18 +8940,7 @@ fn store(
         // The concrete store cleans the old destination value before writing.
         // Apply the same cleanup rule so old loans cannot survive as phantom
         // holders after an overwrite.
-        if !writable
-            || !drop_slot(
-                shape,
-                body,
-                destination,
-                &BTreeSet::new(),
-                true,
-                false,
-                may,
-                must,
-            )
-        {
+        if !writable || !drop_slot(shape, destination, &BTreeSet::new(), true, false, may, must) {
             return false;
         }
     }
@@ -9063,19 +9028,10 @@ fn store_aggregate(
         if !writable {
             return false;
         }
-        if !drop_field_children(shape, body, destination, true, may, must) {
+        if !drop_field_children(shape, destination, true, may, must) {
             return false;
         }
-        if !drop_slot(
-            shape,
-            body,
-            destination,
-            &BTreeSet::new(),
-            true,
-            false,
-            may,
-            must,
-        ) {
+        if !drop_slot(shape, destination, &BTreeSet::new(), true, false, may, must) {
             return false;
         }
     }
@@ -9347,7 +9303,15 @@ fn cleanup_region(
     let order = ordered_cleanup_roots(shape, data, may).map_err(|error| error.to_string())?;
     for root in order {
         let target = place_slot(shape, body, may, must, root);
-        if !drop_place(shape, body, root, target, false, false, false, may, must) {
+        if !drop_place(
+            shape,
+            body,
+            root,
+            target,
+            CleanupReason::ScopeExit,
+            may,
+            must,
+        ) {
             return Err("cannot destroy a value while an external borrow survives".to_owned());
         }
     }
@@ -9512,12 +9476,13 @@ fn drop_place(
     body: &TypedBody,
     target: PlaceId,
     resolved: Option<(SlotId, Option<SlotId>)>,
-    clear_replaced: bool,
-    overwrite: bool,
-    rebase_children: bool,
+    reason: CleanupReason,
     may: &mut MaySet,
     must: &mut MustSet,
 ) -> bool {
+    let overwrite = reason == CleanupReason::AssignmentOverwrite;
+    let clear_replaced = overwrite || reason == CleanupReason::ExplicitDrop;
+    let rebase_children = matches!(reason, CleanupReason::Return | CleanupReason::Temporary);
     let projected_element = indirect_value_place(shape, body, target);
     let target_place_id = target;
     let compound_field = field_projection_index(body, target).is_some();
@@ -9700,29 +9665,13 @@ fn drop_place(
         return true;
     }
     if !projected_element && slot_is_field(shape, must, target) {
-        return drop_field_slot(
-            shape,
-            body,
-            target,
-            &BTreeSet::new(),
-            clear_replaced,
-            may,
-            must,
-        );
+        return drop_field_slot(shape, target, &BTreeSet::new(), clear_replaced, may, must);
     }
     if projected_element && slot_is_field(shape, must, target) && !shape.is_element_slot(target) {
         if !field_write_authorized(shape, may, must, target, base) {
             return false;
         }
-        return drop_field_slot(
-            shape,
-            body,
-            target,
-            &access_exempt,
-            clear_replaced,
-            may,
-            must,
-        );
+        return drop_field_slot(shape, target, &access_exempt, clear_replaced, may, must);
     }
     if projected_element && shape.is_element_slot(target) {
         // Dropping one prepared element child mutates the array family. A
@@ -9734,15 +9683,7 @@ fn drop_place(
         if !field_write_authorized(shape, may, must, target, base) {
             return false;
         }
-        return drop_field_slot(
-            shape,
-            body,
-            target,
-            &access_exempt,
-            clear_replaced,
-            may,
-            must,
-        );
+        return drop_field_slot(shape, target, &access_exempt, clear_replaced, may, must);
     }
     let compound_field = compound_field
         && body
@@ -9788,17 +9729,14 @@ fn drop_place(
         shape.slot_convention(target),
         Some(crate::analysis::shape::OwnershipConvention::Reference)
     );
-    if !is_reference {
-        if !drop_field_children(shape, body, target, clear_replaced, may, must) {
-            return false;
-        }
+    if !is_reference && !drop_field_children(shape, target, clear_replaced, may, must) {
+        return false;
     }
     if rebase_children && is_reference {
         rebase_returned_child_loans(shape, may, must, target);
     }
     drop_slot(
         shape,
-        body,
         target,
         &exempt,
         clear_replaced,
@@ -10049,7 +9987,6 @@ fn release_frame_children(
 
 fn drop_slot(
     shape: &ContextShape,
-    body: &TypedBody,
     target: SlotId,
     exempt_loans: &BTreeSet<LoanRoleId>,
     clear_replaced: bool,
@@ -10090,16 +10027,7 @@ fn drop_slot(
     if shape.slot_convention(target) != Some(crate::analysis::shape::OwnershipConvention::Reference)
     {
         for &field in shape.env_field_slots(target) {
-            if !drop_slot(
-                shape,
-                body,
-                field,
-                exempt_loans,
-                clear_replaced,
-                false,
-                may,
-                must,
-            ) {
+            if !drop_slot(shape, field, exempt_loans, clear_replaced, false, may, must) {
                 return false;
             }
             for storage in shape.footprint(field) {
@@ -11046,7 +10974,6 @@ fn refresh_ancestors_full(
 /// Drop one field and its present descendants.
 fn drop_field_slot(
     shape: &ContextShape,
-    body: &TypedBody,
     field: SlotId,
     exempt: &BTreeSet<LoanRoleId>,
     clear_replaced: bool,
@@ -11055,14 +10982,14 @@ fn drop_field_slot(
 ) -> bool {
     for child in shape.field_descendants_postorder(field) {
         if must.contains(&MustFact::field_full(child)) {
-            if !drop_slot(shape, body, child, exempt, clear_replaced, false, may, must) {
+            if !drop_slot(shape, child, exempt, clear_replaced, false, may, must) {
                 return false;
             }
             install_field_vacant(must, child);
         }
     }
     if must.contains(&MustFact::field_full(field))
-        && !drop_slot(shape, body, field, exempt, clear_replaced, false, may, must)
+        && !drop_slot(shape, field, exempt, clear_replaced, false, may, must)
     {
         return false;
     }
@@ -11075,7 +11002,6 @@ fn drop_field_slot(
 /// Drop the present fields of a whole aggregate before the base value.
 fn drop_field_children(
     shape: &ContextShape,
-    body: &TypedBody,
     slot: SlotId,
     clear_replaced: bool,
     may: &mut MaySet,
@@ -11085,7 +11011,6 @@ fn drop_field_children(
         if must.contains(&MustFact::field_full(field)) {
             if !drop_slot(
                 shape,
-                body,
                 field,
                 &BTreeSet::new(),
                 clear_replaced,
@@ -11507,7 +11432,6 @@ fn slot_is_in_subtree(shape: &ContextShape, candidate: SlotId, root: SlotId) -> 
 
 /// Whether a slot belongs to this prepared body shape (a local, field,
 /// element, or closure environment field).
-
 fn slot_belongs_to_shape(shape: &ContextShape, slot: SlotId) -> bool {
     shape
         .direct_locals()

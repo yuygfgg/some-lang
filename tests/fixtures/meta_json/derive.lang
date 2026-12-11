@@ -1,0 +1,172 @@
+import /meta as m;
+
+// A structural transformation before the two independent derives. Keep the
+// original spans on both sides of the inserted prefix.
+export fn rename(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    let tree = m::parse_item(input)?;
+    if (!m::is_kind(m::node(&tree, 0), "Struct")) {
+        return Result::Err(m::error_at(input, "rename expects a record"));
+    }
+    let name = m::node(&tree, 1);
+    let left = m::slice(input, 0, name.start);
+    let right = m::slice(input, name.start, len(m::bytes(input)));
+    m::replace(m::concat([move left, m::text("Wire"), move right]))
+}
+
+struct Decl { tree: &m::Syntax; text: &[u8]; }
+
+fn emit_node(out: &mut Array<u8>, d: &Decl, i: usize) -> void {
+    let n = m::node((*d).tree, i);
+    emit(out, &(*d).text[n.start..n.end]);
+}
+
+fn emit(out: &mut Array<u8>, s: &[u8]) -> void {
+    for (i in 0..len(s)) { push(out, s[i]); }
+}
+
+fn key(out: &mut Array<u8>, d: &Decl, field: usize) -> void {
+    emit(out, "\\\"");
+    emit_node(out, d, field + 1);
+    emit(out, "\\\":");
+}
+
+// Preserve declared bounds on each generic, and require the codec operation
+// used by the generated body. The return value is the first member index.
+fn signature(d: &Decl, out: &mut Array<u8>, writing: bool) -> usize {
+    let op = if (writing) { "json::encode" } else { "json::decode" };
+    emit(out, "impl");
+    let @i: usize = 2;
+    while (i < m::count((*d).tree)) {
+        let param = m::node((*d).tree, i);
+        if (!m::is_kind(param, "Generic")) { break; }
+        if (i == 2) { emit(out, "<"); } else { emit(out, ","); }
+        emit_node(out, d, i);
+        if (param.next == i + 2) { emit(out, ": "); } else { emit(out, " + "); }
+        emit(out, op);
+        i = param.next;
+    }
+    if (i > 2) { emit(out, ">"); }
+    emit(out, " ");
+    emit(out, op);
+    if (writing) {
+        emit(out, "(v: &");
+    } else {
+        emit(out, "(c: &mut json::Cursor) -> Result<");
+    }
+    emit_node(out, d, 1);
+    let @p: usize = 2;
+    while (p < i) {
+        if (p == 2) { emit(out, "<"); } else { emit(out, ","); }
+        emit_node(out, d, p + 1);
+        p = m::node((*d).tree, p).next;
+    }
+    if (i > 2) { emit(out, ">"); }
+    if (writing) {
+        emit(out, ", out: &mut Array<u8>) {\n");
+    } else {
+        emit(out, ", ParseError> {\n");
+    }
+    i
+}
+
+fn record(d: &Decl, out: &mut Array<u8>, first: usize, writing: bool) -> void {
+    if (writing) {
+        emit(out, "json::write(out,\"{\");\n");
+    } else {
+        emit(out, "json::expect(c,\"{\")?;\nlet v = ");
+        emit_node(out, d, 1);
+        emit(out, " {\n");
+    }
+    let @i = first;
+    while (i < m::count((*d).tree)) {
+        if (writing) {
+            emit(out, "json::write(out,\"");
+        } else {
+            emit_node(out, d, i + 1);
+            emit(out, ": json::field::<");
+            emit_node(out, d, i + 2);
+            emit(out, ">(c,\"");
+        }
+        if (i != first) { emit(out, ","); }
+        key(out, d, i);
+        if (writing) {
+            emit(out, "\");\njson::encode(&(*v).");
+            emit_node(out, d, i + 1);
+            emit(out, ",out);\n");
+        } else {
+            emit(out, "\")?,\n");
+        }
+        i = m::node((*d).tree, i).next;
+    }
+    if (writing) {
+        emit(out, "json::write(out,\"}\");\n}");
+    } else {
+        emit(out, "};\njson::expect(c,\"}\")?;\nResult::Ok(move v)\n}");
+    }
+}
+
+fn variant(d: &Decl, i: usize, out: &mut Array<u8>) -> void {
+    emit_node(out, d, 1);
+    emit(out, "::");
+    emit_node(out, d, i + 1);
+}
+
+fn tagged(d: &Decl, out: &mut Array<u8>, first: usize, writing: bool) -> Result<void, m::Error> {
+    if (writing) { emit(out, "match (v) {\n"); }
+    let @i = first;
+    while (i < m::count((*d).tree)) {
+        let next = m::node((*d).tree, i).next;
+        let payload = i + 2 < next;
+        if (payload && m::node((*d).tree, i + 2).next != next) {
+            return Result::Err(m::error("expected a unit or single-value JSON variant"));
+        }
+        if (writing) {
+            variant(d, i, out);
+            if (payload) { emit(out, "(x)"); }
+            emit(out, " => { json::write(out,\"{");
+        } else {
+            emit(out, "if (json::take(c,\"{");
+        }
+        key(out, d, i);
+        if (!payload) { emit(out, "null}"); }
+        if (writing) {
+            emit(out, "\");");
+            if (payload) { emit(out, "json::encode(x,out);json::write(out,\"}\");"); }
+            emit(out, " },\n");
+        } else {
+            emit(out, "\")) {");
+            if (payload) {
+                emit(out, "let x = json::read::<");
+                emit_node(out, d, i + 2);
+                emit(out, ">(c)?;json::expect(c,\"}\")?;");
+            }
+            emit(out, "return Result::Ok(");
+            variant(d, i, out);
+            if (payload) { emit(out, "(move x)"); }
+            emit(out, ");}\n");
+        }
+        i = next;
+    }
+    if (writing) { emit(out, "}\n}"); } else { emit(out, "Result::Err(ParseError::Invalid)\n}"); }
+    Result::Ok(())
+}
+
+fn derive(input: &m::Fragment, writing: bool) -> Result<m::Expansion, m::Error> {
+    let tree = m::parse_item(input)?;
+    let root = m::node(&tree, 0);
+    if (!m::is_kind(root, "Struct") && !m::is_kind(root, "Enum")) {
+        return Result::Err(m::error_at(input, "expected a record or enum"));
+    }
+    let d = Decl { tree: &tree, text: m::bytes(input) };
+    let @out = array::<u8>();
+    let first = signature(&d, &mut out, writing);
+    if (m::is_kind(root, "Struct")) {
+        record(&d, &mut out, first, writing);
+    } else {
+        tagged(&d, &mut out, first, writing)?;
+    }
+    m::append([m::from_bytes(move out)])
+}
+
+export fn encode(input: &m::Fragment) -> Result<m::Expansion, m::Error> { derive(input, true) }
+export fn decode(input: &m::Fragment) -> Result<m::Expansion, m::Error> { derive(input, false) }

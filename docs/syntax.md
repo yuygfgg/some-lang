@@ -49,8 +49,11 @@ exponent: `1.5`, `2e3`. A fraction needs digits on both sides of its dot, so
 `0..4` is an integer range. A leading sign is an operator.
 
 Double-quoted strings contain UTF-8 bytes and support `\n`, `\r`, `\t`, `\0`,
-`\"`, and `\\`. There are no character literals, interpolation, or multiline
-strings in the PoC. A string literal produces `&[u8]` backed by immutable
+`\"`, and `\\`. Ordinary quoted strings occupy one line.
+Raw strings start with `r`, zero or more `#` characters and a double quote.
+A double quote followed by the same number of hashes closes the literal.
+Raw strings preserve newlines and backslashes. For example, `r#"a"b"#` holds
+the three bytes `a"b`. A string literal produces `&[u8]` backed by immutable
 program-lifetime storage. Owned UTF-8 text uses the prelude type `String`.
 
 A file contains imports and declarations for types, functions, generators,
@@ -71,6 +74,21 @@ The declaration has no callable source name and cannot take an `export` prefix.
 A generic declaration such as `drop<T>(g: &mut Guard<T>) { ... }` must
 use each declared generic parameter exactly once as a target type argument.
 Destructors apply to all instances of the target type.
+
+### Source transformation sites
+
+One or more `@(expression)` headers precede a transformation input.
+At module scope the input can be a complete declaration, including its
+`export` modifier, or an import. At item, expression, type and pattern
+positions an explicit input can use braces or a raw string. Braces nest
+outside some-lang strings and comments. The interior text is preserved,
+including whitespace, and may belong to another language.
+
+An item replacement must parse as zero or more complete items or imports.
+Other positions require one complete node in the corresponding grammar.
+An expression replacement binds as a single operand including before
+postfix operators. The spelling `@name` still denotes a mutable binding.
+See [source transformations](meta.md) for stacking and expansion order.
 
 ## 2. Types and Ordinary Values
 
@@ -1053,7 +1071,7 @@ frames. It also includes the matrix-routing acceptance case in Section 12. Every
 function body is type-checked; the executable capability analysis is rooted at
 `main`, so bodies unreachable from `main` do not receive capability summaries.
 The implementation excludes inheritance, automatic interface derivation, raw
-pointers, operator overloading, macros, async syntax, default arguments,
+pointers, operator overloading, token splicing, async syntax, default arguments,
 variadics, and comprehensions. Receiver calls use the explicit selector rules
 in Section 5. Callable annotations retain the known body alternatives and
 their associated states in the checker.

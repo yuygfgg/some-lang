@@ -168,7 +168,7 @@ the status/current-behavior column records what the code does now.
 | Line/column coordinates | `Span` is a half-open UTF-8 byte range. Internal line/column values are zero-based; human-facing rendering adds one. | implemented |
 | Invalid UTF-8 | `SourceMap::add_file` accepts a Rust `String` and therefore cannot receive invalid UTF-8. `SourceMap::add_file_bytes` rejects invalid UTF-8 with `SourceError::InvalidUtf8` before assigning a `FileId`. | implemented |
 | CLI ownership of exit | The library never calls `std::process::exit`. `driver::run_cli` returns a structured `CliOutcome`; `main` renders and exits. | implemented; checked by `structural_invariants::library_sources_have_no_exit_todo_or_mutable_global_state` |
-| Commands | `check`, `run`, and `dump mir`/`dump schema`/`dump analysis` run the implemented pipeline. A schema dump depends on preparation but not on a successful analysis. | implemented |
+| Commands | `check`, `run`, and `dump mir`/`dump schema`/`dump analysis` run the implemented pipeline. A schema dump depends on preparation but not on a successful analysis. `dump expanded` emits the plain, expanded entry module before binding it. | implemented |
 | Library entry points | `compile_source` runs parse/collect/lower/finalize; `analyze_main` prepares and tabulates `main`; `check_main` freezes a successful report; `execute_checked` runs the concrete interpreter. | implemented |
 | Exit codes | `0` success, `1` source rejected, `2` usage/I/O/resource limit/unsupported, `3` source abort, `4` internal defect. | implemented; unsupported-source exit-2 classification and no exit-4 cascade covered by `driver_classification` |
 | CLI default execution limit | `run` installs a finite default `ExecutionLimits { max_instructions: Some(500_000), .. }` instead of `ExecutionLimits::unlimited()`. Exhaustion is `ExecutionOutcome::Incomplete`, CLI exit 2, and the message `instruction limit reached`; bytes written to stdout before the limit are preserved. The library entry points remain configurable and tests may still request unlimited or custom budgets explicitly. | implemented; `DEFAULT_CLI_INSTRUCTION_LIMIT` in `driver`, covered by `cli_limits` |
@@ -337,7 +337,7 @@ as described below.
   matrix-owner-view moves where the matrix owner or a containing aggregate moves
   while a view of it is live. Ending the conflicting loan restores the accepted
   shape, and exact matrix layout/bounds remain runtime validation.
-- Ownership and capability analysis uses `main` as its only capability root.
+- Each target uses `main` as its capability root. Each transformation is a separately checked program with a synthetic root.
   All bodies are type-checked, but a body not reachable from `main` does not
   receive a capability summary, so it cannot contribute an unreachable
   capability error to the executable check.

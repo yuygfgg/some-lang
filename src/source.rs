@@ -77,6 +77,16 @@ pub struct SourceFile {
     name: String,
     text: String,
     line_starts: Vec<u32>,
+    origins: Vec<Origin>,
+}
+
+/// A copied range has a byte-for-byte source. Synthesized text falls back
+/// to the responsible header. Both refer to earlier, immutable snapshots.
+#[derive(Debug, Clone)]
+pub(crate) struct Origin {
+    pub range: std::ops::Range<usize>,
+    pub source: Option<Span>,
+    pub header: Option<Span>,
 }
 
 impl SourceFile {
@@ -87,6 +97,7 @@ impl SourceFile {
             name,
             text,
             line_starts,
+            origins: Vec::new(),
         }
     }
 
@@ -168,6 +179,7 @@ pub struct SourceMap {
 impl SourceMap {
     /// Format a source position for a human-readable diagnostic.
     pub(crate) fn display_location(&self, span: Span) -> Option<String> {
+        let span = self.original_span(span);
         let file = self.file(span.file)?;
         let start = file.line_col(span.start)?;
         Some(format!(
@@ -223,6 +235,51 @@ impl SourceMap {
 
     pub fn file(&self, id: FileId) -> Option<&SourceFile> {
         self.files.get(id.index()).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn add_expanded_file(
+        &mut self,
+        name: String,
+        text: String,
+        origins: Vec<Origin>,
+    ) -> Result<FileId, SourceError> {
+        let file = self.add_owned_file(name, text)?;
+        std::sync::Arc::make_mut(&mut self.files[file.index()]).origins = origins;
+        Ok(file)
+    }
+
+    /// Follow only older snapshots. The parser and visibility checks always
+    /// see the final module's FileId, independently of diagnostic locations.
+    pub(crate) fn origin(&self, span: Span) -> Option<(Span, Option<Span>)> {
+        let origins = &self.file(span.file)?.origins;
+        let start = span.start as usize;
+        // A missing token at EOF points just past the last byte. For an
+        // insertion point allow that boundary, including an empty fragment.
+        let part = origins.get(origins.partition_point(|o| {
+            o.range.end < start || (o.range.end == start && !span.is_empty())
+        }))?;
+        if start < part.range.start {
+            return None;
+        }
+        let source = if let Some(original) = part.source {
+            let offset = span.start - part.range.start as u32;
+            let lo = original.start.checked_add(offset)?;
+            let hi = lo.saturating_add(span.len()).min(original.end);
+            let origin = Span::new(original.file, lo, hi);
+            self.span_text(origin)?;
+            origin
+        } else {
+            part.header?
+        };
+        (source.file < span.file).then_some((source, part.header))
+    }
+
+    /// Resolve copied text and generated headers through every expansion round.
+    pub(crate) fn original_span(&self, mut span: Span) -> Span {
+        while let Some((origin, _)) = self.origin(span) {
+            span = origin;
+        }
+        span
     }
 
     pub fn file_name(&self, id: FileId) -> Option<&str> {

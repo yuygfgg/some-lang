@@ -50,7 +50,7 @@ impl Scalar {
 
     // The shared numeric runtime takes the low bits at the operand's width.
     // Conversions between these carriers are bit casts, including for NaNs.
-    pub(super) fn from_bits(self, ir: &Ir, bits: Value) -> Value {
+    pub(super) fn decode_bits(self, ir: &Ir, bits: Value) -> Value {
         unsafe {
             let narrow = LLVMBuildIntCast2(
                 ir.builder,
@@ -70,7 +70,7 @@ impl Scalar {
         } else {
             ir.call("rt_take_bits", Abi::I64, &[cell])
         };
-        self.from_bits(ir, bits)
+        self.decode_bits(ir, bits)
     }
 
     pub(super) fn bits(self, ir: &Ir, value: Value) -> Value {
@@ -391,13 +391,16 @@ impl Frame<'_, '_> {
                 .type_id(&self.module.types)
                 .ok_or("untyped scalar constant")?,
         );
-        Ok((ty, ty.from_bits(&self.module.ir, self.module.ir.i64(bits))))
+        Ok((
+            ty,
+            ty.decode_bits(&self.module.ir, self.module.ir.i64(bits)),
+        ))
     }
     fn load(&self, id: LocalId) -> (Scalar, Value) {
         let (ty, slot) = self.slots[id.index()];
         let ir = &self.module.ir;
         if ty == Scalar::Unit {
-            return (ty, ty.from_bits(ir, ir.i64(0)));
+            return (ty, ty.decode_bits(ir, ir.i64(0)));
         }
         (ty, unsafe {
             LLVMBuildLoad2(ir.builder, ir.ty(ty.abi()), slot, c"".as_ptr())
@@ -448,7 +451,7 @@ impl Frame<'_, '_> {
                     Abi::I64,
                     &[ir.i32(op as usize), ir.i32(ty.number()), ty.bits(ir, v)],
                 );
-                (destination, ty.from_bits(ir, n))
+                (destination, ty.decode_bits(ir, n))
             }
             Binary {
                 op,
@@ -470,7 +473,7 @@ impl Frame<'_, '_> {
                         ty.bits(ir, b),
                     ],
                 );
-                (destination, result.from_bits(ir, n))
+                (destination, result.decode_bits(ir, n))
             }
             Convert {
                 argument,
@@ -485,7 +488,7 @@ impl Frame<'_, '_> {
                     Abi::I64,
                     &[ir.i32(from.number()), ir.i32(to.number()), from.bits(ir, v)],
                 );
-                (destination, to.from_bits(ir, n))
+                (destination, to.decode_bits(ir, n))
             }
             _ => unreachable!("unsupported scalar operation"),
         };

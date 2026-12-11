@@ -148,7 +148,8 @@ pub enum IntrinsicKind {
     FfiIsNull,
     /// Produce an unconstrained scalar or handle in a foreign analysis model.
     ModelUnknown,
-    /// Declare a possible suspension in a foreign model.
+    /// Exchange a shared request for an independent, owned reply at expansion time.
+    HostExchange,
     /// A registered intrinsic without an analysis-specific kind yet.
     Other,
 }
@@ -199,6 +200,7 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("release", IntrinsicKind::SharedRelease),
     ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ("model_unknown", IntrinsicKind::ModelUnknown),
+    ("__meta_exchange", IntrinsicKind::HostExchange),
 ];
 
 pub const OUTPUT_NAMES: [&str; 2] = ["print", "print_i64"];

@@ -602,6 +602,7 @@ fn intrinsic_signature_count_and_names_are_frozen() {
         .map(|intrinsic| intrinsic.name)
         .collect::<BTreeSet<_>>();
     let expected = BTreeSet::from([
+        "__meta_exchange",
         "abort",
         "append_rows",
         "array",

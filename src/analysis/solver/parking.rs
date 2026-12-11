@@ -455,6 +455,7 @@ fn intrinsic_no_park(kind: IntrinsicKind) -> bool {
             | RecombineRows
             | BitCast
             | ParseI64
+            | HostExchange
             | Abort
             | SplitAt
             | RecombineSlices

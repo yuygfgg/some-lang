@@ -482,7 +482,6 @@ fn finalize_body(
             definitions,
             diagnostics,
             recovery,
-            inference_failed,
         );
         let block = BasicBlock::with_operations(operations, terminator);
         if let Err(error) = typed_blocks.alloc(block) {
@@ -884,7 +883,6 @@ fn finalize_terminator(
     definitions: &Definitions,
     diagnostics: &mut DiagnosticRecorder,
     recovery: &mut RecoveryReport,
-    suppress_unresolved: bool,
 ) -> Terminator {
     let TerminatorKind::Call { type_arguments, .. } = &mut terminator.kind else {
         return terminator;
@@ -930,7 +928,7 @@ fn finalize_terminator(
                     variable: Some(variable),
                     detail: "call type argument substituted with void".to_owned(),
                 });
-                if !suppress_unresolved {
+                if inference.is_none_or(InferenceResult::is_ok) {
                     diagnostics.push_recovery(unresolved_type_diagnostic(
                         terminator.source.primary,
                         variable,

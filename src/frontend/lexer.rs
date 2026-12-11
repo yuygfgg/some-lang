@@ -9,6 +9,7 @@ use crate::ids::{FileId, Span};
 use super::token::{
     FloatLiteral, IntBase, IntLiteral, Keyword, PrimitiveType, StringLiteral, Token, TokenKind,
 };
+mod capture;
 
 /// The result of lexing one file.
 #[derive(Debug, Clone)]
@@ -59,24 +60,41 @@ impl<'a> Lexer<'a> {
     }
 
     fn run(mut self) -> LexOutput {
+        // A header is ordinary code, including any nested transformation.
+        // After its closing parenthesis switch modes before lexing the input.
+        let mut parentheses = Vec::new();
         while self.pos < self.bytes.len() {
-            self.skip_whitespace();
+            self.skip_trivia();
             if self.pos >= self.bytes.len() {
                 break;
             }
             let start = self.pos;
             let byte = self.bytes[self.pos];
             match byte {
-                b'/' if self.peek_byte(1) == Some(b'/') => {
-                    self.pos += 2;
-                    while self.pos < self.bytes.len()
-                        && !matches!(self.bytes[self.pos], b'\n' | b'\r')
-                    {
-                        self.pos += 1;
+                b'(' => {
+                    let header = self.tokens.last().is_some_and(|t| t.kind == TokenKind::At);
+                    parentheses.push(header);
+                    self.pos += 1;
+                    self.push(TokenKind::LParen, start);
+                }
+                b')' => {
+                    self.pos += 1;
+                    self.push(TokenKind::RParen, start);
+                    if parentheses.pop() == Some(true) {
+                        self.skip_trivia();
+                        self.capture_input();
                     }
                 }
-                b'/' if self.peek_byte(1) == Some(b'*') => self.lex_block_comment(),
                 b'"' => self.lex_string(),
+                b'r' => {
+                    if let Some(inner) = self.raw_string() {
+                        let spelling = self.text[start..self.pos].to_owned();
+                        let value = self.bytes[inner.start as usize..inner.end as usize].to_vec();
+                        self.push(TokenKind::Str(StringLiteral { spelling, value }), start);
+                    } else {
+                        self.lex_ident();
+                    }
+                }
                 b'0'..=b'9' => self.lex_number(),
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => self.lex_ident(),
                 _ => self.lex_operator_or_unknown(),
@@ -94,9 +112,17 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn skip_whitespace(&mut self) {
+    fn skip_trivia(&mut self) {
         while self.pos < self.bytes.len() {
             let byte = self.bytes[self.pos];
+            if byte == b'/' {
+                match self.peek_byte(1) {
+                    Some(b'/') => self.skip_line_comment(),
+                    Some(b'*') => self.lex_block_comment(),
+                    _ => break,
+                }
+                continue;
+            }
             if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c') {
                 self.pos += 1;
                 continue;
@@ -110,6 +136,13 @@ impl<'a> Lexer<'a> {
                 }
             }
             break;
+        }
+    }
+
+    fn skip_line_comment(&mut self) {
+        self.pos += 2;
+        while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\n' | b'\r') {
+            self.pos += 1;
         }
     }
 
@@ -477,8 +510,6 @@ impl<'a> Lexer<'a> {
         } else {
             self.pos += 1;
             match single {
-                b'(' => Some(TokenKind::LParen),
-                b')' => Some(TokenKind::RParen),
                 b'{' => Some(TokenKind::LBrace),
                 b'}' => Some(TokenKind::RBrace),
                 b'[' => Some(TokenKind::LBracket),

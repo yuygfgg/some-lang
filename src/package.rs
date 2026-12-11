@@ -43,7 +43,7 @@ impl PackageSource {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     manifest_version: u32,
@@ -56,7 +56,7 @@ struct Manifest {
     native: Native,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Project,
@@ -64,7 +64,7 @@ enum Kind {
     Stdlib,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Package {
     name: String,
@@ -77,33 +77,33 @@ fn current_directory() -> PathBuf {
     ".".into()
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entries {
     default: Option<String>,
     entries: BTreeMap<String, PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Exports {
     exports: BTreeMap<String, PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dependency {
     path: PathBuf,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Native {
     #[serde(default)]
     cmake: Vec<CmakeTarget>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CmakeTarget {
     #[serde(skip)]
@@ -114,7 +114,7 @@ pub(crate) struct CmakeTarget {
     when: When,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct When {
     os: Option<Vec<String>>,
@@ -318,7 +318,7 @@ impl ModuleOwners {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Packages {
     exports: BTreeMap<String, PathBuf>,
     owners: BTreeMap<PathBuf, PathBuf>,
@@ -340,6 +340,24 @@ impl Packages {
 
     pub fn visit(&mut self, source: &Path) {
         if let Some(owner) = self.owners.get(source) {
+            self.active.insert(owner.clone());
+        }
+    }
+
+    /// An expansion root inherits the containing module's native targets
+    /// without adding an import edge to the unfinished module.
+    pub fn visit_containing_package(&mut self, source: &Path) {
+        let owner = self.owners.get(source).or_else(|| {
+            // A private module has no export. Prefer the innermost package
+            // when a project contains its library dependencies.
+            source.ancestors().skip(1).find_map(|dir| {
+                self.manifests
+                    .iter()
+                    .find(|(_, m)| m.package.root == dir)
+                    .map(|(path, _)| path)
+            })
+        });
+        if let Some(owner) = owner {
             self.active.insert(owner.clone());
         }
     }

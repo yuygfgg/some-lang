@@ -174,6 +174,22 @@ pub struct ProgramAnalysis {
 }
 
 impl ProgramAnalysis {
+    /// Only calls reached from the selected root require compiler services.
+    /// Tabulated contexts include callable, task and implicit cleanup calls.
+    pub(crate) fn host_call(
+        &self,
+        prepared: &PreparedBodyShapeTable,
+    ) -> Option<(BodyId, ProgramPoint)> {
+        self.contexts.iter().find_map(|(_, context)| {
+            let body = context.key().body;
+            let shape = &prepared.get(body)?.shape;
+            shape.intrinsic_kinds().iter().find_map(|(&point, &kind)| {
+                (kind == IntrinsicKind::HostExchange && context.nodes.contains_key(&point))
+                    .then_some((body, point))
+            })
+        })
+    }
+
     /// The joined exit states of one context, when it exists.
     pub fn exit(&self, context: ContextId, label: ExitLabel) -> Option<&AbstractState> {
         self.contexts.get(context)?.exits.get(&label)
@@ -3099,7 +3115,6 @@ impl<'a> ProgramSolver<'a> {
                         if matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn)) {
                             let Some(result) = super::transfer::finish_worker(
                                 &caller_shape,
-                                &self.bodies[&caller_body_id],
                                 result,
                                 callable_slot.unwrap(),
                             ) else {
@@ -4389,6 +4404,7 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::Boxed => Some(IntrinsicCall::Boxed),
         IntrinsicKind::Unbox => Some(IntrinsicCall::Unbox),
         IntrinsicKind::ParseI64 => Some(IntrinsicCall::ParseI64),
+        IntrinsicKind::HostExchange => Some(IntrinsicCall::HostExchange),
         IntrinsicKind::Abort => Some(IntrinsicCall::Abort),
         IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull | IntrinsicKind::BitCast => {
             Some(IntrinsicCall::OpaqueValue)
