@@ -105,7 +105,7 @@ fn bounds_failures_name_the_projection_line() {
             "fn main() -> void {{\n    let a: Array<i64> = [1, 2];\n    {operation}\n}}"
         ));
         let path = source.display();
-        let (outcome, sources) = run(&["run", "--test-output", &path]);
+        let (outcome, sources) = run(&["run", &path]);
         let rendered = outcome.render(&sources);
         assert_eq!(
             outcome.code,

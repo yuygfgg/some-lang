@@ -49,6 +49,10 @@ name = "bridge"
 kind = "library"
 [some.exports]
 "bridge" = "api.lang"
+"#;
+
+#[cfg(feature = "native")]
+const NATIVE_TARGETS: &str = r#"
 [[native.cmake]]
 path = "CMakeLists.txt"
 target = "bridge"
@@ -59,7 +63,7 @@ when = { os = ["linux"], arch = ["aarch64"] }
 "#;
 
 #[test]
-fn entry_discovery_and_library_exports_work_without_native_tools() {
+fn entry_discovery_and_library_exports_use_the_selected_project() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     write(dir, "some.toml", PROJECT);
@@ -76,11 +80,8 @@ fn entry_discovery_and_library_exports_work_without_native_tools() {
     );
     write(dir, "other.lang", "fn main() -> void { print_i64(7); }");
     success(cli(&dir.join("src"), &["check"]));
-    assert_eq!(success(cli(dir, &["run", "--test-output"])), b"42");
-    assert_eq!(
-        success(cli(dir, &["run", "--test-output", "--entry", "other"])),
-        b"7"
-    );
+    assert_eq!(success(cli(dir, &["run"])), b"42");
+    assert_eq!(success(cli(dir, &["run", "--entry", "other"])), b"7");
     assert!(!success(cli(dir, &["dump", "mir", "--entry", "other"])).is_empty());
     // Explicit files compile independently of the enclosing project's packages.
     assert!(!cli(dir, &["check", "src/app.lang"]).status.success());
@@ -118,10 +119,7 @@ fn import_prefix_selects_the_sdk_package_or_sibling_with_the_same_name() {
             print_i64(sibling::value());
         }"#,
     );
-    assert_eq!(
-        success(cli(dir, &["--std-root", "sdk", "run", "--test-output"])),
-        b"123"
-    );
+    assert_eq!(success(cli(dir, &["--std-root", "sdk", "run"])), b"123");
     let missing = cli(dir, &["check"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot resolve import '/bridge'"));
@@ -164,7 +162,7 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
         "source/values.lang",
         "export fn answer() -> i64 { 19 }",
     );
-    assert_eq!(success(cli(dir, &["run", "--test-output"])), b"19");
+    assert_eq!(success(cli(dir, &["run"])), b"19");
     for (invalid, expected) in [
         (
             manifest.replace(r#""math" ="#, r#""/math" ="#),
@@ -210,7 +208,7 @@ fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     );
     write(&dir, "other.lang", "fn main() -> void {}");
     let lib = dir.join("packages/bridge");
-    write(&lib, "some.toml", LIBRARY);
+    write(&lib, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
     write(
         &lib,
         "api.lang",
@@ -263,7 +261,11 @@ fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     };
     let os = std::env::consts::OS;
     let condition = format!("\n[[native.cmake]]\npath = \"cross/CMakeLists.txt\"\ntarget = \"arch_check\"\nwhen = {{ os = [\"{os}\"], arch = [\"{arch}\"] }}\n");
-    write(&lib, "some.toml", &format!("{LIBRARY}{condition}"));
+    write(
+        &lib,
+        "some.toml",
+        &format!("{LIBRARY}{NATIVE_TARGETS}{condition}"),
+    );
     let missing = cli(&dir, &["build", "--target", triple, "-o", "cross-app"]);
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cross/CMakeLists.txt"));
     write(
@@ -328,7 +330,7 @@ fn owned_operations_allow_receiver_package_impls_and_reject_downstream_impls() {
         }
     "#,
     );
-    assert_eq!(success(cli(root, &["run", "--test-output"])), b"17");
+    assert_eq!(success(cli(root, &["run"])), b"17");
 
     write(root, "packages/bridge/api.lang", "export import ./model;");
     write(

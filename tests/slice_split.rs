@@ -17,14 +17,6 @@ use some_lang::runtime::{
 };
 use some_lang::types::RefMode;
 
-fn check(name: &str, text: &str) -> CompiledProgram {
-    let program = compile(name, text);
-    let program = check_main(program, &AnalysisLimits::default())
-        .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"))
-        .program;
-    program
-}
-
 fn main_body(program: &CompiledProgram) -> BodyId {
     let main = program
         .definitions
@@ -40,30 +32,12 @@ fn run_unchecked(name: &str, text: &str) -> (ExecutionOutcome, Vec<ObservedValue
     let body = main_body(&program);
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(body);
-    let observed = machine
-        .storage()
-        .iter_cells()
-        .filter(|(cell, _)| machine.storage().is_live(*cell))
-        .map(|(cell, _)| machine.storage().observe(cell))
-        .filter(|value| !matches!(value, ObservedValue::Vacant))
-        .collect();
+    let observed = program::live_values(&machine);
     (outcome, observed)
 }
 
 fn run_checked(name: &str, text: &str) -> (ExecutionOutcome, Vec<ObservedValue>) {
-    let program = check(name, text);
-    let runtime = build_runtime_program(&program);
-    let body = main_body(&program);
-    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-    let outcome = machine.execute(body);
-    let observed = machine
-        .storage()
-        .iter_cells()
-        .filter(|(cell, _)| machine.storage().is_live(*cell))
-        .map(|(cell, _)| machine.storage().observe(cell))
-        .filter(|value| !matches!(value, ObservedValue::Vacant))
-        .collect();
-    (outcome, observed)
+    program::inspect(&program::checked(name, text), program::live_values)
 }
 
 fn returned_output(outcome: &ExecutionOutcome) -> Vec<u8> {
@@ -151,7 +125,7 @@ fn split_at_zero_and_len_keep_empty_half_metadata() {
         print_i64(len(&*empty2) as i64);\n\
         abort();\n\
     }\n";
-    let (outcome, observed) = run_unchecked("slice_split_edges.lang", source);
+    let (outcome, observed) = run_checked("slice_split_edges.lang", source);
     assert_eq!(aborted(&outcome), AbortReasonKind::SourceAbort);
     let refs = references(&observed);
     let empty_refs: Vec<_> = refs

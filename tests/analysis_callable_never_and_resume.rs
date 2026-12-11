@@ -12,7 +12,7 @@ pub mod program;
 use program::{capability_rejection as rejects_with_c001, compile, run as accepts_and_runs};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 
 #[test]
@@ -41,7 +41,7 @@ fn immutable_generator_frame_resume_is_rejected() {
                 Option::None => {}\n\
             }\n\
         }\n";
-    let diagnostics = compile_mir_test_source("stability_immutable_frame.lang", source)
+    let diagnostics = compile_source("stability_immutable_frame.lang", source)
         .expect_err("an exclusive resume borrow requires a mutable binding");
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(
@@ -73,7 +73,7 @@ fn immutable_boxed_frame_resume_is_rejected() {
             let a = next(&mut *source);\n\
             drop a;\n\
         }\n";
-    let diagnostics = compile_mir_test_source("stability_immutable_boxed_frame.lang", source)
+    let diagnostics = compile_source("stability_immutable_boxed_frame.lang", source)
         .expect_err("an exclusive borrow through an immutable box requires `@`");
     assert!(
         diagnostics.iter().any(|diagnostic| matches!(

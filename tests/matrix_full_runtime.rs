@@ -1,11 +1,8 @@
 //! Full runtime acceptance for `examples/row_pipeline.lang` plus focused
 //! element-projection coverage.
 //!
-//! These tests compile through `driver::compile_mir_test_source`, which performs
-//! parsing, typing, lowering, and MIR verification. They then build a
-//! `RuntimeProgram` directly and execute `main` through `Machine`, bypassing
-//! the abstract capability worklist. The concrete loan, layout, and source
-//! write checks are enforced entirely by the interpreter.
+//! The full example runs through the checked driver with its standard output.
+//! The focused fixtures use raw MIR execution to inspect concrete loan failures.
 
 #[path = "support/program.rs"]
 pub mod program;
@@ -13,7 +10,7 @@ pub mod program;
 use std::collections::BTreeMap;
 
 use program::body_id as body_of;
-use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, compile_source, CompiledProgram};
 use some_lang::ids::{AllocationId, BodyId, CellId, FieldId, LoanOriginId, TypeDefId};
 use some_lang::mir::BodyKind;
 use some_lang::runtime::{
@@ -38,6 +35,10 @@ fn execute_compiled(compiled: &CompiledProgram) -> Run {
     let body = *compiled.body_of.get(&main).expect("main body");
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(body);
+    snapshot(&machine, outcome)
+}
+
+fn snapshot(machine: &Machine, outcome: ExecutionOutcome) -> Run {
     let live = machine
         .storage()
         .iter_allocations()
@@ -61,7 +62,7 @@ fn execute_compiled(compiled: &CompiledProgram) -> Run {
 }
 
 fn execute(source: &str) -> Run {
-    let compiled = compile_mir_test_source("regression_matrix_full_runtime.lang", source)
+    let compiled = compile_source("regression_matrix_full_runtime.lang", source)
         .unwrap_or_else(|diagnostics| panic!("expected compiled MIR, got {diagnostics:?}"));
     execute_compiled(&compiled)
 }
@@ -319,15 +320,27 @@ fn element_borrows(trace: &TraceSink) -> Vec<ElementBorrow> {
 }
 
 #[test]
-fn full_row_pipeline_executes_through_the_runtime_bypassing_the_checker() {
-    let compiled = compile_mir_test_source(
+fn full_row_pipeline_executes_with_standard_output_and_a_concrete_trace() {
+    let compiled = compile_source(
         "row_pipeline.lang",
         include_str!("../examples/row_pipeline.lang"),
     )
     .unwrap_or_else(|diagnostics| {
         panic!("row_pipeline must lower and type-check: {diagnostics:?}")
     });
-    let run = execute_compiled(&compiled);
+    let checked = some_lang::driver::check_main(compiled, &Default::default()).unwrap();
+    let compiled = &checked.program;
+    let mut run = None;
+    let outcome = some_lang::driver::execute_checked_with_observer(
+        &checked,
+        ExecutionLimits::unlimited(),
+        |machine, result| {
+            if let Some(result) = result {
+                run = Some(snapshot(machine, result.clone()));
+            }
+        },
+    );
+    let run = run.unwrap_or_else(|| panic!("{outcome:?}"));
 
     match &run.outcome {
         ExecutionOutcome::Returned { .. } => {}

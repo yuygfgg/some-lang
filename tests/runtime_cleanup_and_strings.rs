@@ -47,14 +47,13 @@ fn run_checked(name: &str, text: &str, limits: ExecutionLimits) -> (ExecutionOut
     }
 }
 
-fn run_direct(name: &str, text: &str) -> (ExecutionOutcome, Vec<u8>) {
+fn run_direct(name: &str, text: &str) -> ExecutionOutcome {
     let program = compile(name, text);
     let runtime = build_runtime_program(&program);
     let main = body_id(&program, "main");
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(main);
-    let output = machine.output().to_vec();
-    (outcome, output)
+    outcome
 }
 
 fn returned_output(outcome: &ExecutionOutcome) -> &[u8] {
@@ -428,7 +427,11 @@ fn main() -> void {
 
 #[test]
 fn yielded_shared_reference_allows_resume_after_item_drop() {
-    let (outcome, output) = run_direct("fix2_shared_yield_resume.lang", SHARED_YIELD_RESUME);
+    let (outcome, output) = run_checked(
+        "fix2_shared_yield_resume.lang",
+        SHARED_YIELD_RESUME,
+        ExecutionLimits::unlimited(),
+    );
     assert!(
         matches!(outcome, ExecutionOutcome::Returned { .. }),
         "{outcome:?}"
@@ -459,7 +462,7 @@ fn main() -> void {
 
 #[test]
 fn live_yielded_exclusive_reference_still_blocks_resume() {
-    let (outcome, _) = run_direct("fix2_live_exclusive_yield.lang", LIVE_EXCLUSIVE_YIELD);
+    let outcome = run_direct("fix2_live_exclusive_yield.lang", LIVE_EXCLUSIVE_YIELD);
     match outcome {
         ExecutionOutcome::ResourceViolation { violation, .. } => {
             assert_eq!(violation.kind, ResourceErrorKind::ExternalSurvivor);

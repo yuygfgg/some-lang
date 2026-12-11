@@ -4388,7 +4388,6 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::Clear => Some(IntrinsicCall::Clear),
         IntrinsicKind::Boxed => Some(IntrinsicCall::Boxed),
         IntrinsicKind::Unbox => Some(IntrinsicCall::Unbox),
-        IntrinsicKind::TestEmit => Some(IntrinsicCall::TestEmit),
         IntrinsicKind::ParseI64 => Some(IntrinsicCall::ParseI64),
         IntrinsicKind::Abort => Some(IntrinsicCall::Abort),
         IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull | IntrinsicKind::BitCast => {

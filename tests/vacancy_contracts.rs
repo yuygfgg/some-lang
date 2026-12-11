@@ -10,7 +10,7 @@ pub mod program;
 
 use program::{capability_rejection as rejected, checked as accepted};
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::compile_mir_test_source;
+use some_lang::driver::compile_source;
 
 const UPDATE_VACANT: &str = r#"
 enum E { Bad }
@@ -266,7 +266,7 @@ fn vacancy_marker_requires_a_vacancy_permitting_parameter() {
              }}\n\
          }}\n"
     );
-    let diagnostics = compile_mir_test_source("vacancy_marker_unpermitted.lang", &source)
+    let diagnostics = compile_source("vacancy_marker_unpermitted.lang", &source)
         .expect_err("the vacant marker needs a vacancy-permitting parameter");
     assert!(
         diagnostics.iter().any(|diagnostic| {

@@ -15,8 +15,8 @@ use program::checked as accepts;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, ResourceLimitCode, TypeCode};
 use some_lang::driver::{
-    check_main, classify_diagnostics, compile_mir_test_source, run_cli, CliOutcome,
-    EXIT_SOURCE_REJECTED, EXIT_SUCCESS, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    check_main, classify_diagnostics, compile_source, run_cli, CliOutcome, EXIT_SOURCE_REJECTED,
+    EXIT_SUCCESS, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::source::SourceMap;
 
@@ -56,7 +56,7 @@ fn check_cli(contents: &str) -> (CliOutcome, SourceMap) {
 }
 
 fn diagnostics(name: &str, source: &str) -> Vec<Diagnostic> {
-    match compile_mir_test_source(name, source) {
+    match compile_source(name, source) {
         Err(diagnostics) => diagnostics,
         Ok(program) => match check_main(program, &AnalysisLimits::default()) {
             Ok(_) => panic!("expected `{name}` to be rejected"),

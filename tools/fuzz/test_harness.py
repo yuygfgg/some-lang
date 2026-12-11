@@ -7,11 +7,11 @@ import harness
 
 
 class HarnessTests(unittest.TestCase):
-    def test_run_program_enables_mir_test_output(self):
+    def test_run_program_uses_standard_output(self):
         binary, source = Path("compiler"), Path("input.lang")
         with patch.object(harness, "run_cmd") as run:
             harness.run_program(binary, source, 1)
-            run.assert_called_once_with(binary, ["run", "--test-output", source], 1)
+            run.assert_called_once_with(binary, ["run", source], 1)
 
     def test_runtime_budget_class_uses_the_stderr_diagnostic(self):
         success = {"rc": 0, "out": b"", "err": b"", "timeout": False}

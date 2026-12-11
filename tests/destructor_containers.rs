@@ -22,11 +22,7 @@ fn run(program: &str, output: &[u8]) {
     let mut sources = SourceMap::new();
     let result = SomeLangDriver::new(
         &mut sources,
-        [
-            "run".to_owned(),
-            "--test-output".to_owned(),
-            path.to_str().unwrap().to_owned(),
-        ],
+        ["run".to_owned(), path.to_str().unwrap().to_owned()],
     )
     .run();
     assert_eq!(result.code, EXIT_SUCCESS, "{}", result.render(&sources));
@@ -37,8 +33,8 @@ fn run(program: &str, output: &[u8]) {
     #[cfg(feature = "native")]
     {
         use some_lang::analysis::AnalysisLimits;
-        use some_lang::driver::{check_main, compile_mir_test_file};
-        let program = compile_mir_test_file(&mut SourceMap::new(), &path, None).unwrap();
+        use some_lang::driver::{check_main, compile_file};
+        let program = compile_file(&mut SourceMap::new(), &path, None).unwrap();
         let checked = check_main(program, &AnalysisLimits::default()).unwrap();
         let result = native::run(&checked, false).unwrap();
         assert!(

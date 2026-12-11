@@ -7,13 +7,13 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, CheckedProgram, CompiledProgram,
+    check_main, compile_source, execute_checked, CheckedProgram, CompiledProgram,
 };
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, ObservedValue};
 
 pub fn compile(name: &str, source: &str) -> CompiledProgram {
-    compile_mir_test_source(name, source)
+    compile_source(name, source)
         .unwrap_or_else(|diagnostics| panic!("expected {name} to compile, got {diagnostics:?}"))
 }
 
@@ -95,4 +95,35 @@ pub fn prepare_all(program: &CompiledProgram) -> PreparedBodyShapeTable {
         );
     }
     prepared
+}
+
+/// Inspect the final concrete state of a checked execution, including its C host output.
+pub fn inspect<T>(
+    program: &CheckedProgram,
+    finish: impl FnOnce(&some_lang::runtime::Machine) -> T,
+) -> (ExecutionOutcome, T) {
+    let mut finish = Some(finish);
+    let mut state = None;
+    let outcome = some_lang::driver::execute_checked_with_observer(
+        program,
+        ExecutionLimits::unlimited(),
+        |machine, result| {
+            if result.is_some() {
+                state = Some(finish.take().unwrap()(machine));
+            }
+        },
+    );
+    let state =
+        state.unwrap_or_else(|| panic!("execution failed before entering MIR: {outcome:?}"));
+    (outcome, state)
+}
+
+pub fn live_values(machine: &some_lang::runtime::Machine) -> Vec<ObservedValue> {
+    machine
+        .storage()
+        .iter_cells()
+        .filter(|(cell, _)| machine.storage().is_live(*cell))
+        .map(|(cell, _)| machine.storage().observe(cell))
+        .filter(|value| !matches!(value, ObservedValue::Vacant))
+        .collect()
 }

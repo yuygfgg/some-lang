@@ -1,10 +1,10 @@
 //! Capability checks across frame completion and shared-package handoff.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source};
+use some_lang::driver::{check_main, compile_source};
 
 fn check(source: &str) -> Vec<String> {
-    let program = compile_mir_test_source("parallel.lang", source).expect("typed MIR");
+    let program = compile_source("parallel.lang", source).expect("typed MIR");
     match check_main(program, &AnalysisLimits::default()) {
         Ok(_) => Vec::new(),
         Err(errors) => errors.into_iter().map(|d| d.message).collect(),

@@ -140,7 +140,7 @@ fn unknown_function_with_destructuring_is_a_source_rejection() {
 #[test]
 fn abort_run_is_not_an_error_and_preserves_stdout() {
     let path = fixture("tests/cases/regression/valid_run/abort_exit_three.lang");
-    let outcome = run(&["run", "--test-output", &path]);
+    let outcome = run(&["run", &path]);
     assert_eq!(
         outcome.code, EXIT_SOURCE_ABORT,
         "abort run must exit 3, got {}",

@@ -640,8 +640,6 @@ pub enum IntrinsicCall {
     Boxed,
     /// Move the payload out of a box.
     Unbox,
-    /// Append the exact bytes of a `&[u8]` argument.
-    TestEmit,
     /// Parse an `i64` from a byte string.
     ParseI64,
     /// Stop with a source abort and no successor.
@@ -697,7 +695,7 @@ impl IntrinsicCall {
 
 /// Transfer one checked intrinsic call.
 ///
-/// `test_emit`, `parse_i64` and `len` release the input loan after the call. The intrinsic
+/// `parse_i64` and `len` release the input loan after the call. The intrinsic
 /// array operations still move whole element packages into or out of one base
 /// array slot: they use the coarse aggregate, while explicit `Index` places use
 /// the prepared element-family approximation (one family per base, with D10
@@ -962,8 +960,7 @@ fn apply_intrinsic(
         | IntrinsicCall::AtomicWrite
         | IntrinsicCall::AtomicArithmetic
         | IntrinsicCall::Cancel
-        | IntrinsicCall::CancellationState
-        | IntrinsicCall::TestEmit => {
+        | IntrinsicCall::CancellationState => {
             for argument in arguments {
                 if let Some(mode) = argument.convention.reference_mode() {
                     // These operations borrow their inputs only for the call.
@@ -5876,13 +5873,28 @@ fn key_after_operation(
             source,
             destination,
         } => {
-            let source_position = direct_carrier_position(shape, body, *source);
-            let destination_position = direct_carrier_position(shape, body, *destination);
+            // A frame in a field or an array element has its own state position.
+            // Move the incoming frame's suspension state along with its storage.
+            let position = |place| {
+                direct_carrier_position(shape, body, place).or_else(|| {
+                    let (slot, _) = place_slot(shape, body, base.may()?, base.must()?, place)?;
+                    // A coarse indexed place may resolve to its enclosing aggregate.
+                    // Only a prepared field of the moved type denotes the frame itself.
+                    if shape.field_value_type(slot)? != shape.place_value_type(place)? {
+                        return None;
+                    }
+                    shape.frame_state_position(slot)
+                })
+            };
+            let source_position = position(*source);
+            let destination_position = position(*destination);
             let label = source_position
                 .map(|position| key.label_at(position))
                 .unwrap_or(ObservationLabel::Inactive);
-            let destination_key =
-                install_carrier_label(shape, body, *destination, key.clone(), label);
+            let destination_key = match destination_position {
+                Some(position) => key.with_label_at(position, label),
+                None => key,
+            };
             match source_position {
                 Some(position) if Some(position) != destination_position => {
                     destination_key.with_label_at(position, ObservationLabel::Inactive)

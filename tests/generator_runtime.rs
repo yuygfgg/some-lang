@@ -1,8 +1,8 @@
 //! Concrete generator frame execution regressions.
 //!
-//! Source programs are compiled with `compile_mir_test_source`, assembled with
-//! driver-produced frame layouts, and executed directly. Generator analysis
-//! remains deliberately unsupported, so these tests bypass `check_main`.
+//! Source programs are compiled with `compile_source`, assembled with
+//! driver-produced frame layouts, and executed directly to exercise concrete
+//! loan checks and inspect frame lifetimes.
 
 #[path = "support/program.rs"]
 pub mod program;
@@ -10,7 +10,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use some_lang::driver::{build_runtime_program, compile_mir_test_source, CompiledProgram};
+use some_lang::driver::{build_runtime_program, compile_source, CompiledProgram};
 use some_lang::ids::{
     BlockId, BodyId, CallSiteId, CleanupSetId, FrameStateId, IntrinsicId, ScopeId, TypeId,
     VariantId,
@@ -28,13 +28,12 @@ use program::body_id;
 use support::mir_builder::{frame_layout, value_argument, ProgramBuilder};
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("generators_runtime.lang", text)
+    compile_source("generators_runtime.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
 struct RunResult {
     outcome: ExecutionOutcome,
-    output: Vec<u8>,
     trace: some_lang::runtime::TraceSink,
     loans: usize,
     instructions: u64,
@@ -48,7 +47,6 @@ fn run_body(text: &str, name: &str) -> RunResult {
     let outcome = machine.execute(entry);
     RunResult {
         outcome,
-        output: machine.output().to_vec(),
         trace: machine.trace().clone(),
         loans: machine.loans().len(),
         instructions: machine.instruction_count(),
@@ -76,15 +74,15 @@ const COUNTER: &str = "gen counter(n: i64) -> i64 {\n\
 fn main() -> void {\n\
     let @g = counter(3);\n\
     let a0 = next(&mut g);\n\
-    match (move a0) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+    match (move a0) { Option::Some(v) => { if (v != 0) { abort(); } }, Option::None => { abort(); } }\n\
     let a1 = next(&mut g);\n\
-    match (move a1) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+    match (move a1) { Option::Some(v) => { if (v != 1) { abort(); } }, Option::None => { abort(); } }\n\
     let a2 = next(&mut g);\n\
-    match (move a2) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+    match (move a2) { Option::Some(v) => { if (v != 2) { abort(); } }, Option::None => { abort(); } }\n\
     let a3 = next(&mut g);\n\
-    match (move a3) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+    match (move a3) { Option::Some(_) => { abort(); }, Option::None => {} }\n\
     let a4 = next(&mut g);\n\
-    match (move a4) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+    match (move a4) { Option::Some(_) => { abort(); }, Option::None => {} }\n\
 }\n";
 
 #[test]
@@ -95,7 +93,6 @@ fn counter_yields_zero_one_two_then_none_twice() {
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(main);
     assert_eq!(returned(&outcome), &ObservedValue::Unit);
-    assert_eq!(machine.output(), b"012-1-1");
     assert_eq!(machine.activations().len(), 1);
 }
 
@@ -108,16 +105,16 @@ const SCRATCH_MUT: &str = "gen scratch_mut() -> &mut i64 {\n\
 fn main() -> void {\n\
     let @g = scratch_mut();\n\
     match (next(&mut g)) {\n\
-        Option::Some(item) => { *item = 5; print_i64(*item); },\n\
-        Option::None => { print_i64(-1); },\n\
+        Option::Some(item) => { *item = 5; if (*item != 5) { abort(); } },\n\
+        Option::None => { abort(); },\n\
     }\n\
     match (next(&mut g)) {\n\
-        Option::Some(item) => { *item = 9; print_i64(*item); },\n\
-        Option::None => { print_i64(-1); },\n\
+        Option::Some(item) => { *item = 9; if (*item != 9) { abort(); } },\n\
+        Option::None => { abort(); },\n\
     }\n\
     match (next(&mut g)) {\n\
-        Option::Some(item) => { print_i64(*item); },\n\
-        Option::None => { print_i64(-1); },\n\
+        Option::Some(_) => { abort(); },\n\
+        Option::None => {},\n\
     }\n\
 }\n";
 
@@ -125,7 +122,6 @@ fn main() -> void {\n\
 fn ending_a_yielded_loan_restores_internal_access_and_allows_resume() {
     let run = run_main(SCRATCH_MUT);
     assert_eq!(returned(&run.outcome), &ObservedValue::Unit);
-    assert_eq!(run.output, b"59-1");
     assert_eq!(run.loans, 0);
 }
 
@@ -208,13 +204,12 @@ fn moving_a_suspended_frame_without_address_requirements_is_allowed() {
         drop a;\n\
         let @h = move g;\n\
         match (next(&mut h)) {\n\
-            Option::Some(v) => { print_i64(v); },\n\
-            Option::None => { print_i64(-1); },\n\
+            Option::Some(v) => { if (v != 1) { abort(); } },\n\
+            Option::None => { abort(); },\n\
         }\n\
     }\n";
     let run = run_main(text);
     assert_eq!(returned(&run.outcome), &ObservedValue::Unit);
-    assert_eq!(run.output, b"1");
 }
 
 #[test]
@@ -405,7 +400,6 @@ fn instruction_limit_during_resume_is_incomplete_without_cleanup() {
 fn generator_execution_trace_is_deterministic() {
     let first = run_main(COUNTER);
     let second = run_main(COUNTER);
-    assert_eq!(first.output, second.output);
     assert_eq!(first.instructions, second.instructions);
     assert_eq!(first.trace.events(), second.trace.events());
     assert_eq!(first.trace.counts(), second.trace.counts());

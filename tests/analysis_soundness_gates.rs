@@ -12,13 +12,13 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 use some_lang::driver::{
-    check_main, compile_mir_test_source, dump_analysis, execute_checked, CheckedProgram,
+    check_main, compile_source, dump_analysis, execute_checked, CheckedProgram,
 };
 use some_lang::ids::{SlotId, StorageRoleId};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_mir_test_source(name, source) {
+    let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);
@@ -48,7 +48,7 @@ fn analysis_text(checked: &CheckedProgram) -> String {
 }
 
 fn assert_no_accepted_resource_violation(name: &str, source: &str) -> Option<ExecutionOutcome> {
-    let program = match compile_mir_test_source(name, source) {
+    let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);

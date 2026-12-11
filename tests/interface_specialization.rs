@@ -1,5 +1,5 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 #[cfg(feature = "native")]
@@ -27,7 +27,7 @@ fn implicit_cleanup_uses_the_interface_implementation_for_each_owner() {
             drop guard;
         }
     "#;
-    let program = compile_mir_test_source("specialized_drop.lang", source).unwrap();
+    let program = compile_source("specialized_drop.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     match execute_checked(&checked, ExecutionLimits::unlimited()) {
         ExecutionOutcome::Returned { output, .. } => assert_eq!(output, b"4y7"),
@@ -49,7 +49,7 @@ fn cleanup_checks_bounds_even_when_the_body_does_not_use_them() {
         drop<T:marker>(g:&mut Guard<T>) {}
         fn main()->void { let guard = Guard { value: true }; }
     "#;
-    let errors = compile_mir_test_source("invalid_drop.lang", source).unwrap_err();
+    let errors = compile_source("invalid_drop.lang", source).unwrap_err();
     assert!(
         errors
             .iter()
@@ -68,7 +68,7 @@ fn a_blanket_next_cannot_override_the_frame_item_type() {
             let result = next::<bool>(&mut frame);
         }
     "#;
-    let errors = compile_mir_test_source("overlapping_frame.lang", source).unwrap_err();
+    let errors = compile_source("overlapping_frame.lang", source).unwrap_err();
     assert!(
         errors.iter().any(|e| e.message.contains("prelude")),
         "{errors:?}"
@@ -85,7 +85,7 @@ fn erased_explicit_arguments_are_resolved_in_the_callers_scope() {
                  fn main()->void {{ let result = {}; }}",
                 call.replace("ARG", arg),
             );
-            let errors = compile_mir_test_source("erased_type.lang", &source).unwrap_err();
+            let errors = compile_source("erased_type.lang", &source).unwrap_err();
             assert!(
                 errors.iter().any(|e| e.message.contains(diagnostic)),
                 "{errors:?}"

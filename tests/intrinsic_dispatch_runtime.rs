@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, intrinsic_registry, CheckedProgram,
+    check_main, compile_source, execute_checked, intrinsic_registry, CheckedProgram,
     CompiledProgram, EXIT_SUCCESS,
 };
 use some_lang::ids::{BodyId, CallSiteId, IntrinsicId, TypeDefId};
@@ -32,7 +32,7 @@ use support::prelude::{intrinsic_id, unregistered_intrinsic_id};
 type Registry = BTreeMap<IntrinsicId, IntrinsicKind>;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("regression_runtime_intrinsics.lang", text)
+    compile_source("regression_runtime_intrinsics.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -75,7 +75,7 @@ impl Drop for TempSource {
 fn run_cli_source(contents: &str) -> Output {
     let source = TempSource::new(contents);
     Command::new(env!("CARGO_BIN_EXE_some-lang"))
-        .args(["run", "--test-output"])
+        .args(["run"])
         .arg(&source.path)
         .output()
         .expect("spawn some-lang run")
@@ -196,52 +196,26 @@ fn unsupported(output: ExecutionOutcome) -> Vec<u8> {
 }
 
 #[test]
-fn test_output_dispatches_by_id_with_a_never_destination() {
-    let program = compile("fn main() -> void {}\n");
-    let print = intrinsic_id(&program.definitions, "test_emit");
-    let print_outcome = run_intrinsic_call(
-        print,
-        registry(&[(print, IntrinsicKind::TestEmit)]),
-        true,
-        |builder| Some(Operand::Constant(builder.byte_string_constant(b"hello"))),
-    );
-    assert_eq!(output_of(print_outcome), b"hello");
-}
-
-#[test]
 fn explicit_registry_kind_wins_over_prelude_metadata() {
     let program = compile("fn main() -> void {}\n");
-    let print = intrinsic_id(&program.definitions, "test_emit");
-    let abort = intrinsic_id(&program.definitions, "abort");
-
-    let stopped = run_intrinsic_call(
-        print,
-        registry(&[(print, IntrinsicKind::Abort)]),
-        true,
-        |_| None,
-    );
+    let len = intrinsic_id(&program.definitions, "len");
+    let stopped = run_intrinsic_call(len, registry(&[(len, IntrinsicKind::Abort)]), true, |_| {
+        None
+    });
     assert!(matches!(stopped, ExecutionOutcome::Aborted { .. }));
-
-    let as_text = run_intrinsic_call(
-        abort,
-        registry(&[(abort, IntrinsicKind::TestEmit)]),
-        true,
-        |builder| Some(Operand::Constant(builder.byte_string_constant(b"text"))),
-    );
-    assert_eq!(output_of(as_text), b"text");
 }
 
 #[test]
 fn unregistered_and_deferred_intrinsic_ids_are_structured_unsupported() {
     let program = compile("fn main() -> void {}\n");
-    let print = intrinsic_id(&program.definitions, "test_emit");
+    let len = intrinsic_id(&program.definitions, "len");
     let abort = intrinsic_id(&program.definitions, "abort");
     let unknown = unregistered_intrinsic_id(&program.definitions);
 
     // A byte-string argument would make the old shape heuristic print.
     let unknown_output = unsupported(run_intrinsic_call(
         unknown,
-        registry(&[(print, IntrinsicKind::TestEmit)]),
+        registry(&[(len, IntrinsicKind::Len)]),
         false,
         |builder| {
             Some(Operand::Constant(
@@ -254,7 +228,7 @@ fn unregistered_and_deferred_intrinsic_ids_are_structured_unsupported() {
     // A registered id missing from an explicitly built registry is also
     // unregistered for that runtime.
     let strict_output = unsupported(run_intrinsic_call(
-        print,
+        len,
         registry(&[(abort, IntrinsicKind::Abort)]),
         true,
         |builder| {
@@ -360,9 +334,8 @@ fn cli_parse_i64_out_of_range_invalid_and_empty_are_err() {
 }
 
 #[test]
-fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup() {
+fn abort_intrinsic_dispatches_by_id_without_cleanup() {
     let definitions = compile("fn main() -> void {}\n").definitions;
-    let print = intrinsic_id(&definitions, "test_emit");
     let abort = intrinsic_id(&definitions, "abort");
 
     let mut builder = ProgramBuilder::new();
@@ -371,7 +344,6 @@ fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup()
     let i64_ty = builder.integer_type(IntType::I64);
     let never_ty = builder.types_mut().never();
     let signature = builder.register_signature(Vec::new(), void_ty, BodyKind::Function);
-    let text = builder.byte_string_constant(b"before abort");
     let one = builder.int_constant(i64_ty, 1);
     let body_id = {
         let mut body = builder.body_builder(signature, BodyKind::Function);
@@ -379,24 +351,13 @@ fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup()
         let _return_local = body.return_local(void_ty, scope);
         let x = body.binding(i64_ty, scope);
         let x_place = body.direct_place(x);
-        let print_destination = body.temporary(never_ty, scope);
-        let print_destination = body.direct_place(print_destination);
         let abort_destination = body.temporary(never_ty, scope);
         let abort_destination = body.direct_place(abort_destination);
         let call_block = body.block();
-        let after_print = body.block();
         let after_abort = body.block();
         body.set_current(call_block);
         body.emit_storage_live(x);
         body.emit_constant(one, x_place);
-        body.call(
-            CallSiteId::from_u32(0),
-            CallTarget::Intrinsic(print),
-            vec![value_argument(Operand::Constant(text))],
-            print_destination,
-            after_print,
-        );
-        body.set_current(after_print);
         body.call(
             CallSiteId::from_u32(1),
             CallTarget::Intrinsic(abort),
@@ -419,10 +380,7 @@ fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup()
         RuntimeLayouts::new(),
         program.bodies,
     )
-    .with_intrinsics(registry(&[
-        (print, IntrinsicKind::TestEmit),
-        (abort, IntrinsicKind::Abort),
-    ]))
+    .with_intrinsics(registry(&[(abort, IntrinsicKind::Abort)]))
     .with_prelude(RuntimePrelude {
         u8_type: Some(u8_ty),
         ..RuntimePrelude::default()
@@ -432,7 +390,7 @@ fn abort_intrinsic_dispatches_by_id_and_preserves_prior_output_without_cleanup()
     match outcome {
         ExecutionOutcome::Aborted { reason, output, .. } => {
             assert_eq!(reason.kind, AbortReasonKind::SourceAbort);
-            assert_eq!(output, b"before abort");
+            assert!(output.is_empty());
         }
         other => panic!("expected source abort, got {other:?}"),
     }
@@ -459,7 +417,6 @@ fn driver_registry_covers_every_registered_intrinsic_and_is_deterministic() {
     }
 
     for (name, kind) in [
-        ("test_emit", IntrinsicKind::TestEmit),
         ("abort", IntrinsicKind::Abort),
         ("array", IntrinsicKind::Array),
         ("parse_i64", IntrinsicKind::ParseI64),
@@ -506,7 +463,7 @@ fn source_prints_and_abort_run_through_the_built_registry_deterministically() {
 
 #[test]
 fn existing_source_body_ids_still_execute_after_registry_changes() {
-    let program = compile("fn main() -> void { print(\"ok\"); }\n");
+    let program = compile("fn main() -> void { if (len(\"ok\") != 2) { abort(); } }\n");
     let definition = program
         .definitions
         .value("main")
@@ -517,5 +474,8 @@ fn existing_source_body_ids_still_execute_after_registry_changes() {
     assert!(!runtime.intrinsics().is_empty());
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(main);
-    assert_eq!(output_of(outcome), b"ok");
+    assert!(
+        matches!(outcome, ExecutionOutcome::Returned { .. }),
+        "{outcome:?}"
+    );
 }

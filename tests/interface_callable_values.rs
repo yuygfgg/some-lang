@@ -1,9 +1,9 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn run(source: &str, expected: &[u8]) {
-    let compiled = compile_mir_test_source("callable.lang", source).unwrap();
+    let compiled = compile_source("callable.lang", source).unwrap();
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
     match execute_checked(&checked, ExecutionLimits::unlimited()) {
         ExecutionOutcome::Returned { output, .. } => assert_eq!(output, expected),
@@ -49,7 +49,7 @@ fn a_callback_checks_its_type_bounds_even_when_never_called() {
             fn main() -> void {{ {binding} }}
         "#
         );
-        let errors = compile_mir_test_source("bad_callback.lang", &source).unwrap_err();
+        let errors = compile_source("bad_callback.lang", &source).unwrap_err();
         assert!(
             errors
                 .iter()
@@ -139,7 +139,7 @@ fn unused_signatures_must_resolve_their_parameter_and_result_types() {
         "interface<T> fn hidden(x:&T)->Missing;",
     ] {
         let source = format!("{operation} fn main()->void {{}}");
-        let errors = compile_mir_test_source("unused_interface.lang", &source).unwrap_err();
+        let errors = compile_source("unused_interface.lang", &source).unwrap_err();
         assert!(
             errors.iter().any(|e| e.message.contains("Missing")),
             "{errors:?}"
@@ -169,7 +169,7 @@ fn the_operation_signature_can_return_a_type_hidden_in_its_receiver_bound() {
         );
     }
     let bad = format!("{declarations} impl doubled(x:&bool)->bool {{ true }} fn main()->void {{}}");
-    assert!(compile_mir_test_source("conflicting_hidden.lang", &bad).is_err());
+    assert!(compile_source("conflicting_hidden.lang", &bad).is_err());
 }
 
 #[test]
@@ -187,7 +187,7 @@ fn type_arguments_used_only_in_bounds_still_undergo_name_and_arity_checks() {
         ),
     ] {
         let source = format!("interface<T,O> fn cast(x:&T)->void; {item} fn main()->void {{}}");
-        let err = compile_mir_test_source("type_only_bound.lang", &source).unwrap_err();
+        let err = compile_source("type_only_bound.lang", &source).unwrap_err();
         assert!(err.iter().any(|e| e.message.contains(message)), "{err:?}");
     }
 }

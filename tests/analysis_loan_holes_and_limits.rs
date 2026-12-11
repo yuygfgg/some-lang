@@ -308,7 +308,7 @@ fn partition_entries_are_bounded_per_state_not_per_program() {
 fn main() -> void {
     let @x: i64 = 1;
     let y: i64 = x;
-    print_i64(y);
+    drop y;
 }
 "#;
     let program = compile("per_state_entries.lang", source);

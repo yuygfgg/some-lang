@@ -1,14 +1,10 @@
-use some_lang::driver::{build_runtime_program, compile_mir_test_source};
+use some_lang::driver::{build_runtime_program, compile_source};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
 fn execute(source: &str) -> ExecutionOutcome {
-    let program = compile_mir_test_source("destructor.lang", source).expect("typed program");
-    let main = program.body_of[&program.entry_main().unwrap().def_id];
-    Machine::new(
-        &build_runtime_program(&program),
-        ExecutionLimits::with_instruction_limit(10_000),
-    )
-    .execute(main)
+    let program = compile_source("destructor.lang", source).expect("typed program");
+    let checked = some_lang::driver::check_main(program, &Default::default()).unwrap();
+    some_lang::driver::execute_checked(&checked, ExecutionLimits::unlimited())
 }
 
 fn returns(source: &str, expected: &[u8]) {
@@ -164,16 +160,22 @@ fn main() -> void {
 
 #[test]
 fn unchecked_execution_rejects_receiver_reentry_through_a_helper() {
-    let outcome = execute(
+    let program = compile_source(
+        "reentry.lang",
         r#"
 struct Guard { n: i64; }
 fn replace(p: &mut Guard) -> void { *p = Guard { n: 5 }; }
-drop(g: &mut Guard) { print_i64((*g).n); replace(g); }
+drop(g: &mut Guard) { if ((*g).n != 4) { abort(); } replace(g); }
 fn main() -> void { let g = Guard { n: 4 }; drop g; }
 "#,
-    );
-    match outcome {
-        ExecutionOutcome::ResourceViolation { output, .. } => assert_eq!(output, b"4"),
+    )
+    .unwrap();
+    let main = program.body_of[&program.entry_main().unwrap().def_id];
+    let runtime = build_runtime_program(&program);
+    match Machine::new(&runtime, ExecutionLimits::unlimited()).execute(main) {
+        ExecutionOutcome::ResourceViolation { violation, .. } => {
+            assert!(violation.message.contains("destructor"), "{violation:?}")
+        }
         other => panic!("expected a resource violation before reentry, got {other:?}"),
     }
 }

@@ -7,13 +7,13 @@
 //! vacated array element is a concrete hole: container operations must skip it,
 //! while accessing the hole itself must still violate initialization.
 
-use some_lang::driver::{build_runtime_program, compile_mir_test_source};
+use some_lang::driver::{build_runtime_program, compile_source};
 use some_lang::runtime::{
     AbortReasonKind, ExecutionLimit, ExecutionLimits, ExecutionOutcome, Machine, ResourceErrorKind,
 };
 
 fn execute(name: &str, source: &str) -> ExecutionOutcome {
-    let compiled = compile_mir_test_source(name, source).unwrap_or_else(|diagnostics| {
+    let compiled = compile_source(name, source).unwrap_or_else(|diagnostics| {
         panic!("expected `{name}` to produce typed MIR, got {diagnostics:?}")
     });
     let runtime = build_runtime_program(&compiled);
@@ -27,15 +27,12 @@ fn execute(name: &str, source: &str) -> ExecutionOutcome {
     machine.execute(body)
 }
 
-fn returned_output(name: &str, source: &str) -> Vec<u8> {
-    match execute(name, source) {
-        ExecutionOutcome::Returned { output, .. } => output,
-        other => panic!("expected `{name}` to return normally, got {other:?}"),
-    }
-}
-
 fn returned(name: &str, source: &str) {
-    let _ = returned_output(name, source);
+    let outcome = execute(name, source);
+    assert!(
+        matches!(outcome, ExecutionOutcome::Returned { .. }),
+        "{name}: {outcome:?}"
+    );
 }
 
 fn aborted_as(name: &str, source: &str, expected: AbortReasonKind) {
@@ -89,14 +86,10 @@ fn main() -> void {
         Result::Ok(()) => { },
         Result::Err(E::Bad) => { },
     }
-    print_i64(x);
+    if (x != 2) { abort(); }
 }
 "#;
-    assert_eq!(
-        returned_output("vacant_call", source),
-        b"2",
-        "the vacant marker must still pass the exclusive reference into the callee"
-    );
+    returned("vacant_call", source);
 }
 
 #[test]
@@ -108,18 +101,14 @@ fn main() -> void {{
     match (update_vacant(vacant &mut state.data, |old: i64| {{
         if (old < 0) {{ Result::Err(E::Bad) }} else {{ Result::Ok(old + 1) }}
     }})) {{
-        Result::Ok(()) => {{ print_i64(state.data); }},
+        Result::Ok(()) => {{ if (state.data != 2) {{ abort(); }} }},
         Result::Err(E::Bad) => {{ abort(); }},
     }}
     drop state;
 }}
 "
     );
-    assert_eq!(
-        returned_output("vacant_update_ok", &source),
-        b"2",
-        "the callee must receive the referent and store the repaired value"
-    );
+    returned("vacant_update_ok", &source);
 }
 
 #[test]
@@ -137,14 +126,10 @@ fn main() -> void {
         Result::Err(E::Bad) => { },
     }
     x = 7;
-    print_i64(x);
+    if (x != 7) { abort(); }
 }
 "#;
-    assert_eq!(
-        returned_output("vacant_error_repair", source),
-        b"7",
-        "a marked error edge may leave the target vacant for the caller to repair"
-    );
+    returned("vacant_error_repair", source);
 }
 
 #[test]
@@ -158,11 +143,11 @@ fn take(vacant slot: &mut Array<i64>) -> Result<void, i64> {
 fn main() -> void {
     let @a: Array<i64> = [1, 2];
     let r = take(vacant &mut a);
-    print_i64(len(&a[..]) as i64);
+    if (len(&a[..]) as i64 != 2) { abort(); }
     drop r;
 }
 "#;
-    assert_eq!(returned_output("vacant_restore_array", source), b"2");
+    returned("vacant_restore_array", source);
 }
 
 #[test]
@@ -181,11 +166,11 @@ fn swap(slot: &mut Array<i64>) -> Result<void, i64> {
 fn main() -> void {
     let @a: Array<i64> = [1, 2];
     let r = swap(&mut a);
-    print_i64(len(&a[..]) as i64);
+    if (len(&a[..]) as i64 != 1) { abort(); }
     drop r;
 }
 "#;
-    assert_eq!(returned_output("vacant_deref_store", source), b"1");
+    returned("vacant_deref_store", source);
 }
 
 #[test]
@@ -207,11 +192,11 @@ fn main() -> void {
     let @a: Array<i64> = [1, 2, 3];
     let v = move a[0];
     push(&mut a, 5);
-    print_i64(len(&a[..]) as i64);
-    print_i64(v);
+    if (len(&a[..]) as i64 != 4) { abort(); }
+    if (v != 1) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("hole_push", source), b"41");
+    returned("hole_push", source);
 }
 
 #[test]
@@ -222,11 +207,11 @@ fn main() -> void {
     let x = move a[1];
     drop x;
     let y = remove(&mut a, 2);
-    print_i64(y);
+    if (y != 3) { abort(); }
     drop a;
 }
 "#;
-    assert_eq!(returned_output("hole_remove_tail", source), b"3");
+    returned("hole_remove_tail", source);
 }
 
 #[test]
@@ -285,10 +270,10 @@ fn main() -> void {
     let x = move arr[0].a;
     drop x;
     push(&mut arr, P { a: 5, b: 6 });
-    print_i64(arr[1].b);
+    if (arr[1].b != 4) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("hole_record_push", source), b"4");
+    returned("hole_record_push", source);
 }
 
 #[test]
@@ -301,10 +286,10 @@ fn main() -> void {
     let x = move a[0];
     drop x;
     push(&mut a, boxed(3));
-    print_i64(len(&a[..]) as i64);
+    if (len(&a[..]) as i64 != 3) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("hole_box_push", source), b"3");
+    returned("hole_box_push", source);
 }
 
 #[test]
@@ -315,12 +300,12 @@ fn main() -> void {
     let x = move a[1];
     drop x;
     let r = &a;
-    print_i64(len(&(*r)[..]) as i64);
+    if (len(&(*r)[..]) as i64 != 3) { abort(); }
     drop r;
     drop a;
 }
 "#;
-    assert_eq!(returned_output("hole_whole_ref", source), b"3");
+    returned("hole_whole_ref", source);
 }
 
 #[test]
@@ -343,13 +328,13 @@ fn main() -> void {
     let @b = boxed(5);
     {
         let r = &b;
-        print_i64(**r);
+        if (**r != 5) { abort(); }
     }
     let v = unbox(move b);
-    print_i64(v);
+    if (v != 5) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("box_unbox_move", source), b"55");
+    returned("box_unbox_move", source);
 }
 
 #[test]
@@ -358,10 +343,10 @@ fn box_deref_write_then_read() {
 fn main() -> void {
     let @b = boxed(1);
     *b = 5;
-    print_i64(*b);
+    if (*b != 5) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("box_deref_write", source), b"5");
+    returned("box_deref_write", source);
 }
 
 #[test]
@@ -370,13 +355,13 @@ fn matrix_empty_rows_and_columns_keep_member_identity() {
 fn main() -> void {
     let @m: Matrix<i64> = matrix_from_values(0, 3, []);
     let v = matrix_rows(&mut m);
-    print_i64(row_count(&v) as i64);
-    print_i64(column_count(&v) as i64);
+    if (row_count(&v) as i64 != 0) { abort(); }
+    if (column_count(&v) as i64 != 3) { abort(); }
     drop v;
     drop m;
 }
 "#;
-    assert_eq!(returned_output("matrix_empty_rows", empty_rows), b"03");
+    returned("matrix_empty_rows", empty_rows);
 
     let zero_columns = r#"
 fn main() -> void {
@@ -401,13 +386,13 @@ fn main() -> void {
     let v = matrix_rows(&mut m);
     let (a, b) = split_rows(move v, 0);
     let @whole = recombine_rows(move a, move b);
-    print_i64(row_count(&whole) as i64);
-    print_i64(column_count(&whole) as i64);
+    if (row_count(&whole) as i64 != 2) { abort(); }
+    if (column_count(&whole) as i64 != 2) { abort(); }
     drop whole;
     drop m;
 }
 "#;
-    assert_eq!(returned_output("matrix_full_recombine", source), b"22");
+    returned("matrix_full_recombine", source);
 }
 
 #[test]
@@ -472,15 +457,11 @@ fn main() -> void {
     let offset: i64 = 10;
     let f = |v: i64| v + offset;
     let g = f;
-    print_i64(f(1));
-    print_i64(g(2));
+    if (f(1) != 11) { abort(); }
+    if (g(2) != 12) { abort(); }
 }
 "#;
-    assert_eq!(
-        returned_output("closure_scalar_copy", source),
-        b"1112",
-        "copying a scalar capture must leave the source closure and copy independent"
-    );
+    returned("closure_scalar_copy", source);
 }
 
 #[test]
@@ -489,10 +470,10 @@ fn closure_copy_with_empty_environment_reproduces_the_body() {
 fn main() -> void {
     let f = |v: i64| v + 1;
     let g = f;
-    print_i64(g(2));
+    if (g(2) != 3) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("closure_empty_copy", source), b"3");
+    returned("closure_empty_copy", source);
 }
 
 #[test]
@@ -503,10 +484,10 @@ fn main() -> void {
     let r = &x;
     let f = |v: i64| v + *r;
     let g = f;
-    print_i64(g(2));
+    if (g(2) != 12) { abort(); }
 }
 "#;
-    assert_eq!(returned_output("closure_shared_copy", source), b"12");
+    returned("closure_shared_copy", source);
 }
 
 #[test]
@@ -518,14 +499,10 @@ fn main() -> void {
     let f = |v: i64| v + *r;
     let g = f;
     drop f;
-    print_i64(g(2));
+    if (g(2) != 12) { abort(); }
 }
 "#;
-    assert_eq!(
-        returned_output("closure_shared_copy_survives_drop", source),
-        b"12",
-        "dropping the original closure must not end a loan the copy still holds"
-    );
+    returned("closure_shared_copy_survives_drop", source);
 }
 
 #[test]

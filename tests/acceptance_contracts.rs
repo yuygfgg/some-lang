@@ -1,7 +1,7 @@
 //! Plan 15.3/15.4 acceptance assertions that were not previously explicit.
 //!
 //! These tests use only the compiler driver and public runtime APIs. They
-//! execute the matrix example without the abstract checker so the concrete
+//! observe the checked matrix example at MIR boundaries so the concrete
 //! trace is the oracle, and they exercise the solver plus source-level
 //! initialization/reference negatives.
 
@@ -19,7 +19,9 @@ use some_lang::analysis::{
     ContextShape, PreparedBodyShapeTable, ProgramAnalysis, RoleAllocator,
 };
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
-use some_lang::driver::{build_runtime_program, CompiledProgram};
+use some_lang::driver::{
+    build_runtime_program, execute_checked_with_observer, CheckedProgram, CompiledProgram,
+};
 use some_lang::ids::{
     AllocationId, BlockId, BodyId, CallSiteId, CellId, FieldId, LoanInstanceId, LoanOriginId,
     ProgramPoint, SlotId, StorageRoleId,
@@ -114,6 +116,10 @@ fn execute_compiled(compiled: &CompiledProgram) -> Run {
     let main = body_of(compiled, "main");
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
     let outcome = machine.execute(main);
+    snapshot(&machine, outcome)
+}
+
+fn snapshot(machine: &Machine, outcome: ExecutionOutcome) -> Run {
     let live = machine
         .storage()
         .iter_allocations()
@@ -134,6 +140,24 @@ fn execute_compiled(compiled: &CompiledProgram) -> Run {
         live,
         observed,
     }
+}
+
+fn checked_row_pipeline() -> CheckedProgram {
+    accepted(
+        "row_pipeline.lang",
+        include_str!("../examples/row_pipeline.lang"),
+    )
+}
+
+fn run_row_pipeline(program: &CheckedProgram) -> Run {
+    let mut run = None;
+    let outcome =
+        execute_checked_with_observer(program, ExecutionLimits::unlimited(), |machine, result| {
+            if let Some(result) = result {
+                run = Some(snapshot(machine, result.clone()));
+            }
+        });
+    run.unwrap_or_else(|| panic!("row pipeline failed before execution: {outcome:?}"))
 }
 
 fn execute_source(name: &str, source: &str) -> Run {
@@ -272,11 +296,9 @@ fn is_suspension(event: &TraceEvent) -> bool {
 
 #[test]
 fn row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit() {
-    let compiled = compile(
-        "row_pipeline.lang",
-        include_str!("../examples/row_pipeline.lang"),
-    );
-    let run = execute_compiled(&compiled);
+    let checked = checked_row_pipeline();
+    let run = run_row_pipeline(&checked);
+    let compiled = &checked.program;
     assert!(
         matches!(run.outcome, ExecutionOutcome::Returned { .. }),
         "row_pipeline must return normally, got {:?}",
@@ -542,11 +564,9 @@ fn row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit() {
 
 #[test]
 fn recombined_groups_allow_a_fresh_full_view_without_rerunning_the_classifier() {
-    let compiled = compile(
-        "row_pipeline.lang",
-        include_str!("../examples/row_pipeline.lang"),
-    );
-    let run = execute_compiled(&compiled);
+    let checked = checked_row_pipeline();
+    let run = run_row_pipeline(&checked);
+    let compiled = &checked.program;
     assert!(
         matches!(run.outcome, ExecutionOutcome::Returned { .. }),
         "row_pipeline must return normally, got {:?}",
@@ -621,15 +641,10 @@ fn recombined_groups_allow_a_fresh_full_view_without_rerunning_the_classifier() 
 
 #[test]
 fn row_pipeline_destroys_zip_before_children_and_children_before_view_reborrows() {
-    let compiled = compile(
-        "row_pipeline.lang",
-        include_str!("../examples/row_pipeline.lang"),
-    );
-    let runtime = build_runtime_program(&compiled);
-    let main = body_of(&compiled, "main");
+    let checked = checked_row_pipeline();
+    let compiled = &checked.program;
     let zip_body = body_of(&compiled, "zip");
-    let cells_body = body_of(&compiled, "cells_mut");
-    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
+    let cells_body = body_of(compiled, "cells_mut");
 
     let mut seen_zip = false;
     let mut zip_gone_at = None;
@@ -639,54 +654,61 @@ fn row_pipeline_destroys_zip_before_children_and_children_before_view_reborrows(
     let mut tail_reborrow_at = None;
     let mut previous_trace_len = 0usize;
 
-    let outcome = machine.execute_with_boundary(main, |machine| {
-        let at = machine.instruction_count();
-        let mut zip_live = 0usize;
-        let mut children = Vec::new();
-        for (cell, _) in machine.storage().iter_cells() {
-            if !machine.storage().is_live(cell) {
-                continue;
+    let outcome = execute_checked_with_observer(
+        &checked,
+        ExecutionLimits::unlimited(),
+        |machine, outcome| {
+            if outcome.is_some() {
+                return;
             }
-            if let Ok(RuntimeValue::GeneratorFrame {
-                body, completed, ..
-            }) = machine.storage().value(cell)
-            {
-                if *body == zip_body {
-                    zip_live += 1;
-                } else if *body == cells_body {
-                    children.push((*body, *completed));
+            let at = machine.instruction_count();
+            let mut zip_live = 0usize;
+            let mut children = Vec::new();
+            for (cell, _) in machine.storage().iter_cells() {
+                if !machine.storage().is_live(cell) {
+                    continue;
+                }
+                if let Ok(RuntimeValue::GeneratorFrame {
+                    body, completed, ..
+                }) = machine.storage().value(cell)
+                {
+                    if *body == zip_body {
+                        zip_live += 1;
+                    } else if *body == cells_body {
+                        children.push((*body, *completed));
+                    }
                 }
             }
-        }
-        if zip_live > 0 {
-            seen_zip = true;
-        }
-        if seen_zip && zip_live == 0 && zip_gone_at.is_none() {
-            zip_gone_at = Some(at);
-            state_at_zip_gone = Some(children.clone());
-        }
-        if !children.is_empty() {
-            seen_children = true;
-        }
-        if seen_children && children.is_empty() && children_gone_at.is_none() {
-            children_gone_at = Some(at);
-        }
-        let events = machine.trace().events();
-        for event in &events[previous_trace_len..] {
-            if let TraceEvent::ElementBorrowed {
-                row: 2,
-                column: 0,
-                source_row: 4,
-                ..
-            } = event
-            {
-                if zip_gone_at.is_some() && tail_reborrow_at.is_none() {
-                    tail_reborrow_at = Some(at);
+            if zip_live > 0 {
+                seen_zip = true;
+            }
+            if seen_zip && zip_live == 0 && zip_gone_at.is_none() {
+                zip_gone_at = Some(at);
+                state_at_zip_gone = Some(children.clone());
+            }
+            if !children.is_empty() {
+                seen_children = true;
+            }
+            if seen_children && children.is_empty() && children_gone_at.is_none() {
+                children_gone_at = Some(at);
+            }
+            let events = machine.trace().events();
+            for event in &events[previous_trace_len..] {
+                if let TraceEvent::ElementBorrowed {
+                    row: 2,
+                    column: 0,
+                    source_row: 4,
+                    ..
+                } = event
+                {
+                    if zip_gone_at.is_some() && tail_reborrow_at.is_none() {
+                        tail_reborrow_at = Some(at);
+                    }
                 }
             }
-        }
-        previous_trace_len = events.len();
-    });
+            previous_trace_len = events.len();
+        },
+    );
 
     assert!(
         matches!(outcome, ExecutionOutcome::Returned { .. }),

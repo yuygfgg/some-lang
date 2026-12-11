@@ -88,7 +88,7 @@ fn nonterminating_run_hits_the_default_limit_and_exits_two() {
          }\n",
     );
     let path = source.display();
-    let (output, elapsed) = run_with_deadline(&["run", "--test-output", &path], RUNAWAY_DEADLINE);
+    let (output, elapsed) = run_with_deadline(&["run", &path], RUNAWAY_DEADLINE);
 
     assert!(
         elapsed < RUNAWAY_DEADLINE,
@@ -118,10 +118,7 @@ fn nonterminating_run_hits_the_default_limit_and_exits_two() {
 #[test]
 fn row_pipeline_still_runs_to_completion_under_the_default_limit() {
     let path: &Path = &workspace().join("examples/row_pipeline.lang");
-    let (output, _) = run_with_deadline(
-        &["run", "--test-output", &path.to_string_lossy()],
-        ROW_PIPELINE_DEADLINE,
-    );
+    let (output, _) = run_with_deadline(&["run", &path.to_string_lossy()], ROW_PIPELINE_DEADLINE);
 
     assert_eq!(
         output.status.code(),

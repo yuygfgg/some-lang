@@ -1,7 +1,6 @@
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_file, compile_mir_test_source as compile_source, execute_checked,
-    CheckedProgram,
+    check_main, compile_file, compile_source, execute_checked, CheckedProgram,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::source::SourceMap;

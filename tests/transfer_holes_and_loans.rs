@@ -596,6 +596,9 @@ fn shared_call_restores_indexed_write() {
     assert_eq!(accepts_and_runs("shared_call_write.lang", "fn noop(x: &Array<i64>) -> void {} fn main() -> void { let @a: Array<i64> = [1]; noop(&a); a[0] = 9; print_i64(a[0]); }"), b"9");
 }
 
+#[path = "support/native.rs"]
+mod native;
+
 #[test]
 fn suspended_element_can_be_replaced_after_its_yield_is_dropped() {
     let generator =
@@ -613,7 +616,17 @@ fn suspended_element_can_be_replaced_after_its_yield_is_dropped() {
         "live_element_yield.lang",
         &format!("{prefix} a[0] = scratch(); drop x; }}"),
     );
-    assert_eq!(accepts_and_runs("replace_element.lang", &format!("{prefix} drop x; a[0] = scratch(); let y = next(&mut a[0]); match (move y) {{ Option::Some(v) => {{ print_i64(*v); }}, Option::None => {{}}, }} }}")), b"1");
+    let replace = format!("{prefix} drop x; a[0] = scratch(); let y = next(&mut a[0]);");
+    let read = format!("{replace} match (move y) {{ Option::Some(v) => {{ print_i64(*v); }}, Option::None => {{ abort(); }}, }} }}");
+    native::expect(
+        &accepts("replace_element.lang", &read),
+        &[false, true],
+        0,
+        b"1",
+    );
+
+    let conflicting = format!("{replace} match (move y) {{ Option::Some(v) => {{ let r = move v; let s = move v; }}, Option::None => {{}}, }} }}");
+    rejects("replace_element_conflict.lang", &conflicting);
 }
 
 #[test]

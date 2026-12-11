@@ -51,7 +51,7 @@ fn intrinsic_ids(program: &CompiledProgram) -> Vec<IntrinsicId> {
 
 fn prelude_for_analysis() -> Prelude {
     let mut types = TypeInterner::new();
-    Prelude::for_mir_tests(&mut types)
+    Prelude::new(&mut types)
 }
 
 struct TempSource {
@@ -152,7 +152,6 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("try_row_layout", IntrinsicKind::TryRowLayout),
         ("element_mut", IntrinsicKind::ElementMut),
         ("recombine_rows", IntrinsicKind::RecombineRows),
-        ("test_emit", IntrinsicKind::TestEmit),
         ("bit_cast", IntrinsicKind::BitCast),
         ("parse_i64", IntrinsicKind::ParseI64),
         ("abort", IntrinsicKind::Abort),
@@ -210,20 +209,20 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
 }
 
 #[test]
-fn print_and_abort_are_dispatched_by_intrinsic_id() {
+fn len_and_abort_are_dispatched_by_intrinsic_id() {
     let prelude = prelude_for_analysis();
 
-    let print_program = compile(
-        "analysis_fix_print_id.lang",
-        "fn main() -> void { print(\"ok\"); }\n",
+    let len_program = compile(
+        "analysis_fix_len_id.lang",
+        "fn main() -> void { let n = len(\"ok\"); }\n",
     );
-    let print_ids = intrinsic_ids(&print_program);
-    assert_eq!(print_ids.len(), 1);
-    assert_eq!(prelude.kind(print_ids[0]), Some(IntrinsicKind::TestEmit));
-    let print_report = analyze_main(&print_program, &AnalysisLimits::default())
-        .expect("print analysis via its intrinsic id");
-    assert!(!print_report.analysis.bad);
-    assert!(!print_report.analysis.may_abort);
+    let len_ids = intrinsic_ids(&len_program);
+    assert_eq!(len_ids.len(), 1);
+    assert_eq!(prelude.kind(len_ids[0]), Some(IntrinsicKind::Len));
+    let len_report = analyze_main(&len_program, &AnalysisLimits::default())
+        .expect("len analysis via its intrinsic id");
+    assert!(!len_report.analysis.bad);
+    assert!(!len_report.analysis.may_abort);
 
     let abort_program = compile(
         "analysis_fix_abort_id.lang",

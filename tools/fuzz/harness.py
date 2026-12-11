@@ -153,7 +153,7 @@ def check_program(binary: Path, path: Path, timeout: float) -> Dict[str, Any]:
 
 
 def run_program(binary: Path, path: Path, timeout: float) -> Dict[str, Any]:
-    return run_cmd(binary, ["run", "--test-output", path], timeout)
+    return run_cmd(binary, ["run", path], timeout)
 
 
 def dump_program(

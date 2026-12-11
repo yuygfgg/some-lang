@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked, run_cli,
-    CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    build_runtime_program, check_main, compile_source, execute_checked, run_cli, CheckedProgram,
+    CompiledProgram, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::ids::BodyId;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 use some_lang::source::SourceMap;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("audit2_runtime_cli.lang", text)
+    compile_source("audit2_runtime_cli.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -157,7 +157,7 @@ fn print_consumes_both_split_half_shared_views() {
         print(&*l);\n\
         print(&*r);\n\
     }\n";
-    assert_eq!(output_of(run_unchecked(source)), b"ABC");
+    assert_eq!(run_checked(source), b"ABC");
 }
 
 #[test]
@@ -231,35 +231,43 @@ fn componentwise_initialization_runs_and_partial_drop_skips_vacant_components() 
             r.a = 1;\n\
             r.b = 2;\n\
             drop r;\n\
-            print_i64(0);\n\
         }\n";
-    assert_eq!(output_of(run_unchecked(full)), b"0");
+    assert!(matches!(
+        run_unchecked(full),
+        ExecutionOutcome::Returned { .. }
+    ));
 
     let partial = "struct R { a: Box<i64>; b: Box<i64>; }\n\
         fn main() -> void {\n\
             let @r: R;\n\
             r.a = boxed(1);\n\
             drop r;\n\
-            print_i64(0);\n\
         }\n";
-    assert_eq!(output_of(run_unchecked(partial)), b"0");
+    assert!(matches!(
+        run_unchecked(partial),
+        ExecutionOutcome::Returned { .. }
+    ));
 
     let inline = "fn main() -> void {\n\
             let @a: [Box<i64>; 2];\n\
             a[0] = boxed(1);\n\
             a[1] = boxed(2);\n\
             drop a;\n\
-            print_i64(0);\n\
         }\n";
-    assert_eq!(output_of(run_unchecked(inline)), b"0");
+    assert!(matches!(
+        run_unchecked(inline),
+        ExecutionOutcome::Returned { .. }
+    ));
 
     let inline_partial = "fn main() -> void {\n\
             let @a: [Box<i64>; 2];\n\
             a[0] = boxed(1);\n\
             drop a;\n\
-            print_i64(0);\n\
         }\n";
-    assert_eq!(output_of(run_unchecked(inline_partial)), b"0");
+    assert!(matches!(
+        run_unchecked(inline_partial),
+        ExecutionOutcome::Returned { .. }
+    ));
 }
 
 #[test]

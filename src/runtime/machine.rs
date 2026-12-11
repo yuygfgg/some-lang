@@ -259,8 +259,6 @@ pub struct Machine<'a> {
     tasks: Tasks,
     #[cfg(unix)]
     foreign: foreign::ForeignExecution,
-    /// Bytes emitted by runtime operations.
-    pub output: Vec<u8>,
     /// Deterministic trace.
     pub trace: TraceSink,
     /// Execution budgets.
@@ -300,7 +298,6 @@ impl<'a> Machine<'a> {
             tasks: Tasks::default(),
             #[cfg(unix)]
             foreign: Default::default(),
-            output: Vec::new(),
             trace: TraceSink::new(),
             limits,
             next_activation: IdCounter::new(),
@@ -328,7 +325,7 @@ impl<'a> Machine<'a> {
     /// Execute one body and produce a complete outcome.
     ///
     /// The final activation and storage remain available for inspection until
-    /// the next execution. Each execution has its own budget, output, and trace.
+    /// the next execution. Each execution has its own budget and trace.
     pub fn execute(&mut self, entry: BodyId) -> ExecutionOutcome {
         self.execute_internal(entry, &mut |_| None)
     }
@@ -413,7 +410,7 @@ impl<'a> Machine<'a> {
                 Ok(Step::Returned(value)) => {
                     return ExecutionOutcome::Returned {
                         value,
-                        output: self.output.clone(),
+                        output: Vec::new(),
                     };
                 }
                 Err(error) => {
@@ -465,11 +462,6 @@ impl<'a> Machine<'a> {
     /// Access the activation stack.
     pub fn activations(&self) -> &[Activation] {
         &self.activations
-    }
-
-    /// Access emitted output bytes.
-    pub fn output(&self) -> &[u8] {
-        &self.output
     }
 
     /// Access the deterministic trace.
@@ -3455,22 +3447,6 @@ impl<'a> Machine<'a> {
                     reason: AbortReason::new(AbortReasonKind::SourceAbort, "source abort"),
                     span,
                 })
-            }
-            IntrinsicKind::TestEmit => {
-                let argument = arguments.first().ok_or_else(|| {
-                    InterpreterError::Runtime(RuntimeError::new(
-                        RuntimeErrorKind::TypeMismatch,
-                        "test_emit expects one byte view",
-                    ))
-                })?;
-                let bytes = self.take_intrinsic_bytes(caller_index, argument, span)?;
-                #[cfg(unix)]
-                if let Some(host) = &mut self.foreign.host {
-                    host.emit(&bytes).map_err(|e| {
-                        RuntimeError::new(RuntimeErrorKind::ForeignHost, e.to_string())
-                    })?;
-                }
-                self.output.extend_from_slice(&bytes);
             }
             IntrinsicKind::FfiIsNull => {
                 let [arg] = arguments else {
@@ -6592,31 +6568,6 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn take_intrinsic_bytes(
-        &mut self,
-        index: usize,
-        argument: &crate::mir::CallArgument,
-        span: Span,
-    ) -> ExecResult<Vec<u8>> {
-        let value = self.take_intrinsic_argument(index, argument, span)?;
-        match value {
-            RuntimeValue::Bytes(bytes) => Ok(bytes),
-            RuntimeValue::Reference(reference) => {
-                self.validate_reference(&reference)?;
-                let bytes = self.reference_byte_sequence(
-                    &reference,
-                    "print argument is not a byte sequence reference",
-                )?;
-                self.end_reference(reference.holder, &reference.loans);
-                Ok(bytes)
-            }
-            _ => Err(InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "print argument is not a byte sequence reference",
-            ))),
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn execute_generator_constructor(
         &mut self,
@@ -8024,7 +7975,7 @@ impl<'a> Machine<'a> {
         ExecutionOutcome::Incomplete {
             limit,
             point,
-            output: self.output.clone(),
+            output: Vec::new(),
         }
     }
 
@@ -8036,7 +7987,7 @@ impl<'a> Machine<'a> {
         match error {
             InterpreterError::Stalled => ExecutionOutcome::Stalled {
                 point: default_point,
-                output: self.output.clone(),
+                output: Vec::new(),
             },
             InterpreterError::Resource(mut violation) => {
                 if violation.kind == ResourceErrorKind::ResourceLimit {
@@ -8048,7 +7999,7 @@ impl<'a> Machine<'a> {
                 ExecutionOutcome::ResourceViolation {
                     violation,
                     trace: self.trace.id(),
-                    output: self.output.clone(),
+                    output: Vec::new(),
                 }
             }
             InterpreterError::Runtime(mut error) => {
@@ -8061,14 +8012,14 @@ impl<'a> Machine<'a> {
                 ExecutionOutcome::RuntimeError {
                     error,
                     trace: self.trace.id(),
-                    output: self.output.clone(),
+                    output: Vec::new(),
                 }
             }
             InterpreterError::Unsupported(feature) => ExecutionOutcome::Unsupported {
                 feature,
                 point: default_point,
                 trace: self.trace.id(),
-                output: self.output.clone(),
+                output: Vec::new(),
             },
             InterpreterError::Abort { reason, span } => {
                 self.trace.push(TraceEvent::Abort { kind: reason.kind });
@@ -8083,7 +8034,7 @@ impl<'a> Machine<'a> {
                     callers,
                     reason,
                     span,
-                    output: self.output.clone(),
+                    output: Vec::new(),
                 }
             }
             InterpreterError::Limit(limit) => self.outcome_incomplete(limit, default_point),

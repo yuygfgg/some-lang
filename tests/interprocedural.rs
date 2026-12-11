@@ -13,8 +13,8 @@ use some_lang::analysis::{
 };
 use some_lang::diagnostic::{DiagnosticCode, ResourceLimitCode};
 use some_lang::driver::{
-    analyze_main, check_main, compile_mir_test_source, dump_analysis, execute_checked,
-    AnalysisReport, CompiledProgram,
+    analyze_main, check_main, compile_source, dump_analysis, execute_checked, AnalysisReport,
+    CompiledProgram,
 };
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{BodyKind, CallArgument, CallTarget, Operand, TerminatorKind, TypedBody};
@@ -26,7 +26,7 @@ use some_lang::types::{IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("interprocedural.lang", text).unwrap_or_else(|diagnostics| {
+    compile_source("interprocedural.lang", text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled program, got {diagnostics:?}");
     })
 }
@@ -677,7 +677,7 @@ fn generic_identity_creates_one_context_per_type_argument() {
     arguments.dedup();
     assert_eq!(arguments.len(), 2);
 
-    let diagnostics = compile_mir_test_source(
+    let diagnostics = compile_source(
         "move.lang",
         "fn identity<T>(value: T) -> T { move value }\n\
          fn main() -> void {\n\

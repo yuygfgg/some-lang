@@ -66,7 +66,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file]\n",
-    "       some-lang run [--test-output] [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
+    "       some-lang run [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump mir|schema|analysis [file]\n",
     "       some-lang --help\n",
@@ -250,12 +250,7 @@ impl CheckedProgram {
 
 /// Run the complete source-to-finalized-MIR pipeline for one source string.
 pub fn compile_source(name: &str, text: &str) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_source_detailed(name, text, false).map_err(CompileFailure::into_diagnostics)
-}
-
-/// Compile a diagnostic fixture. Its output operations append to the MIR trace buffer.
-pub fn compile_mir_test_source(name: &str, text: &str) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_source_detailed(name, text, true).map_err(CompileFailure::into_diagnostics)
+    compile_source_detailed(name, text).map_err(CompileFailure::into_diagnostics)
 }
 
 /// Compile an entry and its transitive imports. The caller retains the source
@@ -266,27 +261,8 @@ pub fn compile_file(
     entry: &Path,
     std_root: Option<&Path>,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_file_with_sdk(sources, entry, std_root, false)
-}
-
-/// Compile a multi-file fixture with MIR test output enabled.
-pub fn compile_mir_test_file(
-    sources: &mut SourceMap,
-    entry: &Path,
-    std_root: Option<&Path>,
-) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    compile_file_with_sdk(sources, entry, std_root, true)
-}
-
-fn compile_file_with_sdk(
-    sources: &mut SourceMap,
-    entry: &Path,
-    std_root: Option<&Path>,
-    test_output: bool,
-) -> Result<CompiledProgram, Vec<Diagnostic>> {
     let packages = source_packages(entry, std_root).map_err(CompileFailure::into_diagnostics)?;
-    compile_path(sources, entry, std_root, test_output, packages)
-        .map_err(CompileFailure::into_diagnostics)
+    compile_path(sources, entry, std_root, packages).map_err(CompileFailure::into_diagnostics)
 }
 
 fn source_packages(entry: &Path, std_root: Option<&Path>) -> Result<Packages, CompileFailure> {
@@ -314,7 +290,6 @@ fn source_packages(entry: &Path, std_root: Option<&Path>) -> Result<Packages, Co
 pub(crate) fn compile_source_detailed(
     name: &str,
     text: &str,
-    test_output: bool,
 ) -> Result<CompiledProgram, CompileFailure> {
     let mut sources = SourceMap::new();
     let file = match sources.add_file(name, text) {
@@ -333,7 +308,7 @@ pub(crate) fn compile_source_detailed(
 
     let path = Path::new(name);
     let packages = source_packages(path, None)?;
-    compile_loaded(&mut sources, file, path, None, test_output, packages)
+    compile_loaded(&mut sources, file, path, None, packages)
 }
 
 fn compile_loaded(
@@ -341,16 +316,11 @@ fn compile_loaded(
     file: FileId,
     path: &std::path::Path,
     std_root: Option<&std::path::Path>,
-    test_output: bool,
     mut packages: Packages,
 ) -> Result<CompiledProgram, CompileFailure> {
     let mut types = TypeInterner::new();
     use crate::types::prelude::Prelude;
-    let prelude = if test_output {
-        Prelude::for_mir_tests(&mut types)
-    } else {
-        Prelude::new(&mut types)
-    };
+    let prelude = Prelude::new(&mut types);
     let (parsed, uses_interfaces, owners) =
         modules::load(sources, file, path, std_root, &prelude, &mut packages)?;
     let (parsed, interface_arguments) = if uses_interfaces {
@@ -994,14 +964,34 @@ pub fn execute_checked_with_inputs(
     limits: ExecutionLimits,
     inputs: &crate::native::LinkInputs,
 ) -> ExecutionOutcome {
-    execute_checked_with_location(checked, limits, inputs, true).0
+    execute_checked_with_location(checked, limits, inputs, true, None).0
 }
+
+/// Observe checked execution before each instruction and once with the final outcome.
+/// The observer has read-only access to the machine, including its execution trace.
+pub fn execute_checked_with_observer(
+    checked: &CheckedProgram,
+    limits: ExecutionLimits,
+    mut observer: impl FnMut(&Machine<'_>, Option<&ExecutionOutcome>),
+) -> ExecutionOutcome {
+    execute_checked_with_location(
+        checked,
+        limits,
+        &Default::default(),
+        true,
+        Some(&mut observer),
+    )
+    .0
+}
+
+type ExecutionObserver<'a> = dyn FnMut(&Machine<'_>, Option<&ExecutionOutcome>) + 'a;
 
 fn execute_checked_with_location(
     checked: &CheckedProgram,
     limits: ExecutionLimits,
     inputs: &crate::native::LinkInputs,
     capture_output: bool,
+    mut observer: Option<&mut ExecutionObserver<'_>>,
 ) -> (ExecutionOutcome, Span) {
     let Some(root_body) = checked
         .report
@@ -1023,7 +1013,11 @@ fn execute_checked_with_location(
         );
     };
     let runtime = build_runtime_program(&checked.program);
-    let mut machine = Machine::without_trace(&runtime, limits);
+    let mut machine = if observer.is_some() {
+        Machine::new(&runtime, limits)
+    } else {
+        Machine::without_trace(&runtime, limits)
+    };
     let host_error = |message: String| ExecutionOutcome::RuntimeError {
         error: RuntimeError::new(RuntimeErrorKind::ForeignHost, message),
         trace: TraceId::from_u64(0),
@@ -1035,7 +1029,10 @@ fn execute_checked_with_location(
         Ok(None) => {}
         Err(message) => return (host_error(message), Span::synthetic()),
     }
-    let mut outcome = machine.execute(root_body);
+    let mut outcome = match observer.as_mut() {
+        Some(observe) => machine.execute_with_boundary(root_body, |machine| observe(machine, None)),
+        None => machine.execute(root_body),
+    };
     #[cfg(unix)]
     match machine.finish_host(matches!(outcome, ExecutionOutcome::Returned { .. })) {
         Ok(Some(bytes)) => match &mut outcome {
@@ -1049,6 +1046,9 @@ fn execute_checked_with_location(
         },
         Ok(None) => {}
         Err(e) => outcome = host_error(e.to_string()),
+    }
+    if let Some(observe) = observer {
+        observe(&machine, Some(&outcome));
     }
     let span = machine
         .activations()
@@ -1382,7 +1382,6 @@ impl<'a> SomeLangDriver<'a> {
             sources,
             &input.source,
             invocation.selection.std_root.as_deref(),
-            invocation.test_output,
             input.packages,
         );
         if let Command::Dump(mode) = invocation.command {
@@ -1402,6 +1401,7 @@ impl<'a> SomeLangDriver<'a> {
                 ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
                 &invocation.link,
                 capture_output,
+                None,
             )),
             Command::Build => {
                 let ext = if invocation.build.emit_llvm {
@@ -1701,12 +1701,11 @@ fn compile_path(
     sources: &mut SourceMap,
     path: &Path,
     std_root: Option<&Path>,
-    test_output: bool,
     packages: Packages,
 ) -> Result<CompiledProgram, CompileFailure> {
     let file = load_file(sources, path)
         .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?;
-    compile_loaded(sources, file, path, std_root, test_output, packages)
+    compile_loaded(sources, file, path, std_root, packages)
 }
 
 fn source_error_code(error: &crate::source::SourceError) -> DiagnosticCode {

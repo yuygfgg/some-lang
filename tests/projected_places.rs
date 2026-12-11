@@ -12,7 +12,7 @@ pub mod program;
 use program::{body_id, compile, prepare_all};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked, CompiledProgram};
+use some_lang::driver::{check_main, compile_source, execute_checked, CompiledProgram};
 use some_lang::ids::PlaceId;
 use some_lang::mir::{Place, Projection, TypedBody};
 use some_lang::runtime::ExecutionOutcome;
@@ -104,7 +104,7 @@ fn exclusive_box_and_array_pointees_are_not_copyable() {
                    move x\n\
                }\n\
                fn main() -> void {}\n";
-    let diagnostics = compile_mir_test_source("projected_bad_copy.lang", bad)
+    let diagnostics = compile_source("projected_bad_copy.lang", bad)
         .expect_err("implicit copy of a Box pointee must be rejected");
     assert!(
         diagnostics.iter().any(
@@ -251,7 +251,7 @@ fn generic_parameter_pointee_is_not_implicitly_copyable() {
                    *r\n\
                }\n\
                fn main() -> void {}\n";
-    let diagnostics = compile_mir_test_source("projected_bad_generic_copy.lang", bad)
+    let diagnostics = compile_source("projected_bad_generic_copy.lang", bad)
         .expect_err("implicit copy of a generic parameter pointee must be rejected");
     assert!(
         diagnostics.iter().any(

@@ -9,7 +9,7 @@
 pub mod program;
 
 use program::run;
-use some_lang::driver::compile_mir_test_source;
+use some_lang::driver::compile_source;
 
 #[test]
 fn index_and_slice_bases_auto_dereference_one_reference_level() {
@@ -39,7 +39,7 @@ fn exclusive_parameter_reborrow_is_allowed_but_locals_still_need_move() {
     );
     assert_eq!(output, b"9");
 
-    let diagnostics = compile_mir_test_source(
+    let diagnostics = compile_source(
         "docs_local_needs_move.lang",
         "fn set(slot: &mut i64, v: i64) -> void { *slot = v; }\n\
          fn main() -> void { let @x: i64 = 1; let r = &mut x; set(r, 5); }\n",

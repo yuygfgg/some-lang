@@ -47,55 +47,52 @@ fn assert_not_returned(name: &str, text: &str) {
 fn a_vacated_box_payload_can_be_restored_through_its_handle() {
     // The exact audit2 repro. Direct `move *b` currently has a separate static
     // disposition, so exercise the concrete storage rule directly.
-    assert_eq!(
-        output_of(run_unchecked(
+    assert!(matches!(run_unchecked(
             "audit2_final_box_restore.lang",
-            "fn main() -> void { let @b = boxed(1); let x: i64 = move *b; *b = 9; print_i64(*b + x); }\n",
-        )),
-        b"10"
-    );
+            "fn main() -> void { let @b = boxed(1); let x: i64 = move *b; *b = 9; if (*b + x != 10) { abort(); } }\n",
+        ), ExecutionOutcome::Returned { .. }));
     // Restoring a moved aggregate payload rebuilds its components at the same
     // payload slot.
-    assert_eq!(
-        output_of(run_unchecked(
+    assert!(matches!(
+        run_unchecked(
             "audit2_final_box_aggregate_restore.lang",
             "struct P { x: i64; y: i64; }\n\
              fn main() -> void {\n\
                  let @b = boxed(P { x: 1, y: 2 });\n\
                  let p = move *b;\n\
                  *b = P { x: 3, y: 4 };\n\
-                 print_i64((*b).x + p.x);\n\
+                 if ((*b).x + p.x != 4) { abort(); }\n\
              }\n",
-        )),
-        b"4"
-    );
+        ),
+        ExecutionOutcome::Returned { .. }
+    ));
     // The exclusive reference that vacated the payload can restore it too.
-    assert_eq!(
-        output_of(run_unchecked(
+    assert!(matches!(
+        run_unchecked(
             "audit2_final_payload_ref_restore.lang",
             "fn main() -> void {\n\
                  let @b = boxed(1);\n\
                  let r = &mut *b;\n\
                  let x = move *r;\n\
                  *r = 9;\n\
-                 print_i64(*r + x);\n\
+                 if (*r + x != 10) { abort(); }\n\
              }\n",
-        )),
-        b"10"
-    );
+        ),
+        ExecutionOutcome::Returned { .. }
+    ));
     // A nested handle restored through the same outer payload.
-    assert_eq!(
-        output_of(run_unchecked(
+    assert!(matches!(
+        run_unchecked(
             "audit2_final_nested_box_restore.lang",
             "fn main() -> void {\n\
                  let @b = boxed(boxed(1));\n\
                  let x = move *b;\n\
                  *b = move x;\n\
-                 print_i64(**b);\n\
+                 if (**b != 1) { abort(); }\n\
              }\n",
-        )),
-        b"1"
-    );
+        ),
+        ExecutionOutcome::Returned { .. }
+    ));
 }
 
 #[test]

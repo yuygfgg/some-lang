@@ -1,9 +1,7 @@
 //! Source-level checks for scalar atomics and package handoff.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked,
-};
+use some_lang::driver::{build_runtime_program, check_main, compile_source, execute_checked};
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
@@ -12,7 +10,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 mod native;
 
 fn run(text: &str) -> ExecutionOutcome {
-    let program = compile_mir_test_source("parallel.lang", text).expect("valid typed MIR");
+    let program = compile_source("parallel.lang", text).expect("valid typed MIR");
     let checked = check_main(program, &AnalysisLimits::default()).expect("valid capability flow");
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
     #[cfg(feature = "native")]
@@ -161,7 +159,7 @@ fn main() -> void {
         Option::None => { abort(); },
     }
 }"#;
-    let program = compile_mir_test_source("yield.lang", src).unwrap();
+    let program = compile_source("yield.lang", src).unwrap();
     let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
     let runtime = build_runtime_program(&program);
     let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
@@ -192,7 +190,7 @@ fn main() -> void {
 }"#;
     assert_eq!(output(src), b"12");
 
-    let mut compiled = compile_mir_test_source("synthetic.lang", src).unwrap();
+    let mut compiled = compile_source("synthetic.lang", src).unwrap();
     let synthetic = some_lang::ids::SourceRef::new(some_lang::ids::Span::synthetic());
     for body in &mut compiled.bodies {
         for (_, block) in body.blocks.iter_mut() {
@@ -223,20 +221,20 @@ fn update(g: &Shared<i64>) -> i64 {
     }
 }
 
-fn main() -> void {
+fn main() -> void { trial(); }
+fn trial() -> i64 {
     let g = shared(0);
     let t = spawn(|| with (p = &g) update(p));
     let parent = update(&g);
     let child = join(move t);
-    print_i64(parent);
-    print_i64(child);
+    parent * 10 + child
 }"#;
-    let program = compile_mir_test_source("race.lang", src).unwrap();
+    let program = compile_source("race.lang", src).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let program = &checked.program;
     let runtime = build_runtime_program(program);
-    let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
-    for (child_first, expected) in [(true, b"10"), (false, b"01")] {
+    let main = program.body_of[&program.definitions.value("trial").unwrap().def_id];
+    for (child_first, expected) in [(true, 10), (false, 1)] {
         let mut machine = Machine::new(&runtime, ExecutionLimits::default());
         let mut saw_claim = false;
         let outcome = machine.execute_with_scheduler(main, |m| {
@@ -259,7 +257,10 @@ fn main() -> void {
         });
         assert!(saw_claim);
         match outcome {
-            ExecutionOutcome::Returned { output, .. } => assert_eq!(output, expected),
+            ExecutionOutcome::Returned {
+                value: some_lang::runtime::ObservedValue::Integer { bits, .. },
+                ..
+            } => assert_eq!(bits, expected),
             other => panic!("expected normal return, got {other:?}"),
         }
     }
@@ -274,20 +275,20 @@ fn exchange_values(x: &Atomic<i64>, y: &Atomic<i64>) -> i64 {
     atomic_store(x, 1);
     atomic_load(y)
 }
-fn main() -> void {
+fn main() -> void { trial(); }
+fn trial() -> i64 {
     let x = atomic(0);
     let y = atomic(0);
     let task = spawn(|| with (a = &x, b = &y) exchange_values(a, b));
     let other = exchange_values(&y, &x);
-    print_i64(join(move task));
-    print_i64(other);
+    join(move task) * 10 + other
 }"#;
     let checked = check_main(
-        compile_mir_test_source("store_load.lang", src).unwrap(),
+        compile_source("store_load.lang", src).unwrap(),
         &AnalysisLimits::default(),
     )
     .unwrap();
-    let main = checked.program.body_of[&checked.program.definitions.value("main").unwrap().def_id];
+    let main = checked.program.body_of[&checked.program.definitions.value("trial").unwrap().def_id];
     let runtime = build_runtime_program(&checked.program);
     // Each number chooses the parent (0) or child (1) for the next memory operation.
     for order in [
@@ -328,15 +329,19 @@ fn main() -> void {
             Some(target.0)
         });
         assert_eq!(step, 4, "schedule {order:?}");
-        let ExecutionOutcome::Returned { output, .. } = outcome else {
+        let ExecutionOutcome::Returned {
+            value: some_lang::runtime::ObservedValue::Integer { bits, .. },
+            ..
+        } = outcome
+        else {
             panic!("{outcome:?}");
         };
-        // The child reads y after its own store to x. Its result is printed first.
+        // The child reads y after its own store to x. Its result occupies the tens digit.
         let expected = match order {
-            [1, 1, 0, 0] => b"01",
-            [0, 0, 1, 1] => b"10",
-            _ => b"11",
+            [1, 1, 0, 0] => 1,
+            [0, 0, 1, 1] => 10,
+            _ => 11,
         };
-        assert_eq!(output, expected, "schedule {order:?}");
+        assert_eq!(bits, expected, "schedule {order:?}");
     }
 }

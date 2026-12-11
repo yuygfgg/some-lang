@@ -77,7 +77,7 @@ fn exported_guard_runs_its_destructor_at_explicit_drop_and_scope_exit() {
         ),
     ]);
     p.success(&["check"]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"1 2\n");
+    assert_eq!(p.success(&["run"]), b"1 2\n");
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn receiver_selectors_follow_import_visibility_and_preserve_call_order() {
         "#,
         ),
     ]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"123");
+    assert_eq!(p.success(&["run"]), b"123");
     p.write(
         "main.lang",
         "import ops as lib; fn main() -> void { let x = 1; x.lib::hidden(); }",
@@ -151,7 +151,7 @@ fn selectors_borrow_places_and_callable_fields_keep_their_call_syntax() {
         }
     "#,
     )]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"15");
+    assert_eq!(p.success(&["run"]), b"15");
     p.write(
         "main.lang",
         "fn add(c: &mut i64) -> void = .increment { *c += 1; }
@@ -197,7 +197,7 @@ fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
         }
     "#,
     )]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"14146");
+    assert_eq!(p.success(&["run"]), b"14146");
     p.write(
         "main.lang",
         "gen numbers() -> i64 { yield 1; }
@@ -231,7 +231,7 @@ fn shared_and_exclusive_receiver_selectors_dispatch_through_a_mutable_view() {
         }
     "#,
     )]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"677");
+    assert_eq!(p.success(&["run"]), b"677");
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn qualified_types_constructors_patterns_generics_and_entry_main() {
             fn helper() -> i64 { 999 }",
         ),
     ]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"42");
+    assert_eq!(p.success(&["run"]), b"42");
     p.success(&["check"]);
     for mode in ["mir", "schema", "analysis"] {
         assert!(!p.success(&["dump", mode]).is_empty(), "{mode}");
@@ -288,7 +288,7 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
         ),
         ("common.lang", "export fn shared_value() -> i64 { 8 }"),
     ]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"8");
+    assert_eq!(p.success(&["run"]), b"8");
     let (outcome, sources) = p.invoke(&["check"]);
     assert_eq!(outcome.code, EXIT_SUCCESS);
     assert_eq!(
@@ -313,7 +313,7 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
         "import left; import right; fn main() -> void {
         let collide = |n: i64| n + 1; print_i64(collide(8)); }",
     );
-    assert_eq!(p.success(&["run", "--test-output"]), b"9");
+    assert_eq!(p.success(&["run"]), b"9");
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn private_fields_keep_their_declaring_module_through_a_reexport() {
              fn main() -> void { let t = api::ticket(); print_i64(t.public_id); print_i64(api::value(t)); }",
         ),
     ]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"843");
+    assert_eq!(p.success(&["run"]), b"843");
     for body in [
         "let @t = api::ticket(); t.secret = 0;",
         "let t = api::ticket(); let r = &t.secret;",
@@ -520,7 +520,7 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
     p.rejected_at("nested/lib.lang", "cannot resolve import");
     let sdk = p.0.path().join("sdk");
     assert_eq!(
-        p.success(&["--std-root", sdk.to_str().unwrap(), "run", "--test-output"]),
+        p.success(&["--std-root", sdk.to_str().unwrap(), "run"]),
         b"sdk"
     );
     let entry = p.0.path().join("unsaved.lang");
@@ -542,7 +542,7 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
 fn splitting_the_row_pipeline_preserves_its_output() {
     let original = include_str!("../examples/row_pipeline.lang");
     let p = Project::new(&[("main.lang", original)]);
-    let expected = p.success(&["run", "--test-output"]);
+    let expected = p.success(&["run"]);
 
     let (library, main) = original.split_once("fn main()").unwrap();
     let (types, processing) = library.split_once("fn expect(").unwrap();
@@ -556,7 +556,7 @@ fn splitting_the_row_pipeline_preserves_its_output() {
     p.write("types.lang", &types);
     p.write("processing.lang", &processing);
     p.write("main.lang", &format!("import processing;\nfn main(){main}"));
-    assert_eq!(p.success(&["run", "--test-output"]), expected);
+    assert_eq!(p.success(&["run"]), expected);
 }
 
 #[test]
@@ -595,7 +595,7 @@ fn default_clone_preserves_values_and_allocates_distinct_owners() {
     "#,
     )]);
     p.success(&["check"]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"79358");
+    assert_eq!(p.success(&["run"]), b"79358");
 }
 
 #[test]
@@ -618,5 +618,5 @@ fn a_local_clone_can_use_the_qualified_library_operation() {
          fn clone(value: &i64) -> i64 { copying::clone(value) + 1 }
          fn main() -> void { let x = 5; print_i64(clone(&x)); print_i64(x.clone()); }",
     )]);
-    assert_eq!(p.success(&["run", "--test-output"]), b"65");
+    assert_eq!(p.success(&["run"]), b"65");
 }

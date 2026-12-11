@@ -1,5 +1,3 @@
-#![cfg(feature = "native")]
-
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{check_main, compile_source};
 #[path = "support/native.rs"]
@@ -8,13 +6,7 @@ mod native;
 fn expect_output(source: &str, expected: &[u8]) {
     let program = compile_source("native_calls.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
-    let output = native::run(&checked, false).unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, expected);
+    native::expect(&checked, &[false], 0, expected);
 }
 
 #[test]
@@ -122,9 +114,11 @@ fn retained_handles_publish_updates_between_workers() {
     );
 }
 
+#[cfg(feature = "native")]
 #[path = "support/native/scheduler_fixture.rs"]
 mod scheduler_fixture;
 
+#[cfg(feature = "native")]
 #[test]
 fn a_join_cycle_stalls_only_after_the_last_runnable_task_finishes() {
     let dir = tempfile::tempdir().unwrap();

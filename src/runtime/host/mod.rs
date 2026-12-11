@@ -192,12 +192,6 @@ impl Host {
             }
         }
     }
-    pub fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.stdout {
-            Some(file) => file.write_all(bytes),
-            None => std::io::stdout().lock().write_all(bytes),
-        }
-    }
     /// The host owns the only write end of the reply pipe. At EOF its
     /// exit status distinguishes an abort from an adapter/protocol failure.
     pub fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {

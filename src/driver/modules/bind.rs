@@ -20,10 +20,8 @@ pub(super) fn bind(
     exports: &BTreeMap<FileId, Names>,
     prefixes: &BTreeMap<FileId, String>,
     defaults: Option<&Names>,
-    test_output: bool,
 ) -> Result<Uses, Vec<Diagnostic>> {
     let mut binder = Binder {
-        test_output,
         uses: Uses::default(),
         defaults,
         visible,
@@ -46,7 +44,6 @@ pub(super) fn bind(
 struct Binder<'a> {
     defaults: Option<&'a Names>,
     uses: Uses,
-    test_output: bool,
     visible: &'a Names,
     exports: &'a BTreeMap<FileId, Names>,
     prefixes: &'a BTreeMap<FileId, String>,
@@ -170,25 +167,9 @@ impl<'a> Binder<'a> {
             if index != 0 {
                 return Err(name_error(span, format!("module does not export `{name}`")));
             }
-            if remaining == 1
-                && space == Namespace::Value
-                && (super::OUTPUT_NAMES.contains(&name)
-                    || self.test_output && name == "test_emit_i64")
-            {
-                let target = if self.test_output && name == "print" {
-                    "test_emit".into()
-                } else {
-                    self.uses.output = true;
-                    super::qualified(
-                        super::OUTPUT_MODULE,
-                        if self.test_output {
-                            "test_emit_i64"
-                        } else {
-                            name
-                        },
-                    )
-                };
-                return Ok(Some((index, target)));
+            if remaining == 1 && space == Namespace::Value && super::OUTPUT_NAMES.contains(&name) {
+                self.uses.output = true;
+                return Ok(Some((index, super::qualified(super::OUTPUT_MODULE, name))));
             }
             // Ordinary unresolved names, including the prelude, pass to the
             // existing type and value resolvers with their source spelling.

@@ -6,14 +6,14 @@ mod support;
 
 use program::{compile, run};
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::mir::body::BodyKind;
 use some_lang::mir::{BinaryOp, Operand};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use support::mir_builder::ProgramBuilder;
 
 fn errors(name: &str, text: &str) -> Vec<String> {
-    compile_mir_test_source(name, text)
+    compile_source(name, text)
         .err()
         .expect("expected source diagnostics")
         .into_iter()

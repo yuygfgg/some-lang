@@ -10,7 +10,7 @@ pub mod program;
 use program::compile;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn accepts_and_runs(name: &str, source: &str) {
@@ -24,7 +24,7 @@ fn accepts_and_runs(name: &str, source: &str) {
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_mir_test_source(name, source) {
+    let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert!(

@@ -5,13 +5,10 @@ pub mod program;
 
 use program::checked as accepts;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{
-    classify_diagnostics, compile_mir_test_source, EXIT_USAGE_IO_RESOURCE_LIMIT,
-};
+use some_lang::driver::{classify_diagnostics, compile_source, EXIT_USAGE_IO_RESOURCE_LIMIT};
 
 fn rejects(name: &str, source: &str) {
-    let diagnostics =
-        compile_mir_test_source(name, source).expect_err("expected a source rejection");
+    let diagnostics = compile_source(name, source).expect_err("expected a source rejection");
     assert!(
         diagnostics
             .iter()
@@ -187,8 +184,8 @@ fn top_level_never_parameter_controls_are_unchanged() {
 fn inference_constraint_limit_is_a_resource_limit() {
     let elements = vec!["1"; 50_000].join(", ");
     let source = format!("fn main() -> void {{ let a: Array<i64> = [{elements}]; drop a; }}");
-    let diagnostics = compile_mir_test_source("fix2_constraint_limit.lang", &source)
-        .expect_err("expected incomplete");
+    let diagnostics =
+        compile_source("fix2_constraint_limit.lang", &source).expect_err("expected incomplete");
     assert!(
         diagnostics
             .iter()

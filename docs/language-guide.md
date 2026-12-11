@@ -54,7 +54,7 @@ The CLI executable is `target/release/some-lang`. Its main commands are:
 
 ```sh
 some-lang check [file]
-some-lang run [--test-output] [file]
+some-lang run [file]
 some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang dump mir|schema|analysis [file]
 ```
@@ -89,13 +89,11 @@ hello
 **Native `build` vs. interpreter `run`:**
 - `check` parses, type-checks, and runs whole-program ownership analysis, exiting `0` silently on success.
 - `build` runs the same checks and compiles to a native executable that supports full I/O, tasks, and C FFI.
-- `run` interprets checked MIR with runtime ownership validation and uses the host C bindings for standard I/O. Pass `--test-output` to select the diagnostic output prelude for a test fixture.
+- `run` interprets checked MIR with runtime ownership validation and runs the same standard-library `print` and `print_i64` bodies as `build`. Their C bindings write to stdout. The CLI inherits the process streams, and the library execution API captures stdout bytes, including output written before an abort.
 
 ```sh
 some-lang run hello.lang
 ```
-
-In `--test-output` mode, `test_emit(bytes)` and `test_emit_i64(n)` (and `print`/`print_i64` as aliases) write into the interpreter's output buffer instead of calling the OS. The flag does not simulate files.
 
 ### Build a Native Executable
 
@@ -1656,7 +1654,7 @@ The generated adapter passes the C function pointer and a `void *` context point
 
 ```sh
 some-lang [--std-root DIR] check [file]
-some-lang [--std-root DIR] run [--test-output] [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
+some-lang [--std-root DIR] run [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] dump mir|schema|analysis [file]
 some-lang --help
@@ -1794,7 +1792,7 @@ fn main() -> void {
 }
 ```
 
-Running with `some-lang run --test-output` prints `start`, exits `2`, and reports:
+Running with `some-lang run` prints `start`, exits `2`, and reports:
 
 ```text
 start

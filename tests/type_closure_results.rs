@@ -9,7 +9,7 @@ pub mod program;
 use program::{checked as checks, compile};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 #[test]
@@ -52,7 +52,7 @@ fn runs(name: &str, source: &str, expected: &[u8]) {
 }
 
 fn rejects(name: &str, source: &str, needle: &str) {
-    let diagnostics = match compile_mir_test_source(name, source) {
+    let diagnostics = match compile_source(name, source) {
         Err(diagnostics) => diagnostics,
         Ok(program) => match check_main(program, &AnalysisLimits::default()) {
             Ok(_) => panic!("expected `{name}` to be rejected"),

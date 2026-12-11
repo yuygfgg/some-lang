@@ -11,7 +11,7 @@ pub mod program;
 use program::{checked as check, compile};
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, TypeCode};
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 
 fn accepts_and_aborts(name: &str, source: &str) {
@@ -157,7 +157,7 @@ fn copyable_shared_capture_closure_copies_dispatch() {
 
 #[test]
 fn copying_a_noncopyable_closure_capture_stays_a_type_error() {
-    let diagnostics = compile_mir_test_source(
+    let diagnostics = compile_source(
         "clo2_e04_closure_copy_noncopy.lang",
         "fn main() -> void {\n\
              let a: Array<i64> = [1];\n\

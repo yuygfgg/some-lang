@@ -408,7 +408,7 @@ fn long_diagnostics_bound_the_excerpt_and_the_number_shown() {
 #[test]
 fn zero_length_array_ends_inline_layout_expansion() {
     let source = TempSource::new("struct B { y: [B; 0]; n: i64; } fn main() -> void { let b = B { y: [], n: 5 }; print_i64(b.n); }");
-    let (outcome, sources) = run(&["run", "--test-output", &source.display()]);
+    let (outcome, sources) = run(&["run", &source.display()]);
     assert_eq!(outcome.code, EXIT_SUCCESS, "{}", outcome.render(&sources));
     assert_eq!(outcome.output, b"5");
 }

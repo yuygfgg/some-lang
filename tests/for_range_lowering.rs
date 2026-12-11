@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use program::{body_id, returned};
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::frontend::parse_source;
 use some_lang::ids::{BlockId, BodyId, DefId, LocalId, PlaceId};
 use some_lang::mir::body::{LocalRole, OperationKind, TerminatorKind};
@@ -345,7 +345,7 @@ fn continue_cleans_the_body_scope_and_targets_the_increment_block() {
 #[test]
 fn empty_and_reversed_ranges_execute_no_iterations() {
     for range in ["5..5", "7..5"] {
-        let program = compile_mir_test_source(
+        let program = compile_source(
             "for_range.lang",
             &format!(
                 "fn main() -> void {{}}\n\
@@ -363,18 +363,18 @@ fn empty_and_reversed_ranges_execute_no_iterations() {
 
 #[test]
 fn signed_and_unsigned_bounds_execute_with_their_own_comparison() {
-    let signed = compile_mir_test_source("for_range.lang", &sum_program("i64"))
+    let signed = compile_source("for_range.lang", &sum_program("i64"))
         .unwrap_or_else(|diagnostics| panic!("expected compilation, got {diagnostics:?}"));
     assert_integer(&run_compute(signed), IntType::I64, 10);
 
-    let unsigned = compile_mir_test_source("for_range.lang", &sum_program("u64"))
+    let unsigned = compile_source("for_range.lang", &sum_program("u64"))
         .unwrap_or_else(|diagnostics| panic!("expected compilation, got {diagnostics:?}"));
     assert_integer(&run_compute(unsigned), IntType::U64, 10);
 }
 
 #[test]
 fn mismatched_bound_types_are_rejected() {
-    let result = compile_mir_test_source(
+    let result = compile_source(
         "for_range.lang",
         "fn main() -> void {\n\
              let start: i64 = 0;\n\
@@ -394,7 +394,7 @@ fn mismatched_bound_types_are_rejected() {
 
 #[test]
 fn nested_range_loops_execute_the_product_of_the_ranges() {
-    let program = compile_mir_test_source(
+    let program = compile_source(
         "for_range.lang",
         "fn main() -> void {}\n\
          fn compute() -> i64 {\n\
@@ -440,7 +440,7 @@ fn range_lowering_is_deterministic() {
 
 #[test]
 fn range_index_is_typed_and_finalization_has_no_unresolved_requests() {
-    let program = compile_mir_test_source("for_range.lang", &sum_program("i64"))
+    let program = compile_source("for_range.lang", &sum_program("i64"))
         .unwrap_or_else(|diagnostics| panic!("expected compilation, got {diagnostics:?}"));
     let compute = typed_body(&program, "compute");
     let index_typed = compute.iter_locals().any(|(_, declaration)| {
@@ -482,7 +482,7 @@ fn range_for_main_checks_and_runs_and_compute_returns_ten() {
          sum\n\
      }\n";
     let checked = check_main(
-        compile_mir_test_source("for_range.lang", source)
+        compile_source("for_range.lang", source)
             .unwrap_or_else(|diagnostics| panic!("expected compilation, got {diagnostics:?}")),
         &AnalysisLimits::default(),
     )
@@ -491,15 +491,14 @@ fn range_for_main_checks_and_runs_and_compute_returns_ten() {
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
     assert!(matches!(outcome, ExecutionOutcome::Returned { .. }));
 
-    let program =
-        compile_mir_test_source("for_range.lang", source).expect("compile compute program");
+    let program = compile_source("for_range.lang", source).expect("compile compute program");
     assert_integer(&run_compute(program), IntType::I64, 10);
 }
 
 #[test]
 fn compute_body_lookup_is_by_declaration_not_index() {
     // Guards the helpers above against accidentally selecting `main`.
-    let program = compile_mir_test_source("for_range.lang", &sum_program("i64")).expect("compile");
+    let program = compile_source("for_range.lang", &sum_program("i64")).expect("compile");
     let main: DefId = program.definitions.value("main").unwrap().def_id;
     let compute: DefId = program.definitions.value("compute").unwrap().def_id;
     assert_ne!(main, compute);

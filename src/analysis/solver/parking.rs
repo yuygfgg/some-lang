@@ -453,7 +453,6 @@ fn intrinsic_no_park(kind: IntrinsicKind) -> bool {
             | TryRowLayout
             | ElementMut
             | RecombineRows
-            | TestEmit
             | BitCast
             | ParseI64
             | Abort

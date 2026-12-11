@@ -10,14 +10,13 @@ mod support;
 
 use program::checked as accepts;
 use some_lang::diagnostic::Diagnostic;
-use some_lang::driver::compile_mir_test_source;
+use some_lang::driver::compile_source;
 use some_lang::mir::{BodyKind, Operand, Projection};
 use some_lang::types::{IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn rejects_without_internal(name: &str, source: &str) -> Vec<Diagnostic> {
-    let diagnostics =
-        compile_mir_test_source(name, source).expect_err("expected a source rejection");
+    let diagnostics = compile_source(name, source).expect_err("expected a source rejection");
     assert!(
         diagnostics.iter().all(|diagnostic| !matches!(
             diagnostic.code,
@@ -380,7 +379,7 @@ fn never_index_lowers_without_invalid_mir() {
     // Lowering turns a diverging index operand into a diverging block, so the
     // verifier never sees a non-integer index. A boolean index is still a
     // source type error.
-    compile_mir_test_source(
+    compile_source(
         "fix2_never_index.lang",
         "fn main() -> void {\n\
              let a: [i64; 2] = [1, 2];\n\
@@ -388,7 +387,7 @@ fn never_index_lowers_without_invalid_mir() {
          }\n",
     )
     .expect("a never index should be lowered as a diverging path");
-    let diagnostics = compile_mir_test_source(
+    let diagnostics = compile_source(
         "fix2_bool_index.lang",
         "fn main() -> void {\n\
              let a: [i64; 2] = [1, 2];\n\

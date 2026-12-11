@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use program::checked;
 use some_lang::analysis::{AbstractState, BaseState, MayFact, MustFact, PartitionKey};
-use some_lang::driver::build_runtime_program;
+use some_lang::driver::execute_checked_with_observer;
 use some_lang::ids::{AllocationRoleId, CellId, LoanOriginId, LoanRoleId, SlotId, StorageRoleId};
 use some_lang::runtime::{
     ConcreteFootprint, ExecutionLimits, ExecutionOutcome, LoanStore, PermissionStore, Storage,
@@ -35,50 +35,55 @@ fn coverage(name: &str, text: &str) -> usize {
         .expect("root context")
         .key()
         .body;
-    let runtime = build_runtime_program(&checked.program);
-    let mut machine = some_lang::runtime::Machine::new(&runtime, ExecutionLimits::unlimited());
     let prepared = &checked.report.bodies_prepared;
     let mut first = true;
     let mut point_count = 0_usize;
     let mut failures: Vec<String> = Vec::new();
 
-    let outcome = machine.execute_with_boundary(root_body, |machine| {
-        let Some(activation) = machine.activations().last() else {
-            return;
-        };
-        if activation.body != root_body {
-            return;
-        }
-        if first {
-            // The entry boundary is the callable contract, before the concrete
-            // storage-live prologue. Coverage begins at the first MIR point.
-            first = false;
-            return;
-        }
-        let point = activation.point;
-        let Some(state) = checked
-            .report
-            .analysis
-            .contexts
-            .get(root)
-            .and_then(|context| context.nodes.get(&point))
-        else {
-            failures.push(format!(
-                "no abstract node for {} at block {} operation {}",
-                activation.body, point.block, point.operation
-            ));
-            return;
-        };
-        let observation = observe(machine, prepared);
-        let report = check_observation(&observation, state);
-        point_count += 1;
-        if !report.is_ok() {
-            failures.push(format!(
-                "{} at block {} operation {}: {:?}",
-                activation.body, point.block, point.operation, report.mismatches
-            ));
-        }
-    });
+    let outcome = execute_checked_with_observer(
+        &checked,
+        ExecutionLimits::unlimited(),
+        |machine, outcome| {
+            if outcome.is_some() {
+                return;
+            }
+            let Some(activation) = machine.activations().last() else {
+                return;
+            };
+            if activation.body != root_body {
+                return;
+            }
+            if first {
+                // The entry boundary is the callable contract, before the concrete
+                // storage-live prologue. Coverage begins at the first MIR point.
+                first = false;
+                return;
+            }
+            let point = activation.point;
+            let Some(state) = checked
+                .report
+                .analysis
+                .contexts
+                .get(root)
+                .and_then(|context| context.nodes.get(&point))
+            else {
+                failures.push(format!(
+                    "no abstract node for {} at block {} operation {}",
+                    activation.body, point.block, point.operation
+                ));
+                return;
+            };
+            let observation = observe(machine, prepared);
+            let report = check_observation(&observation, state);
+            point_count += 1;
+            if !report.is_ok() {
+                failures.push(format!(
+                    "{} at block {} operation {}: {:?}",
+                    activation.body, point.block, point.operation, report.mismatches
+                ));
+            }
+        },
+    );
 
     assert!(
         matches!(outcome, ExecutionOutcome::Returned { .. }),

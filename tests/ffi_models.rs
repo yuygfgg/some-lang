@@ -1,7 +1,7 @@
 //! Foreign models participate in capability checking and have no executable body.
 
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 #[test]
@@ -11,7 +11,7 @@ fn model_intrinsics_check_their_context_and_result_type() {
         ("extern \"C\" fn fake() -> i64 model { let x = model_unknown::<&i64>(); *x } fn main() -> void {}", "scalar or an opaque C handle"),
         ("fn main() -> void { let x = ffi_is_null(10); }", "requires an opaque C handle"),
     ] {
-        let diagnostics = compile_mir_test_source("ffi_model.lang", source).unwrap_err();
+        let diagnostics = compile_source("ffi_model.lang", source).unwrap_err();
         assert!(diagnostics.iter().any(|d| d.message.contains(message)), "{diagnostics:?}");
     }
 }
@@ -46,7 +46,7 @@ fn main() -> void {
     unsafe { visit(|value: i64| { drop value; }); }
 }
 "#;
-    let program = compile_mir_test_source("ffi_documented_models.lang", source).unwrap();
+    let program = compile_source("ffi_documented_models.lang", source).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
 }
 
@@ -63,7 +63,7 @@ fn main() -> void {
     print_i64(unsafe { choose(1, 2) } as i64);
 }
 "#;
-    let program = compile_mir_test_source("ffi_composed_models.lang", source).unwrap();
+    let program = compile_source("ffi_composed_models.lang", source).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
 }
 
@@ -77,7 +77,7 @@ fn main() -> void {
     if (unsafe { status() }) { n = 1; }
     print_i64(*p);
 }"#;
-    let program = compile_mir_test_source("ffi_condition.lang", source).unwrap();
+    let program = compile_source("ffi_condition.lang", source).unwrap();
     let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
     assert!(
         errors
@@ -98,7 +98,7 @@ fn main() -> void {
     let work = || with (a = move a) { let v = move a; drop v; };
     unsafe { visit(move work); }
 }"#;
-    let program = compile_mir_test_source("ffi_repeated.lang", source).unwrap();
+    let program = compile_source("ffi_repeated.lang", source).unwrap();
     let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
     assert!(
         errors
@@ -110,7 +110,7 @@ fn main() -> void {
         "while (model_unknown::<bool>()) { callback(); }",
         "callback();",
     );
-    let program = compile_mir_test_source("ffi_once.lang", &once).unwrap();
+    let program = compile_source("ffi_once.lang", &once).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
 }
 
@@ -118,7 +118,7 @@ fn main() -> void {
 fn interpreter_stops_before_any_statement_of_the_model() {
     let source = r#"extern "C" fn print_status() -> void model { print_i64(99); }
 fn main() -> void { print_i64(1); unsafe { print_status(); } }"#;
-    let program = compile_mir_test_source("ffi_interpreter.lang", source).unwrap();
+    let program = compile_source("ffi_interpreter.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let outcome = execute_checked(&checked, ExecutionLimits::default());
     assert!(
@@ -152,7 +152,7 @@ fn id<T>(value: T) -> T { move value }
         "let work = || { unsafe { acquire() } }; let t = spawn(move work); let db = join(move t);",
     ] {
         let source = format!("{binding} fn main() -> void {{ {main} }}");
-        let program = compile_mir_test_source("ffi_threads.lang", &source).unwrap();
+        let program = compile_source("ffi_threads.lang", &source).unwrap();
         let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
         assert!(errors.iter().any(|d| d.message.contains("thread-bound")), "{errors:?}");
     }
@@ -165,7 +165,7 @@ fn id<T>(value: T) -> T { move value }
         "let vals = [Option::Some(unsafe { acquire() }), Option::None]; let view = &vals[1..]; let item = view[0]; let t = spawn(|| with (v = move item) { drop v; }); join(move t);",
     ] {
         let source = format!("{binding} fn main() -> void {{ {main} }}");
-        let program = compile_mir_test_source("ffi_threads_local.lang", &source).unwrap();
+        let program = compile_source("ffi_threads_local.lang", &source).unwrap();
         check_main(program, &AnalysisLimits::default()).unwrap();
     }
 }
@@ -178,10 +178,9 @@ fn buffer_marshalling_requires_all_bytes_within_the_view() {
         drop a[0];
         let n = unsafe { examine(&a[1..3]) };
     }"#;
-    let program =
-        compile_mir_test_source("ffi_disjoint.lang", &format!("{model} {caller}")).unwrap();
+    let program = compile_source("ffi_disjoint.lang", &format!("{model} {caller}")).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
-    let program = compile_mir_test_source(
+    let program = compile_source(
         "ffi_hole.lang",
         &format!("{model} {}", caller.replace("1..3", "0..3")),
     )
@@ -193,7 +192,7 @@ fn main() -> void {
     drop a[0];
     unsafe { overwrite(&mut a[..]); }
 }"#;
-    let program = compile_mir_test_source("ffi_mut_hole.lang", mutable).unwrap();
+    let program = compile_source("ffi_mut_hole.lang", mutable).unwrap();
     assert!(check_main(program, &AnalysisLimits::default()).is_err());
 }
 
@@ -214,7 +213,7 @@ fn main() -> void {
     }
     release(move group);
 }"#;
-    let program = compile_mir_test_source("ffi_publish.lang", source).unwrap();
+    let program = compile_source("ffi_publish.lang", source).unwrap();
     let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
     assert!(
         errors.iter().any(|e| e.message.contains("publish")),

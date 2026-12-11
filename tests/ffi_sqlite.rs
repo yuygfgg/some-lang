@@ -1,5 +1,3 @@
-#![cfg(feature = "native")]
-
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -35,71 +33,70 @@ fn links_network(executable: &Path) -> bool {
     })
 }
 
+fn run_example(entry: &str, expected: &[u8], uses_network: bool) {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mir = native::run_command(
+        Command::new(CLI)
+            .current_dir(&examples)
+            .args(["run", "--entry", entry])
+            .env("SOME_WORKERS", "1"),
+    )
+    .unwrap();
+    assert_eq!(success(mir), expected);
+    if cfg!(feature = "native") {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("example");
+        success(
+            Command::new(CLI)
+                .current_dir(&examples)
+                .args(["build", "--entry", entry, "-O2", "-o"])
+                .arg(&executable)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(links_network(&executable), uses_network);
+        let output =
+            native::run_command(Command::new(executable).env("SOME_WORKERS", "1")).unwrap();
+        assert_eq!(success(output), expected);
+    }
+}
+
 #[test]
 fn sqlite_project_inserts_and_reads_notes() {
-    let dir = tempfile::tempdir().unwrap();
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let executable = dir.path().join("sqlite-example");
-    success(
-        Command::new(CLI)
-            .current_dir(&example)
-            .args(["build", "--entry", "sqlite-demo", "-O2", "-o"])
-            .arg(&executable)
-            .output()
-            .unwrap(),
-    );
-    assert!(!links_network(&executable));
-    assert_eq!(
-        success(Command::new(executable).output().unwrap()),
-        b"1 first note\n2 second note\n"
-    );
+    run_example("sqlite-demo", b"1 first note\n2 second note\n", false);
 }
 
 #[test]
 fn sqlite_returns_the_inserted_note_over_tcp() {
-    let dir = tempfile::tempdir().unwrap();
-    let exe = dir.path().join("tcp-notes");
-    success(
-        Command::new(CLI)
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples"))
-            .args(["build", "--entry", "tcp-notes", "-O2", "-o"])
-            .arg(&exe)
-            .output()
-            .unwrap(),
-    );
-    assert!(links_network(&exe));
-    let output = native::run_command(Command::new(exe).env("SOME_WORKERS", "1")).unwrap();
-    assert_eq!(success(output), b"note 1: hello over TCP\n");
+    run_example("tcp-notes", b"note 1: hello over TCP\n", true);
 }
 
 #[test]
 fn sqlite_package_supports_persistence_values_scopes_and_transactions() {
-    let dir = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let executable = dir.path().join("sqlite-tests");
-    success(
-        Command::new(CLI)
+    for action in ["run", "build"] {
+        if action == "build" && !cfg!(feature = "native") {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(CLI);
+        command
             .current_dir(dir.path())
-            .arg("build")
+            .arg(action)
             .arg(root.join("tests/fixtures/sqlite.lang"))
             .arg("--package-root")
-            .arg(root.join("packages/sqlite"))
-            .arg("-o")
-            .arg(&executable)
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(
-        success(
-            Command::new(executable)
-                .current_dir(dir.path())
-                .output()
-                .unwrap()
-        ),
-        b"ok\n"
-    );
-    let file = std::fs::read(dir.path().join("notes.db")).unwrap();
-    assert!(file.starts_with(b"SQLite format 3\0"));
+            .arg(root.join("packages/sqlite"));
+        if action == "build" {
+            let executable = dir.path().join("sqlite-tests");
+            success(command.arg("-o").arg(&executable).output().unwrap());
+            command = Command::new(executable);
+            command.current_dir(dir.path());
+        }
+        assert_eq!(success(native::run_command(&mut command).unwrap()), b"ok\n");
+        assert!(std::fs::read(dir.path().join("notes.db"))
+            .unwrap()
+            .starts_with(b"SQLite format 3\0"));
+    }
 }
 
 #[test]
@@ -134,6 +131,7 @@ fn live_statement_keeps_its_connection_borrowed() {
     );
 }
 
+#[cfg(feature = "native")]
 #[test]
 fn clang_checks_the_binding_prototype_before_replacing_the_executable() {
     let dir = tempfile::tempdir().unwrap();

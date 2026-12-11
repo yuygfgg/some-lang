@@ -1,9 +1,4 @@
-//! End-to-end regression coverage for string literals and the basic I/O and
-//! termination intrinsics (`print`, `print_i64`, `abort`).
-//!
-//! The cases stay self-contained on purpose. A future corpus change should add
-//! equivalent valid rows for `print("hello")`, `print_i64`, and `abort` once the
-//! corpus manifest owner accepts them; this file must not edit that manifest.
+//! End-to-end coverage for string literals, standard output and source aborts.
 
 #[path = "support/program.rs"]
 pub mod program;
@@ -11,23 +6,19 @@ pub mod program;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use program::body_id;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::dump_program;
 use some_lang::driver::{
-    check_main, compile_mir_test_source, execute_checked, run_cli, CheckedProgram, CompiledProgram,
+    check_main, compile_source, execute_checked, run_cli, CheckedProgram, CompiledProgram,
 };
 use some_lang::dump::DumpMode;
 use some_lang::mir::{Constant, ConstantPool};
-use some_lang::runtime::{
-    AbortReasonKind, ExecutionLimits, ExecutionOutcome, RuntimeLayouts, RuntimeProgram,
-    TraceEventKind,
-};
+use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 use some_lang::source::SourceMap;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("regression_intrinsics.lang", text)
+    compile_source("regression_intrinsics.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"))
 }
 
@@ -49,16 +40,6 @@ fn run_main(text: &str) -> Vec<u8> {
         &checked(text),
         ExecutionLimits::unlimited(),
     ))
-}
-
-fn runtime_for(program: CompiledProgram) -> RuntimeProgram {
-    RuntimeProgram::new(
-        program.signatures,
-        program.constants,
-        program.types,
-        RuntimeLayouts::new(),
-        program.bodies,
-    )
 }
 
 fn byte_storage_indices(pool: &ConstantPool) -> Vec<u32> {
@@ -204,26 +185,21 @@ fn main_example_checks_runs_with_exit_zero_and_exact_output() {
     assert_eq!(output_of(outcome), b"a42\n");
 
     let temp = TempSource::new(source);
-    let outcome = run_cli_args(&["run", "--test-output", &temp.display()]);
+    let outcome = run_cli_args(&["run", &temp.display()]);
     assert_eq!(outcome.code, some_lang::driver::EXIT_SUCCESS);
     assert_eq!(outcome.output, b"a42\n");
 }
 
 #[test]
 fn abort_returns_exit_three_without_source_cleanup() {
-    let source = "fn main() -> void {\n\
-                      let @x: i64 = 1;\n\
+    let source = "struct Guard {} drop(g: &mut Guard) { print(\"cleanup\"); }\n\
+                  fn main() -> void {\n\
+                      let guard = Guard {};\n\
                       let s = \"before abort\";\n\
                       print(s);\n\
                       abort();\n\
                   }\n";
-    let program = compile(source);
-    let main = body_id(&program, "main");
-    check_main(program, &AnalysisLimits::default()).expect("abort-only main checks");
-    let program = compile(source);
-    let runtime = some_lang::driver::build_runtime_program(&program);
-    let mut machine = some_lang::runtime::Machine::new(&runtime, ExecutionLimits::unlimited());
-    let outcome = machine.execute(main);
+    let outcome = execute_checked(&checked(source), ExecutionLimits::unlimited());
     match outcome {
         ExecutionOutcome::Aborted { reason, output, .. } => {
             assert_eq!(reason.kind, AbortReasonKind::SourceAbort);
@@ -231,11 +207,8 @@ fn abort_returns_exit_three_without_source_cleanup() {
         }
         other => panic!("expected source abort, got {other:?}"),
     }
-    assert_eq!(machine.trace().count(TraceEventKind::Cleanup), 0);
-    assert_eq!(machine.trace().count(TraceEventKind::StorageDead), 0);
-
     let temp = TempSource::new(source);
-    let outcome = run_cli_args(&["run", "--test-output", &temp.display()]);
+    let outcome = run_cli_args(&["run", &temp.display()]);
     assert_eq!(outcome.code, some_lang::driver::EXIT_SOURCE_ABORT);
     assert_eq!(outcome.output, b"before abort");
 }
@@ -284,25 +257,16 @@ fn output_and_trace_are_deterministic() {
                       print_i64(-1);\n\
                       print(\"y\");\n\
                   }\n";
-    let first = checked(source);
-    let first_output = output_of(execute_checked(&first, ExecutionLimits::unlimited()));
-    let second = checked(source);
-    let second_output = output_of(execute_checked(&second, ExecutionLimits::unlimited()));
-    assert_eq!(first_output, second_output);
-    assert_eq!(first_output, b"x-1y");
-
-    let first_program = compile(source);
-    let first_main = body_id(&first_program, "main");
-    let first_runtime = runtime_for(first_program);
-    let mut a = some_lang::runtime::Machine::new(&first_runtime, ExecutionLimits::unlimited());
-    let _ = a.execute(first_main);
-    let second_program = compile(source);
-    let second_main = body_id(&second_program, "main");
-    let second_runtime = runtime_for(second_program);
-    let mut b = some_lang::runtime::Machine::new(&second_runtime, ExecutionLimits::unlimited());
-    let _ = b.execute(second_main);
-    assert_eq!(a.trace().events(), b.trace().events());
-    assert_eq!(a.output(), b.output());
+    let run = || {
+        let (outcome, trace) = program::inspect(&checked(source), |machine| {
+            machine.trace().events().to_vec()
+        });
+        (output_of(outcome), trace)
+    };
+    let first = run();
+    assert_eq!(first.0, b"x-1y");
+    assert!(!first.1.is_empty());
+    assert_eq!(first, run());
 }
 
 #[test]

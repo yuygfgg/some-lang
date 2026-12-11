@@ -1,5 +1,5 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 #[cfg(feature = "native")]
@@ -7,7 +7,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 mod native;
 
 fn expect_output(source: &str, expected: &[u8]) {
-    let program = compile_mir_test_source("views.lang", source).unwrap();
+    let program = compile_source("views.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let outcome = execute_checked(&checked, ExecutionLimits::default());
     assert!(
@@ -61,7 +61,7 @@ fn shared_dynamic_receivers_carry_their_declared_thread_guarantees() {
     let source = format!(
         "{header} fn bad(v: &dyn Local) -> void {{ transferable(&v); }} fn main() -> void {{}}"
     );
-    let diagnostics = compile_mir_test_source("view.lang", &source).unwrap_err();
+    let diagnostics = compile_source("view.lang", &source).unwrap_err();
     assert!(
         diagnostics.iter().any(|d| d.message.contains("Send")),
         "{diagnostics:?}"
@@ -175,7 +175,7 @@ fn a_dynamic_result_cannot_expose_a_type_hidden_by_its_receiver() {
         fn invalid(x:&dyn derived)->void {}
         fn main()->void {}
     "#;
-    let errors = compile_mir_test_source("hidden.lang", source).unwrap_err();
+    let errors = compile_source("hidden.lang", source).unwrap_err();
     assert!(
         errors
             .iter()
@@ -192,7 +192,7 @@ fn immutable_dynamic_parameter_cannot_be_reassigned() {
         fn invalid(x:&mut dyn bump, y:&mut dyn bump)->void { x=move y; }
         fn main()->void {}
     "#;
-    let diagnostics = compile_mir_test_source("immutable.lang", source).unwrap_err();
+    let diagnostics = compile_source("immutable.lang", source).unwrap_err();
     assert!(
         diagnostics
             .iter()
@@ -240,7 +240,7 @@ fn erased_reference_keeps_its_lender_alive() {
         }}
     "#
     );
-    let program = compile_mir_test_source("loan.lang", &source).unwrap();
+    let program = compile_source("loan.lang", &source).unwrap();
     let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
     assert!(
         diagnostics
@@ -331,7 +331,7 @@ fn narrowing_cannot_introduce_negative_facts_or_recover_removed_operations() {
         ),
     ] {
         let source = format!("{VIEWS} {function} fn main() -> void {{}}");
-        let diagnostics = compile_mir_test_source("views.lang", &source).unwrap_err();
+        let diagnostics = compile_source("views.lang", &source).unwrap_err();
         assert!(
             diagnostics.iter().any(|d| d.message.contains(message)),
             "{diagnostics:?}"
@@ -413,7 +413,7 @@ fn dynamic_slot_preserves_its_type_arguments() {
         b"34",
     );
     let source=format!("{declaration} fn bad(v: &dyn operate<u8>) -> i64 {{ operate::<bool>(v, 1) }} fn main()->void {{}}");
-    let diagnostics = compile_mir_test_source("views.lang", &source).unwrap_err();
+    let diagnostics = compile_source("views.lang", &source).unwrap_err();
     assert!(
         diagnostics.iter().any(|d| d.message.contains("absent")),
         "{diagnostics:?}"
@@ -422,7 +422,7 @@ fn dynamic_slot_preserves_its_type_arguments() {
 
 #[test]
 fn a_copy_of_an_indexed_enum_owns_its_payload_loan() {
-    let program = compile_mir_test_source(
+    let program = compile_source(
         "indexed.lang",
         r#"
         enum Ref { N(&i64), P(&i64) }

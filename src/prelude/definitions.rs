@@ -118,8 +118,6 @@ pub enum IntrinsicKind {
     ElementMut,
     /// Recombine two row views.
     RecombineRows,
-    /// Append the exact bytes of a byte string.
-    TestEmit,
     BitCast,
     /// Parse an `i64` from a byte string.
     ParseI64,
@@ -203,8 +201,6 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("model_unknown", IntrinsicKind::ModelUnknown),
 ];
 
-pub(super) const TEST_OUTPUT: &[(&str, IntrinsicKind)] = &[("test_emit", IntrinsicKind::TestEmit)];
-
 pub const OUTPUT_NAMES: [&str; 2] = ["print", "print_i64"];
 pub(crate) const OUTPUT_MODULE: &str = "<prelude-output>";
 
@@ -245,7 +241,6 @@ impl IntrinsicKind {
     pub fn from_registered_name(name: &str) -> Self {
         INTRINSIC_REGISTRY
             .iter()
-            .chain(TEST_OUTPUT)
             .find_map(|(candidate, kind)| (*candidate == name).then_some(*kind))
             .unwrap_or(Self::Other)
     }
@@ -313,11 +308,7 @@ impl Prelude {
     /// Type and intrinsic shapes are interned before any source declaration is
     /// resolved, so `TypeId`s returned here stay stable in the same interner.
     pub fn new(types: &mut TypeInterner) -> Self {
-        super::interface::resolve(types, false)
-    }
-
-    pub fn for_mir_tests(types: &mut TypeInterner) -> Self {
-        super::interface::resolve(types, true)
+        super::interface::resolve(types)
     }
 
     pub fn intrinsic_by_name(&self, name: &str) -> Option<&IntrinsicDef> {

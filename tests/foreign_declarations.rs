@@ -1,10 +1,10 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_file, compile_mir_test_file, compile_mir_test_source};
+use some_lang::driver::{check_main, compile_file, compile_source};
 use some_lang::source::SourceMap;
 use some_lang::types::{is_copyable_shape, type_requires_cleanup, TypeDefKind};
 
 fn rejected(source: &str, reason: &str) {
-    let errors = compile_mir_test_source("foreign.lang", source).unwrap_err();
+    let errors = compile_source("foreign.lang", source).unwrap_err();
     assert!(
         errors.iter().any(|e| e.message.contains(reason)),
         "{source}: {errors:#?}"
@@ -13,7 +13,7 @@ fn rejected(source: &str, reason: &str) {
 
 #[test]
 fn handles_have_nominal_identity_and_only_external_constructors() {
-    let mut program = compile_mir_test_source(
+    let mut program = compile_source(
         "foreign.lang",
         r#"
         extern "C" type Db;
@@ -62,7 +62,7 @@ fn external_call_requires_a_direct_unsafe_site() {
         &format!("{decl} fn main() -> void {{ let f = unsafe {{ close }}; f(); }}"),
         "requires a direct call",
     );
-    compile_mir_test_source(
+    compile_source(
         "shadow.lang",
         &format!(
             "{decl} fn main() -> void {{
@@ -70,7 +70,7 @@ fn external_call_requires_a_direct_unsafe_site() {
         ),
     )
     .unwrap();
-    compile_mir_test_source(
+    compile_source(
         "next_stmt.lang",
         &format!(
             "{decl} fn update(slot: &mut i32) -> void {{
@@ -91,7 +91,7 @@ fn model_unknown_uses_the_lexical_model_scope() {
         }
         fn main() -> void { unsafe { coin(); } }
     "#;
-    let program = compile_mir_test_source("model_closure.lang", model).unwrap();
+    let program = compile_source("model_closure.lang", model).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
     rejected(
         "fn main() -> void { return; let x = model_unknown::<bool>(); }",
@@ -121,7 +121,7 @@ fn invalid_unused_foreign_signatures_fail_during_declaration_checking() {
 
 #[test]
 fn no_park_is_a_contextual_foreign_declaration_modifier() {
-    let program = compile_mir_test_source(
+    let program = compile_source(
         "foreign.lang",
         r#"
         extern "C" fn current(no_park: i64) -> i64 no_park model { no_park }
@@ -159,7 +159,7 @@ fn module_binding_keeps_c_symbols_unique_and_unqualified() {
         "import lib as lib; fn main() -> void { let n = unsafe { lib::lookup() }; }",
     )
     .unwrap();
-    let loaded = compile_mir_test_file(&mut SourceMap::new(), &entry, None).unwrap();
+    let loaded = compile_file(&mut SourceMap::new(), &entry, None).unwrap();
     assert!(loaded.definitions.values().any(|value| value
         .foreign
         .as_ref()
@@ -170,7 +170,7 @@ fn module_binding_keeps_c_symbols_unique_and_unqualified() {
         "import lib as a; import other as b; fn main() -> void {}",
     )
     .unwrap();
-    let errors = compile_mir_test_file(&mut SourceMap::new(), &entry, None).unwrap_err();
+    let errors = compile_file(&mut SourceMap::new(), &entry, None).unwrap_err();
     assert!(
         errors
             .iter()

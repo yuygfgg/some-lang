@@ -1,9 +1,7 @@
 //! Execute typed task MIR independently of the capability checker.
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, execute_checked,
-};
+use some_lang::driver::{build_runtime_program, check_main, compile_source, execute_checked};
 use some_lang::ids::ActivationId;
 use some_lang::runtime::machine::TaskState;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
@@ -12,7 +10,7 @@ fn scheduled(
     source: &str,
     select: impl FnMut(&Machine<'_>) -> Option<ActivationId>,
 ) -> ExecutionOutcome {
-    let compiled = compile_mir_test_source("task_execution.lang", source)
+    let compiled = compile_source("task_execution.lang", source)
         .unwrap_or_else(|errors| panic!("failed to compile fixture: {errors:#?}"));
     let main = compiled.body_of[&compiled.definitions.value("main").unwrap().def_id];
     let runtime = build_runtime_program(&compiled);
@@ -38,11 +36,11 @@ fn run(source: &str, newest_first: bool) -> (ExecutionOutcome, bool) {
     (outcome, saw_wait)
 }
 
-fn assert_prints(outcome: ExecutionOutcome, expected: &str) {
-    match outcome {
-        ExecutionOutcome::Returned { output, .. } => assert_eq!(output, expected.as_bytes()),
-        other => panic!("expected return, got {other:?}"),
-    }
+fn assert_returns(outcome: ExecutionOutcome) {
+    assert!(
+        matches!(outcome, ExecutionOutcome::Returned { .. }),
+        "{outcome:?}"
+    );
 }
 
 #[test]
@@ -53,12 +51,12 @@ fn join_blocks_only_the_current_task_and_handles_early_completion() {
         fn main() -> void {
             let n = 21;
             let t = spawn(|| twice(n));
-            print_i64(wait(move t));
+            if (wait(move t) != 42) { abort(); }
         }
     "#;
     for newest_first in [false, true] {
         let (outcome, waited) = run(source, newest_first);
-        assert_prints(outcome, "42");
+        assert_returns(outcome);
         assert_eq!(waited, !newest_first);
     }
 }
@@ -73,11 +71,11 @@ fn nested_task_and_returned_reference_preserve_the_lender() {
                 join(move inner)
             });
             let result = join(move t);
-            print_i64(*result);
+            if (*result != 31) { abort(); }
         }
     "#;
     for newest_first in [false, true] {
-        assert_prints(run(source, newest_first).0, "31");
+        assert_returns(run(source, newest_first).0);
     }
 }
 
@@ -92,10 +90,10 @@ fn cancellation_is_observed_by_the_target_task() {
             request_cancel(&t);
             request_cancel(&t);
             if (cancel_requested()) { abort(); }
-            print_i64(join(move t));
+            if (join(move t) != 27) { abort(); }
         }
     "#;
-    assert_prints(run(source, false).0, "27");
+    assert_returns(run(source, false).0);
 }
 
 #[test]
@@ -120,7 +118,7 @@ fn child_abort_is_process_wide() {
         fn worker() -> i64 { abort(); }
         fn main() -> void {
             let t = spawn(|| worker());
-            print_i64(join(move t));
+            join(move t);
         }
     "#;
     for newest_first in [false, true] {
@@ -130,15 +128,12 @@ fn child_abort_is_process_wide() {
     }
 }
 
-fn assert_checked_schedules(source: &str, output: &str) {
-    let compiled = compile_mir_test_source("checked_tasks.lang", source).unwrap();
+fn assert_checked_schedules(source: &str) {
+    let compiled = compile_source("checked_tasks.lang", source).unwrap();
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
-    assert_prints(
-        execute_checked(&checked, ExecutionLimits::default()),
-        output,
-    );
+    assert_returns(execute_checked(&checked, ExecutionLimits::default()));
     for newest_first in [false, true] {
-        assert_prints(run(source, newest_first).0, output);
+        assert_returns(run(source, newest_first).0);
     }
 }
 
@@ -154,10 +149,10 @@ fn each_worker_keeps_its_slice_and_join_preserves_independent_writes() {
             parent += 1;
             join(move y);
             join(move x);
-            print_i64(a[0]); print_i64(a[1]); print_i64(parent);
+            if (a[0] != 31 || a[1] != 32 || parent != 1) { abort(); }
         }
     "#;
-    assert_checked_schedules(source, "31321");
+    assert_checked_schedules(source);
     let mut first_completions = Vec::new();
     for right_first in [false, true] {
         let mut first_completed = None;
@@ -182,7 +177,7 @@ fn each_worker_keeps_its_slice_and_join_preserves_independent_writes() {
             }
             .map(|(id, _, _)| id)
         });
-        assert_prints(outcome, "31321");
+        assert_returns(outcome);
         first_completions.push(first_completed.unwrap());
     }
     assert_ne!(first_completions[0], first_completions[1]);
@@ -197,12 +192,12 @@ fn join_returns_the_childs_exclusive_slice_and_releases_it_at_result_drop() {
             {
                 let p = join(move t);
                 p[0] = 29;
-                print_i64(p[1]);
+                if (p[1] != 11) { abort(); }
             }
-            print_i64(a[0]);
+            if (a[0] != 29) { abort(); }
         }
     "#;
-    assert_checked_schedules(source, "1129");
+    assert_checked_schedules(source);
 }
 
 #[test]
@@ -218,7 +213,7 @@ fn child_loan_blocks_early_access_and_remains_live_in_the_joined_result() {
             {access}
         }}"
         );
-        let compiled = compile_mir_test_source("conflicting_tasks.lang", &source).unwrap();
+        let compiled = compile_source("conflicting_tasks.lang", &source).unwrap();
         assert!(check_main(compiled, &AnalysisLimits::default()).is_err());
         assert!(matches!(
             run(&source, false).0,
@@ -236,7 +231,7 @@ fn returning_a_reference_to_worker_storage_fails_at_completion() {
             print_i64(*p);
         }
     "#;
-    let compiled = compile_mir_test_source("expired_task_result.lang", source).unwrap();
+    let compiled = compile_source("expired_task_result.lang", source).unwrap();
     assert!(check_main(compiled, &AnalysisLimits::default()).is_err());
     assert!(matches!(
         run(source, false).0,
@@ -253,11 +248,10 @@ fn join_preserves_an_error_result_and_its_payload() {
             let t = spawn(|| worker());
             match (join(move t)) {
                 Result::Ok(n) => { abort(); },
-                Result::Err(e) => { print_i64(e); },
+                Result::Err(e) => { if (e != 13) { abort(); } },
             }
         }
     "#,
-        "13",
     );
 }
 
@@ -270,7 +264,7 @@ fn joining_the_same_handle_twice_fails_even_for_an_empty_worker() {
             join(move t);
         }
     "#;
-    let compiled = compile_mir_test_source("duplicate_join.lang", source).unwrap();
+    let compiled = compile_source("duplicate_join.lang", source).unwrap();
     assert!(check_main(compiled, &AnalysisLimits::default()).is_err());
     assert!(matches!(
         run(source, true).0,

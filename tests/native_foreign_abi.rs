@@ -1,11 +1,11 @@
-#![cfg(feature = "native")]
-
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{check_main, compile_source};
-use some_lang::native::{build_with_inputs, BuildOptions, LinkInputs};
-use std::{fs, process::Command};
+use some_lang::native::LinkInputs;
+#[path = "support/native.rs"]
+mod native;
+use std::fs;
 
-fn expect_binding(source: &str, c_source: &str, expected: &[u8]) {
+fn expect_binding(source: &str, c_source: &str, status: i32, expected: &[u8]) {
     let program = compile_source("ffi.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -15,31 +15,7 @@ fn expect_binding(source: &str, c_source: &str, expected: &[u8]) {
         c_shims: vec![shim],
         ..Default::default()
     };
-    let mir = some_lang::driver::execute_checked_with_inputs(&checked, Default::default(), &inputs);
-    assert!(
-        matches!(&mir,some_lang::runtime::ExecutionOutcome::Returned{output,..} if output==expected),
-        "{mir:?}"
-    );
-    for optimize in [false, true] {
-        let executable = dir.path().join("test");
-        build_with_inputs(
-            &checked,
-            &executable,
-            BuildOptions {
-                optimize,
-                ..Default::default()
-            },
-            &inputs,
-        )
-        .unwrap();
-        let output = Command::new(executable).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, expected);
-    }
+    native::expect_with_inputs(&checked, &inputs, &[false, true], status, expected);
 }
 
 #[test]
@@ -71,6 +47,7 @@ fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_le
         }
         int8_t marker(void) { return -120; }
     "#,
+        0,
         b"2-12-120",
     );
 }
@@ -91,6 +68,7 @@ fn binding_symbols_can_match_header_guard_names() {
         int32_t SOME_LANG_FFI_H(void) { return 41; }
         int32_t SOME_LANG_RT_H(void) { return 1; }
     "#,
+        0,
         b"42",
     );
 }
@@ -113,6 +91,7 @@ fn task_io_does_not_capture_user_c_symbols() {
         int32_t some_async_fd_write(void) { return 7; }
         int32_t some_event_wait(void) { return 3; }
         "#,
+        0,
         b"4273",
     );
 }
@@ -146,6 +125,7 @@ fn callbacks_round_trip_opaque_handles_and_null() {
             return first == &token && second == NULL;
         }
     "#,
+        0,
         b"10Y",
     );
 }
@@ -169,6 +149,31 @@ fn a_wide_foreign_call_rebuilds_stack_arguments_after_a_join() {
             return a+b+c+d+e+f+g+h + 100*i + 1000*j + (int64_t)(10*x+100*y);
         }
         "#,
+        0,
         b"10986",
+    );
+}
+
+#[test]
+fn standard_output_and_shim_bytes_share_a_stream_up_to_abort() {
+    expect_binding(
+        r#"
+        extern "C" fn write_bytes() -> void model {}
+        fn main() -> void {
+            print("before");
+            unsafe { write_bytes(); }
+            print_i64(-7);
+            abort();
+        }
+        "#,
+        r#"
+        #include <unistd.h>
+        void write_bytes(void) {
+            const unsigned char bytes[] = { 0, 255 };
+            if (write(STDOUT_FILENO, bytes, sizeof(bytes)) != sizeof(bytes)) _exit(1);
+        }
+        "#,
+        3,
+        b"before\x00\xff-7",
     );
 }

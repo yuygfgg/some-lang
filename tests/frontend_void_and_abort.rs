@@ -11,11 +11,11 @@ pub mod program;
 use program::{checked, run};
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::Diagnostic;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    match compile_mir_test_source(name, source) {
+    match compile_source(name, source) {
         Err(diagnostics) => diagnostics,
         Ok(program) => check_main(program, &AnalysisLimits::default())
             .expect_err(&format!("expected `{name}` to be rejected")),

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use some_lang::diagnostic::{Diagnostic, DiagnosticCode, ResourceLimitCode, SyntaxCode};
 use some_lang::driver::{
-    classify_diagnostics, compile_mir_test_source, dump_program, dump_schema, run_cli, DumpError,
+    classify_diagnostics, compile_source, dump_program, dump_schema, run_cli, DumpError,
     EXIT_SOURCE_ABORT, EXIT_SOURCE_REJECTED, EXIT_SUCCESS, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::dump::DumpMode;
@@ -70,7 +70,7 @@ fn closed_stderr_preserves_the_intended_exit_status() {
         EXIT_SOURCE_REJECTED
     );
     assert_eq!(
-        run_with_closed_stderr(&["run", "--test-output", &abort.display()]),
+        run_with_closed_stderr(&["run", &abort.display()]),
         EXIT_SOURCE_ABORT
     );
     assert_eq!(run_with_closed_stderr(&["--help"]), EXIT_SUCCESS);
@@ -203,8 +203,8 @@ impl fmt::Write for BadWriter {
 
 #[test]
 fn schema_dump_preserves_writer_errors() {
-    let program = compile_mir_test_source("writer.lang", "fn main() -> void {}\n")
-        .expect("empty main compiles");
+    let program =
+        compile_source("writer.lang", "fn main() -> void {}\n").expect("empty main compiles");
 
     let mut mir = BadWriter;
     assert!(matches!(
@@ -227,7 +227,7 @@ fn schema_dump_preserves_writer_errors() {
 
 #[test]
 fn schema_preparation_failures_remain_schema_diagnostics() {
-    let program = compile_mir_test_source("expanding_writer.lang", EXPANDING)
+    let program = compile_source("expanding_writer.lang", EXPANDING)
         .expect("the expanding program still compiles");
 
     let mut out = String::new();
@@ -268,7 +268,7 @@ fn specialization_diagnostics_do_not_leak_internal_ids() {
 fn inference_limit_diagnostics_are_resource_limits() {
     let elements = vec!["1"; 50_000].join(", ");
     let source = format!("fn main() -> void {{ let a: Array<i64> = [{elements}]; drop a; }}\n");
-    let diagnostics = compile_mir_test_source("inference_limit.lang", &source)
+    let diagnostics = compile_source("inference_limit.lang", &source)
         .expect_err("the default inference budget must be exhausted");
 
     assert!(diagnostics.iter().any(|diagnostic| matches!(

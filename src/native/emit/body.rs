@@ -420,9 +420,6 @@ impl<'m, 'a> Function<'m, 'a> {
                                 self.module.abort("explicit abort", term.source.primary);
                                 return Ok(());
                             }
-                            "test_emit" => {
-                                return Err("test output requires the MIR interpreter".into());
-                            }
                             "request_cancel" => {
                                 self.module.ir.call("sl_request_cancel", Void, &[args[0]]);
                             }

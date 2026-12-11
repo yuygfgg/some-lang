@@ -10,7 +10,7 @@ pub mod program;
 use program::run as accepts_and_runs;
 use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source};
+use some_lang::driver::{check_main, compile_source};
 
 fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
     assert!(
@@ -23,7 +23,7 @@ fn assert_c001(name: &str, diagnostics: &[Diagnostic]) {
 }
 
 fn rejects(name: &str, source: &str) {
-    let program = match compile_mir_test_source(name, source) {
+    let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);

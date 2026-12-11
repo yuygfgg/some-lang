@@ -2,7 +2,7 @@
 
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{
-    check_main, compile_mir_test_file, execute_checked, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
+    check_main, compile_file, execute_checked, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
 };
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::source::SourceMap;
@@ -13,7 +13,7 @@ mod native;
 
 fn compare(path: &Path, optimize: bool) -> Result<(), String> {
     let mut sources = SourceMap::new();
-    let program = compile_mir_test_file(&mut sources, path, None)
+    let program = compile_file(&mut sources, path, None)
         .map_err(|diagnostics| format!("compile rejected: {diagnostics:?}"))?;
     let checked = check_main(program, &AnalysisLimits::default())
         .map_err(|diagnostics| format!("check rejected: {diagnostics:?}"))?;

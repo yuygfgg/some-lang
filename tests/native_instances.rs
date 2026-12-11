@@ -1,5 +1,3 @@
-#![cfg(feature = "native")]
-
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{check_main, compile_source};
 #[path = "support/native.rs"]
@@ -7,27 +5,11 @@ mod native;
 
 #[test]
 fn generic_callbacks_across_two_yields_preserve_frame_drop_order() {
-    use some_lang::driver::execute_checked;
-    use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-
     let source = include_str!("support/higher_order_generator.lang");
-    let program =
-        some_lang::driver::compile_mir_test_source("higher_order_generator.lang", source).unwrap();
+    let program = some_lang::driver::compile_source("higher_order_generator.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let expected = b"12|a34|a5b6|a17b29c..";
-    assert!(matches!(
-        execute_checked(&checked, ExecutionLimits::unlimited()),
-        ExecutionOutcome::Returned { output, .. } if output == expected
-    ));
-    for optimized in [false, true] {
-        let result = native::run(&checked, optimized).unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(result.stdout, expected);
-    }
+    native::expect(&checked, &[false, true], 0, expected);
 }
 
 #[test]
@@ -46,13 +28,7 @@ fn callable_values_with_different_signatures_retain_their_implementations() {
     "#;
     let program = compile_source("callable_shapes.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
-    let output = native::run(&checked, true).unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"10");
+    native::expect(&checked, &[true], 0, b"10");
 }
 
 #[test]
@@ -69,30 +45,11 @@ fn recursive_boxing_reuses_code_and_drops_the_actual_payload() {
             descend(boxed(Token { n: 52 }), 5);
         }
     "#;
-    let dir = tempfile::tempdir().unwrap();
-    let entry = dir.path().join("recursive_box.lang");
-    let binary = dir.path().join("recursive_box");
-    std::fs::write(&entry, source).unwrap();
-    let build = native::run_command(
-        std::process::Command::new(env!("CARGO_BIN_EXE_some-lang"))
-            .arg("build")
-            .arg(entry)
-            .arg("-o")
-            .arg(&binary),
-    )
-    .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let output = native::run_binary(&binary).unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"3752");
+    native::for_each_command(source, &[false], |_, mut command| {
+        let output = native::run_command(&mut command).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"3752");
+    });
 }
 
 #[test]
@@ -111,9 +68,7 @@ fn negative_narrow_indices_and_slice_bounds_abort() {
         );
         let program = compile_source("negative_index.lang", &source).unwrap();
         let checked = check_main(program, &AnalysisLimits::default()).unwrap();
-        let output = native::run(&checked, true).unwrap();
-        assert_eq!(output.status.code(), Some(3), "{access}");
-        assert!(output.stdout.is_empty());
+        native::expect(&checked, &[true], 3, b"");
     }
 }
 
@@ -143,11 +98,5 @@ fn closures_and_generator_frames_keep_the_construction_type_arguments() {
     "#;
     let program = compile_source("native_instances.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
-    let output = native::run(&checked, true).unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"7P9");
+    native::expect(&checked, &[true], 0, b"7P9");
 }

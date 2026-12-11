@@ -10,7 +10,7 @@ pub mod program;
 mod support;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{analyze_main, compile_mir_test_source, CompiledProgram};
+use some_lang::driver::{analyze_main, compile_source, CompiledProgram};
 use some_lang::ids::{BodyId, CellId, FieldId, LocalId, PlaceId, TypeDefId, VariantId};
 use some_lang::mir::{
     AggregateKind, ArgumentConvention, BinaryOp, BodyKind, CallArgument, CallTarget, CleanupReason,
@@ -27,7 +27,7 @@ use program::{body_id, returned};
 use support::mir_builder::{value_argument, ProgramBuilder};
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("regression_execution.lang", text)
+    compile_source("regression_execution.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -1053,15 +1053,15 @@ fn recursive_calls_return_and_depth_limits_are_structured() {
 
 #[test]
 fn executing_again_releases_the_previous_run() {
-    let program = compile_and_analyze(r#"fn main() -> void { print_i64(5); }"#);
-    let entry = body_id(&program, "main");
+    let program = compile_and_analyze(r#"fn n() -> i64 { 5 } fn main() -> void { n(); }"#);
+    let entry = body_id(&program, "n");
     let runtime = some_lang::driver::build_runtime_program(&program);
     let mut machine = Machine::without_trace(&runtime, ExecutionLimits::unlimited());
     let execute = |machine: &mut Machine<'_>| {
-        let ExecutionOutcome::Returned { output, .. } = machine.execute(entry) else {
+        let ExecutionOutcome::Returned { value, .. } = machine.execute(entry) else {
             panic!("expected a completed execution");
         };
-        assert_eq!(output, b"5");
+        assert!(integer_i64(&value, 5));
         assert_eq!(machine.activations().len(), 1);
         assert!(machine.trace().is_empty());
         (machine.storage().cell_count(), machine.instruction_count())

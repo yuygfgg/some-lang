@@ -15,7 +15,7 @@ use some_lang::analysis::prepare::PreparedBodyShapeTable;
 use some_lang::analysis::solver::ProgramAnalysis;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, InternalCode, SyntaxCode, TypeCode};
 use some_lang::driver::{
-    check_main, classify_diagnostics, compile_mir_test_source, execute_checked, AnalysisReport,
+    check_main, classify_diagnostics, compile_source, execute_checked, AnalysisReport,
     CheckedProgram, EXIT_INTERNAL_DEFECT, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::frontend::parse_source;
@@ -150,7 +150,7 @@ fn a_genuine_invariant_violation_survives_a_source_error_and_exits_four() {
 
 #[test]
 fn a_bad_callable_root_stays_a_capability_rejection() {
-    let program = compile_mir_test_source(
+    let program = compile_source(
         "audit_driver_moved_callable.lang",
         "fn main() -> void {\n\
              let h: i64 = 1;\n\
@@ -204,7 +204,7 @@ fn unsupported_generator_function_values_exit_two_and_leave_analysis_incomplete(
 
 #[test]
 fn malformed_finalized_bodies_are_internal_defects() {
-    let compile = || compile_mir_test_source("main.lang", "fn main() -> void {}").unwrap();
+    let compile = || compile_source("main.lang", "fn main() -> void {}").unwrap();
     let mut missing_body = compile();
     missing_body.bodies.clear();
     let mut missing_return = compile();
@@ -289,9 +289,8 @@ fn dump_analysis_labels_a_bad_root_as_rejected_without_a_checked_header() {
 
 #[test]
 fn a_missing_analysis_root_is_a_structured_internal_error() {
-    let program =
-        compile_mir_test_source("audit_driver_missing_root.lang", "fn main() -> void {}\n")
-            .expect("empty main compiles");
+    let program = compile_source("audit_driver_missing_root.lang", "fn main() -> void {}\n")
+        .expect("empty main compiles");
     let analysis = ProgramAnalysis {
         contexts: ContextTable::new(),
         waiters: WaiterTable::new(),

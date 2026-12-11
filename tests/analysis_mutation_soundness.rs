@@ -16,7 +16,7 @@ use some_lang::analysis::{
     MissingReason, MustFact, Overlap, PartitionKey,
 };
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use some_lang::driver::{check_main, compile_mir_test_source, CheckedProgram};
+use some_lang::driver::{check_main, compile_source, CheckedProgram};
 use some_lang::ids::{BlockId, ImplementationId, LocalId, ProgramPoint, SlotId, StorageRoleId};
 use some_lang::mir::{BodyKind, CleanupReason, TypedBody};
 use some_lang::types::IntType;
@@ -31,7 +31,7 @@ fn checked(name: &str, source: &str) -> CheckedProgram {
 }
 
 fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
-    let program = match compile_mir_test_source(name, source) {
+    let program = match compile_source(name, source) {
         Ok(program) => program,
         Err(diagnostics) => {
             assert_c001(name, &diagnostics);

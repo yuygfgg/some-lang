@@ -145,7 +145,6 @@ pub(super) fn load(
     let file = parse(sources, entry)?;
     let mut uses_interfaces = false;
     let single_entry = file.imports.is_empty();
-    let test_output = prelude.intrinsic_by_name("test_emit").is_some();
 
     let span = file.span;
     // An in-memory entry can import real modules next to its supplied filename.
@@ -155,17 +154,12 @@ pub(super) fn load(
         .unwrap_or_else(|_| path.to_owned());
     let entry_dir = parent(&path).to_owned();
     let mut owners = ModuleOwners::default();
-    let output_name = if test_output {
-        "prelude/test_output.lang"
-    } else {
-        "prelude/output.lang"
-    };
     let prelude_path = |member: &str| {
         std_root
             .and_then(|root| root.join(member).canonicalize().ok())
             .unwrap_or_else(|| Path::new(sdk::ROOT).join(member))
     };
-    let output_path = prelude_path(output_name);
+    let output_path = prelude_path("prelude/output.lang");
     let default_path = prelude_path("prelude/clone.lang");
     let sdk_directory = std_root.and_then(|root| root.canonicalize().ok());
     let bundled_sdk = sdk_directory.as_deref() != Some(Path::new(sdk::ROOT));
@@ -413,7 +407,6 @@ pub(super) fn load(
             &exports,
             &prefixes,
             exports.get(&default_id),
-            test_output,
         )
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
         needs_output |= uses.output;

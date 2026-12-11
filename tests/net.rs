@@ -1,5 +1,3 @@
-#![cfg(feature = "native")]
-
 use std::path::Path;
 use std::process::Command;
 
@@ -50,6 +48,9 @@ fn tcp_and_udp_loopback_share_one_worker() {
         String::from_utf8_lossy(&mir.stderr)
     );
     assert_eq!(mir.stdout, b"ok\n");
+    if !cfg!(feature = "native") {
+        return;
+    }
     let mut local_sdk = compiler("build");
     local_sdk.arg(dir.path().join("main.lang"));
     let mut bundled_sdk = Command::new(env!("CARGO_BIN_EXE_some-lang"));

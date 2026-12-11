@@ -1,11 +1,10 @@
-#![cfg(feature = "native")]
-
 use some_lang::analysis::AnalysisLimits;
 use some_lang::driver::{check_main, compile_source};
 use some_lang::native::{build, BuildOptions};
 #[path = "support/native.rs"]
 mod native;
 
+#[cfg(feature = "native")]
 #[test]
 fn optimized_loop_computes_the_checked_integer_result() {
     let source = include_str!("support/scalar_loop.lang");
@@ -23,6 +22,7 @@ fn optimized_loop_computes_the_checked_integer_result() {
     assert_eq!(output.stdout, b"111912599");
 }
 
+#[cfg(feature = "native")]
 #[test]
 fn unused_pure_calls_leave_no_runtime_work_in_main() {
     let source = include_str!("cases/regression/valid/direct_calls_nested.lang");
@@ -84,15 +84,12 @@ fn scalar_abi_passes_floats_booleans_and_recursive_results() {
         &AnalysisLimits::default(),
     )
     .unwrap();
+    native::expect(&checked, &[false, true], 0, b"10");
+    if !cfg!(feature = "native") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     for optimize in [false, true] {
-        let output = native::run(&checked, optimize).unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"10");
         let path = dir.path().join("abi.ll");
         build(
             &checked,
@@ -139,16 +136,7 @@ fn scalar_functions_keep_checked_overflow_and_nan_semantics() {
         &AnalysisLimits::default(),
     )
     .unwrap();
-    for optimize in [false, true] {
-        let output = native::run(&checked, optimize).unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(3),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"nan127");
-    }
+    native::expect(&checked, &[false, true], 3, b"nan127");
 }
 
 #[test]
@@ -171,6 +159,10 @@ fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() 
         &Default::default(),
     )
     .unwrap();
+    native::expect(&checked, &[false, true], 0, b"24");
+    if !cfg!(feature = "native") {
+        return;
+    }
     let id = |name| {
         checked.program.body_of[&checked.program.definitions.value(name).unwrap().def_id].index()
     };
@@ -200,13 +192,4 @@ fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() 
         body.contains(&format!("call i64 @sl_scalar_{}(", id("inc"))),
         "{body}"
     );
-    for optimized in [false, true] {
-        let output = native::run(&checked, optimized).unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"24");
-    }
 }

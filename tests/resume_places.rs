@@ -10,13 +10,11 @@ pub mod program;
 use program::body_id;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
-use some_lang::driver::{
-    build_runtime_program, check_main, compile_mir_test_source, CompiledProgram,
-};
+use some_lang::driver::{check_main, compile_source, CompiledProgram};
 use some_lang::ids::BodyId;
 use some_lang::mir::body::{BodyKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
 use some_lang::mir::Projection;
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 use some_lang::types::definitions::BuiltinType;
 use some_lang::types::{RefMode, TypeKind};
 
@@ -29,7 +27,7 @@ const COUNTER: &str = "gen counter(start: i64, count: i64) -> i64 {\n\
 }\n";
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("resume_places.lang", text)
+    compile_source("resume_places.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected compiled source, got {diagnostics:?}"))
 }
 
@@ -140,14 +138,15 @@ fn assert_place_is_exclusive_frame_reference(
 }
 
 fn checked_output(program: CompiledProgram) -> (ExecutionOutcome, Vec<u8>) {
-    let main = body_id(&program, "main");
     let checked = check_main(program, &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected check success, got {diagnostics:?}"));
     assert!(!checked.report.analysis.bad, "analysis reported a bad root");
-    let runtime = build_runtime_program(&checked.program);
-    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-    let outcome = machine.execute(main);
-    (outcome, machine.output().to_vec())
+    let outcome = some_lang::driver::execute_checked(&checked, ExecutionLimits::unlimited());
+    let ExecutionOutcome::Returned { output, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    let output = output.clone();
+    (outcome, output)
 }
 
 #[test]
@@ -267,8 +266,8 @@ fn owned_frame_resume_without_an_explicit_move_is_rejected() {
              drop a;\n\
          }}\n"
     );
-    let diagnostics = compile_mir_test_source("resume_places.lang", &text)
-        .expect_err("next requires an exclusive borrow");
+    let diagnostics =
+        compile_source("resume_places.lang", &text).expect_err("next requires an exclusive borrow");
     assert!(
         diagnostics
             .iter()
@@ -356,7 +355,7 @@ fn shared_frame_reference_is_rejected_precisely() {
              let a = next(shared);\n\
          }}\n"
     );
-    let diagnostics = compile_mir_test_source("resume_places.lang", &text)
+    let diagnostics = compile_source("resume_places.lang", &text)
         .expect_err("shared frame references cannot resume");
     assert!(
         diagnostics
@@ -372,7 +371,7 @@ fn non_generator_resume_argument_is_rejected_precisely() {
         let @value: i64 = 1;\n\
         let result = next(&mut value);\n\
     }\n";
-    let diagnostics = compile_mir_test_source("resume_places.lang", text)
+    let diagnostics = compile_source("resume_places.lang", text)
         .expect_err("resume of a non-generator must be rejected");
     assert!(
         diagnostics

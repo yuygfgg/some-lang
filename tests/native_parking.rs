@@ -1,7 +1,5 @@
-#![cfg(feature = "native")]
-
 use some_lang::driver::{check_main, compile_source, CheckedProgram};
-use some_lang::native::{build, build_with_inputs, BuildOptions, LinkInputs};
+use some_lang::native::{build, BuildOptions, LinkInputs};
 use std::collections::BTreeMap;
 use std::process::Command;
 #[allow(dead_code)]
@@ -9,11 +7,22 @@ use std::process::Command;
 mod native;
 
 fn run_both(
+    source: &str,
     program: &CheckedProgram,
     expected: &[u8],
     check_stats: impl Fn(&BTreeMap<&str, usize>),
 ) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_some-lang"));
     let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.lang");
+    std::fs::write(&entry, source).unwrap();
+    let interpreted =
+        native::run_command(command.arg("run").arg(&entry).env("SOME_WORKERS", "1")).unwrap();
+    assert!(interpreted.status.success(), "{interpreted:?}");
+    assert_eq!(interpreted.stdout, expected);
+    if !cfg!(feature = "native") {
+        return;
+    }
     let bin = dir.path().join("program");
     for optimize in [false, true] {
         build(
@@ -59,43 +68,45 @@ fn retry_uses_one_native_body_for_both_callback_effects() {
         &Default::default(),
     )
     .unwrap();
-    let retry =
-        program.program.body_of[&program.program.definitions.value("retry").unwrap().def_id];
-    let prefix = format!("@sl_body_{}_", retry.index());
-    let dir = tempfile::tempdir().unwrap();
-    for optimize in [false, true] {
-        let ir = dir.path().join("program.ll");
-        build(
-            &program,
-            &ir,
-            BuildOptions {
-                emit_llvm: true,
-                optimize,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let ir = std::fs::read_to_string(ir).unwrap();
-        let uses: Vec<_> = ir.lines().filter(|line| line.contains(&prefix)).collect();
-        assert_eq!(
-            uses.iter()
-                .filter(|line| line.starts_with("define "))
-                .count(),
-            1,
-            "{uses:?}"
-        );
-        assert!(
-            uses.iter()
-                .any(|line| line.contains("@sl_on_worker_stack(")),
-            "{uses:?}"
-        );
-        assert!(
-            uses.iter()
-                .any(|line| line.contains("@sl_call_on_stacklet(")),
-            "{uses:?}"
-        );
+    if cfg!(feature = "native") {
+        let retry =
+            program.program.body_of[&program.program.definitions.value("retry").unwrap().def_id];
+        let prefix = format!("@sl_body_{}_", retry.index());
+        let dir = tempfile::tempdir().unwrap();
+        for optimize in [false, true] {
+            let ir = dir.path().join("program.ll");
+            build(
+                &program,
+                &ir,
+                BuildOptions {
+                    emit_llvm: true,
+                    optimize,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ir = std::fs::read_to_string(ir).unwrap();
+            let uses: Vec<_> = ir.lines().filter(|line| line.contains(&prefix)).collect();
+            assert_eq!(
+                uses.iter()
+                    .filter(|line| line.starts_with("define "))
+                    .count(),
+                1,
+                "{uses:?}"
+            );
+            assert!(
+                uses.iter()
+                    .any(|line| line.contains("@sl_on_worker_stack(")),
+                "{uses:?}"
+            );
+            assert!(
+                uses.iter()
+                    .any(|line| line.contains("@sl_call_on_stacklet(")),
+                "{uses:?}"
+            );
+        }
     }
-    run_both(&program, b"82|41", |stats| {
+    run_both(source, &program, b"82|41", |stats| {
         assert_eq!(stats["join_parks"], 1);
         assert!(stats["worker_calls"] > 0, "{stats:?}");
     });
@@ -117,23 +128,20 @@ fn dropping_a_container_parks_and_resumes_each_destructor_in_order() {
         &Default::default(),
     )
     .unwrap();
-    run_both(&program, b"79|", |stats| {
+    run_both(source, &program, b"79|", |stats| {
         assert_eq!(stats["join_parks"], 2);
     });
 }
 
 #[test]
 fn recursive_indirect_calls_preserve_each_live_borrow_across_a_deep_join() {
+    let source = include_str!("support/parking_recursion.lang");
     let program = check_main(
-        compile_source(
-            "recursion.lang",
-            include_str!("support/parking_recursion.lang"),
-        )
-        .unwrap(),
+        compile_source("recursion.lang", source).unwrap(),
         &Default::default(),
     )
     .unwrap();
-    run_both(&program, b"1183", |stats| {
+    run_both(source, &program, b"1183", |stats| {
         assert_eq!(stats["join_parks"], 1);
         assert!(stats["growths"] >= 3, "{stats:?}");
     });
@@ -170,50 +178,33 @@ fn synchronous_callbacks_return_through_default_and_no_park_c_bindings() {
         c_shims: vec![shim],
         ..Default::default()
     };
-    let ir_path = dir.path().join("program.ll");
-    build(
-        &program,
-        &ir_path,
-        BuildOptions {
-            emit_llvm: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let ir = std::fs::read_to_string(ir_path).unwrap();
-    for (name, gate) in [
-        ("opaque", "sl_call_on_stacklet"),
-        ("direct", "sl_on_worker_stack"),
-    ] {
-        let body =
-            program.program.body_of[&program.program.definitions.value(name).unwrap().def_id];
-        let target = format!("@sl_ffi_adapter_{})", body.index());
-        assert!(
-            ir.lines()
-                .any(|line| line.contains(gate) && line.contains(&target)),
-            "{name}: {gate}"
-        );
-    }
-    let exe = dir.path().join("program");
-    for optimize in [false, true] {
-        build_with_inputs(
+    if cfg!(feature = "native") {
+        let ir_path = dir.path().join("program.ll");
+        build(
             &program,
-            &exe,
+            &ir_path,
             BuildOptions {
-                optimize,
+                emit_llvm: true,
                 ..Default::default()
             },
-            &inputs,
         )
         .unwrap();
-        let output = native::run_command(Command::new(&exe).env("SOME_WORKERS", "1")).unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"72");
+        let ir = std::fs::read_to_string(ir_path).unwrap();
+        for (name, gate) in [
+            ("opaque", "sl_call_on_stacklet"),
+            ("direct", "sl_on_worker_stack"),
+        ] {
+            let body =
+                program.program.body_of[&program.program.definitions.value(name).unwrap().def_id];
+            let target = format!("@sl_ffi_adapter_{})", body.index());
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains(gate) && line.contains(&target)),
+                "{name}: {gate}"
+            );
+        }
     }
+    native::expect_with_inputs(&program, &inputs, &[false, true], 0, b"72");
 }
 
 #[test]
@@ -252,27 +243,7 @@ fn dead_calls_do_not_require_a_synchronous_callback_proof_or_a_c_symbol() {
         c_shims: vec![shim],
         ..Default::default()
     };
-    let mir = some_lang::driver::execute_checked_with_inputs(&checked, Default::default(), &inputs);
-    assert!(
-        matches!(&mir,some_lang::runtime::ExecutionOutcome::Aborted{output,..} if output==b"811"),
-        "{mir:?}"
-    );
-    for optimize in [false, true] {
-        let exe = dir.path().join("program");
-        build_with_inputs(
-            &checked,
-            &exe,
-            BuildOptions {
-                optimize,
-                ..Default::default()
-            },
-            &inputs,
-        )
-        .unwrap();
-        let output = native::run_binary(&exe).unwrap();
-        assert_eq!(output.status.code(), Some(3));
-        assert_eq!(output.stdout, b"811");
-    }
+    native::expect_with_inputs(&checked, &inputs, &[false, true], 3, b"811");
 }
 
 #[test]
@@ -304,6 +275,9 @@ fn synchronous_c_callback_cannot_park_with_a_live_c_frame() {
             matches!(&mir,some_lang::runtime::ExecutionOutcome::RuntimeError{error,..} if error.message.contains("synchronous C callback in 'invoke' can park")),
             "{mir:?}"
         );
+        if !cfg!(feature = "native") {
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         let error = build(
             &program,
@@ -348,7 +322,7 @@ fn one_large_machine_frame_gets_a_segment_before_its_first_store() {
         &Default::default(),
     )
     .unwrap();
-    run_both(&checked, b"1771", |stats| {
+    run_both(&source, &checked, b"1771", |stats| {
         assert_eq!(stats["join_parks"], 1);
         assert!(stats["max_segment_bytes"] >= 4096, "{stats:?}");
     });

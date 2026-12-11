@@ -2,11 +2,10 @@
 #[path = "support/program.rs"]
 pub mod program;
 
-use some_lang::driver::compile_mir_test_source;
+use some_lang::driver::compile_source;
 
 fn rejected(source: &str, message: &str) {
-    let diagnostics =
-        compile_mir_test_source("markers.lang", source).expect_err("expected rejection");
+    let diagnostics = compile_source("markers.lang", source).expect_err("expected rejection");
     assert!(
         diagnostics.iter().any(|d| d.message.contains(message)),
         "{diagnostics:?}"

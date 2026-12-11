@@ -1,7 +1,7 @@
 //! Adversarial type-system and lowering regressions.
 //!
 //! These tests drive the source pipeline directly. Cases that only exercise
-//! inference/lowering/finalization use `compile_mir_test_source`; executable cases also
+//! inference/lowering/finalization use `compile_source`; executable cases also
 //! run the checked MIR. A few callable cases are lowered correctly but remain
 //! blocked by the abstract capability pass, so they intentionally assert only
 //! the type/lowering portion.
@@ -11,10 +11,10 @@ pub mod program;
 
 use program::{compile, run};
 use some_lang::diagnostic::{DiagnosticCode, TypeCode};
-use some_lang::driver::compile_mir_test_source;
+use some_lang::driver::compile_source;
 
 fn assert_type_rejection(name: &str, source: &str, needle: &str) {
-    let diagnostics = compile_mir_test_source(name, source).expect_err("expected a type rejection");
+    let diagnostics = compile_source(name, source).expect_err("expected a type rejection");
     assert!(
         diagnostics.iter().any(|diagnostic| {
             matches!(diagnostic.code, DiagnosticCode::Type(TypeCode::Mismatch))

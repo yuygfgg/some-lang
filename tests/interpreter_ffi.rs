@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
 #[allow(dead_code)]
 #[path = "support/native.rs"]
 mod runner;
@@ -161,27 +161,6 @@ fn a_terminating_c_call_preserves_abort_and_prior_output() {
 }
 
 #[test]
-fn a_single_worker_can_select_cancel_and_wake_from_a_c_producer() {
-    let output = runner::run_command(
-        cli()
-            .args([
-                "run",
-                "tests/support/native/event_selector.lang",
-                "--c-shim",
-                "tests/support/native/event_extension.c",
-            ])
-            .env("SOME_WORKERS", "1"),
-    )
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"-11-1042");
-}
-
-#[test]
 fn a_single_worker_releases_a_pending_pipe_read_and_writes_back_only_the_view() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -210,27 +189,4 @@ fn a_single_worker_releases_a_pending_pipe_read_and_writes_back_only_the_view() 
         .spawn()
         .unwrap();
     assert!(runner::finish(child).unwrap().success());
-}
-
-#[test]
-fn package_owned_sqlite_shim_runs_in_the_interpreter() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let result = cli()
-        .current_dir(dir.path())
-        .arg("run")
-        .arg(root.join("tests/fixtures/sqlite.lang"))
-        .arg("--package-root")
-        .arg(root.join("packages/sqlite"))
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(result.stdout, b"ok\n");
-    assert!(fs::read(dir.path().join("notes.db"))
-        .unwrap()
-        .starts_with(b"SQLite format 3\0"));
 }

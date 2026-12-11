@@ -26,11 +26,6 @@ pub(crate) fn interface() -> &'static ast::File {
     FILE.get_or_init(|| parse_interface(SOURCE))
 }
 
-fn test_interface() -> &'static ast::File {
-    static FILE: OnceLock<ast::File> = OnceLock::new();
-    FILE.get_or_init(|| parse_interface(&format!("{SOURCE}\n{}", include_str!("mir_test.lang"))))
-}
-
 fn parse_interface(source: &str) -> ast::File {
     let parsed = parse_prelude(FileId::from_u32(0), source);
     assert!(
@@ -84,12 +79,8 @@ fn opaque_type(name: &str) -> BuiltinType {
     .unwrap_or_else(|| panic!("no compiler layout for opaque prelude type `{name}`"))
 }
 
-pub(super) fn resolve(types: &mut TypeInterner, test_output: bool) -> Prelude {
-    let file = if test_output {
-        test_interface()
-    } else {
-        interface()
-    };
+pub(super) fn resolve(types: &mut TypeInterner) -> Prelude {
+    let file = interface();
     let mut definitions = Definitions::new();
     let mut errors = Vec::new();
     definitions.collect_items(file, types, &mut errors);
@@ -195,7 +186,7 @@ pub(super) fn resolve(types: &mut TypeInterner, test_output: bool) -> Prelude {
     }
     assert_eq!(
         intrinsics.len(),
-        INTRINSIC_REGISTRY.len() + if test_output { TEST_OUTPUT.len() } else { 0 },
+        INTRINSIC_REGISTRY.len(),
         "every intrinsic needs an interface declaration"
     );
     let id = |name| {

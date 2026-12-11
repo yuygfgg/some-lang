@@ -10,7 +10,7 @@ pub mod program;
 mod support;
 
 use program::{body_id, returned};
-use some_lang::driver::{compile_mir_test_source, CompiledProgram};
+use some_lang::driver::{compile_source, CompiledProgram};
 use some_lang::ids::CallSiteId;
 use some_lang::mir::{
     AggregateKind, ArgumentConvention, BindingMutability, BodyKind, CallArgument, CallTarget,
@@ -24,7 +24,7 @@ use some_lang::types::{IntType, InternalType, ParameterContract};
 use support::mir_builder::ProgramBuilder;
 
 fn compile(text: &str) -> CompiledProgram {
-    compile_mir_test_source("closures_runtime.lang", text).unwrap_or_else(|diagnostics| {
+    compile_source("closures_runtime.lang", text).unwrap_or_else(|diagnostics| {
         panic!("expected a compiled closure program, got {diagnostics:?}");
     })
 }

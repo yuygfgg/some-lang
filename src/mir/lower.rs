@@ -5050,14 +5050,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .collect();
 
         let arity_ok = call.args.len() == value.params.len();
-        let borrows_byte_input = matches!(
-            intrinsic_kind,
-            Some(IntrinsicKind::ParseI64 | IntrinsicKind::TestEmit)
-        ) || self
-            .definitions
-            .symbol_name(value.name)
-            .and_then(|name| name.rsplit_once("::"))
-            == Some((OUTPUT_MODULE, "print"));
+        let borrows_byte_input = matches!(intrinsic_kind, Some(IntrinsicKind::ParseI64))
+            || self
+                .definitions
+                .symbol_name(value.name)
+                .and_then(|name| name.rsplit_once("::"))
+                == Some((OUTPUT_MODULE, "print"));
         let mut arguments = Vec::with_capacity(call.args.len());
         let mut argument_terms = Vec::with_capacity(call.args.len());
         let mut saw_never_argument = false;

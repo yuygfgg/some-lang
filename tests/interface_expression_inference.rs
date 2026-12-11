@@ -1,9 +1,9 @@
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
+use some_lang::driver::{check_main, compile_source, execute_checked};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 
 fn run(source: &str, expected: &[u8]) {
-    let compiled = compile_mir_test_source("expressions.lang", source).unwrap();
+    let compiled = compile_source("expressions.lang", source).unwrap();
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
     match execute_checked(&checked, ExecutionLimits::unlimited()) {
         ExecutionOutcome::Returned { output, .. } => assert_eq!(output, expected),

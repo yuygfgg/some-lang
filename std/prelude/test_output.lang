@@ -1,8 +1,0 @@
-// The fixture driver supplies test_emit. Use the production decimal encoder.
-import ../fmt/digits as digits;
-
-export fn test_emit_i64(value: i64) -> void {
-    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-    let start = digits::signed(value, &mut buf[..]);
-    test_emit(&buf[start..]);
-}

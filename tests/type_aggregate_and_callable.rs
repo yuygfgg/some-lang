@@ -8,7 +8,7 @@ pub mod program;
 
 use program::{compile, run};
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source};
+use some_lang::driver::{check_main, compile_source};
 
 fn check_rejects(name: &str, source: &str) {
     let program = compile(name, source);
@@ -228,7 +228,7 @@ fn try_consumes_its_operand() {
 
 #[test]
 fn missing_move_and_wrong_source_recombination_stay_rejected() {
-    let missing_move = compile_mir_test_source(
+    let missing_move = compile_source(
         "missing_move.lang",
         "fn set(p: &mut i64, v: i64) -> void { *p = v; }\n\
          fn main() -> void {\n\

@@ -12,33 +12,19 @@ mod support;
 mod native;
 
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::driver::{build_runtime_program, check_main, CompiledProgram};
-use some_lang::ids::BodyId;
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ObservedValue};
+use some_lang::driver::check_main;
+use some_lang::runtime::{ExecutionOutcome, ObservedValue};
 use some_lang::types::prelude::IntrinsicKind;
 
 use program::compile;
 use support::prelude::intrinsic_kind;
-
-fn main_body(program: &CompiledProgram) -> BodyId {
-    let main = program
-        .definitions
-        .value("main")
-        .expect("main declaration")
-        .def_id;
-    *program.body_of.get(&main).expect("main body")
-}
 
 fn run_checked(name: &str, text: &str) -> (ExecutionOutcome, Vec<ObservedValue>) {
     let checked = check_main(compile(name, text), &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"));
     #[cfg(feature = "native")]
     let executable = native::run(&checked, false).expect("native slice program");
-    let program = checked.program;
-    let runtime = build_runtime_program(&program);
-    let body = main_body(&program);
-    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-    let outcome = machine.execute(body);
+    let (outcome, observed) = program::inspect(&checked, program::live_values);
     #[cfg(feature = "native")]
     {
         assert!(
@@ -48,13 +34,6 @@ fn run_checked(name: &str, text: &str) -> (ExecutionOutcome, Vec<ObservedValue>)
         );
         assert_eq!(executable.stdout, returned_output(&outcome), "{name}");
     }
-    let observed = machine
-        .storage()
-        .iter_cells()
-        .filter(|(cell, _)| machine.storage().is_live(*cell))
-        .map(|(cell, _)| machine.storage().observe(cell))
-        .filter(|value| !matches!(value, ObservedValue::Vacant))
-        .collect();
     (outcome, observed)
 }
 

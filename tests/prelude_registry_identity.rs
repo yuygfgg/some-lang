@@ -51,17 +51,17 @@ fn interface_declarations_are_private_to_the_compiler() {
 
 #[test]
 fn an_empty_runtime_registry_has_no_ordinal_fallback() {
-    let print = |program: &CompiledProgram| intrinsic_id(&program.definitions, "test_emit");
+    let len = |program: &CompiledProgram| intrinsic_id(&program.definitions, "len");
 
     let first = empty_program();
     let second = empty_program();
-    assert_eq!(print(&first), print(&second));
+    assert_eq!(len(&first), len(&second));
 
-    let print = print(&first);
+    let len = len(&first);
     let array = intrinsic_id(&first.definitions, "array");
     let mut runtime = build_runtime_program(&first);
     runtime.set_intrinsics(BTreeMap::new());
-    assert_eq!(runtime.intrinsic_kind(print), None);
+    assert_eq!(runtime.intrinsic_kind(len), None);
     assert_eq!(runtime.intrinsic_kind(array), None);
     assert!(runtime.intrinsics().is_empty());
 }
@@ -69,7 +69,7 @@ fn an_empty_runtime_registry_has_no_ordinal_fallback() {
 #[test]
 fn missing_intrinsic_definitions_are_not_classified_by_allocation_order() {
     let mut types = TypeInterner::new();
-    let mut prelude = Prelude::for_mir_tests(&mut types);
+    let mut prelude = Prelude::new(&mut types);
     let removed = ["push", "remove", "clear", "unbox"]
         .iter()
         .map(|name| {
@@ -100,16 +100,16 @@ fn missing_intrinsic_definitions_are_not_classified_by_allocation_order() {
 #[test]
 fn name_to_id_helpers_build_the_explicit_registry() {
     let program = empty_program();
-    let print = intrinsic_id(&program.definitions, "test_emit");
+    let len = intrinsic_id(&program.definitions, "len");
     let print_i64 = intrinsic_id(&program.definitions, "abort");
 
-    let registry = intrinsic_registry(&program.definitions, &["test_emit", "abort"]);
+    let registry = intrinsic_registry(&program.definitions, &["len", "abort"]);
     assert_eq!(registry.len(), 2);
-    assert_eq!(registry.get(&print), Some(&IntrinsicKind::TestEmit));
+    assert_eq!(registry.get(&len), Some(&IntrinsicKind::Len));
     assert_eq!(registry.get(&print_i64), Some(&IntrinsicKind::Abort));
 
     let runtime = build_runtime_program(&program);
-    assert_eq!(runtime.intrinsic_kind(print), Some(IntrinsicKind::TestEmit));
+    assert_eq!(runtime.intrinsic_kind(len), Some(IntrinsicKind::Len));
     assert_eq!(
         runtime.intrinsic_kind(print_i64),
         Some(IntrinsicKind::Abort)
@@ -177,7 +177,7 @@ fn prelude_identities_come_from_collected_definitions() {
 fn a_missing_u8_identity_is_not_recovered_by_scanning() {
     let program = compile(
         "audit_registry_fixes_missing_u8.lang",
-        "fn main() -> void { print(\"x\"); }\n",
+        "fn main() -> void { len(\"x\"); }\n",
     );
     let main = main_body(&program);
     let mut runtime = build_runtime_program(&program);
@@ -198,7 +198,7 @@ fn a_missing_u8_identity_is_not_recovered_by_scanning() {
 fn a_mismatched_u8_identity_is_rejected_before_use() {
     let program = compile(
         "audit_registry_fixes_bad_u8.lang",
-        "fn main() -> void { print(\"x\"); }\n",
+        "fn main() -> void { len(\"x\"); }\n",
     );
     let main = main_body(&program);
     let mut runtime = build_runtime_program(&program);
@@ -219,7 +219,7 @@ fn a_mismatched_u8_identity_is_rejected_before_use() {
 fn prelude_identity_errors_are_not_debug_only() {
     let program = compile(
         "audit_registry_fixes_release_stable.lang",
-        "fn main() -> void { print(\"x\"); }\n",
+        "fn main() -> void { len(\"x\"); }\n",
     );
     let main = main_body(&program);
     for _ in 0..2 {

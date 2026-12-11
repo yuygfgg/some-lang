@@ -1,33 +1,12 @@
-#![cfg(feature = "native")]
-
 use some_lang::analysis::AnalysisLimits;
-use some_lang::driver::{check_main, compile_mir_test_source, execute_checked};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
+use some_lang::driver::{check_main, compile_source};
 #[path = "support/native.rs"]
 mod native;
 
 fn expect(source: &str, status: i32, stdout: &[u8]) {
-    let compiled = compile_mir_test_source("values.lang", source).unwrap();
+    let compiled = compile_source("values.lang", source).unwrap();
     let checked = check_main(compiled, &AnalysisLimits::default()).unwrap();
-    let (interpreted_status, interpreted_stdout) =
-        match execute_checked(&checked, ExecutionLimits::with_instruction_limit(10_000)) {
-            ExecutionOutcome::Returned { output, .. } => (0, output),
-            ExecutionOutcome::Aborted { output, .. } => (3, output),
-            other => panic!("unexpected interpreter outcome for {source}: {other:?}"),
-        };
-    assert_eq!(
-        (interpreted_status, interpreted_stdout.as_slice()),
-        (status, stdout),
-        "{source}"
-    );
-    let result = native::run(&checked, true).unwrap();
-    assert_eq!(
-        result.status.code(),
-        Some(status),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(result.stdout, stdout);
+    native::expect(&checked, &[true], status, stdout);
 }
 
 fn expect_abort(expression: &str) {

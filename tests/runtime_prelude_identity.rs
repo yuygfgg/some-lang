@@ -16,8 +16,8 @@ use some_lang::analysis::prepare::PreparedBodyShapeTable;
 use some_lang::analysis::solver::ProgramAnalysis;
 use some_lang::diagnostic::{DiagnosticCode, InternalCode};
 use some_lang::driver::{
-    analyze_main, build_runtime_program, compile_mir_test_source, execute_checked, run_cli,
-    AnalysisReport, CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED,
+    analyze_main, build_runtime_program, compile_source, execute_checked, run_cli, AnalysisReport,
+    CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED,
 };
 use some_lang::ids::{BodyId, CallSiteId, ContextId, TypeId};
 use some_lang::mir::{BodyKind, CallTarget};
@@ -216,7 +216,7 @@ fn a_missing_checked_root_is_a_structured_runtime_error() {
 
 #[test]
 fn source_recovery_does_not_hide_a_structured_unsupported_diagnostic() {
-    let diagnostics = compile_mir_test_source(
+    let diagnostics = compile_source(
         "audit_recovery.lang",
         "fn main() -> void {\n\
              let x: i64 = 1;\n\
@@ -279,17 +279,15 @@ fn registered_intrinsic_helpers_are_name_based_and_deterministic() {
     let first = empty_definitions();
     let second = empty_definitions();
     assert_eq!(
-        intrinsic_id(&first.definitions, "test_emit"),
-        intrinsic_id(&second.definitions, "test_emit")
+        intrinsic_id(&first.definitions, "len"),
+        intrinsic_id(&second.definitions, "len")
     );
     assert_eq!(
-        intrinsic_id(&first.definitions, "test_emit"),
-        intrinsic_id(&first.definitions, "test_emit")
+        intrinsic_id(&first.definitions, "len"),
+        intrinsic_id(&first.definitions, "len")
     );
-    let registry = intrinsic_registry(&first.definitions, &["test_emit", "abort"]);
+    let registry = intrinsic_registry(&first.definitions, &["len", "abort"]);
     assert_eq!(registry.len(), 2);
-    assert!(registry
-        .values()
-        .any(|kind| *kind == IntrinsicKind::TestEmit));
+    assert!(registry.values().any(|kind| *kind == IntrinsicKind::Len));
     assert!(registry.values().any(|kind| *kind == IntrinsicKind::Abort));
 }

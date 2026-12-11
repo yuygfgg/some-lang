@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use some_lang::driver::{build_runtime_program, compile_mir_test_source};
+use some_lang::driver::{build_runtime_program, compile_source};
 use some_lang::ids::{AllocationId, DomainInstanceId, GroupInstanceId};
 use some_lang::runtime::{
     recombine_membership, validate_stride, AbortReasonKind, ExecutionLimits, ExecutionOutcome,
@@ -28,12 +28,12 @@ struct Run {
 }
 
 fn compile(text: &str) {
-    compile_mir_test_source("regression_matrix_runtime.lang", text)
+    compile_source("regression_matrix_runtime.lang", text)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
 }
 
 fn execute(source: &str) -> Run {
-    let compiled = compile_mir_test_source("regression_matrix_runtime.lang", source)
+    let compiled = compile_source("regression_matrix_runtime.lang", source)
         .unwrap_or_else(|diagnostics| panic!("expected a compiled program, got {diagnostics:?}"));
     let runtime = build_runtime_program(&compiled);
     let main = compiled
@@ -63,18 +63,6 @@ fn execute(source: &str) -> Run {
         trace,
         live,
         observed,
-    }
-}
-
-fn output(run: &Run) -> &[u8] {
-    match &run.outcome {
-        ExecutionOutcome::Returned { output, .. }
-        | ExecutionOutcome::Aborted { output, .. }
-        | ExecutionOutcome::ResourceViolation { output, .. }
-        | ExecutionOutcome::Incomplete { output, .. }
-        | ExecutionOutcome::Stalled { output, .. }
-        | ExecutionOutcome::Unsupported { output, .. }
-        | ExecutionOutcome::RuntimeError { output, .. } => output,
     }
 }
 
@@ -310,14 +298,12 @@ fn dense_matrix_and_full_row_view_preserve_elements_and_metadata() {
              let @v = matrix_rows(&mut m);\n\
              let r = row_count(&v);\n\
              let c = column_count(&v);\n\
-             print_i64(r as i64);\n\
-             print_i64(c as i64);\n\
+             if (r != 5 || c != 4) {{ return; }}\n\
              abort();\n\
          }}\n"
     );
     let run = execute(&source);
     assert_eq!(aborted(&run), AbortReasonKind::SourceAbort);
-    assert_eq!(output(&run), b"54");
     let matrices = all_matrices(&run);
     assert_eq!(matrices.len(), 1);
     assert_eq!(matrices[0].rows, 5);
@@ -598,17 +584,12 @@ fn matrix_edge_shapes_and_invalid_counts() {
                  let v = matrix_rows(&mut m);\n\
                  let r = row_count(&v);\n\
                  let c = column_count(&v);\n\
-                 print_i64(r as i64);\n\
-                 print_i64(c as i64);\n\
+                 if (r != {expected_rows} || c != {expected_columns}) {{ return; }}\n\
                  abort();\n\
              }}\n"
         );
         let run = execute(&source);
         assert_eq!(aborted(&run), AbortReasonKind::SourceAbort);
-        assert_eq!(
-            output(&run),
-            format!("{expected_rows}{expected_columns}").as_bytes()
-        );
         let matrices = all_matrices(&run);
         assert_eq!(matrices.len(), 1);
         assert_eq!(
@@ -653,8 +634,7 @@ fn row_pipeline_style_routing_construction_executes_bypassing_the_checker() {
              }}\n\
              let a_rows = row_count(&a);\n\
              let b_rows = row_count(&b);\n\
-             print_i64(a_rows as i64);\n\
-             print_i64(b_rows as i64);\n\
+             if (a_rows != 3 || b_rows != 2) {{ return; }}\n\
              drop remaining;\n\
              let @whole = recombine_rows(move a, move b);\n\
              drop whole;\n\
@@ -664,7 +644,6 @@ fn row_pipeline_style_routing_construction_executes_bypassing_the_checker() {
     compile(&source);
     let run = execute(&source);
     assert_eq!(aborted(&run), AbortReasonKind::SourceAbort);
-    assert_eq!(output(&run), b"32");
     let matrices = all_matrices(&run);
     assert_eq!(matrices.len(), 1);
     assert_eq!((matrices[0].rows, matrices[0].columns), (5, 4));

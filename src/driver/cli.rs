@@ -20,7 +20,6 @@ pub(super) struct Invocation {
     pub output: Option<PathBuf>,
     pub build: BuildOptions,
     pub link: LinkInputs,
-    pub test_output: bool,
 }
 
 impl Invocation {
@@ -31,7 +30,6 @@ impl Invocation {
         let mut link = LinkInputs::default();
         let mut file = None;
         let mut output = None;
-        let mut test_output = false;
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             if matches!(arg, "--help" | "-h") && command.is_none() && args.len() == 0 {
@@ -73,7 +71,6 @@ impl Invocation {
                         _ => return Err(format!("unknown subcommand '{arg}'")),
                     })
                 }
-                "--test-output" if matches!(command, Some(Command::Run)) => test_output = true,
                 "--c-shim" if matches!(command, Some(Command::Build | Command::Run)) => {
                     link.c_shims.push(value()?.into())
                 }
@@ -114,7 +111,6 @@ impl Invocation {
             output,
             build,
             link,
-            test_output,
         }))
     }
 }

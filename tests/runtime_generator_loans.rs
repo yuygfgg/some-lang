@@ -9,13 +9,12 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ResourceErr
 
 /// Compile and execute directly, bypassing the abstract analysis, so the
 /// concrete runtime guard is what decides the outcome.
-fn run(name: &str, text: &str) -> (ExecutionOutcome, Vec<u8>) {
+fn run(name: &str, text: &str) -> ExecutionOutcome {
     let program = compile(name, text);
     let runtime = build_runtime_program(&program);
     let main = body_id(&program, "main");
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-    let outcome = machine.execute(main);
-    (outcome, machine.output().to_vec())
+    machine.execute(main)
 }
 
 const SHARED_RESUME_TWICE: &str = "\
@@ -25,15 +24,14 @@ fn main() -> void {
     let r = &x;
     let @g = one(r);
     match (next(&mut g)) {
-        Option::Some(v) => { print_i64(*v); drop v; },
+        Option::Some(v) => { if (*v != 5) { abort(); } drop v; },
         Option::None => { abort(); },
     }
     match (next(&mut g)) {
-        Option::Some(v) => { drop v; print_i64(-1); },
-        Option::None => { print_i64(-1); },
+        Option::Some(v) => { drop v; abort(); },
+        Option::None => {},
     }
-    print_i64(x);
-    print(\"\\n\");
+    if (x != 5) { abort(); }
 }
 ";
 
@@ -48,8 +46,7 @@ fn main() -> void {
         Option::None => { abort(); },
     }
     drop g;
-    print_i64(x);
-    print(\"\\n\");
+    if (x != 5) { abort(); }
 }
 ";
 
@@ -67,7 +64,7 @@ fn main() -> void {
     }
     match (next(&mut g)) {
         Option::Some(v) => { drop v; },
-        Option::None => { print_i64(1); },
+        Option::None => { abort(); },
     }
     *item = 9;
     drop item;
@@ -98,7 +95,7 @@ fn dropping_a_yielded_row_view_leaves_its_frame_sibling_internal() {
             }}
         "#
         );
-        let (outcome, _) = run("yield_row_view.lang", &source);
+        let outcome = run("yield_row_view.lang", &source);
         assert!(
             matches!(outcome, ExecutionOutcome::Returned { .. }),
             "{outcome:?}"
@@ -108,27 +105,25 @@ fn dropping_a_yielded_row_view_leaves_its_frame_sibling_internal() {
 
 #[test]
 fn shared_yielded_reference_allows_resume_after_item_drop() {
-    let (outcome, output) = run("shared_resume_twice.lang", SHARED_RESUME_TWICE);
+    let outcome = run("shared_resume_twice.lang", SHARED_RESUME_TWICE);
     assert!(
         matches!(outcome, ExecutionOutcome::Returned { .. }),
         "expected normal completion, got {outcome:?}"
     );
-    assert_eq!(output, b"5-15\n");
 }
 
 #[test]
 fn shared_yielded_reference_allows_frame_drop_after_item_drop() {
-    let (outcome, output) = run("shared_drop_frame.lang", SHARED_DROP_FRAME);
+    let outcome = run("shared_drop_frame.lang", SHARED_DROP_FRAME);
     assert!(
         matches!(outcome, ExecutionOutcome::Returned { .. }),
         "expected normal completion, got {outcome:?}"
     );
-    assert_eq!(output, b"5\n");
 }
 
 #[test]
 fn live_yielded_exclusive_item_still_blocks_resume() {
-    let (outcome, _) = run("exclusive_live_item.lang", EXCLUSIVE_LIVE_ITEM);
+    let outcome = run("exclusive_live_item.lang", EXCLUSIVE_LIVE_ITEM);
     match outcome {
         ExecutionOutcome::ResourceViolation { violation, .. } => {
             assert_eq!(violation.kind, ResourceErrorKind::ExternalSurvivor);

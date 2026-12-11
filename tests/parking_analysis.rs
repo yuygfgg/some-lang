@@ -1,10 +1,10 @@
-use some_lang::driver::{check_main, compile_mir_test_source, CheckedProgram};
+use some_lang::driver::{check_main, compile_source, CheckedProgram};
 use some_lang::ids::{BodyId, CallSiteId};
 use some_lang::mir::{CallTarget, TerminatorKind};
 use std::collections::BTreeSet;
 
 fn checked(source: &str) -> CheckedProgram {
-    let program = compile_mir_test_source("park.lang", source).unwrap();
+    let program = compile_source("park.lang", source).unwrap();
     check_main(program, &Default::default()).unwrap()
 }
 
