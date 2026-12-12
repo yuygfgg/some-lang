@@ -13,7 +13,7 @@ If `some-lang` is already installed, create `main.lang` in an empty directory an
 | Learn the language, interpreted execution | `cargo build --release --no-default-features` |
 | Also generate native executables | `cargo build --release` |
 
-Both builds produce `target/release/some-lang`. The latter requires LLVM 22.1, Clang 22, development headers, and a linker on x86-64 Linux (glibc), and LLVM 23.1, Clang 23, and the system SDK on arm64 or x86-64 macOS. Keep `llvm-config` and Clang versions consistent, and set `LLVM_SYS_221_PREFIX` or `LLVM_SYS_231_PREFIX` if necessary.
+Both builds produce `target/release/some-lang`. The native backend requires LLVM 23.1 and Clang 23 on both platforms. You also need glibc development headers and a linker on x86-64 Linux, or the system SDK on arm64 or x86-64 macOS. To select a specific LLVM installation, set `LLVM_SYS_231_PREFIX` to the directory containing `bin/llvm-config`.
 
 The interpreter can run pure computations without LLVM. **Printing also uses the C bindings**, so running the programs below requires Clang. Projects with native packages (such as networking or SQLite) also require CMake 3.20+ and a C/C++ toolchain. The standard library ships with the compiler.
 

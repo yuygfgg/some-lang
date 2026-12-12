@@ -37,7 +37,7 @@ The default build includes the native LLVM backend. Install the development head
 
 | Host | Native toolchain | Optional LLVM installation prefix |
 | --- | --- | --- |
-| x86-64 Linux (glibc) | LLVM 22.1, Clang 22, glibc development headers and system linker | `LLVM_SYS_221_PREFIX` |
+| x86-64 Linux (glibc) | LLVM 23.1, Clang 23, glibc development headers and system linker | `LLVM_SYS_231_PREFIX` |
 | macOS arm64 or x86-64 | LLVM 23.1, Clang 23 and the macOS SDK | `LLVM_SYS_231_PREFIX` |
 
 Put `llvm-config` and the matching Clang on `PATH`, or set the prefix for your host. Native packages such as `/net` and SQLite also require CMake 3.20 or later and a C/C++ toolchain.
@@ -1745,7 +1745,7 @@ The helper compiles the shim with the generated C prototypes and exposes `some_e
 
 | Variable | Purpose |
 | --- | --- |
-| `LLVM_SYS_221_PREFIX` / `LLVM_SYS_231_PREFIX` | LLVM installation prefix for Linux (22.1) or macOS (23.1) |
+| `LLVM_SYS_231_PREFIX` | LLVM 23.1 installation prefix for Linux and macOS |
 | `SOME_LANG_TARGET` | Default target triple for `build` (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`), overridden by `--target` |
 | `SOME_LANG_CLANG` | Clang driver for a direct native link, or the C compiler for a package CMake build |
 | `SOME_LANG_BITCODE_CLANG` | Override the Clang driver used for FFI/bitcode compilation if it moved since compiler build |

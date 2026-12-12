@@ -23,7 +23,7 @@ requirements.
 ## Native targets
 
 The Linux backend produces x86-64 ELF executables for `x86_64-unknown-linux-gnu`
-using LLVM and Clang 22.1 and the glibc development headers. On macOS the backend
+using LLVM 23.1, Clang 23, and the glibc development headers. On macOS the backend
 produces Mach-O executables for `aarch64-apple-darwin` and `x86_64-apple-darwin`
 using LLVM 23.1 with both target backends, Clang 23, and the macOS SDK.
 Cargo embeds runtime bitcode and a static host runtime archive for each target.

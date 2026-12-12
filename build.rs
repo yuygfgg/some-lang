@@ -105,8 +105,7 @@ fn main() -> Result<(), String> {
             "native compilation requires macOS arm64, macOS x86-64, or Linux x86-64, got {target}. Use --no-default-features for the interpreter."
         ));
     }
-    let config = env::var_os("DEP_LLVM_22_CONFIG_PATH")
-        .or_else(|| env::var_os("DEP_LLVM_23_CONFIG_PATH"))
+    let config = env::var_os("DEP_LLVM_23_CONFIG_PATH")
         .ok_or("llvm-sys did not supply its llvm-config path")?;
     let clang = clang_for(Path::new(&config))?;
     println!(

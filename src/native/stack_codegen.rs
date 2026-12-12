@@ -227,7 +227,7 @@ pub(super) unsafe fn write(
         .arg(report_flag);
         cmd
     } else {
-        // Clang 22 exposes the backend's stack report through -fstack-usage.
+        // Clang exposes the backend's stack report through -fstack-usage.
         // Preserve the IR after the ABI pass has checked and rewritten calls.
         let mut cmd = Command::new(env!("SOME_LANG_BITCODE_CLANG"));
         cmd.args([
