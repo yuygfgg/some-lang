@@ -54,7 +54,7 @@ Raw strings start with `r`, zero or more `#` characters and a double quote.
 A double quote followed by the same number of hashes closes the literal.
 Raw strings preserve newlines and backslashes. For example, `r#"a"b"#` holds
 the three bytes `a"b`. A string literal produces `&[u8]` backed by immutable
-program-lifetime storage. Owned UTF-8 text uses the prelude type `String`.
+program-lifetime storage. The prelude reserves `String` but provides no string API. Use `Array<u8>` for owned bytes.
 
 A file contains imports and declarations for types, functions, generators,
 destructors, interfaces, implementations, and external C bindings.

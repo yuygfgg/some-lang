@@ -296,11 +296,9 @@ impl Elaborator {
                         .enums
                         .get(&n.name)
                         .filter(|en| {
-                            (!en.generics.is_empty())
-                                && en.variants.iter().any(|var| {
-                                    var.name == v.name
-                                        && matches!(var.payload, VariantPayload::Unit)
-                                })
+                            en.variants.iter().any(|var| {
+                                var.name == v.name && matches!(var.payload, VariantPayload::Unit)
+                            })
                         })
                         .cloned(),
                     _ => None,

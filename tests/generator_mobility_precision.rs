@@ -9,7 +9,7 @@ pub mod program;
 
 use program::{capability_rejection as reject, checked, compile, run};
 use some_lang::analysis::AnalysisLimits;
-use some_lang::diagnostic::DiagnosticCode;
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::analyze_main;
 
 const SCRATCH: &str = "gen scratch_mut() -> &mut i64 {\n\
@@ -22,6 +22,122 @@ const EXTERNAL: &str = r#"gen elements(xs: &mut [i64; 2]) -> &mut i64 {
     let @i: usize = 0;
     while (i < 2) { yield &mut (*xs)[i]; i += 1; }
 }"#;
+
+fn assert_conflict(name: &str, source: &str, operation: &str) {
+    let diagnostics = reject(name, source);
+    let start = source.find(operation).unwrap();
+    assert!(
+        diagnostics.iter().any(|d| {
+            d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+                && d.primary.start as usize == start
+        }),
+        "{name} expected a conflict at {operation}, got {diagnostics:?}"
+    );
+}
+
+#[test]
+fn adapter_borrow_blocks_direct_child_resume() {
+    let source = r#"
+        gen once() -> i64 { yield 7; }
+        gen forward(g: &mut Frame<once>) -> i64 {
+            for (n in &mut *g) { yield n; }
+        }
+        fn main() -> void {
+            let @child = once();
+            let @outer = forward(&mut child);
+            let first = child.next();
+            let second = outer.next();
+        }
+    "#;
+    assert_conflict("borrowed_child.lang", source, "child.next()");
+    let suspended = source.replace("let first", "let item = outer.next(); drop item; let first");
+    assert_conflict("suspended_adapter.lang", &suspended, "child.next()");
+    let released = suspended
+        .replace("let first", "drop outer; let first")
+        .replace("let second = outer.next();", "");
+    run("released_child.lang", &released);
+}
+
+const PHASES: &str = r#"
+    gen phases() -> i64 {
+        let @n = 40;
+        yield n;
+        let saved = &mut n;
+        yield *saved;
+    }
+    fn step(g: &mut Frame<phases>) -> void {
+        let item = next(&mut *g);
+    }
+"#;
+
+#[test]
+fn helper_resume_updates_the_callers_frame_state() {
+    let source = format!(
+        r#"{PHASES}
+        fn main() -> void {{
+            let @g = phases();
+            step(&mut g);
+            let @h = move g;
+            step(&mut h);
+            let finished = move h;
+        }}
+    "#
+    );
+    assert_conflict("helper_suspended.lang", &source, "move h");
+    let direct = source.replace("step(&mut g);", "let first = g.next();");
+    assert_conflict("mixed_resume.lang", &direct, "move h");
+    let completed = source.replace("let finished", "step(&mut h); let finished");
+    run("helper_completed.lang", &completed);
+}
+
+#[test]
+fn helper_resume_tracks_a_frame_inside_a_borrowed_record() {
+    let source = format!(
+        r#"{PHASES}
+        struct Holder {{ f: Frame<phases>; }}
+        fn advance(h: &mut Holder) -> void {{ step(&mut (*h).f); }}
+        fn main() -> void {{
+            let @g = Holder {{ f: phases() }};
+            advance(&mut g);
+            advance(&mut g);
+            let h = move g;
+        }}
+    "#
+    );
+    assert_conflict("record_suspended.lang", &source, "move g");
+    let sibling = source
+        .replace("let @g =", "let other = phases(); let @g =")
+        .replace("let h =", "drop other; let h =");
+    reject("record_after_sibling_drop.lang", &sibling);
+    let completed = source.replace("let h =", "advance(&mut g); let h =");
+    run("record_completed.lang", &completed);
+}
+
+#[test]
+fn saved_borrows_belong_to_individual_frames() {
+    let source = format!(
+        r#"{PHASES}
+        fn main() -> void {{
+            let @g = phases();
+            let @other = phases();
+            step(&mut g);
+            step(&mut g);
+            step(&mut other);
+            let h = move other;
+        }}
+    "#
+    );
+    run("movable_sibling.lang", &source);
+    let finish_other = source.replace(
+        "let h = move other;",
+        "step(&mut other); step(&mut other); let h = move g;",
+    );
+    assert_conflict("completed_sibling.lang", &finish_other, "move g");
+    let drop_other = source.replace("let h = move other;", "drop other; let h = move g;");
+    reject("dropped_sibling.lang", &drop_other);
+    let replace = source.replace("let h = move other;", "g = phases(); let h = move g;");
+    run("replaced_frame.lang", &replace);
+}
 
 #[test]
 fn forwarded_frame_resumes_at_its_saved_state() {

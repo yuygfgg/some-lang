@@ -70,6 +70,63 @@ fn lazy_adapters_over_frames_and_custom_cursors() {
 }
 
 #[test]
+fn adapters_release_a_borrowed_source_on_completion_and_early_drop() {
+    run(r#"
+        import /iter;
+        gen valid(xs: &[i64]) -> i64 {
+            for (x in xs) {
+                if (*x >= 0) { yield *x; }
+            }
+        }
+        gen reborrow(xs: &mut [i64]) -> i64 {
+            for (x in &xs[..]) { yield *x; }
+        }
+        fn main() -> void {
+            let @xs = [12, -2, 7, 0, 9];
+            let bias = 1;
+            let total = valid(&xs[..]).take(2).map(|x| x + bias)
+                .fold(0, |sum, x| sum + x);
+            if (total != 21) { abort(); }
+            push(&mut xs, 13);
+            let @early = reborrow(&mut xs[..]).take(3);
+            match (early.next()) { Option::Some(12) => {}, _ => abort(), }
+            drop early;
+            push(&mut xs, 27);
+        }
+    "#);
+}
+
+#[test]
+fn dropping_one_frame_releases_only_its_own_lender() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+
+    let source = r#"
+        import /iter;
+        gen first(xs: &[i64]) -> i64 { yield xs[0]; }
+        fn main() -> void {
+            let x = [1]; let y = [2];
+            let a = first(&x[..]).take(1);
+            let @b = first(&y[..]).take(1);
+            match (b.next()) { Option::Some(2) => {}, _ => abort(), }
+            drop a; drop x; drop b; drop y;
+        }
+    "#;
+    for valid in [source.to_owned(), source.replace(".take(1)", "")] {
+        run(&valid);
+        let invalid = valid.replace("drop x; drop b; drop y;", "drop y; drop b; drop x;");
+        let compiled = compile_source("live_frame.lang", &invalid).unwrap();
+        let diagnostics = check_main(compiled, &Default::default())
+            .expect_err("the second frame still borrows y");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn named_frames_and_dynamic_receivers_share_next() {
     run(r#"
         gen once<T>(x: T) -> T { yield move x; }

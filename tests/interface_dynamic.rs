@@ -34,6 +34,59 @@ const MEASURE: &str = r#"
 "#;
 
 #[test]
+fn borrowed_slice_iteration_preserves_dynamic_element_receivers() {
+    expect_output(
+        &format!(
+            r#"{MEASURE}
+            interface Measured = measure;
+            impl measure(value: &bool) -> i64 {{ if (*value) {{ 1 }} else {{ 0 }} }}
+            fn total(items: &[&dyn Measured]) -> i64 {{
+                let @sum = 0;
+                for (item in items) {{ sum += measure(*item); }}
+                sum
+            }}
+            fn main() -> void {{
+                let flag = true;
+                let other: &dyn Measured = &flag;
+                let raw = 12;
+                let p = Point {{ x: 8 }};
+                print_i64(total(&[&raw, &p]));
+                print_i64(total(&[]));
+                print_i64(total(&[&p]));
+            }}"#
+        ),
+        b"2008",
+    );
+}
+
+#[test]
+fn immutable_array_literals_preserve_distinct_dynamic_receivers() {
+    expect_output(
+        &format!(
+            r#"{MEASURE}
+            interface Measured = measure;
+            fn total(items: &[&dyn Measured]) -> i64 {{
+                let @sum = 0;
+                for (item in items) {{ sum += measure(*item); }}
+                sum
+            }}
+            fn main() -> void {{
+                let raw = 3;
+                let p = Point {{ x: 7 }};
+                let first: Array<&dyn Measured> = [&raw];
+                let second: Array<&dyn Measured> = [&p];
+                let empty: Array<&dyn Measured> = [];
+                print_i64(total(&empty[..]));
+                print_i64(total(&first[..]));
+                print_i64(total(&second[..]));
+                print_i64(total(&empty[..]));
+            }}"#
+        ),
+        b"0370",
+    );
+}
+
+#[test]
 fn shared_dynamic_receivers_carry_their_declared_thread_guarantees() {
     let header = r#"
         interface<T> fn read(x: &T) -> i64;

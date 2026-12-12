@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ids::*;
 use crate::mir::*;
-use crate::types::{TypeKind, TypeSubstitution};
+use crate::types::{RefMode, TypeKind, TypeSubstitution};
 
 #[path = "operation.rs"]
 mod operation;
@@ -448,6 +448,14 @@ impl<'m, 'a> Function<'m, 'a> {
                                     inputs.extend([ir.i32(width), ir.i32(signed.into())]);
                                 }
                                 ir.runtime_call(&format!("prelude_{name}"), &inputs)?;
+                            }
+                        }
+                        // Intrinsics read shared references in place. End these
+                        // temporary reborrows before recombine_slices can observe
+                        // them. Exclusive arguments may back returned views.
+                        for (argument, cell) in arguments.iter().zip(args) {
+                            if argument.convention.reference_mode() == Some(RefMode::Shared) {
+                                self.module.ir.call("rt_drop", Void, &[cell]);
                             }
                         }
                     }

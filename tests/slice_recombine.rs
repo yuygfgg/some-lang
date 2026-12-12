@@ -22,17 +22,20 @@ use support::prelude::intrinsic_kind;
 fn run_checked(name: &str, text: &str) -> (ExecutionOutcome, Vec<ObservedValue>) {
     let checked = check_main(compile(name, text), &AnalysisLimits::default())
         .unwrap_or_else(|diagnostics| panic!("expected a checked program, got {diagnostics:?}"));
-    #[cfg(feature = "native")]
-    let executable = native::run(&checked, false).expect("native slice program");
     let (outcome, observed) = program::inspect(&checked, program::live_values);
     #[cfg(feature = "native")]
-    {
+    for optimize in [false, true] {
+        let executable = native::run(&checked, optimize).expect("native slice program");
         assert!(
             executable.status.success(),
-            "{name}: {}",
+            "{name} optimize={optimize}: {}",
             String::from_utf8_lossy(&executable.stderr)
         );
-        assert_eq!(executable.stdout, returned_output(&outcome), "{name}");
+        assert_eq!(
+            executable.stdout,
+            returned_output(&outcome),
+            "{name} optimize={optimize}"
+        );
     }
     (outcome, observed)
 }
@@ -104,6 +107,45 @@ const SPLIT_RECOMBINE: &str = "fn main() -> void {\n\
 fn split_then_recombine_recovers_the_full_slice_contents() {
     let (outcome, _) = run_checked("slice_recombine_full.lang", SPLIT_RECOMBINE);
     assert_eq!(returned_output(&outcome), b"410203040");
+}
+
+#[test]
+fn temporary_reborrow_for_len_ends_before_recombining_halves() {
+    let source = r#"
+        fn main() -> void {
+            let @a: [i64; 4] = [10, 20, 13, 18];
+            let (base, current) = split_at(&mut a[..], 2);
+            for (i in 0..len(&*base)) {
+                current[i] -= base[i];
+            }
+            match (recombine_slices(move base, move current)) {
+                Result::Ok(all) => { print_i64(all[2]); print_i64(all[3]); },
+                Result::Err((left, right)) => { drop left; drop right; abort(); },
+            }
+        }
+    "#;
+    let (outcome, _) = run_checked("slice_recombine_after_len.lang", source);
+    assert_eq!(returned_output(&outcome), b"3-2");
+}
+
+#[test]
+fn temporary_reborrow_for_parse_ends_before_recombining_halves() {
+    let source = r#"
+        fn main() -> void {
+            let @a: [u8; 4] = [49, 50, 51, 52];
+            let (left, right) = split_at(&mut a[..], 2);
+            match (parse_i64(&*right)) {
+                Result::Ok(n) => print_i64(n),
+                Result::Err(_) => abort(),
+            }
+            match (recombine_slices(move left, move right)) {
+                Result::Ok(all) => print_i64(len(&*all) as i64),
+                Result::Err((left, right)) => { drop left; drop right; abort(); },
+            }
+        }
+    "#;
+    let (outcome, _) = run_checked("slice_recombine_after_parse.lang", source);
+    assert_eq!(returned_output(&outcome), b"344");
 }
 
 #[test]
@@ -270,6 +312,35 @@ fn live_child_loan_blocks_recombination() {
         }\n\
     }\n";
     let (outcome, _) = run_checked("slice_recombine_child.lang", source);
+    assert_eq!(returned_output(&outcome), b"12");
+}
+
+#[test]
+fn recombination_waits_for_the_last_derived_matrix_view() {
+    let source = r#"
+        fn main() -> void {
+            let @a: [Matrix<i64>; 2] = [
+                matrix_from_values(2, 1, [1, 2]),
+                matrix_from_values(1, 1, [3]),
+            ];
+            let (head, tail) = split_at(&mut a[..], 1);
+            let rows = matrix_rows(&mut head[0]);
+            let (front, back) = split_rows(move rows, 1);
+            drop front;
+            match (recombine_slices(move head, move tail)) {
+                Result::Ok(all) => { drop back; drop all; abort(); },
+                Result::Err((left, right)) => {
+                    print_i64(row_count(&back) as i64);
+                    drop back;
+                    match (recombine_slices(move left, move right)) {
+                        Result::Ok(all) => print_i64(len(&*all) as i64),
+                        Result::Err((a, b)) => { drop a; drop b; abort(); },
+                    }
+                },
+            }
+        }
+    "#;
+    let (outcome, _) = run_checked("slice_recombine_live_rows.lang", source);
     assert_eq!(returned_output(&outcome), b"12");
 }
 

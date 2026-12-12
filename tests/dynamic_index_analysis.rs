@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 
 use program::{body_id, capability_rejection as rejected, checked, compile};
 use some_lang::analysis::{analyze_body, AnalysisLimits, MayFact};
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::{build_runtime_program, execute_checked, CheckedProgram, CompiledProgram};
 use some_lang::mir::Projection;
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ObservedValue};
@@ -49,6 +50,216 @@ fn run_main(name: &str, source: &str) -> CheckedProgram {
     match execute_checked(&checked, ExecutionLimits::unlimited()) {
         ExecutionOutcome::Returned { .. } => checked,
         other => panic!("expected `{name}` to return normally, got {other:?}"),
+    }
+}
+
+#[test]
+fn moving_slice_keys_and_borrowing_them_back_from_an_array() {
+    let output = program::run(
+        "slice_keys.lang",
+        r#"
+        struct Entry { key: &[u8]; count: i64; }
+        fn same(a: &[u8], b: &[u8]) -> bool {
+            if (len(a) != len(b)) { return false; }
+            for (i in 0..len(a)) {
+                if (a[i] != b[i]) { return false; }
+            }
+            true
+        }
+        fn record(rows: &mut Array<Entry>, key: &[u8]) -> void {
+            for (row in &mut rows[..]) {
+                if (same((*row).key, key)) {
+                    (*row).count += 1;
+                    return;
+                }
+            }
+            push(rows, Entry { key: key, count: 1 });
+        }
+        fn main() -> void {
+            let @rows = array::<Entry>();
+            let labels = ["red", "blue", "red"];
+            for (label in move labels) { record(&mut rows, label); }
+            for (row in &rows[..]) {
+                print((*row).key);
+                print_i64((*row).count);
+            }
+        }
+    "#,
+    );
+    assert_eq!(output, b"red2blue1");
+}
+
+#[test]
+fn numeric_reads_check_every_possible_slice_target() {
+    let output = program::run(
+        "multi_slice_read.lang",
+        r#"
+        fn same(a: &[u8], b: &[u8]) -> bool {
+            if (len(a) != len(b)) { return false; }
+            for (i in 0..len(a)) {
+                if (a[i] != b[i]) { return false; }
+            }
+            true
+        }
+        fn main() -> void {
+            let a: Array<u8> = [0, 1, 2];
+            let b: Array<u8> = [1, 3];
+            let slices = [&a[1..], &b[..]];
+            for (s in move slices) {
+                if (same(s, &a[1..])) { print_i64(1); } else { print_i64(0); }
+            }
+        }
+    "#,
+    );
+    assert_eq!(output, b"10");
+}
+
+#[test]
+fn multi_target_reads_do_not_allow_writes_or_release_the_selected_loan() {
+    for (use_slices, code) in [
+        (
+            "let slices = [&a[..], &b[..]];
+             let s = slices[len(&a[..])];
+             drop slices;
+             b[0] = 5;
+             print_i64(s[0] as i64);",
+            CapabilityCode::ConflictingBorrow,
+        ),
+        (
+            "let slices = [&mut a[..], &mut b[..]];
+             for (s in move slices) { s[0] = 5; }",
+            CapabilityCode::MissingPermission,
+        ),
+    ] {
+        let diagnostics = rejected(
+            "multi_slice_write.lang",
+            &format!(
+                r#"
+                fn main() -> void {{
+                    let @a: Array<u8> = [3];
+                    let @b: Array<u8> = [7];
+                    {use_slices}
+                }}
+                "#
+            ),
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Capability(code)),
+            "{use_slices}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn references_extracted_from_a_family_still_protect_their_targets() {
+    for (extract, write) in [
+        ("let saved = a[index()]; drop a;", "y = 4;"),
+        (
+            "let @saved = &y; for (r in move a) { saved = r; break; }",
+            "x = 4;",
+        ),
+        (
+            "let @saved = &y; for (r in &a[..]) { saved = *r; break; } drop a;",
+            "x = 4;",
+        ),
+    ] {
+        let diagnostics = rejected(
+            "retained_element.lang",
+            &format!(
+                r#"
+                fn index() -> usize {{ 1 }}
+                fn main() -> void {{
+                    let @x = 1;
+                    let @y = 2;
+                    let a = [&x, &y];
+                    {extract}
+                    {write}
+                    print_i64(*saved);
+                }}
+                "#
+            ),
+        );
+        assert!(
+            diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+            }),
+            "{extract}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn moving_a_grown_array_to_an_immutable_binding_keeps_appended_variants_reachable() {
+    let diagnostics = rejected(
+        "grown_array_variant.lang",
+        r#"
+        enum Choice { First(i64), Other(i64) }
+        fn inspect(items: &[Choice]) -> void {
+            let @x = 0;
+            let p = &x;
+            for (item in items) {
+                match (*item) {
+                    Choice::First(v) => {},
+                    Choice::Other(v) => { x += v; },
+                }
+            }
+            print_i64(*p);
+        }
+        fn main() -> void {
+            let @items = [Choice::First(1)];
+            push(&mut items, Choice::Other(2));
+            let fixed = move items;
+            inspect(&fixed[..]);
+        }
+        "#,
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| { d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow) }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn writes_invalidate_an_empty_array_before_iteration() {
+    for write in [
+        "push(&mut a, 3);",
+        "if (len(&[1]) == 1) { push(&mut a, 3); }",
+        "let b: Array<i64> = [3]; a = move b;",
+        "let r = &mut a; *r = [3]; drop r;",
+        "let r = &mut a; let s = &mut *r; *s = [3]; drop s; drop r;",
+        "let r = &mut a; fill(&mut *r); drop r;",
+        "fill(&mut a);",
+        "let @f = || with (r = &mut a) { push(&mut *r, 3); }; f(); drop f;",
+        "let @g = add(&mut a); g.next(); drop g;",
+        "let t = spawn(|| with (r = &mut a) { push(&mut *r, 3); }); join(move t);",
+    ] {
+        let diagnostics = rejected(
+            "array_now_nonempty.lang",
+            &format!(
+                r#"
+                fn fill(a: &mut Array<i64>) -> void {{ push(a, 3); }}
+                gen add(a: &mut Array<i64>) -> i64 {{ push(a, 3); yield 1; }}
+                fn main() -> void {{
+                    let @a = array::<i64>();
+                    {write}
+                    let @x = 1;
+                    let p = &x;
+                    for (i in &a[..]) {{ x += *i; }}
+                    print_i64(*p);
+                }}
+                "#
+            ),
+        );
+        assert!(
+            diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+            }),
+            "{write}: {diagnostics:?}"
+        );
     }
 }
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "some-lang Programming Tutorial"
+  short_description: "Learn to write and debug some-lang, from the first program to concurrency, C interop, and metaprogramming"
+  default_prompt: "Use $some-lang to help me write a runnable program and explain its ownership and error handling."

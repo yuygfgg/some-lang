@@ -1,5 +1,7 @@
 # some-lang
 
+[Tutorial](skills/some-lang/SKILL.md) · [Start with Chapter 1](skills/some-lang/references/01-start.md) · [Quick reference](skills/some-lang/references/quick-reference.md) · [Documentation index](docs/README.md) · [Language guide](docs/language-guide.md)
+
 An experimental compiler with whole-program ownership and borrow checking, a MIR interpreter, and an LLVM native backend for macOS (`arm64` / `x86_64`) and x86-64 Linux (glibc).
 
 ```sh
@@ -9,7 +11,12 @@ target/release/some-lang build --manifest-path examples/some.toml
 examples/build/row_pipeline
 ```
 
-- [Language Guide](docs/language-guide.md) — language tour, standard library, C FFI, and CLI
+For a first program, run `target/release/some-lang run examples/println.lang`.
+Printing uses the C bindings and requires Clang even with the interpreter-only build.
+The [tutorial](skills/some-lang/SKILL.md) also works as a self-contained agent skill.
+Copy the entire `skills/some-lang/` folder to keep all 13 chapters available.
+See [tutorial validation](docs/tutorial-validation.md) to run the examples or evaluate an agent.
+
 - [Source transformations with `/meta`](docs/meta.md) — derive implementations and generate expressions with ordinary checked functions
 - [Syntax](docs/syntax.md) · [Semantics](docs/semantics.md) · [Implementation Decisions](docs/implementation-decisions.md) · [Conformance Map](docs/conformance-map.md)
 

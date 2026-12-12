@@ -506,12 +506,16 @@ impl PreparedBodyShape {
             .clone_from(&self.shape.scalar_dereferences);
         builder
             .shape
+            .numeric_index_reads
+            .clone_from(&self.shape.numeric_index_reads);
+        builder
+            .shape
             .scalar_locals
             .clone_from(&self.shape.scalar_locals);
         builder
             .shape
-            .inline_lengths
-            .clone_from(&self.shape.inline_lengths);
+            .fixed_array_lengths
+            .clone_from(&self.shape.fixed_array_lengths);
         for (place, slot) in self.shape.places() {
             builder = builder.place(*place, *slot);
         }
@@ -1153,17 +1157,17 @@ fn array_shape(
     }
 }
 
-/// Resolve provably known lengths for array-shaped local slots.
+/// Resolve the prepared element prefix for array-shaped local slots.
 ///
 /// Inline arrays are fixed by their type. Owned arrays inherit a length from a
 /// literal construction, a store/copy/move from another known local, or an
-/// empty `array()` intrinsic. Push, remove, and clear mutate the length at
-/// runtime, so their borrowed roots are conservatively demoted to unknown.
+/// empty `array()` intrinsic. Push can extend such a prefix at runtime.
 fn analyze_array_lengths(
     body: &TypedBody,
     types: &TypeInterner,
     definitions: &Definitions,
     local_slots: &BTreeMap<LocalId, SlotId>,
+    fixed_lengths: &mut BTreeMap<SlotId, u64>,
 ) -> BTreeMap<SlotId, u64> {
     let mut lengths_by_local: BTreeMap<LocalId, u64> = BTreeMap::new();
     let mut sources: BTreeMap<LocalId, Vec<LengthSource>> = BTreeMap::new();
@@ -1356,6 +1360,21 @@ fn analyze_array_lengths(
     });
     for local in mutated {
         lengths_by_local.remove(&local);
+    }
+
+    // A single direct initializer fixes the length of an immutable binding.
+    // Such bindings cannot be borrowed exclusively. A moved-in array could
+    // already have grown beyond its prepared prefix.
+    for (&local, &length) in &lengths_by_local {
+        if body.local(local).is_some_and(|decl| {
+            decl.role == LocalRole::Binding
+                && decl.binding_mutability == crate::mir::BindingMutability::Immutable
+        }) && matches!(
+            sources.get(&local).map(Vec::as_slice),
+            Some([LengthSource::Constant(_)])
+        ) {
+            fixed_lengths.insert(local_slots[&local], length);
+        }
     }
 
     lengths_by_local
@@ -2197,7 +2216,7 @@ fn allocate_field_schema(
         }
         Some(TypeKind::InlineArray { element, length }) => {
             if parent_type == layout_type {
-                builder.shape.inline_lengths.insert(parent, *length);
+                builder.shape.fixed_array_lengths.insert(parent, *length);
             }
             *array_elements = array_elements.saturating_add(*length);
             if *array_elements > DEFAULT_MAX_INLINE_ARRAY_ELEMENTS as u64 {
@@ -3475,7 +3494,13 @@ pub fn prepare_body_shape_with_constants(
         })
         .collect();
     let mut seen_field_types: Vec<TypeId> = Vec::new();
-    let mut array_lengths = analyze_array_lengths(body, types, definitions, &local_slots);
+    let mut array_lengths = analyze_array_lengths(
+        body,
+        types,
+        definitions,
+        &local_slots,
+        &mut builder.shape.fixed_array_lengths,
+    );
     let array_path_lengths = analyze_array_path_lengths(body, definitions, &local_slots);
     if let Some(constants) = constants {
         builder.shape.boolean_literals = constants
@@ -3693,6 +3718,19 @@ pub fn prepare_body_shape_with_constants(
         if let Some(value_type) = resolve_place_value_type(types, definitions, body, path) {
             if path.projections == [Projection::Dereference] && is_scalar(value_type) {
                 builder.shape.scalar_dereferences.insert(place);
+            }
+            if matches!(
+                path.projections.as_slice(),
+                [Projection::Dereference, Projection::Index(_)]
+            ) && matches!(
+                types.get(value_type),
+                Some(TypeKind::Integer(_) | TypeKind::Float(_))
+            ) && body
+                .local_type(path.base)
+                .and_then(|ty| reference_mode(types, *ty))
+                == Some(RefMode::Shared)
+            {
+                builder.shape.numeric_index_reads.insert(place);
             }
             let copyable =
                 crate::types::properties::is_copyable_shape(definitions, types, value_type);

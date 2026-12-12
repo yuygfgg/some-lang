@@ -707,6 +707,12 @@ pub fn transfer_intrinsic_call(
             return CheckedEdges::bad_with_reason(reason);
         }
         install_intrinsic_result_fields(shape, body, destination, &mut must);
+        if let Some(slot) = slot_for_place(shape, body, destination) {
+            must.remove(&MustFact::EmptyArray(slot));
+            if call == IntrinsicCall::Array {
+                must.insert(MustFact::EmptyArray(slot));
+            }
+        }
         if call == IntrinsicCall::SharedTryClaim {
             let Some(result) = slot_for_place(shape, body, destination) else {
                 return CheckedEdges::bad();
@@ -1018,6 +1024,7 @@ fn apply_intrinsic(
                 consume_slot_facts(may, must, item);
             }
             finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
+            must.remove(&MustFact::EmptyArray(array));
             // Growth keeps existing indices and their initialization state.
             must.remove(&MustFact::vacant(array));
             must.insert(MustFact::full(array));
@@ -3791,6 +3798,38 @@ fn copy_family_value_facts(
     may.extend(selected);
 }
 
+/// An indexed reference keeps the loans held by the chosen element. An
+/// indexed aggregate keeps them in the corresponding payload fields. A
+/// dynamic index must join every possible holder, without granting any
+/// definite initialization to a particular field.
+fn copy_element_holders(
+    shape: &ContextShape,
+    may: &mut MaySet,
+    candidates: &[SlotId],
+    steps: &[FieldStep],
+    destination: SlotId,
+) {
+    let reference = shape.slot_convention(destination)
+        == Some(crate::analysis::shape::OwnershipConvention::Reference);
+    let fields = !shape.field_children(destination).is_empty();
+    if !reference && !fields {
+        return;
+    }
+    for &candidate in candidates {
+        let Some(item) = shape.field_slot_relative(candidate, steps) else {
+            continue;
+        };
+        if reference {
+            copy_holder_facts(may, item, destination);
+        }
+        if fields {
+            for (from, to) in shape.field_pairs(item, destination) {
+                copy_holder_facts(may, from, to);
+            }
+        }
+    }
+}
+
 /// Copy the environment fields of every possible family member onto a selected
 /// slot. This keeps a dynamic callable selection's capture package available to
 /// the call boundary without inventing a single implementation.
@@ -4116,9 +4155,11 @@ fn conflicting_loan(
             continue;
         }
         // Inline generator frames of one body share static body-cell slots.
-        // A live loan held by a different frame value is that frame's own
-        // instance state, not a child loan of this frame.
+        // A loan held by another instance can refer to a shared body-cell
+        // role. A loan targeting this frame root identifies it unambiguously,
+        // even when another frame holds that loan.
         if shape.is_generator_frame_slot(target)
+            && !may.contains(&MayFact::targets(loan, target))
             && may.iter().any(|fact| match fact {
                 MayFact::HeldBy(candidate, holder, _) => {
                     *candidate == loan
@@ -4181,7 +4222,7 @@ fn conflicting_loan(
 /// `Parent` edges. A reborrow passed through a call may be a grandchild of the
 /// caller's surviving reference, so the suspension check must follow the whole
 /// parent chain rather than only the immediate parent.
-fn loan_descends_from(may: &MaySet, loan: LoanRoleId, ancestor: LoanRoleId) -> bool {
+pub(super) fn loan_descends_from(may: &MaySet, loan: LoanRoleId, ancestor: LoanRoleId) -> bool {
     if loan == ancestor {
         return false;
     }
@@ -4588,6 +4629,7 @@ pub(super) fn consume_slot_facts(may: &mut MaySet, must: &mut MustSet, slot: Slo
     });
     must.retain(|fact| match fact {
         MustFact::Full(candidate)
+        | MustFact::EmptyArray(candidate)
         | MustFact::BoolValue(candidate, _)
         | MustFact::Vacant(candidate)
         | MustFact::FieldFull(candidate)
@@ -5175,6 +5217,54 @@ fn is_supported_operation(kind: &OperationKind) -> bool {
     )
 }
 
+/// Only direct, whole-array transfers can preserve the empty guarantee.
+/// An assignment through a reference still invalidates the target's fact.
+fn update_array_emptiness(
+    shape: &ContextShape,
+    body: &TypedBody,
+    kind: &OperationKind,
+    write_target: Option<SlotId>,
+    must: &mut MustSet,
+) {
+    let direct = |id| {
+        let place = body.place(id).filter(|p| p.is_direct())?;
+        shape.direct_local_slot(place.base)
+    };
+    let take_empty = |slot| must.remove(&MustFact::EmptyArray(slot));
+    let (destination, empty) = match *kind {
+        OperationKind::Construct {
+            kind: AggregateKind::Array { .. },
+            ref fields,
+            destination,
+        } => (direct(destination), fields.is_empty()),
+        OperationKind::Store {
+            destination,
+            incoming,
+        } => (
+            shape.direct_local_slot(destination),
+            incoming
+                .as_local()
+                .and_then(|local| shape.direct_local_slot(local))
+                .is_some_and(take_empty),
+        ),
+        OperationKind::Move {
+            source,
+            destination,
+        } => (
+            write_target,
+            direct(source).is_some_and(take_empty) && direct(destination).is_some(),
+        ),
+        _ => return,
+    };
+    if let Some(slot) = destination.filter(|slot| shape.is_owned_array_slot(*slot)) {
+        if empty {
+            must.insert(MustFact::EmptyArray(slot));
+        } else {
+            must.remove(&MustFact::EmptyArray(slot));
+        }
+    }
+}
+
 // Track whole scalar cells. Indexed families and aggregate summaries can denote
 // several concrete values and cannot carry a definite Boolean for one member.
 fn update_bool_value(
@@ -5405,6 +5495,18 @@ fn apply_operation(
     let BaseState::Reachable { may, must } = base else {
         return Applied::Continue(BaseState::Unreachable);
     };
+    // The cursor is guarded by `i < len(xs)`. An empty array has no
+    // first element, in particular no element reference to dereference.
+    if let OperationKind::Borrow { source, .. } | OperationKind::Move { source, .. } = *kind {
+        if matches!(
+            body.place(source).and_then(|p| p.projections.last()),
+            Some(Projection::IndexCursor(_))
+        ) && element_family_base(shape, body, may, must, source).is_some_and(|root| {
+            shape.fixed_array_length(root) == Some(0) || must.contains(&MustFact::EmptyArray(root))
+        }) {
+            return Applied::Continue(BaseState::Unreachable);
+        }
+    }
     // A vacant component can still be covered by a live loan of its parent.
     // Check the owned path before overwrite cleanup can discard field facts.
     let owned_field = assignment_destination(kind).and_then(|id| {
@@ -5731,6 +5833,13 @@ fn apply_operation_to_slot(
                 }
             }
         }
+        update_array_emptiness(
+            shape,
+            body,
+            kind,
+            write_target.map(|(slot, _)| slot),
+            &mut must,
+        );
         update_bool_value(
             shape,
             body,
@@ -5790,7 +5899,25 @@ fn clear_carrier_label(
     install_carrier_label(shape, body, place, key, ObservationLabel::Inactive)
 }
 
-/// A fixed inline array can expose fewer tags than its element type declares.
+/// A borrow of an element may name its whole array in the abstract
+/// state. Recover the field path within the element when copying `*item`
+/// or `(*item).field`, distinguishing them from a copy of the array itself.
+fn borrowed_element_projection(
+    shape: &ContextShape,
+    body: &TypedBody,
+    source: PlaceId,
+    root: SlotId,
+) -> Option<Vec<FieldStep>> {
+    let item = *shape.field_children(root).first()?;
+    if !shape.is_element_slot(item) {
+        return None;
+    }
+    let steps = structural_steps_after_dereference(body.place(source)?)?;
+    let field = shape.field_slot_relative(item, &steps)?;
+    (shape.field_value_type(field)? == shape.place_value_type(source)?).then_some(steps)
+}
+
+/// A fixed-length array can expose fewer tags than its element type declares.
 /// Use its definite active payloads to restrict the resulting switch. An
 /// unknown tag (including a payloadless variant) keeps every switch edge.
 fn indexed_copy_tags(
@@ -5807,16 +5934,26 @@ fn indexed_copy_tags(
         return None;
     };
     let position = direct_carrier_position(shape, body, destination)?;
-    let element = shape.element_place(source)?;
     let may = base.may()?;
     let must = base.must()?;
-    let root = element_family_base(shape, body, may, must, source)?;
-    let length = shape.inline_length(root)?;
+    let (root, index) = if let Some(element) = shape.element_place(source) {
+        (
+            element_family_base(shape, body, may, must, source)?,
+            element.index,
+        )
+    } else {
+        let (root, _) = place_slot(shape, body, may, must, source)?;
+        if !borrowed_element_projection(shape, body, source, root)?.is_empty() {
+            return None;
+        }
+        (root, None)
+    };
+    let length = shape.fixed_array_length(root)?;
     let children = shape.field_children(root);
     if children.len() as u64 != length {
         return None;
     }
-    let selected = indexed_child(shape, body, may, must, root, source, element.index);
+    let selected = indexed_child(shape, body, may, must, root, source, index);
     let candidates = selected
         .as_ref()
         .map(std::slice::from_ref)
@@ -6134,11 +6271,44 @@ fn copy_aliased_scalar(
     body: &TypedBody,
     source: PlaceId,
     destination: PlaceId,
-    may: &MaySet,
+    may: &mut MaySet,
     must: &mut MustSet,
 ) -> Option<bool> {
     if !body.place(destination)?.is_direct() {
         return None;
+    }
+    if shape.numeric_index_reads.contains(&source) {
+        // A numeric element cannot carry a reference. Check all backing
+        // arrays in full, since different slices can have different offsets.
+        // Never choose one target for a reborrow, move or write.
+        let holder = shape.direct_local_slot(body.place(source)?.base)?;
+        let targets = intrinsic_reference_targets(may, holder);
+        if targets.len() < 2 {
+            return None;
+        }
+        let readable = must.contains(&MustFact::full(holder))
+            && must.contains(&MustFact::can_read(holder))
+            && loans_held_by(may, holder).iter().all(|&loan| {
+                shape.loan_mode(loan) == Some(RefMode::Shared)
+                    && may.contains(&MayFact::live_loan(loan))
+                    && may
+                        .iter()
+                        .any(|f| matches!(f, MayFact::Targets(l, _) if *l == loan))
+            })
+            && targets.iter().all(|&array| {
+                shape.is_owned_array_slot(array)
+                    && whole_aggregate_full(shape, must, array)
+                    && !subtree_has_hole(shape, must, may, array)
+                    && read_authorized(shape, may, must, array, Some(holder))
+            });
+        if !readable {
+            return Some(false);
+        }
+        let output = slot_for_place(shape, body, destination)?;
+        for array in targets {
+            copy_family_value_facts(shape, may, array, output);
+        }
+        return Some(constant(shape, body, destination, must));
     }
     let (holder, targets) = scalar_dereference_targets(shape, body, may, must, source)?;
     if targets.len() < 2 {
@@ -6377,20 +6547,19 @@ fn copy(
         let member = selected.unwrap_or(source);
         copy_family_value_facts(shape, may, member, destination);
         copy_family_env_fields(shape, may, must, member, destination);
-        // An indexed aggregate keeps loans in its payload fields. A dynamic
-        // index can select any prepared member. Copy each possible holder to
-        // its matching field without adding definite initialization facts.
-        if !shape.field_children(destination).is_empty() {
-            let candidates = selected
-                .as_ref()
-                .map(std::slice::from_ref)
-                .unwrap_or_else(|| shape.field_children(source));
-            for &item in candidates {
-                for (from, to) in shape.field_pairs(item, destination) {
-                    copy_holder_facts(may, from, to);
-                }
-            }
-        }
+        let candidates = selected
+            .as_ref()
+            .map(std::slice::from_ref)
+            .unwrap_or_else(|| shape.field_children(source));
+        copy_element_holders(shape, may, candidates, &[], destination);
+    } else if let Some(steps) = borrowed_element_projection(shape, body, source_place, source) {
+        copy_element_holders(
+            shape,
+            may,
+            shape.field_children(source),
+            &steps,
+            destination,
+        );
     }
     if source_is_field {
         inherit_parent_loan(shape, may, source, destination);
@@ -8195,6 +8364,7 @@ fn move_element(
     // slot itself.
     copy_holder_facts(may, source, destination);
     copy_family_value_facts(shape, may, source, destination);
+    copy_element_holders(shape, may, shape.field_children(source), &[], destination);
     copy_family_env_fields(shape, may, must, source, destination);
 
     if destination_child {
@@ -8335,25 +8505,69 @@ fn disjoint_slice_borrow(
     disjoint
 }
 
-/// A parent can delegate disjoint fields to different child references.
-/// Reads and writes through that parent stay suspended while a child is live.
-fn reborrow_field_authority(
+/// A reference saved inside a frame pins its storage, but permits borrowing
+/// the containing record to resume it. A lent-out item has an outside holder.
+fn saved_frame_borrow(
     shape: &ContextShape,
     may: &MaySet,
+    loan: LoanRoleId,
+    target: SlotId,
+) -> bool {
+    let Some(frame) = shape.frame_value_owner(target) else {
+        return false;
+    };
+    if !frame.child_slots.contains(&target) || !may.contains(&MayFact::parent(loan, frame.internal))
+    {
+        return false;
+    }
+    let mut held_inside = false;
+    for fact in may {
+        if let MayFact::HeldBy(candidate, holder, _) = fact {
+            if *candidate == loan {
+                if !frame.child_slots.contains(holder) {
+                    return false;
+                }
+                held_inside = true;
+            }
+        }
+    }
+    held_inside
+}
+
+/// A parent can delegate disjoint fields to different child references.
+/// Reads and writes through that parent stay suspended while a child is live.
+fn field_borrow_permission(
+    shape: &ContextShape,
+    may: &MaySet,
+    must: &MustSet,
     target: SlotId,
     holder: Option<SlotId>,
     mode: RefMode,
 ) -> Option<bool> {
-    let holder = holder?;
-    if !shape.is_field_slot(target) {
-        return None;
-    }
-    let mut grants = holder_loans(shape, may, holder);
-    if !may.iter().any(|fact| matches!(fact, MayFact::Targets(loan, parent) if grants.contains(loan) && slot_is_in_subtree(shape, target, *parent)))
+    let grants = if let Some(holder) = holder {
+        if !shape.is_field_slot(target) {
+            return None;
+        }
+        let mut grants = holder_loans(shape, may, holder);
+        if !may.iter().any(|fact| {
+            matches!(fact, MayFact::Targets(loan, parent)
+                if grants.contains(loan) && slot_is_in_subtree(shape, target, *parent))
+        }) {
+            return None;
+        }
+        include_parent_loans(may, &mut grants);
+        grants
+    } else if !shape.field_children(target).is_empty()
+        && must.contains(&MustFact::can_write(target))
+        && shape
+            .frame_values()
+            .keys()
+            .any(|&frame| shape.is_field_slot(frame) && slot_is_in_subtree(shape, frame, target))
     {
+        BTreeSet::new()
+    } else {
         return None;
-    }
-    include_parent_loans(may, &mut grants);
+    };
     Some(!may.iter().any(|fact| match fact {
         MayFact::Targets(loan, other)
             if !grants.contains(loan) && may.contains(&MayFact::live_loan(*loan)) =>
@@ -8362,7 +8576,8 @@ fn reborrow_field_authority(
                 || shape.loan_mode(*loan) != Some(RefMode::Shared)
                 || may.contains(&MayFact::SuspendsExclusive(*loan)))
                 && (slot_is_in_subtree(shape, target, *other)
-                    || slot_is_in_subtree(shape, *other, target))
+                    || (slot_is_in_subtree(shape, *other, target)
+                        && !saved_frame_borrow(shape, may, *loan, *other)))
         }
         _ => false,
     }))
@@ -8409,6 +8624,25 @@ fn borrow(
     // instead of masking it as an unsupported callable environment.
     let environment_destination = shape.is_callable_environment_slot(destination);
     let target_is_field = slot_is_field(shape, must, target);
+    // The internal capability permits resuming through saved self-borrows,
+    // but cannot override a borrow of the frame itself (e.g. by an adapter).
+    // Reborrowing through the current holder still delegates its authority.
+    if shape.is_generator_frame_slot(target) {
+        let mut grants = source_base
+            .map(|holder| holder_loans(shape, may, holder))
+            .unwrap_or_default();
+        include_parent_loans(may, &mut grants);
+        if loans_targeting(may, target).iter().any(|loan| {
+            !grants.contains(loan)
+                && !shape.is_generator_internal_loan(*loan)
+                && may.contains(&MayFact::live_loan(*loan))
+                && (mode == RefMode::Exclusive
+                    || shape.loan_mode(*loan) != Some(RefMode::Shared)
+                    || may.contains(&MayFact::SuspendsExclusive(*loan)))
+        }) {
+            return false;
+        }
+    }
     if target_is_field && source_base.is_none() {
         let mut region = Some(target);
         while let Some(slot) = region {
@@ -8518,7 +8752,7 @@ fn borrow(
     // write authority, so a direct `CanWrite` check would reject the required
     // `&mut *reference` reborrow used by generator iteration.
     let field = roles.field;
-    let authorized = reborrow_field_authority(shape, may, target, source_base, mode)
+    let authorized = field_borrow_permission(shape, may, must, target, source_base, mode)
         .unwrap_or_else(|| match mode {
             RefMode::Shared => {
                 (if target_is_field {
@@ -10214,6 +10448,7 @@ fn drop_slot(
                         && (!target_local || slot_belongs_to_shape(shape, *holder))
                         && !(target_frame
                             && *holder != target
+                            && !may.contains(&MayFact::targets(*candidate, target))
                             && shape.is_generator_frame_slot(*holder)) =>
                 {
                     Some(*holder)
@@ -10234,6 +10469,13 @@ fn drop_slot(
 
     if !release_holder_loans(shape, may, must, target) {
         return false;
+    }
+    // A sibling may keep the same internal loan role alive. The address
+    // of the destroyed frame must not constrain a replacement in this slot.
+    if let Some(frame) = shape.frame_value(target) {
+        for &role in shape.frame_storage_roles(target) {
+            may.remove(&MayFact::needs_address(frame.internal, role));
+        }
     }
 
     // Destroying the value invalidates the finite non-loan observations about
@@ -10297,6 +10539,7 @@ fn drop_slot(
                 | MustFact::Vacant(slot)
                 | MustFact::FieldFull(slot)
                 | MustFact::FieldVacant(slot)
+                | MustFact::EmptyArray(slot)
                 | MustFact::FrameCompleted(slot)
                 | MustFact::Owns(slot)
                 | MustFact::ControlsPackage(slot)
@@ -10312,6 +10555,7 @@ fn drop_slot(
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
         | MustFact::FieldVacant(slot)
+        | MustFact::EmptyArray(slot)
         | MustFact::FrameCompleted(slot)
         | MustFact::Owns(slot)
         | MustFact::ControlsPackage(slot)
@@ -11484,10 +11728,18 @@ fn movable_self_loans(
                 }
             }
             if shape.is_generator_internal_loan(loan) {
-                // The reserved internal loan always names the frame instance.
-                // It is movable when no sibling self-borrow descendant still
-                // targets the frame's inline cells.
-                if !targets_frame {
+                // A sibling can finish and release the shared body-local
+                // child loan while this instance still needs its address.
+                let pinned = shape.frame_values().iter().any(|(&frame, schema)| {
+                    schema.internal == loan
+                        && !shape.is_box_slot(frame)
+                        && shape.is_in_storage_subtree(frame, slot)
+                        && shape
+                            .frame_storage_roles(frame)
+                            .iter()
+                            .any(|&role| may.contains(&MayFact::needs_address(loan, role)))
+                });
+                if !targets_frame && !pinned {
                     exempt.insert(loan);
                 }
             } else if has_target && !targets_frame {

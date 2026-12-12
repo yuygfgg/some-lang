@@ -830,7 +830,6 @@ impl<'a> ProgramSolver<'a> {
                         .any(|holder| match holder {
                             MayFact::HeldBy(candidate, holder, _)
                                 if candidate == loan
-                                    && shape.frame_value(*holder).is_none()
                                     && shape.frame_value_owner(*holder).is_some() =>
                             {
                                 *holder != target_slot
@@ -1874,12 +1873,31 @@ impl<'a> ProgramSolver<'a> {
                 );
                 return Ok(());
             }
+            // An exclusive reference keeps its caller's slot identity. Import
+            // the frame layout so a resume in the callee observes the actual
+            // suspension point and retains references to inline frame cells.
+            let caller_shape = &self.context_shapes[&context];
+            for target in mapping.borrowed_frames(caller_shape) {
+                prepared.shape.mark_generator_frame_slot(target);
+                prepared
+                    .shape
+                    .add_frame_value_slot(target, caller_shape.frame_values()[&target].clone());
+            }
             let callee_shape = &prepared.shape;
             let env_pair = callable_slot.zip(callee_shape.env_parameter());
             let observations = super::boundary::observation_pairs(
-                &self.context_shapes[&context],
+                caller_shape,
                 callee_shape,
-                mapping.parameter_pairs.iter().copied().chain(env_pair),
+                mapping
+                    .parameter_pairs
+                    .iter()
+                    .copied()
+                    .chain(env_pair)
+                    .chain(
+                        mapping
+                            .borrowed_frames(caller_shape)
+                            .map(|slot| (slot, slot)),
+                    ),
             );
             let callee_entry = translate_partitions(
                 &callee_entry,
@@ -1902,7 +1920,7 @@ impl<'a> ProgramSolver<'a> {
                 .intern(key)
                 .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
             if !self.context_shapes.contains_key(&callee_context) {
-                let mut shape = self.shape_for_body(plan.body, &plan.canonical_args)?;
+                let mut shape = prepared.shape;
                 shape.shared_slices.clone_from(&mapping.shared_slices);
                 for (loan, mode) in &mapping.shared_loan_modes {
                     shape.record_loan_mode(*loan, *mode);
@@ -2138,6 +2156,7 @@ impl<'a> ProgramSolver<'a> {
         let entry_may = frame_state_may(
             &callee_data.key().entry,
             &generator_shape,
+            destination_slot,
             None,
             internal,
             &local_slots,
@@ -2306,6 +2325,27 @@ impl<'a> ProgramSolver<'a> {
         let mut generator_bad = false;
         let mut abort_blocks = BTreeSet::new();
         let mut generator_shape: Option<ContextShape> = None;
+        // A direct exclusive argument travels with its frame. Joining a
+        // sibling's suspension could otherwise give a yielded element the
+        // wrong caller target. Only narrow the set of constructors when
+        // every incoming frame has identifiable lenders.
+        let mut frame_targets = BTreeSet::new();
+        if body_contexts.len() > 1 {
+            for (key, &(slot, _)) in &resolutions {
+                let targets = input
+                    .get(key)
+                    .and_then(BaseState::may)
+                    .map(|may| reference_targets(may, slot))
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    frame_targets.clear();
+                    break;
+                }
+                frame_targets.extend(targets);
+            }
+        }
+        let mut candidates = Vec::new();
+        let mut unmatched = frame_targets.clone();
         for body_context in body_contexts {
             let Some(data) = self.contexts.get(body_context) else {
                 continue;
@@ -2315,6 +2355,20 @@ impl<'a> ProgramSolver<'a> {
             }
             generator_bad |= data.bad;
             abort_blocks.extend(&data.abort_blocks);
+            let compatible = frame_targets.is_empty()
+                || self.prepared.get(generator).is_none_or(|prepared| {
+                    let targets = exclusive_argument_targets(prepared, &data.key().entry);
+                    unmatched.retain(|target| !targets.contains(target));
+                    targets.is_empty() || !targets.is_disjoint(&frame_targets)
+                });
+            candidates.push((body_context, data, compatible));
+        }
+        // Keep all exits if any lender was unaccounted for. Several entries
+        // may use the same target, in which case their states are still joined.
+        for (body_context, data, compatible) in candidates {
+            if !compatible && unmatched.is_empty() {
+                continue;
+            }
             if generator_shape.is_none() {
                 generator_shape = self
                     .context_shapes
@@ -2572,6 +2626,7 @@ impl<'a> ProgramSolver<'a> {
                 frame_may.extend(frame_state_may(
                     &suspension.state,
                     &generator_shape,
+                    frame_slot,
                     suspension.yielded_slot,
                     internal,
                     &local_slots,
@@ -2600,17 +2655,39 @@ impl<'a> ProgramSolver<'a> {
                         }
                     }
                 }
+                // A closure capture is remapped on return from the call,
+                // so its body cells must keep their original storage roles.
+                if let Some(schema) = &frame_schema {
+                    if !caller_shape.is_env_field(frame_slot) {
+                        anchor_frame_addresses(&mut frame_may, schema, &frame_storage);
+                    }
+                }
                 // Every frame value is a distinct constructor instance. The
                 // body context table joins suspensions that reach the same
                 // static frame state from different constructor entries, so a
                 // sibling frame's external targets can leak into this frame's
                 // projected state. Keep only external-target loans that match
                 // the targets this frame value already carries.
+                let mut sibling_only: BTreeSet<_> = may
+                    .iter()
+                    .filter_map(|fact| match fact {
+                        MayFact::HeldBy(loan, holder, _)
+                            if caller_shape.frame_value(*holder).is_some() =>
+                        {
+                            Some(*loan)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for loan in super::transfer::loans_held_by(may, frame_slot) {
+                    sibling_only.remove(&loan);
+                }
                 let allowed_external_targets: BTreeSet<SlotId> = may
                     .iter()
                     .filter_map(|fact| match fact {
-                        MayFact::Targets(_, target)
-                            if *target != frame_slot
+                        MayFact::Targets(loan, target)
+                            if !sibling_only.contains(loan)
+                                && *target != frame_slot
                                 && !frame_child_slots.contains(target)
                                 && !caller_shape.is_in_storage_subtree(*target, frame_slot) =>
                         {
@@ -2731,6 +2808,7 @@ impl<'a> ProgramSolver<'a> {
                         none_may.extend(frame_state_may(
                             completion_state,
                             &generator_shape,
+                            frame_slot,
                             None,
                             internal,
                             &local_slots,
@@ -3110,7 +3188,13 @@ impl<'a> ProgramSolver<'a> {
             waiter.mapping.callee_return_slot,
             waiter.mapping.caller_destination_slot,
         ))
-        .chain(callee_shape.shape.env_parameter().zip(callable_slot));
+        .chain(callee_shape.shape.env_parameter().zip(callable_slot))
+        .chain(
+            waiter
+                .mapping
+                .borrowed_frames(&caller_shape)
+                .map(|slot| (slot, slot)),
+        );
         let observations =
             super::boundary::observation_pairs(&callee_shape.shape, &caller_shape, roots);
         for (label, exit) in exits {
@@ -3743,15 +3827,15 @@ fn install_frame_state(
 
 /// Project one body suspension or completion state onto the caller frame.
 ///
-/// Body-local slots and storage keep their prepared identities, so an internal
-/// saved self-borrow remains a child-cell dependency while an external loan
-/// keeps its external referent. The yielded payload's own child loans are
-/// represented by the per-resume caller loan and are not duplicated into the
-/// persistent frame state.
+/// Internal self-borrows keep their body-local identities. References to
+/// external targets are held by the particular frame value in the caller.
+/// The per-resume caller loan represents the yielded payload's child loans,
+/// which are not duplicated into the persistent frame state.
 #[allow(clippy::too_many_arguments)]
 fn frame_state_may(
     state: &AbstractState,
     generator_shape: &ContextShape,
+    frame_slot: SlotId,
     yielded_slot: Option<SlotId>,
     internal: crate::ids::LoanRoleId,
     local_slots: &BTreeSet<SlotId>,
@@ -3777,12 +3861,10 @@ fn frame_state_may(
         }
     }
 
-    let frame_slots: BTreeSet<SlotId> = frame_schema
-        .map(|schema| schema.child_slots.iter().copied().collect())
-        .unwrap_or_default();
-    let frame_storage: BTreeSet<crate::ids::StorageRoleId> = frame_schema
-        .map(|schema| schema.child_storage.iter().copied().collect())
-        .unwrap_or_default();
+    let frame_slots = frame_schema.map(|schema| schema.child_slots.iter().copied().collect());
+    let frame_storage = frame_schema.map(|schema| schema.child_storage.iter().copied().collect());
+    let slots = frame_slots.as_ref().unwrap_or(local_slots);
+    let storage = frame_storage.as_ref().unwrap_or(local_storage);
 
     let mut output = BTreeSet::new();
     for (_, base) in state.iter() {
@@ -3804,7 +3886,7 @@ fn frame_state_may(
             continue;
         };
         for fact in may {
-            let MayFact::HeldBy(loan, holder, _) = fact else {
+            let MayFact::HeldBy(loan, holder, summary) = fact else {
                 continue;
             };
             if *loan == internal
@@ -3814,29 +3896,76 @@ fn frame_state_may(
             {
                 continue;
             }
-            let targets_frame = may.iter().any(|candidate| match candidate {
-                MayFact::Targets(candidate, target) if candidate == loan => {
-                    if frame_schema.is_some() {
-                        frame_slots.contains(target)
-                    } else {
-                        local_slots.contains(target)
+            let mut external_target = false;
+            let mut depends_on_frame = false;
+            for candidate in may {
+                match candidate {
+                    MayFact::Targets(l, target) if l == loan => {
+                        let local = slots.contains(target);
+                        depends_on_frame |= local;
+                        external_target |= !local;
                     }
-                }
-                MayFact::NeedsAddress(candidate, storage) if candidate == loan => {
-                    if frame_schema.is_some() {
-                        frame_storage.contains(storage)
-                    } else {
-                        local_storage.contains(storage)
+                    MayFact::NeedsAddress(l, role) if l == loan => {
+                        depends_on_frame |= storage.contains(role);
                     }
+                    _ => {}
                 }
-                _ => false,
-            });
-            if targets_frame {
+            }
+            if depends_on_frame {
                 output.insert(MayFact::parent(*loan, internal));
+            }
+            // A reborrow can point outside the frame while depending on an
+            // inline reference cell. Preserve both facts in that case.
+            if external_target {
+                // Body-local roles are shared by all instances of this generator.
+                // Retain an external loan on its owning frame in the caller so
+                // moves (including into an adapter frame) and cleanup follow
+                // that instance, without releasing a sibling frame's loan.
+                output.remove(fact);
+                output.insert(MayFact::HeldBy(*loan, frame_slot, *summary));
             }
         }
     }
     output
+}
+
+/// Body cells and borrow sites are shared by all instances of one generator.
+/// Anchor a saved self-borrow to the storage of this particular frame. Keep
+/// its loan for diagnostics, and the address on the persistent receiver so
+/// that cleaning up a sibling's body cells cannot unpin this frame.
+fn anchor_frame_addresses(
+    may: &mut BTreeSet<MayFact>,
+    schema: &FrameValueSchema,
+    storage: &[crate::ids::StorageRoleId],
+) {
+    if storage.is_empty() {
+        return;
+    }
+    let saved: BTreeSet<_> = may
+        .iter()
+        .filter_map(|fact| match fact {
+            MayFact::Targets(loan, slot)
+                if schema.child_slots.contains(slot)
+                    && may.contains(&MayFact::parent(*loan, schema.internal)) =>
+            {
+                Some(*loan)
+            }
+            _ => None,
+        })
+        .collect();
+    if saved.is_empty() {
+        return;
+    }
+    may.retain(|fact| {
+        !matches!(fact, MayFact::NeedsAddress(loan, role)
+        if saved.contains(loan) && schema.child_storage.contains(role))
+    });
+    for &role in storage {
+        may.insert(MayFact::needs_address(schema.internal, role));
+        for &loan in &saved {
+            may.insert(MayFact::needs_address(loan, role));
+        }
+    }
 }
 
 /// Project the guaranteed initialization/access facts of a body frame state.
@@ -3916,6 +4045,7 @@ fn strip_frame_must(
     must.retain(|fact| match *fact {
         MustFact::ValidStorage(storage) => !child_storage.contains(&storage),
         MustFact::Full(slot)
+        | MustFact::EmptyArray(slot)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
@@ -4020,31 +4150,35 @@ fn strip_frame_state_facts(
             break;
         }
     }
-    let sibling_internal_holder = may.iter().any(|candidate| {
-        matches!(
-            candidate,
-            MayFact::HeldBy(held, holder, _)
-                if *held == schema.internal
+    let siblings: BTreeSet<_> = may
+        .iter()
+        .filter_map(|fact| match fact {
+            MayFact::HeldBy(loan, holder, _)
+                if *loan == schema.internal
                     && !frame_slots.contains(holder)
-                    && shape.is_generator_frame_slot(*holder)
-        )
-    });
-    may.retain(|fact| {
-        // A generator body reserves one static internal-loan role, but every
-        // constructed frame is a distinct runtime instance. A sibling frame
-        // with the same body keeps its own `HeldBy(internal, frame)` anchor;
-        // stripping this frame's state must not erase that other instance.
-        if let MayFact::HeldBy(loan, holder, _) = fact {
-            if *loan == schema.internal
-                && !frame_slots.contains(holder)
-                && shape.is_generator_frame_slot(*holder)
+                    && shape.is_generator_frame_slot(*holder) =>
             {
-                return true;
+                Some(*holder)
             }
-        }
-        if matches!(fact, MayFact::LiveLoan(loan) if *loan == schema.internal && sibling_internal_holder)
-        {
-            return true;
+            _ => None,
+        })
+        .collect();
+    may.retain(|fact| {
+        // Instances share one internal loan role. Preserve each sibling's
+        // holder and only the addresses belonging to those surviving frames.
+        if !siblings.is_empty() {
+            match fact {
+                MayFact::LiveLoan(loan) if *loan == schema.internal => return true,
+                MayFact::HeldBy(loan, holder, _) if *loan == schema.internal => {
+                    return siblings.contains(holder);
+                }
+                MayFact::NeedsAddress(loan, storage) if *loan == schema.internal => {
+                    return siblings
+                        .iter()
+                        .any(|&slot| shape.frame_storage_roles(slot).contains(storage));
+                }
+                _ => {}
+            }
         }
         if let Some(loan) = loan_fact_id(fact) {
             if owned.contains(&loan) {
@@ -4066,7 +4200,6 @@ fn strip_frame_state_facts(
             _ => true,
         }
     });
-    let _ = shape;
 }
 
 /// Release the completed activation's holders, including its parameters.
@@ -4286,6 +4419,31 @@ fn place_is_generator_frame(
         types.get(*ty),
         Some(crate::types::TypeKind::GeneratorFrame { .. })
     )
+}
+
+fn exclusive_argument_targets(
+    prepared: &super::prepare::PreparedBodyShape,
+    entry: &AbstractState,
+) -> BTreeSet<SlotId> {
+    let mut targets = BTreeSet::new();
+    for (&slot, mode) in prepared
+        .parameter_slots
+        .iter()
+        .zip(&prepared.parameter_modes)
+    {
+        if *mode != Some(crate::types::RefMode::Exclusive) {
+            continue;
+        }
+        for may in entry.iter().filter_map(|(_, base)| base.may()) {
+            let lenders = reference_targets(may, slot);
+            if lenders.is_empty() {
+                // No evidence for ruling out this constructor.
+                return BTreeSet::new();
+            }
+            targets.extend(lenders);
+        }
+    }
+    targets
 }
 
 fn reference_targets(may: &BTreeSet<MayFact>, reference: SlotId) -> BTreeSet<SlotId> {

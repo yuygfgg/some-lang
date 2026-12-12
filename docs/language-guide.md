@@ -2,7 +2,9 @@
 
 some-lang is a systems language for programs that own data explicitly. You decide when a value moves, when it is borrowed, and when it is cleaned up. There is no garbage collector and no lifetime-parameter syntax: cleanup happens deterministically at scope exit (or on an explicit `drop`), and the compiler verifies ownership and borrowing across the entire program.
 
-This guide walks through the language from your first compiled program to generators, interfaces, matrices, structured concurrency, I/O, and C FFI. Every complete program shown below is verified against the current compiler.
+This guide walks through the language from your first compiled program to generators, interfaces, matrices, structured concurrency, I/O, and C FFI. The [tutorial checks](tutorial-validation.md) run the examples in the companion tutorial.
+
+[Documentation index](README.md) · [Tutorial and agent skill](../skills/some-lang/SKILL.md) · [Source transformations](meta.md)
 
 ## Contents
 
@@ -49,6 +51,8 @@ For an interpreter-only build (no LLVM required), disable default features:
 ```sh
 cargo build --release --no-default-features
 ```
+
+Interpreted programs that reach C bindings, including `print`, still need Clang.
 
 The CLI executable is `target/release/some-lang`. Its main commands are:
 
@@ -709,7 +713,7 @@ Closures use pipe syntax with an optional `with (...)` capture list:
 Capture rules:
 - **Explicit captures** (`with (...)`): Evaluated once, left to right, when the closure is created. Required to capture noncopyable values (`move x`), borrows (`p = &mut x`), or fresh local state (`count = 0`).
 - **Implicit captures**: Any free local variable not listed in `with (...)` is captured in first-use order as a **value snapshot** (equivalent to `name = name`). Copyable values are copied at creation — subsequent mutations to the outer variable do not affect the closure. Owned values cannot be captured implicitly.
-- **Mutable state**: Captured variables live inside the closure value. Calling a closure that mutates its captures requires a mutable binding (`@`). Passing a closure value transfers ownership (`move`).
+- **Mutable state**: Captured variables live inside the closure value. Calling a closure that mutates its captures requires a mutable binding (`@`). Use `move` to transfer an existing closure. A closure with copyable captures can also copy when the checker knows its environment.
 
 ```text
 fn apply(@f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
@@ -787,7 +791,7 @@ If a generator yields a reference into its frame, end that borrow before the nex
 The prelude defines `Frame<G>`, `next` (with receiver selector `.next`), and `Iterator<Item>`:
 - `Frame<counter>` (or `Frame<once<i64>>` for a generic generator) names a generator's concrete frame type. Two generators have distinct frame types even if they yield the same item type.
 - Use `I: Iterator<Item = _>` to accept any iterator generically, or `&mut dyn Iterator<i64>` for dynamic dispatch.
-- Any struct can become an iterator by implementing `next`. Import `/iter` (`--std-root std`) for lazy `.map`, `.take`, and `.fold` adapters:
+- Any struct can become an iterator by implementing `next`. Import `/iter` for lazy `.map` and `.take` adapters and the consuming `.fold` operation.
 
 ```text
 import /iter;
@@ -885,7 +889,7 @@ Output:
 A slice borrows a contiguous range of an array: `&a[..]`, `&a[1..3]`, or `&mut a[..]`.
 
 - **Auto-deref indexing**: Indexing or slicing a slice reference dereferences one level automatically, so `view[i]` and `&view[1..3]` work directly (`(*view)[i]` is also valid). Struct field access still requires an explicit dereference (`(*view).field`).
-- **Temporary slice literals**: `&[a, b]` evaluates each element once into a temporary inline array and passes `&[T]`. The temporary lives for the enclosing statement/call and cannot be returned.
+- **Temporary slice literals**: `&[a, b]` evaluates each element once into a temporary inline array and passes `&[T]`. A call argument lives until the call returns. When bound locally, the temporary lives in the enclosing scope. A reference to that temporary cannot escape its storage.
 - **Splitting and recombining**:
   - `split_at(move whole, index)` consumes an `&mut [T]` and returns two disjoint exclusive halves `(&mut [T], &mut [T])`. Each half can be mutated or reborrowed independently.
   - `recombine_slices(move a, move b)` rejoins two adjacent halves from the same source when no child borrows are live, returning `Result::Ok(joined)` or `Result::Err((a, b))` with both original views intact.
@@ -1433,7 +1437,7 @@ For mutable non-scalar data shared across tasks, use `Shared<T>` and `Claim<T>`:
 
 ### Completion Events and Selectors
 
-Import `/wait` (`--std-root std`) to synchronize on one-shot completion events, selectors, and timers:
+Import `/wait` to synchronize on one-shot completion events, selectors, and timers:
 
 ```text
 import /wait as w;

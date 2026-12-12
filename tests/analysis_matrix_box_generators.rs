@@ -11,6 +11,48 @@ pub mod program;
 use program::{capability_rejection as rejects, run as accepts_and_runs};
 
 #[test]
+fn yielded_elements_retain_exclusive_access_to_their_own_view() {
+    let source = r#"
+        gen cells(v: &mut RowView<i64>) -> &mut i64 {
+            for (i in 0..row_count(&*v)) {
+                yield element_mut(&mut *v, i, 0);
+            }
+        }
+        fn adjust(v: &mut RowView<i64>, delta: i64) -> void {
+            let @items = cells(move v);
+            for (x in &mut items) { *x += delta; }
+        }
+        fn main() -> void {
+            let @a = matrix_from_values(2, 1, [1, 2]);
+            let @b = matrix_from_values(2, 1, [5, 6]);
+            let @left = matrix_rows(&mut a);
+            let @right = matrix_rows(&mut b);
+            adjust(&mut left, 10);
+            adjust(&mut right, -1);
+            print_i64(*element_mut(&mut left, 1, 0));
+            print(" ");
+            print_i64(*element_mut(&mut right, 0, 0));
+        }
+    "#;
+    assert_eq!(accepts_and_runs("yielded_cells.lang", source), b"12 4");
+
+    // The second instantiation must still reject a resume while a yielded
+    // reference survives. Losing that context would hide the conflict.
+    let invalid = source.replace(
+        "adjust(&mut right, -1);",
+        "let @it = cells(&mut right); let live = it.next(); it.next(); drop live; drop it;",
+    );
+    let errors = rejects("live_yielded_cell.lang", &invalid);
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn a_moved_box_payload_can_be_restored_by_assignment() {
     assert_eq!(
         accepts_and_runs(

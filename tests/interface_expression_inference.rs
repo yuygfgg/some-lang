@@ -12,6 +12,28 @@ fn run(source: &str, expected: &[u8]) {
 }
 
 #[test]
+fn unit_variants_infer_selector_receivers_without_a_binding_annotation() {
+    run(
+        r#"
+        interface<T> fn variants(x: &T) -> usize = .variants;
+        enum Flag { Only }
+        enum Choice<T> { Empty, Item(T) }
+        impl variants(x: &Flag) -> usize { 1 }
+        impl variants(x: &Choice<i64>) -> usize { 2 }
+        fn main() -> void {
+            let f = Flag::Only;
+            let empty = Choice::Empty::<i64>;
+            let item = Choice::Item(3);
+            print_i64(f.variants() as i64);
+            print_i64(empty.variants() as i64);
+            print_i64(item.variants() as i64);
+        }
+        "#,
+        b"122",
+    );
+}
+
+#[test]
 fn ordinary_record_literals_keep_contextual_type_inference() {
     run(
         r#"

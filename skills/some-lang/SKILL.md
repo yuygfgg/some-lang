@@ -1,0 +1,53 @@
+---
+name: some-lang
+description: Write, explain, review, and debug some-lang .lang programs and some.toml projects. Suitable for readers coming from Python, Rust, or C++; covers ownership, iterators, concurrency, C FFI shims, and /meta source transformations. Use for idiomatic some-lang code and compiler diagnostics.
+---
+
+# some-lang Programming
+
+This tutorial is aimed at readers familiar with Python and with some background in Rust or C++. The first seven chapters use statistics over sensor readings as an example to introduce some-lang's types, ownership, and iteration mechanisms. The next six cover matrix operations, concurrency, C interoperability, metaprogramming, and project development.
+
+## Starting from a Set of Readings
+
+A device uses negative numbers to indicate a failed measurement; zero and positive numbers are valid readings. Computing the sum of the valid readings in Python takes only one expression.
+
+```python
+readings = [12, -2, 7, 0, 9]
+print(sum(x for x in readings if x >= 0))
+```
+
+Four of these five measurements are valid, and the total is 28. Computing the average also requires the number of valid measurements. The reading 0 does not affect the sum, but it must count toward the denominator. Chapter 1 starts from this distinction and implements a function in some-lang that returns both the sum and the count.
+
+If the device sends data continuously through a pipe, the scope of the statistics must be defined separately. For example, the tool may be required to report the average of two valid readings as soon as both arrive. For the input above, the program can already output 9.5 when it reads 7. If it reads all data before computing, it will wait until the pipe closes. Chapter 5 explains how to consume values on demand, and Chapter 7 applies that method to standard input.
+
+[Start with Chapter 1](references/01-start.md) · [Syntax and common interfaces quick reference](references/quick-reference.md)
+
+## Part I: Language Fundamentals
+
+1. [Your First Program](references/01-start.md) — Define functions, process data with branches and loops, and return multiple statistics through a tuple.
+2. [Ownership and Borrowing](references/02-ownership.md) — Compare how moves, clones, and borrows affect the caller, and analyze when resources are released.
+3. [Arrays, Slices, and Text](references/03-collections.md) — Access subranges of an array, partition writable regions, and count text occurrences.
+4. [Data Types and Error Handling](references/04-results.md) — Represent data with structs and enums, and distinguish absence, success, and failure through pattern matching.
+
+## Part II: Abstraction and Data Processing
+
+5. [Closures, Generators, and Iterators](references/05-iteration.md) — Save computation state, control iteration progress, and compose filtering, mapping, and reduction.
+6. [Generics and Interfaces](references/06-interfaces.md) — Extract the first item from columns of different types, infer type constraints, and compare static and dynamic dispatch.
+7. [Input, Output, and Pipelines](references/07-io.md) — Use `/fmt` and `/io` to write command-line tools and process records that span multiple reads.
+8. [Matrices and Row Views](references/08-matrix.md) — Partition a matrix by rows and use different layouts to access and modify the underlying data.
+
+## Part III: Concurrency, Interoperability, and Project Development
+
+9. [Asynchronous Waiting and Concurrency](references/09-tasks.md) — Create and await tasks, handle timeouts and cancellation, and coordinate access to shared data.
+10. [C Interoperability](references/10-ffi.md) — Write C shims, pass buffers and callbacks, and manage the lifetime of external resources.
+11. [Metaprogramming](references/11-meta.md) — Use `/meta` to parse source code, traverse syntax trees, and automatically generate implementations for structs.
+12. [Modules, Projects, and Compiler Diagnostics](references/12-projects.md) — Partition modules, configure local dependencies, and locate errors from diagnostics.
+13. [Networking and Databases](references/13-services.md) — Transmit readings over TCP, compare message boundaries in TCP and UDP, and store records in SQLite.
+
+## Running the Examples
+
+Unless stated otherwise, every complete example containing `main` can be saved as `main.lang` and run with `some-lang run main.lang`. Multi-file examples state their filenames. Examples marked "expected failure" illustrate why the compiler rejects a program; use `some-lang check main.lang` to view the diagnostic.
+
+## For Coding Assistants
+
+Choose the relevant chapters for the task, and use the [quick-reference page](references/quick-reference.md) to verify types, imports, and ownership. When explaining language features, derive design choices from concrete problems and explain whether the original solution still applies when conditions change. When writing programs, specify inputs, outputs, and failure modes. When execution is available and authorized, compile and run the program, correct it based on diagnostics, and verify edge cases. Run compiler commands only on trusted input; `check` and `dump` may also execute compile-time code and C dependencies.

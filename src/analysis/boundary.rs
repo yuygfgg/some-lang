@@ -96,6 +96,20 @@ pub struct CallMapping {
     pub imported_cover_roles: BTreeMap<DomainPortId, BTreeSet<u32>>,
 }
 
+impl CallMapping {
+    /// Borrowed frames keep their caller slot IDs, including those inside
+    /// borrowed records. Observation positions are local to each context.
+    pub(super) fn borrowed_frames<'a>(
+        &'a self,
+        caller: &'a ContextShape,
+    ) -> impl Iterator<Item = SlotId> + 'a {
+        caller.frame_values().keys().copied().filter(|&slot| {
+            std::iter::successors(Some(slot), |&field| caller.field_parent(field))
+                .any(|root| self.shared_targets.contains(&root))
+        })
+    }
+}
+
 impl Default for CallMapping {
     fn default() -> Self {
         Self {
@@ -481,6 +495,7 @@ fn include_must(fact: &MustFact, sets: &Component) -> bool {
     match fact {
         MustFact::ValidStorage(storage) => sets.storage.contains(storage),
         MustFact::Full(slot)
+        | MustFact::EmptyArray(slot)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
@@ -504,6 +519,7 @@ fn add_must_roles(fact: &MustFact, sets: &mut Component) {
             sets.storage.insert(*storage);
         }
         MustFact::Full(slot)
+        | MustFact::EmptyArray(slot)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
@@ -734,6 +750,7 @@ fn rename_component_with_roles(
         .map(|fact| match fact {
             MustFact::ValidStorage(role) => MustFact::valid_storage(rename_storage(role)),
             MustFact::Full(slot) => MustFact::full(rename_slot(slot)),
+            MustFact::EmptyArray(slot) => MustFact::EmptyArray(rename_slot(slot)),
             MustFact::BoolValue(slot, value) => MustFact::BoolValue(rename_slot(slot), value),
             MustFact::Vacant(slot) => MustFact::vacant(rename_slot(slot)),
             MustFact::FieldFull(slot) => MustFact::field_full(rename_slot(slot)),
@@ -823,6 +840,7 @@ fn must_mentions(
     match fact {
         MustFact::ValidStorage(role) => storage.contains(role),
         MustFact::Full(slot)
+        | MustFact::EmptyArray(slot)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
@@ -1312,7 +1330,18 @@ pub fn enter_call_with_suspended(
     let mut callee_entry = AbstractState::new();
     let mut caller_suspended = caller_state.clone();
     let keys: Vec<_> = caller_state.iter().map(|(key, _)| key.clone()).collect();
+    // The callee sees incoming lengths, but retaining an old empty-array
+    // guarantee in the suspended caller can hide subsequent iterations.
+    // Closures and generator frames can also write through held references.
     for key in &keys {
+        if let Some(BaseState::Reachable { may, must }) = caller_suspended.get_mut(key) {
+            must.retain(|fact| match fact {
+                MustFact::EmptyArray(slot) => !may
+                    .iter()
+                    .any(|f| matches!(f, MayFact::Targets(_, target) if target == slot)),
+                _ => true,
+            });
+        }
         callee_entry.insert_reachable(key.clone());
     }
 
@@ -1752,8 +1781,17 @@ pub fn enter_call_with_suspended(
             shared_storage.extend(component.storage.iter().copied());
             shared_loans.extend(component.loans.iter().copied());
             if let Some(mode) = reference_mode {
-                for loan in &component.loans {
-                    shared_loan_modes.insert(*loan, mode);
+                // A connected component can reach other arguments through
+                // stored references. Only the argument's own grants have
+                // its mode. Preserve the modes of unrelated loans.
+                for fact in &component.may {
+                    if let MayFact::HeldBy(loan, holder, _) = fact {
+                        if *holder == argument_slot {
+                            shared_loan_modes.insert(*loan, mode);
+                        } else if let Some(known) = caller_shape.loan_mode(*loan) {
+                            shared_loan_modes.entry(*loan).or_insert(known);
+                        }
+                    }
                 }
             }
             let mut renamed = rename_component_with_roles(
@@ -2540,6 +2578,7 @@ fn field_must_fact(
     let mentions = match fact {
         MustFact::ValidStorage(role) => storage.contains_key(role),
         MustFact::Full(slot)
+        | MustFact::EmptyArray(slot)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
@@ -2563,6 +2602,7 @@ fn field_must_fact(
     Some(match *fact {
         MustFact::ValidStorage(role) => MustFact::valid_storage(rename_storage(role)),
         MustFact::Full(slot) => MustFact::full(rename_slot(slot)),
+        MustFact::EmptyArray(slot) => MustFact::EmptyArray(rename_slot(slot)),
         MustFact::BoolValue(slot, value) => MustFact::BoolValue(rename_slot(slot), value),
         MustFact::Vacant(slot) => MustFact::vacant(rename_slot(slot)),
         MustFact::FieldFull(slot) => MustFact::field_full(rename_slot(slot)),
@@ -3009,7 +3049,13 @@ fn returned_lender_targets(
                 })
                 .collect();
             for (returned, returned_target) in &returned_targets {
-                if returned == lender {
+                // A forwarded frame can keep the original loan while its
+                // yielded child is still held by the caller. Their targets
+                // coincide, but reversing that existing parent edge would
+                // make them suspend each other.
+                if returned == lender
+                    || super::transfer::loan_descends_from(may, *lender, *returned)
+                {
                     continue;
                 }
                 let Some(lender_target) = lender_targets.iter().copied().find(|lender_target| {
@@ -3216,6 +3262,9 @@ pub fn apply_exit_labeled(
         let mut seed_slots: BTreeSet<SlotId> =
             std::iter::once(mapping.callee_return_slot).collect();
         seed_slots.extend(retained_target_slots.iter().copied());
+        // Completion can release every loan of a borrowed frame. Its updated
+        // state must still replace the caller's pre-call suspension.
+        seed_slots.extend(mapping.borrowed_frames(caller_shape));
         let component = collect_component(
             base,
             &callee.shape,

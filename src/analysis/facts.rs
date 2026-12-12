@@ -637,6 +637,8 @@ pub enum MustFact {
     ValidStorage(StorageRoleId),
     /// A slot is definitely initialized.
     Full(SlotId),
+    /// A whole owned array is known to contain no elements.
+    EmptyArray(SlotId),
     /// The current Boolean value in this slot.
     BoolValue(SlotId, bool),
     /// A slot is definitely vacant.
@@ -758,6 +760,7 @@ impl fmt::Display for MustFact {
         match self {
             MustFact::ValidStorage(storage) => write!(f, "ValidStorage({storage})"),
             MustFact::Full(slot) => write!(f, "Full({slot})"),
+            MustFact::EmptyArray(slot) => write!(f, "EmptyArray({slot})"),
             MustFact::BoolValue(slot, value) => write!(f, "BoolValue({slot}, {value})"),
             MustFact::Vacant(slot) => write!(f, "Vacant({slot})"),
             MustFact::FieldFull(slot) => write!(f, "FieldFull({slot})"),

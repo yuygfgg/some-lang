@@ -1,0 +1,77 @@
+# Syntax and Common Interfaces Quick Reference
+
+This page summarizes commonly used syntax, types, and interfaces. Derivations of each rule and complete examples appear in the corresponding chapters of the [tutorial contents](../SKILL.md).
+
+## Example: Filtering and Reduction
+
+In a set of sensor readings, negative numbers indicate failed measurements. Take the first two valid readings, add 1 to each, and sum them. In Python, this can combine a generator expression, `islice`, and `sum`. In some-lang, a generator performs filtering, `take` limits the count, and `map` and `fold` perform the transformation and summation.
+
+```some-lang
+import /iter;
+
+gen valid(xs: &[i64]) -> i64 {
+    for (x in xs) {
+        if (*x >= 0) { yield *x; }
+    }
+}
+
+fn main() -> void {
+    let readings = [12, -2, 7, 0, 9];
+    let bias = 1;
+    let total = valid(&readings[..])
+        .take(2)
+        .map(|x| x + bias)
+        .fold(0, |sum, x| sum + x);
+    print_i64(total);
+    print("\n");
+}
+```
+
+```output
+21
+```
+
+`valid` borrows the array and produces valid readings one at a time. `take(2)` counts the values the generator has produced, so it obtains 12 and 7. `fold` drives the whole computation and stops after obtaining two values, producing 13 + 8 = 21. If all elements only need to be modified in place, change the binding to `let @readings` and use `for (x in &mut readings[..]) { *x += 1; }`.
+
+## Receiver Selectors and Borrow Flow
+
+| Syntax | How to read it |
+| --- | --- |
+| [`fn contribution(x: i64) -> i64 = .amount { ... }`](01-start.md#19-receiver-selectors-on-ordinary-functions) | `x.amount()` calls `contribution(x)`. The first parameter is the default receiver. Ordinary functions, generators, and interface operations can all declare selectors |
+| [`fn increase(by: i64, n: &mut i64) -> void = n.raise { ... }`](02-ownership.md#23-how-borrowing-restricts-access) | `n.raise(2)` calls `increase(2, &mut n)`. Fill the named slot with the receiver and evaluate in parameter order. Only the receiver can get an automatic borrow |
+| [`item.g::read()`](12-projects.md#121-modules-and-visibility) | With `import ./gauge as g;`, the qualifier selects the exported operation. An unqualified callable field takes precedence over a selector |
+| [`let @r = &a;`, then `r = &b;`](02-ownership.md#26-what-keeps-a-borrow-live) | `@` permits reassignment. The reference now borrows `b`. A last read leaves a named reference live. Replacement, `drop`, or scope exit releases that reference. Other copies can still retain the borrow |
+| [`let kept = choose((&mut a, &mut b));`](02-ownership.md#28-following-borrows-through-a-call) | Follow the checked body to see which input survives in the result or in updated storage. After a branch the caller must account for every possible source |
+| [`let @paired = left.zip(&mut right, f, g);`](05-iteration.md#57-zipping-two-lending-generators) | Chapter 5 defines this generator locally. The callbacks advance the two cursors. Release each yielded pair before advancing again, then release `paired` before reusing its children |
+| [`let h = move g;`](05-iteration.md#56-when-can-a-generator-frame-move) | Check the current suspension point. A reference stored inside the frame may still need its address after a yielded item is dropped. Moving a `Box` handle leaves the frame in place |
+
+## Common Forms
+
+- **Data types** Use `struct` for fixed fields, `enum` for mutually exclusive states, `Option<T>` for values that may be absent, and `Result<T, E>` when the reason for failure must be explained. Pattern matching must cover every branch, as in `match (value) { Option::Some(x) => x, Option::None => 0, }`. Ordinary `?` propagates only a `Result` with exactly the same error type. The result of a business function can be matched in `main`.
+- **Sequence parameters** Use `xs: &[T]` for read-only access, calling it as `f(&a[..])`. Use `&mut [T]` to modify elements and `&mut Array<T>` to change the length. Return a new array with `Array<T>`. Call `clone(&a)` when an independent copy is needed.
+- **Ownership transfer** Pass fresh values directly. For an existing noncopyable value, use `f(move a)`, `Result::Ok(move a)`, `match (move r)`, or `(move r)?`. Moving a reference transfers its dependency. To retain a local `p: &mut T` across a call, [reborrow](02-ownership.md#27-reborrowing-an-exclusive-reference) with `f(&mut *p)`. Access a field through a reference as `(*r).field` and a slice element as `xs[i]`.
+- **Iteration and closures** In `for (x in &a[..])`, `x` has type `&T`. Iterating over `&mut a[..]` yields `&mut T`, iterating over `move a` yields `T`, and iterating over `0..len(&a[..])` yields indices. For on-demand computation, combine `gen` with `/iter`; an existing cursor can be used with `for (x in &mut cursor)`. A closure that stores internal state can be written `let @f = || with (n = 0) { n += 1; n };`.
+- **Arrays and text** `let @a = array::<i64>(); push(&mut a, 3);` creates a dynamic array and appends one element. Text has type `&[u8]`. A growable byte string uses `Array<u8>`. The standard library provides no dictionaries, sets, string methods, or generic `.iter().filter().collect()`, and the language has no list comprehensions. For formatted output, use `import /fmt as fmt;` and `fmt::println("n={}", &[&n])`.
+- **Input handling** Use `io::read_to_end` when the input must be read to EOF before processing. When line-by-line responses, stopping on error, or limiting memory are required, call `io::read` in a loop and retain an incomplete record across reads; see Chapter 7. A value not yet received can be represented with `Option<T>`.
+- **Task exit** Every normal exit path must call `join(move task)`, return lent-out values, and publish an obtained `Claim` through `publish`. Collect all task results first, then propagate errors with `?`.
+- **[Parking](09-tasks.md#how-the-compiler-analyzes-parking)** `spawn` queues a child. A pending `join`, event wait, or suspending I/O call can park the caller and free its worker. An ordinary helper can park through a callback or destructor. No `async` or `await` is needed. A [synchronous C callback](10-ffi.md#103-calling-a-closure-from-c) must be provably NoPark.
+- **Program verification** When execution is available and authorized, use `some-lang check main.lang` and `some-lang run main.lang` to verify expected results, and test empty input, boundaries, and failure paths. Ownership analysis starts from the entry point, so the entry should actually call the function under test. When native dependencies or scheduling are involved, also verify the result of `build`. If execution is unavailable, state which behaviors remain unverified.
+
+## Expression Types and Common Errors
+
+When checking a function call, verify the types of arguments, parameters, and the return value first. For fields with the same type but different meanings, clarify each purpose through field names or tuple destructuring. Intermediate results can be checked with `if (!condition) { abort(); }`. Program output should come from actual computation and match the required format; extra demonstrations can be placed in separate tests.
+
+| Expression or scenario | Static type and how to check |
+| --- | --- |
+| `.map(...)`, `.take(...)`, `.fold(...)` | Write `import /iter;` in files that use these standard adapters. Imports in other modules do not apply automatically. Calling `next` and `.next()` does not require importing `/iter` |
+| `Result::Ok(record)` in `match (make())` | If `make` returns `Result<Record, E>`, then `record` has type `Record`, and `record.field` can be accessed directly. If the binding type is `&Record` or `&mut Record`, use `(*record).field` |
+| `let @saved: Option<T> = Option::None;` | To store a value, write `saved = Option::Some(value);`. When `T` is noncopyable, use `Option::Some(move value)` |
+| `let @i: usize = 0;` | Lengths, indices, split positions, the `take(count)` argument, and syntax-tree node indices all use `usize`. Related function parameters can be declared `count: usize`. Readings and signed totals commonly use `i64`. There are no implicit conversions between integer types |
+| `Result::Err(e)` in `match (&r)` | If `r` is `Result<T, E>`, then `e` has type `&E`. After changing to `match (move r)`, `e` has type `E`. When matching by borrow, if `E` is copyable, `Result::Err(*e)` can be returned |
+| `let x = f()?;` | If `f` returns `Result<T, E>`, then `x` has type `T`. To obtain multiple results before handling errors, save each `Result` first and then use `?` in sequence |
+| `let s = "ok";` | `s` has type `&[u8]`, and `s[0]` has type `u8`. Call `print(s)` or `fmt::println("{}", &[&s])`. Provide explicit `u8` type information when constructing a writable byte array |
+| `for (item in move items)` | Each iteration's `item` is a new binding. If an element owns a resource such as an array, destructure it with `match (move item)`. When passing a noncopyable field `v` of it by value, still write `push(&mut out, move v)`. See Chapter 4 for generic examples |
+| Heterogeneous collections | When declaring separately, write the element type explicitly, as in `let a: [&dyn I; 2] = [&x, &y];`. References of different concrete types can dispatch through the same interface. Omitting the annotation attempts to unify them into one concrete type |
+| `unsafe { foreign(...) }` | Verify the C prototype against the language declaration item by item. When a count may reach the slice length, use `size_t` on the C side and `usize` on the some-lang side. `model` should cover all possible writes, returns, and callbacks |
+
+[Back to contents](../SKILL.md)

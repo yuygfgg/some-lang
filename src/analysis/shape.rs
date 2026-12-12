@@ -787,7 +787,8 @@ pub(super) struct DropAccess {
 /// Immutable prepared shape for one abstract context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextShape {
-    pub(super) inline_lengths: BTreeMap<SlotId, u64>,
+    /// Exact lengths of inline arrays and immutable array literals.
+    pub(super) fixed_array_lengths: BTreeMap<SlotId, u64>,
     pub(super) construction_locals: BTreeSet<LocalId>,
     pub(super) drop_access: BTreeMap<PlaceId, DropAccess>,
     /// A proven sequence of repeated suspension sites for a finite generator.
@@ -800,6 +801,7 @@ pub struct ContextShape {
     pub(super) safe_arithmetic: BTreeSet<ProgramPoint>,
     pub(super) scalar_locals: BTreeSet<LocalId>,
     pub(super) scalar_dereferences: BTreeSet<PlaceId>,
+    pub(super) numeric_index_reads: BTreeSet<PlaceId>,
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
     place_copyable: BTreeMap<PlaceId, bool>,
@@ -1215,7 +1217,7 @@ impl ContextShape {
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
         self.thread_slots.extend(&other.thread_slots);
-        self.inline_lengths.extend(&other.inline_lengths);
+        self.fixed_array_lengths.extend(&other.fixed_array_lengths);
         self.boolean_slots.extend(&other.boolean_slots);
         self.selected_row_loans.extend(&other.selected_row_loans);
         self.array_payload_borrows.extend(
@@ -1854,10 +1856,10 @@ impl ContextShape {
                 .is_some_and(|schema| schema.owned_array_slots.contains(&slot))
     }
 
-    pub(super) fn inline_length(&self, slot: SlotId) -> Option<u64> {
-        self.inline_lengths
+    pub(super) fn fixed_array_length(&self, slot: SlotId) -> Option<u64> {
+        self.fixed_array_lengths
             .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.inline_lengths.get(&slot))
+            .or_else(|| self.foreign_schema.as_ref()?.fixed_array_lengths.get(&slot))
             .copied()
     }
 
@@ -2566,6 +2568,12 @@ impl ContextShapeBuilder {
 
     /// Record the reserved roles at one matrix intrinsic call site.
     pub fn matrix_roles(mut self, point: ProgramPoint, roles: MatrixRoles) -> Self {
+        // A yielded element can cross into a body without this matrix call
+        // site. Preserve its exclusive grant in the shared loan schema, just
+        // like an ordinary `&mut` borrow, independently of holder mutability.
+        for &loan in &roles.element_loans {
+            self.shape.record_loan_mode(loan, RefMode::Exclusive);
+        }
         self.shape.matrix_roles.insert(point, roles);
         self
     }

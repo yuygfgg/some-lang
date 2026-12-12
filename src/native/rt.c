@@ -117,6 +117,16 @@ static loan *new_loan(loan *left, loan *right) {
     }
     return l;
 }
+static loan *retain_loan(loan *l) {
+    if (l)
+        atomic_fetch_add(&l->refs, 1);
+    return l;
+}
+static loan *merge_loans(loan *a, loan *b) {
+    if (!a || !b || a == b)
+        return retain_loan(a ? a : b);
+    return new_loan(a, b);
+}
 static void release_loan(loan *l) {
     if (!l || atomic_fetch_sub(&l->refs, 1) != 1)
         return;
@@ -273,8 +283,7 @@ void rt_copy(rt_cell *dst, rt_cell *src) {
     if (dst == src)
         return;
     rt_cell copy = *src;
-    if (copy.provenance)
-        atomic_fetch_add(&copy.provenance->refs, 1);
+    retain_loan(copy.provenance);
     switch (src->kind) {
     case SCALAR:
     case REFERENCE:
@@ -634,8 +643,9 @@ static size_t *row_indices(size_t count, const size_t *indices) {
             list[i] = i;
     return list;
 }
-static void make_rows(rt_cell *dst, const matrix *m, const size_t *indices, size_t n) {
-    rt_cell value = {.kind = ROWS, .v.rows = {*m, n, row_indices(n, indices)}};
+// The view owns one loan reference until its last derived view is released.
+static void make_rows(rt_cell *dst, const matrix *m, const size_t *indices, size_t n, loan *source) {
+    rt_cell value = {.kind = ROWS, .provenance = source, .v.rows = {*m, n, row_indices(n, indices)}};
     retain_sequence(m->seq);
     rt_move(dst, &value);
 }
@@ -678,7 +688,8 @@ void prelude_matrix_rows(rt_cell *dst, rt_cell *source) {
     rt_cell *m = rt_unwrap_ref(source);
     if (m->kind != MATRIX)
         rt_abort("expected a matrix");
-    make_rows(dst, &m->v.matrix, NULL, m->v.matrix.rows);
+    make_rows(dst, &m->v.matrix, NULL, m->v.matrix.rows, retain_loan(source->provenance));
+    rt_drop(source);
 }
 
 void prelude_row_count(rt_cell *dst, rt_cell *rows) {
@@ -695,8 +706,8 @@ void prelude_split_rows(rt_cell *dst, rt_cell *whole, rt_cell *index) {
     if (at > v->len)
         rt_abort("row split out of bounds");
     rt_cell a = {0}, b = {0};
-    make_rows(&a, &v->matrix, v->indices, at);
-    make_rows(&b, &v->matrix, v->indices + at, v->len - at);
+    make_rows(&a, &v->matrix, v->indices, at, retain_loan(whole->provenance));
+    make_rows(&b, &v->matrix, v->indices + at, v->len - at, retain_loan(whole->provenance));
     pair(dst, &a, &b);
     rt_drop(whole);
 }
@@ -708,7 +719,7 @@ void prelude_take_row(rt_cell *dst, rt_cell *remaining) {
         return;
     }
     rt_cell item = {0};
-    make_rows(&item, &v->matrix, v->indices, 1);
+    make_rows(&item, &v->matrix, v->indices, 1, retain_loan(rt_unwrap_ref(remaining)->provenance));
     v->len--;
     memmove(v->indices, v->indices + 1, v->len * sizeof(*v->indices));
     rt_opt(dst, &item);
@@ -731,7 +742,11 @@ static void merge_rows(rt_cell *dst, rt_cell *first, rt_cell *second, bool appen
         ordered[i] = row;
     }
     free(seen);
+    rt_cell *target = rt_unwrap_ref(first);
+    loan *source = merge_loans(target->provenance, second->provenance);
     if (append) {
+        release_loan(target->provenance);
+        target->provenance = source;
         free(v->indices);
         v->indices = ordered;
         v->len = n;
@@ -740,7 +755,7 @@ static void merge_rows(rt_cell *dst, rt_cell *first, rt_cell *second, bool appen
         free(ordered);
         if (n != v->matrix.rows)
             rt_abort("incomplete row coverage");
-        make_rows(dst, &v->matrix, NULL, n);
+        make_rows(dst, &v->matrix, NULL, n, source);
         rt_drop(first);
     }
     rt_drop(second);
@@ -776,6 +791,8 @@ void prelude_element_mut(rt_cell *dst, rt_cell *rows, rt_cell *row_index, rt_cel
     if (row >= v->len || col >= v->matrix.cols)
         rt_abort("matrix index out of bounds");
     rt_ref(dst, v->matrix.seq->items[v->indices[row] * v->matrix.cols + col]);
+    dst->provenance = merge_loans(rows->provenance, rt_unwrap_ref(rows)->provenance);
+    rt_drop(rows);
 }
 
 static bool parse_integer(rt_cell *source, uint64_t *out) {
