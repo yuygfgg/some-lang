@@ -42,7 +42,42 @@ Hello, 世界!
 | `width(data, i)` | Return the length in bytes of the scalar starting at byte `i`, or zero for an invalid sequence or out-of-bounds index |
 | `append_scalar(&mut bytes, code)` | Append the UTF-8 encoding of a `u32` to a byte array. Surrogates and values above U+10FFFF return `false` without writing |
 
-Pass `s.as_bytes()` to `print`, `/io`, and [`json::parse`](../json/README.md).
+## Cloning and formatting
+
+A clone owns its contents. This program appends a unit to a copy, then
+prints both strings through [`/fmt`](../fmt/README.md).
+
+```some-lang
+import /string;
+import /fmt as fmt;
+
+fn show(data: &[u8]) -> Result<void, Utf8Error> {
+    let name = data.to_string()?;
+    let @label = clone(&name);
+    label.push_str(" °C")?;
+    let size = label.byte_len();
+    fmt::println("{} → {} ({} bytes)", &[&name, &label, &size]);
+    Result::Ok(())
+}
+
+fn main() -> void {
+    match (show("café")) {
+        Result::Ok(()) => {},
+        Result::Err(e) => { print("invalid UTF-8 at byte "); print_i64(e.offset as i64); },
+    }
+}
+```
+
+```output
+café → café °C (9 bytes)
+```
+
+The name occupies five bytes. Appending a space, a degree sign and the
+letter C adds four more. A byte slice can split a character. For example,
+validating `&"café"[..4]` reports offset 3, where the incomplete `é` begins.
+
+Pass `s.as_bytes()` to `print`, [`/io`](../io/README.md), and [`json::parse`](../json/README.md).
 A named view keeps the string borrowed until that view is released. Drop the
-view before appending or moving the string. `/fmt` accepts a borrowed string
-directly. For two strings, use `fmt::println("{} {}", &[&first, &last])`.
+view before appending or moving the string.
+
+[Standard library](../README.md) · [Arrays, slices and text](../../skills/some-lang/references/03-collections.md)

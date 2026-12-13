@@ -14,10 +14,10 @@ examples/build/row_pipeline
 For a first program, run `target/release/some-lang run examples/println.lang`.
 Printing uses the C bindings and requires Clang even with the interpreter-only build.
 The [tutorial](skills/some-lang/SKILL.md) also works as a self-contained agent skill.
-Copy the entire `skills/some-lang/` folder to keep all 14 chapters available.
+Copy the entire `skills/some-lang/` folder to keep all 13 chapters available.
 See [tutorial validation](docs/tutorial-validation.md) to run the examples or evaluate an agent.
 
-- [Owned UTF-8 strings](std/string/README.md) · [Typed JSON and derives](std/json/README.md)
+- [Standard library](std/README.md) — module guides and runnable examples
 - [Source transformations with `/meta`](docs/meta.md) — derive implementations and generate expressions with ordinary checked functions
 - [Syntax](docs/syntax.md) · [Semantics](docs/semantics.md) · [Implementation Decisions](docs/implementation-decisions.md) · [Conformance Map](docs/conformance-map.md)
 

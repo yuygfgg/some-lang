@@ -237,8 +237,6 @@ When comparing and printing, use `&(*row).key[..]` to borrow the bytes in the re
 
 **Checker limitation** If slices from two different dynamic arrays are stored in the same array, the current slice `s` may point to different storage regions during iteration. As long as every possible target is readable, the checker allows copying a value such as `s[0]`. However, taking a slice of `s` again, as in `&s[..]`, may still trigger `C001`. `print(s)` also slices internally. Call the processing function separately when the source is known, or store the text in a single byte array and record the start and end indices of each segment.
 
-[Chapter 14](14-text-json.md) uses `/string` to keep a validated UTF-8 copy of a slice and `/json` to decode owned records.
-
 **Exercise** Change `equal` to determine whether one byte string is a prefix of another. The empty prefix matches every input, and a prefix longer than the input returns `false` directly. When comparing, the loop bound should be the prefix length.
 
 [Previous chapter](02-ownership.md) · [Next chapter · Data Types and Error Handling](04-results.md) · [Contents](../SKILL.md)

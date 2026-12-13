@@ -97,6 +97,51 @@ struct Station { station_id: u32; label: Option<String>; }
 - Missing fields explicitly declared as `Option<T>` become `None`. Other fields are required, including a field declared as a type parameter `T`. The transform examines the declared syntax before generic instantiation.
 - A decoded record indexes its members by byte position and then reads them with the declared types. Extra members need no dynamic JSON tree. Arrays and objects can nest up to 128 levels, including ignored members.
 
+## Encoding a borrowed reply
+
+A station sends `stationId`, a label and a list of readings. The receiver
+uses `station_id` internally and sends back only the identifier and label.
+The reply borrows the label from the decoded batch.
+
+```some-lang
+import /string;
+import /json as json;
+
+@(|f| json::derive_with(f, &[json::Rule::Rename("station_id", "stationId")]))
+struct Batch {
+    station_id: u32;
+    label: String;
+    readings: Array<i64>;
+}
+
+@(json::derive_encode)
+struct Receipt { id: u32; label: &[u8]; }
+
+fn respond(data: &[u8]) -> Result<void, json::Error> {
+    let batch = json::parse::<Batch>(data)?;
+    let receipt = Receipt { id: batch.station_id, label: batch.label.as_bytes() };
+    let reply = json::to_string(&receipt)?;
+    print(reply.as_bytes());
+    print("\n");
+    Result::Ok(())
+}
+
+fn main() -> void {
+    let line = r#"{"stationId":42,"label":"caf\u00e9","readings":[7,9]}"#;
+    match (respond(line)) {
+        Result::Ok(()) => {},
+        Result::Err(e) => { print("invalid message at byte "); print_i64(e.offset as i64); },
+    }
+}
+```
+
+```output
+{"id":42,"label":"café"}
+```
+
+The batch must stay alive while the receipt borrows its label. The encoded
+string owns its bytes and can outlive both records.
+
 ## Custom representations
 
 Use `@(json::derive_encode)` or `@(json::derive_decode)` for just one direction.
@@ -137,3 +182,5 @@ Match on `e.kind` to distinguish `Syntax`, `TrailingData`, `InvalidNumber`,
 `OutOfRange`, `InvalidString`, `InvalidUtf8`, `MissingField`, `DuplicateField`,
 `UnknownField`, `UnknownVariant`, and `DepthLimit`. Malformed input can be
 rejected during structural validation before a field conversion runs.
+
+[Standard library](../README.md) · [Owned UTF-8 strings](../string/README.md)

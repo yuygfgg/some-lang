@@ -1476,11 +1476,9 @@ Every module has access to the built-in types and operations. The compiler embed
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Projects and standalone source files can import `/fmt`, `/io`, `/iter`, [`/json`](../std/json/README.md), [`/meta`](meta.md), `/net`, [`/string`](../std/string/README.md), and `/wait` from the bundled standard library.
+Projects and standalone source files can import modules from the bundled SDK. The [standard library index](../std/README.md) lists every public import path and links to its README.
 
 ### Owned strings and JSON
-
-[Chapter 14](../skills/some-lang/references/14-text-json.md) walks through building a label, reading a JSON document, and encoding a borrowed view.
 
 Use `import /string;` to work with `String`. The call `data.to_string()?` validates and copies a byte slice. `from_utf8(move bytes)?` reuses an owned buffer. Append with `s.push_str(suffix)?` and borrow the contents with `s.as_bytes()`. Validation errors carry the byte offset of the invalid sequence. See the [string API](../std/string/README.md).
 

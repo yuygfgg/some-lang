@@ -1,0 +1,41 @@
+# some-lang standard library
+
+The compiler bundles the standard library. Import a module by its absolute
+path in a standalone file or a project. For example, `import /io as io;`
+makes `io::read` available. With `import /iter;` the exported names and
+receiver selectors such as `.take` are in scope directly.
+
+| Module | Use it to |
+| --- | --- |
+| [Prelude and `/clone`](prelude/README.md) | Use the default types, copy owned data and print simple values |
+| [`/fmt`](fmt/README.md) | Format numbers, text and application types for a stream |
+| [`/io`](io/README.md) | Read and write bytes, open files and handle short transfers |
+| [`/iter`](iter/README.md) | Transform, limit and reduce an iterator |
+| [`/json`](json/README.md) | Encode and decode typed records, arrays and enums |
+| [`/meta`](meta/README.md) | Inspect source fragments and generate checked code at compile time |
+| [`/net`](net/README.md) | Exchange TCP streams and UDP datagrams |
+| [`/string`](string/README.md) | Own, validate and append UTF-8 text |
+| [`/wait`](wait/README.md) | Wait for completion, select an event or set a timer |
+
+## Running the examples
+
+Save a complete example as `main.lang` and run `some-lang run main.lang`.
+When a page names an auxiliary file, place it beside `main.lang`. To check
+all module examples from the repository root after a release build, run
+
+```sh
+python3 tools/test-tutorial.py std/*/README.md
+python3 tools/test-tutorial.py --native std/*/README.md
+```
+
+## Working on the library
+
+[The SDK manifest](some.toml) maps public import paths to their source
+files. [The network package](net/some.toml) declares its own export and
+CMake target. Use `some-lang check main.lang --std-root std` from the
+repository root to try edits to library source before rebuilding the SDK.
+
+The [built-in declarations](prelude/builtins/README.md) are embedded in
+the compiler. The [runtime bindings](runtime/README.md) connect library
+operations to the interpreter and native scheduler. Changes to those
+interfaces require a matching compiler build.

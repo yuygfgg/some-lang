@@ -2,7 +2,7 @@
 
 ## Programming and Learning
 
-[First program](../skills/some-lang/references/01-start.md) · [Tutorial contents](../skills/some-lang/SKILL.md) · [Syntax and common interfaces quick reference](../skills/some-lang/references/quick-reference.md)
+[First program](../skills/some-lang/references/01-start.md) · [Tutorial contents](../skills/some-lang/SKILL.md) · [Syntax and common interfaces quick reference](../skills/some-lang/references/quick-reference.md) · [Standard library](../std/README.md)
 
 This tutorial is aimed at readers familiar with Python and with some background in Rust or C++. The first seven chapters use measurement data as an example: starting from statistics over a set of readings, they progressively build a command-line tool that can receive data continuously and immediately output the average once two valid readings are available. [Chapter 6](../skills/some-lang/references/06-interfaces.md) uses reading data columns of different types as an example to introduce the design of generics and interfaces.
 
@@ -13,7 +13,7 @@ This tutorial is aimed at readers familiar with Python and with some background 
 | Process data in place, schedule tasks | [08 Matrices](../skills/some-lang/references/08-matrix.md) → [09 Async and concurrency](../skills/some-lang/references/09-tasks.md) | [Matrix pipeline walkthrough](../examples/row_pipeline.md), [complete program](../examples/row_pipeline.lang) |
 | Wrap C libraries, generate code | [10 FFI shim](../skills/some-lang/references/10-ffi.md) → [11 Metaprogramming](../skills/some-lang/references/11-meta.md) | [/meta protocol and limits](meta.md), [CRC table generation](../examples/metaprogramming/main.lang) |
 | Organize projects, use networking and databases | [12 Modules, packages, and troubleshooting](../skills/some-lang/references/12-projects.md) → [13 Networking and storage](../skills/some-lang/references/13-services.md) | [/net](../std/net/README.md), [SQLite](../packages/sqlite/README.md), [TCP notes service](../examples/tcp_notes.lang) |
-| Own text and exchange typed records | [14 Strings and JSON](../skills/some-lang/references/14-text-json.md) | [/string](../std/string/README.md), [/json](../std/json/README.md) |
+| Own text and exchange typed records | [03 Arrays, slices and text](../skills/some-lang/references/03-collections.md) → [04 Data types and error handling](../skills/some-lang/references/04-results.md) | [/string](../std/string/README.md), [/json](../std/json/README.md) |
 
 **Using it as an agent skill** Copy the entire [some-lang directory](../skills/some-lang/) into the client's skill directory, preserving the relative locations of `SKILL.md`, `references/`, and `agents/`. A coding assistant can also read `SKILL.md` directly and choose chapters according to the task. See [independent acceptance method](tutorial-validation.md) for the evaluation procedure. Test problems and evaluation records are stored outside the skill directory.
 
