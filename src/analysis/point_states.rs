@@ -8,7 +8,7 @@ use super::facts::{MayFact, MustFact};
 use super::partitions::PartitionKey;
 use super::shape::ContextShape;
 use super::state::{AbstractState, BaseState};
-use super::transfer::transfer_operation;
+use super::transfer::{transfer_operation, CheckedStep};
 use crate::ids::{ImplementationId, ProgramPoint, SlotId};
 use crate::mir::{Operand, OperationKind, TypedBody};
 
@@ -218,8 +218,13 @@ impl PointStates {
                 must: selected_must,
             },
         );
-        let step = transfer_operation(shape, body, point, &before);
-        let after = step.successor?;
+        let CheckedStep::Continue {
+            successor: after,
+            may_abort,
+        } = transfer_operation(shape, body, point, &before)
+        else {
+            return None;
+        };
         if !scalar_state(&after) {
             return None;
         }
@@ -237,7 +242,7 @@ impl PointStates {
             },
         );
         *cursor = next;
-        Some((before.fact_count(), step.may_abort))
+        Some((before.fact_count(), may_abort))
     }
     pub fn len(&self) -> usize {
         self.records.len()

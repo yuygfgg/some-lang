@@ -183,8 +183,8 @@ fn drops_remove_stale_loan_and_dependency_facts() {
     );
 
     let step = transfer_operation(&shape, body, ProgramPoint::new(block, 0), &seed);
-    assert!(!step.bad, "dropping the holder must succeed: {step:?}");
-    let after = step.successor.expect("continuing state");
+    assert!(!step.is_bad(), "dropping the holder must succeed: {step:?}");
+    let after = step.into_successor().expect("continuing state");
     let base = after.get(&PartitionKey::empty()).expect("partition");
     let may = base.may().expect("reachable may set");
     let removed = BTreeSet::from([loan(0), loan(1), orphan]);

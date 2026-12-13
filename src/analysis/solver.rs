@@ -18,13 +18,13 @@ use crate::analysis::facts::{MayFact, MustFact};
 use crate::analysis::limits::{AnalysisIncomplete, AnalysisLimits};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::point_states::PointStates;
-use crate::analysis::prepare::{canonicalize_type_args, PrepareError, PreparedBodyShapeTable};
+use crate::analysis::prepare::{PrepareError, PreparedBodyShapeTable};
 use crate::analysis::shape::{ContextShape, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState};
 use crate::analysis::transfer::{
     diagnostics, transfer_intrinsic_call, transfer_operation, transfer_operation_in_context,
-    transfer_terminator, FailureReason, FrameSuspension, IntrinsicCall, UnsupportedFeature,
-    UnsupportedOp,
+    transfer_terminator, CheckedStep, FailureReason, FrameSuspension, IntrinsicCall,
+    UnsupportedFeature, UnsupportedOp,
 };
 use crate::diagnostic::CapabilityCode as Code;
 use crate::ids::{
@@ -358,33 +358,22 @@ impl<'a> Solver<'a> {
         point: ProgramPoint,
         input: AbstractState,
     ) -> Result<(), AnalysisFailure> {
-        let Some(operation) = self.body.operation_at(point) else {
-            return Err(self.internal("operation point has no operation", Some(point)));
-        };
-        let feature = unsupported_operation_feature(&operation.kind);
-        let step = transfer_operation(self.shape, self.body, point, &input);
-
-        if step.bad {
-            self.bad = true;
-            self.may_abort |= step.may_abort;
-            return Ok(());
-        }
-
-        self.may_abort |= step.may_abort;
-        match step.successor {
-            Some(successor) => {
-                let Some(next_operation) = point.operation.checked_add(1) else {
+        match transfer_operation(self.shape, self.body, point, &input) {
+            CheckedStep::Bad(_) => {
+                self.bad = true;
+                Ok(())
+            }
+            CheckedStep::Unsupported(report) => Err(AnalysisFailure::Unsupported(report)),
+            CheckedStep::Continue {
+                successor,
+                may_abort,
+            } => {
+                self.may_abort |= may_abort;
+                let Some(next) = point.operation.checked_add(1) else {
                     return Err(self.internal("operation point overflows", Some(point)));
                 };
-                let next_point = ProgramPoint::new(point.block, next_operation);
-                self.join_into(next_point, successor)
+                self.join_into(ProgramPoint::new(point.block, next), successor)
             }
-            None if step.may_abort => Ok(()),
-            None => Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
-                self.body.id,
-                point,
-                feature,
-            ))),
         }
     }
 
@@ -854,22 +843,19 @@ impl<'a> ProgramSolver<'a> {
         body: BodyId,
         type_args: &[crate::ids::TypeId],
     ) -> Result<ContextShape, AnalysisFailure> {
-        let canonical = canonicalize_type_args(type_args);
-        let key = (body, canonical.clone());
+        let key = (body, type_args.to_vec());
         if let Some(shape) = self.shape_cache.get(&key) {
             return Ok(shape.clone());
         }
         let prepared = self
             .prepared
             .get(body)
-            .cloned()
             .ok_or_else(|| self.internal("body has no prepared shape", body, None))?;
         let shape = prepared
             .instantiate_with_fields(
-                &canonical,
+                type_args,
                 self.types,
                 self.definitions,
-                prepared.shape.env_capacity(),
                 &mut self.field_allocator,
             )
             .map_err(|error| prepare_failure(error, body))?;
@@ -1006,7 +992,7 @@ impl<'a> ProgramSolver<'a> {
         type_args: &[crate::ids::TypeId],
         bindings: &BTreeMap<GenericParamId, crate::ids::TypeId>,
     ) -> Result<ImplementationId, AnalysisFailure> {
-        let canonical = canonicalize_type_args(type_args);
+        let canonical = type_args.to_vec();
         let key = (body, canonical.clone());
         if let Some(id) = self.implementation_ids.get(&key) {
             self.implementation_bindings
@@ -1313,7 +1299,7 @@ impl<'a> ProgramSolver<'a> {
             }
             None => None,
         };
-        let (step, feature, owner) = {
+        let (step, owner) = {
             let body = self.bodies.get(&body_id).ok_or_else(|| {
                 self.internal("body is missing from the program map", body_id, Some(point))
             })?;
@@ -1369,7 +1355,6 @@ impl<'a> ProgramSolver<'a> {
                     implementation,
                     self.contexts.get(context).map(|data| &data.nodes),
                 ),
-                unsupported_operation_feature(&operation.kind),
                 body,
             )
         };
@@ -1387,42 +1372,27 @@ impl<'a> ProgramSolver<'a> {
             );
             return Ok(());
         }
-        if step.bad {
-            let reason = step.reason.ok_or_else(|| {
-                self.internal(
-                    "rejected operation has no failure reason",
-                    body_id,
-                    Some(point),
-                )
-            })?;
-            self.mark_bad_at(context, point, reason);
-            if step.may_abort {
-                self.mark_may_abort(context, point.block);
+        match step {
+            CheckedStep::Bad(reason) => {
+                self.mark_bad_at(context, point, reason);
+                Ok(())
             }
-            return Ok(());
-        }
-        if step.may_abort {
-            self.mark_may_abort(context, point.block);
-        }
-
-        match step.successor {
-            Some(successor) => {
+            CheckedStep::Unsupported(report) => Err(AnalysisFailure::Unsupported(report)),
+            CheckedStep::Continue {
+                successor,
+                may_abort,
+            } => {
+                if may_abort {
+                    self.mark_may_abort(context, point.block);
+                }
                 if !self.prepared.destructors.is_empty() {
                     self.check_constructed_receiver(body_id, point, shape, &successor)?;
                 }
-                let Some(next_operation) = point.operation.checked_add(1) else {
+                let Some(next) = point.operation.checked_add(1) else {
                     return Err(self.internal("operation point overflows", body_id, Some(point)));
                 };
-                self.join_node(
-                    context,
-                    ProgramPoint::new(point.block, next_operation),
-                    successor,
-                )
+                self.join_node(context, ProgramPoint::new(point.block, next), successor)
             }
-            None if step.may_abort => Ok(()),
-            None => Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
-                body_id, point, feature,
-            ))),
         }
     }
 
@@ -1779,7 +1749,7 @@ impl<'a> ProgramSolver<'a> {
                     }
                     plans.push(CallPlan {
                         body,
-                        canonical_args: canonicalize_type_args(&dispatch),
+                        canonical_args: dispatch,
                         implementation: Some(implementation),
                     });
                 }
@@ -2121,7 +2091,7 @@ impl<'a> ProgramSolver<'a> {
                 return Ok(());
             }
         };
-        let canonical_args = canonicalize_type_args(type_arguments);
+        let canonical_args = type_arguments.to_vec();
         let generator_shape = self.shape_for_body(generator, &canonical_args)?;
         let callee_context = {
             let key = ContextKey::new(generator, canonical_args, callee_entry.clone());
@@ -4898,19 +4868,5 @@ fn prepare_failure(error: PrepareError, body: BodyId) -> AnalysisFailure {
         | PrepareError::InlineArrayTooLarge { .. }
         | PrepareError::EnvironmentTooLarge => AnalysisFailure::Preparation { body, error },
         _ => AnalysisFailure::Internal(AnalysisError::new(error.to_string(), Some(body), None)),
-    }
-}
-
-fn unsupported_operation_feature(kind: &OperationKind) -> UnsupportedFeature {
-    match kind {
-        OperationKind::Cleanup { .. } => UnsupportedFeature::Cleanup,
-        OperationKind::Construct {
-            kind: AggregateKind::ClosureEnvironment { .. },
-            ..
-        } => UnsupportedFeature::Callable,
-        OperationKind::Unary { .. }
-        | OperationKind::Binary { .. }
-        | OperationKind::Convert { .. } => UnsupportedFeature::Numeric,
-        _ => UnsupportedFeature::Operation,
     }
 }

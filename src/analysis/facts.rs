@@ -141,11 +141,6 @@ impl GroupMaskIndexError {
     pub const fn index(self) -> u32 {
         self.index
     }
-
-    /// The largest index accepted by [`GroupMask`].
-    pub const fn max_index(self) -> u32 {
-        GROUP_MASK_BITS - 1
-    }
 }
 
 impl fmt::Display for GroupMaskIndexError {
@@ -154,7 +149,7 @@ impl fmt::Display for GroupMaskIndexError {
             f,
             "group-role index {} exceeds the fixed mask maximum {}",
             self.index,
-            GROUP_MASK_BITS - 1
+            GroupMask::max_index()
         )
     }
 }

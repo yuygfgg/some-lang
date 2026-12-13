@@ -261,10 +261,10 @@ fn suspended_box_handle_move_does_not_require_the_payload_address() {
     );
     let step = transfer_operation(&shape, &body, ProgramPoint::new(block, 0), &state);
     assert!(
-        !step.bad,
+        !step.is_bad(),
         "suspended box-handle move must be accepted: {step}"
     );
-    assert!(step.successor.is_some());
+    assert!(step.into_successor().is_some());
 }
 
 #[test]

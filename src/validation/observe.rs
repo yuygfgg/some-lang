@@ -348,7 +348,7 @@ impl RoleInterpretation {
             merged_field_slots.extend(shape.field_value_types().keys().copied());
             interpretation
                 .writable_slots
-                .extend(body.writable_slots.iter().copied());
+                .extend(shape.writable_slots().iter().copied());
             for (slot, path) in shape.field_paths() {
                 if shape.slot_writable(path.base) {
                     interpretation.writable_slots.insert(*slot);

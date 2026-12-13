@@ -807,13 +807,13 @@ pub struct ContextShape {
     place_copyable: BTreeMap<PlaceId, bool>,
     pub(super) thread_slots: BTreeMap<SlotId, super::thread::Contract>,
     pub(super) thread_places: BTreeMap<PlaceId, super::thread::Contract>,
-    element_places: BTreeMap<PlaceId, ElementPlace>,
+    pub(super) element_places: BTreeMap<PlaceId, ElementPlace>,
     element_slots: BTreeMap<(SlotId, u64), SlotId>,
     field_slots: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
     field_paths: BTreeMap<SlotId, FieldPath>,
     field_children: BTreeMap<SlotId, Vec<SlotId>>,
     field_parent: BTreeMap<SlotId, SlotId>,
-    field_value_types: BTreeMap<SlotId, TypeId>,
+    pub(super) field_value_types: BTreeMap<SlotId, TypeId>,
     direct_local_slots: BTreeMap<LocalId, SlotId>,
     slot_footprints: BTreeMap<SlotId, Vec<StorageRoleId>>,
     storage_allocations: BTreeMap<StorageRoleId, AllocationRoleId>,
@@ -827,12 +827,8 @@ pub struct ContextShape {
     temporary_slots: BTreeSet<SlotId>,
     callable_environment_slots: BTreeSet<SlotId>,
     env_field_slots: BTreeMap<SlotId, Vec<SlotId>>,
-    env_field_storage: BTreeMap<SlotId, Vec<StorageRoleId>>,
-    env_field_allocations: BTreeMap<SlotId, Vec<AllocationRoleId>>,
     capture_fields: BTreeMap<PlaceId, (SlotId, u32)>,
     env_parameter: Option<SlotId>,
-    capture_count: usize,
-    env_capacity: usize,
     generator_internal: Option<GeneratorInternalRoles>,
     generator_frame: Option<GeneratorFrameSchema>,
     resumes: BTreeMap<ProgramPoint, ResumeRoles>,
@@ -875,6 +871,14 @@ pub struct ContextShape {
 }
 
 impl ContextShape {
+    /// Keep the prepared layout and rebuild the entry facts for a substitution.
+    pub(super) fn into_builder(self) -> ContextShapeBuilder {
+        ContextShapeBuilder {
+            shape: self,
+            parameters: Vec::new(),
+        }
+    }
+
     /// Start a test-friendly shape builder.
     pub fn builder() -> ContextShapeBuilder {
         ContextShapeBuilder::new()
@@ -941,12 +945,6 @@ impl ContextShape {
     /// Whether a prepared place belongs to an element family.
     pub fn is_element_place(&self, place: PlaceId) -> bool {
         self.element_places.contains_key(&place)
-    }
-
-    /// The aggregate base slot that owns one element family, when the place is
-    /// an element place.
-    pub fn element_base(&self, place: PlaceId) -> Option<SlotId> {
-        self.element_places.get(&place).map(|element| element.base)
     }
 
     /// Whether a slot owns at least one prepared element place. This is the
@@ -1197,11 +1195,6 @@ impl ContextShape {
         &self.field_paths
     }
 
-    /// All prepared field path-to-slot mappings.
-    pub fn field_slots(&self) -> &BTreeMap<(SlotId, Vec<FieldStep>), SlotId> {
-        &self.field_slots
-    }
-
     /// All prepared immediate field-child lists.
     pub fn field_children_map(&self) -> &BTreeMap<SlotId, Vec<SlotId>> {
         &self.field_children
@@ -1304,9 +1297,6 @@ impl ContextShape {
     /// Resolve a place, falling back to the direct-local mapping for an
     /// unprojected place.
     pub fn slot_for_place(&self, place_id: PlaceId, place: &Place) -> Option<SlotId> {
-        if let Some(field) = self.capture_field_slot(place_id) {
-            return Some(field);
-        }
         self.place_slot(place_id).or_else(|| {
             if place.is_direct() {
                 self.direct_local_slot(place.base)
@@ -1329,9 +1319,8 @@ impl ContextShape {
 
     /// The capture field slot for a closure environment base slot.
     ///
-    /// The returned slice has exactly the preparation capacity. The solver
-    /// trims it to the program-wide finite capture count when it instantiates
-    /// a context shape.
+    /// The slice follows capture order and includes the union of possible
+    /// fields for an erased function value.
     pub fn env_field_slots(&self, slot: SlotId) -> &[SlotId] {
         self.env_field_slots
             .get(&slot)
@@ -1362,34 +1351,9 @@ impl ContextShape {
         self.capture_fields.get(&place).copied()
     }
 
-    /// All prepared capture place mappings in place order.
-    pub fn capture_fields(&self) -> &BTreeMap<PlaceId, (SlotId, u32)> {
-        &self.capture_fields
-    }
-
-    /// The maximum capture count observed while preparing this body.
-    pub fn capture_count(&self) -> usize {
-        self.capture_count
-    }
-
-    /// The capture field capacity reserved in this shape.
-    pub fn env_capacity(&self) -> usize {
-        self.env_capacity
-    }
-
     /// All prepared environment field slots in base-slot order.
     pub fn env_fields(&self) -> &BTreeMap<SlotId, Vec<SlotId>> {
         &self.env_field_slots
-    }
-
-    /// All prepared environment field storage roles in base-slot order.
-    pub fn env_field_storage_map(&self) -> &BTreeMap<SlotId, Vec<StorageRoleId>> {
-        &self.env_field_storage
-    }
-
-    /// All prepared environment field allocation roles in base-slot order.
-    pub fn env_field_allocations_map(&self) -> &BTreeMap<SlotId, Vec<AllocationRoleId>> {
-        &self.env_field_allocations
     }
 
     /// The ordered storage footprint of a slot.
@@ -1426,11 +1390,6 @@ impl ContextShape {
     /// All prepared storage-role origins in role order.
     pub fn storage_origins(&self) -> &BTreeMap<StorageRoleId, StorageOriginId> {
         &self.storage_origins
-    }
-
-    /// All prepared storage-origin sites in origin order.
-    pub fn storage_origin_sites(&self) -> &BTreeMap<StorageOriginId, StorageOriginSite> {
-        &self.storage_origin_sites
     }
 
     /// The storage origin of one prepared storage role.
@@ -1529,11 +1488,6 @@ impl ContextShape {
     /// All prepared loan-role origins in role order.
     pub fn loan_origins(&self) -> &BTreeMap<LoanRoleId, LoanOriginId> {
         &self.loan_origins
-    }
-
-    /// All prepared loan-origin sites in origin order.
-    pub fn loan_origin_sites(&self) -> &BTreeMap<LoanOriginId, LoanOriginSite> {
-        &self.loan_origin_sites
     }
 
     /// The site of one prepared loan origin.
@@ -2119,19 +2073,9 @@ impl ContextShape {
         &self.storage_allocations
     }
 
-    /// All prepared borrow modes in program-point order.
-    pub fn borrow_modes(&self) -> &BTreeMap<ProgramPoint, RefMode> {
-        &self.borrow_modes
-    }
-
     /// All prepared loan modes in loan-role order.
     pub fn loan_modes(&self) -> &BTreeMap<LoanRoleId, RefMode> {
         &self.loan_modes
-    }
-
-    /// All prepared ownership conventions in slot order.
-    pub fn slot_conventions(&self) -> &BTreeMap<SlotId, OwnershipConvention> {
-        &self.slot_conventions
     }
 
     /// All slots with prepared write authority in canonical order.
@@ -2147,11 +2091,6 @@ impl ContextShape {
     /// phantom holder.
     pub fn slot_is_temporary(&self, slot: SlotId) -> bool {
         self.temporary_slots.contains(&slot)
-    }
-
-    /// All prepared temporary slots in canonical order.
-    pub fn temporary_slots(&self) -> &BTreeSet<SlotId> {
-        &self.temporary_slots
     }
 
     /// Whether a slot stores a compiler callable-environment handle.
@@ -2212,36 +2151,6 @@ impl ContextShapeBuilder {
     /// Attach explicit cleanup sets to this context shape.
     pub fn cleanup_sets(mut self, cleanup_sets: CleanupSetTable) -> Self {
         self.shape.cleanup_sets = cleanup_sets;
-        self
-    }
-
-    /// Record the creation-site origin of one prepared storage role.
-    pub fn storage_origin(mut self, storage: StorageRoleId, origin: StorageOriginId) -> Self {
-        self.shape.storage_origins.insert(storage, origin);
-        self
-    }
-
-    /// Record the site named by one prepared storage origin.
-    pub fn storage_origin_site(mut self, origin: StorageOriginId, site: StorageOriginSite) -> Self {
-        self.shape.storage_origin_sites.insert(origin, site);
-        self
-    }
-
-    /// Record the creation-site origin of one prepared loan role.
-    pub fn loan_origin(mut self, loan: LoanRoleId, origin: LoanOriginId) -> Self {
-        self.shape.loan_origins.insert(loan, origin);
-        self
-    }
-
-    /// Record the site named by one prepared loan origin.
-    pub fn loan_origin_site(mut self, origin: LoanOriginId, site: LoanOriginSite) -> Self {
-        self.shape.loan_origin_sites.insert(origin, site);
-        self
-    }
-
-    /// Record one reserved selection role.
-    pub fn selection(mut self, selection: SelectionRecord) -> Self {
-        self.shape.selections.insert(selection.id, selection);
         self
     }
 
@@ -2402,28 +2311,6 @@ impl ContextShapeBuilder {
         self
     }
 
-    /// Record the prepared capture field storage roles for one base slot.
-    pub fn env_field_storage<I>(mut self, slot: SlotId, storage: I) -> Self
-    where
-        I: IntoIterator<Item = StorageRoleId>,
-    {
-        self.shape
-            .env_field_storage
-            .insert(slot, storage.into_iter().collect());
-        self
-    }
-
-    /// Record the prepared capture field allocation roles for one base slot.
-    pub fn env_field_allocations<I>(mut self, slot: SlotId, allocations: I) -> Self
-    where
-        I: IntoIterator<Item = AllocationRoleId>,
-    {
-        self.shape
-            .env_field_allocations
-            .insert(slot, allocations.into_iter().collect());
-        self
-    }
-
     /// Record a closure-body capture place and its resolved field slot.
     pub fn capture_field(
         mut self,
@@ -2440,18 +2327,6 @@ impl ContextShapeBuilder {
     /// Mark the closure body environment parameter.
     pub fn env_parameter(mut self, slot: SlotId) -> Self {
         self.shape.env_parameter = Some(slot);
-        self
-    }
-
-    /// Record the maximum capture count observed while preparing the body.
-    pub fn capture_count(mut self, count: usize) -> Self {
-        self.shape.capture_count = count;
-        self
-    }
-
-    /// Record the reserved capture capacity.
-    pub fn env_capacity(mut self, capacity: usize) -> Self {
-        self.shape.env_capacity = capacity;
         self
     }
 
@@ -2658,15 +2533,6 @@ impl ContextShapeBuilder {
         I: IntoIterator<Item = bool>,
     {
         self.shape.parameter_clears_children = flags.into_iter().collect();
-        self
-    }
-
-    /// Add several exit obligations.
-    pub fn exit_obligations<I>(mut self, obligations: I) -> Self
-    where
-        I: IntoIterator<Item = ExitObligation>,
-    {
-        self.shape.exit_obligations.extend(obligations);
         self
     }
 

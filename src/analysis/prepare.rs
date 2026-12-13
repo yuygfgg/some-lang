@@ -13,7 +13,7 @@ use std::fmt;
 use crate::analysis::facts::{GroupRoleId, GROUP_MASK_BITS};
 use crate::analysis::limits::DEFAULT_MAX_INLINE_ARRAY_ELEMENTS;
 use crate::analysis::partitions::ObservationLabel;
-use crate::analysis::query::{ExitObligation, ExitObligationKind};
+use crate::analysis::query::ExitObligation;
 use crate::analysis::shape::{
     BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
     GeneratorInternalRoles, LoanOriginSite, MatrixGroupRoles, MatrixRoles, OwnershipConvention,
@@ -34,12 +34,8 @@ use crate::types::interner::{TypeInterner, TypeSubstitution};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::{InternalType, RefMode, TypeKind};
 
-/// Minimum capture-field capacity reserved for a closure or function slot.
-///
-/// The program-wide finite capture count is recovered from the prepared table
-/// and trims this reservation at instantiation time. The minimum keeps a
-/// closure passed into an already-prepared non-generic function shape large
-/// enough to accept the caller's environment fields.
+/// Fallback for erased functions without closure metadata, also used as
+/// the field budget for repeated layers of an erased wrapper.
 const DEFAULT_ENV_CAPACITY: usize = 64;
 
 /// A structured preparation failure.
@@ -136,8 +132,8 @@ impl fmt::Display for PrepareError {
 
 impl std::error::Error for PrepareError {}
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-struct DomainBases {
+#[derive(Copy, Clone, Debug, Default)]
+struct RoleCounts {
     slot: u64,
     storage: u64,
     allocation: u64,
@@ -146,26 +142,6 @@ struct DomainBases {
     storage_origin: u64,
     domain_port: u64,
     selection: u64,
-}
-
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-struct DomainUsed {
-    slot: u64,
-    storage: u64,
-    allocation: u64,
-    loan: u64,
-    loan_origin: u64,
-    storage_origin: u64,
-    domain_port: u64,
-    selection: u64,
-}
-
-impl DomainUsed {
-    fn bump(counter: &mut u64) -> u64 {
-        let current = *counter;
-        *counter = counter.saturating_add(1);
-        current
-    }
 }
 
 /// Deterministic allocator shared by every prepared body.
@@ -177,9 +153,8 @@ impl DomainUsed {
 /// past the used range.
 #[derive(Clone, Debug)]
 pub struct RoleAllocator {
-    next: DomainBases,
+    next: RoleCounts,
     stride: u32,
-    bodies: u32,
 }
 
 impl RoleAllocator {
@@ -198,26 +173,13 @@ impl RoleAllocator {
 
     /// Create an allocator with a one-identifier minimum reservation.
     pub const fn new() -> Self {
-        Self {
-            next: DomainBases {
-                slot: 0,
-                storage: 0,
-                allocation: 0,
-                loan: 0,
-                loan_origin: 0,
-                storage_origin: 0,
-                domain_port: 0,
-                selection: 0,
-            },
-            stride: 1,
-            bodies: 0,
-        }
+        Self::with_stride(1)
     }
 
     /// Create an allocator with an explicit minimum per-body reservation.
     pub const fn with_stride(stride: u32) -> Self {
         Self {
-            next: DomainBases {
+            next: RoleCounts {
                 slot: 0,
                 storage: 0,
                 allocation: 0,
@@ -228,53 +190,15 @@ impl RoleAllocator {
                 selection: 0,
             },
             stride,
-            bodies: 0,
         }
-    }
-
-    /// Number of bodies that have completed preparation.
-    pub const fn body_count(&self) -> u32 {
-        self.bodies
     }
 
     /// Begin allocating roles for the next body.
     pub fn begin_body(&mut self) -> BodyRoleAllocator<'_> {
-        let base = self.next;
         BodyRoleAllocator {
             allocator: self,
-            base,
-            used: DomainUsed::default(),
+            used: RoleCounts::default(),
         }
-    }
-
-    fn commit(&mut self, base: DomainBases, used: DomainUsed) {
-        let stride = u64::from(self.stride);
-        let max = u64::from(u32::MAX) + 1;
-        let advance = |current: &mut u64, base: u64, used: u64| {
-            let step = used.max(stride);
-            *current = base.saturating_add(step).min(max);
-        };
-        advance(&mut self.next.slot, base.slot, used.slot);
-        advance(&mut self.next.storage, base.storage, used.storage);
-        advance(&mut self.next.allocation, base.allocation, used.allocation);
-        advance(&mut self.next.loan, base.loan, used.loan);
-        advance(
-            &mut self.next.loan_origin,
-            base.loan_origin,
-            used.loan_origin,
-        );
-        advance(
-            &mut self.next.storage_origin,
-            base.storage_origin,
-            used.storage_origin,
-        );
-        advance(
-            &mut self.next.domain_port,
-            base.domain_port,
-            used.domain_port,
-        );
-        advance(&mut self.next.selection, base.selection, used.selection);
-        self.bodies = self.bodies.saturating_add(1);
     }
 }
 
@@ -290,72 +214,79 @@ impl Default for RoleAllocator {
 /// committed. Call [`BodyRoleAllocator::finish`] to commit the reservation.
 pub struct BodyRoleAllocator<'a> {
     allocator: &'a mut RoleAllocator,
-    base: DomainBases,
-    used: DomainUsed,
+    used: RoleCounts,
 }
 
 impl BodyRoleAllocator<'_> {
     /// Allocate the next slot ID for this body.
     pub fn alloc_slot(&mut self) -> Result<SlotId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.slot);
-        checked_id(self.base.slot, index, SlotId::KIND)
+        allocate_id(self.allocator.next.slot, &mut self.used.slot)
     }
 
     /// Allocate the next storage role ID for this body.
     pub fn alloc_storage_role(&mut self) -> Result<StorageRoleId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.storage);
-        checked_id(self.base.storage, index, StorageRoleId::KIND)
+        allocate_id(self.allocator.next.storage, &mut self.used.storage)
     }
 
     /// Allocate the next allocation role ID for this body.
     pub fn alloc_allocation_role(&mut self) -> Result<AllocationRoleId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.allocation);
-        checked_id(self.base.allocation, index, AllocationRoleId::KIND)
+        allocate_id(self.allocator.next.allocation, &mut self.used.allocation)
     }
 
     /// Allocate the next loan role ID for this body.
     pub fn alloc_loan_role(&mut self) -> Result<LoanRoleId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.loan);
-        checked_id(self.base.loan, index, LoanRoleId::KIND)
+        allocate_id(self.allocator.next.loan, &mut self.used.loan)
     }
 
     /// Allocate the next loan origin ID for this body.
     pub fn alloc_loan_origin(&mut self) -> Result<LoanOriginId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.loan_origin);
-        checked_id(self.base.loan_origin, index, LoanOriginId::KIND)
+        allocate_id(self.allocator.next.loan_origin, &mut self.used.loan_origin)
     }
 
     /// Allocate the next storage origin ID for this body.
     pub fn alloc_storage_origin(&mut self) -> Result<StorageOriginId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.storage_origin);
-        checked_id(self.base.storage_origin, index, StorageOriginId::KIND)
+        allocate_id(
+            self.allocator.next.storage_origin,
+            &mut self.used.storage_origin,
+        )
     }
 
     /// Allocate the next domain port ID for this body.
     pub fn alloc_domain_port(&mut self) -> Result<DomainPortId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.domain_port);
-        checked_id(self.base.domain_port, index, DomainPortId::KIND)
+        allocate_id(self.allocator.next.domain_port, &mut self.used.domain_port)
     }
 
     /// Allocate the next fixed selection role for this body.
     pub fn alloc_selection(&mut self) -> Result<SelectionId, PrepareError> {
-        let index = DomainUsed::bump(&mut self.used.selection);
-        checked_id(self.base.selection, index, SelectionId::KIND)
+        allocate_id(self.allocator.next.selection, &mut self.used.selection)
     }
 
     /// Commit this body's reservation and return to the shared allocator.
     pub fn finish(self) {
-        self.allocator.commit(self.base, self.used);
+        let stride = u64::from(self.allocator.stride);
+        let advance = |next: &mut u64, used: u64| {
+            *next = next
+                .saturating_add(used.max(stride))
+                .min(u64::from(u32::MAX) + 1);
+        };
+        let next = &mut self.allocator.next;
+        advance(&mut next.slot, self.used.slot);
+        advance(&mut next.storage, self.used.storage);
+        advance(&mut next.allocation, self.used.allocation);
+        advance(&mut next.loan, self.used.loan);
+        advance(&mut next.loan_origin, self.used.loan_origin);
+        advance(&mut next.storage_origin, self.used.storage_origin);
+        advance(&mut next.domain_port, self.used.domain_port);
+        advance(&mut next.selection, self.used.selection);
     }
 }
 
-fn checked_id<I: Idx>(base: u64, index: u64, kind: &'static str) -> Result<I, PrepareError> {
-    let raw = base
-        .checked_add(index)
-        .ok_or_else(|| PrepareError::overflow(kind))?;
+fn allocate_id<I: Idx>(base: u64, used: &mut u64) -> Result<I, PrepareError> {
+    let raw = base.saturating_add(*used);
     if raw > u64::from(u32::MAX) {
-        return Err(PrepareError::overflow(kind));
+        return Err(PrepareError::overflow(I::KIND));
     }
+    *used += 1;
     Ok(I::from_raw(raw))
 }
 
@@ -375,20 +306,10 @@ pub struct PreparedBodyShape {
     pub parameter_modes: Vec<Option<RefMode>>,
     /// The slot that carries the ordinary result.
     pub return_slot: SlotId,
-    /// The storage footprint of the return slot.
-    pub return_storage: Vec<StorageRoleId>,
-    /// Slots with prepared write authority.
-    pub writable_slots: BTreeSet<SlotId>,
     /// Generic parameters in declaration order.
     pub generic_params: Vec<GenericParamId>,
-    /// The declaration signature.
-    pub signature: SignatureId,
     /// Body-local type per slot, used for instantiation.
     pub local_types: BTreeMap<SlotId, TypeId>,
-    /// Body-local slots in local order.
-    pub local_slots: BTreeMap<LocalId, SlotId>,
-    /// Reserved loan origin per prepared `Borrow` point.
-    pub borrow_origins: BTreeMap<ProgramPoint, LoanOriginId>,
 }
 
 impl PreparedBodyShape {
@@ -452,13 +373,7 @@ impl PreparedBodyShape {
     ) -> Result<ContextShape, PrepareError> {
         let mut fields = RoleAllocator::new();
         fields.reserve_shape_fields(&self.shape);
-        self.instantiate_with_fields(
-            type_args,
-            types,
-            definitions,
-            self.shape.env_capacity(),
-            &mut fields,
-        )
+        self.instantiate_with_fields(type_args, types, definitions, &mut fields)
     }
 
     pub(super) fn instantiate_with_fields(
@@ -466,7 +381,6 @@ impl PreparedBodyShape {
         type_args: &[TypeId],
         types: &mut TypeInterner,
         definitions: &Definitions,
-        mut env_capacity: usize,
         fields: &mut RoleAllocator,
     ) -> Result<ContextShape, PrepareError> {
         if type_args.len() != self.generic_params.len() {
@@ -475,330 +389,147 @@ impl PreparedBodyShape {
                 found: type_args.len(),
             });
         }
-        let pairs: Vec<(GenericParamId, TypeId)> = self
-            .generic_params
-            .iter()
-            .copied()
-            .zip(type_args.iter().copied())
-            .collect();
-        let substitution = TypeSubstitution::from_pairs(pairs);
+        if type_args.is_empty() {
+            return Ok(self.shape.clone());
+        }
 
-        let mut builder = ContextShape::builder();
-        builder
-            .shape
-            .drop_access
-            .clone_from(&self.shape.drop_access);
-        builder
-            .shape
-            .construction_locals
-            .clone_from(&self.shape.construction_locals);
-        builder
-            .shape
-            .guarded_moves
-            .clone_from(&self.shape.guarded_moves);
-        builder
-            .shape
-            .safe_arithmetic
-            .clone_from(&self.shape.safe_arithmetic);
-        builder
-            .shape
-            .scalar_dereferences
-            .clone_from(&self.shape.scalar_dereferences);
-        builder
-            .shape
-            .numeric_index_reads
-            .clone_from(&self.shape.numeric_index_reads);
-        builder
-            .shape
-            .scalar_locals
-            .clone_from(&self.shape.scalar_locals);
-        builder
-            .shape
-            .fixed_array_lengths
-            .clone_from(&self.shape.fixed_array_lengths);
-        for (place, slot) in self.shape.places() {
-            builder = builder.place(*place, *slot);
-        }
-        for (local, slot) in self.shape.direct_locals() {
-            builder = builder.direct_local(*local, *slot);
-        }
-        builder
-            .shape
-            .callable_locals
-            .clone_from(&self.shape.callable_locals);
-        for observation in self.shape.variant_observations() {
-            builder = builder.variant_observation(
-                observation.local,
-                observation.slot,
-                observation.labels.iter().copied(),
-            );
-        }
-        for (place, ty) in self.shape.place_value_types() {
-            let substituted = types.substitute(*ty, &substitution);
-            let copyable =
-                crate::types::properties::is_copyable_shape(definitions, types, substituted);
+        // The prepared shape already contains every body-local identity and
+        // observation. Only type-dependent facts and the entry state change.
+        let mut builder = self.shape.clone().into_builder();
+        let substitution = TypeSubstitution::from_pairs(
+            self.generic_params
+                .iter()
+                .copied()
+                .zip(type_args.iter().copied()),
+        );
+        for (&place, &ty) in self.shape.place_value_types() {
+            let ty = types.substitute(ty, &substitution);
+            let copyable = crate::types::properties::is_copyable_shape(definitions, types, ty);
             builder = builder
-                .place_value_type(*place, substituted)
-                .place_copyable(*place, copyable);
+                .place_value_type(place, ty)
+                .place_copyable(place, copyable);
         }
-        for (place, element) in self.shape.element_places() {
-            let element_type = types.substitute(element.element_type, &substitution);
-            builder = match element.index {
-                Some(index) => {
-                    builder.element_place_index(*place, element.base, element_type, index)
-                }
-                None => builder.element_place(*place, element.base, element_type),
-            };
+        for element in builder.shape.element_places.values_mut() {
+            element.element_type = types.substitute(element.element_type, &substitution);
         }
-        for (slot, path) in self.shape.field_paths() {
-            let field_type = self
-                .shape
-                .field_value_type(*slot)
-                .map(|ty| types.substitute(ty, &substitution));
-            builder = builder.field(path.base, path.steps.clone(), *slot, field_type);
+        for ty in builder.shape.field_value_types.values_mut() {
+            *ty = types.substitute(*ty, &substitution);
         }
-        for ((base, index), slot) in self.shape.element_slots() {
-            builder = builder.element_slot(*base, *index, *slot);
-        }
-        for (slot, fields) in self.shape.env_fields() {
-            builder = builder.env_field_slots(*slot, fields.iter().copied().take(env_capacity));
-        }
-        for (slot, storage) in self.shape.env_field_storage_map() {
-            builder = builder.env_field_storage(*slot, storage.iter().copied().take(env_capacity));
-        }
-        for (slot, allocations) in self.shape.env_field_allocations_map() {
-            builder = builder
-                .env_field_allocations(*slot, allocations.iter().copied().take(env_capacity));
-        }
-        for (place, (env, index)) in self.shape.capture_fields() {
-            if (*index as usize) < env_capacity {
-                if let Some(field) = self.shape.capture_field_slot(*place) {
-                    builder = builder.capture_field(*place, *env, *index, field);
-                }
-            }
-        }
-        if let Some(env) = self.shape.env_parameter() {
-            builder = builder.env_parameter(env);
-        }
-        if let Some(roles) = self.shape.generator_internal_roles() {
-            builder = builder.generator_internal(*roles);
-        }
-        if let Some(frame) = self.shape.generator_frame_schema() {
-            builder = builder.generator_frame(frame.clone());
-        }
-        for (point, roles) in self.shape.resume_loans() {
-            builder = builder.resume(*point, roles.clone());
-        }
-        for (point, roles) in self.shape.split_at_roles_map() {
-            builder = builder.split_at_roles(*point, *roles);
-        }
-        for slot in self.shape.split_at_result_slots() {
-            builder = builder.split_at_result(*slot);
-        }
-        for (point, roles) in self.shape.matrix_roles_map() {
-            builder = builder.matrix_roles(*point, roles.clone());
-        }
-        for (slot, role) in self.shape.group_roles() {
-            builder = builder.group_role(*slot, *role);
-        }
-        for (slot, variant) in self.shape.take_none_variants() {
-            builder = builder.take_none_variant(*slot, *variant);
-        }
-        for (slot, residual) in self.shape.take_residual_slots() {
-            builder = builder.take_residual_slot(*slot, *residual);
-        }
-        for (point, kind) in self.shape.intrinsic_kinds() {
-            builder = builder.intrinsic_kind(*point, *kind);
-        }
-        builder = builder.array_edit_lengths(self.shape.array_edit_lengths().clone());
-        builder
-            .shape
-            .boolean_slots
-            .clone_from(&self.shape.boolean_slots);
-        builder
-            .shape
-            .boolean_literals
-            .clone_from(&self.shape.boolean_literals);
-        for (local, value) in self.shape.branch_constants() {
-            builder = builder.branch_constant(*local, *value);
-        }
-        for (local, value) in self.shape.constant_locals() {
-            builder = builder.constant_local(*local, *value);
-        }
-        if let Some(result_exit) = self.shape.result_exit() {
-            builder = builder.result_exit(result_exit);
-        }
-        builder = builder.cleanup_sets(self.shape.cleanup_sets().clone());
-        for (storage, origin) in self.shape.storage_origins() {
-            builder = builder.storage_origin(*storage, *origin);
-        }
-        for (origin, site) in self.shape.storage_origin_sites() {
-            builder = builder.storage_origin_site(*origin, site.clone());
-        }
-        for (loan, origin) in self.shape.loan_origins() {
-            builder = builder.loan_origin(*loan, *origin);
-        }
-        for (origin, site) in self.shape.loan_origin_sites() {
-            builder = builder.loan_origin_site(*origin, *site);
-        }
-        for selection in self.shape.selections().values() {
-            builder = builder.selection(selection.clone());
-        }
-        builder = builder.capture_count(self.shape.capture_count());
-        builder =
-            builder.parameter_clears_children(self.shape.parameter_clears_children().to_vec());
-        builder = builder.env_capacity(env_capacity);
-        for (slot, footprint) in self.shape.slot_footprints() {
-            builder = builder.slot_footprint(*slot, footprint.iter().copied());
-        }
-        for (storage, allocation) in self.shape.storage_allocations() {
-            builder = builder.storage_allocation(*storage, *allocation);
-        }
-        for (point, roles) in self.shape.borrows() {
-            let mode = self.shape.borrow_mode(*point).unwrap_or(RefMode::Shared);
-            builder = builder.borrow(*point, roles.clone(), mode);
-        }
-        for slot in self.shape.temporary_slots() {
-            builder = builder.temporary(*slot);
-        }
-
-        let mut slots: BTreeSet<SlotId> = self.shape.slot_footprints().keys().copied().collect();
-        slots.extend(self.shape.direct_locals().values().copied());
-        slots.extend(self.shape.places().values().copied());
-
-        for slot in slots {
-            let ty = self.local_types.get(&slot).copied();
-            let substituted = ty.map(|ty| types.substitute(ty, &substitution));
-            let copyable = substituted
-                .map(|ty| crate::types::properties::is_copyable_shape(definitions, types, ty))
-                .or_else(|| self.shape.slot_copyable(slot))
-                .unwrap_or(false);
-            let mode = substituted.and_then(|ty| reference_mode(types, ty));
-            let convention = if mode.is_some() {
-                OwnershipConvention::Reference
-            } else {
-                self.shape
-                    .slot_convention(slot)
-                    .unwrap_or(OwnershipConvention::OrdinaryValue)
-            };
-            builder = builder
-                .copyable(slot, copyable)
-                .convention(slot, convention);
-            if self.writable_slots.contains(&slot) {
-                builder = builder.writable(slot);
-            }
-            if let Some(substituted) = substituted {
-                if matches!(
-                    types.get(substituted),
-                    Some(TypeKind::Internal(InternalType::CallableEnvironment))
-                ) {
-                    builder = builder.callable_environment_slot(slot);
-                }
-                match nominal_builtin(types, definitions, substituted) {
-                    Some(BuiltinType::Array) => builder = builder.owned_array_slot(slot),
-                    Some(BuiltinType::Claim) => builder = builder.claim_slot(slot),
-                    Some(BuiltinType::Matrix) => builder = builder.matrix_slot(slot),
-                    Some(BuiltinType::RowView) => builder = builder.row_view_slot(slot),
-                    _ => {}
-                }
-            }
-        }
-
-        for (index, slot) in self.parameter_slots.iter().copied().enumerate() {
-            let ty = self.local_types.get(&slot).copied();
-            let substituted = ty.map(|ty| types.substitute(ty, &substitution));
-            let mode = substituted
-                .and_then(|ty| reference_mode(types, ty))
-                .or_else(|| self.parameter_modes.get(index).copied().flatten());
-            let convention = if mode.is_some() {
-                OwnershipConvention::Reference
-            } else {
-                self.shape
-                    .slot_convention(slot)
-                    .unwrap_or(OwnershipConvention::OrdinaryValue)
-            };
-            builder = builder.parameter(slot, convention, mode);
-            if matches!(mode, Some(RefMode::Exclusive)) {
-                let port = BoundaryPortId::from_u32(u32::try_from(index).unwrap_or(u32::MAX));
-                let kind = self
-                    .shape
-                    .exit_obligations()
-                    .iter()
-                    .find(|obligation| obligation.port == port)
-                    .map(|obligation| obligation.kind)
-                    .unwrap_or(ExitObligationKind::Ordinary);
-                builder = builder.exit_obligation(ExitObligation::new(port, slot).with_kind(kind));
-            }
-        }
-        builder = builder.exit_obligations(self.shape.exit_obligations().iter().copied());
-
-        // Generic slots have no concrete inline fields before substitution.
-        // Keep the root IDs and allocate the missing layout once per instance.
-        let mut layout_types = self
+        let mut layout_types: BTreeMap<_, _> = self
             .local_types
             .iter()
             .map(|(&slot, &ty)| (slot, types.substitute(ty, &substitution)))
-            .collect::<BTreeMap<_, _>>();
-        if !type_args.is_empty() {
-            let mut roles = fields.begin_body();
-            let mut index = FieldLayoutIndex::default();
-            let mut next_group = self
+            .collect();
+
+        for (index, slot) in self.parameter_slots.iter().copied().enumerate() {
+            let mode = layout_types
+                .get(&slot)
+                .and_then(|ty| reference_mode(types, *ty))
+                .or_else(|| self.parameter_modes.get(index).copied().flatten());
+            let convention = builder
                 .shape
-                .group_roles()
-                .values()
-                .map(|role| role.raw() + 1)
-                .max()
-                .unwrap_or(0);
-            for (&slot, &ty) in &self.local_types {
-                let concrete = types.substitute(ty, &substitution);
-                if concrete == ty {
-                    continue;
-                }
-                if env_bearing_value_type(types, definitions, concrete)
-                    && !self.shape.env_fields().contains_key(&slot)
+                .slot_convention(slot)
+                .unwrap_or(OwnershipConvention::OrdinaryValue);
+            builder = builder.parameter(slot, convention, mode);
+            if matches!(mode, Some(RefMode::Exclusive)) {
+                let port = BoundaryPortId::from_u32(u32::try_from(index).unwrap_or(u32::MAX));
+                if !self
+                    .shape
+                    .exit_obligations()
+                    .iter()
+                    .any(|obligation| obligation.port == port)
                 {
-                    let layout =
-                        EnvironmentLayout::for_value(types, definitions, concrete, None, 0)?;
-                    env_capacity = env_capacity.max(layout.fields.len());
-                    layout.allocate(slot, &mut roles, &mut builder, &mut layout_types)?;
+                    builder = builder.exit_obligation(ExitObligation::new(port, slot));
                 }
-                if !self.shape.field_children(slot).is_empty() {
-                    continue;
-                }
-                let path = self.shape.field_path(slot);
-                let base = path.map_or(slot, |p| p.base);
-                let prefix = path.map_or(&[][..], |p| p.steps.as_slice());
-                builder = allocate_field_schema(
-                    types,
-                    definitions,
-                    &mut roles,
-                    builder,
-                    &mut layout_types,
-                    &mut index,
-                    base,
-                    slot,
-                    concrete,
-                    prefix,
-                    prefix.len(),
-                    &mut Vec::new(),
-                    &mut 0,
-                    &mut env_capacity,
-                    &mut next_group,
-                )?;
             }
-            roles.finish();
-            builder = builder.env_capacity(env_capacity);
         }
-        let mut shape = builder.build();
-        super::thread::prepare(&mut shape, layout_types.into_iter(), definitions, types);
-        shape
-            .array_payload_borrows
-            .clone_from(&self.shape.array_payload_borrows);
-        shape
-            .selected_row_loans
-            .clone_from(&self.shape.selected_row_loans);
-        Ok(shape)
+
+        // Generic slots have no concrete inline fields before substitution.
+        // Keep the root IDs and allocate the missing layout once per instance.
+        let mut roles = fields.begin_body();
+        let arrays = ArrayLayout::default();
+        let mut next_group = self
+            .shape
+            .group_roles()
+            .values()
+            .map(|role| role.raw() + 1)
+            .max()
+            .unwrap_or(0);
+        for (&slot, &ty) in &self.local_types {
+            let concrete = layout_types[&slot];
+            if concrete == ty {
+                continue;
+            }
+            if env_bearing_value_type(types, definitions, concrete)
+                && !self.shape.env_fields().contains_key(&slot)
+            {
+                let layout = EnvironmentLayout::for_value(types, definitions, concrete, None, 0)?;
+                layout.allocate(slot, &mut roles, &mut builder, &mut layout_types)?;
+            }
+            if !self.shape.field_children(slot).is_empty() {
+                continue;
+            }
+            let path = self.shape.field_path(slot);
+            let base = path.map_or(slot, |p| p.base);
+            let prefix = path.map_or(&[][..], |p| p.steps.as_slice());
+            builder = allocate_field_schema(
+                types,
+                definitions,
+                &mut roles,
+                builder,
+                &mut layout_types,
+                &arrays,
+                base,
+                slot,
+                concrete,
+                prefix,
+                prefix.len(),
+                &mut Vec::new(),
+                &mut 0,
+                &mut next_group,
+            )?;
+        }
+        roles.finish();
+        Ok(finish_shape(builder, &layout_types, definitions, types))
     }
+}
+
+/// Apply the same type properties to locals, structural fields and captures
+/// at preparation time and after generic substitution.
+fn finish_shape(
+    mut builder: ContextShapeBuilder,
+    slot_types: &BTreeMap<SlotId, TypeId>,
+    definitions: &Definitions,
+    types: &TypeInterner,
+) -> ContextShape {
+    for (&slot, &ty) in slot_types {
+        let copyable = crate::types::properties::is_copyable_shape(definitions, types, ty);
+        let convention =
+            if reference_mode(types, ty).is_some() || builder.shape.env_parameter() == Some(slot) {
+                OwnershipConvention::Reference
+            } else {
+                OwnershipConvention::OrdinaryValue
+            };
+        builder = builder
+            .copyable(slot, copyable)
+            .convention(slot, convention);
+        builder = match nominal_builtin(types, definitions, ty) {
+            Some(BuiltinType::Array) => builder.owned_array_slot(slot),
+            Some(BuiltinType::Claim) => builder.claim_slot(slot),
+            Some(BuiltinType::Matrix) => builder.matrix_slot(slot),
+            Some(BuiltinType::RowView) => builder.row_view_slot(slot),
+            Some(BuiltinType::Box) => builder.box_slot(slot),
+            _ => builder,
+        };
+    }
+    let mut shape = builder.build();
+    super::thread::prepare(
+        &mut shape,
+        slot_types.iter().map(|(&slot, &ty)| (slot, ty)),
+        definitions,
+        types,
+    );
+    shape
 }
 
 fn closure_generic_params(body: &TypedBody, types: &TypeInterner) -> Vec<GenericParamId> {
@@ -911,7 +642,7 @@ fn structural_prefix_steps(
 fn element_place_details(
     place: &crate::mir::Place,
     root_slot: SlotId,
-    field_slot_index: &BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
+    shape: &ContextShape,
     constant_indices: &BTreeMap<LocalId, u64>,
 ) -> (SlotId, Option<u64>) {
     let Some((position, index_local)) = place
@@ -930,7 +661,7 @@ fn element_place_details(
     let prefix = Place::new(place.base, place.projections[..position].to_vec());
     let container = structural_field_steps(&prefix, constant_indices)
         .filter(|steps| !steps.is_empty())
-        .and_then(|steps| field_slot_index.get(&(root_slot, steps)).copied())
+        .and_then(|steps| shape.field_slot(root_slot, &steps))
         .unwrap_or(root_slot);
     (container, index)
 }
@@ -1902,15 +1633,13 @@ impl EnvironmentLayout {
         roles: &mut BodyRoleAllocator<'_>,
         builder: &mut ContextShapeBuilder,
         slot_types: &mut BTreeMap<SlotId, TypeId>,
-    ) -> Result<EnvironmentFields, PrepareError> {
-        let mut fields = EnvironmentFields::default();
+    ) -> Result<(), PrepareError> {
+        let mut slots = Vec::with_capacity(self.fields.len());
         for child in &self.fields {
             let slot = roles.alloc_slot()?;
             let storage = roles.alloc_storage_role()?;
             let allocation = roles.alloc_allocation_role()?;
-            fields.slots.push(slot);
-            fields.storage.push(storage);
-            fields.allocations.push(allocation);
+            slots.push(slot);
             *builder = std::mem::take(builder)
                 .slot_footprint(slot, [storage])
                 .storage_allocation(storage, allocation)
@@ -1923,19 +1652,9 @@ impl EnvironmentLayout {
                 child.allocate(slot, roles, builder, slot_types)?;
             }
         }
-        *builder = std::mem::take(builder)
-            .env_field_slots(base, fields.slots.iter().copied())
-            .env_field_storage(base, fields.storage.iter().copied())
-            .env_field_allocations(base, fields.allocations.iter().copied());
-        Ok(fields)
+        *builder = std::mem::take(builder).env_field_slots(base, slots);
+        Ok(())
     }
-}
-
-#[derive(Default)]
-struct EnvironmentFields {
-    slots: Vec<SlotId>,
-    storage: Vec<StorageRoleId>,
-    allocations: Vec<AllocationRoleId>,
 }
 
 #[derive(Default)]
@@ -2170,10 +1889,7 @@ fn prepare_array_edit_lengths(
 }
 
 #[derive(Default)]
-struct FieldLayoutIndex {
-    paths: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
-    storage: BTreeMap<SlotId, StorageRoleId>,
-    allocations: BTreeMap<SlotId, AllocationRoleId>,
+struct ArrayLayout {
     array_lengths: BTreeMap<SlotId, u64>,
     array_path_lengths: BTreeMap<(SlotId, Vec<FieldStep>), u64>,
     indexed_references: BTreeMap<(SlotId, Vec<FieldStep>), BTreeSet<u64>>,
@@ -2193,7 +1909,7 @@ fn allocate_field_schema(
     roles: &mut BodyRoleAllocator<'_>,
     mut builder: ContextShapeBuilder,
     local_types: &mut BTreeMap<SlotId, TypeId>,
-    index: &mut FieldLayoutIndex,
+    index: &ArrayLayout,
     base: SlotId,
     parent: SlotId,
     parent_type: TypeId,
@@ -2201,7 +1917,6 @@ fn allocate_field_schema(
     depth: usize,
     seen_types: &mut Vec<TypeId>,
     array_elements: &mut u64,
-    env_capacity: &mut usize,
     next_group_role: &mut u32,
 ) -> Result<ContextShapeBuilder, PrepareError> {
     if depth >= MAX_FIELD_DEPTH {
@@ -2354,27 +2069,11 @@ fn allocate_field_schema(
         let slot = roles.alloc_slot()?;
         let storage = roles.alloc_storage_role()?;
         let allocation = roles.alloc_allocation_role()?;
-        let copyable = crate::types::properties::is_copyable_shape(definitions, types, field_type);
-        let convention = match types.get(field_type) {
-            Some(TypeKind::Reference { .. }) => OwnershipConvention::Reference,
-            _ => OwnershipConvention::OrdinaryValue,
-        };
         local_types.insert(slot, field_type);
-        index.storage.insert(slot, storage);
-        index.allocations.insert(slot, allocation);
-        index.paths.insert((base, path.clone()), slot);
         builder = builder
             .field(base, path.clone(), slot, Some(field_type))
             .slot_footprint(slot, [storage])
-            .storage_allocation(storage, allocation)
-            .copyable(slot, copyable)
-            .convention(slot, convention);
-        builder = match nominal_builtin(types, definitions, field_type) {
-            Some(BuiltinType::Array) => builder.owned_array_slot(slot),
-            Some(BuiltinType::Claim) => builder.claim_slot(slot),
-            Some(BuiltinType::Box) => builder.box_slot(slot),
-            _ => builder,
-        };
+            .storage_allocation(storage, allocation);
         if generator_frame_body(types, definitions, field_type).is_some() {
             builder = builder.generator_frame_slot(slot);
         }
@@ -2400,7 +2099,6 @@ fn allocate_field_schema(
                 None,
                 DEFAULT_ENV_CAPACITY,
             )?;
-            *env_capacity = (*env_capacity).max(layout.fields.len());
             layout.allocate(slot, roles, &mut builder, local_types)?;
         }
         builder = allocate_field_schema(
@@ -2417,7 +2115,6 @@ fn allocate_field_schema(
             depth + 1,
             seen_types,
             array_elements,
-            env_capacity,
             next_group_role,
         )?;
     }
@@ -2435,17 +2132,6 @@ fn aggregate_field_index(place: &crate::mir::Place) -> Option<usize> {
     }
 }
 
-fn capture_place_index(place: &crate::mir::Place, env_local: Option<LocalId>) -> Option<u32> {
-    let env = env_local?;
-    if place.base != env || place.projections.len() != 2 {
-        return None;
-    }
-    match (&place.projections[0], &place.projections[1]) {
-        (Projection::Dereference, Projection::TupleField(index)) => Some(*index),
-        _ => None,
-    }
-}
-
 fn capture_field_prefix_index(
     place: &crate::mir::Place,
     env_local: Option<LocalId>,
@@ -2458,16 +2144,6 @@ fn capture_field_prefix_index(
         (Projection::Dereference, Projection::TupleField(index)) => Some(*index),
         _ => None,
     }
-}
-
-fn closure_capture_count(body: &TypedBody, env_local: Option<LocalId>) -> usize {
-    let mut count = closure_construct_capacity(body)
-        .values()
-        .copied()
-        .max()
-        .unwrap_or(0);
-    count = count.max(capture_place_capacity(body, env_local));
-    count
 }
 
 fn closure_construct_capacity(body: &TypedBody) -> BTreeMap<LocalId, usize> {
@@ -2499,7 +2175,7 @@ fn closure_construct_capacity(body: &TypedBody) -> BTreeMap<LocalId, usize> {
 fn capture_place_capacity(body: &TypedBody, env_local: Option<LocalId>) -> usize {
     let mut count = 0_usize;
     for (_, place) in body.iter_places() {
-        if let Some(index) = capture_place_index(place, env_local) {
+        if let Some(index) = capture_field_prefix_index(place, env_local) {
             count = count.max(index as usize + 1);
         }
     }
@@ -3078,20 +2754,6 @@ fn generator_frame_signature(
     }
 }
 
-/// Deterministically canonicalize a type-argument vector.
-///
-/// Generic substitution order is part of the type identity, so this helper
-/// preserves order; it only provides one shared spelling for caching and
-/// comparison.
-pub fn canonicalize_type_args(type_args: &[TypeId]) -> Vec<TypeId> {
-    type_args.to_vec()
-}
-
-/// Compare two type-argument vectors in canonical form.
-pub fn type_args_equal(left: &[TypeId], right: &[TypeId]) -> bool {
-    canonicalize_type_args(left) == canonicalize_type_args(right)
-}
-
 #[derive(Default)]
 struct PreparedOriginMetadata {
     storage_origins: BTreeMap<StorageRoleId, StorageOriginId>,
@@ -3138,12 +2800,14 @@ fn build_origin_metadata(
             storage_sites.entry(*storage).or_insert(site);
         }
     }
-    for (slot, storage) in shape.env_field_storage_map() {
-        for (index, storage) in storage.iter().enumerate() {
+    for (&base, fields) in shape.env_fields() {
+        for (index, &field) in fields.iter().enumerate() {
             let index = u32::try_from(index).unwrap_or(u32::MAX);
-            storage_sites
-                .entry(*storage)
-                .or_insert(StorageOriginSite::EnvironmentField { base: *slot, index });
+            for &storage in shape.footprint(field) {
+                storage_sites
+                    .entry(storage)
+                    .or_insert(StorageOriginSite::EnvironmentField { base, index });
+            }
         }
     }
     if let Some(internal) = shape.generator_internal_roles() {
@@ -3365,32 +3029,21 @@ pub fn prepare_body_shape_with_constants(
     let mut builder = ContextShape::builder();
     let mut next_group_role = 0_u32;
     let mut local_slots: BTreeMap<LocalId, SlotId> = BTreeMap::new();
-    let mut local_storage: BTreeMap<LocalId, StorageRoleId> = BTreeMap::new();
-    let mut local_allocations: BTreeMap<LocalId, AllocationRoleId> = BTreeMap::new();
     let mut local_types: BTreeMap<SlotId, TypeId> = BTreeMap::new();
     let mut parameter_slots = Vec::new();
     let mut parameter_modes = Vec::new();
-    let mut writable_slots = BTreeSet::new();
     let mut return_slot = None;
     let mut parameter_index = 0_u32;
 
     let env_local = body.iter_locals().find_map(|(local, declaration)| {
         matches!(declaration.role, LocalRole::Environment).then_some(local)
     });
-    let body_capture_count = closure_capture_count(body, env_local);
     let construct_capacity = closure_construct_capacity(body);
-    let mut env_capacity = body_capture_count;
-    let mut env_field_slots: BTreeMap<SlotId, Vec<SlotId>> = BTreeMap::new();
-    let mut env_field_storage: BTreeMap<SlotId, Vec<StorageRoleId>> = BTreeMap::new();
-    let mut env_field_allocations: BTreeMap<SlotId, Vec<AllocationRoleId>> = BTreeMap::new();
-
     for (local, declaration) in body.iter_locals() {
         let slot = roles.alloc_slot()?;
         let storage = roles.alloc_storage_role()?;
         let allocation = roles.alloc_allocation_role()?;
         local_slots.insert(local, slot);
-        local_storage.insert(local, storage);
-        local_allocations.insert(local, allocation);
         local_types.insert(slot, declaration.ty);
         if declaration.role == LocalRole::Binding
             && matches!(types.get(declaration.ty),
@@ -3406,18 +3059,13 @@ pub fn prepare_body_shape_with_constants(
             builder.shape.callable_locals.insert(slot, local);
         }
 
-        let mode = match types.get(declaration.ty) {
-            Some(TypeKind::Reference { mode, .. }) => Some(*mode),
-            _ => None,
-        };
+        let mode = reference_mode(types, declaration.ty);
         let is_env_parameter = body.kind == BodyKind::Closure && Some(local) == env_local;
         let convention = if mode.is_some() || is_env_parameter {
             OwnershipConvention::Reference
         } else {
             OwnershipConvention::OrdinaryValue
         };
-        let copyable =
-            crate::types::properties::is_copyable_shape(definitions, types, declaration.ty);
         let writable = declaration.binding_mutability.is_mutable()
             || declaration.binding_mutability == crate::mir::BindingMutability::Reborrowable
             || matches!(declaration.role, LocalRole::Temporary);
@@ -3425,36 +3073,20 @@ pub fn prepare_body_shape_with_constants(
         builder = builder
             .direct_local(local, slot)
             .slot_footprint(slot, [storage])
-            .storage_allocation(storage, allocation)
-            .copyable(slot, copyable)
-            .convention(slot, convention);
-        if matches!(
-            nominal_builtin(types, definitions, declaration.ty),
-            Some(BuiltinType::Box)
-        ) {
-            builder = builder.box_slot(slot);
-        }
+            .storage_allocation(storage, allocation);
         if generator_frame_body(types, definitions, declaration.ty).is_some() {
             builder = builder.generator_frame_slot(slot);
         }
         if let Some(labels) = variant_labels_for_type(types, definitions, declaration.ty) {
             builder = builder.variant_observation(local, slot, labels);
         }
-        match nominal_builtin(types, definitions, declaration.ty) {
-            Some(BuiltinType::Array) => builder = builder.owned_array_slot(slot),
-            Some(BuiltinType::Claim) => builder = builder.claim_slot(slot),
-            Some(BuiltinType::Matrix) => {
-                let role = alloc_group_role(&mut next_group_role)?;
-                builder = builder.matrix_slot(slot).group_role(slot, role);
-            }
-            Some(BuiltinType::RowView) => {
-                let role = alloc_group_role(&mut next_group_role)?;
-                builder = builder.row_view_slot(slot).group_role(slot, role);
-            }
-            _ => {}
+        if matches!(
+            nominal_builtin(types, definitions, declaration.ty),
+            Some(BuiltinType::Matrix | BuiltinType::RowView)
+        ) {
+            builder = builder.group_role(slot, alloc_group_role(&mut next_group_role)?);
         }
         if writable {
-            writable_slots.insert(slot);
             builder = builder.writable(slot);
         }
         if matches!(declaration.role, LocalRole::Temporary) {
@@ -3486,11 +3118,7 @@ pub fn prepare_body_shape_with_constants(
                 environment,
                 fallback,
             )?;
-            env_capacity = env_capacity.max(layout.fields.len());
-            let fields = layout.allocate(slot, &mut roles, &mut builder, &mut local_types)?;
-            env_field_slots.insert(slot, fields.slots);
-            env_field_storage.insert(slot, fields.storage);
-            env_field_allocations.insert(slot, fields.allocations);
+            layout.allocate(slot, &mut roles, &mut builder, &mut local_types)?;
         }
 
         if matches!(declaration.role, LocalRole::Parameter) {
@@ -3518,18 +3146,6 @@ pub fn prepare_body_shape_with_constants(
     // nominal struct, tuple, or enum. The recursion is deterministic (local
     // order, then declaration order) and stops at indirection or a generic
     // parameter.
-    let slot_storage_for_fields = local_slots
-        .iter()
-        .filter_map(|(local, slot)| local_storage.get(local).map(|storage| (*slot, *storage)))
-        .collect();
-    let slot_allocations_for_fields = local_slots
-        .iter()
-        .filter_map(|(local, slot)| {
-            local_allocations
-                .get(local)
-                .map(|allocation| (*slot, *allocation))
-        })
-        .collect();
     let mut seen_field_types: Vec<TypeId> = Vec::new();
     let mut array_lengths = analyze_array_lengths(
         body,
@@ -3610,10 +3226,7 @@ pub fn prepare_body_shape_with_constants(
             }
         }
     }
-    let mut index = FieldLayoutIndex {
-        storage: slot_storage_for_fields,
-        allocations: slot_allocations_for_fields,
-        paths: BTreeMap::new(),
+    let arrays = ArrayLayout {
         array_lengths,
         array_path_lengths,
         indexed_references,
@@ -3625,7 +3238,7 @@ pub fn prepare_body_shape_with_constants(
             &mut roles,
             builder,
             &mut local_types,
-            &mut index,
+            &arrays,
             slot,
             slot,
             ty,
@@ -3633,17 +3246,10 @@ pub fn prepare_body_shape_with_constants(
             0,
             &mut seen_field_types,
             &mut 0,
-            &mut env_capacity,
             &mut next_group_role,
         )?;
     }
 
-    let FieldLayoutIndex {
-        paths: field_slot_index,
-        storage: slot_storage_for_fields,
-        allocations: slot_allocations_for_fields,
-        ..
-    } = index;
     let return_slot = return_slot.ok_or(PrepareError::MissingReturnLocal { body: body.id })?;
     if let Some(result_exit) = local_types
         .get(&return_slot)
@@ -3676,7 +3282,6 @@ pub fn prepare_body_shape_with_constants(
             Some(TypeKind::Bool | TypeKind::Void | TypeKind::Integer(_) | TypeKind::Float(_))
         )
     };
-    let mut capture_place_fields: BTreeMap<PlaceId, (SlotId, u32)> = BTreeMap::new();
     for (place, path) in body.iter_places() {
         let Some(slot) = local_slots.get(&path.base).copied() else {
             return Err(PrepareError::UnknownLocal {
@@ -3684,32 +3289,17 @@ pub fn prepare_body_shape_with_constants(
                 local: path.base,
             });
         };
-        let capture_index = capture_place_index(path, env_local);
-        if let Some(index) = capture_index {
-            if let Some(field_slot) = env_field_slots
-                .get(&slot)
-                .and_then(|fields| fields.get(index as usize))
-                .copied()
-            {
-                capture_place_fields.insert(place, (slot, index));
-                builder = builder.capture_field(place, slot, index, field_slot);
-                continue;
-            }
-        }
-        // A projection rooted at a capture field names storage reached through
-        // that field's reference. Map the whole place to the field slot so a
-        // dereference uses the captured reference loan rather than the
-        // environment handle.
+        // Keep the root capture for the borrow footprint even when the
+        // resolved place points deeper into the captured value.
         if let Some(index) = capture_field_prefix_index(path, env_local) {
-            if let Some(field_slot) = env_field_slots
-                .get(&slot)
-                .and_then(|fields| fields.get(index as usize))
-                .copied()
-            {
-                capture_place_fields.insert(place, (slot, index));
+            if let Some(field_slot) = builder.shape.env_field_slot(slot, index) {
+                if path.projections.len() == 2 {
+                    builder = builder.capture_field(place, slot, index, field_slot);
+                    continue;
+                }
                 let payload = Place::new(path.base, path.projections[2..].to_vec());
                 let projected = structural_prefix_steps(&payload, &constant_indices)
-                    .and_then(|steps| field_slot_index.get(&(field_slot, steps)).copied())
+                    .and_then(|steps| builder.shape.field_slot(field_slot, &steps))
                     .unwrap_or(field_slot);
                 builder = builder.capture_field(place, slot, index, projected);
                 if let Some(value_type) = resolve_place_value_type(types, definitions, body, path) {
@@ -3729,7 +3319,7 @@ pub fn prepare_body_shape_with_constants(
             let mut steps = structural_prefix_steps(path, &constant_indices).unwrap_or_default();
             loop {
                 if !steps.is_empty() {
-                    if let Some(found) = field_slot_index.get(&(slot, steps.clone())).copied() {
+                    if let Some(found) = builder.shape.field_slot(slot, &steps) {
                         break Some(found);
                     }
                 }
@@ -3747,7 +3337,7 @@ pub fn prepare_body_shape_with_constants(
             .or_else(|| {
                 structural_field_steps(path, &constant_indices)
                     .filter(|steps| !steps.is_empty())
-                    .and_then(|steps| field_slot_index.get(&(slot, steps)).copied())
+                    .and_then(|steps| builder.shape.field_slot(slot, &steps))
             })
             .unwrap_or(slot)
         };
@@ -3776,7 +3366,7 @@ pub fn prepare_body_shape_with_constants(
                 .place_copyable(place, copyable);
             if is_sequence_index_place(types, definitions, body, path) {
                 let (element_base, index) =
-                    element_place_details(path, slot, &field_slot_index, &constant_indices);
+                    element_place_details(path, slot, &builder.shape, &constant_indices);
                 builder = match index {
                     Some(index) => {
                         builder.element_place_index(place, element_base, value_type, index)
@@ -3824,72 +3414,37 @@ pub fn prepare_body_shape_with_constants(
                     place: *source,
                 });
             };
-            let capture_field = capture_place_fields.get(source).copied();
-            let (storage, allocation) =
-                match capture_field {
-                    Some((env, field_index)) => {
-                        let storage = env_field_storage
-                            .get(&env)
-                            .and_then(|roles| roles.get(field_index as usize))
-                            .copied();
-                        let allocation = env_field_allocations
-                            .get(&env)
-                            .and_then(|roles| roles.get(field_index as usize))
-                            .copied();
-                        match (storage, allocation) {
-                            (Some(storage), Some(allocation)) => (storage, allocation),
-                            _ => {
-                                return Err(PrepareError::UnknownLocal {
-                                    body: body.id,
-                                    local: path.base,
-                                })
-                            }
-                        }
+            let shape = &builder.shape;
+            let missing = || PrepareError::UnknownLocal {
+                body: body.id,
+                local: path.base,
+            };
+            let (target, lender) = if let Some((env, index)) = shape.capture_field(*source) {
+                let field = shape.env_field_slot(env, index).ok_or_else(missing)?;
+                (field, field)
+            } else {
+                let base = shape.direct_local_slot(path.base).ok_or_else(missing)?;
+                let steps = structural_field_steps(path, &constant_indices);
+                let target = steps
+                    .as_deref()
+                    .and_then(|steps| shape.field_slot(base, steps))
+                    .unwrap_or(base);
+                // A prepared element has its own address, but borrows the
+                // containing sequence's allocation across calls.
+                let lender = match steps.as_deref() {
+                    Some([prefix @ .., FieldStep::Element(_)]) => {
+                        shape.field_slot(base, prefix).unwrap_or(base)
                     }
-                    None => {
-                        let base_slot = local_slots.get(&path.base).copied().ok_or(
-                            PrepareError::UnknownLocal {
-                                body: body.id,
-                                local: path.base,
-                            },
-                        )?;
-                        let steps = structural_field_steps(path, &constant_indices);
-                        let exact_field = steps
-                            .as_ref()
-                            .filter(|steps| !steps.is_empty())
-                            .and_then(|steps| {
-                                field_slot_index.get(&(base_slot, steps.clone())).copied()
-                            });
-                        // A prepared element has its own target slot. Its lender
-                        // allocation is the containing sequence across calls.
-                        let storage_slot = match steps.as_deref() {
-                            Some([FieldStep::Element(_)]) => Some(base_slot),
-                            Some([prefix @ .., FieldStep::Element(_)]) => {
-                                field_slot_index.get(&(base_slot, prefix.to_vec())).copied()
-                            }
-                            _ => exact_field,
-                        };
-                        let Some(storage) = exact_field
-                            .and_then(|field| slot_storage_for_fields.get(&field).copied())
-                            .or_else(|| local_storage.get(&path.base).copied())
-                        else {
-                            return Err(PrepareError::UnknownLocal {
-                                body: body.id,
-                                local: path.base,
-                            });
-                        };
-                        let Some(allocation) = storage_slot
-                            .and_then(|field| slot_allocations_for_fields.get(&field).copied())
-                            .or_else(|| local_allocations.get(&path.base).copied())
-                        else {
-                            return Err(PrepareError::UnknownLocal {
-                                body: body.id,
-                                local: path.base,
-                            });
-                        };
-                        (storage, allocation)
-                    }
+                    _ => target,
                 };
+                (target, lender)
+            };
+            let storage = *shape.footprint(target).first().ok_or_else(missing)?;
+            let allocation = shape
+                .footprint(lender)
+                .first()
+                .and_then(|role| shape.storage_allocation(*role))
+                .ok_or_else(missing)?;
             let loan = roles.alloc_loan_role()?;
             let origin = roles.alloc_loan_origin()?;
             let mut borrow_roles = BorrowRoles::new(loan, allocation, vec![storage]);
@@ -4018,9 +3573,9 @@ pub fn prepare_body_shape_with_constants(
                         (1, tail, groups.split_suffix),
                     ] {
                         if let Some(field) =
-                            field_slot_index.get(&(slot, vec![FieldStep::Tuple(index)]))
+                            builder.shape.field_slot(slot, &[FieldStep::Tuple(index)])
                         {
-                            builder = builder.group_role(*field, role);
+                            builder = builder.group_role(field, role);
                         }
                         if let Some(binding) = binding {
                             builder = builder.group_role(binding, role);
@@ -4118,17 +3673,9 @@ pub fn prepare_body_shape_with_constants(
     }
     builder.shape.drop_access = prepare_drop_access(body, types, definitions);
     builder = builder
-        .capture_count(body_capture_count)
-        .env_capacity(env_capacity)
         .parameter_clears_children(parameter_clears_children)
         .cleanup_sets(cleanups);
-    let mut shape = builder.build();
-    super::thread::prepare(
-        &mut shape,
-        local_types.iter().map(|(&slot, &ty)| (slot, ty)),
-        definitions,
-        types,
-    );
+    let mut shape = finish_shape(builder, &local_types, definitions, types);
     shape.selected_row_loans = selected_row_loans;
     shape.array_payload_borrows = shape
         .borrows()
@@ -4163,7 +3710,6 @@ pub fn prepare_body_shape_with_constants(
         )
         .collect();
     shape.yield_sequence = yield_sequence;
-    let return_storage = shape.footprint(return_slot).to_vec();
     let metadata = build_origin_metadata(body.id, &shape, &borrow_origins, &mut roles)?;
     shape.install_origin_metadata(
         metadata.storage_origins,
@@ -4181,13 +3727,8 @@ pub fn prepare_body_shape_with_constants(
         parameter_slots,
         parameter_modes,
         return_slot,
-        return_storage,
-        writable_slots,
         generic_params,
-        signature: body.signature,
         local_types,
-        local_slots,
-        borrow_origins,
     })
 }
 
@@ -4266,16 +3807,6 @@ impl PreparedBodyShapeTable {
             .and_then(PreparedBodyShape::generator_internal_roles)
     }
 
-    /// The finite program-wide capture count used to trim every reserved
-    /// environment field list.
-    pub fn capture_capacity(&self) -> usize {
-        self.entries
-            .values()
-            .map(|prepared| prepared.shape.capture_count())
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Instantiate and cache a context shape for one body/type-argument pair.
     pub fn instantiate(
         &mut self,
@@ -4284,25 +3815,23 @@ impl PreparedBodyShapeTable {
         types: &mut TypeInterner,
         definitions: &Definitions,
     ) -> Result<&ContextShape, PrepareError> {
-        let prepared = self
-            .entries
-            .get(&body)
-            .cloned()
-            .ok_or(PrepareError::MissingBody { body })?;
-        let key = (body, canonicalize_type_args(type_args));
-        if !self.instantiated.contains_key(&key) {
-            let capacity = self.capture_capacity();
-            let shape = prepared.instantiate_with_fields(
-                type_args,
-                types,
-                definitions,
-                capacity,
-                &mut self.field_allocator,
-            )?;
-            self.instantiated.insert(key.clone(), shape);
-        }
-        self.instantiated
-            .get(&key)
-            .ok_or(PrepareError::MissingBody { body })
+        let key = (body, type_args.to_vec());
+        let entry = self.instantiated.entry(key);
+        Ok(match entry {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let prepared = self
+                    .entries
+                    .get(&body)
+                    .ok_or(PrepareError::MissingBody { body })?;
+                let shape = prepared.instantiate_with_fields(
+                    type_args,
+                    types,
+                    definitions,
+                    &mut self.field_allocator,
+                )?;
+                entry.insert(shape)
+            }
+        })
     }
 }

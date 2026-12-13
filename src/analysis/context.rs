@@ -423,7 +423,6 @@ mod tests {
             shared_storage: BTreeSet::new(),
             shared_loans: BTreeSet::new(),
             argument_slots: Vec::new(),
-            callee_parameter_slots: Vec::new(),
             callee_return_slot: SlotId::from_u32(9),
             caller_destination_slot: SlotId::from_u32(8),
             callee_local_roles: BTreeSet::new(),

@@ -11,7 +11,7 @@ use some_lang::analysis::{
 };
 use some_lang::ids::{
     AllocationRoleId, BlockId, BodyId, CallSiteId, GenericParamId, LoanRoleId, PlaceId,
-    ProgramPoint, SignatureId, SlotId, StorageRoleId, TypeId,
+    ProgramPoint, SlotId, StorageRoleId, TypeId,
 };
 use some_lang::mir::{BodyKind, CallArgument, CallTarget, Operand, TypedBody};
 use some_lang::types::definitions::Definitions;
@@ -82,7 +82,6 @@ fn callee_mapping(callee: &PreparedBodyShape, destination: SlotId) -> CallMappin
         shared_storage: BTreeSet::new(),
         shared_loans: BTreeSet::new(),
         argument_slots: Vec::new(),
-        callee_parameter_slots: callee.parameter_slots.clone(),
         callee_return_slot: callee.return_slot,
         caller_destination_slot: destination,
         callee_local_roles: slots,
@@ -222,7 +221,7 @@ fn borrow_sites_reserve_loan_roles_and_origins() {
         prepared.shape.borrow_mode(borrow_point),
         Some(RefMode::Shared)
     );
-    assert!(prepared.borrow_origins.contains_key(&borrow_point));
+    assert!(prepared.shape.loan_origin(roles.loan).is_some());
     assert_eq!(prepared.shape.loan_mode(roles.loan), Some(RefMode::Shared));
 }
 
@@ -261,6 +260,21 @@ fn instantiation_recomputes_copyability_and_validates_arity() {
         instantiated.slot_convention(value_slot),
         Some(some_lang::analysis::OwnershipConvention::OrdinaryValue)
     );
+
+    // A second substitution adds its own fields without allocating a new
+    // root or changing the template and the earlier scalar instance.
+    let pair = program.types.tuple(vec![i64_ty, i64_ty]);
+    let aggregate = prepared
+        .instantiate(&[pair], &mut program.types, &Definitions::new())
+        .expect("instantiate tuple");
+    assert_eq!(aggregate.direct_local_slot(value), Some(value_slot));
+    assert_eq!(
+        aggregate.footprint(value_slot),
+        prepared.shape.footprint(value_slot)
+    );
+    assert_eq!(aggregate.field_children(value_slot).len(), 2);
+    assert!(instantiated.field_children(value_slot).is_empty());
+    assert!(prepared.shape.field_children(value_slot).is_empty());
 
     let error = prepared
         .instantiate(&[], &mut program.types, &Definitions::new())
@@ -337,9 +351,15 @@ fn value_argument_copies_dependencies_and_omits_unrelated_caller_facts() {
     let y_slot = caller.shape.direct_local_slot(y).expect("y slot");
     let dest_slot = caller.shape.direct_local_slot(dest).expect("dest slot");
     let storage = StorageRoleId::from_u32(999);
+    // The outer link sorts before the inner link. It becomes reachable
+    // only on a later pass through the facts.
+    let middle = StorageRoleId::from_u32(998);
+    let outer = StorageRoleId::from_u32(997);
     let state = state_with(
         [
             MayFact::depends(x_slot, some_lang::analysis::DependencyTarget::Cell(storage)),
+            MayFact::may_alias(outer, middle),
+            MayFact::may_alias(middle, storage),
             MayFact::cardinality(y_slot, some_lang::analysis::CardinalityClass::One),
         ],
         [
@@ -347,6 +367,7 @@ fn value_argument_copies_dependencies_and_omits_unrelated_caller_facts() {
             MustFact::owns(x_slot),
             MustFact::can_read(x_slot),
             MustFact::valid_storage(storage),
+            MustFact::valid_storage(outer),
             MustFact::full(y_slot),
         ],
     );
@@ -365,6 +386,9 @@ fn value_argument_copies_dependencies_and_omits_unrelated_caller_facts() {
     let parameter = callee.parameter_slots[0];
     assert_eq!(mapping.parameter_pairs, vec![(x_slot, parameter)]);
     assert_eq!(mapping.caller_destination_slot, dest_slot);
+    assert!(mapping.shared_storage.contains(&outer));
+    assert!(must_has(&entry_state, MustFact::valid_storage(outer)));
+    assert!(may_has(&entry_state, MayFact::may_alias(outer, middle)));
     assert!(must_has(&entry_state, MustFact::full(parameter)));
     assert!(must_has(&entry_state, MustFact::owns(parameter)));
     assert!(may_has(
@@ -787,13 +811,8 @@ fn ended_incoming_exclusive_loan_restores_target_access() {
         parameter_slots: Vec::new(),
         parameter_modes: Vec::new(),
         return_slot: slot(10),
-        return_storage: Vec::new(),
-        writable_slots: BTreeSet::new(),
         generic_params: Vec::new(),
-        signature: SignatureId::from_u32(0),
         local_types: BTreeMap::from([(slot(10), TypeId::from_u32(0))]),
-        local_slots: BTreeMap::new(),
-        borrow_origins: BTreeMap::new(),
     };
     let target = slot(20);
     let loan = LoanRoleId::from_u32(3);
@@ -802,7 +821,6 @@ fn ended_incoming_exclusive_loan_restores_target_access() {
         shared_storage: BTreeSet::new(),
         shared_loans: BTreeSet::from([loan]),
         argument_slots: Vec::new(),
-        callee_parameter_slots: Vec::new(),
         callee_return_slot: callee.return_slot,
         caller_destination_slot: slot(30),
         callee_local_roles: BTreeSet::from([callee.return_slot]),
@@ -853,13 +871,8 @@ fn returned_incoming_loan_is_retained_and_shared_target_replaces_caller_fact() {
         parameter_slots: Vec::new(),
         parameter_modes: Vec::new(),
         return_slot: slot(10),
-        return_storage: Vec::new(),
-        writable_slots: BTreeSet::new(),
         generic_params: Vec::new(),
-        signature: SignatureId::from_u32(0),
         local_types: BTreeMap::from([(slot(10), TypeId::from_u32(0))]),
-        local_slots: BTreeMap::new(),
-        borrow_origins: BTreeMap::new(),
     };
     let target = slot(20);
     let loan = LoanRoleId::from_u32(3);
@@ -868,7 +881,6 @@ fn returned_incoming_loan_is_retained_and_shared_target_replaces_caller_fact() {
         shared_storage: BTreeSet::new(),
         shared_loans: BTreeSet::from([loan]),
         argument_slots: Vec::new(),
-        callee_parameter_slots: Vec::new(),
         callee_return_slot: callee.return_slot,
         caller_destination_slot: slot(30),
         callee_local_roles: BTreeSet::from([callee.return_slot]),
@@ -947,13 +959,8 @@ fn context_keys_and_waiters_are_deterministic() {
             parameter_slots: Vec::new(),
             parameter_modes: Vec::new(),
             return_slot: slot(10),
-            return_storage: Vec::new(),
-            writable_slots: BTreeSet::new(),
             generic_params: Vec::new(),
-            signature: SignatureId::from_u32(0),
             local_types: BTreeMap::from([(slot(10), TypeId::from_u32(0))]),
-            local_slots: BTreeMap::new(),
-            borrow_origins: BTreeMap::new(),
         },
         slot(20),
     );

@@ -59,22 +59,14 @@ pub enum UnsupportedFeature {
     Call,
     /// A cleanup-set operation.
     Cleanup,
-    /// A variant tag switch.
-    SwitchTag,
     /// A generator suspension.
     Suspend,
     /// Generator completion.
     CompleteGenerator,
-    /// A numeric operation without a resource contract.
-    Numeric,
-    /// Any other unmodeled operation.
-    Operation,
     /// Callable values and closure environments.
     Callable,
     /// The checker cannot resolve the implementations at an indirect call.
     UnknownCallable,
-    /// Any other unmodeled terminator.
-    Terminator,
 }
 
 impl fmt::Display for UnsupportedFeature {
@@ -85,14 +77,10 @@ impl fmt::Display for UnsupportedFeature {
             ),
             UnsupportedFeature::Call => f.write_str("call"),
             UnsupportedFeature::Cleanup => f.write_str("cleanup-set"),
-            UnsupportedFeature::SwitchTag => f.write_str("switch-tag"),
             UnsupportedFeature::Suspend => f.write_str("suspend"),
             UnsupportedFeature::CompleteGenerator => f.write_str("complete-generator"),
-            UnsupportedFeature::Numeric => f.write_str("numeric"),
-            UnsupportedFeature::Operation => f.write_str("operation"),
             UnsupportedFeature::Callable => f.write_str("callable"),
             UnsupportedFeature::UnknownCallable => f.write_str("unknown callable target"),
-            UnsupportedFeature::Terminator => f.write_str("terminator"),
         }
     }
 }
@@ -156,94 +144,50 @@ impl FailureReason {
 
 /// The checked result of one non-terminating operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckedStep {
-    /// The continuing state, when the operation produced one.
-    pub successor: Option<AbstractState>,
-    /// The absorbing unsafe result.
-    pub bad: bool,
-    /// The operation may abort without a successor.
-    pub may_abort: bool,
-    /// A specific reason for a `Bad` step, when the rule can name one.
-    pub reason: Option<FailureReason>,
+pub enum CheckedStep {
+    /// At least one path continues. Arithmetic can also abort.
+    Continue {
+        successor: AbstractState,
+        may_abort: bool,
+    },
+    /// The operation violates a capability requirement.
+    Bad(FailureReason),
+    /// No transfer rule is available for this operation.
+    Unsupported(UnsupportedOp),
 }
 
 impl CheckedStep {
-    /// A successful continuing step.
-    pub fn success(successor: AbstractState) -> Self {
-        Self {
-            successor: Some(successor),
-            bad: false,
-            may_abort: false,
-            reason: None,
-        }
-    }
-
-    /// The absorbing unsafe step.
-    pub fn bad() -> Self {
-        Self {
-            successor: None,
-            bad: true,
-            may_abort: false,
-            reason: None,
-        }
-    }
-
-    /// The absorbing unsafe step with a specific reason.
-    pub fn bad_with_reason(reason: FailureReason) -> Self {
-        Self {
-            successor: None,
-            bad: true,
-            may_abort: false,
-            reason: Some(reason),
-        }
-    }
-
-    /// A step whose structured feature is not modeled.
-    ///
-    /// This is not `Bad`: the caller must keep it structured and resume only
-    /// after the missing transfer is supplied.
-    pub fn unsupported() -> Self {
-        Self {
-            successor: None,
-            bad: false,
-            may_abort: false,
-            reason: None,
-        }
-    }
-
-    /// True when this step is unsafe top.
     pub const fn is_bad(&self) -> bool {
-        self.bad
+        matches!(self, Self::Bad(_))
     }
 
-    /// True when the operation may abort with no safe successor.
     pub const fn is_may_abort(&self) -> bool {
-        self.may_abort
+        matches!(
+            self,
+            Self::Continue {
+                may_abort: true,
+                ..
+            }
+        )
     }
 
-    /// Preserve earlier `Bad`/`MayAbort` observations while composing rules.
-    ///
-    /// `Bad` remains absorbing and dominates the successor and abort fields.
-    pub fn preserve(mut self, prior_bad: bool, prior_may_abort: bool) -> Self {
-        if prior_bad {
-            return Self::bad();
+    pub fn into_successor(self) -> Option<AbstractState> {
+        match self {
+            Self::Continue { successor, .. } => Some(successor),
+            Self::Bad(_) | Self::Unsupported(_) => None,
         }
-        self.may_abort |= prior_may_abort;
-        self
     }
 }
 
 impl fmt::Display for CheckedStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.bad {
-            f.write_str("Bad")
-        } else {
-            write!(f, "Step{{may_abort:{}}}", self.may_abort)?;
-            match &self.successor {
-                Some(state) => write!(f, ", successor:{state}")?,
-                None => f.write_str(", successor:none")?,
-            }
-            f.write_str("}")
+        match self {
+            Self::Continue {
+                successor,
+                may_abort,
+            } => write!(f, "Step{{may_abort:{may_abort}}}, successor:{successor}}}"),
+            Self::Bad(_) => f.write_str("Bad"),
+            Self::Unsupported(report) => report.fmt(f),
         }
     }
 }
@@ -384,19 +328,7 @@ pub fn transfer_operation(
     point: ProgramPoint,
     input: &AbstractState,
 ) -> CheckedStep {
-    transfer_operation_with_implementation(shape, body, point, input, None)
-}
-
-/// Transfer one operation while supplying the deterministic implementation
-/// identity allocated for a closure environment construction.
-pub fn transfer_operation_with_implementation(
-    shape: &ContextShape,
-    body: &TypedBody,
-    point: ProgramPoint,
-    input: &AbstractState,
-    implementation: Option<ImplementationId>,
-) -> CheckedStep {
-    transfer_operation_in_context(shape, body, point, input, implementation, None)
+    transfer_operation_in_context(shape, body, point, input, None, None)
 }
 
 pub(super) fn transfer_operation_in_context(
@@ -408,11 +340,18 @@ pub(super) fn transfer_operation_in_context(
     history: Option<&super::point_states::PointStates>,
 ) -> CheckedStep {
     let Some(operation) = body.operation_at(point) else {
-        return CheckedStep::bad();
+        return CheckedStep::Bad(FailureReason::new(
+            Code::InvalidTransfer,
+            "program point has no operation",
+        ));
     };
     if let OperationKind::Cleanup { set, .. } = &operation.kind {
         if shape.cleanup_set(*set).is_none() {
-            return CheckedStep::unsupported();
+            return CheckedStep::Unsupported(UnsupportedOp::new(
+                body.id,
+                point,
+                UnsupportedFeature::Cleanup,
+            ));
         }
     }
 
@@ -463,9 +402,12 @@ pub(super) fn transfer_operation_in_context(
                 ),
                 Applied::BadWithReason(reason) => reason,
             };
-        return CheckedStep::bad_with_reason(reason);
+        return CheckedStep::Bad(reason);
     }
-    CheckedStep::success(output).preserve(false, may_abort)
+    CheckedStep::Continue {
+        successor: output,
+        may_abort,
+    }
 }
 
 fn cleanup_obligation_failure(
@@ -11970,12 +11912,13 @@ mod tests {
 
     #[test]
     fn bad_dominates_preserved_may_abort() {
-        let step = CheckedStep::success(AbstractState::new()).preserve(false, true);
-        assert!(step.is_may_abort());
-        assert!(!step.is_bad());
-
-        let step = step.preserve(true, false);
-        assert_eq!(step, CheckedStep::bad());
+        let step = CheckedStep::Bad(FailureReason::new(
+            Code::InvalidTransfer,
+            "invalid operation",
+        ));
+        assert!(step.is_bad());
+        assert!(!step.is_may_abort());
+        assert!(step.into_successor().is_none());
 
         let edges = CheckedEdges::abort().preserve(true, true);
         assert_eq!(edges, CheckedEdges::bad());

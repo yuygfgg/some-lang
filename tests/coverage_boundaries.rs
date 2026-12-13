@@ -28,7 +28,7 @@ use some_lang::analysis::{
     ContextTable, GroupMask, GroupRoleId, MustFact, PartitionKey, PreparedBodyShape,
 };
 use some_lang::driver::{analyze_main, AnalysisReport};
-use some_lang::ids::{BodyId, DomainPortId, SignatureId, SlotId, TypeId};
+use some_lang::ids::{BodyId, DomainPortId, SlotId, TypeId};
 
 fn covers_with_len(report: &AnalysisReport, body: BodyId, len: usize) -> bool {
     body_cover_masks(report, body)
@@ -289,13 +289,8 @@ fn fold_callee(return_slot: SlotId, fields: [SlotId; 2]) -> PreparedBodyShape {
         parameter_slots: Vec::new(),
         parameter_modes: Vec::new(),
         return_slot,
-        return_storage: Vec::new(),
-        writable_slots: BTreeSet::new(),
         generic_params: Vec::new(),
-        signature: SignatureId::from_u32(0),
         local_types: BTreeMap::from([(return_slot, TypeId::from_u32(0))]),
-        local_slots: BTreeMap::new(),
-        borrow_origins: BTreeMap::new(),
     }
 }
 

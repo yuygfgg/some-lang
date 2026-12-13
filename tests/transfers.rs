@@ -57,14 +57,15 @@ fn empty_state() -> AbstractState {
 }
 
 fn step_ok(step: CheckedStep) -> AbstractState {
-    assert!(!step.bad, "unexpected Bad step: {step}");
-    assert!(!step.may_abort, "unexpected abort step: {step}");
-    step.successor.expect("expected a continuing successor")
+    assert!(!step.is_bad(), "unexpected Bad step: {step}");
+    assert!(!step.is_may_abort(), "unexpected abort step: {step}");
+    step.into_successor()
+        .expect("expected a continuing successor")
 }
 
 fn step_bad(step: CheckedStep) {
-    assert!(step.bad, "expected Bad, got {step}");
-    assert!(step.successor.is_none());
+    assert!(step.is_bad(), "expected Bad, got {step}");
+    assert!(step.into_successor().is_none());
 }
 
 fn guaranteed(check: some_lang::analysis::FactCheck) -> bool {
@@ -624,8 +625,7 @@ fn abort_has_no_edge_and_preserves_prior_bad() {
     assert!(!edges.bad);
     assert!(edges.unsupported.is_none());
 
-    let prior_bad = CheckedStep::bad();
-    let combined = edges.clone().preserve(prior_bad.bad, prior_bad.may_abort);
+    let combined = edges.clone().preserve(true, false);
     assert_eq!(combined, CheckedEdges::bad());
 
     let aborts_later = CheckedEdges::success(Vec::new()).preserve(false, true);
@@ -762,9 +762,12 @@ fn unsupported_terminators_and_operations_are_reported_structurally() {
     let body = program.body(body_id).expect("body");
 
     let step = transfer_operation(&shape, body, point(block, 0), &empty_state());
-    assert!(!step.bad);
-    assert!(!step.may_abort);
-    assert!(step.successor.is_none());
+    let CheckedStep::Unsupported(report) = step else {
+        panic!("expected a missing cleanup set, got {step}");
+    };
+    assert_eq!(report.feature, UnsupportedFeature::Cleanup);
+    assert_eq!(report.body, body_id);
+    assert_eq!(report.point, point(block, 0));
     let _ = ret_place;
 }
 
@@ -952,19 +955,21 @@ fn monotonicity_seed(may_bits: &[bool], must_bits: &[bool]) -> (AbstractState, A
 }
 
 fn step_leq(left: &CheckedStep, right: &CheckedStep) -> bool {
-    if left.bad {
-        return right.bad;
-    }
-    if right.bad {
-        return true;
-    }
-    if left.may_abort && !right.may_abort {
-        return false;
-    }
-    match (&left.successor, &right.successor) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(left), Some(right)) => left.leq(right),
+    match (left, right) {
+        (_, CheckedStep::Bad(_)) => true,
+        (CheckedStep::Bad(_), _) => false,
+        (CheckedStep::Unsupported(_), _) => true,
+        (_, CheckedStep::Unsupported(_)) => false,
+        (
+            CheckedStep::Continue {
+                successor: a,
+                may_abort: x,
+            },
+            CheckedStep::Continue {
+                successor: b,
+                may_abort: y,
+            },
+        ) => (!x || *y) && a.leq(b),
     }
 }
 
@@ -985,8 +990,8 @@ proptest! {
                 step_leq(&strict_step, &loose_step),
                 "op {}: {:?} !<= {:?}", index, strict_step, loose_step
             );
-            if strict_step.bad {
-                prop_assert!(loose_step.bad);
+            if strict_step.is_bad() {
+                prop_assert!(loose_step.is_bad());
             }
         }
     }

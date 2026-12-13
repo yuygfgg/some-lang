@@ -253,23 +253,29 @@ fn dump_schema_prepared(
         writeln!(
             out,
             "[body {} def {} kind {:?} signature {}]",
-            body_id, definition_name, body.kind, prepared_body.signature
+            body_id, definition_name, body.kind, body.signature
         )?;
         writeln!(out, "  parameter-slots {:?}", prepared_body.parameter_slots)?;
         writeln!(out, "  parameter-modes {:?}", prepared_body.parameter_modes)?;
         writeln!(out, "  return-slot {}", prepared_body.return_slot)?;
-        writeln!(out, "  return-storage {:?}", prepared_body.return_storage)?;
+        writeln!(
+            out,
+            "  return-storage {:?}",
+            prepared_body.shape.footprint(prepared_body.return_slot)
+        )?;
 
         writeln!(out, "  locals:")?;
         for (local, declaration) in body.iter_locals() {
             let slot = prepared_body
-                .local_slots
+                .shape
+                .direct_locals()
                 .get(&local)
                 .copied()
                 .map(|slot| slot.to_string())
                 .unwrap_or_else(|| "<none>".to_owned());
             let ty = prepared_body
-                .local_slots
+                .shape
+                .direct_locals()
                 .get(&local)
                 .and_then(|slot| prepared_body.local_types.get(slot))
                 .copied()
@@ -360,12 +366,6 @@ fn dump_schema_prepared(
         for role in prepared_body.shape.storage_allocations().keys() {
             storage_roles.insert(*role);
         }
-        for values in prepared_body.shape.env_field_storage_map().values() {
-            storage_roles.extend(values.iter().copied());
-        }
-        for values in prepared_body.shape.env_field_allocations_map().values() {
-            allocation_roles.extend(values.iter().copied());
-        }
         if let Some(roles) = prepared_body.shape.generator_internal_roles() {
             storage_roles.insert(roles.storage);
         }
@@ -453,7 +453,7 @@ fn dump_schema_prepared(
 
         let mut loan_roles: BTreeMap<LoanRoleId, LoanRoleRecord> = BTreeMap::new();
         for (point, roles) in prepared_body.shape.borrows() {
-            let origin = prepared_body.borrow_origins.get(point).copied();
+            let origin = prepared_body.shape.loan_origin(roles.loan);
             let mode = prepared_body.shape.borrow_mode(*point);
             let entry = loan_roles.entry(roles.loan).or_default();
             entry.0.insert(*point);
@@ -604,7 +604,8 @@ fn dump_schema_prepared(
             )?;
             for slot in &layout.slots {
                 let prepared_slot = prepared_body
-                    .local_slots
+                    .shape
+                    .direct_locals()
                     .get(&slot.local)
                     .map(|slot| slot.to_string())
                     .unwrap_or_else(|| "<none>".to_owned());

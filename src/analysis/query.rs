@@ -282,8 +282,6 @@ pub struct OverlapEvidence {
 /// The result of an overlap query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Overlap {
-    /// Every reachable partition guarantees `Separate`.
-    ProvenDisjoint(OverlapEvidence),
     /// At least one reachable partition permits `MayAlias`.
     Possible(OverlapEvidence),
     /// Neither separation nor a possible alias is available.

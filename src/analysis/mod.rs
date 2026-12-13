@@ -49,8 +49,8 @@ pub use facts::{
 pub use limits::{AnalysisIncomplete, AnalysisLimits, LimitCounts, LimitKind};
 pub use partitions::{ObservationLabel, PartitionKey};
 pub use prepare::{
-    canonicalize_type_args, prepare_body_shape, type_args_equal, BodyRoleAllocator, PrepareError,
-    PreparedBodyShape, PreparedBodyShapeTable, RoleAllocator,
+    prepare_body_shape, BodyRoleAllocator, PrepareError, PreparedBodyShape, PreparedBodyShapeTable,
+    RoleAllocator,
 };
 pub use query::{
     check_exit_obligations, check_exit_obligations_with_vacancy, definitely_field_full,

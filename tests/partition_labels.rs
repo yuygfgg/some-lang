@@ -81,8 +81,9 @@ fn key_with(shape: &ContextShape, updates: &[(usize, ObservationLabel)]) -> Part
 }
 
 fn step_ok(step: some_lang::analysis::CheckedStep) -> AbstractState {
-    assert!(!step.bad, "unexpected Bad step: {step}");
-    step.successor.expect("expected a continuing successor")
+    assert!(!step.is_bad(), "unexpected Bad step: {step}");
+    step.into_successor()
+        .expect("expected a continuing successor")
 }
 
 fn only_entry<'a>(state: &'a AbstractState, key: &PartitionKey) -> &'a BaseState {

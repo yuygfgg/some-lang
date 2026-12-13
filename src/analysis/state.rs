@@ -440,6 +440,10 @@ impl AbstractState {
         self.entries
     }
 
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut BaseState> {
+        self.entries.values_mut()
+    }
+
     /// Iterate entries in partition-key order.
     pub fn iter(&self) -> impl Iterator<Item = (&PartitionKey, &BaseState)> {
         self.entries.iter()

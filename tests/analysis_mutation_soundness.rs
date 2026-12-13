@@ -307,8 +307,8 @@ fn assignment_overwrite_drops_stale_non_loan_may_facts() {
         ProgramPoint::new(BlockId::from_u32(0), 1),
         &state,
     );
-    assert!(!step.bad, "overwrite drop should succeed: {step:?}");
-    let after = step.successor.expect("continuing state");
+    assert!(!step.is_bad(), "overwrite drop should succeed: {step:?}");
+    let after = step.into_successor().expect("continuing state");
     let base = after.get(&PartitionKey::empty()).expect("partition");
     let may = base.may().expect("reachable may set");
     assert!(!may.contains(&MayFact::implementation(
