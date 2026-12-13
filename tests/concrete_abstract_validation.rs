@@ -99,6 +99,33 @@ fn coverage(name: &str, text: &str) -> usize {
 }
 
 #[test]
+fn selected_function_matches_the_runtime_after_return_move_and_replacement() {
+    let source = r#"
+        fn inc(x: i64) -> i64 { x + 1 }
+        fn dec(x: i64) -> i64 { x - 1 }
+        fn choose(test: bool) -> fn(i64) -> i64 {
+            if (test) { inc } else { dec }
+        }
+        fn main() -> void {
+            let f = choose(true);
+            let @g = move f;
+            print_i64(g(1));
+            g = inc;
+            print_i64(g(2));
+            drop g;
+        }
+    "#;
+    coverage("function_choice.lang", source);
+    coverage("function_choice.lang", &source.replace("true", "false"));
+    let indexed = source.replace(
+        "let f = choose(true);",
+        "let @fs: Array<fn(i64) -> i64> = [inc, dec];
+         let f = move fs[dec(2)];",
+    );
+    coverage("function_index.lang", &indexed);
+}
+
+#[test]
 fn coverage_holds_for_copy_move_and_drop() {
     coverage(
         "validation_copy_move.lang",
@@ -130,6 +157,11 @@ fn moving_an_array_element_preserves_ownership_of_the_handle() {
     coverage(
         "array_hole.lang",
         "fn main() -> void { let a = [1, 2]; let x = move a[0]; }",
+    );
+    coverage(
+        "array_dynamic_drop.lang",
+        "fn index() -> usize { 1 }
+         fn main() -> void { let @a: Array<i64> = [1, 2]; drop a[index()]; }",
     );
 }
 

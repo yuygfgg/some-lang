@@ -21,13 +21,12 @@
 //!
 //! 1. `Inactive`
 //! 2. `Tag`
-//! 3. `Implementation`
+//! 3. `Closure`
 //! 4. `FrameState`
-//! 5. `InitTest`
 
 use std::fmt;
 
-use crate::ids::{FrameStateId, ImplementationId, VariantId};
+use crate::ids::{BodyId, FrameStateId, VariantId};
 
 /// One finite observation coordinate.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -36,12 +35,10 @@ pub enum ObservationLabel {
     Inactive,
     /// An enum tag or variant alternative.
     Tag(VariantId),
-    /// A callable implementation label.
-    Implementation(ImplementationId),
-    /// A generator or callable frame state.
+    /// Code of a single function value. Generic bindings remain in the implementation facts.
+    Closure(BodyId),
+    /// A generator frame state.
     FrameState(FrameStateId),
-    /// An internal initialization test whose index is fixed by preparation.
-    InitTest(u32),
 }
 
 impl fmt::Display for ObservationLabel {
@@ -49,11 +46,10 @@ impl fmt::Display for ObservationLabel {
         match self {
             ObservationLabel::Inactive => f.write_str("Inactive"),
             ObservationLabel::Tag(variant) => write!(f, "Tag({variant})"),
-            ObservationLabel::Implementation(implementation) => {
-                write!(f, "Implementation({implementation})")
+            ObservationLabel::Closure(body) => {
+                write!(f, "Closure({body})")
             }
             ObservationLabel::FrameState(state) => write!(f, "FrameState({state})"),
-            ObservationLabel::InitTest(index) => write!(f, "InitTest({index})"),
         }
     }
 }

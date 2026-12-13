@@ -1443,7 +1443,30 @@ impl<'a> ProgramSolver<'a> {
             })?
         };
 
-        if matches!(terminator.kind, TerminatorKind::Call { .. }) {
+        if let TerminatorKind::Call { target, .. } = &terminator.kind {
+            // Dispatch and suspend each choice with its own arguments and
+            // captures. Joining them first would let two calls to the same
+            // function value select different implementations.
+            if input.entry_count() > 1
+                && !shape.callable_locals.is_empty()
+                && matches!(
+                    target,
+                    CallTarget::Callable(_)
+                        | CallTarget::Direct(_)
+                        | CallTarget::Spawn
+                        | CallTarget::Join
+                )
+            {
+                let mut choices = BTreeMap::<Vec<_>, AbstractState>::new();
+                for (key, base) in input.into_entries() {
+                    let choice = key.labels()[shape.variant_position_count()..].to_vec();
+                    choices.entry(choice).or_default().insert(key, base);
+                }
+                for choice in choices.into_values() {
+                    self.process_call(context, body_id, point, choice, &terminator.kind)?;
+                }
+                return Ok(());
+            }
             return self.process_call(context, body_id, point, input, &terminator.kind);
         }
 
@@ -1919,14 +1942,16 @@ impl<'a> ProgramSolver<'a> {
                 .contexts
                 .intern(key)
                 .map_err(|error| self.internal(error.to_string(), caller_body, Some(point)))?;
-            if !self.context_shapes.contains_key(&callee_context) {
-                let mut shape = prepared.shape;
-                shape.shared_slices.clone_from(&mapping.shared_slices);
-                for (loan, mode) in &mapping.shared_loan_modes {
-                    shape.record_loan_mode(*loan, *mode);
-                }
-                self.context_shapes.insert(callee_context, shape.into());
-            }
+            self.context_shapes
+                .entry(callee_context)
+                .or_insert_with(|| {
+                    let mut shape = prepared.shape;
+                    shape.shared_slices.clone_from(&mapping.shared_slices);
+                    for (loan, mode) in &mapping.shared_loan_modes {
+                        shape.record_loan_mode(*loan, *mode);
+                    }
+                    shape.into()
+                });
 
             let waiter = Waiter {
                 caller: context,
@@ -3302,6 +3327,62 @@ impl<'a> ProgramSolver<'a> {
         self.check_limits(caller_body_id, waiter.call_point)
     }
 
+    /// Recompute function labels after each transfer, so a move, replacement
+    /// or drop cannot leave the previous choice on the holder.
+    fn partition_callables(
+        &self,
+        context: ContextId,
+        point: ProgramPoint,
+        state: AbstractState,
+    ) -> Result<AbstractState, AnalysisFailure> {
+        let shape = &self.context_shapes[&context];
+        if shape.callable_locals.is_empty() {
+            return Ok(state);
+        }
+        let mut result = AbstractState::new();
+        let mut pending: Vec<_> = state.into_entries().into_iter().collect();
+        while let Some((key, mut base)) = pending.pop() {
+            let mut labels = key.labels().to_vec();
+            labels.resize(shape.variant_position_count(), ObservationLabel::Inactive);
+            for &slot in shape.callable_locals.keys() {
+                let first = MayFact::implementation(slot, ImplementationId::from_u32(0));
+                let last = MayFact::implementation(slot, ImplementationId::from_u32(u32::MAX));
+                let Some(may) = base.may() else { continue };
+                let candidates = may.range(first..=last).filter_map(|&fact| match fact {
+                    MayFact::Implementation(_, id) => {
+                        self.implementations.get(&id).map(|(body, _)| (fact, *body))
+                    }
+                    _ => None,
+                });
+                let Some((_, body)) = candidates.clone().next() else {
+                    labels.push(ObservationLabel::Inactive);
+                    continue;
+                };
+                if candidates.clone().any(|(_, other)| other != body) {
+                    // A move from a dynamic index can bring several candidates
+                    // into a single local. Split only that holder. The source
+                    // family and all generic bindings for each body survive.
+                    let mut alternative = base.clone();
+                    let candidates: Vec<_> = candidates.collect();
+                    for (fact, candidate) in candidates {
+                        if candidate == body {
+                            alternative.remove_may(fact);
+                        } else {
+                            base.remove_may(fact);
+                        }
+                    }
+                    pending.push((key.clone(), alternative));
+                }
+                labels.push(ObservationLabel::Closure(body));
+            }
+            result.insert_join(PartitionKey::positional(labels), base);
+            self.limits
+                .check_partition_entries(result.entry_count(), self.body_of(context), Some(point))
+                .map_err(AnalysisFailure::Incomplete)?;
+        }
+        Ok(result)
+    }
+
     fn join_node(
         &mut self,
         context: ContextId,
@@ -3311,6 +3392,7 @@ impl<'a> ProgramSolver<'a> {
         if incoming.is_unreachable() {
             return Ok(());
         }
+        let incoming = self.partition_callables(context, point, incoming)?;
         let body = self.body_of(context);
         let Some(data) = self.contexts.get_mut(context) else {
             return Err(self.internal("join names a missing context", body, Some(point)));

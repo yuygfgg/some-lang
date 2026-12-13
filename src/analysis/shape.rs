@@ -848,6 +848,10 @@ pub struct ContextShape {
     row_view_slots: BTreeSet<SlotId>,
     owned_array_slots: BTreeSet<SlotId>,
     variant_observations: Vec<VariantObservation>,
+    /// Erased function values have a fixed coordinate after the enum and
+    /// frame positions. A collection can hold several bodies at once and
+    /// must never be given a single choice for its element family.
+    pub(crate) callable_locals: BTreeMap<SlotId, LocalId>,
     frame_values: BTreeMap<SlotId, FrameValueSchema>,
     box_slots: BTreeSet<SlotId>,
     claim_slots: BTreeSet<SlotId>,
@@ -1276,16 +1280,6 @@ impl ContextShape {
                 .entry(*slot)
                 .or_insert_with(|| fields.clone());
         }
-        for (slot, storage) in &other.env_field_storage {
-            self.env_field_storage
-                .entry(*slot)
-                .or_insert_with(|| storage.clone());
-        }
-        for (slot, allocations) in &other.env_field_allocations {
-            self.env_field_allocations
-                .entry(*slot)
-                .or_insert_with(|| allocations.clone());
-        }
         for (slot, role) in &other.group_roles {
             self.group_roles.entry(*slot).or_insert(*role);
         }
@@ -1342,29 +1336,6 @@ impl ContextShape {
         self.env_field_slots
             .get(&slot)
             .or_else(|| self.foreign_schema.as_ref()?.env_field_slots.get(&slot))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    /// The capture field storage roles for a closure environment base slot.
-    pub fn env_field_storage(&self, slot: SlotId) -> &[StorageRoleId] {
-        self.env_field_storage
-            .get(&slot)
-            .or_else(|| self.foreign_schema.as_ref()?.env_field_storage.get(&slot))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    /// The capture field allocation roles for a closure environment base slot.
-    pub fn env_field_allocations(&self, slot: SlotId) -> &[AllocationRoleId] {
-        self.env_field_allocations
-            .get(&slot)
-            .or_else(|| {
-                self.foreign_schema
-                    .as_ref()?
-                    .env_field_allocations
-                    .get(&slot)
-            })
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -1884,6 +1855,13 @@ impl ContextShape {
         self.variant_observations.len()
     }
 
+    pub(super) fn callable_position(&self, slot: SlotId) -> Option<usize> {
+        self.callable_locals
+            .keys()
+            .position(|s| *s == slot)
+            .map(|index| self.variant_position_count() + index)
+    }
+
     /// The fixed observation position of a carrier slot.
     pub fn variant_position_for_slot(&self, slot: SlotId) -> Option<usize> {
         self.variant_position_by_slot.get(&slot).copied()
@@ -1909,7 +1887,7 @@ impl ContextShape {
     pub fn entry_partition_key(&self) -> PartitionKey {
         PartitionKey::from_positional(std::iter::repeat_n(
             ObservationLabel::Inactive,
-            self.variant_position_count(),
+            self.variant_position_count() + self.callable_locals.len(),
         ))
     }
 
@@ -1918,7 +1896,7 @@ impl ContextShape {
     /// Keys of the right width keep their labels, empty keys become all
     /// `Inactive`, and keys of a foreign width become all `Inactive`.
     pub fn canonical_partition_key(&self, key: &PartitionKey) -> PartitionKey {
-        key.padded_for_width(self.variant_position_count())
+        key.padded_for_width(self.variant_position_count() + self.callable_locals.len())
     }
 
     fn push_observation(
@@ -1977,8 +1955,7 @@ impl ContextShape {
         let mut widened = AbstractState::new();
         for (key, base) in entries {
             let mut labels = key.labels().to_vec();
-            labels.resize(position, ObservationLabel::Inactive);
-            labels.push(ObservationLabel::Inactive);
+            labels.insert(position, ObservationLabel::Inactive);
             widened.insert(PartitionKey::positional(labels), base);
         }
         self.entry_state = widened;

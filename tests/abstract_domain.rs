@@ -17,8 +17,8 @@ use some_lang::analysis::{
     PartitionKey, Presence,
 };
 use some_lang::ids::{
-    AllocationRoleId, BlockId, BodyId, BoundaryPortId, ImplementationId, LoanRoleId, ProgramPoint,
-    SlotId, StorageRoleId, VariantId,
+    AllocationRoleId, BlockId, BodyId, BoundaryPortId, LoanRoleId, ProgramPoint, SlotId,
+    StorageRoleId, VariantId,
 };
 
 fn slot(raw: u32) -> SlotId {
@@ -49,10 +49,8 @@ fn key_tag(raw: u32) -> PartitionKey {
     PartitionKey::new(vec![ObservationLabel::Tag(VariantId::from_u32(raw))])
 }
 
-fn key_implementation(raw: u32) -> PartitionKey {
-    PartitionKey::new(vec![ObservationLabel::Implementation(
-        ImplementationId::from_u32(raw),
-    )])
+fn key_closure(raw: u32) -> PartitionKey {
+    PartitionKey::new(vec![ObservationLabel::Closure(BodyId::from_u32(raw))])
 }
 
 fn reachable_state(
@@ -149,7 +147,7 @@ fn script_strategy() -> impl Strategy<Value = Vec<(u8, Operation)>> {
 }
 
 fn apply_script(script: &[(u8, Operation)]) -> AbstractState {
-    let keys = [key_inactive(), key_tag(1), key_implementation(0)];
+    let keys = [key_inactive(), key_tag(1), key_closure(0)];
     let mut state = seed_state();
 
     for (key_index, operation) in script {
@@ -517,7 +515,7 @@ fn display_and_iteration_are_deterministic() {
     );
     let mut with_other = state.clone();
     with_other.insert_reachable(key_inactive());
-    with_other.insert_reachable(key_implementation(0));
+    with_other.insert_reachable(key_closure(0));
 
     let keys: Vec<PartitionKey> = with_other.iter().map(|(key, _)| key.clone()).collect();
     let mut sorted = keys.clone();

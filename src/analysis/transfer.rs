@@ -415,9 +415,6 @@ pub(super) fn transfer_operation_in_context(
             return CheckedStep::unsupported();
         }
     }
-    if !is_supported_operation(&operation.kind) {
-        return CheckedStep::unsupported();
-    }
 
     let may_abort = operation_may_abort(shape, body, &operation.kind)
         && !shape.safe_arithmetic.contains(&point);
@@ -5197,26 +5194,6 @@ fn unrestored_parameter(
     None
 }
 
-fn is_supported_operation(kind: &OperationKind) -> bool {
-    matches!(
-        kind,
-        OperationKind::StorageLive(_)
-            | OperationKind::CheckPlace(_)
-            | OperationKind::StorageDead(_)
-            | OperationKind::Constant { .. }
-            | OperationKind::Copy { .. }
-            | OperationKind::Move { .. }
-            | OperationKind::Borrow { .. }
-            | OperationKind::Construct { .. }
-            | OperationKind::Unary { .. }
-            | OperationKind::Binary { .. }
-            | OperationKind::Convert { .. }
-            | OperationKind::Store { .. }
-            | OperationKind::Drop { .. }
-            | OperationKind::Cleanup { .. }
-    )
-}
-
 /// Only direct, whole-array transfers can preserve the empty guarantee.
 /// An assignment through a reference still invalidates the target's fact.
 fn update_array_emptiness(
@@ -6649,7 +6626,7 @@ fn move_value(
         return false;
     }
     // Coarse element-family extraction: one dynamic-index move must not vacate
-    // the aggregate. The base remains full and owned; only one possible family
+    // the aggregate. The handle stays owned and only one possible family
     // member is consumed. A provably constant index whose array length is known
     // resolves to a child slot instead and uses the field move below.
     //
@@ -8253,8 +8230,8 @@ fn clear_written_family_member(
 
 /// Move one coarse element-family member into a destination.
 ///
-/// The base aggregate is never vacated: it stays `Full`/`Owns` (and keeps its
-/// access authority). The destination receives the element package and its
+/// The base aggregate keeps its ownership and access authority. The
+/// destination receives the element package and its
 /// copied dependencies. Possible family cardinality loss is recorded as `Zero`
 /// and `One` alternatives, but the base itself remains usable. This path is for
 /// dynamic or unknown-length indices. The first ordinary dynamic move records
@@ -8378,9 +8355,7 @@ fn move_element(
         must.insert(MustFact::can_read(destination));
     }
 
-    // Record the consumed member and the possible family loss. The base stays
-    // definitely full, so this is possible rather than definite vacancy;
-    // normalization keeps the `Full` guarantee authoritative.
+    // Record the consumed member and the possible family loss.
     if is_cursor {
         may.insert(MayFact::cursor_member_moved(source, index_local));
     } else {
@@ -8397,9 +8372,34 @@ fn move_element(
         must.remove(&MustFact::vacant(source));
         must.insert(MustFact::full(source));
         must.insert(MustFact::owns(source));
+        forget_dynamic_element_presence(shape, must, source, key, is_cursor);
     }
     clear_written_family_member(shape, body, destination_place, may);
     true
+}
+
+/// A dynamic extraction leaves the owned handle present. Any of its
+/// prepared elements could be the missing one. Keep the family marker and
+/// all possible holder facts, but stop promising a fully initialized array.
+fn forget_dynamic_element_presence(
+    shape: &ContextShape,
+    must: &mut MustSet,
+    array: SlotId,
+    key: FamilyMemberKey,
+    is_cursor: bool,
+) {
+    if is_cursor
+        || matches!(key, FamilyMemberKey::Constant(_))
+        || !shape.is_owned_array_slot(array)
+        || shape.field_children(array).is_empty()
+    {
+        return;
+    }
+    mark_aggregate_partial(shape, must, array);
+    for child in shape.field_descendants(array) {
+        must.remove(&MustFact::field_full(child));
+        must.remove(&MustFact::can_read(child));
+    }
 }
 
 fn field_borrow_authorized(
@@ -9970,6 +9970,7 @@ fn drop_place(
         must.remove(&MustFact::vacant(array));
         must.insert(MustFact::full(array));
         must.insert(MustFact::owns(array));
+        forget_dynamic_element_presence(shape, must, array, key, is_cursor);
         return true;
     }
     if !projected_element && slot_is_field(shape, must, target) {

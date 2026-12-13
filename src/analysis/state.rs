@@ -436,6 +436,10 @@ impl AbstractState {
         &self.entries
     }
 
+    pub(super) fn into_entries(self) -> BTreeMap<PartitionKey, BaseState> {
+        self.entries
+    }
+
     /// Iterate entries in partition-key order.
     pub fn iter(&self) -> impl Iterator<Item = (&PartitionKey, &BaseState)> {
         self.entries.iter()

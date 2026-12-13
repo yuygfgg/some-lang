@@ -522,6 +522,10 @@ impl PreparedBodyShape {
         for (local, slot) in self.shape.direct_locals() {
             builder = builder.direct_local(*local, *slot);
         }
+        builder
+            .shape
+            .callable_locals
+            .clone_from(&self.shape.callable_locals);
         for observation in self.shape.variant_observations() {
             builder = builder.variant_observation(
                 observation.local,
@@ -1803,9 +1807,39 @@ impl EnvironmentLayout {
             defs,
             &all,
             candidates.as_deref().unwrap_or(&all),
-            all.len().min(MAX_FIELD_DEPTH),
+            Self::depth_limit(types, defs, &all),
             &mut remaining,
         )
+    }
+
+    /// Concrete closures can nest once per body. An erased callback can
+    /// contain another instance of the very same wrapper. Allow repeated
+    /// layers within the usual environment budget, accounting for every
+    /// position that can itself contain a closure in the union layout.
+    fn depth_limit(types: &TypeInterner, defs: &Definitions, all: &[BodyId]) -> usize {
+        let mut width = 0;
+        let mut nested = BTreeSet::new();
+        for &body in all {
+            let count = defs.closure_capture_count(body).unwrap_or(0);
+            width = width.max(count);
+            for index in 0..count {
+                let ty = defs.closure_capture_type(body, index as u32);
+                if matches!(
+                    ty.and_then(|ty| types.get(ty)),
+                    Some(TypeKind::Closure { .. } | TypeKind::Function(_))
+                ) {
+                    nested.insert(index);
+                }
+            }
+        }
+        let mut budget = DEFAULT_ENV_CAPACITY;
+        let mut layers = 0;
+        while width > 0 && width <= budget && layers < MAX_FIELD_DEPTH {
+            budget -= width;
+            layers += 1;
+            width *= nested.len();
+        }
+        all.len().max(layers).min(MAX_FIELD_DEPTH)
     }
 
     fn for_bodies(
@@ -3300,7 +3334,7 @@ fn parameter_clears_children(
     result
 }
 
-/// Prepare one body shape using a globally shared role allocator./// Prepare one body shape using a globally shared role allocator.
+/// Prepare one body shape using a globally shared role allocator.
 ///
 /// Every local receives a fresh slot, storage role, and allocation role. Every
 /// place maps to its base local's slot. Every `Borrow` point reserves a loan
@@ -3367,6 +3401,9 @@ pub fn prepare_body_shape_with_constants(
         }
         if types.get(declaration.ty) == Some(&TypeKind::Bool) {
             builder.shape.boolean_slots.insert(slot);
+        }
+        if matches!(types.get(declaration.ty), Some(TypeKind::Function(_))) {
+            builder.shape.callable_locals.insert(slot, local);
         }
 
         let mode = match types.get(declaration.ty) {

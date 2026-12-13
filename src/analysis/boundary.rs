@@ -1186,11 +1186,9 @@ fn prune_external_value_loans(
     caller_shape: &ContextShape,
     argument: SlotId,
 ) -> bool {
-    let mut allowed: BTreeSet<SlotId> = BTreeSet::new();
-    allowed.insert(argument);
-    allowed.extend(caller_shape.frame_storage_subtree_slots(argument));
-    allowed.extend(caller_shape.field_descendants(argument));
-    allowed.extend(caller_shape.env_field_slots(argument).iter().copied());
+    let allowed: BTreeSet<_> = super::transfer::subtree_slots(caller_shape, argument)
+        .into_iter()
+        .collect();
     let mut external = BTreeSet::new();
     for fact in &component.may {
         if let MayFact::HeldBy(loan, holder, _) = fact {
@@ -1560,46 +1558,7 @@ pub fn enter_call_with_suspended(
         let mut rename: BTreeMap<SlotId, SlotId> = BTreeMap::from([(argument_slot, parameter)]);
         let mut storage_rename: BTreeMap<StorageRoleId, StorageRoleId> = BTreeMap::new();
         let mut allocation_rename: BTreeMap<AllocationRoleId, AllocationRoleId> = BTreeMap::new();
-        for (index, caller_field) in caller_shape
-            .env_field_slots(argument_slot)
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            let Some(callee_field) = callee.shape.env_field_slots(parameter).get(index).copied()
-            else {
-                break;
-            };
-            rename.insert(caller_field, callee_field);
-            if let (Some(caller_storage), Some(callee_storage)) = (
-                caller_shape
-                    .env_field_storage(argument_slot)
-                    .get(index)
-                    .copied(),
-                callee
-                    .shape
-                    .env_field_storage(parameter)
-                    .get(index)
-                    .copied(),
-            ) {
-                storage_rename.insert(caller_storage, callee_storage);
-                if let (Some(caller_allocation), Some(callee_allocation)) = (
-                    caller_shape
-                        .env_field_allocations(argument_slot)
-                        .get(index)
-                        .copied(),
-                    callee
-                        .shape
-                        .env_field_allocations(parameter)
-                        .get(index)
-                        .copied(),
-                ) {
-                    allocation_rename.insert(caller_allocation, callee_allocation);
-                }
-            }
-        }
-
-        map_env_field_pair(
+        map_value_children(
             caller_shape,
             argument_slot,
             &callee.shape,
@@ -1608,37 +1567,6 @@ pub fn enter_call_with_suspended(
             &mut storage_rename,
             &mut allocation_rename,
         );
-        for (caller_field, callee_field) in
-            field_pairs_between(caller_shape, argument_slot, &callee.shape, parameter)
-        {
-            if caller_field == argument_slot {
-                continue;
-            }
-            rename.insert(caller_field, callee_field);
-            for (caller_storage, callee_storage) in caller_shape
-                .footprint(caller_field)
-                .iter()
-                .copied()
-                .zip(callee.shape.footprint(callee_field).iter().copied())
-            {
-                storage_rename.insert(caller_storage, callee_storage);
-                if let (Some(caller_allocation), Some(callee_allocation)) = (
-                    caller_shape.storage_allocation(caller_storage),
-                    callee.shape.storage_allocation(callee_storage),
-                ) {
-                    allocation_rename.insert(caller_allocation, callee_allocation);
-                }
-            }
-            map_env_field_pair(
-                caller_shape,
-                caller_field,
-                &callee.shape,
-                callee_field,
-                &mut rename,
-                &mut storage_rename,
-                &mut allocation_rename,
-            );
-        }
 
         // Structural argument positions establish the caller/callee group-role
         // relation. Many caller groups may fold into one callee family role and
@@ -1888,29 +1816,16 @@ pub fn enter_call_with_suspended(
 
     // The return relation maps the callee's returned groups back onto the
     // caller destination aggregate, including returned closure environments.
-    let mut return_group_relations: BTreeSet<(GroupRoleId, GroupRoleId)> = BTreeSet::new();
-    return_group_relations.extend(role_relation_from_slots(
+    let return_group_relations = role_relation_from_slots(
         &callee.shape,
         caller_shape,
-        field_pairs_between(
+        value_pairs(
             &callee.shape,
             callee.return_slot,
             caller_shape,
             destination_slot,
         ),
-    ));
-    let callee_return_fields = callee.shape.env_field_slots(callee.return_slot).to_vec();
-    let caller_destination_fields = caller_shape.env_field_slots(destination_slot).to_vec();
-    return_group_relations.extend(role_relation_from_slots(
-        &callee.shape,
-        caller_shape,
-        callee_return_fields
-            .iter()
-            .copied()
-            .zip(caller_destination_fields.iter().copied()),
-    ));
-    let return_group_relations: Vec<(GroupRoleId, GroupRoleId)> =
-        return_group_relations.into_iter().collect();
+    );
 
     let argument_storage: BTreeSet<StorageRoleId> = argument_slots
         .iter()
@@ -2204,46 +2119,15 @@ pub(super) fn enter_environment_call(
         BTreeMap::from([(callable_slot, callee_environment)]);
     let mut storage_map: BTreeMap<StorageRoleId, StorageRoleId> = BTreeMap::new();
     let mut allocation_map: BTreeMap<AllocationRoleId, AllocationRoleId> = BTreeMap::new();
-    for index in 0..caller_fields.len().min(callee_fields.len()) {
-        slot_map.insert(caller_fields[index], callee_fields[index]);
-        if let (Some(caller_storage), Some(callee_storage)) = (
-            caller_shape
-                .env_field_storage(callable_slot)
-                .get(index)
-                .copied(),
-            callee
-                .shape
-                .env_field_storage(callee_environment)
-                .get(index)
-                .copied(),
-        ) {
-            storage_map.insert(caller_storage, callee_storage);
-            if let (Some(caller_allocation), Some(callee_allocation)) = (
-                caller_shape
-                    .env_field_allocations(callable_slot)
-                    .get(index)
-                    .copied(),
-                callee
-                    .shape
-                    .env_field_allocations(callee_environment)
-                    .get(index)
-                    .copied(),
-            ) {
-                allocation_map.insert(caller_allocation, callee_allocation);
-            }
-        }
-    }
-    for index in 0..caller_fields.len().min(callee_fields.len()) {
-        map_env_field_pair(
-            caller_shape,
-            caller_fields[index],
-            &callee.shape,
-            callee_fields[index],
-            &mut slot_map,
-            &mut storage_map,
-            &mut allocation_map,
-        );
-    }
+    map_value_children(
+        caller_shape,
+        callable_slot,
+        &callee.shape,
+        callee_environment,
+        &mut slot_map,
+        &mut storage_map,
+        &mut allocation_map,
+    );
 
     let keys: Vec<_> = caller_state.iter().map(|(key, _)| key.clone()).collect();
     for key in &keys {
@@ -2311,64 +2195,57 @@ pub(super) fn enter_environment_call(
     Ok((callee_entry, caller_suspended, mapping, callable_slot))
 }
 
-/// Map callable environment fields positionally below one related slot pair.
-///
-/// Structural field pairs carry callable values through aggregates. Each such
-/// value has its own positional capture package, which is not a structural
-/// child, so it must be renamed explicitly. Nested callable captures are mapped
-/// recursively.
-fn map_env_field_pair(
-    source_shape: &ContextShape,
+/// Match an entire value across a call. Captures are positional children
+/// outside the structural field tree and can themselves contain closures.
+fn value_pairs(
+    source: &ContextShape,
     source_root: SlotId,
-    destination_shape: &ContextShape,
+    destination: &ContextShape,
     destination_root: SlotId,
-    slot_map: &mut BTreeMap<SlotId, SlotId>,
-    storage_map: &mut BTreeMap<StorageRoleId, StorageRoleId>,
-    allocation_map: &mut BTreeMap<AllocationRoleId, AllocationRoleId>,
-) {
-    let mut queue = vec![(source_root, destination_root)];
-    while let Some((source, destination)) = queue.pop() {
-        let captures = source_shape.env_field_slots(source).iter().copied().zip(
-            destination_shape
-                .env_field_slots(destination)
-                .iter()
-                .copied(),
-        );
-        let fields = source_shape
-            .field_children(source)
+) -> Vec<(SlotId, SlotId)> {
+    let mut result = field_pairs_between(source, source_root, destination, destination_root);
+    let mut index = 0;
+    while let Some(&(left, right)) = result.get(index) {
+        for (&a, &b) in source
+            .env_field_slots(left)
             .iter()
-            .filter_map(|field| {
-                let steps = source_shape.relative_field_steps(source, *field)?;
-                let peer = steps.into_iter().try_fold(destination, |parent, step| {
-                    destination_shape.field_child(parent, step)
-                })?;
-                Some((*field, peer))
-            });
-        for (source_field, destination_field) in captures.chain(fields) {
-            if source_field == destination_field {
-                continue;
-            }
-            slot_map.entry(source_field).or_insert(destination_field);
-            if let (Some(source_storage), Some(destination_storage)) = (
-                source_shape.footprint(source_field).first().copied(),
-                destination_shape
-                    .footprint(destination_field)
-                    .first()
-                    .copied(),
+            .zip(destination.env_field_slots(right))
+        {
+            collect_field_pairs_between(source, a, destination, b, &mut result);
+        }
+        index += 1;
+    }
+    result
+}
+
+/// The root is handled by the calling convention. Rename its descendants,
+/// including their storage and allocation roles, in both directions.
+fn map_value_children(
+    source: &ContextShape,
+    source_root: SlotId,
+    destination: &ContextShape,
+    destination_root: SlotId,
+    slots: &mut BTreeMap<SlotId, SlotId>,
+    storage: &mut BTreeMap<StorageRoleId, StorageRoleId>,
+    allocations: &mut BTreeMap<AllocationRoleId, AllocationRoleId>,
+) {
+    for (left, right) in value_pairs(source, source_root, destination, destination_root)
+        .into_iter()
+        .skip(1)
+    {
+        slots.insert(left, right);
+        for (&a, &b) in source
+            .footprint(left)
+            .iter()
+            .zip(destination.footprint(right))
+        {
+            storage.insert(a, b);
+            if let (Some(x), Some(y)) = (
+                source.storage_allocation(a),
+                destination.storage_allocation(b),
             ) {
-                storage_map
-                    .entry(source_storage)
-                    .or_insert(destination_storage);
-                if let (Some(source_allocation), Some(destination_allocation)) = (
-                    source_shape.storage_allocation(source_storage),
-                    destination_shape.storage_allocation(destination_storage),
-                ) {
-                    allocation_map
-                        .entry(source_allocation)
-                        .or_insert(destination_allocation);
-                }
+                allocations.insert(x, y);
             }
-            queue.push((source_field, destination_field));
         }
     }
 }
@@ -2412,7 +2289,7 @@ fn field_pairs_between(
     result
 }
 
-/// Match enum and frame observations using the same field and capture layout as the
+/// Match enum, callable and frame observations using the same field and capture layout as the
 /// values that contain them. Observation positions belong to one context.
 pub(super) fn observation_pairs(
     source: &ContextShape,
@@ -2420,14 +2297,16 @@ pub(super) fn observation_pairs(
     roots: impl IntoIterator<Item = (SlotId, SlotId)>,
 ) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
-    let mut pending: Vec<_> = roots.into_iter().collect();
-    let mut seen = BTreeSet::new();
-    while let Some((left, right)) = pending.pop() {
-        for (left, right) in field_pairs_between(source, left, destination, right) {
-            if !seen.insert((left, right)) {
-                continue;
-            }
-            if let (Some(a), Some(b)) = (source.frame_value(left), destination.frame_value(right)) {
+    for (left, right) in roots {
+        for (left, right) in value_pairs(source, left, destination, right) {
+            if let (Some(a), Some(b)) = (
+                source.callable_position(left),
+                destination.callable_position(right),
+            ) {
+                pairs.push((a, b));
+            } else if let (Some(a), Some(b)) =
+                (source.frame_value(left), destination.frame_value(right))
+            {
                 if a.body == b.body {
                     pairs.push((a.position, b.position));
                 }
@@ -2444,13 +2323,6 @@ pub(super) fn observation_pairs(
                     pairs.push((a, b));
                 }
             }
-            pending.extend(
-                source
-                    .env_field_slots(left)
-                    .iter()
-                    .copied()
-                    .zip(destination.env_field_slots(right).iter().copied()),
-            );
         }
     }
     pairs
@@ -2645,54 +2517,26 @@ pub fn apply_callable_exit(
     let Some(callee_environment) = callee.shape.env_parameter() else {
         return result;
     };
-    let caller_fields = caller_shape.env_field_slots(caller_callable_slot).to_vec();
-    let callee_fields = callee.shape.env_field_slots(callee_environment).to_vec();
     let mut slot_map: BTreeMap<SlotId, SlotId> = BTreeMap::new();
     let mut storage_map: BTreeMap<StorageRoleId, StorageRoleId> = BTreeMap::new();
     let mut allocation_map: BTreeMap<AllocationRoleId, AllocationRoleId> = BTreeMap::new();
-    for index in 0..caller_fields.len().min(callee_fields.len()) {
-        slot_map.insert(callee_fields[index], caller_fields[index]);
-        if let (Some(callee_storage), Some(caller_storage)) = (
-            callee
-                .shape
-                .env_field_storage(callee_environment)
-                .get(index)
-                .copied(),
-            caller_shape
-                .env_field_storage(caller_callable_slot)
-                .get(index)
-                .copied(),
-        ) {
-            storage_map.insert(callee_storage, caller_storage);
-            if let (Some(callee_allocation), Some(caller_allocation)) = (
-                callee
-                    .shape
-                    .env_field_allocations(callee_environment)
-                    .get(index)
-                    .copied(),
-                caller_shape
-                    .env_field_allocations(caller_callable_slot)
-                    .get(index)
-                    .copied(),
-            ) {
-                allocation_map.insert(callee_allocation, caller_allocation);
-            }
-        }
-    }
-    for index in 0..caller_fields.len().min(callee_fields.len()) {
-        map_env_field_pair(
-            &callee.shape,
-            callee_fields[index],
-            caller_shape,
-            caller_fields[index],
-            &mut slot_map,
-            &mut storage_map,
-            &mut allocation_map,
-        );
-    }
+    map_value_children(
+        &callee.shape,
+        callee_environment,
+        caller_shape,
+        caller_callable_slot,
+        &mut slot_map,
+        &mut storage_map,
+        &mut allocation_map,
+    );
     if slot_map.is_empty() {
         return result;
     }
+    // Replace all mapped captures, including nested ones. A different
+    // implementation may own other fields in the caller's wider layout.
+    let (caller_field_set, caller_storage_set, caller_allocation_set) =
+        preserve_sets(caller_shape, slot_map.values().copied());
+
     // Captured frames own their suspended locals. These use generator-body
     // roles in both contexts, so their slot and storage identities are stable.
     let frame_locals: BTreeSet<_> = slot_map
@@ -2708,66 +2552,8 @@ pub fn apply_callable_exit(
             }
         }
     }
-    // Only the caller fields actually bound to this implementation are replaced.
-    // A sibling implementation may use a longer capture layout; keeping the
-    // unmapped fields preserves its outstanding capture loans across the join.
-    let mapped = caller_fields.len().min(callee_fields.len());
-    let mapped_caller_fields = &caller_fields[..mapped];
-    let caller_field_set: BTreeSet<SlotId> = mapped_caller_fields.iter().copied().collect();
-    let caller_storage_set: BTreeSet<StorageRoleId> = mapped_caller_fields
-        .iter()
-        .flat_map(|slot| caller_shape.footprint(*slot).iter().copied())
-        .collect();
-    let caller_allocation_set: BTreeSet<AllocationRoleId> = caller_storage_set
-        .iter()
-        .filter_map(|role| caller_shape.storage_allocation(*role))
-        .collect();
-
-    // A capture field that the callee left initialized still belongs to the
-    // closure, including any loan it holds. The callee summary describes the
-    // environment through a reference parameter, so it normally carries only
-    // the field's value state, not the caller's holder facts for a captured
-    // reference. Preserve those surviving loan facts across the field
-    // replacement. A field the callee consumed is definitely vacant and must
-    // keep propagating that vacancy instead.
-    let mut preserved_loans: BTreeSet<LoanRoleId> = BTreeSet::new();
-    for index in 0..mapped {
-        let callee_field = callee_fields[index];
-        if !callee_field_preserved(callee_exit, callee_field) {
-            continue;
-        }
-        let caller_field = caller_fields[index];
-        for (_, base) in result.iter() {
-            let Some(may) = base.may() else {
-                continue;
-            };
-            for fact in may {
-                if let MayFact::HeldBy(loan, holder, _) = fact {
-                    if *holder == caller_field {
-                        preserved_loans.insert(*loan);
-                    }
-                }
-            }
-        }
-    }
-    let mut preserved_facts: BTreeMap<crate::analysis::partitions::PartitionKey, Vec<MayFact>> =
-        BTreeMap::new();
-    if !preserved_loans.is_empty() {
-        for (key, base) in result.iter() {
-            let Some(may) = base.may() else {
-                continue;
-            };
-            let facts: Vec<MayFact> = may
-                .iter()
-                .copied()
-                .filter(|fact| fact_mentions_loans(fact, &preserved_loans))
-                .collect();
-            if !facts.is_empty() {
-                preserved_facts.insert(key.clone(), facts);
-            }
-        }
-    }
-
+    // A full field can now hold a different reference. Install its exit
+    // holders instead of restoring the old ones based on fullness alone.
     remove_roles(
         &mut result,
         &caller_field_set,
@@ -2787,17 +2573,21 @@ pub fn apply_callable_exit(
         let Some(target) = result.get_mut(key) else {
             continue;
         };
-        let frame_loans = may
+        let capture_loans = may
             .iter()
             .filter_map(|fact| match fact {
-                MayFact::HeldBy(loan, holder, _) if frame_locals.contains(holder) => Some(*loan),
+                MayFact::HeldBy(loan, holder, _) if slot_map.contains_key(holder) => Some(*loan),
                 _ => None,
             })
             .collect();
         for fact in may {
             if let Some(renamed) = field_may_fact(fact, &slot_map, &storage_map, &allocation_map) {
                 target.insert_may(renamed);
-            } else if fact_mentions_loans(fact, &frame_loans) {
+            } else if !matches!(fact, MayFact::HeldBy(..))
+                && fact_mentions_loans(fact, &capture_loans)
+            {
+                // Targets and loan requirements may refer to external storage.
+                // Unmapped holders are local to the callee or already in the caller.
                 target.insert_may(*fact);
             }
         }
@@ -2805,14 +2595,6 @@ pub fn apply_callable_exit(
             if let Some(renamed) = field_must_fact(fact, &slot_map, &storage_map) {
                 target.insert_must(renamed);
             }
-        }
-    }
-    for (key, facts) in preserved_facts {
-        let Some(base) = result.get_mut(&key) else {
-            continue;
-        };
-        for fact in facts {
-            base.insert_may(fact);
         }
     }
     for (key, exit) in callee_exit.iter() {
@@ -2846,24 +2628,6 @@ pub fn apply_callable_exit(
     }
     result.normalize();
     result
-}
-
-fn callee_field_preserved(callee_exit: &AbstractState, field: SlotId) -> bool {
-    let mut reachable = false;
-    for (_, base) in callee_exit.iter() {
-        let Some(must) = base.must() else {
-            continue;
-        };
-        reachable = true;
-        if must.contains(&MustFact::vacant(field)) || must.contains(&MustFact::field_vacant(field))
-        {
-            return false;
-        }
-        if !must.contains(&MustFact::full(field)) && !must.contains(&MustFact::field_full(field)) {
-            return false;
-        }
-    }
-    reachable
 }
 
 /// Whether a loan has a holder that survives the callee return.
@@ -3010,15 +2774,10 @@ fn returned_lender_targets(
     if mapping.shared_loans.is_empty() {
         return BTreeMap::new();
     }
-    let mut return_slots: BTreeSet<SlotId> = std::iter::once(mapping.callee_return_slot).collect();
-    return_slots.extend(callee.shape.field_descendants(mapping.callee_return_slot));
-    return_slots.extend(
-        callee
-            .shape
-            .env_field_slots(mapping.callee_return_slot)
-            .iter()
-            .copied(),
-    );
+    let return_slots: BTreeSet<_> =
+        super::transfer::subtree_slots(&callee.shape, mapping.callee_return_slot)
+            .into_iter()
+            .collect();
     let mut retargeted = BTreeMap::new();
     for (_, base) in callee_exit.iter() {
         let BaseState::Reachable { may, .. } = base else {
@@ -3281,75 +3040,19 @@ pub fn apply_exit_labeled(
             &BTreeSet::new(),
         )
         .loans;
-        let field_pairs = field_pairs_between(
+        let mut slot_map =
+            BTreeMap::from([(mapping.callee_return_slot, mapping.caller_destination_slot)]);
+        let mut storage_map = BTreeMap::new();
+        let mut allocation_map = BTreeMap::new();
+        map_value_children(
             &callee.shape,
             mapping.callee_return_slot,
             caller_shape,
             mapping.caller_destination_slot,
+            &mut slot_map,
+            &mut storage_map,
+            &mut allocation_map,
         );
-        let mut slot_map: BTreeMap<SlotId, SlotId> = BTreeMap::new();
-        let mut storage_map: BTreeMap<StorageRoleId, StorageRoleId> = BTreeMap::new();
-        let mut allocation_map: BTreeMap<AllocationRoleId, AllocationRoleId> = BTreeMap::new();
-        for (callee_field, caller_field) in field_pairs {
-            slot_map.insert(callee_field, caller_field);
-            if callee_field == mapping.callee_return_slot {
-                continue;
-            }
-            for (callee_storage, caller_storage) in callee
-                .shape
-                .footprint(callee_field)
-                .iter()
-                .copied()
-                .zip(caller_shape.footprint(caller_field).iter().copied())
-            {
-                storage_map.insert(callee_storage, caller_storage);
-                if let (Some(callee_allocation), Some(caller_allocation)) = (
-                    callee.shape.storage_allocation(callee_storage),
-                    caller_shape.storage_allocation(caller_storage),
-                ) {
-                    allocation_map.insert(callee_allocation, caller_allocation);
-                }
-            }
-            map_env_field_pair(
-                &callee.shape,
-                callee_field,
-                caller_shape,
-                caller_field,
-                &mut slot_map,
-                &mut storage_map,
-                &mut allocation_map,
-            );
-        }
-        // A returned callable value carries its capture package in environment
-        // fields, which are not structural children. Map those fields positionally
-        // so a closure returned across a boundary keeps its captures and loans.
-        let callee_return_fields = callee
-            .shape
-            .env_field_slots(mapping.callee_return_slot)
-            .to_vec();
-        let caller_destination_fields = caller_shape
-            .env_field_slots(mapping.caller_destination_slot)
-            .to_vec();
-        for index in 0..callee_return_fields
-            .len()
-            .min(caller_destination_fields.len())
-        {
-            let callee_field = callee_return_fields[index];
-            let caller_field = caller_destination_fields[index];
-            slot_map.insert(callee_field, caller_field);
-            if let (Some(callee_storage), Some(caller_storage)) = (
-                callee.shape.footprint(callee_field).first().copied(),
-                caller_shape.footprint(caller_field).first().copied(),
-            ) {
-                storage_map.insert(callee_storage, caller_storage);
-                if let (Some(callee_allocation), Some(caller_allocation)) = (
-                    callee.shape.storage_allocation(callee_storage),
-                    caller_shape.storage_allocation(caller_storage),
-                ) {
-                    allocation_map.insert(callee_allocation, caller_allocation);
-                }
-            }
-        }
         let mut renamed =
             rename_component_with_roles(&component, &slot_map, &storage_map, &allocation_map);
         summarize_unmapped_fields(&callee.shape, base, &slot_map, &mut renamed.may);
@@ -3611,21 +3314,10 @@ pub fn apply_exit_labeled(
     // callee took over and gains the translated returned roles, so a group the
     // caller never passed keeps blocking recombination.
     let mut return_relation = mapping.return_group_relations.clone();
-    let mut returned_callee_roles: BTreeSet<GroupRoleId> = BTreeSet::new();
-    let return_root = mapping.callee_return_slot;
-    if let Some(role) = callee.shape.group_role(return_root) {
-        returned_callee_roles.insert(role);
-    }
-    for slot in callee.shape.field_descendants(return_root) {
-        if let Some(role) = callee.shape.group_role(slot) {
-            returned_callee_roles.insert(role);
-        }
-    }
-    for slot in callee.shape.env_field_slots(return_root) {
-        if let Some(role) = callee.shape.group_role(*slot) {
-            returned_callee_roles.insert(role);
-        }
-    }
+    let returned_callee_roles: BTreeSet<_> = callee_preserved
+        .iter()
+        .filter_map(|slot| callee.shape.group_role(*slot))
+        .collect();
     // Family fold on the return side: several callee groups may correspond to
     // one caller destination role.
     if let Some(destination_role) = caller_shape.group_role(mapping.caller_destination_slot) {
@@ -3928,8 +3620,6 @@ fn transport_exclusive_target_fields(
     // that mapped callee slot or a caller target slot that crossed the boundary
     // as part of the referent component; both vocabulary domains are
     // authoritative here.
-    // caller target slot that crossed the boundary as part of the referent
-    // component. Both vocabularies are authoritative here.
     let mut caller_changed: BTreeSet<SlotId> = BTreeSet::new();
     for (_, base) in callee_exit.iter() {
         let BaseState::Reachable {

@@ -566,6 +566,20 @@ impl RoleInterpretation {
                         .unwrap_or(ObservationLabel::Inactive);
                     interpretation.labels.push(label);
                 }
+                for local in shape.callable_locals.values() {
+                    let label = activation
+                        .locals
+                        .get(local.index())
+                        .and_then(|cell| machine.storage().value(*cell).ok())
+                        .and_then(|value| match value {
+                            RuntimeValue::Closure { body, .. } => {
+                                Some(ObservationLabel::Closure(*body))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(ObservationLabel::Inactive);
+                    interpretation.labels.push(label);
+                }
             }
         }
 
@@ -1101,6 +1115,9 @@ pub fn observe_parts(
             .or_else(|| cells.first().copied());
         if let Some(root) = root {
             let live = storage.is_live(root);
+            if let Ok(RuntimeValue::Bool(value)) = storage.value(root) {
+                observation.must.insert(MustFact::BoolValue(*slot, *value));
+            }
             let present = storage
                 .cell(root)
                 .map(|entry| entry.is_present())

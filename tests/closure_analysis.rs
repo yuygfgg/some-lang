@@ -1,4 +1,4 @@
-//! Abstract analysis coverage for single-implementation closures.
+//! Abstract analysis coverage for closures and function values.
 //!
 //! The runtime already executes closure environments. These tests exercise the
 //! finite environment-field capability model: construction, capture movement,
@@ -58,6 +58,151 @@ fn has_capability(diagnostics: &[Diagnostic], code: CapabilityCode) -> bool {
     diagnostics
         .iter()
         .any(|d| d.code == DiagnosticCode::Capability(code))
+}
+
+#[test]
+fn returning_a_wrapper_preserves_its_callbacks_captures() {
+    let source = r#"
+        fn defer(f: fn() -> void) -> fn() -> void {
+            || with (g = move f) { g(); }
+        }
+        fn main() -> void {
+            let a: Array<i64> = [3];
+            let work = || with (a = move a) { let v = move a; drop v; };
+            let @wrapped = defer(move work);
+            wrapped();
+        }
+    "#;
+    assert_eq!(output_of(source), b"");
+    let nested = source.replace("defer(move work)", "defer(defer(move work))");
+    assert_eq!(output_of(&nested), b"");
+    assert!(has_capability(
+        &reject(&nested.replace("wrapped();", "wrapped(); wrapped();")),
+        CapabilityCode::ConsumedCapture
+    ));
+    let twice = source.replace("wrapped();", "wrapped(); wrapped();");
+    assert!(has_capability(
+        &reject(&twice),
+        CapabilityCode::ConsumedCapture
+    ));
+}
+
+#[test]
+fn returning_a_wrapper_keeps_the_inner_borrow_live() {
+    let source = r#"
+        fn defer(f: fn() -> i64) -> fn() -> i64 {
+            || with (g = move f) { g() }
+        }
+        fn main() -> void {
+            let @x = 3;
+            let work = || with (p = &x) { *p };
+            let @wrapped = defer(move work);
+            print_i64(wrapped());
+            drop wrapped;
+            x += 1;
+        }
+    "#;
+    assert_eq!(output_of(source), b"3");
+    let conflict = source.replace("drop wrapped;", "");
+    assert!(has_capability(
+        &reject(&conflict),
+        CapabilityCode::ConflictingBorrow
+    ));
+}
+
+#[test]
+fn repeated_calls_use_the_same_selected_function() {
+    let source = r#"
+        fn keep(p: (&i64, &i64)) -> (&i64, &i64) { p }
+        fn flip(p: (&i64, &i64)) -> (&i64, &i64) { (p.1, p.0) }
+        fn twice(@f: fn((&i64, &i64)) -> (&i64, &i64), p: (&i64, &i64)) -> (&i64, &i64) {
+            let one = f(p);
+            f(one)
+        }
+        fn main() -> void {
+            let a = 1;
+            let @b = 2;
+            let f = if (a < b) { keep } else { flip };
+            let r = twice(move f, (&a, &b)).0;
+            b += 1;
+            print_i64(*r);
+        }
+    "#;
+    assert_eq!(output_of(source), b"1");
+    assert_eq!(output_of(&source.replace("a < b", "a > b")), b"1");
+    let once = source.replace("f(one)", "one");
+    assert!(has_capability(
+        &reject(&once),
+        CapabilityCode::ConflictingBorrow
+    ));
+    // Replacing f between calls breaks the correlation. flip followed by
+    // keep returns a reference to b.
+    let replaced = source
+        .replace("a < b", "a > b")
+        .replace("f(one)", "f = keep; f(one)");
+    assert!(has_capability(
+        &reject(&replaced),
+        CapabilityCode::ConflictingBorrow
+    ));
+    // Moving one element out of a family selects one body for the lifetime
+    // of the new holder, even if the array index is unknown to the checker.
+    let indexed = source
+        .replace("fn main()", "fn index() -> i64 { 1 } fn main()")
+        .replace(
+            "let f = if (a < b) { keep } else { flip };",
+            "let @fs: Array<fn((&i64, &i64)) -> (&i64, &i64)> = [keep, flip];
+             let f = move fs[index()];",
+        );
+    assert_eq!(output_of(&indexed), b"1");
+    assert!(has_capability(
+        &reject(&indexed.replace("f(one)", "one")),
+        CapabilityCode::ConflictingBorrow
+    ));
+}
+
+#[test]
+fn replacing_a_capture_updates_the_next_invocation() {
+    let source = r#"
+        fn second(@f: fn() -> &i64) -> &i64 {
+            let first = f();
+            drop first;
+            f()
+        }
+        fn main() -> void {
+            let @a = 1;
+            let @b = 2;
+            let work = || with (x = &a, y = &b) { let old = x; x = y; old };
+            let r = second(move work);
+            a += 1;
+            print_i64(*r);
+        }
+    "#;
+    assert_eq!(output_of(source), b"2");
+    let conflict = source.replace("a += 1", "b += 1");
+    assert!(has_capability(
+        &reject(&conflict),
+        CapabilityCode::ConflictingBorrow
+    ));
+}
+
+#[test]
+fn replacing_a_capture_with_an_argument_transfers_the_borrow() {
+    let source = r#"
+        fn main() -> void {
+            let @a = 1;
+            let @b = 2;
+            let @f = |x: &i64| with (p = &a) { p = x; };
+            f(&b);
+            a += 1;
+            drop f;
+            b += 1;
+        }
+    "#;
+    assert_eq!(output_of(source), b"");
+    assert!(has_capability(
+        &reject(&source.replace("a += 1", "b += 1")),
+        CapabilityCode::ConflictingBorrow
+    ));
 }
 
 #[test]
