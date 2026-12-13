@@ -4,6 +4,7 @@ use super::{
 };
 use crate::ids::*;
 use crate::mir::*;
+use crate::types::prelude::IntrinsicKind;
 use crate::types::{RefMode, TypeKind, TypeSubstitution};
 
 #[path = "operation.rs"]
@@ -14,6 +15,11 @@ mod place;
 #[derive(Clone, Copy)]
 enum Slot {
     Cell(Value),
+    // Addressable, but never owns a resource or participates in a loan graph.
+    Plain(Value),
+    // A numeric projection can be a packed element or a field with a
+    // vacancy bit that participates in its owner's destructor check.
+    Projected(Value),
     Bits(Value),
 }
 
@@ -21,7 +27,7 @@ impl Slot {
     fn read(self, ir: &mut Ir, take: bool) -> Value {
         match self {
             Self::Bits(slot) => ir.load_bits(slot),
-            Self::Cell(cell) => {
+            Self::Cell(cell) | Self::Plain(cell) | Self::Projected(cell) => {
                 ir.call(if take { "rt_take_bits" } else { "rt_bits" }, I64, &[cell])
             }
         }
@@ -33,15 +39,22 @@ impl Slot {
             Self::Cell(cell) => {
                 ir.call("rt_scalar", Void, &[cell, value]);
             }
+            Self::Plain(cell) | Self::Projected(cell) => {
+                ir.call("rt_store_bits", Void, &[cell, value]);
+            }
         }
     }
 
     fn transfer(self, ir: &mut Ir, src: Self, take: bool) {
-        if let (Self::Cell(dst), Self::Cell(src)) = (self, src) {
-            ir.call(if take { "rt_move" } else { "rt_copy" }, Void, &[dst, src]);
-        } else {
-            let bits = src.read(ir, take);
-            self.write(ir, bits);
+        match (self, src) {
+            (Self::Plain(dst), Self::Plain(src)) => ir.copy_plain(dst, src),
+            (Self::Cell(dst) | Self::Plain(dst), Self::Cell(src) | Self::Plain(src)) => {
+                ir.call(if take { "rt_move" } else { "rt_copy" }, Void, &[dst, src]);
+            }
+            _ => {
+                let bits = src.read(ir, take);
+                self.write(ir, bits);
+            }
         }
     }
 }
@@ -59,6 +72,8 @@ pub(super) struct Function<'m, 'a> {
     locals: Vec<Slot>,
     scratch: Vec<Value>,
     next_scratch: usize,
+    projections: Vec<Value>,
+    next_projection: usize,
     args: Value,
 }
 
@@ -94,6 +109,8 @@ impl<'m, 'a> Function<'m, 'a> {
             locals: vec![],
             scratch: vec![],
             next_scratch: 0,
+            projections: vec![],
+            next_projection: 0,
             args,
             bindings: bindings.to_vec(),
             substitution: TypeSubstitution::from_pairs(bindings.iter().copied()),
@@ -101,20 +118,51 @@ impl<'m, 'a> Function<'m, 'a> {
     }
     fn local(&self, id: LocalId) -> Value {
         match self.locals[id.index()] {
-            Slot::Cell(cell) => cell,
-            Slot::Bits(_) => unreachable!("address requested for an unaddressed scalar"),
+            Slot::Cell(cell) | Slot::Plain(cell) => cell,
+            Slot::Bits(_) | Slot::Projected(_) => unreachable!("expected an addressable local"),
         }
     }
     fn slot(&mut self, id: PlaceId) -> Result<Slot> {
         let place = &self.body.places[id];
         if place.is_direct() {
-            Ok(self.locals[place.base.index()])
-        } else {
-            Ok(Slot::Cell(self.place(id)?.0))
+            return Ok(self.locals[place.base.index()]);
         }
+        // An element reference already holds the backing and index. For a
+        // numeric access use that descriptor directly, without a temporary.
+        if matches!(place.projections.as_slice(), [Projection::Dereference]) {
+            let ty = self.concrete(self.body.locals[place.base].ty);
+            if matches!(self.module.types.resolve(ty), TypeKind::Reference { target, .. } if self.packable(*target))
+            {
+                let src = self.local(place.base);
+                return Ok(Slot::Projected(self.module.ir.call(
+                    "rt_unwrap_ref",
+                    Ptr,
+                    &[src],
+                )));
+            }
+        }
+        let (cell, ty) = self.place(id)?;
+        Ok(if self.packable(ty) {
+            Slot::Projected(cell)
+        } else {
+            Slot::Cell(cell)
+        })
     }
     fn concrete(&mut self, ty: TypeId) -> TypeId {
         self.module.types.substitute(ty, &self.substitution)
+    }
+    fn packable(&self, ty: TypeId) -> bool {
+        matches!(
+            self.module.types.resolve(ty),
+            TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Bool
+        )
+    }
+    fn plain_reference(&self, target: TypeId) -> bool {
+        !self.module.track_loans
+            && match self.module.types.resolve(target) {
+                TypeKind::Slice { element } => self.packable(*element),
+                _ => true,
+            }
     }
     fn out(&self) -> Value {
         self.module
@@ -133,6 +181,16 @@ impl<'m, 'a> Function<'m, 'a> {
             self.scratch.push(cell);
         }
         self.scratch[index]
+    }
+    // rt_index and rt_deref can return an unowned view of a packed element.
+    // The view cannot escape the instruction, even when the borrow does.
+    fn projection(&mut self) -> Value {
+        let index = self.next_projection;
+        self.next_projection += 1;
+        if index == self.projections.len() {
+            self.projections.push(self.module.ir.projection_slot());
+        }
+        self.projections[index]
     }
     fn argv(&mut self, values: &[Value]) -> Value {
         if values.is_empty() {
@@ -161,6 +219,47 @@ impl<'m, 'a> Function<'m, 'a> {
         };
         self.module.ir.call(gate, Void, &[out, env, args, target]);
     }
+    // A leaf that only works on scalars and borrows cannot call user code
+    // or park. Expose it to the inliner. Surviving direct calls still pass
+    // through the ordinary machine-frame gates after LLVM optimization.
+    fn direct_leaf(&self, id: BodyId) -> bool {
+        let body = self.module.bodies[&id];
+        body.kind == BodyKind::Function
+            && !self.module.foreign.contains(&id)
+            && body
+                .iter_locals()
+                .all(|(_, local)| match self.module.types.resolve(local.ty) {
+                    TypeKind::Reference { target, .. } => {
+                        match self.module.types.resolve(*target) {
+                            TypeKind::Slice { element } => self.packable(*element),
+                            _ => self.packable(*target),
+                        }
+                    }
+                    TypeKind::Void => true,
+                    _ => self.packable(local.ty),
+                })
+            && body
+                .iter_blocks()
+                .all(|(_, block)| match block.terminator.kind {
+                    TerminatorKind::Call {
+                        target: CallTarget::Intrinsic(id),
+                        ..
+                    } => self
+                        .module
+                        .checked
+                        .program
+                        .definitions
+                        .intrinsic(id)
+                        .is_some_and(|i| {
+                            matches!(
+                                i.intrinsic_kind,
+                                IntrinsicKind::Len | IntrinsicKind::BitCast
+                            )
+                        }),
+                    TerminatorKind::Call { .. } => false,
+                    _ => true,
+                })
+    }
     fn allocate_locals(&mut self) {
         // A scalar with observable storage identity needs an addressable cell.
         // Generator locals also retain their frame representation across yields.
@@ -172,6 +271,8 @@ impl<'m, 'a> Function<'m, 'a> {
                 }
             }
             if matches!(block.terminator.kind, TerminatorKind::Call { target: CallTarget::Direct(id), .. } if self.module.scalars.contains_key(&id))
+                || matches!(block.terminator.kind, TerminatorKind::Call { target: CallTarget::Intrinsic(id), .. }
+                    if self.module.checked.program.definitions.intrinsic(id).is_some_and(|i| matches!(i.intrinsic_kind, IntrinsicKind::Len | IntrinsicKind::BitCast)))
             {
                 continue;
             }
@@ -190,23 +291,33 @@ impl<'m, 'a> Function<'m, 'a> {
                 ))
             } else {
                 let ty = self.concrete(decl.ty);
+                let scalar = self.packable(ty);
+                let plain = match self.module.types.resolve(ty) {
+                    TypeKind::Reference { target, .. } => self.plain_reference(*target),
+                    TypeKind::Void => true,
+                    _ => scalar,
+                };
                 let ir = &mut self.module.ir;
-                let slot = if !addressed[id.index()]
-                    && matches!(
-                        self.module.types.resolve(ty),
-                        TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Bool
-                    ) {
+                let slot = if !addressed[id.index()] && scalar {
                     Slot::Bits(ir.bits_slot())
                 } else {
                     let cell = ir.cell_slot();
                     if decl.role == LocalRole::Environment {
                         ir.call("rt_ref", Void, &[cell, ir.param(self.func, 1)]);
                     }
-                    Slot::Cell(cell)
+                    if plain {
+                        Slot::Plain(cell)
+                    } else {
+                        Slot::Cell(cell)
+                    }
                 };
                 if decl.role == LocalRole::Parameter {
                     let src = ir.array_get(ir.param(self.func, 2), param);
-                    slot.transfer(ir, Slot::Cell(src), true);
+                    if let Slot::Plain(dst) = slot {
+                        ir.copy_plain(dst, src);
+                    } else {
+                        slot.transfer(ir, Slot::Cell(src), true);
+                    }
                     param += 1;
                 }
                 slot
@@ -224,6 +335,7 @@ impl<'m, 'a> Function<'m, 'a> {
             self.module.ir.position(self.blocks[id.index()]);
             for op in &block.operations {
                 self.next_scratch = 0;
+                self.next_projection = 0;
                 self.module.debug.location(
                     self.module.ir.builder,
                     op.source.primary,
@@ -232,6 +344,7 @@ impl<'m, 'a> Function<'m, 'a> {
                 self.operation(&op.kind)?;
             }
             self.next_scratch = 0;
+            self.next_projection = 0;
             self.module.debug.location(
                 self.module.ir.builder,
                 block.terminator.source.primary,
@@ -279,7 +392,13 @@ impl<'m, 'a> Function<'m, 'a> {
         }
         Ok(())
     }
-    fn call_scalar(&mut self, id: BodyId, args: &[CallArgument], dst: Slot) -> Result<()> {
+    fn call_scalar(
+        &mut self,
+        id: BodyId,
+        args: &[CallArgument],
+        destination: PlaceId,
+    ) -> Result<()> {
+        let dst = self.slot(destination)?;
         self.module.instance(id, vec![])?;
         let body = self.module.bodies[&id];
         let callee = scalar::declare(self.module, body);
@@ -287,11 +406,29 @@ impl<'m, 'a> Function<'m, 'a> {
             .iter_locals()
             .filter(|(_, l)| l.role == LocalRole::Parameter);
         let mut values = Vec::with_capacity(args.len());
-        for (arg, (_, param)) in args.iter().zip(params) {
+        for (arg, (param_id, param)) in args.iter().zip(params) {
+            if self.module.product(id, param_id).is_some() {
+                let Operand::Local(src) = arg.operand else {
+                    return Err("missing aggregate argument".into());
+                };
+                if let Some(product) = self.module.product(self.body.id, src) {
+                    for &field in &product.fields {
+                        let ty = scalar::scalar_type(self.module, self.body.locals[field].ty);
+                        let bits = self.locals[field.index()].read(&mut self.module.ir, true);
+                        values.push(ty.decode_bits(&self.module.ir, bits));
+                    }
+                } else {
+                    let cell = self.local(src);
+                    scalar::take_argument(self.module, body, param_id, cell, &mut values);
+                }
+                continue;
+            }
             let ty = scalar::scalar_type(self.module, param.ty);
             let value = match arg.operand {
                 Operand::Local(id) => match self.locals[id.index()] {
-                    Slot::Cell(cell) => ty.take_cell(&mut self.module.ir, cell),
+                    Slot::Cell(cell) | Slot::Plain(cell) | Slot::Projected(cell) => {
+                        ty.take_cell(&mut self.module.ir, cell)
+                    }
                     Slot::Bits(slot) => {
                         ty.decode_bits(&self.module.ir, self.module.ir.load_bits(slot))
                     }
@@ -303,11 +440,29 @@ impl<'m, 'a> Function<'m, 'a> {
             };
             values.push(value);
         }
-        let ty = scalar::scalar_type(self.module, body.locals[body.return_local].ty);
-        let ir = &mut self.module.ir;
-        let result = ir.invoke(callee, &values);
-        let bits = ty.bits(ir, result);
-        dst.write(ir, bits);
+        let result = self.module.ir.invoke(callee, &values);
+        if self.module.product(id, body.return_local).is_some() {
+            let place = &self.body.places[destination];
+            if let Some(product) = self
+                .module
+                .product(self.body.id, place.base)
+                .filter(|_| place.is_direct())
+            {
+                for (i, &field) in product.fields.iter().enumerate() {
+                    let ty = scalar::scalar_type(self.module, self.body.locals[field].ty);
+                    let ir = &mut self.module.ir;
+                    self.locals[field.index()].write(ir, ty.bits(ir, ir.extract(result, i)));
+                }
+            } else if let Slot::Cell(cell) = dst {
+                scalar::write_product(self.module, body, cell, result);
+            } else {
+                return Err("missing aggregate result storage".into());
+            }
+        } else {
+            let ty = scalar::scalar_type(self.module, body.locals[body.return_local].ty);
+            let ir = &mut self.module.ir;
+            dst.write(ir, ty.bits(ir, result));
+        }
         Ok(())
     }
     fn terminator(&mut self, term: &Terminator) -> Result<()> {
@@ -349,14 +504,27 @@ impl<'m, 'a> Function<'m, 'a> {
             } => {
                 if let CallTarget::Direct(id) = target {
                     if self.module.scalars.contains_key(id) {
-                        let dst = self.slot(*destination)?;
-                        self.call_scalar(*id, arguments, dst)?;
+                        self.call_scalar(*id, arguments, *destination)?;
+                        self.module.ir.br(self.blocks[continuation.index()]);
+                        return Ok(());
+                    }
+                }
+                let types: Vec<_> = type_arguments.iter().map(|&ty| self.concrete(ty)).collect();
+                if let CallTarget::Intrinsic(id) = target {
+                    let kind = self
+                        .module
+                        .checked
+                        .program
+                        .definitions
+                        .intrinsic(*id)
+                        .ok_or("unregistered intrinsic")?
+                        .intrinsic_kind;
+                    if self.inline_intrinsic(kind, arguments, *destination, &types)? {
                         self.module.ir.br(self.blocks[continuation.index()]);
                         return Ok(());
                     }
                 }
                 let dest = self.place(*destination)?.0;
-                let types: Vec<_> = type_arguments.iter().map(|&ty| self.concrete(ty)).collect();
                 let args = arguments
                     .iter()
                     .map(|a| self.operand(a.operand))
@@ -365,7 +533,12 @@ impl<'m, 'a> Function<'m, 'a> {
                     CallTarget::Direct(body) => {
                         let callee = self.module.direct(*body, types)?;
                         let argv = self.argv(&args);
-                        self.invoke_callable(*site, callee, dest, self.module.ir.null(), argv);
+                        let env = self.module.ir.null();
+                        if self.direct_leaf(*body) {
+                            self.module.ir.invoke(callee, &[dest, env, argv]);
+                        } else {
+                            self.invoke_callable(*site, callee, dest, env, argv);
+                        }
                     }
                     CallTarget::Callable(place) => {
                         let closure = self.place(*place)?.0;
@@ -454,9 +627,7 @@ impl<'m, 'a> Function<'m, 'a> {
                         // temporary reborrows before recombine_slices can observe
                         // them. Exclusive arguments may back returned views.
                         for (argument, cell) in arguments.iter().zip(args) {
-                            if argument.convention.reference_mode() == Some(RefMode::Shared) {
-                                self.module.ir.call("rt_drop", Void, &[cell]);
-                            }
+                            self.end_shared(argument, cell);
                         }
                     }
                 }
@@ -464,11 +635,18 @@ impl<'m, 'a> Function<'m, 'a> {
             }
             Return | CompleteGenerator => {
                 if self.suspended.is_none() {
-                    Slot::Cell(self.out()).transfer(
-                        &mut self.module.ir,
-                        self.locals[self.body.return_local.index()],
-                        true,
-                    );
+                    let dst = Slot::Cell(self.out());
+                    let ty = self.concrete(self.body.locals[self.body.return_local].ty);
+                    if matches!(self.module.types.resolve(ty), TypeKind::Void) {
+                        let zero = self.module.ir.i64(0);
+                        dst.write(&mut self.module.ir, zero);
+                    } else {
+                        dst.transfer(
+                            &mut self.module.ir,
+                            self.locals[self.body.return_local.index()],
+                            true,
+                        );
+                    }
                 }
                 self.module.ir.br(self.done);
             }
@@ -488,6 +666,53 @@ impl<'m, 'a> Function<'m, 'a> {
             Unreachable => self.module.ir.unreachable(),
         }
         Ok(())
+    }
+
+    fn end_shared(&mut self, argument: &CallArgument, cell: Value) {
+        if argument.convention.reference_mode() == Some(RefMode::Shared)
+            && !matches!(argument.operand, Operand::Local(id) if matches!(self.locals[id.index()], Slot::Plain(_)))
+        {
+            self.module.ir.call("rt_drop", Void, &[cell]);
+        }
+    }
+
+    fn inline_intrinsic(
+        &mut self,
+        kind: IntrinsicKind,
+        args: &[CallArgument],
+        destination: PlaceId,
+        types: &[TypeId],
+    ) -> Result<bool> {
+        let packed = types.first().is_some_and(|&ty| self.packable(ty));
+        match kind {
+            IntrinsicKind::BitCast => {
+                let dst = self.slot(destination)?;
+                let bits = self.bits(args[0].operand)?;
+                dst.write(&mut self.module.ir, bits);
+            }
+            IntrinsicKind::Len => {
+                let dst = self.slot(destination)?;
+                let source = self.operand(args[0].operand)?;
+                let len = self.module.ir.call("rt_len", I64, &[source]);
+                dst.write(&mut self.module.ir, len);
+                self.end_shared(&args[0], source);
+            }
+            IntrinsicKind::Array if packed => {
+                let dst = self.place(destination)?.0;
+                let ir = &mut self.module.ir;
+                ir.call("rt_scalar_array", Ptr, &[dst, ir.i64(0)]);
+            }
+            IntrinsicKind::Push if packed => {
+                let dst = self.slot(destination)?;
+                let array = self.operand(args[0].operand)?;
+                let bits = self.bits(args[1].operand)?;
+                let ir = &mut self.module.ir;
+                ir.call("rt_push_bits", Void, &[array, bits]);
+                dst.write(ir, ir.i64(0));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 

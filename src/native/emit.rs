@@ -9,8 +9,9 @@ use super::debug::DebugInfo;
 use crate::analysis::specialization::{summary_from_type, TypeSummary};
 use crate::analysis::{ContextData, PreparedBodyShape};
 use crate::driver::CheckedProgram;
-use crate::ids::{BodyId, CallSiteId, GenericParamId, ProgramPoint, TypeDefId, TypeId};
-use crate::mir::{BodyKind, TerminatorKind, TypedBody};
+use crate::ids::{BodyId, CallSiteId, GenericParamId, LocalId, ProgramPoint, TypeDefId, TypeId};
+use crate::mir::{BodyKind, CallTarget, TerminatorKind, TypedBody};
+use crate::types::prelude::IntrinsicKind;
 use crate::types::TypeInterner;
 use llvm::{Abi::*, Ir, Value};
 use llvm_sys::prelude::*;
@@ -36,6 +37,7 @@ struct Module<'a> {
     debug: &'a mut DebugInfo,
     types: TypeInterner,
     bodies: BTreeMap<BodyId, &'a TypedBody>,
+    lowered: &'a BTreeMap<BodyId, products::Lowered>,
     functions: BTreeMap<InstanceKey, Value>,
     pending: VecDeque<PendingFunction>,
     hooks: BTreeMap<Value, Value>,
@@ -43,6 +45,7 @@ struct Module<'a> {
     foreign: BTreeSet<BodyId>,
     unverified_callbacks: BTreeMap<BodyId, String>,
     scalars: BTreeMap<BodyId, Option<Value>>,
+    track_loans: bool,
     no_park_calls: BTreeMap<BodyId, BTreeSet<CallSiteId>>,
 }
 
@@ -71,16 +74,49 @@ pub(super) fn emit(
             .bodies_prepared
             .get(body.id)
             .and_then(|prepared| prune_unreachable(body, prepared, entries));
-        let lowered = products::replace(program, pruned.as_ref().unwrap_or(body))?;
-        if let Some(lowered) = lowered.or(pruned) {
-            replacements.insert(body.id, lowered);
+        if let Some(pruned) = pruned {
+            replacements.insert(body.id, pruned);
         }
     }
-    let bodies = program
+    let original = program
         .bodies
         .iter()
         .map(|b| (b.id, replacements.get(&b.id).unwrap_or(b)))
-        .collect();
+        .collect::<BTreeMap<_, _>>();
+    // First allow products across all direct edges. Candidate selection
+    // closes the scalar call graph, including mutually recursive functions.
+    let mut lowered = BTreeMap::new();
+    for (&id, &body) in &original {
+        if !foreign.contains(&id) {
+            if let Some(split) = products::replace(program, body, true, |_| true)? {
+                lowered.insert(id, split);
+            }
+        }
+    }
+    fn bodies<'a>(
+        original: &BTreeMap<BodyId, &'a TypedBody>,
+        lowered: &'a BTreeMap<BodyId, products::Lowered>,
+    ) -> BTreeMap<BodyId, &'a TypedBody> {
+        original
+            .iter()
+            .map(|(&id, &body)| (id, lowered.get(&id).map_or(body, |l| &l.body)))
+            .collect::<BTreeMap<_, _>>()
+    }
+    let scalars = scalar::candidates(checked, &bodies(&original, &lowered), &foreign);
+    // Mixed functions keep their original ABI but can pass split locals
+    // directly to a scalar callee. Other edges still require owning cells.
+    for id in lowered.keys().copied().collect::<Vec<_>>() {
+        if !scalars.contains_key(&id) {
+            if let Some(split) = products::replace(program, original[&id], false, |callee| {
+                scalars.contains_key(&callee)
+            })? {
+                lowered.insert(id, split);
+            } else {
+                lowered.remove(&id);
+            }
+        }
+    }
+    let bodies = bodies(&original, &lowered);
     // Each synchronous callback returns into a live C frame. Check the work
     // described by its model independently of the opaque C implementation.
     let mut unverified_callbacks = BTreeMap::new();
@@ -90,13 +126,13 @@ pub(super) fn emit(
             unverified_callbacks.insert(body, error);
         }
     }
-    let scalars = scalar::candidates(checked, &bodies, &foreign);
     let mut module = Module {
         checked,
         debug,
         ir: Ir::new(raw)?,
         types: program.types.clone(),
         bodies,
+        lowered: &lowered,
         functions: BTreeMap::new(),
         pending: VecDeque::new(),
         hooks: BTreeMap::new(),
@@ -104,6 +140,7 @@ pub(super) fn emit(
         foreign,
         unverified_callbacks,
         scalars,
+        track_loans: false,
         no_park_calls: checked.report.analysis.no_park_calls(),
     };
     let main = program.entry_main().ok_or("missing main")?;
@@ -133,6 +170,18 @@ pub(super) fn emit(
     })
     .collect::<Result<Vec<_>>>()?;
     module.ir.call("rt_variant_ids", Void, &ids);
+    // Only consuming slice recombination can observe the loan graph.
+    module.track_loans = module.bodies.values().any(|body| {
+        body.iter_blocks().any(|(_, block)| {
+            matches!(block.terminator.kind, TerminatorKind::Call {
+                target: CallTarget::Intrinsic(id), ..
+            } if program.definitions.intrinsic(id).is_some_and(|i|
+                i.intrinsic_kind == IntrinsicKind::RecombineSlices))
+        })
+    });
+    if module.track_loans {
+        module.ir.call("rt_track_loans", Void, &[]);
+    }
     if module.scalars.contains_key(&main_id) {
         let main_body = module.bodies[&main_id];
         let scalar_entry = scalar::declare(&mut module, main_body);
@@ -258,7 +307,10 @@ fn prune_unreachable(
     pruned
 }
 
-impl Module<'_> {
+impl<'a> Module<'a> {
+    fn product(&self, body: BodyId, local: LocalId) -> Option<&'a products::Product> {
+        self.lowered.get(&body)?.products.get(&local)
+    }
     fn abort(&mut self, reason: &str, span: crate::ids::Span) {
         let location = self.checked.program.sources.display_location(span);
         let detail = location.map(|at| format!("{reason} at {at}"));

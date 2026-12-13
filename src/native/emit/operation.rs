@@ -5,7 +5,7 @@ impl Function<'_, '_> {
     pub(super) fn operand(&mut self, op: Operand) -> Result<Value> {
         match op {
             Operand::Local(id) => match self.locals[id.index()] {
-                Slot::Cell(cell) => Ok(cell),
+                Slot::Cell(cell) | Slot::Plain(cell) | Slot::Projected(cell) => Ok(cell),
                 src @ Slot::Bits(_) => {
                     let dst = self.scratch();
                     Slot::Cell(dst).transfer(&mut self.module.ir, src, false);
@@ -26,7 +26,7 @@ impl Function<'_, '_> {
         if let Some(bits) = constant_bits(constant) {
             dst.write(ir, ir.i64(bits));
         } else {
-            let Slot::Cell(cell) = dst else {
+            let (Slot::Cell(cell) | Slot::Plain(cell)) = dst else {
                 return Err("byte string in a scalar slot".into());
             };
             let bytes = pool.bytes(id).ok_or("missing constant bytes")?;
@@ -88,8 +88,19 @@ impl Function<'_, '_> {
             } => {
                 let (src, _, parent) = self.place_with_parent(*source)?;
                 let (dst, ty) = self.place(*destination)?;
-                let is_slice = matches!(self.module.types.resolve(ty),TypeKind::Reference{target,..}
-                    if matches!(self.module.types.resolve(*target),TypeKind::Slice{..}));
+                let mut is_slice = false;
+                if let TypeKind::Reference { target, .. } = self.module.types.resolve(ty) {
+                    is_slice = matches!(self.module.types.resolve(*target), TypeKind::Slice { .. });
+                    if self.plain_reference(*target) {
+                        let borrow = if is_slice {
+                            "rt_plain_slice"
+                        } else {
+                            "rt_plain_ref"
+                        };
+                        self.module.ir.call(borrow, Void, &[dst, src]);
+                        return Ok(());
+                    }
+                }
                 self.module.ir.call(
                     "rt_borrow",
                     Void,
@@ -114,6 +125,22 @@ impl Function<'_, '_> {
                 destination,
             } => {
                 let (dst, ty) = self.place(*destination)?;
+                if let AggregateKind::Array { element } = kind {
+                    let element = self.concrete(*element);
+                    if self.packable(element) {
+                        let values = fields
+                            .iter()
+                            .map(|&f| self.bits(f))
+                            .collect::<Result<Vec<_>>>()?;
+                        let ir = &mut self.module.ir;
+                        let data =
+                            ir.call("rt_scalar_array", Ptr, &[dst, ir.i64(values.len() as u64)]);
+                        for (i, bits) in values.into_iter().enumerate() {
+                            ir.init_bits(data, i, bits);
+                        }
+                        return Ok(());
+                    }
+                }
                 let fields = fields
                     .iter()
                     .copied()
@@ -221,11 +248,15 @@ impl Function<'_, '_> {
                     Operand::Constant(id) => self.constant(dst, id)?,
                 }
             }
-            Drop { target, .. } => {
-                if let Slot::Cell(cell) = self.slot(*target)? {
+            Drop { target, .. } => match self.slot(*target)? {
+                Slot::Cell(cell) => {
                     self.module.ir.call("rt_drop", Void, &[cell]);
                 }
-            }
+                Slot::Projected(cell) => {
+                    self.module.ir.call("rt_clear_bits", Void, &[cell]);
+                }
+                _ => {}
+            },
             Cleanup { set, .. } => {
                 let set = self
                     .module

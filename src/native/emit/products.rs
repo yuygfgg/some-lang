@@ -1,12 +1,22 @@
 //! Replace unaddressed local products with their scalar fields before LLVM lowering.
 use super::Result;
 use crate::driver::CompiledProgram;
-use crate::ids::{LocalId, PlaceId, TypeId};
+use crate::ids::{BodyId, LocalId, PlaceId, TypeId};
 use crate::mir::*;
 use crate::types::TypeKind;
 use std::collections::BTreeMap;
 
 type Shape = Vec<(Projection, TypeId)>;
+
+pub(super) struct Product {
+    pub ty: TypeId,
+    pub fields: Vec<LocalId>,
+}
+
+pub(super) struct Lowered {
+    pub body: TypedBody,
+    pub products: BTreeMap<LocalId, Product>,
+}
 
 fn shape(program: &CompiledProgram, ty: TypeId) -> Option<Shape> {
     let fields: Shape = match program.types.resolve(ty) {
@@ -43,13 +53,17 @@ fn shape(program: &CompiledProgram, ty: TypeId) -> Option<Shape> {
 fn eligible<'a>(
     b: &TypedBody,
     shapes: &'a BTreeMap<TypeId, Shape>,
+    scalar_abi: bool,
+    scalar_call: impl Fn(BodyId) -> bool,
 ) -> BTreeMap<LocalId, &'a Shape> {
     let mut locals: BTreeMap<_, _> = b
         .iter_locals()
         .filter_map(|(id, d)| {
             shapes
                 .get(&d.ty)
-                .filter(|_| matches!(d.role, LocalRole::Binding | LocalRole::Temporary))
+                .filter(|_| {
+                    scalar_abi || matches!(d.role, LocalRole::Binding | LocalRole::Temporary)
+                })
                 .map(|shape| (id, shape))
         })
         .collect();
@@ -126,6 +140,16 @@ fn eligible<'a>(
                 });
             }
         }
+        if let TerminatorKind::Call {
+            target: CallTarget::Direct(callee),
+            ref type_arguments,
+            ..
+        } = block.terminator.kind
+        {
+            if type_arguments.is_empty() && scalar_call(callee) {
+                continue;
+            }
+        }
         visit_terminator_operands(&block.terminator.kind, &mut |arg| {
             if let Operand::Local(l) = arg {
                 exclude(*l)
@@ -137,8 +161,7 @@ fn eligible<'a>(
             }
         });
     }
-    // Parameters and return locals start in the cell ABI. Propagate those
-    // and every other escape only through the affected copies and moves.
+    // Propagate each escape only through the affected copies and moves.
     let mut excluded: Vec<_> = transfers
         .keys()
         .filter(|id| !locals.contains_key(id))
@@ -154,7 +177,12 @@ fn eligible<'a>(
     locals
 }
 
-pub(super) fn replace(program: &CompiledProgram, body: &TypedBody) -> Result<Option<TypedBody>> {
+pub(super) fn replace(
+    program: &CompiledProgram,
+    body: &TypedBody,
+    scalar_abi: bool,
+    scalar_call: impl Fn(BodyId) -> bool,
+) -> Result<Option<Lowered>> {
     if body.kind != BodyKind::Function {
         return Ok(None);
     }
@@ -165,7 +193,7 @@ pub(super) fn replace(program: &CompiledProgram, body: &TypedBody) -> Result<Opt
         .into_iter()
         .filter_map(|ty| shape(program, ty).map(|shape| (ty, shape)))
         .collect();
-    let eligible = eligible(body, &shapes);
+    let eligible = eligible(body, &shapes, scalar_abi, scalar_call);
     if eligible.is_empty() {
         return Ok(None);
     }
@@ -187,6 +215,7 @@ pub(super) fn replace(program: &CompiledProgram, body: &TypedBody) -> Result<Opt
                     .locals
                     .alloc(LocalDecl {
                         ty: *ty,
+                        role: LocalRole::Temporary,
                         ..d.clone()
                     })
                     .map_err(|e| e.to_string())?
@@ -274,5 +303,20 @@ pub(super) fn replace(program: &CompiledProgram, body: &TypedBody) -> Result<Opt
             }
         }
     }
-    Ok(Some(result))
+    let products = fields
+        .into_iter()
+        .map(|(id, entries)| {
+            (
+                id,
+                Product {
+                    ty: body.locals[id].ty,
+                    fields: entries.into_iter().map(|(local, _)| local).collect(),
+                },
+            )
+        })
+        .collect();
+    Ok(Some(Lowered {
+        body: result,
+        products,
+    }))
 }

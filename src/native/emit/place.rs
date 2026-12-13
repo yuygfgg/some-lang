@@ -128,7 +128,8 @@ impl Function<'_, '_> {
                         TypeKind::Internal(_) => ty,
                         _ => return Err(format!("invalid dereference in {place}")),
                     };
-                    cell = self.module.ir.call("rt_deref", Ptr, &[cell]);
+                    let projection = self.projection();
+                    cell = self.module.ir.call("rt_deref", Ptr, &[cell, projection]);
                 }
                 (Projection::Index(index) | Projection::IndexCursor(index), kind) => {
                     if let TypeKind::InlineArray { length, .. } = kind {
@@ -141,7 +142,11 @@ impl Function<'_, '_> {
                     }
                     ty = self.element(ty)?;
                     let bits = self.index_bits(*index)?;
-                    cell = self.module.ir.call("rt_index", Ptr, &[cell, bits]);
+                    let projection = self.projection();
+                    cell = self
+                        .module
+                        .ir
+                        .call("rt_index", Ptr, &[cell, bits, projection]);
                 }
                 (Projection::Subslice { start, end }, _) => {
                     let mut bound = |local: &Option<LocalId>, default| match local {
@@ -151,7 +156,7 @@ impl Function<'_, '_> {
                     let start = bound(start, 0)?;
                     let end_present = end.is_some();
                     let end = bound(end, 0)?;
-                    let dst = self.scratch();
+                    let dst = self.projection();
                     self.module.ir.call(
                         "rt_slice",
                         Void,

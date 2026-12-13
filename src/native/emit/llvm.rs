@@ -12,6 +12,7 @@ pub(super) enum Abi {
     Float,
     Double,
     Ptr,
+    Product(LLVMTypeRef),
 }
 
 pub(super) struct Ir {
@@ -72,6 +73,30 @@ impl Ir {
             LLVMBuildStore(self.builder, bits, slot);
         }
     }
+    pub fn init_bits(&self, data: Value, index: usize, bits: Value) {
+        unsafe {
+            let mut offset = self.i64(index as u64);
+            let slot = LLVMBuildGEP2(
+                self.builder,
+                self.ty(Abi::I64),
+                data,
+                &mut offset,
+                1,
+                c"".as_ptr(),
+            );
+            self.store_bits(slot, bits);
+        }
+    }
+    pub fn projection_slot(&self) -> Value {
+        unsafe { self.fixed_slot(self.cell, self.i64(1), c"projection") }
+    }
+    pub fn copy_plain(&self, dst: Value, src: Value) {
+        // A moved-from plain local cannot be read again until reinitialized.
+        unsafe {
+            let v = LLVMBuildLoad2(self.builder, self.cell, src, c"".as_ptr());
+            LLVMBuildStore(self.builder, v, dst);
+        }
+    }
     pub fn cell_slot(&self) -> Value {
         unsafe {
             let slot = self.fixed_slot(self.cell, self.i64(1), c"cell");
@@ -89,8 +114,32 @@ impl Ir {
                 Abi::Float => LLVMFloatTypeInContext(self.ctx),
                 Abi::Double => LLVMDoubleTypeInContext(self.ctx),
                 Abi::Ptr => LLVMPointerTypeInContext(self.ctx, 0),
+                Abi::Product(ty) => ty,
             }
         }
+    }
+    pub fn product_type(&self, fields: impl Iterator<Item = Abi>) -> Abi {
+        let mut types = fields.map(|f| self.ty(f)).collect::<Vec<_>>();
+        unsafe {
+            Abi::Product(LLVMStructTypeInContext(
+                self.ctx,
+                types.as_mut_ptr(),
+                types.len() as u32,
+                0,
+            ))
+        }
+    }
+    pub fn product(&self, ty: Abi, fields: impl Iterator<Item = Value>) -> Value {
+        unsafe {
+            let mut v = LLVMGetPoison(self.ty(ty));
+            for (i, field) in fields.enumerate() {
+                v = LLVMBuildInsertValue(self.builder, v, field, i as u32, c"".as_ptr());
+            }
+            v
+        }
+    }
+    pub fn extract(&self, value: Value, index: usize) -> Value {
+        unsafe { LLVMBuildExtractValue(self.builder, value, index as u32, c"".as_ptr()) }
     }
     pub fn function(&self, name: &str, ret: Abi, args: &[Abi], internal: bool) -> Value {
         let mut args: Vec<_> = args.iter().map(|a| self.ty(*a)).collect();

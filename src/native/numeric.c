@@ -111,22 +111,24 @@ __attribute__((always_inline)) uint64_t rt_binary(int op, int kind, uint64_t lef
     switch (op) {
         COMPARE(a, b);
     case ADD:
-        result = a + b;
-        break;
     case SUB:
-        result = a - b;
-        break;
     case MUL:
+        // Use the machine overflow flag for the full-width operation.
+        // Narrow integers additionally check the result against their range.
         if (signed_type(kind)) {
-            int64_t product;
-            if (__builtin_mul_overflow((int64_t)a, (int64_t)b, &product))
+            int64_t x = (int64_t)a, y = (int64_t)b, value;
+            if (op == ADD ? __builtin_add_overflow(x, y, &value)
+                : op == SUB ? __builtin_sub_overflow(x, y, &value)
+                            : __builtin_mul_overflow(x, y, &value))
                 rt_abort("integer overflow");
-            result = product;
+            result = value;
         } else {
-            uint64_t product;
-            if (__builtin_mul_overflow((uint64_t)a, (uint64_t)b, &product))
+            uint64_t x = (uint64_t)a, y = (uint64_t)b, value;
+            if (op == ADD ? __builtin_add_overflow(x, y, &value)
+                : op == SUB ? __builtin_sub_overflow(x, y, &value)
+                            : __builtin_mul_overflow(x, y, &value))
                 rt_abort("integer overflow");
-            result = product;
+            result = value;
         }
         break;
     case DIV:

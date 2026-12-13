@@ -202,21 +202,97 @@ pub(super) fn scalar_type(module: &Module<'_>, ty: TypeId) -> Scalar {
     Scalar::of(module.types.resolve(ty)).expect("scalar body has only scalar locals")
 }
 
+fn parameters(module: &Module<'_>, body: &TypedBody) -> Vec<LocalId> {
+    let mut params = Vec::new();
+    for (id, local) in body.iter_locals() {
+        if local.role == LocalRole::Parameter {
+            if let Some(product) = module.product(body.id, id) {
+                params.extend_from_slice(&product.fields);
+            } else {
+                params.push(id);
+            }
+        }
+    }
+    params
+}
+
+fn result_abi(module: &Module<'_>, body: &TypedBody) -> Abi {
+    if let Some(product) = module.product(body.id, body.return_local) {
+        return module.ir.product_type(
+            product
+                .fields
+                .iter()
+                .map(|&id| scalar_type(module, body.locals[id].ty).abi()),
+        );
+    }
+    match scalar_type(module, body.locals[body.return_local].ty) {
+        Scalar::Unit => Abi::Void,
+        ty => ty.abi(),
+    }
+}
+
+/// The erased callable ABI still transfers ownership of a whole product.
+pub(super) fn take_argument(
+    module: &mut Module<'_>,
+    body: &TypedBody,
+    id: LocalId,
+    cell: Value,
+    args: &mut Vec<Value>,
+) {
+    if let Some(product) = module.product(body.id, id) {
+        for (index, &field) in product.fields.iter().enumerate() {
+            let ty = scalar_type(module, body.locals[field].ty);
+            let ir = &mut module.ir;
+            let src = ir.call("rt_field", Abi::Ptr, &[cell, ir.i64(index as u64)]);
+            args.push(ty.take_cell(ir, src));
+        }
+        module.ir.call("rt_drop", Abi::Void, &[cell]);
+    } else {
+        let ty = scalar_type(module, body.locals[id].ty);
+        args.push(ty.take_cell(&mut module.ir, cell));
+    }
+}
+
+pub(super) fn write_product(module: &mut Module<'_>, body: &TypedBody, dst: Value, result: Value) {
+    let product = module.product(body.id, body.return_local).unwrap();
+    let (shape, tag) = match module.types.resolve(product.ty) {
+        TypeKind::Tuple(_) => (0, 0),
+        TypeKind::Nominal { definition, .. } => (3, definition.index()),
+        _ => unreachable!("unexpected product result"),
+    };
+    let ir = &mut module.ir;
+    ir.call(
+        "rt_agg",
+        Abi::Void,
+        &[
+            dst,
+            ir.i32(shape),
+            ir.i32(tag),
+            ir.i64(product.fields.len() as u64),
+            ir.null(),
+        ],
+    );
+    for (index, &field) in product.fields.iter().enumerate() {
+        let ty = scalar_type(module, body.locals[field].ty);
+        let ir = &mut module.ir;
+        let dest = ir.call("rt_field", Abi::Ptr, &[dst, ir.i64(index as u64)]);
+        ir.call(
+            "rt_scalar",
+            Abi::Void,
+            &[dest, ty.bits(ir, ir.extract(result, index))],
+        );
+    }
+}
+
 pub(super) fn declare(module: &mut Module<'_>, body: &TypedBody) -> Value {
     if let Some(f) = module.scalars[&body.id] {
         return f;
     }
-    let params = body
-        .iter_locals()
-        .filter(|(_, l)| l.role == LocalRole::Parameter)
-        .map(|(_, l)| scalar_type(module, l.ty).abi())
+    let params = parameters(module, body)
+        .into_iter()
+        .map(|id| scalar_type(module, body.locals[id].ty).abi())
         .collect::<Vec<_>>();
-    let result = scalar_type(module, body.locals[body.return_local].ty);
-    let abi = if result == Scalar::Unit {
-        Abi::Void
-    } else {
-        result.abi()
-    };
+    let abi = result_abi(module, body);
     let f = module.ir.function(
         &format!("sl_scalar_{}", body.id.index()),
         abi,
@@ -235,37 +311,42 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
         .wrapper(module.ir.builder, wrapper, body.id, module.checked);
     module.ir.position(module.ir.block(wrapper, "entry"));
     let mut args = Vec::new();
-    for (_, local) in body
+    for (i, (id, _)) in body
         .iter_locals()
         .filter(|(_, l)| l.role == LocalRole::Parameter)
+        .enumerate()
     {
-        let cell = module.ir.array_get(module.ir.param(wrapper, 2), args.len());
-        let ty = scalar_type(module, local.ty);
-        args.push(ty.take_cell(&mut module.ir, cell));
+        let cell = module.ir.array_get(module.ir.param(wrapper, 2), i);
+        take_argument(module, body, id, cell, &mut args);
     }
     let ret = module.ir.invoke(function, &args);
-    let bits = result.bits(&module.ir, ret);
-    module
-        .ir
-        .call("rt_scalar", Abi::Void, &[module.ir.param(wrapper, 0), bits]);
+    let out = module.ir.param(wrapper, 0);
+    if module.product(body.id, body.return_local).is_some() {
+        write_product(module, body, out, ret);
+    } else {
+        let bits = result.bits(&module.ir, ret);
+        module.ir.call("rt_scalar", Abi::Void, &[out, bits]);
+    }
     module.ir.ret(None);
 
     module.debug.clear(module.ir.builder);
     module.debug.function(function, body.id, module.checked);
     module.ir.position(module.ir.block(function, "entry"));
     let mut slots = Vec::new();
-    let mut param = 0;
     for (_, local) in body.iter_locals() {
         let ty = scalar_type(module, local.ty);
         let slot =
             unsafe { LLVMBuildAlloca(module.ir.builder, module.ir.ty(ty.abi()), c"".as_ptr()) };
-        if local.role == LocalRole::Parameter {
-            unsafe {
-                LLVMBuildStore(module.ir.builder, module.ir.param(function, param), slot);
-            }
-            param += 1;
-        }
         slots.push((ty, slot));
+    }
+    for (i, id) in parameters(module, body).into_iter().enumerate() {
+        unsafe {
+            LLVMBuildStore(
+                module.ir.builder,
+                module.ir.param(function, i as u32),
+                slots[id.index()].1,
+            );
+        }
     }
     let blocks = body
         .iter_blocks()
@@ -316,10 +397,16 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
                 continuation,
                 ..
             } => {
-                let args = arguments
-                    .iter()
-                    .map(|a| frame.operand(a.operand).map(|(_, v)| v))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut args = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    if let Operand::Local(id) = arg.operand {
+                        if let Some(product) = frame.module.product(body.id, id) {
+                            args.extend(product.fields.iter().map(|&field| frame.load(field).1));
+                            continue;
+                        }
+                    }
+                    args.push(frame.operand(arg.operand)?.1);
+                }
                 let local = body.places[*destination].base;
                 let result_type = frame.slots[local.index()].0;
                 let ret = match target {
@@ -350,13 +437,32 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
                     },
                     _ => unreachable!("unsupported scalar call"),
                 };
-                if result_type != Scalar::Unit {
+                if let Some(product) = frame.module.product(body.id, local).filter(|_| {
+                    matches!(target, CallTarget::Direct(id) if {
+                        let callee = frame.module.bodies[id];
+                        frame.module.product(*id, callee.return_local).is_some()
+                    })
+                }) {
+                    for (i, &field) in product.fields.iter().enumerate() {
+                        frame.store(field, frame.module.ir.extract(ret, i));
+                    }
+                } else if result_type != Scalar::Unit {
                     frame.store(local, ret);
                 }
                 frame.module.ir.br(blocks[continuation.index()]);
             }
             TerminatorKind::Return => {
-                let v = (result != Scalar::Unit).then(|| frame.load(body.return_local).1);
+                let v = if let Some(product) = frame.module.product(body.id, body.return_local) {
+                    let abi = result_abi(frame.module, body);
+                    Some(
+                        frame
+                            .module
+                            .ir
+                            .product(abi, product.fields.iter().map(|&id| frame.load(id).1)),
+                    )
+                } else {
+                    (result != Scalar::Unit).then(|| frame.load(body.return_local).1)
+                };
                 frame.module.ir.ret(v);
             }
             TerminatorKind::Abort => frame
