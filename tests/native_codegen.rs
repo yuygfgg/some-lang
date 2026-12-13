@@ -25,7 +25,68 @@ fn llvm(checked: &CheckedProgram, optimize: bool) -> String {
         },
     )
     .unwrap();
-    std::fs::read_to_string(path).unwrap()
+    let ir = std::fs::read_to_string(path).unwrap();
+    for legacy in [
+        "%struct.rt_cell",
+        "@rt_agg(",
+        "@rt_field(",
+        "@rt_index(",
+        "@rt_bits(",
+        "@rt_scalar(",
+    ] {
+        assert!(!ir.contains(legacy), "legacy ABI in generated IR: {legacy}");
+    }
+    ir
+}
+
+#[test]
+fn recursive_array_element_layout_is_resolved_at_allocation() {
+    check(
+        r#"
+        struct Branch<T> { children: Array<Branch<Array<T>>>; value: T; }
+        fn main() -> void {
+            let leaf: Branch<Array<i64>> = Branch {
+                children: array::<Branch<Array<Array<i64>>>>(), value: [7, 8]
+            };
+            let @tree: Branch<i64> = Branch {
+                children: array::<Branch<Array<i64>>>(), value: 3
+            };
+            push(&mut tree.children, move leaf);
+            print_i64(tree.children[0].value[1] + tree.value);
+        }
+        "#,
+        b"11",
+    );
+}
+
+#[test]
+fn a_slice_leaf_receives_a_pointer_and_length_and_loads_bytes_directly() {
+    let checked = check(
+        r#"
+        fn first(xs: &[u8]) -> u8 { xs[0] }
+        fn main() -> void {
+            let bytes: Array<u8> = [65, 66];
+            print_i64(first(&bytes[1..]) as i64);
+        }
+        "#,
+        b"66",
+    );
+    let ir = llvm(&checked, false);
+    let id = checked.program.body_of[&checked.program.definitions.value("first").unwrap().def_id];
+    let name = format!("define internal i8 @sl_native_{}_", id.index());
+    let function = ir.split_once(&name).unwrap().1.split_once("\n}").unwrap().0;
+    assert!(
+        function
+            .lines()
+            .next()
+            .unwrap()
+            .contains("(ptr %0, i64 %1)"),
+        "{function}"
+    );
+    assert!(function.contains("load i8, ptr"), "{function}");
+    assert!(!function.contains("call void @rt_drop("), "{function}");
+    assert!(!function.contains("@rt_borrow_loan("), "{function}");
+    assert!(ir.contains("icmp ult i64"), "missing bounds check");
 }
 
 #[test]
@@ -60,8 +121,7 @@ fn products_cross_direct_recursive_and_erased_calls() {
             body.contains("call { i64, double, i1 } @sl_scalar_") && body.contains("insertvalue")
         })
         .expect("recursive scalar body");
-    assert!(!repeat.contains("%struct.rt_cell"), "{repeat}");
-    assert!(!repeat.contains("@rt_agg("), "{repeat}");
+    assert!(!repeat.contains("@rt_copy("), "{repeat}");
 }
 
 #[test]
@@ -95,10 +155,10 @@ fn packed_elements_support_moves_growth_and_escaping_mutable_references() {
     "#;
     let checked = check(source, b"235137");
     let ir = llvm(&checked, false);
-    assert!(ir.contains("call ptr @rt_scalar_array("));
-    assert!(ir.contains("call void @rt_push_bits("));
+    assert!(ir.contains("call void @rt_array_init("));
+    assert!(ir.contains("call ptr @rt_array_append("));
     assert!(!ir.contains("call void @prelude_push("));
-    assert!(!ir.contains("call void @rt_track_loans("));
+    assert!(!ir.contains("call ptr @rt_borrow_loan("));
 }
 
 #[test]
@@ -139,7 +199,7 @@ fn live_slice_tracking_is_preserved_for_recombination() {
         }
     "#;
     let checked = check(source, b"6");
-    assert!(llvm(&checked, false).contains("call void @rt_track_loans("));
+    assert!(llvm(&checked, false).contains("call ptr @rt_borrow_loan("));
 }
 
 #[test]
@@ -194,7 +254,12 @@ fn a_borrowed_sum_has_no_per_element_heap_allocation() {
     // The optimizer may inline the entire sum into the language entry.
     for name in ["main", "sum"] {
         let id = checked.program.body_of[&checked.program.definitions.value(name).unwrap().def_id];
-        let symbol = format!("@sl_body_{}_", id.index());
+        let prefix = if name == "sum" {
+            "sl_native"
+        } else {
+            "sl_body"
+        };
+        let symbol = format!("@{prefix}_{}_", id.index());
         let function = ir
             .split("\ndefine ")
             .find(|f| f.lines().next().unwrap().contains(&symbol));

@@ -116,7 +116,7 @@ C               mark(uint8_t *dst,  size_t n)    int32_t
 
 The first call to `mark_first` in `main` passes `buf[0..0]`. Although the original array has two elements, this slice has length 0. The C function must check `n` before deciding whether it can write. The second call passes the entire array, so `n` is 2. After the write, the two bytes are 65 and 66, corresponding to the characters A and B.
 
-The adapter copies the slice contents into a contiguous buffer, calls the C function with that buffer, and after a normal return copies the writable region back. The C function therefore does not need to know the internal layout of a some-lang array. **The passed pointer is valid only for the duration of this call.** If the external library must continue using the data after returning, it must copy the data into storage it manages before returning.
+A native build passes the slice's contiguous bytes directly to C. The interpreter sends the bytes to its C host process and copies the writable region back after a normal return. The C function receives the same pointer and length parameters on both backends. **The passed pointer is valid only for the duration of this call.** If the external library needs the bytes later, it must copy them into storage it owns before returning.
 
 ### Describing Writes in the Model
 

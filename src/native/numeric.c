@@ -1,5 +1,5 @@
 // Native numeric ABI. Integer values occupy their low N bits. Floating values
-// retain their IEEE bit patterns when stored in a language cell.
+// retain their IEEE bit patterns across register and memory transfers.
 #include "rt.h"
 #include <stdbool.h>
 #include <string.h>

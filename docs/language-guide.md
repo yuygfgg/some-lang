@@ -1574,7 +1574,7 @@ Note that a blocking C call still occupies its worker thread; for asynchronous C
 | `&mut [u8]` parameter | `uint8_t *ptr, size_t len` |
 | `fn(A, B) -> R` parameter | Function pointer + separate `void *ctx` |
 
-some-lang does not expose C struct layouts; use a thin C shim to interact with C structs or platform-specific types. Byte slices are copied into contiguous storage before the C call (and copied back on return for `&mut [u8]`); C code must not retain slice or callback pointers after returning. Callback arguments and returns must be scalars or opaque handles (or `void` return).
+Use a thin C shim to interact with C structs or platform-specific types. A native build passes the contiguous bytes of a slice directly to C. The interpreter sends a copy to its C host process and copies writable bytes back on return. In both cases, C code must respect the slice bounds and must not retain slice or callback pointers after returning. Callback arguments and results must be scalars or opaque handles, and callbacks may also return `void`.
 
 The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../packages/sqlite/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
 

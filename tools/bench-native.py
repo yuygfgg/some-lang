@@ -1,9 +1,9 @@
-"""Compare native executables with equivalent C programs at -O2.
+"""Compare native executables with overflow-checked C programs at -O2.
 
 Run after cargo build --release. Pass --baseline PATH to include an older
 some-lang compiler. Timings include process startup and output, exclude builds,
-and use a single worker. The C programs use ordinary unchecked arithmetic on
-inputs chosen to stay in range.
+and use a single worker. Clang traps on signed and unsigned integer overflow.
+The optimizer can remove checks it proves unnecessary.
 """
 
 import argparse
@@ -16,13 +16,21 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# -ftrapv covers signed arithmetic. Array lengths, capacities and allocation
+# sizes use size_t, so check unsigned overflow too, without a sanitizer runtime.
+C_FLAGS = (
+    "-O2",
+    "-ftrapv",
+    "-fsanitize=unsigned-integer-overflow",
+    "-fsanitize-trap=unsigned-integer-overflow",
+)
 CASES = {
     "scalar": (
         (ROOT / "tests/support/scalar_loop.lang").read_text(),
         """
         int64_t run(void) {
             int64_t x = 1;
-            for (int i = 0; i < 4000000; ++i) x = x * 48271 % 2147483647;
+            for (int64_t i = 0; i < 4000000; ++i) x = x * 48271 % 2147483647;
             return x;
         }
         """,
@@ -46,7 +54,7 @@ CASES = {
         }
         int64_t run(void) {
             Point p = {1, 2};
-            for (int i = 0; i < 500000; ++i) p = step(p, i);
+            for (int64_t i = 0; i < 500000; ++i) p = step(p, i);
             return p.x;
         }
         """,
@@ -75,7 +83,7 @@ CASES = {
         int64_t run(void) {
             int64_t *a = NULL, s = 0;
             size_t n = 0, cap = 0;
-            for (int i = 0; i < 200000; ++i) {
+            for (int64_t i = 0; i < 200000; ++i) {
                 if (n == cap) {
                     cap = cap ? cap * 2 : 1;
                     a = realloc(a, cap * sizeof(*a));
@@ -83,7 +91,7 @@ CASES = {
                 }
                 a[n++] = i;
             }
-            for (int i = 0; i < 10; ++i) s += sum(a, n);
+            for (int64_t i = 0; i < 10; ++i) s += sum(a, n);
             free(a);
             return s;
         }
@@ -106,7 +114,7 @@ CASES = {
         }
         int64_t run(void) {
             int64_t a[] = {1, 2, 3, 4};
-            for (int i = 0; i < 500000; ++i) update(a, 4);
+            for (int64_t i = 0; i < 500000; ++i) update(a, 4);
             return a[0] + a[1] + a[2] + a[3];
         }
         """,
@@ -122,12 +130,12 @@ def measure(directory, compilers, clang, rounds, source, c_source):
     )
     for name, compiler in compilers.items():
         subprocess.run([compiler, "build", "main.lang", "-O2", "-o", name], cwd=directory, check=True)
-    subprocess.run([clang, "-O2", "main.c", "-o", "c"], cwd=directory, check=True)
+    subprocess.run([clang, *C_FLAGS, "main.c", "-o", "c_checked"], cwd=directory, check=True)
     env = dict(os.environ, SOME_WORKERS="1")
-    timings = {name: [] for name in [*compilers, "c"]}
+    timings = {name: [] for name in [*compilers, "c_checked"]}
     order = list(timings)
     shuffle = random.Random(1).shuffle
-    expected = subprocess.check_output([directory / "c"], env=env)
+    expected = subprocess.check_output([directory / "c_checked"], env=env)
     for iteration in range(rounds + 1):
         shuffle(order)
         for name in order:
@@ -154,7 +162,7 @@ def main():
     if options.baseline:
         compilers["baseline"] = options.baseline.resolve()
     compilers["native"] = options.compiler.resolve()
-    print("median ms", *compilers, "c", sep="\t")
+    print("median ms", *compilers, "c_checked", sep="\t")
     with tempfile.TemporaryDirectory(prefix="some-bench-") as tmp:
         for name, programs in CASES.items():
             times = measure(Path(tmp), compilers, options.clang, options.rounds, *programs)

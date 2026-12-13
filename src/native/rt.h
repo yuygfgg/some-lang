@@ -1,88 +1,92 @@
 #pragma once
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
-typedef struct rt_cell rt_cell;
-typedef void (*rt_hook)(rt_cell *);
-typedef void (*rt_visitor)(rt_cell *, void *);
+// Immutable, per-type metadata emitted by the compiler. Values never carry a
+// dynamic type tag. Only an enum's own discriminant selects its live payload.
+typedef struct sl_type sl_type;
 typedef struct {
-    void (*drop)(void *);
-    void *(*clone)(void *);
-    void (*visit)(void *, rt_visitor, void *);
-} rt_ops;
+    const sl_type *type;
+    size_t offset;
+    uint32_t tag;  // Variant index + 1 for enum payloads, zero for records.
+    uint32_t flag; // Offset of the field's initialization flags, or zero.
+} sl_field;
 
-rt_cell *rt_new(void);
-rt_cell **rt_new_slots(size_t count);
-void rt_free(rt_cell *);
-void rt_drop(rt_cell *);
-void rt_cleanup(uint64_t count, rt_cell **cells);
-void rt_cleanup_components(uint64_t count, rt_cell **cells);
-void rt_copy(rt_cell *dst, rt_cell *src);
-void rt_move(rt_cell *dst, rt_cell *src);
-void rt_ref(rt_cell *dst, rt_cell *target);
-void rt_borrow(rt_cell *dst, rt_cell *target, rt_cell *parent, int32_t is_slice);
-rt_cell *rt_deref(rt_cell *, rt_cell *projection);
-rt_cell *rt_unwrap_ref(rt_cell *);
-rt_cell *rt_field(rt_cell *, uint64_t position);
-rt_cell *rt_index(rt_cell *, uint64_t index, rt_cell *projection);
-uint64_t *rt_scalar_array(rt_cell *, uint64_t count);
-void rt_plain_ref(rt_cell *, rt_cell *target);
-void rt_plain_slice(rt_cell *, rt_cell *target);
-void rt_push_bits(rt_cell *, uint64_t bits);
-void rt_slice(rt_cell *dst, rt_cell *source, uint64_t start, uint64_t end, int32_t end_present);
-void rt_agg(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook);
-void rt_ensure(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook);
-int32_t rt_tag(rt_cell *);
-void rt_scalar(rt_cell *, uint64_t bits);
-void rt_store_bits(rt_cell *, uint64_t bits);
-void rt_clear_bits(rt_cell *);
-uint64_t rt_bits(rt_cell *);
-uint64_t rt_take_bits(rt_cell *);
-uint8_t *rt_ffi_read_bytes(rt_cell *view, size_t *len);
-void rt_ffi_write_bytes(rt_cell *view, const uint8_t *bytes);
-uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result);
-void rt_bytes(rt_cell *, const unsigned char *, uint64_t len);
-void rt_external_set(rt_cell *, void *, const rt_ops *);
-void *rt_external_get(rt_cell *, const rt_ops *);
-void *rt_take_external(rt_cell *, const rt_ops *);
-void rt_opt(rt_cell *dst, rt_cell *item);
-void rt_track_loans(void);
+// A record with a destructor starts with a live byte followed by one flag
+// per independently initializable leaf. Plain nested records and inline
+// arrays share the parent's flags. A nested destructor has its own header.
+struct sl_type {
+    size_t size;
+    uint32_t kind, count;
+    const sl_field *fields;
+    void (*hook)(void *);
+};
+
+enum sl_kind {
+    SL_SCALAR = 0, SL_REF = 1, SL_SLICE = 2, SL_RECORD = 3, SL_ENUM = 4,
+    SL_INLINE = 5, SL_ARRAY = 6, SL_BOX = 7, SL_CLOSURE = 8, SL_GENERATOR = 9,
+    SL_TASK = 10, SL_ATOMIC = 11, SL_SHARED = 12, SL_CLAIM = 13, SL_MATRIX = 14,
+    SL_ROWS = 15
+};
+
+typedef struct {
+    void *data;
+    void *loan;
+} sl_ref;
+
+typedef struct {
+    void *data;
+    size_t len;
+    void *origin;
+    void *loan;
+} sl_slice;
+
+typedef struct {
+    void *data;
+    size_t len, capacity;
+} sl_array;
+
+typedef void (*sl_visit)(void *, const sl_type *, void *);
+void sl_handle_drop(void *slot, uint32_t kind);
+void sl_handle_copy(void *dst, void *src, uint32_t kind);
+void sl_handle_visit(void *slot, uint32_t kind, sl_visit visit, void *context);
+void sl_call(void *out, void *closure_slot, void **args);
+
+// Move and copy initialize vacant storage. Drop vacates the value in place.
+void rt_drop(void *addr, const sl_type *type);
+void rt_move(void *dst, void *src, const sl_type *type);
+void rt_copy(void *dst, void *src, const sl_type *type);
+void rt_cleanup(size_t count, void **roots, const sl_type **types, int32_t reverse);
+void rt_opt(void *out, const sl_type *type, void *item);
 void rt_variant_ids(int32_t some, int32_t none, int32_t ok, int32_t err, int32_t invalid,
-                    int32_t layout_mismatch, int32_t incomplete_coverage);
-void prelude_matrix_from_values(rt_cell *dst, rt_cell *row_count, rt_cell *column_count, rt_cell *values);
-void prelude_matrix_rows(rt_cell *dst, rt_cell *source);
-void prelude_row_count(rt_cell *dst, rt_cell *rows);
-void prelude_column_count(rt_cell *dst, rt_cell *rows);
-void prelude_split_rows(rt_cell *dst, rt_cell *whole, rt_cell *index);
-void prelude_take_row(rt_cell *dst, rt_cell *remaining);
-void prelude_append_rows(rt_cell *dst, rt_cell *target, rt_cell *rows);
-void prelude_recombine_rows(rt_cell *dst, rt_cell *left, rt_cell *right);
-void prelude_try_row_layout(rt_cell *dst, rt_cell *rows, rt_cell *layout);
-void prelude_element_mut(rt_cell *dst, rt_cell *rows, rt_cell *row_index, rt_cell *column);
-void prelude_atomic(rt_cell *dst, rt_cell *initial);
-void prelude_atomic_load(rt_cell *dst, rt_cell *cell);
-void prelude_atomic_store(rt_cell *dst, rt_cell *cell, rt_cell *value);
-void prelude_atomic_exchange(rt_cell *dst, rt_cell *cell, rt_cell *value);
-void prelude_atomic_compare_exchange(rt_cell *dst, rt_cell *cell, rt_cell *expected, rt_cell *desired);
-void prelude_atomic_fetch_add(rt_cell *dst, rt_cell *cell, rt_cell *amount, int32_t width, int32_t sign);
-void prelude_atomic_fetch_sub(rt_cell *dst, rt_cell *cell, rt_cell *amount, int32_t width, int32_t sign);
-void prelude_shared(rt_cell *dst, rt_cell *item);
-void prelude_retain(rt_cell *dst, rt_cell *handle);
-void prelude_try_claim(rt_cell *dst, rt_cell *handle);
-void prelude_claim_mut(rt_cell *dst, rt_cell *claim);
-void prelude_release(rt_cell *dst, rt_cell *owner);
-void prelude_publish(rt_cell *dst, rt_cell *owner);
-void prelude_parse_i64(rt_cell *dst, rt_cell *text);
-void prelude_array(rt_cell *dst);
-uint64_t rt_len(rt_cell *source);
-void prelude_push(rt_cell *dst, rt_cell *array, rt_cell *item_value);
-void prelude_remove(rt_cell *dst, rt_cell *array, rt_cell *index);
-void prelude_clear(rt_cell *dst, rt_cell *array);
-void prelude_boxed(rt_cell *dst, rt_cell *payload);
-void prelude_unbox(rt_cell *dst, rt_cell *owner);
-void prelude_split_at(rt_cell *dst, rt_cell *whole, rt_cell *index);
-void prelude_recombine_slices(rt_cell *dst, rt_cell *first, rt_cell *second);
+                    int32_t mismatch, int32_t incomplete);
+
 _Noreturn void rt_abort(const char *reason);
 uint64_t rt_unary(int op, int kind, uint64_t bits);
 uint64_t rt_binary(int op, int kind, uint64_t left, uint64_t right);
 uint64_t rt_cast(int from, int to, uint64_t bits);
+
+void rt_free_buffer(void *data);
+void rt_array_init(sl_array *dst, size_t len, const sl_type *element);
+void *rt_array_append(sl_array *array, const sl_type *element);
+void *rt_box_data(void *slot);
+void *rt_borrow_loan(void *parent, int32_t is_slice);
+
+// Each argument points to storage with its source type's concrete layout.
+// The caller drops the arguments after the call, including temporary borrows.
+typedef void sl_intrinsic(void *dst, const sl_type *dst_ty, const sl_type *item_ty, void **args);
+sl_intrinsic prelude_remove, prelude_clear, prelude_boxed, prelude_unbox;
+sl_intrinsic prelude_split_at, prelude_recombine_slices, prelude_parse_i64;
+sl_intrinsic prelude_matrix_from_values, prelude_matrix_rows;
+sl_intrinsic prelude_row_count, prelude_column_count, prelude_split_rows;
+sl_intrinsic prelude_take_row, prelude_append_rows, prelude_recombine_rows;
+sl_intrinsic prelude_try_row_layout, prelude_element_mut;
+sl_intrinsic prelude_atomic, prelude_atomic_load, prelude_atomic_store;
+sl_intrinsic prelude_atomic_exchange, prelude_atomic_compare_exchange;
+sl_intrinsic prelude_shared, prelude_retain, prelude_try_claim;
+sl_intrinsic prelude_claim_mut, prelude_publish, prelude_release;
+sl_intrinsic prelude_ffi_is_null;
+void prelude_atomic_fetch_add(void *dst, const sl_type *dst_ty, const sl_type *item_ty,
+                              void **args, int32_t sign);
+void prelude_atomic_fetch_sub(void *dst, const sl_type *dst_ty, const sl_type *item_ty,
+                              void **args, int32_t sign);

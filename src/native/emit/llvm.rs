@@ -19,7 +19,6 @@ pub(super) struct Ir {
     pub builder: LLVMBuilderRef,
     ctx: LLVMContextRef,
     module: LLVMModuleRef,
-    cell: LLVMTypeRef,
     externs: BTreeMap<&'static str, Value>,
     bytes: BTreeMap<Vec<u8>, Value>,
 }
@@ -29,21 +28,16 @@ impl Drop for Ir {
     }
 }
 impl Ir {
-    pub fn new(module: LLVMModuleRef) -> Result<Self, String> {
+    pub fn new(module: LLVMModuleRef) -> Self {
         unsafe {
             let ctx = LLVMGetModuleContext(module);
-            let cell = LLVMGetTypeByName2(ctx, c"struct.rt_cell".as_ptr());
-            if cell.is_null() || LLVMTypeIsSized(cell) == 0 {
-                return Err("runtime bitcode does not define the layout of struct rt_cell".into());
-            }
-            Ok(Self {
+            Self {
                 builder: LLVMCreateBuilderInContext(ctx),
                 ctx,
                 module,
-                cell,
                 externs: BTreeMap::new(),
                 bytes: BTreeMap::new(),
-            })
+            }
         }
     }
     // Keep fixed slots above any calls that LLVM can inline and split into
@@ -62,46 +56,108 @@ impl Ir {
         LLVMDisposeBuilder(entry);
         slot
     }
-    pub fn bits_slot(&self) -> Value {
-        unsafe { self.fixed_slot(self.ty(Abi::I64), self.i64(1), c"bits") }
-    }
-    pub fn load_bits(&self, slot: Value) -> Value {
-        unsafe { LLVMBuildLoad2(self.builder, self.ty(Abi::I64), slot, c"".as_ptr()) }
-    }
-    pub fn store_bits(&self, slot: Value, bits: Value) {
+    pub fn slot(&self, abi: Abi, size: u64) -> Value {
         unsafe {
-            LLVMBuildStore(self.builder, bits, slot);
+            let slot = self.fixed_slot(self.ty(abi), self.i64(size), c"local");
+            LLVMSetAlignment(slot, 8);
+            slot
         }
     }
-    pub fn init_bits(&self, data: Value, index: usize, bits: Value) {
+    pub fn load(&self, abi: Abi, addr: Value) -> Value {
         unsafe {
-            let mut offset = self.i64(index as u64);
-            let slot = LLVMBuildGEP2(
+            if matches!(abi, Abi::Int(1)) {
+                let byte = LLVMBuildLoad2(self.builder, self.ty(Abi::Int(8)), addr, c"".as_ptr());
+                LLVMBuildTrunc(self.builder, byte, self.ty(abi), c"".as_ptr())
+            } else {
+                LLVMBuildLoad2(self.builder, self.ty(abi), addr, c"".as_ptr())
+            }
+        }
+    }
+    pub fn store(&self, addr: Value, value: Value) {
+        unsafe {
+            // C _Bool and byte-wide element storage require canonical 0/1.
+            let value = if LLVMTypeOf(value) == self.ty(Abi::Int(1)) {
+                LLVMBuildZExt(self.builder, value, self.ty(Abi::Int(8)), c"".as_ptr())
+            } else {
+                value
+            };
+            LLVMBuildStore(self.builder, value, addr);
+        }
+    }
+    pub fn zero(&self, dst: Value, size: u64) {
+        self.fill(dst, 0, size);
+    }
+    pub fn fill(&self, dst: Value, byte: u8, size: u64) {
+        unsafe {
+            LLVMBuildMemSet(self.builder, dst, self.byte(byte), self.i64(size), 1);
+        }
+    }
+    pub fn copy(&self, dst: Value, src: Value, size: u64) {
+        unsafe {
+            LLVMBuildMemCpy(self.builder, dst, 1, src, 1, self.i64(size));
+        }
+    }
+    pub fn byte(&self, v: u8) -> Value {
+        unsafe { LLVMConstInt(self.ty(Abi::Int(8)), u64::from(v), 0) }
+    }
+    pub fn offset(&self, addr: Value, bytes: u64) -> Value {
+        if bytes == 0 {
+            addr
+        } else {
+            self.at(addr, self.i64(bytes), 1)
+        }
+    }
+    pub fn at(&self, addr: Value, index: Value, stride: u64) -> Value {
+        unsafe {
+            let mut offset = LLVMBuildMul(self.builder, index, self.i64(stride), c"".as_ptr());
+            LLVMBuildGEP2(
                 self.builder,
-                self.ty(Abi::I64),
-                data,
+                self.ty(Abi::Int(8)),
+                addr,
                 &mut offset,
                 1,
                 c"".as_ptr(),
+            )
+        }
+    }
+    pub fn sub(&self, a: Value, b: Value) -> Value {
+        unsafe { LLVMBuildSub(self.builder, a, b, c"".as_ptr()) }
+    }
+    pub fn cmp(&self, op: LLVMIntPredicate, a: Value, b: Value) -> Value {
+        unsafe { LLVMBuildICmp(self.builder, op, a, b, c"".as_ptr()) }
+    }
+    pub fn origin(&self, data: Value, owner: Value) -> Value {
+        let empty = self.cmp(LLVMIntPredicate::LLVMIntEQ, data, self.null());
+        unsafe { LLVMBuildSelect(self.builder, empty, owner, data, c"".as_ptr()) }
+    }
+    pub fn branch(&self, cond: Value, yes: Block, no: Block) {
+        unsafe {
+            LLVMBuildCondBr(self.builder, cond, yes, no);
+        }
+    }
+    pub fn constant_struct(&self, fields: &mut [Value]) -> Value {
+        unsafe { LLVMConstStructInContext(self.ctx, fields.as_mut_ptr(), fields.len() as u32, 0) }
+    }
+    pub fn private_global(&self, initial: Value, name: &std::ffi::CStr) -> Value {
+        unsafe {
+            let global = LLVMAddGlobal(self.module, LLVMTypeOf(initial), name.as_ptr());
+            LLVMSetInitializer(global, initial);
+            LLVMSetGlobalConstant(global, 1);
+            LLVMSetLinkage(global, LLVMLinkage::LLVMPrivateLinkage);
+            global
+        }
+    }
+    pub fn constant_table(&self, fields: &mut [Value]) -> Value {
+        if fields.is_empty() {
+            return self.null();
+        }
+        unsafe {
+            let array = LLVMConstArray2(
+                LLVMTypeOf(fields[0]),
+                fields.as_mut_ptr(),
+                fields.len() as u64,
             );
-            self.store_bits(slot, bits);
-        }
-    }
-    pub fn projection_slot(&self) -> Value {
-        unsafe { self.fixed_slot(self.cell, self.i64(1), c"projection") }
-    }
-    pub fn copy_plain(&self, dst: Value, src: Value) {
-        // A moved-from plain local cannot be read again until reinitialized.
-        unsafe {
-            let v = LLVMBuildLoad2(self.builder, self.cell, src, c"".as_ptr());
-            LLVMBuildStore(self.builder, v, dst);
-        }
-    }
-    pub fn cell_slot(&self) -> Value {
-        unsafe {
-            let slot = self.fixed_slot(self.cell, self.i64(1), c"cell");
-            LLVMBuildStore(self.builder, LLVMConstNull(self.cell), slot);
-            slot
+            self.private_global(array, c"sl_table")
         }
     }
     pub(super) fn ty(&self, k: Abi) -> LLVMTypeRef {
@@ -148,7 +204,7 @@ impl Ir {
             let f = LLVMAddFunction(self.module, CString::new(name).unwrap().as_ptr(), ty);
             // The scalar runtime is inlined into these bodies. Keep the target
             // attributes consistent with the Clang bitcode used in this module.
-            let runtime = LLVMGetNamedFunction(self.module, c"rt_bits".as_ptr());
+            let runtime = LLVMGetNamedFunction(self.module, c"rt_drop".as_ptr());
             for key in [c"target-cpu", c"target-features", c"tune-cpu"] {
                 let attr = LLVMGetStringAttributeAtIndex(
                     runtime,
@@ -183,19 +239,6 @@ impl Ir {
     }
     pub fn position(&self, b: Block) {
         unsafe { LLVMPositionBuilderAtEnd(self.builder, b) }
-    }
-    /// Insert compiler-generated setup without attributing it to the MIR instruction.
-    pub fn setup_in<T>(&mut self, block: Block, emit: impl FnOnce(&mut Self) -> T) -> T {
-        unsafe {
-            let saved = LLVMGetInsertBlock(self.builder);
-            let location = LLVMGetCurrentDebugLocation2(self.builder);
-            LLVMSetCurrentDebugLocation2(self.builder, std::ptr::null_mut());
-            self.position(block);
-            let result = emit(self);
-            self.position(saved);
-            LLVMSetCurrentDebugLocation2(self.builder, location);
-            result
-        }
     }
     pub fn invoke(&self, f: Value, args: &[Value]) -> Value {
         unsafe {

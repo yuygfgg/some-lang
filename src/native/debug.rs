@@ -95,6 +95,16 @@ impl DebugInfo {
         id: BodyId,
         checked: &CheckedProgram,
     ) {
+        self.subprogram(function, id, checked, false);
+    }
+
+    fn subprogram(
+        &mut self,
+        function: LLVMValueRef,
+        id: BodyId,
+        checked: &CheckedProgram,
+        wrapper: bool,
+    ) {
         if self.builder.is_null() {
             return;
         }
@@ -122,10 +132,15 @@ impl DebugInfo {
             .unwrap_or_else(|| Span::empty(p.file, 0));
         let span = p.sources.original_span(span);
         let file = self.files[&span.file];
-        let line = p
-            .sources
-            .line_col(span.file, span.start)
-            .map_or(1, |p| p.display_line());
+        // Gate adapters have no source frame of their own. Line zero keeps
+        // real inlined locations while excluding the adapter from traces.
+        let line = if wrapper {
+            0
+        } else {
+            p.sources
+                .line_col(span.file, span.start)
+                .map_or(1, |p| p.display_line())
+        };
         unsafe {
             let ty = LLVMDIBuilderCreateSubroutineType(self.builder, file, null_mut(), 0, 0);
             self.scope = LLVMDIBuilderCreateFunction(
@@ -156,7 +171,7 @@ impl DebugInfo {
         id: BodyId,
         checked: &CheckedProgram,
     ) {
-        self.function(function, id, checked);
+        self.subprogram(function, id, checked, true);
         if !self.scope.is_null() {
             unsafe {
                 let loc =

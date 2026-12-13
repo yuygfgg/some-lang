@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <time.h>
 
-extern void sl_test_entry(rt_cell *, rt_cell *, rt_cell **);
+extern void sl_test_entry(void *, void *, void **);
 
 typedef struct script script;
 struct script {
@@ -12,15 +12,15 @@ struct script {
     unsigned calls;
 };
 
-void sl_test_step(rt_cell *out, rt_cell *env, rt_cell **args) {
+void sl_test_step(void *out, void *env, void **args) {
     (void)args;
-    script *s = (script *)env;
+    script *s = env;
     *(sl_task_stack **)out = s->step(s);
     ++s->calls;
 }
 
 static sl_task *spawn_script(script *s) {
-    return sl_scheduler_spawn(sl_test_entry, NULL, (rt_cell *)s);
+    return sl_scheduler_spawn(sl_test_entry, 0, s);
 }
 
 // A join cycle is only a stall after its last runnable sibling finishes.
@@ -93,6 +93,10 @@ static bool child_started;
 static unsigned published;
 static sl_task *child;
 static pthread_t parent_thread;
+typedef struct {
+    uint8_t tag;
+    uint64_t payload[4];
+} task_result;
 
 static sl_task_stack *publisher(script *s) {
     assert(s->calls == 0);
@@ -105,6 +109,9 @@ static sl_task_stack *publisher(script *s) {
         checked(pthread_cond_wait(&registered, &pool->lock));
     pthread_mutex_unlock(&pool->lock);
     published = 42;
+    task_result result = {7, {1, 2, 3, UINT64_MAX}};
+    assert((uintptr_t)running->stack.out % _Alignof(task_result) == 0);
+    memcpy(running->stack.out, &result, sizeof(result));
     return NULL;
 }
 
@@ -112,7 +119,7 @@ static sl_task_stack *parallel_join(script *s) {
     if (s->calls == 0) {
         parent_thread = pthread_self();
         static script child_script = { publisher };
-        child = spawn_script(&child_script);
+        child = sl_scheduler_spawn(sl_test_entry, sizeof(task_result), &child_script);
         scheduler *pool = running->owner->pool;
         pthread_mutex_lock(&pool->lock);
         while (!child_started) checked(pthread_cond_wait(&started, &pool->lock));
@@ -124,7 +131,10 @@ static sl_task_stack *parallel_join(script *s) {
     }
     assert(s->calls == 1 && published == 42);
     assert(pthread_equal(pthread_self(), parent_thread));
-    sl_scheduler_take_result(child);
+    task_result result;
+    sl_scheduler_take_result(child, &result);
+    assert(result.tag == 7 && result.payload[0] == 1 && result.payload[1] == 2 &&
+           result.payload[2] == 3 && result.payload[3] == UINT64_MAX);
     return NULL;
 }
 
@@ -159,8 +169,8 @@ static sl_task_stack *select_many(script *s) {
         return sl_scheduler_select(set, &selected[0]);
     }
     assert(s->calls == 1 && selected[0] == 1);
-    sl_scheduler_take_result(observers[0]);
-    sl_scheduler_take_result(observers[1]);
+    sl_scheduler_take_result(observers[0], NULL);
+    sl_scheduler_take_result(observers[1], NULL);
     checked(pthread_join(producer, NULL));
     some_selector_cancel(set);
     assert(some_selector_add(set, left) == -1);
@@ -213,7 +223,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "select") == 0) s.step = select_many;
     else if (strcmp(argv[1], "race") == 0) s.step = race_two_signals;
     else return 1;
-    sl_run_root(NULL, (rt_cell *)&s, NULL, sl_test_entry);
+    sl_run_root(NULL, &s, NULL, sl_test_entry);
     if (left) {
         // The losing event's producer still owns a reference after teardown.
         checked(pthread_create(&producer, NULL, later_wake, left));

@@ -1,6 +1,7 @@
 //! A per-execution C process owns foreign pointers, threads and live C frames.
 //! Terminating an execution can abandon a blocked shim or an active callback
 //! without unwinding through C or leaving it running against a new machine.
+mod adapter;
 mod build;
 mod process;
 use crate::{

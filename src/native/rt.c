@@ -1,111 +1,20 @@
 #define _POSIX_C_SOURCE 200809L
-#include "calls.h"
-#include <inttypes.h>
+#include "rt.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Generated code owns cells. A vacant cell has no value to destroy.
-// Growable aggregates keep stable child cells. Scalar arrays need only the
-// low bits of each value. A projected scalar place is instruction-local, and
-// a borrow copies its (backing, index) into the persistent reference.
-enum kind {
-    VACANT,
-    SCALAR,
-    ELEMENT,
-    ELEMENT_REF,
-    REFERENCE,
-    SEQUENCE,
-    SLICE,
-    RANGE,
-    MATRIX,
-    ROWS,
-    ATOMIC_CELL,
-    SHARED,
-    CLAIM,
-    EXTERNAL,
-    EMPTY_VARIANT
-};
-enum shape { TUPLE, INLINE, ARRAY, RECORD, VARIANT, BOX };
-typedef struct chunk chunk;
-typedef struct {
-    size_t len, capacity;
-    union {
-        rt_cell **items;
-        uint64_t *bits;
-    };
-    atomic_size_t refs;
-    chunk *chunks;
-    bool growable, packed;
-} sequence;
-typedef struct {
-    sequence *seq;
-    size_t start, len;
-    // Literal views point directly into the module's constant data. They
-    // have no sequence to retain and cannot be borrowed for writing.
-    const unsigned char *literal;
-} slice;
-typedef struct {
-    sequence *seq;
-    size_t rows, cols;
-} matrix;
-typedef struct {
-    matrix matrix;
-    size_t len;
-    size_t *indices;
-} rowview;
-typedef struct group group;
-// Only slice loans need a runtime identity. Recombination observes whether a
-// descendant still holds part of either input, even through an element borrow.
-typedef struct loan {
-    atomic_size_t refs, children;
-    struct loan *parents[2];
-    struct loan *release_next;
-} loan;
-struct rt_cell {
-    enum kind kind;
-    enum shape shape;
-    int32_t tag;
-    rt_hook hook;
-    loan *provenance;
-    union {
-        uint64_t bits;
-        struct {
-            sequence *seq;
-            size_t index;
-            const unsigned char *literal;
-        } element;
-        rt_cell *ref;
-        sequence *seq;
-        slice slice;
-        matrix matrix;
-        rowview rows;
-        _Atomic uint64_t *atomic;
-        group *group;
-        struct {
-            void *ptr;
-            const rt_ops *ops;
-        } ext;
-    } v;
-};
+// Layouts emitted by the compiler use the data model shared by the native targets.
+_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8, "unsupported native word size");
+_Static_assert(sizeof(sl_type) == 32 && sizeof(sl_field) == 24, "invalid type descriptor");
+_Static_assert(sizeof(sl_ref) == 16 && sizeof(sl_slice) == 32 && sizeof(sl_array) == 24,
+               "invalid native view layout");
 
-struct chunk {
-    chunk *next;
-    rt_cell cells[];
-};
-
-struct group {
-    atomic_size_t refs;
-    atomic_bool claimed;
-    rt_cell payload;
-};
-
-static int32_t opt_some, opt_none, result_ok, result_err, parse_invalid, layout_error,
+static uint32_t opt_some, opt_none, result_ok, result_err, parse_invalid, layout_error,
     layout_incomplete;
-static bool track_loans;
-void rt_track_loans(void) { track_loans = true; }
+
 void rt_variant_ids(int32_t some, int32_t none, int32_t ok, int32_t err, int32_t invalid,
                     int32_t mismatch, int32_t incomplete) {
     opt_some = some;
@@ -125,10 +34,37 @@ static void *allocate(size_t n, size_t size) {
         rt_abort("allocation failed");
     return p;
 }
-rt_cell *rt_new(void) { return allocate(1, sizeof(rt_cell)); }
+
+static void *with_payload(size_t header, size_t size) {
+    if (size > SIZE_MAX - header)
+        rt_abort("allocation size overflow");
+    return allocate(1, header + size);
+}
+
+static void *at(void *base, size_t offset) {
+    // A zero-length array need not have an allocation.
+    return offset ? (unsigned char *)base + offset : base;
+}
+
+static void *referent(void *arg) { return ((sl_ref *)arg)->data; }
+
+static void *handle(void *slot) {
+    void *p;
+    memcpy(&p, slot, sizeof(p));
+    return p;
+}
+
+static void set_handle(void *slot, void *p) { memcpy(slot, &p, sizeof(p)); }
+
+// Only programs that can observe slice recombination request loan identities.
+// Each edge keeps the parent alive, even if its original owner was consumed.
+typedef struct loan {
+    atomic_size_t refs, children;
+    struct loan *parents[2];
+    struct loan *release_next;
+} loan;
+
 static loan *new_loan(loan *left, loan *right) {
-    if (!track_loans)
-        return NULL;
     loan *l = allocate(1, sizeof(*l));
     atomic_init(&l->refs, 1);
     atomic_init(&l->children, 0);
@@ -143,16 +79,23 @@ static loan *new_loan(loan *left, loan *right) {
     }
     return l;
 }
+
+void *rt_borrow_loan(void *parent, int32_t is_slice) {
+    return (parent || is_slice) ? new_loan(parent, NULL) : NULL;
+}
+
 static loan *retain_loan(loan *l) {
     if (l)
         atomic_fetch_add(&l->refs, 1);
     return l;
 }
+
 static loan *merge_loans(loan *a, loan *b) {
     if (!a || !b || a == b)
         return retain_loan(a ? a : b);
     return new_loan(a, b);
 }
+
 static void release_loan(loan *l) {
     if (!l || atomic_fetch_sub(&l->refs, 1) != 1)
         return;
@@ -173,514 +116,325 @@ static void release_loan(loan *l) {
         l = next;
     }
 }
-void rt_free(rt_cell *cell) {
-    if (cell) {
-        rt_drop(cell);
-        free(cell);
+
+// Allocations behind opaque handles hold their concrete payload descriptor.
+// In particular Box<T> and Box<Box<T>> can share generic code.
+typedef struct {
+    const sl_type *type;
+    unsigned char payload[];
+} box;
+
+typedef struct {
+    atomic_size_t refs;
+    atomic_bool claimed;
+    const sl_type *type;
+    unsigned char payload[];
+} group;
+
+typedef struct {
+    sl_array values;
+    size_t rows, cols;
+} matrix;
+
+typedef struct {
+    matrix *owner;
+    size_t *indices;
+    size_t start, len;
+    loan *source;
+} rowview;
+
+_Static_assert(offsetof(box, payload) % 8 == 0 && offsetof(group, payload) % 8 == 0,
+               "misaligned opaque payload");
+
+void *rt_box_data(void *slot) {
+    box *owner = handle(slot);
+    if (!owner)
+        rt_abort("invalid dereference");
+    return owner->payload;
+}
+
+void rt_move(void *dst, void *src, const sl_type *type) {
+    if (dst == src)
+        return;
+    memcpy(dst, src, type->size);
+    memset(src, 0, type->size);
+}
+
+static uint32_t discriminant(void *addr) {
+    uint32_t tag;
+    memcpy(&tag, addr, sizeof(tag));
+    return tag;
+}
+
+// One layout pointer per buffer, preceding the contiguous elements. Building
+// an array descriptor must stop at the handle: e.g. Branch<T> may contain
+// Array<Branch<Array<T>>> without requiring infinitely many layouts.
+typedef struct {
+    const sl_type *element;
+    _Alignas(8) unsigned char data[];
+} buffer;
+
+static buffer *backing(void *data) {
+    return data ? (buffer *)((unsigned char *)data - offsetof(buffer, data)) : NULL;
+}
+
+void rt_free_buffer(void *data) {
+    if (data) free(backing(data));
+}
+
+static const sl_type *element_type(const sl_array *a) {
+    return a->data ? backing(a->data)->element : NULL;
+}
+
+// Shared traversal of records, active enum fields, contiguous elements, and
+// heterogeneous cleanup roots. No temporary array is needed for aggregates.
+typedef struct {
+    size_t count;
+    void *base;
+    const sl_type *element;
+    const sl_field *fields;
+    uint32_t tag;
+    void **roots;
+    const sl_type **types;
+} components;
+
+static void describe(components *parts, void *addr, const sl_type *type) {
+    *parts = (components){.count = type->count, .base = addr};
+    switch (type->kind) {
+    case SL_ARRAY: {
+        sl_array *a = addr;
+        parts->base = a->data;
+        parts->count = a->len;
+        parts->element = element_type(a);
+        break;
+    }
+    case SL_INLINE:
+        if (type->count)
+            parts->element = type->fields[0].type;
+        break;
+    case SL_RECORD:
+        parts->fields = type->fields;
+        break;
+    case SL_ENUM:
+        parts->tag = discriminant(addr);
+        parts->fields = type->fields;
+        if (!parts->tag)
+            parts->count = 0;
+        break;
     }
 }
-// Fixed slots share one allocation while each cell keeps a stable address.
-static rt_cell **init_slots(void *storage, size_t count) {
-    _Static_assert(_Alignof(rt_cell *) >= _Alignof(rt_cell), "misaligned slots");
-    rt_cell **slots = storage;
-    rt_cell *cells = (rt_cell *)(slots + count);
-    for (size_t i = 0; i < count; ++i)
-        slots[i] = &cells[i];
-    return slots;
-}
-rt_cell **rt_new_slots(size_t count) {
-    if (!count)
+
+static void *component(const components *parts, size_t i, const sl_type **type) {
+    if (parts->element) {
+        *type = parts->element;
+        return at(parts->base, i * (*type)->size);
+    }
+    if (parts->roots) {
+        *type = parts->types[i];
+        return parts->roots[i];
+    }
+    const sl_field *field = &parts->fields[i];
+    if (field->tag != parts->tag)
         return NULL;
-    return init_slots(allocate(count, sizeof(rt_cell *) + sizeof(rt_cell)), count);
+    *type = field->type;
+    return at(parts->base, field->offset);
 }
-// Only the index moves on growth. Removed cells stay in the spare tail of
-// the index, so a subsequent push can reuse them without allocating.
-static void reserve(sequence *s, size_t n) {
-    if (s->capacity >= n)
-        return;
-    size_t cap = s->capacity < SIZE_MAX / 2 ? s->capacity * 2 : n;
-    if (cap < n)
-        cap = n;
-    size_t stride = s->packed ? sizeof(*s->bits) : sizeof(*s->items);
-    if (cap > SIZE_MAX / stride)
-        rt_abort("array capacity overflow");
-    void *p = realloc(s->packed ? (void *)s->bits : (void *)s->items, cap * stride);
-    if (!p)
-        rt_abort("allocation failed");
-    if (s->packed) {
-        s->bits = p;
-    } else {
-        size_t added = cap - s->capacity;
-        if (added > (SIZE_MAX - sizeof(chunk)) / sizeof(rt_cell))
-            rt_abort("allocation size overflow");
-        chunk *block = allocate(1, sizeof(chunk) + added * sizeof(rt_cell));
-        block->next = s->chunks;
-        s->chunks = block;
-        s->items = p;
-        for (size_t i = 0; i < added; ++i)
-            s->items[s->capacity + i] = &block->cells[i];
-    }
-    s->capacity = cap;
-}
-static sequence *make_sequence(size_t n, bool growable, bool packed) {
-    // Fixed values own the slot index and cells immediately after the header.
-    size_t size = sizeof(sequence);
-    if (!growable) {
-        _Static_assert(_Alignof(sequence) >= _Alignof(rt_cell), "misaligned fixed fields");
-        if (n > (SIZE_MAX - size) / (sizeof(rt_cell) + sizeof(rt_cell *)))
-            rt_abort("allocation size overflow");
-        size += n * (sizeof(rt_cell) + sizeof(rt_cell *));
-    }
-    sequence *s = allocate(1, size);
-    atomic_init(&s->refs, 1);
-    s->len = n;
-    s->growable = growable;
-    s->packed = packed;
-    if (growable) {
-        if (n)
-            reserve(s, n);
-    } else {
-        s->capacity = n;
-        s->items = init_slots(s + 1, n);
-    }
-    return s;
-}
-static void retain_sequence(sequence *s) {
-    if (s)
-        atomic_fetch_add(&s->refs, 1);
-}
-static void clean_cells(size_t count, rt_cell **cells, bool reverse);
-static void release_sequence(sequence *s) {
-    if (!s || atomic_fetch_sub(&s->refs, 1) != 1)
-        return;
-    if (s->packed) {
-        free(s->bits);
-    } else {
-        clean_cells(s->len, s->items, false);
-        if (s->growable)
-            free(s->items);
-        while (s->chunks) {
-            chunk *block = s->chunks;
-            s->chunks = block->next;
-            free(block);
-        }
-    }
-    free(s);
-}
-static bool full(const rt_cell *cell) {
-    if (cell->kind == VACANT)
-        return false;
-    if (cell->kind == SEQUENCE && cell->shape != BOX && cell->shape != ARRAY)
-        for (size_t i = 0; i < cell->v.seq->len; i++)
-            if (!full(cell->v.seq->items[i]))
+
+// A homogeneous buffer of plain products can be copied or discarded in one
+// operation. Only recurse through by-value edges, never through an owner.
+static bool trivial_layout(const sl_type *type) {
+    switch (type->kind) {
+    case SL_SCALAR:
+        return true;
+    case SL_INLINE:
+        return !type->count || trivial_layout(type->fields[0].type);
+    case SL_RECORD:
+    case SL_ENUM:
+        if (type->hook)
+            return false;
+        for (size_t i = 0; i < type->count; i++)
+            if (!trivial_layout(type->fields[i].type))
                 return false;
-    return true;
-}
-static void release_group(group *g) {
-    if (atomic_fetch_sub(&g->refs, 1) == 1) {
-        rt_drop(&g->payload);
-        free(g);
-    }
-}
-static __attribute__((noinline)) void drop_owned(rt_cell *c) {
-    if (c->hook && full(c))
-        c->hook(c);
-    switch (c->kind) {
-    case SEQUENCE:
-        release_sequence(c->v.seq);
-        break;
-    case SLICE:
-        release_sequence(c->v.slice.seq);
-        break;
-    case MATRIX:
-        release_sequence(c->v.matrix.seq);
-        break;
-    case ROWS:
-        release_sequence(c->v.rows.matrix.seq);
-        free(c->v.rows.indices);
-        break;
-    case ATOMIC_CELL:
-        free(c->v.atomic);
-        break;
-    case CLAIM:
-        atomic_store(&c->v.group->claimed, false);
-        release_group(c->v.group);
-        break;
-    case SHARED:
-        release_group(c->v.group);
-        break;
-    case EXTERNAL:
-        c->v.ext.ops->drop(c->v.ext.ptr);
-        break;
+        return true;
     default:
-        break;
+        return false;
     }
-    release_loan(c->provenance);
-    *c = (rt_cell){0};
 }
-void rt_drop(rt_cell *c) {
-    // These cases cannot own a destructor, storage or a loan. Keep the
-    // common check small enough to disappear on known-vacant stack slots.
-    if (c->kind == VACANT || c->kind == ELEMENT)
-        return;
-    if (c->kind == SCALAR || c->kind == RANGE ||
-        ((c->kind == REFERENCE || c->kind == ELEMENT_REF) && !c->provenance)) {
-        c->kind = VACANT;
-        return;
-    }
-    drop_owned(c);
-}
-// Fresh runtime values never target a projected scalar. Keep the vacant
-// destination path visible to LLVM without pulling in general move logic.
-static void install(rt_cell *dst, const rt_cell *value) {
-    if (dst->kind != VACANT)
-        rt_drop(dst);
-    *dst = *value;
-}
-void rt_move(rt_cell *dst, rt_cell *src) {
-    if (dst == src)
-        return;
-    if (src->kind == ELEMENT || dst->kind == ELEMENT) {
-        rt_scalar(dst, rt_take_bits(src));
-        return;
-    }
-    rt_cell incoming = *src;
-    *src = (rt_cell){0};
-    install(dst, &incoming);
-}
-void rt_copy(rt_cell *dst, rt_cell *src) {
-    if (dst == src)
-        return;
-    if (src->kind == ELEMENT || dst->kind == ELEMENT) {
-        rt_scalar(dst, rt_bits(src));
-        return;
-    }
-    rt_cell copy = *src;
-    retain_loan(copy.provenance);
-    switch (src->kind) {
-    case SCALAR:
-    case REFERENCE:
-    case ELEMENT_REF:
-    case VACANT:
-    case RANGE:
+
+static void copy_owned_fields(void *dst, void *src, const sl_type *type) {
+    switch (type->kind) {
+    case SL_SCALAR:
         break;
-    case SLICE:
-        retain_sequence(copy.v.slice.seq);
+    case SL_REF:
+        retain_loan(((sl_ref *)src)->loan);
         break;
-    case EXTERNAL:
-        if (!src->v.ext.ops->clone)
-            rt_abort("cannot copy an owned value");
-        copy.v.ext.ptr = src->v.ext.ops->clone(src->v.ext.ptr);
+    case SL_SLICE:
+        retain_loan(((sl_slice *)src)->loan);
         break;
-    case EMPTY_VARIANT:
-        if (src->hook)
+    case SL_CLOSURE:
+        if (handle(src)) {
+            set_handle(dst, NULL);
+            sl_handle_copy(dst, src, type->kind);
+        }
+        break;
+    case SL_RECORD:
+    case SL_ENUM:
+    case SL_INLINE: {
+        if (type->hook)
             rt_abort("cannot copy an owned aggregate");
+        components parts;
+        describe(&parts, src, type);
+        if (parts.element && trivial_layout(parts.element))
+            break;
+        for (size_t i = 0; i < parts.count; i++) {
+            const sl_type *child;
+            void *field = component(&parts, i, &child);
+            if (field && child->kind != SL_SCALAR) {
+                size_t offset = (unsigned char *)field - (unsigned char *)src;
+                copy_owned_fields(at(dst, offset), field, child);
+            }
+        }
         break;
-    case SEQUENCE:
-        if (src->hook || src->shape == ARRAY || src->shape == BOX)
-            rt_abort("cannot copy an owned aggregate");
-        copy.v.seq = make_sequence(src->v.seq->len, false, false);
-        for (size_t i = 0; i < copy.v.seq->len; i++)
-            rt_copy(copy.v.seq->items[i], src->v.seq->items[i]);
-        break;
+    }
     default:
         rt_abort("cannot copy an owned value");
     }
-    install(dst, &copy);
-}
-void rt_ref(rt_cell *dst, rt_cell *target) {
-    rt_cell value = {.kind = REFERENCE, .v.ref = target};
-    install(dst, &value);
-}
-rt_cell *rt_unwrap_ref(rt_cell *cell) { return cell->kind == REFERENCE ? cell->v.ref : cell; }
-rt_cell *rt_deref(rt_cell *cell, rt_cell *projection) {
-    if (cell->kind == REFERENCE)
-        return cell->v.ref;
-    if (cell->kind == ELEMENT_REF) {
-        *projection = (rt_cell){.kind = ELEMENT, .v.element = cell->v.element};
-        return projection;
-    }
-    if (cell->kind == SLICE || cell->kind == RANGE)
-        return cell;
-    if (cell->kind == SEQUENCE && cell->shape == BOX)
-        return cell->v.seq->items[0];
-    rt_abort("invalid dereference");
-}
-void rt_agg(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook hook) {
-    rt_cell value = {
-        .kind = SEQUENCE, .shape = kind, .tag = tag, .hook = hook};
-    if (kind == VARIANT && !count)
-        value.kind = EMPTY_VARIANT;
-    else
-        value.v.seq = make_sequence(count, kind == ARRAY, false);
-    install(dst, &value);
-}
-uint64_t *rt_scalar_array(rt_cell *dst, uint64_t count) {
-    sequence *s = make_sequence(count, true, true);
-    rt_cell value = {.kind = SEQUENCE, .shape = ARRAY, .v.seq = s};
-    install(dst, &value);
-    return s->bits;
-}
-void rt_ensure(rt_cell *dst, int32_t kind, int32_t tag, uint64_t count, rt_hook hook) {
-    if (dst->kind == VACANT)
-        rt_agg(dst, kind, tag, count, hook);
-}
-rt_cell *rt_field(rt_cell *cell, uint64_t pos) {
-    if (cell->kind != SEQUENCE || cell->v.seq->packed || pos >= cell->v.seq->len)
-        rt_abort("invalid aggregate field");
-    return cell->v.seq->items[pos];
-}
-int32_t rt_tag(rt_cell *cell) {
-    if (cell->kind != EMPTY_VARIANT && (cell->kind != SEQUENCE || cell->shape != VARIANT))
-        rt_abort("invalid enum tag");
-    return cell->tag;
-}
-// The static type of a projected numeric place rules out owned payloads.
-void rt_store_bits(rt_cell *dst, uint64_t bits) {
-    if (dst->kind == ELEMENT || dst->kind == ELEMENT_REF) {
-        if (!dst->v.element.seq)
-            rt_abort("cannot modify a byte literal");
-        dst->v.element.seq->bits[dst->v.element.index] = bits;
-        return;
-    }
-    dst->kind = SCALAR;
-    dst->v.bits = bits;
-}
-void rt_scalar(rt_cell *dst, uint64_t bits) {
-    if (dst->kind != VACANT && dst->kind != SCALAR && dst->kind != ELEMENT)
-        rt_drop(dst);
-    rt_store_bits(dst, bits);
-}
-uint64_t rt_bits(rt_cell *cell) {
-    if (cell->kind == ELEMENT || cell->kind == ELEMENT_REF) {
-        size_t i = cell->v.element.index;
-        return cell->v.element.seq ? cell->v.element.seq->bits[i] : cell->v.element.literal[i];
-    }
-    if (cell->kind != SCALAR)
-        rt_abort("expected a scalar");
-    return cell->v.bits;
-}
-void rt_clear_bits(rt_cell *cell) {
-    // Array holes are statically checked. Packed elements own no resources
-    // and, unlike inline fields, never participate in a parent's full() test.
-    if (cell->kind != ELEMENT && cell->kind != ELEMENT_REF)
-        cell->kind = VACANT;
-}
-uint64_t rt_take_bits(rt_cell *cell) {
-    uint64_t bits = rt_bits(cell);
-    rt_clear_bits(cell);
-    return bits;
-}
-static slice view(rt_cell *c) {
-    c = rt_unwrap_ref(c);
-    if (c->kind == SLICE || c->kind == RANGE)
-        return c->v.slice;
-    if (c->kind == SEQUENCE && (c->shape == ARRAY || c->shape == INLINE))
-        return (slice){c->v.seq, 0, c->v.seq->len, NULL};
-    rt_abort("expected an array or slice");
-}
-static void put_slice(rt_cell *dst, const slice *s, loan *provenance) {
-    rt_cell value = {.kind = SLICE, .provenance = provenance, .v.slice = *s};
-    retain_sequence(s->seq);
-    install(dst, &value);
-}
-static uint64_t slice_bits(const slice *s, size_t i) {
-    if (!s->seq)
-        return s->literal[s->start + i];
-    return s->seq->packed ? s->seq->bits[s->start + i] : rt_bits(s->seq->items[s->start + i]);
-}
-uint8_t *rt_ffi_read_bytes(rt_cell *source, size_t *len) {
-    slice s = view(source);
-    *len = s.len;
-    uint8_t *bytes = allocate(s.len ? s.len : 1, sizeof(*bytes));
-    if (!s.seq) {
-        memcpy(bytes, s.literal + s.start, s.len);
-        return bytes;
-    }
-    for (size_t i = 0; i < s.len; ++i)
-        bytes[i] = (uint8_t)slice_bits(&s, i);
-    return bytes;
-}
-void rt_ffi_write_bytes(rt_cell *destination, const uint8_t *bytes) {
-    slice s = view(destination);
-    if (!s.seq)
-        rt_abort("cannot modify a byte literal");
-    for (size_t i = 0; i < s.len; ++i) {
-        if (s.seq->packed)
-            s.seq->bits[s.start + i] = bytes[i];
-        else
-            rt_scalar(s.seq->items[s.start + i], bytes[i]);
-    }
-}
-uint64_t rt_ffi_callback(rt_cell *closure, size_t count, const uint64_t *bits, int has_result) {
-    // The generated trampoline fixes count to its number of scalar parameters.
-    enum { LOCAL_ARGS = 4 };
-    rt_cell locals[LOCAL_ARGS];
-    rt_cell *slots[LOCAL_ARGS];
-    rt_cell **args = count <= LOCAL_ARGS ? slots : rt_new_slots(count);
-    rt_cell result = {0};
-    for (size_t i = 0; i < count; ++i) {
-        if (args == slots) {
-            locals[i] = (rt_cell){0};
-            args[i] = &locals[i];
-        }
-        rt_scalar(args[i], bits[i]);
-    }
-    sl_call(&result, closure, args);
-    uint64_t returned = has_result ? rt_bits(&result) : 0;
-    rt_drop(&result);
-    if (args != slots)
-        free(args);
-    return returned;
-}
-void prelude_ffi_is_null(rt_cell *dst, rt_cell *handle) {
-    rt_scalar(dst, rt_bits(handle) == 0);
-}
-void rt_plain_ref(rt_cell *dst, rt_cell *target) {
-    if (target->kind == ELEMENT)
-        *dst = (rt_cell){.kind = ELEMENT_REF, .v.element = target->v.element};
-    else
-        *dst = (rt_cell){.kind = REFERENCE, .v.ref = target};
-}
-void rt_plain_slice(rt_cell *dst, rt_cell *target) {
-    // The checker keeps the owner live during all accesses. With primitive
-    // elements and no loan graph, ending the view has no observable effects.
-    *dst = (rt_cell){.kind = RANGE, .v.slice = view(target)};
-}
-void rt_borrow(rt_cell *dst, rt_cell *target, rt_cell *parent, int32_t is_slice) {
-    loan *p = parent ? parent->provenance : NULL;
-    if (is_slice) {
-        slice s = view(target);
-        put_slice(dst, &s, new_loan(p, NULL));
-    } else {
-        rt_cell value;
-        rt_plain_ref(&value, target);
-        value.provenance = p ? new_loan(p, NULL) : NULL;
-        install(dst, &value);
-    }
-}
-rt_cell *rt_index(rt_cell *c, uint64_t i, rt_cell *projection) {
-    slice s = view(c);
-    if (i >= s.len)
-        rt_abort("index out of bounds");
-    if (s.seq && !s.seq->packed)
-        return s.seq->items[s.start + i];
-    *projection = (rt_cell){.kind = ELEMENT, .v.element = {s.seq, s.start + i, s.literal}};
-    return projection;
-}
-void rt_slice(rt_cell *dst, rt_cell *source, uint64_t start, uint64_t end, int32_t end_present) {
-    slice s = view(source);
-    if (!end_present)
-        end = s.len;
-    if (start > end || end > s.len)
-        rt_abort("slice out of bounds");
-    // A projected place describes an address. Only Borrow acquires a loan.
-    // This scratch slot only holds an unowned range during this instruction.
-    *dst = (rt_cell){.kind = RANGE, .v.slice = {s.seq, s.start + start, end - start, s.literal}};
-}
-void rt_bytes(rt_cell *dst, const unsigned char *bytes, uint64_t len) {
-    rt_cell value = {.kind = RANGE, .v.slice = {NULL, 0, len, bytes}};
-    install(dst, &value);
-}
-void rt_external_set(rt_cell *dst, void *p, const rt_ops *ops) {
-    rt_cell value = {.kind = EXTERNAL, .v.ext = {p, ops}};
-    install(dst, &value);
-}
-void *rt_external_get(rt_cell *c, const rt_ops *ops) {
-    if (c->kind != EXTERNAL || c->v.ext.ops != ops)
-        rt_abort("invalid runtime handle");
-    return c->v.ext.ptr;
-}
-void *rt_take_external(rt_cell *c, const rt_ops *ops) {
-    void *p = rt_external_get(c, ops);
-    *c = (rt_cell){0};
-    return p;
-}
-void rt_opt(rt_cell *dst, rt_cell *item) {
-    rt_agg(dst, VARIANT, item ? opt_some : opt_none, item ? 1 : 0, NULL);
-    if (item)
-        rt_move(rt_field(dst, 0), item);
-}
-static void result(rt_cell *dst, bool ok, rt_cell *payload) {
-    rt_agg(dst, VARIANT, ok ? result_ok : result_err, 1, NULL);
-    rt_move(rt_field(dst, 0), payload);
 }
 
-// A cleanup set must release the holder of a loan before the storage that it
-// borrows. Traverse owned children only; a reference is a dependency edge.
+void rt_copy(void *dst, void *src, const sl_type *type) {
+    if (dst == src)
+        return;
+    memcpy(dst, src, type->size);
+    copy_owned_fields(dst, src, type);
+}
+
+// Observable destruction must end a holder before the region it borrows.
+// A single range describes an entire contiguous aggregate allocation.
 typedef struct {
-    const void **items;
+    uintptr_t start;
+    size_t size;
+} region;
+
+typedef struct {
+    region *items;
     size_t len, capacity;
-} addresses;
+} regions;
+
 typedef struct {
-    addresses owned, borrowed;
-    bool scanning_groups;
+    regions owned, borrowed;
+    bool scanning_groups, done;
 } dependencies;
-// A snapshot of an unclaimed payload excludes new claims until the walk ends.
-// The lock never spans source code, and an existing claim skips the snapshot.
-static pthread_mutex_t claim_gate = PTHREAD_MUTEX_INITIALIZER;
-static bool contains(const addresses *set, const void *p) {
-    for (size_t i = 0; i < set->len; i++)
-        if (set->items[i] == p)
+
+static bool contains(const regions *set, uintptr_t addr) {
+    for (size_t i = 0; i < set->len; i++) {
+        const region *r = &set->items[i];
+        if (addr - r->start < r->size)
             return true;
+    }
     return false;
 }
-static void add_address(addresses *set, const void *p) {
+
+static void add_region(regions *set, const void *start, size_t size) {
+    if (!start || !size)
+        return;
     if (set->len == set->capacity) {
-        size_t capacity = set->capacity ? 2 * set->capacity : 8;
-        if (capacity < set->capacity || capacity > SIZE_MAX / sizeof(void *))
+        size_t cap = set->capacity ? 2 * set->capacity : 4;
+        if (cap < set->capacity || cap > SIZE_MAX / sizeof(region))
             rt_abort("cleanup capacity overflow");
-        const void **items = realloc(set->items, capacity * sizeof(void *));
+        region *items = realloc(set->items, cap * sizeof(region));
         if (!items)
             rt_abort("allocation failed");
         set->items = items;
-        set->capacity = capacity;
+        set->capacity = cap;
     }
-    set->items[set->len++] = p;
+    set->items[set->len++] = (region){(uintptr_t)start, size};
 }
-static void collect_dependencies(rt_cell *c, void *context) {
+
+// A snapshot of an unclaimed payload excludes new claims until the walk ends.
+// The lock never spans source code, and an existing claim skips the snapshot.
+static pthread_mutex_t claim_gate = PTHREAD_MUTEX_INITIALIZER;
+
+static void collect_children(void *addr, const sl_type *type, dependencies *d);
+
+static void collect_dependencies(void *addr, const sl_type *type, void *context) {
     dependencies *d = context;
-    add_address(&d->owned, c);
-    sequence *s = NULL;
-    switch (c->kind) {
-    case REFERENCE:
-        add_address(&d->borrowed, c->v.ref);
+    add_region(&d->owned, addr, type->size);
+    collect_children(addr, type, d);
+}
+
+static void collect_parts(const components *parts, dependencies *d) {
+    if (parts->element && trivial_layout(parts->element))
+        return;
+    for (size_t i = 0; i < parts->count; i++) {
+        const sl_type *child;
+        void *field = component(parts, i, &child);
+        if (field && child->kind != SL_SCALAR)
+            collect_children(field, child, d);
+    }
+}
+
+static void collect_children(void *addr, const sl_type *type, dependencies *d) {
+    switch (type->kind) {
+    case SL_REF:
+        add_region(&d->borrowed, referent(addr), 1);
         break;
-    case ELEMENT_REF:
-        if (c->v.element.seq)
-            add_address(&d->borrowed, c->v.element.seq);
+    case SL_SLICE:
+        add_region(&d->borrowed, ((sl_slice *)addr)->origin, 1);
         break;
-    case RANGE:
-    case SLICE:
-        if (c->v.slice.seq)
-            add_address(&d->borrowed, c->v.slice.seq);
+    case SL_ROWS: {
+        rowview *v = handle(addr);
+        if (v)
+            add_region(&d->borrowed, v->owner, 1);
         break;
-    case ROWS:
-        add_address(&d->borrowed, c->v.rows.matrix.seq);
+    }
+    case SL_RECORD:
+    case SL_ENUM:
+    case SL_INLINE:
+    case SL_ARRAY: {
+        components parts;
+        describe(&parts, addr, type);
+        if (type->kind == SL_ARRAY && parts.count)
+            add_region(&d->owned, parts.base, parts.count * parts.element->size);
+        collect_parts(&parts, d);
         break;
-    case SEQUENCE:
-        s = c->v.seq;
+    }
+    case SL_MATRIX: {
+        matrix *m = handle(addr);
+        if (m) {
+            add_region(&d->owned, m, sizeof(*m));
+            if (!m->values.len) break;
+            components parts = {.count = m->values.len, .base = m->values.data,
+                                .element = element_type(&m->values)};
+            add_region(&d->owned, parts.base, parts.count * parts.element->size);
+            collect_parts(&parts, d);
+        }
         break;
-    case MATRIX:
-        s = c->v.matrix.seq;
+    }
+    case SL_BOX: {
+        box *b = handle(addr);
+        if (b)
+            collect_dependencies(b->payload, b->type, d);
         break;
-    case EXTERNAL:
-        if (c->v.ext.ops->visit)
-            c->v.ext.ops->visit(c->v.ext.ptr, collect_dependencies, d);
+    }
+    case SL_CLOSURE:
+    case SL_GENERATOR:
+    case SL_TASK:
+        if (handle(addr))
+            sl_handle_visit(addr, type->kind, collect_dependencies, d);
         break;
-    case SHARED:
-    case CLAIM: {
-        group *g = c->v.group;
-        if (contains(&d->owned, g))
+    case SL_SHARED:
+    case SL_CLAIM: {
+        group *g = handle(addr);
+        if (!g || contains(&d->owned, (uintptr_t)g))
             break;
-        bool acquire = c->kind == SHARED && !d->scanning_groups;
+        bool acquire = type->kind == SL_SHARED && !d->scanning_groups;
         if (acquire) {
             pthread_mutex_lock(&claim_gate);
             d->scanning_groups = true;
         }
-        if (c->kind == CLAIM || !atomic_load(&g->claimed)) {
-            add_address(&d->owned, g);
-            collect_dependencies(&g->payload, d);
+        if (type->kind == SL_CLAIM || !atomic_load(&g->claimed)) {
+            add_region(&d->owned, g, sizeof(*g));
+            collect_dependencies(g->payload, g->type, d);
         }
         if (acquire) {
             d->scanning_groups = false;
@@ -688,296 +442,431 @@ static void collect_dependencies(rt_cell *c, void *context) {
         }
         break;
     }
-    default:
-        break;
-    }
-    if (s) {
-        add_address(&d->owned, s);
-        if (!s->packed)
-            for (size_t i = 0; i < s->len; i++)
-                collect_dependencies(s->items[i], d);
     }
 }
+
 static bool borrows(const dependencies *borrower, const dependencies *owner) {
     for (size_t i = 0; i < borrower->borrowed.len; i++)
-        if (contains(&owner->owned, borrower->borrowed.items[i]))
+        if (contains(&owner->owned, borrower->borrowed.items[i].start))
             return true;
     return false;
 }
-// Dependency ordering can affect user code only when the cleanup region
-// contains both observable destruction and a possible borrowing edge.
+
+// Only a region with both a possible borrowing edge and an observable
+// destructor can need the dependency graph.
 enum { OBSERVABLE = 1, BORROWED = 2, ORDERED = OBSERVABLE | BORROWED };
-static unsigned cleanup_flags(rt_cell *c) {
-    switch (c->kind) {
-    case EXTERNAL:
-    case SHARED:
-    case CLAIM:
-        return ORDERED; // Opaque or synchronized payloads require a snapshot.
-    case REFERENCE:
-    case ELEMENT_REF:
-    case RANGE:
-    case SLICE:
-    case ROWS:
-        return BORROWED;
-    default:
-        break;
-    }
-    unsigned flags = c->hook ? OBSERVABLE : 0;
-    sequence *s = c->kind == SEQUENCE ? c->v.seq : c->kind == MATRIX ? c->v.matrix.seq : NULL;
-    if (s && !s->packed) {
-        for (size_t i = 0; i < s->len && flags != ORDERED; i++)
-            flags |= cleanup_flags(s->items[i]);
+static unsigned cleanup_flags(void *addr, const sl_type *type);
+
+static unsigned component_flags(const components *parts) {
+    if (parts->element && trivial_layout(parts->element))
+        return 0;
+    unsigned flags = 0;
+    for (size_t i = 0; i < parts->count && flags != ORDERED; i++) {
+        const sl_type *child;
+        void *field = component(parts, i, &child);
+        if (field && child->kind != SL_SCALAR)
+            flags |= cleanup_flags(field, child);
     }
     return flags;
 }
-static void clean_cells(size_t count, rt_cell **cells, bool reverse) {
-    if (count == 0)
+
+static unsigned cleanup_flags(void *addr, const sl_type *type) {
+    switch (type->kind) {
+    case SL_CLOSURE:
+    case SL_GENERATOR:
+    case SL_TASK:
+    case SL_SHARED:
+    case SL_CLAIM:
+        return handle(addr) ? ORDERED : 0;
+    case SL_REF:
+    case SL_SLICE:
+    case SL_ROWS:
+        return BORROWED;
+    case SL_RECORD:
+    case SL_ENUM:
+    case SL_INLINE:
+    case SL_ARRAY: {
+        components parts;
+        describe(&parts, addr, type);
+        return (type->hook ? OBSERVABLE : 0) | component_flags(&parts);
+    }
+    case SL_MATRIX: {
+        matrix *m = handle(addr);
+        if (!m)
+            return 0;
+        components parts = {.count = m->values.len, .base = m->values.data,
+                            .element = element_type(&m->values)};
+        return component_flags(&parts);
+    }
+    case SL_BOX: {
+        box *b = handle(addr);
+        return b ? cleanup_flags(b->payload, b->type) : 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+static void drop_component(const components *parts, size_t i) {
+    const sl_type *child;
+    void *field = component(parts, i, &child);
+    if (field && child->kind != SL_SCALAR)
+        rt_drop(field, child);
+}
+
+static void drop_components(const components *parts, bool reverse) {
+    size_t n = parts->count;
+    if (!n || (parts->element && trivial_layout(parts->element)))
         return;
-    if (count == 1) {
-        rt_drop(cells[0]);
+    if (n == 1 || component_flags(parts) != ORDERED) {
+        for (size_t i = 0; i < n; i++)
+            drop_component(parts, reverse ? n - 1 - i : i);
         return;
     }
-    unsigned flags = 0;
-    for (size_t i = 0; i < count && flags != ORDERED; i++)
-        flags |= cleanup_flags(cells[i]);
-    if (flags != ORDERED) {
-        for (size_t i = 0; i < count; i++)
-            rt_drop(cells[reverse ? count - 1 - i : i]);
-        return;
+    dependencies *deps = allocate(n, sizeof(*deps));
+    bool has_borrows = false;
+    for (size_t i = 0; i < n; i++) {
+        const sl_type *child;
+        void *field = component(parts, i, &child);
+        if (field)
+            collect_dependencies(field, child, &deps[i]);
+        has_borrows |= deps[i].borrowed.len != 0;
     }
-    dependencies *deps = allocate(count, sizeof(*deps));
-    bool *done = allocate(count, sizeof(*done));
-    for (size_t i = 0; i < count; i++)
-        collect_dependencies(cells[i], &deps[i]);
-    for (size_t n = 0; n < count; n++) {
-        size_t next = SIZE_MAX;
-        for (size_t k = 0; k < count; k++) {
-            size_t i = reverse ? count - k - 1 : k;
-            if (done[i])
-                continue;
-            if (next == SIZE_MAX)
-                next = i;
-            bool borrowed = false;
-            for (size_t j = 0; j < count && !borrowed; j++)
-                borrowed = i != j && !done[j] && borrows(&deps[j], &deps[i]);
-            if (!borrowed) {
-                next = i;
-                break;
+    for (size_t k = 0; k < n; k++) {
+        size_t next = reverse ? n - 1 - k : k;
+        if (has_borrows) {
+            next = SIZE_MAX;
+            for (size_t p = 0; p < n; p++) {
+                size_t i = reverse ? n - 1 - p : p;
+                if (deps[i].done)
+                    continue;
+                if (next == SIZE_MAX)
+                    next = i;
+                bool borrowed = false;
+                for (size_t j = 0; j < n && !borrowed; j++)
+                    borrowed = i != j && !deps[j].done && borrows(&deps[j], &deps[i]);
+                if (!borrowed) {
+                    next = i;
+                    break;
+                }
             }
         }
-        done[next] = true;
-        rt_drop(cells[next]);
+        deps[next].done = true;
+        drop_component(parts, next);
     }
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < n; i++) {
         free(deps[i].owned.items);
         free(deps[i].borrowed.items);
     }
-    free(done);
     free(deps);
 }
-void rt_cleanup(uint64_t count, rt_cell **cells) { clean_cells(count, cells, true); }
-void rt_cleanup_components(uint64_t count, rt_cell **cells) { clean_cells(count, cells, false); }
 
-static sequence *array_at(rt_cell *cell) {
-    cell = rt_unwrap_ref(cell);
-    if (cell->kind != SEQUENCE || cell->shape != ARRAY)
-        rt_abort("expected an array");
-    return cell->v.seq;
+void rt_cleanup(size_t count, void **roots, const sl_type **types, int32_t reverse) {
+    components parts = {.count = count, .roots = roots, .types = types};
+    drop_components(&parts, reverse != 0);
 }
-static group *group_at(rt_cell *cell, enum kind kind) {
-    cell = rt_unwrap_ref(cell);
-    if (cell->kind != kind)
-        rt_abort("invalid shared package");
-    return cell->v.group;
-}
-static rowview *rows_at(rt_cell *cell) {
-    cell = rt_unwrap_ref(cell);
-    if (cell->kind != ROWS)
-        rt_abort("expected a row view");
-    return &cell->v.rows;
-}
-static size_t *row_indices(size_t count, const size_t *indices) {
-    size_t *list = allocate(count, sizeof(*list));
-    if (indices)
-        memcpy(list, indices, count * sizeof(*indices));
-    else
-        for (size_t i = 0; i < count; i++)
-            list[i] = i;
-    return list;
-}
-// The view owns one loan reference until its last derived view is released.
-static void make_rows(rt_cell *dst, const matrix *m, const size_t *indices, size_t n, loan *source) {
-    rt_cell value = {.kind = ROWS, .provenance = source, .v.rows = {*m, n, row_indices(n, indices)}};
-    retain_sequence(m->seq);
-    install(dst, &value);
-}
-static bool valid_stride(const rowview *v, uint64_t first, uint64_t count, uint64_t step,
-                         int32_t *error) {
-    *error = layout_error;
-    uint64_t last, offset;
-    if (!step ||
-        (count && (__builtin_mul_overflow(count - 1, step, &offset) ||
-                   __builtin_add_overflow(first, offset, &last) || last >= v->matrix.rows)))
-        return false;
-    if (count != v->len) {
-        if (count < v->len)
-            *error = layout_incomplete;
-        return false;
+
+static void release_group(group *g, bool claimed) {
+    if (claimed)
+        atomic_store(&g->claimed, false);
+    if (atomic_fetch_sub(&g->refs, 1) == 1) {
+        rt_drop(g->payload, g->type);
+        free(g);
     }
-    for (size_t i = 0; i < count; i++) {
-        if (first + i * step != v->indices[i])
+}
+
+static void release_rows(rowview *v) {
+    release_loan(v->source);
+    free(v->indices);
+    free(v);
+}
+
+// Match the compiler's header calculation. Other types, including nested
+// records with their own hooks and empty aggregates, occupy one flag.
+static size_t leaf_count(const sl_type *type) {
+    if (type->kind == SL_INLINE && type->count) {
+        size_t count;
+        if (__builtin_mul_overflow(leaf_count(type->fields[0].type), type->count, &count))
+            rt_abort("initialization size overflow");
+        return count;
+    }
+    if (type->kind == SL_RECORD && !type->hook && type->count) {
+        size_t count = 0;
+        for (size_t i = 0; i < type->count; i++)
+            if (__builtin_add_overflow(count, leaf_count(type->fields[i].type), &count))
+                rt_abort("initialization size overflow");
+        return count;
+    }
+    return 1;
+}
+
+static bool record_initialized(const uint8_t *addr, const sl_type *type) {
+    if (!addr[0])
+        return false;
+    if (type->count) {
+        const sl_field *last = &type->fields[type->count - 1];
+        size_t end;
+        if (__builtin_add_overflow(last->flag, leaf_count(last->type), &end) || end > type->size)
+            rt_abort("invalid initialization header");
+        // All flag spans are adjacent. The first field might need padding
+        // after them, so its payload offset is not a valid end marker.
+        for (size_t i = 1; i < end; i++)
+            if (!addr[i])
+                return false;
+    }
+    return true;
+}
+
+static bool complete(void *addr, const sl_type *type) {
+    switch (type->kind) {
+    case SL_RECORD:
+        if (type->hook && !record_initialized(addr, type))
+            return false;
+        break;
+    case SL_ENUM:
+        if (!discriminant(addr))
+            return false;
+        break;
+    case SL_INLINE:
+        break;
+    case SL_SCALAR:
+    case SL_ARRAY:
+    case SL_SLICE:
+        return true;
+    default:
+        return handle(addr) != NULL;
+    }
+    components parts;
+    describe(&parts, addr, type);
+    if (parts.element && parts.element->kind == SL_SCALAR)
+        return true;
+    for (size_t i = 0; i < parts.count; i++) {
+        const sl_type *child;
+        void *field = component(&parts, i, &child);
+        if (!field)
+            continue;
+        if (child->kind != SL_SCALAR && !complete(field, child))
             return false;
     }
     return true;
 }
-static void pair(rt_cell *dst, rt_cell *a, rt_cell *b) {
-    rt_agg(dst, TUPLE, 0, 2, NULL);
-    rt_move(rt_field(dst, 0), a);
-    rt_move(rt_field(dst, 1), b);
-}
-void prelude_matrix_from_values(rt_cell *dst, rt_cell *row_count, rt_cell *column_count, rt_cell *values) {
-    uint64_t rows = rt_bits(row_count), columns = rt_bits(column_count), size;
-    sequence *s = array_at(values);
-    if (__builtin_mul_overflow(rows, columns, &size) || size != s->len)
-        rt_abort("matrix dimensions do not match the input length");
-    retain_sequence(s);
-    rt_cell value = {.kind = MATRIX, .v.matrix = {s, rows, columns}};
-    install(dst, &value);
-    rt_drop(values);
+
+static void clear_array(sl_array *array, const sl_type *element) {
+    components parts = {.count = array->len, .base = array->data, .element = element};
+    drop_components(&parts, false);
+    array->len = 0;
 }
 
-void prelude_matrix_rows(rt_cell *dst, rt_cell *source) {
-    rt_cell *m = rt_unwrap_ref(source);
-    if (m->kind != MATRIX)
-        rt_abort("expected a matrix");
-    make_rows(dst, &m->v.matrix, NULL, m->v.matrix.rows, retain_loan(source->provenance));
-    rt_drop(source);
-}
-
-void prelude_row_count(rt_cell *dst, rt_cell *rows) {
-    rt_scalar(dst, rows_at(rows)->len);
-}
-
-void prelude_column_count(rt_cell *dst, rt_cell *rows) {
-    rt_scalar(dst, rows_at(rows)->matrix.cols);
-}
-
-void prelude_split_rows(rt_cell *dst, rt_cell *whole, rt_cell *index) {
-    rowview *v = rows_at(whole);
-    uint64_t at = rt_bits(index);
-    if (at > v->len)
-        rt_abort("row split out of bounds");
-    rt_cell a = {0}, b = {0};
-    make_rows(&a, &v->matrix, v->indices, at, retain_loan(whole->provenance));
-    make_rows(&b, &v->matrix, v->indices + at, v->len - at, retain_loan(whole->provenance));
-    pair(dst, &a, &b);
-    rt_drop(whole);
-}
-
-void prelude_take_row(rt_cell *dst, rt_cell *remaining) {
-    rowview *v = rows_at(remaining);
-    if (!v->len) {
-        rt_opt(dst, NULL);
-        return;
+void rt_drop(void *addr, const sl_type *type) {
+    if (type->hook && complete(addr, type))
+        type->hook(addr);
+    switch (type->kind) {
+    case SL_REF:
+        release_loan(((sl_ref *)addr)->loan);
+        break;
+    case SL_SLICE:
+        release_loan(((sl_slice *)addr)->loan);
+        break;
+    case SL_RECORD:
+    case SL_ENUM:
+    case SL_INLINE: {
+        components parts;
+        describe(&parts, addr, type);
+        drop_components(&parts, false);
+        break;
     }
-    rt_cell item = {0};
-    make_rows(&item, &v->matrix, v->indices, 1, retain_loan(rt_unwrap_ref(remaining)->provenance));
-    v->len--;
-    memmove(v->indices, v->indices + 1, v->len * sizeof(*v->indices));
-    rt_opt(dst, &item);
+    case SL_ARRAY: {
+        sl_array *a = addr;
+        clear_array(a, element_type(a));
+        rt_free_buffer(a->data);
+        break;
+    }
+    case SL_BOX: {
+        box *b = handle(addr);
+        if (b) {
+            rt_drop(b->payload, b->type);
+            free(b);
+        }
+        break;
+    }
+    case SL_CLOSURE:
+    case SL_GENERATOR:
+    case SL_TASK:
+        if (handle(addr))
+            sl_handle_drop(addr, type->kind);
+        break;
+    case SL_ATOMIC:
+        free(handle(addr));
+        break;
+    case SL_SHARED:
+    case SL_CLAIM:
+        if (handle(addr))
+            release_group(handle(addr), type->kind == SL_CLAIM);
+        break;
+    case SL_MATRIX: {
+        matrix *m = handle(addr);
+        if (m) {
+            clear_array(&m->values, element_type(&m->values));
+            rt_free_buffer(m->values.data);
+            free(m);
+        }
+        break;
+    }
+    case SL_ROWS:
+        if (handle(addr))
+            release_rows(handle(addr));
+        break;
+    }
+    memset(addr, 0, type->size);
 }
 
-static void merge_rows(rt_cell *dst, rt_cell *first, rt_cell *second, bool append) {
-    rowview *v = rows_at(first);
-    rowview *w = rows_at(second);
-    size_t n;
-    if (w->matrix.seq != v->matrix.seq || __builtin_add_overflow(v->len, w->len, &n) ||
-        n > v->matrix.rows)
-        rt_abort("incompatible row views");
-    bool *seen = allocate(v->matrix.rows, sizeof(*seen));
-    size_t *ordered = allocate(n, sizeof(*ordered));
-    for (size_t i = 0; i < n; i++) {
-        size_t row = i < v->len ? v->indices[i] : w->indices[i - v->len];
-        if (row >= v->matrix.rows || seen[row])
-            rt_abort("overlapping row views");
-        seen[row] = true;
-        ordered[i] = row;
-    }
-    free(seen);
-    rt_cell *target = rt_unwrap_ref(first);
-    loan *source = merge_loans(target->provenance, second->provenance);
-    if (append) {
-        release_loan(target->provenance);
-        target->provenance = source;
-        free(v->indices);
-        v->indices = ordered;
-        v->len = n;
-        rt_scalar(dst, 0);
+// Prelude variants carry either no payload or a single payload (which can
+// itself be an aggregate). Their offsets depend on the concrete instantiation.
+static const sl_field *variant_field(const sl_type *type, uint32_t tag) {
+    for (uint32_t i = 0; i < type->count; ++i)
+        if (type->fields[i].tag == tag)
+            return &type->fields[i];
+    rt_abort("invalid enum tag");
+}
+
+static void start_variant(void *dst, const sl_type *type, uint32_t tag) {
+    memset(dst, 0, type->size);
+    memcpy(dst, &tag, sizeof(tag));
+}
+
+static void *payload(void *dst, const sl_type *type, uint32_t tag) {
+    start_variant(dst, type, tag);
+    return at(dst, variant_field(type, tag)->offset);
+}
+
+void rt_opt(void *out, const sl_type *type, void *item) {
+    if (item) {
+        const sl_field *field = variant_field(type, opt_some);
+        start_variant(out, type, opt_some);
+        rt_move(at(out, field->offset), item, field->type);
     } else {
-        free(ordered);
-        if (n != v->matrix.rows)
-            rt_abort("incomplete row coverage");
-        make_rows(dst, &v->matrix, NULL, n, source);
-        rt_drop(first);
+        start_variant(out, type, opt_none);
     }
-    rt_drop(second);
 }
 
-void prelude_append_rows(rt_cell *dst, rt_cell *target, rt_cell *rows) {
-    merge_rows(dst, target, rows, true);
+static void reserve(sl_array *array, size_t capacity, const sl_type *element) {
+    if (capacity > (SIZE_MAX - sizeof(buffer)) / element->size)
+        rt_abort("array capacity overflow");
+    buffer *p = realloc(backing(array->data), sizeof(buffer) + capacity * element->size);
+    if (!p)
+        rt_abort("allocation failed");
+    p->element = element;
+    array->data = p->data;
+    array->capacity = capacity;
 }
 
-void prelude_recombine_rows(rt_cell *dst, rt_cell *left, rt_cell *right) {
-    merge_rows(dst, left, right, false);
+void rt_array_init(sl_array *dst, size_t len, const sl_type *element) {
+    *dst = (sl_array){.len = len};
+    if (len)
+        reserve(dst, len, element);
 }
 
-void prelude_try_row_layout(rt_cell *dst, rt_cell *rows, rt_cell *layout) {
-    rowview *v = rows_at(rows);
-    uint64_t first = rt_bits(rt_field(layout, 0));
-    uint64_t count = rt_bits(rt_field(layout, 1));
-    uint64_t step = rt_bits(rt_field(layout, 2));
-    int32_t category;
-    if (valid_stride(v, first, count, step, &category)) {
-        result(dst, true, rows);
+void *rt_array_append(sl_array *array, const sl_type *element) {
+    if (array->len == array->capacity) {
+        size_t cap = array->capacity ? array->capacity * 2 : 1;
+        if (cap <= array->capacity)
+            rt_abort("array capacity overflow");
+        reserve(array, cap, element);
+    }
+    return at(array->data, element->size * array->len++);
+}
+
+// Keep a single register-only calling convention for all typed prelude calls.
+#define INTRINSIC(name)                                                                          \
+    void prelude_##name(void *dst, const sl_type *dst_ty __attribute__((unused)),                 \
+                        const sl_type *item_ty __attribute__((unused)), void **args)
+
+INTRINSIC(remove) {
+    sl_array *a = referent(args[0]);
+    size_t i = *(size_t *)args[1], stride = item_ty->size;
+    if (i >= a->len)
+        rt_abort("array index out of bounds");
+    void *item = at(a->data, stride * i);
+    memcpy(dst, item, stride);
+    memmove(item, at(item, stride), (--a->len - i) * stride);
+}
+
+INTRINSIC(clear) {
+    clear_array(referent(args[0]), item_ty);
+    *(uint8_t *)dst = 0;
+}
+
+INTRINSIC(boxed) {
+    box *b = with_payload(sizeof(*b), item_ty->size);
+    b->type = item_ty;
+    rt_move(b->payload, args[0], item_ty);
+    set_handle(dst, b);
+}
+
+INTRINSIC(unbox) {
+    box *b = handle(args[0]);
+    memcpy(dst, b->payload, b->type->size);
+    set_handle(args[0], NULL);
+    free(b);
+}
+
+INTRINSIC(split_at) {
+    sl_slice *s = args[0];
+    size_t i = *(size_t *)args[1];
+    if (i > s->len)
+        rt_abort("slice split out of bounds");
+    loan *left = NULL, *right = NULL;
+    if (s->loan) {
+        loan *parent = s->loan, *other = NULL;
+        // Consuming the last holder makes this intermediate loan unobservable.
+        if (atomic_load(&parent->refs) == 1) {
+            other = parent->parents[1];
+            parent = parent->parents[0];
+        }
+        left = new_loan(parent, other);
+        right = new_loan(parent, other);
+    }
+    sl_slice *head = at(dst, dst_ty->fields[0].offset);
+    sl_slice *tail = at(dst, dst_ty->fields[1].offset);
+    *head = (sl_slice){s->data, i, s->origin, left};
+    *tail = (sl_slice){at(s->data, i * item_ty->size), s->len - i, s->origin, right};
+}
+
+INTRINSIC(recombine_slices) {
+    sl_slice *a = args[0], *b = args[1];
+    loan *left = a->loan, *right = b->loan;
+    bool ok = a->origin == b->origin && at(a->data, a->len * item_ty->size) == b->data &&
+              left && right && left != right && !atomic_load(&left->children) &&
+              !atomic_load(&right->children);
+    if (ok) {
+        if (atomic_load(&left->refs) == 1 && atomic_load(&right->refs) == 1 &&
+            left->parents[0] == right->parents[0] && left->parents[1] == right->parents[1]) {
+            right = left->parents[1];
+            left = left->parents[0];
+        }
+        sl_slice *joined = payload(dst, dst_ty, result_ok);
+        *joined = (sl_slice){a->data, a->len + b->len, a->origin, new_loan(left, right)};
     } else {
-        rt_cell error = {0}, restored = {0};
-        rt_agg(&error, VARIANT, category, 0, NULL);
-        pair(&restored, rows, &error);
-        result(dst, false, &restored);
+        void *pair = payload(dst, dst_ty, result_err);
+        const sl_field *fields = variant_field(dst_ty, result_err)->type->fields;
+        rt_move(at(pair, fields[0].offset), a, fields[0].type);
+        rt_move(at(pair, fields[1].offset), b, fields[1].type);
     }
 }
 
-void prelude_element_mut(rt_cell *dst, rt_cell *rows, rt_cell *row_index, rt_cell *column) {
-    rowview *v = rows_at(rows);
-    uint64_t row = rt_bits(row_index), col = rt_bits(column);
-    if (row >= v->len || col >= v->matrix.cols)
-        rt_abort("matrix index out of bounds");
-    sequence *s = v->matrix.seq;
-    size_t index = v->indices[row] * v->matrix.cols + col;
-    if (s->packed) {
-        rt_cell value = {.kind = ELEMENT_REF, .v.element = {s, index, NULL}};
-        install(dst, &value);
-    } else {
-        rt_ref(dst, s->items[index]);
-    }
-    dst->provenance = merge_loans(rows->provenance, rt_unwrap_ref(rows)->provenance);
-    rt_drop(rows);
-}
-
-static bool parse_integer(rt_cell *source, uint64_t *out) {
-    slice text = view(source);
+static bool parse_integer(const sl_slice *text, uint64_t *out) {
+    const uint8_t *bytes = text->data;
     size_t i = 0;
     bool negative = false;
-    if (text.len) {
-        uint64_t first = slice_bits(&text, 0);
-        negative = first == '-';
-        i = negative || first == '+';
+    if (text->len) {
+        negative = bytes[0] == '-';
+        i = negative || bytes[0] == '+';
     }
-    if (i == text.len)
+    if (i == text->len)
         return false;
     uint64_t value = 0, limit = (uint64_t)INT64_MAX + negative;
-    for (; i < text.len; i++) {
-        uint64_t digit = slice_bits(&text, i) - '0';
+    for (; i < text->len; i++) {
+        uint64_t digit = bytes[i] - '0';
         if (digit > 9 || value > (limit - digit) / 10)
             return false;
         value = 10 * value + digit;
@@ -985,234 +874,298 @@ static bool parse_integer(rt_cell *source, uint64_t *out) {
     *out = negative ? 0 - value : value;
     return true;
 }
-void prelude_atomic(rt_cell *dst, rt_cell *initial) {
-    rt_cell value = {.kind = ATOMIC_CELL, .v.atomic = allocate(1, sizeof(_Atomic uint64_t))};
-    atomic_init(value.v.atomic, rt_bits(initial));
-    install(dst, &value);
+
+INTRINSIC(parse_i64) {
+    uint64_t value;
+    if (parse_integer(args[0], &value)) {
+        memcpy(payload(dst, dst_ty, result_ok), &value, sizeof(value));
+    } else {
+        void *error = payload(dst, dst_ty, result_err);
+        memcpy(error, &parse_invalid, sizeof(parse_invalid));
+    }
 }
 
-static _Atomic uint64_t *atomic_bits(rt_cell *source) {
-    rt_cell *cell = rt_unwrap_ref(source);
-    if (cell->kind != ATOMIC_CELL)
-        rt_abort("expected an atomic cell");
-    return cell->v.atomic;
+INTRINSIC(ffi_is_null) {
+    *(uint8_t *)dst = handle(args[0]) == NULL;
 }
 
-void prelude_atomic_load(rt_cell *dst, rt_cell *cell) {
-    _Atomic uint64_t *bits = atomic_bits(cell);
-    rt_scalar(dst, atomic_load(bits));
+// Atomic handles own stable storage. Argument and result addresses use the
+// actual scalar width, including single-byte booleans.
+typedef _Atomic uint64_t atomic_bits;
+static uint64_t read_bits(const void *src, size_t size) {
+    _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "unexpected target byte order");
+    uint64_t bits = 0;
+    memcpy(&bits, src, size);
+    return bits;
 }
 
-void prelude_atomic_store(rt_cell *dst, rt_cell *cell, rt_cell *value) {
-    _Atomic uint64_t *bits = atomic_bits(cell);
-    atomic_store(bits, rt_bits(value));
-    rt_scalar(dst, 0);
+INTRINSIC(atomic) {
+    atomic_bits *a = allocate(1, sizeof(*a));
+    atomic_init(a, read_bits(args[0], item_ty->size));
+    set_handle(dst, a);
 }
 
-void prelude_atomic_exchange(rt_cell *dst, rt_cell *cell, rt_cell *value) {
-    _Atomic uint64_t *bits = atomic_bits(cell);
-    rt_scalar(dst, atomic_exchange(bits, rt_bits(value)));
+INTRINSIC(atomic_load) {
+    atomic_bits *a = handle(referent(args[0]));
+    uint64_t result = atomic_load(a);
+    memcpy(dst, &result, item_ty->size);
 }
 
-void prelude_atomic_compare_exchange(rt_cell *dst, rt_cell *cell, rt_cell *expected, rt_cell *desired) {
-    _Atomic uint64_t *bits = atomic_bits(cell);
-    uint64_t prev = rt_bits(expected);
-    bool matched = atomic_compare_exchange_strong(bits, &prev, rt_bits(desired));
-    rt_cell value = {.kind = SCALAR, .v.bits = prev};
-    result(dst, matched, &value);
+INTRINSIC(atomic_store) {
+    atomic_bits *a = handle(referent(args[0]));
+    atomic_store(a, read_bits(args[1], item_ty->size));
+    *(uint8_t *)dst = 0;
 }
 
-static void atomic_update(rt_cell *dst, rt_cell *cell, rt_cell *amount, int32_t width, int32_t sign, bool add) {
-    _Atomic uint64_t *bits = atomic_bits(cell);
-    if (width == 0 || width > 64)
-        rt_abort("invalid atomic integer width");
+INTRINSIC(atomic_exchange) {
+    atomic_bits *a = handle(referent(args[0]));
+    uint64_t old = atomic_exchange(a, read_bits(args[1], item_ty->size));
+    memcpy(dst, &old, item_ty->size);
+}
+
+INTRINSIC(atomic_compare_exchange) {
+    atomic_bits *a = handle(referent(args[0]));
+    uint64_t prev = read_bits(args[1], item_ty->size);
+    bool ok = atomic_compare_exchange_strong(a, &prev, read_bits(args[2], item_ty->size));
+    memcpy(payload(dst, dst_ty, ok ? result_ok : result_err), &prev, item_ty->size);
+}
+
+static void atomic_update(void *dst, const sl_type *type, void **args, int32_t sign, bool add) {
+    atomic_bits *a = handle(referent(args[0]));
+    size_t width = type->size * 8;
     uint64_t mask = UINT64_MAX >> (64 - width);
     uint64_t high = (uint64_t)1 << (width - 1);
-    uint64_t delta = rt_bits(amount) & mask, old = atomic_load(bits);
+    uint64_t delta = read_bits(args[1], type->size), old = atomic_load(a);
     for (;;) {
-        uint64_t lhs = old & mask;
-        uint64_t next = (add ? lhs + delta : lhs - delta) & mask;
-        bool overflow = sign ? (add ? (~(lhs ^ delta) & (lhs ^ next) & high) != 0
-                                    : ((lhs ^ delta) & (lhs ^ next) & high) != 0)
-                             : (add ? next < lhs : lhs < delta);
+        uint64_t next = (add ? old + delta : old - delta) & mask;
+        bool overflow = sign ? (add ? (~(old ^ delta) & (old ^ next) & high) != 0
+                                    : ((old ^ delta) & (old ^ next) & high) != 0)
+                             : (add ? next < old : old < delta);
         if (overflow)
             rt_abort("atomic integer overflow");
-        if (atomic_compare_exchange_weak(bits, &old, next))
+        if (atomic_compare_exchange_weak(a, &old, next))
             break;
     }
-    rt_scalar(dst, old);
+    memcpy(dst, &old, type->size);
 }
 
-void prelude_atomic_fetch_add(rt_cell *dst, rt_cell *cell, rt_cell *amount, int32_t width, int32_t sign) {
-    atomic_update(dst, cell, amount, width, sign, true);
+void prelude_atomic_fetch_add(void *dst, const sl_type *dst_ty, const sl_type *item_ty,
+                              void **args, int32_t sign) {
+    (void)dst_ty;
+    atomic_update(dst, item_ty, args, sign, true);
 }
 
-void prelude_atomic_fetch_sub(rt_cell *dst, rt_cell *cell, rt_cell *amount, int32_t width, int32_t sign) {
-    atomic_update(dst, cell, amount, width, sign, false);
+void prelude_atomic_fetch_sub(void *dst, const sl_type *dst_ty, const sl_type *item_ty,
+                              void **args, int32_t sign) {
+    (void)dst_ty;
+    atomic_update(dst, item_ty, args, sign, false);
 }
 
-void prelude_shared(rt_cell *dst, rt_cell *item) {
-    group *g = allocate(1, sizeof(*g));
+INTRINSIC(shared) {
+    group *g = with_payload(sizeof(*g), item_ty->size);
     atomic_init(&g->refs, 1);
     atomic_init(&g->claimed, false);
-    rt_move(&g->payload, item);
-    rt_cell value = {.kind = SHARED, .v.group = g};
-    install(dst, &value);
+    g->type = item_ty;
+    rt_move(g->payload, args[0], item_ty);
+    set_handle(dst, g);
 }
 
-void prelude_retain(rt_cell *dst, rt_cell *handle) {
-    group *g = group_at(handle, SHARED);
+INTRINSIC(retain) {
+    group *g = handle(referent(args[0]));
     atomic_fetch_add(&g->refs, 1);
-    rt_cell value = {.kind = SHARED, .v.group = g};
-    install(dst, &value);
+    set_handle(dst, g);
 }
 
-void prelude_try_claim(rt_cell *dst, rt_cell *handle) {
-    group *g = group_at(handle, SHARED);
+INTRINSIC(try_claim) {
+    group *g = handle(referent(args[0]));
     bool expected = false;
     pthread_mutex_lock(&claim_gate);
     bool acquired = atomic_compare_exchange_strong(&g->claimed, &expected, true);
     pthread_mutex_unlock(&claim_gate);
     if (!acquired) {
-        rt_opt(dst, NULL);
+        rt_opt(dst, dst_ty, NULL);
     } else {
         atomic_fetch_add(&g->refs, 1);
-        rt_cell claim = {.kind = CLAIM, .v.group = g};
-        rt_opt(dst, &claim);
+        set_handle(payload(dst, dst_ty, opt_some), g);
     }
 }
 
-void prelude_claim_mut(rt_cell *dst, rt_cell *claim) {
-    rt_ref(dst, &group_at(claim, CLAIM)->payload);
+INTRINSIC(claim_mut) {
+    group *g = handle(referent(args[0]));
+    *(sl_ref *)dst = (sl_ref){g->payload, NULL};
 }
 
-void prelude_release(rt_cell *dst, rt_cell *owner) {
-    rt_drop(owner);
-    rt_scalar(dst, 0);
+INTRINSIC(release) {
+    release_group(handle(args[0]), false);
+    set_handle(args[0], NULL);
+    *(uint8_t *)dst = 0;
 }
 
-void prelude_publish(rt_cell *dst, rt_cell *owner) {
-    prelude_release(dst, owner);
+INTRINSIC(publish) {
+    release_group(handle(args[0]), true);
+    set_handle(args[0], NULL);
+    *(uint8_t *)dst = 0;
 }
 
-void prelude_parse_i64(rt_cell *dst, rt_cell *text) {
-    rt_cell value = {0};
-    uint64_t number;
-    bool ok = parse_integer(text, &number);
-    if (ok)
-        rt_scalar(&value, number);
-    else
-        rt_agg(&value, VARIANT, parse_invalid, 0, NULL);
-    result(dst, ok, &value);
+// Contiguous row ranges need no index buffer. The start cursor is an offset
+// into the permutation for a reordered view, so taking its first row is O(1).
+static size_t physical_row(const rowview *v, size_t i) {
+    return v->indices ? v->indices[v->start + i] : v->start + i;
 }
 
-void prelude_array(rt_cell *dst) {
-    rt_agg(dst, ARRAY, 0, 0, NULL);
+static rowview *make_rows(matrix *m, size_t start, size_t len, loan *source) {
+    rowview *v = allocate(1, sizeof(*v));
+    v->owner = m;
+    v->start = start;
+    v->len = len;
+    v->source = source;
+    return v;
 }
 
-uint64_t rt_len(rt_cell *source) { return view(source).len; }
-
-static sequence *append_slot(rt_cell *array) {
-    sequence *s = array_at(array);
-    if (s->len == s->capacity) {
-        if (s->len == SIZE_MAX)
-            rt_abort("array capacity overflow");
-        reserve(s, s->len + 1);
-    }
-    return s;
-}
-void rt_push_bits(rt_cell *array, uint64_t bits) {
-    sequence *s = append_slot(array);
-    if (s->packed)
-        s->bits[s->len++] = bits;
-    else
-        rt_scalar(s->items[s->len++], bits);
-}
-void prelude_push(rt_cell *dst, rt_cell *array, rt_cell *item_value) {
-    sequence *s = append_slot(array);
-    if (s->packed)
-        s->bits[s->len++] = rt_take_bits(item_value);
-    else
-        rt_move(s->items[s->len++], item_value);
-    rt_scalar(dst, 0);
-}
-
-void prelude_remove(rt_cell *dst, rt_cell *array, rt_cell *index) {
-    sequence *s = array_at(array);
-    uint64_t i = rt_bits(index);
-    if (i >= s->len)
-        rt_abort("array index out of bounds");
-    if (s->packed) {
-        rt_scalar(dst, s->bits[i]);
-        memmove(s->bits + i, s->bits + i + 1, (--s->len - i) * sizeof(*s->bits));
-    } else {
-        rt_cell *item = s->items[i];
-        rt_move(dst, item);
-        memmove(s->items + i, s->items + i + 1, (--s->len - i) * sizeof(*s->items));
-        s->items[s->len] = item;
-    }
-}
-
-void prelude_clear(rt_cell *dst, rt_cell *array) {
-    sequence *s = array_at(array);
-    if (!s->packed)
-        clean_cells(s->len, s->items, false);
-    s->len = 0;
-    rt_scalar(dst, 0);
-}
-
-void prelude_boxed(rt_cell *dst, rt_cell *payload) {
-    rt_agg(dst, BOX, 0, 1, NULL);
-    rt_move(rt_field(dst, 0), payload);
-}
-
-void prelude_unbox(rt_cell *dst, rt_cell *owner) {
-    rt_move(dst, rt_field(owner, 0));
-    rt_drop(owner);
-}
-
-void prelude_split_at(rt_cell *dst, rt_cell *whole, rt_cell *index) {
-    slice s = view(whole);
-    uint64_t i = rt_bits(index);
-    if (i > s.len)
-        rt_abort("slice split out of bounds");
-    rt_cell a = {0}, b = {0};
-    loan *parent = whole->provenance, *other = NULL;
-    // Consuming the last holder makes this intermediate loan unobservable.
-    if (parent && atomic_load(&parent->refs) == 1) {
-        other = parent->parents[1];
-        parent = parent->parents[0];
-    }
-    slice head = {s.seq, s.start, i, s.literal};
-    slice tail = {s.seq, s.start + i, s.len - i, s.literal};
-    if (whole->kind == RANGE && !track_loans) {
-        a = (rt_cell){.kind = RANGE, .v.slice = head};
-        b = (rt_cell){.kind = RANGE, .v.slice = tail};
-    } else {
-        put_slice(&a, &head, new_loan(parent, other));
-        put_slice(&b, &tail, new_loan(parent, other));
-    }
-    pair(dst, &a, &b);
-    rt_drop(whole);
-}
-
-void prelude_recombine_slices(rt_cell *dst, rt_cell *first, rt_cell *second) {
-    slice a = view(first), b = view(second);
-    loan *left = first->provenance, *right = second->provenance;
-    bool ok = a.seq && a.seq == b.seq && a.start + a.len == b.start && left && right && left != right &&
-              !atomic_load(&left->children) && !atomic_load(&right->children);
-    rt_cell value = {0};
-    if (ok) {
-        if (atomic_load(&left->refs) == 1 && atomic_load(&right->refs) == 1 &&
-            left->parents[0] == right->parents[0] && left->parents[1] == right->parents[1]) {
-            right = left->parents[1];
-            left = left->parents[0];
+static rowview *subrows(const rowview *v, size_t offset, size_t len) {
+    rowview *part = make_rows(v->owner, v->start + offset, len, retain_loan(v->source));
+    if (len && v->indices) {
+        if (len == 1) {
+            part->start = physical_row(v, offset);
+        } else {
+            part->indices = allocate(len, sizeof(size_t));
+            memcpy(part->indices, v->indices + part->start, len * sizeof(size_t));
+            part->start = 0;
         }
-        put_slice(&value, &(slice){a.seq, a.start, a.len + b.len, NULL}, new_loan(left, right));
-        rt_drop(first);
-        rt_drop(second);
-    } else {
-        pair(&value, first, second);
     }
-    result(dst, ok, &value);
+    return part;
+}
+
+static uint32_t stride_error(const rowview *v, const size_t *layout) {
+    size_t first = layout[0], count = layout[1], step = layout[2];
+    size_t last, offset;
+    if (!step ||
+        (count && (__builtin_mul_overflow(count - 1, step, &offset) ||
+                   __builtin_add_overflow(first, offset, &last) || last >= v->owner->rows)))
+        return layout_error;
+    if (count != v->len)
+        return count < v->len ? layout_incomplete : layout_error;
+    for (size_t i = 0; i < count; i++) {
+        if (first + i * step != physical_row(v, i))
+            return layout_error;
+    }
+    return 0;
+}
+
+INTRINSIC(matrix_from_values) {
+    size_t rows = *(size_t *)args[0], cols = *(size_t *)args[1], count;
+    sl_array *values = args[2];
+    if (__builtin_mul_overflow(rows, cols, &count) || count != values->len)
+        rt_abort("matrix dimensions do not match the input length");
+    matrix *m = allocate(1, sizeof(*m));
+    *m = (matrix){*values, rows, cols};
+    *values = (sl_array){0};
+    set_handle(dst, m);
+}
+
+INTRINSIC(matrix_rows) {
+    sl_ref *r = args[0];
+    matrix *m = handle(r->data);
+    set_handle(dst, make_rows(m, 0, m->rows, retain_loan(r->loan)));
+}
+
+INTRINSIC(row_count) {
+    rowview *v = handle(referent(args[0]));
+    *(size_t *)dst = v->len;
+}
+
+INTRINSIC(column_count) {
+    rowview *v = handle(referent(args[0]));
+    *(size_t *)dst = v->owner->cols;
+}
+
+INTRINSIC(split_rows) {
+    rowview *v = handle(args[0]);
+    size_t i = *(size_t *)args[1];
+    if (i > v->len)
+        rt_abort("row split out of bounds");
+    set_handle(at(dst, dst_ty->fields[0].offset), subrows(v, 0, i));
+    set_handle(at(dst, dst_ty->fields[1].offset), subrows(v, i, v->len - i));
+}
+
+INTRINSIC(take_row) {
+    rowview *v = handle(referent(args[0]));
+    if (!v->len) {
+        rt_opt(dst, dst_ty, NULL);
+        return;
+    }
+    set_handle(payload(dst, dst_ty, opt_some), subrows(v, 0, 1));
+    v->start++;
+    v->len--;
+}
+
+static size_t *combine_indices(const rowview *v, const rowview *w, size_t n) {
+    if (!v->indices && !w->indices && v->start + v->len == w->start)
+        return NULL;
+    bool *seen = allocate(v->owner->rows, sizeof(bool));
+    size_t *indices = allocate(n, sizeof(size_t));
+    for (size_t i = 0; i < n; i++) {
+        size_t row = i < v->len ? physical_row(v, i) : physical_row(w, i - v->len);
+        if (row >= v->owner->rows || seen[row])
+            rt_abort("overlapping row views");
+        seen[row] = true;
+        indices[i] = row;
+    }
+    free(seen);
+    return indices;
+}
+
+static void merge_rows(void *dst, rowview *v, const rowview *w, bool append) {
+    size_t n;
+    if (w->owner != v->owner || __builtin_add_overflow(v->len, w->len, &n) || n > v->owner->rows)
+        rt_abort("incompatible row views");
+    size_t *indices = combine_indices(v, w, n);
+    loan *source = merge_loans(v->source, w->source);
+    if (append) {
+        release_loan(v->source);
+        v->source = source;
+        free(v->indices);
+        v->indices = indices;
+        if (indices)
+            v->start = 0;
+        v->len = n;
+        *(uint8_t *)dst = 0;
+    } else {
+        free(indices);
+        if (n != v->owner->rows)
+            rt_abort("incomplete row coverage");
+        set_handle(dst, make_rows(v->owner, 0, n, source));
+    }
+}
+
+INTRINSIC(append_rows) {
+    merge_rows(dst, handle(referent(args[0])), handle(args[1]), true);
+}
+
+INTRINSIC(recombine_rows) {
+    merge_rows(dst, handle(args[0]), handle(args[1]), false);
+}
+
+INTRINSIC(try_row_layout) {
+    uint32_t code = stride_error(handle(args[0]), args[1]);
+    if (!code) {
+        void *rows = payload(dst, dst_ty, result_ok);
+        rt_move(rows, args[0], variant_field(dst_ty, result_ok)->type);
+    } else {
+        void *pair = payload(dst, dst_ty, result_err);
+        const sl_field *fields = variant_field(dst_ty, result_err)->type->fields;
+        rt_move(at(pair, fields[0].offset), args[0], fields[0].type);
+        memcpy(at(pair, fields[1].offset), &code, sizeof(code));
+    }
+}
+
+INTRINSIC(element_mut) {
+    sl_ref *rows = args[0];
+    rowview *v = handle(rows->data);
+    size_t row = *(size_t *)args[1], col = *(size_t *)args[2];
+    if (row >= v->len || col >= v->owner->cols)
+        rt_abort("matrix index out of bounds");
+    size_t index = physical_row(v, row) * v->owner->cols + col;
+    void *element = at(v->owner->values.data, index * item_ty->size);
+    *(sl_ref *)dst = (sl_ref){element, merge_loans(rows->loan, v->source)};
 }

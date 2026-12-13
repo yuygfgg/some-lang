@@ -4,191 +4,175 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static _Noreturn void fail(int code, const char *message) {
+static _Noreturn void fail(const char *message) {
     fprintf(stderr, "some-lang: %s\n", message);
-    exit(code);
+    exit(4);
 }
 
-static void *allocate(size_t count, size_t size) {
-    void *p = calloc(count, size);
-    if (!p && count) rt_abort("allocation failed");
-    return p;
-}
-
-typedef struct {
-    int32_t count;
-    rt_cell **cells;
-} slots;
-
-static slots make_slots(int32_t count) {
-    if (count < 0) fail(4, "invalid frame layout");
-    return (slots){ count, rt_new_slots((size_t)count) };
-}
-
-static rt_cell *get_slot(slots *s, int32_t index) {
-    if (index < 0 || index >= s->count) fail(4, "invalid frame projection");
-    return s->cells[index];
-}
-
-static void release_slots(slots *s) {
-    rt_cleanup_components((uint64_t)s->count, s->cells);
-    free(s->cells);
-    *s = (slots){0};
-}
-
-static void visit_slots(slots *s, void (*visit)(rt_cell *, void *), void *context) {
-    for (int32_t i = 0; i < s->count; ++i) visit(s->cells[i], context);
-}
-
+// One stable allocation holds the control data and the compiler-laid-out
+// fields. Only the owning handle moves when passed between language slots.
 typedef struct {
     sl_func body;
-    slots captures;
+    const sl_type *layout;
     int32_t copyable;
+    _Alignas(8) unsigned char captures[];
 } closure;
-
-static closure *make_closure(sl_func body, int32_t count, int32_t copyable) {
-    closure *c = allocate(1, sizeof(*c));
-    c->body = body;
-    c->copyable = copyable;
-    c->captures = make_slots(count);
-    return c;
-}
-
-static void drop_closure(void *p) {
-    closure *c = p;
-    release_slots(&c->captures);
-    free(c);
-}
-
-static void *clone_closure(void *p) {
-    closure *source = p;
-    if (!source->copyable) fail(4, "copy of a move-only closure");
-    closure *copy = make_closure(source->body, source->captures.count, 1);
-    for (int32_t i = 0; i < source->captures.count; ++i) {
-        rt_copy(copy->captures.cells[i], source->captures.cells[i]);
-    }
-    return copy;
-}
-
-static void visit_closure(void *p, void (*visit)(rt_cell *, void *), void *context) {
-    visit_slots(&((closure *)p)->captures, visit, context);
-}
-
-static const rt_ops closure_ops = { drop_closure, clone_closure, visit_closure };
-
-void sl_closure(rt_cell *dst, sl_func body, int32_t count, rt_cell **captures, int32_t copyable) {
-    closure *c = make_closure(body, count, copyable);
-    for (int32_t i = 0; i < count; ++i) rt_move(c->captures.cells[i], captures[i]);
-    rt_external_set(dst, c, &closure_ops);
-}
-
-rt_cell *sl_capture(rt_cell *env, int32_t field) {
-    closure *c = rt_external_get(rt_unwrap_ref(env), &closure_ops);
-    return get_slot(&c->captures, field);
-}
-
-void sl_call(rt_cell *out, rt_cell *env, rt_cell **args) {
-    rt_cell *owner = rt_unwrap_ref(env);
-    closure *c = rt_external_get(owner, &closure_ops);
-    c->body(out, owner, args);
-}
 
 typedef struct {
     sl_step step;
     sl_frame_cleanup cleanup;
-    slots locals;
+    const sl_type *layout;
     int32_t state;
+    _Alignas(8) unsigned char locals[];
 } generator;
+
+static void *allocate(size_t header, const sl_type *layout) {
+    if (layout->size > SIZE_MAX - header) rt_abort("allocation size overflow");
+    void *p = calloc(1, header + layout->size);
+    if (!p) rt_abort("allocation failed");
+    return p;
+}
+
+static void *field_at(unsigned char *data, const sl_type *layout, int32_t index) {
+    if ((uint32_t)index >= layout->count) fail("invalid frame projection");
+    return data + layout->fields[index].offset;
+}
+
+static closure *make_closure(sl_func body, const sl_type *layout, int32_t copyable) {
+    closure *c = allocate(sizeof(*c), layout);
+    c->body = body;
+    c->layout = layout;
+    c->copyable = copyable;
+    return c;
+}
+
+void sl_closure(void *dst, sl_func body, const sl_type *layout, void **captures, int32_t copyable) {
+    closure *c = make_closure(body, layout, copyable);
+    for (uint32_t i = 0; i < layout->count; ++i) {
+        const sl_field *field = &layout->fields[i];
+        rt_move(c->captures + field->offset, captures[i], field->type);
+    }
+    *(void **)dst = c;
+}
+
+void *sl_capture(void *env, int32_t field) {
+    closure *c = *(void **)env;
+    return field_at(c->captures, c->layout, field);
+}
+
+void sl_call(void *out, void *closure_slot, void **args) {
+    closure *c = *(void **)closure_slot;
+    c->body(out, closure_slot, args);
+}
 
 static void finish_frame(generator *g) {
     if (g->state < 0) return;
+    // The suspension state fixes the order of live roots. Any remaining
+    // temporaries are cleaned with the same layout used to construct the frame.
     if (g->cleanup) g->cleanup(g);
-    release_slots(&g->locals);
+    rt_drop(g->locals, g->layout);
     g->state = -1;
 }
 
-static void drop_frame(void *p) {
-    generator *g = p;
-    finish_frame(g);
-    free(g);
-}
-
-static void visit_frame(void *p, void (*visit)(rt_cell *, void *), void *context) {
-    visit_slots(&((generator *)p)->locals, visit, context);
-}
-
-static const rt_ops frame_ops = { drop_frame, NULL, visit_frame };
-
-void *sl_generator(rt_cell *dst, sl_step step, sl_frame_cleanup cleanup, int32_t count) {
-    generator *g = allocate(1, sizeof(*g));
+void *sl_generator(void *dst, sl_step step, sl_frame_cleanup cleanup, const sl_type *layout) {
+    generator *g = allocate(sizeof(*g), layout);
     g->step = step;
     g->cleanup = cleanup;
-    g->locals = make_slots(count);
-    rt_external_set(dst, g, &frame_ops);
+    g->layout = layout;
+    *(void **)dst = g;
     return g;
 }
 
-rt_cell *sl_frame_local(void *frame, int32_t local) {
-    return get_slot(&((generator *)frame)->locals, local);
+void *sl_frame_local(void *frame, int32_t local) {
+    generator *g = frame;
+    return field_at(g->locals, g->layout, local);
 }
 
 int32_t sl_frame_state(void *frame) { return ((generator *)frame)->state; }
 
 void sl_frame_set_state(void *frame, int32_t state) {
-    if (state < 0) fail(4, "invalid generator resume state");
+    if (state < 0) fail("invalid generator resume state");
     ((generator *)frame)->state = state;
 }
 
-void sl_resume(rt_cell *out, rt_cell *receiver, rt_cell *item) {
-    rt_cell *owner = rt_unwrap_ref(receiver);
-    generator *g = rt_external_get(owner, &frame_ops);
-    if (owner != receiver) rt_drop(receiver);
-    if (g->state < 0) {
-        rt_opt(out, NULL);
-        return;
-    }
-    if (g->step(g, item)) {
-        rt_opt(out, item);
+void sl_resume(void *out, void *generator_slot, void *item, const sl_type *out_ty) {
+    generator *g = *(void **)generator_slot;
+    if (g->state >= 0 && g->step(g, item)) {
+        rt_opt(out, out_ty, item);
     } else {
         finish_frame(g);
-        rt_opt(out, NULL);
+        rt_opt(out, out_ty, NULL);
     }
-    rt_drop(item);
 }
 
-static void unjoined_task(void *p) {
-    (void)p;
-    fail(4, "dropping an unjoined task");
+void sl_handle_drop(void *slot, uint32_t kind) {
+    void *value = *(void **)slot;
+    if (!value) return;
+    switch (kind) {
+    case SL_CLOSURE: {
+        closure *c = value;
+        rt_drop(c->captures, c->layout);
+        break;
+    }
+    case SL_GENERATOR:
+        finish_frame(value);
+        break;
+    case SL_TASK:
+        fail("dropping an unjoined task");
+    default:
+        fail("invalid handle type");
+    }
+    free(value);
+    *(void **)slot = NULL;
 }
 
-static const rt_ops task_ops = { unjoined_task, NULL, NULL };
-
-// The cleanup can run user destructors. Keep this entry in checked task code.
-static void sl_run_child(rt_cell *out, rt_cell *work, rt_cell **args) {
-    sl_call(out, work, args);
-    rt_free(work);
+void sl_handle_copy(void *dst, void *src, uint32_t kind) {
+    closure *source = *(void **)src;
+    if (!source) {
+        *(void **)dst = NULL;
+        return;
+    }
+    if (kind != SL_CLOSURE || !source->copyable) fail("copy of a move-only handle");
+    closure *copy = make_closure(source->body, source->layout, 1);
+    rt_copy(copy->captures, source->captures, source->layout);
+    *(void **)dst = copy;
 }
 
-void sl_spawn(rt_cell *out, rt_cell *work) {
-    rt_cell *owned = rt_new();
-    rt_cell *result = rt_new();
-    rt_move(owned, work);
-    sl_task *child = sl_scheduler_spawn(sl_run_child, result, owned);
-    rt_external_set(out, child, &task_ops);
+void sl_handle_visit(void *slot, uint32_t kind, sl_visit visit, void *context) {
+    void *value = *(void **)slot;
+    if (!value) return;
+    if (kind == SL_CLOSURE) {
+        closure *c = value;
+        visit(c->captures, c->layout, context);
+    } else if (kind == SL_GENERATOR) {
+        generator *g = value;
+        if (g->state >= 0) visit(g->locals, g->layout, context);
+    }
 }
 
-void sl_join(rt_cell *out, rt_cell *handle) {
-    sl_task *child = rt_take_external(handle, &task_ops);
+// The work handle transfers to the child's stack. Its destructor may park,
+// so this entry must run in the checked task code before publishing completion.
+static void sl_run_child(void *out, void *work, void **args) {
+    sl_call(out, &work, args);
+    sl_handle_drop(&work, SL_CLOSURE);
+}
+
+void sl_spawn(void *out, void *work, const sl_type *result_ty) {
+    void *owned = *(void **)work;
+    *(void **)work = NULL;
+    *(void **)out = sl_scheduler_spawn(sl_run_child, result_ty->size, owned);
+}
+
+void sl_join(void *out, void *task_slot) {
+    sl_task *child = *(void **)task_slot;
+    *(void **)task_slot = NULL;
     sl_task_stack *wait = sl_scheduler_wait(child);
     if (wait) sl_stack_suspend(wait);
-    rt_cell *result = sl_scheduler_take_result(child);
-    rt_move(out, result);
-    rt_free(result);
+    sl_scheduler_take_result(child, out);
 }
 
-void sl_request_cancel(rt_cell *handle) {
-    sl_task *child = rt_external_get(rt_unwrap_ref(handle), &task_ops);
-    sl_scheduler_cancel(child);
+void sl_request_cancel(void *task_slot) {
+    sl_scheduler_cancel(*(void **)task_slot);
 }
 
 int32_t sl_cancel_requested(void) {

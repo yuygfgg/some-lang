@@ -33,9 +33,9 @@ typedef struct {
 #endif
 } fixture;
 
-void walk(rt_cell *, rt_cell *, rt_cell **);
-void large(rt_cell *, rt_cell *, rt_cell **);
-void bad_park(rt_cell *, rt_cell *, rt_cell **);
+void walk(void *, void *, void **);
+void large(void *, void *, void **);
+void bad_park(void *, void *, void **);
 void check_registers(sl_task_stack *);
 
 typedef struct { uintptr_t v[4]; } indirect_result;
@@ -79,14 +79,14 @@ static bool abort_on_resume;
 static uintptr_t signal_low, signal_high;
 static pthread_t receiver;
 
-static void abort_from_worker(rt_cell *out, rt_cell *env, rt_cell **args) {
+static void abort_from_worker(void *out, void *env, void **args) {
     (void)out;
     (void)env;
     (void)args;
     rt_abort("resumed task");
 }
 
-static void on_signal_stack(rt_cell *out, rt_cell *env, rt_cell **args) {
+static void on_signal_stack(void *out, void *env, void **args) {
     (void)env;
     (void)args;
     uintptr_t local = (uintptr_t)&out;
@@ -126,16 +126,16 @@ static void check_rounding(int expected) {
     assert(((csr >> 13) & 3) == control);
 }
 
-static void check_task_rounding(rt_cell *out, rt_cell *env, rt_cell **args) {
+static void check_task_rounding(void *out, void *env, void **args) {
     (void)env;
     (void)args;
     check_rounding(((fixture *)out)->rounding);
 }
 #endif
 
-static void on_native(rt_cell *out, rt_cell *env, rt_cell **args) {
-    fixture *f = (void *)out;
-    assert(env == (rt_cell *)f->head && args == (rt_cell **)&f->head);
+static void on_native(void *out, void *env, void **args) {
+    fixture *f = out;
+    assert(env == f->head && args == (void **)&f->head);
     uint64_t growths = f->stack.growths;
     assert(native_recurse(f, 64) == 64 * 65 / 2);
     assert(f->stack.growths == growths);
@@ -149,9 +149,9 @@ static void on_native(rt_cell *out, rt_cell *env, rt_cell **args) {
 /* Clang's final frame sizes for these two functions feed the assembly
    veneers at both optimization levels. Every other external call on the
    success path uses a known assembly entry or the explicit native gate. */
-void walk_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
-    fixture *f = (void *)out;
-    assert(env == (rt_cell *)f && args == (rt_cell **)&f->head);
+void walk_impl(void *out, void *env, void **args) {
+    fixture *f = out;
+    assert(env == f && args == (void **)&f->head);
     unsigned level = f->calls++;
     live frame;
     frame.parent = f->head;
@@ -168,9 +168,9 @@ void walk_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
     ++f->returns;
 }
 
-void large_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
-    fixture *f = (void *)out;
-    assert(env == (rt_cell *)f && args == (rt_cell **)&f->head);
+void large_impl(void *out, void *env, void **args) {
+    fixture *f = out;
+    assert(env == f && args == (void **)&f->head);
     volatile unsigned char big[6144];
     for (size_t i = 0; i < sizeof(big); ++i) big[i] = (unsigned char)i;
 #if defined(__x86_64__)
@@ -184,7 +184,7 @@ void large_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
 #endif
     indirect_result r = indirect(100);
     for (unsigned i = 0; i < 4; ++i) assert(r.v[i] == 100 + i);
-    sl_on_worker_stack(out, (rt_cell *)f->head, args, on_native);
+    sl_on_worker_stack(out, f->head, args, on_native);
     atomic_store_explicit(&arm_signal, true, memory_order_release);
     while (!delivered) {}
     assert(delivered == 1);
@@ -196,13 +196,13 @@ void large_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
     for (size_t i = 0; i < sizeof(big); ++i) assert(big[i] == (unsigned char)i);
 }
 
-static void illegal_borrow(rt_cell *out, rt_cell *env, rt_cell **args) {
+static void illegal_borrow(void *out, void *env, void **args) {
     (void)env;
     (void)args;
     sl_stack_suspend(&((fixture *)out)->stack);
 }
 
-void bad_park_impl(rt_cell *out, rt_cell *env, rt_cell **args) {
+void bad_park_impl(void *out, void *env, void **args) {
     sl_on_worker_stack(out, env, args, illegal_borrow);
 }
 
@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
         f->rounding = i == 0 ? FE_DOWNWARD : FE_UPWARD;
         assert(fesetround(f->rounding) == 0);
 #endif
-        sl_stack_init(&f->stack, entry, (rt_cell *)f, (rt_cell *)f, (rt_cell **)&f->head);
+        sl_stack_init(&f->stack, entry, f, f, (void **)&f->head);
 #if defined(__x86_64__)
         assert(fesetround(FE_TONEAREST) == 0);
 #endif

@@ -1,0 +1,117 @@
+//! A custom destructor runs only when every field has been initialized.
+//! Partially constructed values still release their initialized children.
+
+use some_lang::driver::{check_main, compile_source};
+#[path = "support/native.rs"]
+mod native;
+
+fn expect(source: &str, expected: &[u8]) {
+    let program = compile_source("partial_init.lang", source).unwrap();
+    let checked = check_main(program, &Default::default()).unwrap();
+    native::expect(&checked, &[false, true], 0, expected);
+}
+
+#[test]
+fn nested_hooks_run_once_after_field_by_field_construction() {
+    expect(
+        r#"
+        struct Inner { n: i64; }
+        drop(i: &mut Inner) { print_i64((*i).n); }
+        struct Outer { first: Inner; second: Inner; }
+        drop(o: &mut Outer) { print("whole"); }
+        fn main() -> void {
+            { let @o: Outer; o.first = Inner { n: 4 }; }
+            print("|");
+            { let @o: Outer; o.first = Inner { n: 5 }; o.second = Inner { n: 6 }; }
+            print("|");
+            { let @o: Outer; o.first.n = 7; o.second.n = 8; }
+        }
+        "#,
+        b"4|whole56|whole78",
+    );
+}
+
+#[test]
+fn nested_plain_record_tracks_each_leaf_even_when_zero() {
+    expect(
+        r#"
+        struct Inner { a: i64; b: i64; }
+        struct Outer { n: Inner; }
+        drop(o: &mut Outer) { print("whole"); print_i64((*o).n.a); print_i64((*o).n.b); }
+        fn main() -> void {
+            { let @o: Outer; o.n.a = 1; }
+            print("|");
+            { let @o: Outer; o.n.a = 0; o.n.b = 3; }
+            print("|");
+            { let @o: Outer; o.n = Inner { a: 0, b: 0 }; }
+        }
+        "#,
+        b"|whole03|whole00",
+    );
+}
+
+#[test]
+fn inline_elements_have_independent_initialization_flags() {
+    expect(
+        r#"
+        struct Outer { n: [i64; 2]; }
+        drop(o: &mut Outer) { print("whole"); print_i64((*o).n[0]); print_i64((*o).n[1]); }
+        fn main() -> void {
+            { let @o: Outer; o.n[0] = 1; }
+            print("|");
+            { let @o: Outer; o.n[1] = 3; o.n[0] = 2; }
+        }
+        "#,
+        b"|whole23",
+    );
+}
+
+#[test]
+fn whole_and_projected_writes_cover_distinct_flag_ranges() {
+    expect(
+        r#"
+        struct Outer { rows: [(i64, i64); 2]; empty: [u8; 0]; done: bool; }
+        drop(o: &mut Outer) { print("whole"); print_i64((*o).rows[1].1); }
+        fn main() -> void {
+            {
+                let @o: Outer;
+                o.empty = [];
+                o.done = false;
+                o.rows[0] = (1, 2);
+                o.rows[1].0 = 3;
+            }
+            print("|");
+            {
+                let @o: Outer;
+                o.empty = [];
+                o.done = false;
+                o.rows[0] = (1, 2);
+                o.rows[1].1 = 4;
+                o.rows[1].0 = 3;
+            }
+            print("|");
+            let a = Outer { rows: [(1, 2), (3, 5)], empty: [], done: false };
+        }
+        "#,
+        b"|whole4|whole5",
+    );
+}
+
+#[test]
+fn enum_destructor_sees_only_the_active_variant() {
+    expect(
+        r#"
+        struct Elem { value: i64; }
+        drop(e: &mut Elem) { print_i64((*e).value); }
+        enum Case { Empty, Number(i64), Holder(Elem) }
+        drop(o: &mut Case) { print("case"); }
+        fn main() -> void {
+            let @c = Case::Empty;
+            c = Case::Number(7);
+            c = Case::Holder(Elem { value: 4 });
+            drop c;
+        }
+        "#,
+        b"casecasecase4",
+    );
+}

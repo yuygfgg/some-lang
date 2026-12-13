@@ -1,4 +1,4 @@
-//! Compile the same typed adapters and package targets as the native backend.
+//! Compile host-process adapters with the same C prototypes as the native backend.
 //! Only C is compiled here. Language functions and callbacks stay in MIR.
 use crate::{
     driver::CheckedProgram,
@@ -51,15 +51,20 @@ pub(crate) fn compile(
     deadline: Option<std::time::Instant>,
 ) -> Result<std::path::PathBuf, String> {
     let run_tool = |cmd: &mut Command, step: &str| super::process::run_tool(cmd, step, deadline);
-    let mut adapters = ffi::adapters_for(checked, |id| bindings.contains_key(&id))?
-        .expect("host has foreign bindings");
-    adapters.source.push_str(
-        "void sl_host_invoke(uint64_t body, rt_cell *out, rt_cell **args) { switch(body) {\n",
-    );
+    let mut adapters = ffi::generate(
+        checked,
+        |id| bindings.contains_key(&id),
+        "host.h",
+        super::adapter::generate,
+    )?
+    .expect("host has foreign bindings");
+    adapters
+        .source
+        .push_str("uint64_t sl_host_invoke(uint64_t body, sl_host_arg *args) { switch(body) {\n");
     for &body in bindings.keys() {
         writeln!(
             adapters.source,
-            "case {}: {}(out, NULL, args); return;",
+            "case {}: return {}(args);",
             body.index(),
             ffi::adapter_name(body)
         )
@@ -78,7 +83,7 @@ pub(crate) fn compile(
     for (name, contents) in [
         ("adapters.c", adapters.source.as_str()),
         ("some_lang_ffi.h", adapters.header.as_str()),
-        ("rt.h", include_str!("rt.h")),
+        ("host.h", include_str!("host.h")),
         ("host.c", include_str!("host.c")),
         ("some_event.h", include_str!("../../native/some_event.h")),
         ("events.h", include_str!("../../native/events.h")),

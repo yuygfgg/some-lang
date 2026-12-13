@@ -21,7 +21,7 @@ pub(super) enum Scalar {
 }
 
 impl Scalar {
-    fn of(kind: &TypeKind) -> Option<Self> {
+    pub(super) fn of(kind: &TypeKind) -> Option<Self> {
         match *kind {
             TypeKind::Void => Some(Self::Unit),
             TypeKind::Bool => Some(Self::Bool),
@@ -40,7 +40,7 @@ impl Scalar {
         }
     }
 
-    fn abi(self) -> Abi {
+    pub(super) fn abi(self) -> Abi {
         match self {
             Self::Float(FloatType::F32) => Abi::Float,
             Self::Float(FloatType::F64) => Abi::Double,
@@ -63,14 +63,12 @@ impl Scalar {
         }
     }
 
-    pub(super) fn take_cell(self, ir: &mut Ir, cell: Value) -> Value {
-        let bits = if self == Self::Unit {
-            ir.call("rt_drop", Abi::Void, &[cell]);
-            ir.i64(0)
+    pub(super) fn load(self, ir: &Ir, ptr: Value) -> Value {
+        if self == Self::Unit {
+            self.decode_bits(ir, ir.i64(0))
         } else {
-            ir.call("rt_take_bits", Abi::I64, &[cell])
-        };
-        self.decode_bits(ir, bits)
+            ir.load(self.abi(), ptr)
+        }
     }
 
     pub(super) fn bits(self, ir: &Ir, value: Value) -> Value {
@@ -231,57 +229,42 @@ fn result_abi(module: &Module<'_>, body: &TypedBody) -> Abi {
     }
 }
 
-/// The erased callable ABI still transfers ownership of a whole product.
+/// Erased callers pass addresses of concrete values. Only products made
+/// entirely of trivial scalar fields can use this flattened signature.
 pub(super) fn take_argument(
     module: &mut Module<'_>,
     body: &TypedBody,
     id: LocalId,
-    cell: Value,
+    ptr: Value,
     args: &mut Vec<Value>,
-) {
+) -> Result<()> {
     if let Some(product) = module.product(body.id, id) {
+        let layout = module.layout(product.ty)?;
         for (index, &field) in product.fields.iter().enumerate() {
             let ty = scalar_type(module, body.locals[field].ty);
-            let ir = &mut module.ir;
-            let src = ir.call("rt_field", Abi::Ptr, &[cell, ir.i64(index as u64)]);
-            args.push(ty.take_cell(ir, src));
+            let src = module.ir.offset(ptr, layout.fields[index].offset);
+            args.push(ty.load(&module.ir, src));
         }
-        module.ir.call("rt_drop", Abi::Void, &[cell]);
     } else {
         let ty = scalar_type(module, body.locals[id].ty);
-        args.push(ty.take_cell(&mut module.ir, cell));
+        args.push(ty.load(&module.ir, ptr));
     }
+    Ok(())
 }
 
-pub(super) fn write_product(module: &mut Module<'_>, body: &TypedBody, dst: Value, result: Value) {
+pub(super) fn write_product(
+    module: &mut Module<'_>,
+    body: &TypedBody,
+    dst: Value,
+    result: Value,
+) -> Result<()> {
     let product = module.product(body.id, body.return_local).unwrap();
-    let (shape, tag) = match module.types.resolve(product.ty) {
-        TypeKind::Tuple(_) => (0, 0),
-        TypeKind::Nominal { definition, .. } => (3, definition.index()),
-        _ => unreachable!("unexpected product result"),
-    };
-    let ir = &mut module.ir;
-    ir.call(
-        "rt_agg",
-        Abi::Void,
-        &[
-            dst,
-            ir.i32(shape),
-            ir.i32(tag),
-            ir.i64(product.fields.len() as u64),
-            ir.null(),
-        ],
-    );
-    for (index, &field) in product.fields.iter().enumerate() {
-        let ty = scalar_type(module, body.locals[field].ty);
-        let ir = &mut module.ir;
-        let dest = ir.call("rt_field", Abi::Ptr, &[dst, ir.i64(index as u64)]);
-        ir.call(
-            "rt_scalar",
-            Abi::Void,
-            &[dest, ty.bits(ir, ir.extract(result, index))],
-        );
+    let layout = module.layout(product.ty)?;
+    let ir = &module.ir;
+    for (index, field) in layout.fields.iter().enumerate() {
+        ir.store(ir.offset(dst, field.offset), ir.extract(result, index));
     }
+    Ok(())
 }
 
 pub(super) fn declare(module: &mut Module<'_>, body: &TypedBody) -> Value {
@@ -316,16 +299,20 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
         .filter(|(_, l)| l.role == LocalRole::Parameter)
         .enumerate()
     {
-        let cell = module.ir.array_get(module.ir.param(wrapper, 2), i);
-        take_argument(module, body, id, cell, &mut args);
+        let ptr = module.ir.array_get(module.ir.param(wrapper, 2), i);
+        take_argument(module, body, id, ptr, &mut args)?;
     }
     let ret = module.ir.invoke(function, &args);
     let out = module.ir.param(wrapper, 0);
     if module.product(body.id, body.return_local).is_some() {
-        write_product(module, body, out, ret);
+        write_product(module, body, out, ret)?;
     } else {
-        let bits = result.bits(&module.ir, ret);
-        module.ir.call("rt_scalar", Abi::Void, &[out, bits]);
+        let value = if result == Scalar::Unit {
+            result.decode_bits(&module.ir, module.ir.i64(0))
+        } else {
+            ret
+        };
+        module.ir.store(out, value);
     }
     module.ir.ret(None);
 
@@ -340,13 +327,9 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
         slots.push((ty, slot));
     }
     for (i, id) in parameters(module, body).into_iter().enumerate() {
-        unsafe {
-            LLVMBuildStore(
-                module.ir.builder,
-                module.ir.param(function, i as u32),
-                slots[id.index()].1,
-            );
-        }
+        module
+            .ir
+            .store(slots[id.index()].1, module.ir.param(function, i as u32));
     }
     let blocks = body
         .iter_blocks()
@@ -504,18 +487,10 @@ impl Frame<'_, '_> {
     }
     fn load(&self, id: LocalId) -> (Scalar, Value) {
         let (ty, slot) = self.slots[id.index()];
-        let ir = &self.module.ir;
-        if ty == Scalar::Unit {
-            return (ty, ty.decode_bits(ir, ir.i64(0)));
-        }
-        (ty, unsafe {
-            LLVMBuildLoad2(ir.builder, ir.ty(ty.abi()), slot, c"".as_ptr())
-        })
+        (ty, ty.load(&self.module.ir, slot))
     }
     fn store(&self, id: LocalId, value: Value) {
-        unsafe {
-            LLVMBuildStore(self.module.ir.builder, value, self.slots[id.index()].1);
-        }
+        self.module.ir.store(self.slots[id.index()].1, value);
     }
     fn operand(&self, op: Operand) -> Result<(Scalar, Value)> {
         match op {

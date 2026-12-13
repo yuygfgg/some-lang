@@ -131,6 +131,75 @@ fn callbacks_round_trip_opaque_handles_and_null() {
 }
 
 #[test]
+fn byte_arguments_observe_only_the_borrowed_ranges_including_empty_views() {
+    expect_binding(
+        r#"
+        extern "C" fn patch(dst: &mut [u8], src: &[u8]) -> bool no_park model {
+            if (len(&*dst) != 0 && len(src) != 0) {
+                dst[0] = src[0];
+            }
+            model_unknown::<bool>()
+        }
+        fn main() -> void {
+            let @buf: Array<u8> = [65, 66, 67];
+            let @fixed: [u8; 3] = [68, 69, 70];
+            let @empty = array::<u8>();
+            unsafe {
+                if (!patch(&mut empty[..], "")) { abort(); }
+                if (!patch(&mut fixed[1..2], &"abc"[1..2])) { abort(); }
+                if (!patch(&mut buf[1..2], &fixed[1..2])) { abort(); }
+                let (left, right) = split_at(&mut buf[..], 2);
+                if (!patch(&mut right[..], &left[1..2])) { abort(); }
+            }
+            print(&buf[..]);
+            print(&fixed[..]);
+        }
+    "#,
+        r#"
+        #include "some_lang_ffi.h"
+        _Bool patch(uint8_t *dst, size_t n, const uint8_t *src, size_t m) {
+            if (!dst || !src || n != m || n > 1) return 0;
+            if (n) dst[0] = src[0];
+            return 1;
+        }
+    "#,
+        0,
+        b"AbbDbF",
+    );
+}
+
+#[test]
+fn callback_parameters_use_their_declared_widths_and_result_type() {
+    expect_binding(
+        r#"
+        extern "C" type Token;
+        extern "C" fn invoke_typed(f: fn(bool, u8, i16, u32, usize, f32, Token) -> i16) -> i16
+            no_park model { f(true, 250, -512, 4000000000, 9, 2.5, model_unknown::<Token>()) }
+        fn main() -> void {
+            let value = unsafe { invoke_typed(|flag: bool, a: u8, b: i16, c: u32,
+                                                n: usize, scale: f32, token: Token| {
+                if (flag && a == 250 && c == 4000000000 && n == 9 && scale == 2.5
+                    && !ffi_is_null(token)) {
+                    b + 1
+                } else { 0 }
+            }) };
+            print_i64(value as i64);
+        }
+    "#,
+        r#"
+        #include "some_lang_ffi.h"
+        int16_t invoke_typed(int16_t (*f)(void *, _Bool, uint8_t, int16_t, uint32_t,
+                                           size_t, float, void *), void *ctx) {
+            int token;
+            return f(ctx, 1, 250, -512, UINT32_C(4000000000), 9, 2.5f, &token);
+        }
+    "#,
+        0,
+        b"-511",
+    );
+}
+
+#[test]
 fn a_wide_foreign_call_rebuilds_stack_arguments_after_a_join() {
     expect_binding(
         r#"

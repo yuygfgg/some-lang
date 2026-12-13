@@ -1,59 +1,39 @@
 use super::*;
-use crate::native::emit::scalar::{constant_bits, numeric};
+use crate::native::emit::scalar::{constant_bits, numeric, Scalar};
 
 impl Function<'_, '_> {
-    pub(super) fn operand(&mut self, op: Operand) -> Result<Value> {
+    pub(super) fn operand(&mut self, op: Operand) -> Result<Storage> {
         match op {
-            Operand::Local(id) => match self.locals[id.index()] {
-                Slot::Cell(cell) | Slot::Plain(cell) | Slot::Projected(cell) => Ok(cell),
-                src @ Slot::Bits(_) => {
-                    let dst = self.scratch();
-                    Slot::Cell(dst).transfer(&mut self.module.ir, src, false);
-                    Ok(dst)
-                }
-            },
+            Operand::Local(id) => Ok(self.local(id)),
             Operand::Constant(id) => {
-                let dst = self.scratch();
-                self.constant(Slot::Cell(dst), id)?;
+                let ty = self.operand_type(op)?;
+                let dst = Storage::new(self.module.storage(ty)?, ty);
+                self.constant(dst, id)?;
                 Ok(dst)
             }
         }
     }
-    fn constant(&mut self, dst: Slot, id: ConstantId) -> Result<()> {
+
+    fn constant(&mut self, dst: Storage, id: ConstantId) -> Result<()> {
         let pool = &self.module.checked.program.constants;
-        let constant = pool.get(id).ok_or("missing constant")?;
-        let ir = &mut self.module.ir;
+        let constant = pool.get(id).ok_or("missing MIR constant")?;
         if let Some(bits) = constant_bits(constant) {
-            dst.write(ir, ir.i64(bits));
+            self.write_bits(dst, self.module.ir.i64(bits))?;
         } else {
-            let (Slot::Cell(cell) | Slot::Plain(cell)) = dst else {
-                return Err("byte string in a scalar slot".into());
-            };
-            let bytes = pool.bytes(id).ok_or("missing constant bytes")?;
-            let data = ir.bytes(bytes);
-            ir.call("rt_bytes", Void, &[cell, data, ir.i64(bytes.len() as u64)]);
+            let bytes = pool.bytes(id).ok_or("missing byte string")?;
+            let data = self.module.ir.bytes(bytes);
+            let ir = &self.module.ir;
+            ir.store(dst.addr, data);
+            ir.store(ir.offset(dst.addr, 8), ir.i64(bytes.len() as u64));
+            ir.store(ir.offset(dst.addr, 16), data);
+            ir.store(ir.offset(dst.addr, 24), ir.null());
         }
         Ok(())
     }
-    pub(super) fn bits(&mut self, op: Operand) -> Result<Value> {
+
+    fn operand_type(&self, op: Operand) -> Result<TypeId> {
         match op {
-            Operand::Local(id) => Ok(self.locals[id.index()].read(&mut self.module.ir, false)),
-            Operand::Constant(id) => {
-                let bits = self
-                    .module
-                    .checked
-                    .program
-                    .constants
-                    .get(id)
-                    .and_then(constant_bits)
-                    .ok_or("expected numeric constant")?;
-                Ok(self.module.ir.i64(bits))
-            }
-        }
-    }
-    fn scalar_kind(&mut self, op: Operand) -> Result<usize> {
-        let ty = match op {
-            Operand::Local(id) => self.concrete(self.body.locals[id].ty),
+            Operand::Local(id) => Ok(self.local(id).ty),
             Operand::Constant(id) => self
                 .module
                 .checked
@@ -61,51 +41,187 @@ impl Function<'_, '_> {
                 .constants
                 .get(id)
                 .and_then(|c| c.type_id(&self.module.types))
-                .ok_or("untyped constant")?,
-        };
-        numeric(self.module.types.resolve(ty))
+                .ok_or_else(|| "untyped native constant".into()),
+        }
     }
-    pub(super) fn operation(&mut self, operation: &OperationKind) -> Result<()> {
-        use OperationKind::*;
-        match operation {
-            StorageLive(_) => {}
-            StorageDead(id) => {
-                if let Slot::Cell(cell) = self.locals[id.index()] {
-                    self.module.ir.call("rt_drop", Void, &[cell]);
+
+    pub(super) fn read_bits(&self, src: Storage) -> Result<Value> {
+        let ty = Scalar::of(self.module.types.resolve(src.ty)).ok_or_else(|| {
+            format!(
+                "expected scalar, got {:?}",
+                self.module.types.resolve(src.ty)
+            )
+        })?;
+        let ir = &self.module.ir;
+        Ok(ty.bits(ir, ty.load(ir, src.addr)))
+    }
+
+    pub(super) fn bits(&self, op: Operand) -> Result<Value> {
+        match op {
+            Operand::Local(id) => self.read_bits(self.local(id)),
+            Operand::Constant(id) => self
+                .module
+                .checked
+                .program
+                .constants
+                .get(id)
+                .and_then(constant_bits)
+                .map(|bits| self.module.ir.i64(bits))
+                .ok_or_else(|| "expected numeric constant".into()),
+        }
+    }
+
+    pub(super) fn write_bits(&self, dst: Storage, bits: Value) -> Result<()> {
+        let ty = Scalar::of(self.module.types.resolve(dst.ty))
+            .ok_or("non-numeric native destination")?;
+        let ir = &self.module.ir;
+        ir.store(dst.addr, ty.decode_bits(ir, bits));
+        Ok(())
+    }
+
+    // The MIR separates old-value cleanup from initialization. Plain data
+    // moves and copies lower to fixed-size LLVM operations, even for products.
+    pub(super) fn transfer(&mut self, dst: Storage, src: Storage, take: bool) -> Result<()> {
+        if dst.addr == src.addr {
+            return Ok(());
+        }
+        let layout = self.module.layout(src.ty)?;
+        let out = self.module.layout(dst.ty)?;
+        if layout.size != out.size {
+            return Err(format!(
+                "incompatible native transfer {:?} -> {:?} in {}",
+                self.module.types.resolve(src.ty),
+                self.module.types.resolve(dst.ty),
+                self.body.id
+            ));
+        }
+        if !take && layout.managed {
+            let desc = self.module.descriptor(src.ty)?;
+            self.module
+                .ir
+                .call("rt_copy", Void, &[dst.addr, src.addr, desc]);
+        } else {
+            let ir = &self.module.ir;
+            ir.copy(dst.addr, src.addr, layout.size);
+            if take && layout.managed {
+                ir.zero(src.addr, layout.size);
+            }
+        }
+        if take {
+            self.mark(src, false);
+        }
+        self.mark(dst, true);
+        Ok(())
+    }
+
+    fn construct(&mut self, kind: &AggregateKind, fields: &[Operand], dst: Storage) -> Result<()> {
+        let args = fields
+            .iter()
+            .map(|&op| self.operand(op))
+            .collect::<Result<Vec<_>>>()?;
+        match kind {
+            AggregateKind::ClosureEnvironment { body } => {
+                let callee = self.module.instance(*body, self.bindings.clone())?;
+                let copy = self
+                    .module
+                    .checked
+                    .program
+                    .definitions
+                    .closure_copyable(*body)
+                    .unwrap_or(false);
+                let desc = self
+                    .module
+                    .record_descriptor(args.iter().map(|v| v.ty).collect())?;
+                let argv = self.argv(&args);
+                let ir = &mut self.module.ir;
+                ir.call(
+                    "sl_closure",
+                    Void,
+                    &[dst.addr, callee, desc, argv, ir.i32(copy.into())],
+                );
+            }
+            AggregateKind::Box(_) => {
+                self.prelude("boxed", dst, Some(args[0].ty), &args)?;
+            }
+            AggregateKind::Array { element } | AggregateKind::InlineArray { element, .. } => {
+                let element = self.concrete(*element);
+                let stride = self.module.layout(element)?.size;
+                let data = if matches!(kind, AggregateKind::Array { .. }) {
+                    let desc = self.module.descriptor(element)?;
+                    let ir = &mut self.module.ir;
+                    ir.call(
+                        "rt_array_init",
+                        Void,
+                        &[dst.addr, ir.i64(args.len() as u64), desc],
+                    );
+                    ir.load(Ptr, dst.addr)
+                } else {
+                    dst.addr
+                };
+                for (i, src) in args.into_iter().enumerate() {
+                    let field =
+                        Storage::new(self.module.ir.offset(data, i as u64 * stride), element);
+                    self.transfer(field, src, true)?;
                 }
             }
+            AggregateKind::Tuple(_) | AggregateKind::Record(_) | AggregateKind::Variant(..) => {
+                let layout = self.module.layout(dst.ty)?;
+                let tag = if let AggregateKind::Variant(id, _) = kind {
+                    let tag = id.index() as u32 + 1;
+                    self.module
+                        .ir
+                        .store(dst.addr, self.module.ir.i32(tag as usize));
+                    tag
+                } else {
+                    if layout.hook.is_some() {
+                        self.module.ir.store(dst.addr, self.module.ir.byte(1));
+                    }
+                    0
+                };
+                for (i, src) in args.into_iter().enumerate() {
+                    let field = self.field(dst, tag, i)?;
+                    self.transfer(field, src, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn operation(&mut self, op: &OperationKind) -> Result<()> {
+        use OperationKind::*;
+        match op {
+            StorageLive(_) => {}
+            StorageDead(id) => self.drop_value(self.local(*id))?,
             CheckPlace(id) => {
-                self.slot(*id)?;
+                self.place(*id)?;
             }
             Constant { value, destination } => {
-                let dst = self.slot(*destination)?;
+                let dst = self.place(*destination)?;
                 self.constant(dst, *value)?;
+                self.mark(dst, true);
             }
             Borrow {
                 source,
                 destination,
                 ..
             } => {
-                let (src, _, parent) = self.place_with_parent(*source)?;
-                let (dst, ty) = self.place(*destination)?;
-                let mut is_slice = false;
-                if let TypeKind::Reference { target, .. } = self.module.types.resolve(ty) {
-                    is_slice = matches!(self.module.types.resolve(*target), TypeKind::Slice { .. });
-                    if self.plain_reference(*target) {
-                        let borrow = if is_slice {
-                            "rt_plain_slice"
-                        } else {
-                            "rt_plain_ref"
-                        };
-                        self.module.ir.call(borrow, Void, &[dst, src]);
-                        return Ok(());
-                    }
+                let (src, parent) = self.project(*source)?;
+                let dst = self.place(*destination)?;
+                let slice = self.module.layout(dst.ty)?.kind == Kind::Slice;
+                let ir = &mut self.module.ir;
+                let loan = if self.module.track_loans {
+                    ir.call("rt_borrow_loan", Ptr, &[parent, ir.i32(slice.into())])
+                } else {
+                    ir.null()
+                };
+                if slice {
+                    let view = self.view(src)?;
+                    self.write_view(dst, view, loan);
+                } else {
+                    ir.store(dst.addr, src.addr);
+                    ir.store(ir.offset(dst.addr, 8), loan);
                 }
-                self.module.ir.call(
-                    "rt_borrow",
-                    Void,
-                    &[dst, src, parent, self.module.ir.i32(is_slice.into())],
-                );
+                self.mark(dst, true);
             }
             Copy {
                 source,
@@ -115,99 +231,31 @@ impl Function<'_, '_> {
                 source,
                 destination,
             } => {
-                let src = self.slot(*source)?;
-                let dst = self.slot(*destination)?;
-                dst.transfer(&mut self.module.ir, src, matches!(operation, Move { .. }));
+                let src = self.place(*source)?;
+                let dst = self.place(*destination)?;
+                self.transfer(dst, src, matches!(op, Move { .. }))?;
             }
             Construct {
                 kind,
                 fields,
                 destination,
             } => {
-                let (dst, ty) = self.place(*destination)?;
-                if let AggregateKind::Array { element } = kind {
-                    let element = self.concrete(*element);
-                    if self.packable(element) {
-                        let values = fields
-                            .iter()
-                            .map(|&f| self.bits(f))
-                            .collect::<Result<Vec<_>>>()?;
-                        let ir = &mut self.module.ir;
-                        let data =
-                            ir.call("rt_scalar_array", Ptr, &[dst, ir.i64(values.len() as u64)]);
-                        for (i, bits) in values.into_iter().enumerate() {
-                            ir.init_bits(data, i, bits);
-                        }
-                        return Ok(());
-                    }
-                }
-                let fields = fields
-                    .iter()
-                    .copied()
-                    .map(|f| self.operand(f))
-                    .collect::<Result<Vec<_>>>()?;
-                if let AggregateKind::ClosureEnvironment { body } = kind {
-                    let callee = self.module.instance(*body, self.bindings.clone())?;
-                    let copy = self
-                        .module
-                        .checked
-                        .program
-                        .definitions
-                        .closure_copyable(*body)
-                        .unwrap_or(false);
-                    let argv = self.argv(&fields);
-                    let ir = &mut self.module.ir;
-                    ir.call(
-                        "sl_closure",
-                        Void,
-                        &[dst, callee, ir.i32(fields.len()), argv, ir.i32(copy.into())],
-                    );
-                } else {
-                    let (shape, tag) = match kind {
-                        AggregateKind::Tuple(_) => (0, 0),
-                        AggregateKind::InlineArray { .. } => (1, 0),
-                        AggregateKind::Array { .. } => (2, 0),
-                        AggregateKind::Record(id) => (3, id.index()),
-                        AggregateKind::Variant(id, _) => (4, id.index()),
-                        AggregateKind::Box(_) => (5, 0),
-                        AggregateKind::ClosureEnvironment { .. } => unreachable!(),
-                    };
-                    let hook = match self.module.types.resolve(ty).clone() {
-                        TypeKind::Nominal {
-                            definition,
-                            arguments,
-                        } => self.module.hook(definition, arguments)?,
-                        _ => self.module.ir.null(),
-                    };
-                    let ir = &mut self.module.ir;
-                    ir.call(
-                        "rt_agg",
-                        Void,
-                        &[
-                            dst,
-                            ir.i32(shape),
-                            ir.i32(tag),
-                            ir.i64(fields.len() as u64),
-                            hook,
-                        ],
-                    );
-                    for (i, src) in fields.into_iter().enumerate() {
-                        let field = ir.call("rt_field", Ptr, &[dst, ir.i64(i as u64)]);
-                        ir.call("rt_move", Void, &[field, src]);
-                    }
-                }
+                let dst = self.place(*destination)?;
+                self.construct(kind, fields, dst)?;
+                self.mark(dst, true);
             }
             Unary {
                 op,
                 argument,
                 destination,
             } => {
-                let ty = self.scalar_kind(*argument)?;
+                let n = numeric(self.module.types.resolve(self.operand_type(*argument)?))?;
                 let v = self.bits(*argument)?;
-                let dst = self.slot(*destination)?;
+                let dst = self.place(*destination)?;
                 let ir = &mut self.module.ir;
-                let result = ir.call("rt_unary", I64, &[ir.i32(*op as usize), ir.i32(ty), v]);
-                dst.write(ir, result);
+                let result = ir.call("rt_unary", I64, &[ir.i32(*op as usize), ir.i32(n), v]);
+                self.write_bits(dst, result)?;
+                self.mark(dst, true);
             }
             Binary {
                 op,
@@ -215,48 +263,44 @@ impl Function<'_, '_> {
                 right,
                 destination,
             } => {
-                let ty = self.scalar_kind(*left)?;
+                let n = numeric(self.module.types.resolve(self.operand_type(*left)?))?;
                 let a = self.bits(*left)?;
                 let b = self.bits(*right)?;
-                let dst = self.slot(*destination)?;
+                let dst = self.place(*destination)?;
                 let ir = &mut self.module.ir;
-                let result = ir.call("rt_binary", I64, &[ir.i32(*op as usize), ir.i32(ty), a, b]);
-                dst.write(ir, result);
+                let result = ir.call("rt_binary", I64, &[ir.i32(*op as usize), ir.i32(n), a, b]);
+                self.write_bits(dst, result)?;
+                self.mark(dst, true);
             }
             Convert {
                 argument,
                 target,
                 destination,
             } => {
-                let from = self.scalar_kind(*argument)?;
+                let from = numeric(self.module.types.resolve(self.operand_type(*argument)?))?;
                 let to = numeric(&target.type_kind())?;
                 let v = self.bits(*argument)?;
-                let dst = self.slot(*destination)?;
+                let dst = self.place(*destination)?;
                 let ir = &mut self.module.ir;
                 let result = ir.call("rt_cast", I64, &[ir.i32(from), ir.i32(to), v]);
-                dst.write(ir, result);
+                self.write_bits(dst, result)?;
+                self.mark(dst, true);
             }
             Store {
                 destination,
                 incoming,
             } => {
-                let dst = self.locals[destination.index()];
-                match *incoming {
-                    Operand::Local(src) => {
-                        dst.transfer(&mut self.module.ir, self.locals[src.index()], true)
-                    }
-                    Operand::Constant(id) => self.constant(dst, id)?,
+                let dst = self.local(*destination);
+                let src = self.operand(*incoming)?;
+                if dst.addr != src.addr {
+                    self.drop_value(dst)?;
+                    self.transfer(dst, src, true)?;
                 }
             }
-            Drop { target, .. } => match self.slot(*target)? {
-                Slot::Cell(cell) => {
-                    self.module.ir.call("rt_drop", Void, &[cell]);
-                }
-                Slot::Projected(cell) => {
-                    self.module.ir.call("rt_clear_bits", Void, &[cell]);
-                }
-                _ => {}
-            },
+            Drop { target, .. } => {
+                let dst = self.place(*target)?;
+                self.drop_value(dst)?;
+            }
             Cleanup { set, .. } => {
                 let set = self
                     .module
@@ -267,21 +311,26 @@ impl Function<'_, '_> {
                     .ok_or("missing MIR cleanup set")?;
                 let mut roots = Vec::new();
                 for &id in &set.roots {
-                    if let Slot::Cell(cell) = self.slot(id)? {
-                        roots.push(cell);
+                    let root = self.place(id)?;
+                    if self.module.layout(root.ty)?.managed {
+                        roots.push(root);
                     }
                 }
                 match roots.as_slice() {
                     [] => {}
-                    [cell] => {
-                        self.module.ir.call("rt_drop", Void, &[*cell]);
-                    }
+                    [only] => self.drop_value(*only)?,
                     _ => {
+                        let mut types = roots
+                            .iter()
+                            .map(|v| self.module.descriptor(v.ty))
+                            .collect::<Result<Vec<_>>>()?;
                         let argv = self.argv(&roots);
-                        self.module.ir.call(
+                        let ir = &mut self.module.ir;
+                        let table = ir.constant_table(&mut types);
+                        ir.call(
                             "rt_cleanup",
                             Void,
-                            &[self.module.ir.i64(roots.len() as u64), argv],
+                            &[ir.i64(roots.len() as u64), argv, table, ir.i32(1)],
                         );
                     }
                 }

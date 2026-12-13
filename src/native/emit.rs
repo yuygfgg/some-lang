@@ -1,9 +1,11 @@
 //! Lower each reachable MIR instance to an LLVM function using LLVM's C API.
 
 mod body;
+mod layout;
 mod llvm;
 mod products;
 mod scalar;
+mod signature;
 
 use super::debug::DebugInfo;
 use crate::analysis::specialization::{summary_from_type, TypeSummary};
@@ -41,7 +43,10 @@ struct Module<'a> {
     functions: BTreeMap<InstanceKey, Value>,
     pending: VecDeque<PendingFunction>,
     hooks: BTreeMap<Value, Value>,
-    frame_cleanups: BTreeMap<BodyId, Value>,
+    frame_cleanups: BTreeMap<Value, (BodyId, Value, Vec<Value>)>,
+    layouts: BTreeMap<TypeId, std::rc::Rc<layout::Layout>>,
+    descriptors: BTreeMap<TypeId, Value>,
+    entries: BTreeMap<Value, signature::Entry>,
     foreign: BTreeSet<BodyId>,
     unverified_callbacks: BTreeMap<BodyId, String>,
     scalars: BTreeMap<BodyId, Option<Value>>,
@@ -103,8 +108,8 @@ pub(super) fn emit(
             .collect::<BTreeMap<_, _>>()
     }
     let scalars = scalar::candidates(checked, &bodies(&original, &lowered), &foreign);
-    // Mixed functions keep their original ABI but can pass split locals
-    // directly to a scalar callee. Other edges still require owning cells.
+    // Split independent locals in mixed bodies when their callees use
+    // the scalar signature. Other calls pass the whole product inline.
     for id in lowered.keys().copied().collect::<Vec<_>>() {
         if !scalars.contains_key(&id) {
             if let Some(split) = products::replace(program, original[&id], false, |callee| {
@@ -126,10 +131,20 @@ pub(super) fn emit(
             unverified_callbacks.insert(body, error);
         }
     }
+    // Only consuming slice recombination can observe the loan graph.
+    let track_loans = bodies.values().any(|body| {
+        body.iter_blocks().any(|(_, block)| {
+            matches!(block.terminator.kind, TerminatorKind::Call {
+                target: CallTarget::Intrinsic(id), ..
+            } if program.definitions.intrinsic(id).is_some_and(|i|
+                i.intrinsic_kind == IntrinsicKind::RecombineSlices))
+        })
+    });
+
     let mut module = Module {
         checked,
         debug,
-        ir: Ir::new(raw)?,
+        ir: Ir::new(raw),
         types: program.types.clone(),
         bodies,
         lowered: &lowered,
@@ -137,10 +152,13 @@ pub(super) fn emit(
         pending: VecDeque::new(),
         hooks: BTreeMap::new(),
         frame_cleanups: BTreeMap::new(),
+        layouts: BTreeMap::new(),
+        descriptors: BTreeMap::new(),
+        entries: BTreeMap::new(),
         foreign,
         unverified_callbacks,
         scalars,
-        track_loans: false,
+        track_loans,
         no_park_calls: checked.report.analysis.no_park_calls(),
     };
     let main = program.entry_main().ok_or("missing main")?;
@@ -165,34 +183,21 @@ pub(super) fn emit(
             .definitions
             .type_def_id(ty)
             .and_then(|id| program.definitions.variant_by_name(id, name))
-            .map(|v| module.ir.i32(v.id.index()))
+            .map(|v| module.ir.i32(v.id.index() + 1))
             .ok_or_else(|| format!("missing {ty}::{name}"))
     })
     .collect::<Result<Vec<_>>>()?;
     module.ir.call("rt_variant_ids", Void, &ids);
-    // Only consuming slice recombination can observe the loan graph.
-    module.track_loans = module.bodies.values().any(|body| {
-        body.iter_blocks().any(|(_, block)| {
-            matches!(block.terminator.kind, TerminatorKind::Call {
-                target: CallTarget::Intrinsic(id), ..
-            } if program.definitions.intrinsic(id).is_some_and(|i|
-                i.intrinsic_kind == IntrinsicKind::RecombineSlices))
-        })
-    });
-    if module.track_loans {
-        module.ir.call("rt_track_loans", Void, &[]);
-    }
     if module.scalars.contains_key(&main_id) {
         let main_body = module.bodies[&main_id];
         let scalar_entry = scalar::declare(&mut module, main_body);
         module.ir.invoke(scalar_entry, &[]);
     } else {
-        let out = module.ir.cell_slot();
+        let out = module.ir.slot(Int(8), 1);
         let null = module.ir.null();
         module
             .ir
             .call("sl_run_root", Void, &[out, null, null, entry]);
-        module.ir.call("rt_drop", Void, &[out]);
     }
     module.ir.ret(Some(module.ir.i32(0)));
     while let Some(instance) = module.pending.pop_front() {
@@ -204,7 +209,7 @@ pub(super) fn emit(
         }
     }
     module.debug.clear(module.ir.builder);
-    for (&id, &function) in &module.frame_cleanups {
+    for &(id, function, ref descs) in module.frame_cleanups.values() {
         let body = module.bodies[&id];
         let layout = &program.frame_layouts[&id];
         let ir = &mut module.ir;
@@ -246,10 +251,16 @@ pub(super) fn emit(
             if !roots.is_empty() {
                 ir.store_array(argv, &roots);
                 // Dropping the frame destroys its live fields in layout order.
+                let mut types = set
+                    .roots
+                    .iter()
+                    .map(|id| descs[body.places[*id].base.index()])
+                    .collect::<Vec<_>>();
+                let table = ir.constant_table(&mut types);
                 ir.call(
-                    "rt_cleanup_components",
+                    "rt_cleanup",
                     Void,
-                    &[ir.i64(roots.len() as u64), argv],
+                    &[ir.i64(roots.len() as u64), argv, table, ir.i32(0)],
                 );
             }
             ir.br(done);
@@ -261,15 +272,14 @@ pub(super) fn emit(
         let ir = &mut module.ir;
         let block = ir.block(hook, "entry");
         ir.position(block);
-        let reference = ir.cell_slot();
+        let reference = ir.slot(Ptr, 2);
         let owner = ir.param(hook, 0);
-        ir.call("rt_ref", Void, &[reference, owner]);
+        ir.store(reference, owner);
+        ir.store(ir.offset(reference, 8), ir.null());
         let args = ir.array_slot(1);
         ir.store_array(args, &[reference]);
-        let ret = ir.cell_slot();
+        let ret = ir.slot(Int(8), 1);
         ir.invoke(function, &[ret, ir.null(), args]);
-        ir.call("rt_drop", Void, &[reference]);
-        ir.call("rt_drop", Void, &[ret]);
         ir.ret(None);
     }
     Ok(())
@@ -321,14 +331,21 @@ impl<'a> Module<'a> {
         self.ir.unreachable();
     }
 
-    fn frame_cleanup(&mut self, id: BodyId) -> Result<Value> {
-        if let Some(&f) = self.frame_cleanups.get(&id) {
-            return Ok(f);
+    fn frame_cleanup(&mut self, id: BodyId, step: Value, types: &[TypeId]) -> Result<Value> {
+        if let Some((_, f, _)) = self.frame_cleanups.get(&step) {
+            return Ok(*f);
         }
-        let f = self
-            .ir
-            .function(&format!("sl_frame_drop_{}", id.index()), Void, &[Ptr], true);
-        self.frame_cleanups.insert(id, f);
+        let descriptors = types
+            .iter()
+            .map(|&ty| self.descriptor(ty))
+            .collect::<Result<Vec<_>>>()?;
+        let f = self.ir.function(
+            &format!("sl_frame_drop_{}_{}", id.index(), self.frame_cleanups.len()),
+            Void,
+            &[Ptr],
+            true,
+        );
+        self.frame_cleanups.insert(step, (id, f, descriptors));
         Ok(f)
     }
     fn instance(&mut self, body: BodyId, bindings: Vec<(GenericParamId, TypeId)>) -> Result<Value> {
@@ -338,10 +355,8 @@ impl<'a> Module<'a> {
         if self.foreign.contains(&body) {
             return self.ir.defined_function(&super::ffi::adapter_name(body));
         }
-        // Payload cells carry their own destruction and copy behavior. Passing
-        // Box<Box<T>> to a rigid parameter needs the same code as passing Box<T>.
-        // All callables use the same cell-array ABI. Their stored code pointer
-        // selects the body, which fixes the capture layout and copy behavior.
+        // Boxes carry their payload layout at the allocation. A recursive
+        // specialization that adds another Box still has a pointer ABI.
         let key = InstanceKey {
             body,
             bindings: bindings
@@ -364,6 +379,11 @@ impl<'a> Module<'a> {
         } else {
             self.ir.function(&name, Void, &[Ptr, Ptr, Ptr], true)
         };
+        if callee.kind == BodyKind::Function && !self.scalars.contains_key(&body) {
+            if let Some(entry) = signature::Entry::declare(self, callee, &bindings, &name) {
+                self.entries.insert(f, entry);
+            }
+        }
         self.pending.push_back(PendingFunction {
             body,
             bindings,

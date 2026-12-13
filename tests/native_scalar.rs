@@ -179,7 +179,7 @@ fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() 
     )
     .unwrap();
     let ir = std::fs::read_to_string(path).unwrap();
-    let name = format!("@sl_body_{}_", id("measure"));
+    let name = format!("@sl_native_{}_", id("measure"));
     let body = ir
         .split("\ndefine ")
         .find(|f| f.lines().next().unwrap_or("").contains(&name))
@@ -187,7 +187,10 @@ fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() 
         .split_once("\n}")
         .unwrap()
         .0;
-    assert_eq!(body.matches("call void @rt_agg(").count(), 1, "{body}");
+    // Even the borrowed pair is stored inline. The call receives a raw
+    // address, and the arithmetic helper still uses its scalar signature.
+    assert!(body.contains("alloca i8, i64 16"), "{body}");
+    assert!(!body.contains("@rt_agg("), "{body}");
     assert!(
         body.contains(&format!("call i64 @sl_scalar_{}(", id("inc"))),
         "{body}"

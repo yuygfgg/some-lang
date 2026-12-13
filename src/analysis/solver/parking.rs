@@ -47,8 +47,8 @@ impl ProgramSolver<'_> {
         for (context, data) in self.contexts.iter() {
             let body = &self.bodies[&data.key().body];
             let shape = &self.context_shapes[&context];
-            // Native cell replacement and final cleanup can call a user hook
-            // even where MIR has no Drop (e.g. the last release of a slice).
+            // Native replacement and final cleanup can call a user hook
+            // even where MIR has no explicit Drop.
             if data.bad
                 || unverified_callbacks.contains(&body.id)
                 || (!parking_hooks.is_empty()
@@ -135,8 +135,8 @@ impl ProgramSolver<'_> {
         }
     }
 
-    /// Hooks that a native cell can run, including on replacement through a
-    /// reference and on the last release of a slice. An erased payload with
+    /// Hooks that a native value can run, including on replacement through a
+    /// reference or cleanup of a container. An erased payload with
     /// no implementation facts can execute any hook.
     fn cleanup_hooks(
         &self,

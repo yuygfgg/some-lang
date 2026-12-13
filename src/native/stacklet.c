@@ -210,7 +210,7 @@ void sl_stack_worker_leave(sl_worker_stack *worker) {
 extern void sl_stack_start(void);
 extern void sl_swap_context(sl_context *from, sl_context *to);
 
-void sl_stack_init(sl_task_stack *task, sl_func entry, rt_cell *out, rt_cell *env, rt_cell **args) {
+void sl_stack_init(sl_task_stack *task, sl_func entry, void *out, void *env, void **args) {
     sl_stacklet *segment = take_initial();
     *task = (sl_task_stack){ .current = segment, .entry = entry, .out = out, .env = env, .args = args };
     task->peak_capacity = segment->capacity;

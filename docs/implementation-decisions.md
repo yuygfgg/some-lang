@@ -37,6 +37,37 @@ stack, and switching back to its worker. See the
 [Linux x86-64 implementation](../src/native/stack_linux_x86_64.S).
 For an interpreter-only build, use `cargo build --no-default-features`.
 
+## Native values and calls
+
+The compiler computes [size, alignment and field offsets](../src/native/emit/layout.rs)
+after substituting generic arguments. Integers and floats use their declared
+widths. Booleans occupy one byte in memory and use `i1` in scalar expressions.
+Tuples, records and fixed arrays store their fields inline. Enum payloads
+share space after a 32-bit discriminant. Zero denotes a vacant enum. Records
+with a destructor track field initialization so cleanup can distinguish a
+partially constructed value from a complete one containing zeroes.
+
+An array owns a contiguous buffer and stores a data pointer, length and
+capacity. A single pointer to the element layout precedes the buffer. This
+lets the compiler stop expanding recursive types when it reaches an array.
+Boxes and shared owners similarly keep the layout with their payload.
+The [runtime](../src/native/rt.h) uses immutable layout descriptors for
+operations such as copying a closure, cleaning up a frame and ordering
+destructors across a group of locals.
+
+The [internal calling convention](../src/native/emit/signature.rs) passes
+scalar arguments and results in registers where possible. A numeric leaf
+function can receive a slice as a pointer and length. A view that can escape
+also carries its storage origin. Programs that use slice recombination
+track loan identities. Indirect dispatch, wide calls and stack switches use
+a common entry with pointers to the result, environment and argument
+addresses. Each address refers to storage in the concrete type's layout.
+
+These internal layouts can change with the compiler. Existing C libraries
+use the [public C prototypes](syntax.md) and opaque callback contexts.
+Native byte arguments borrow the underlying bytes for the duration of the
+call. The interpreter has a separate transport for its host process.
+
 ## Task stacks
 
 The native compiler runs a non-scalar language entry as a root task. Each

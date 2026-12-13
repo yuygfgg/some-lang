@@ -22,8 +22,9 @@ struct sl_task {
     task_state state;
     sl_task *joiner;
     atomic_bool cancel;
-    rt_cell *result;
     sl_event_waiter event;
+    size_t result_size;
+    _Alignas(8) unsigned char result[];
 };
 
 struct worker {
@@ -94,9 +95,12 @@ static void check_progress(const scheduler *pool) {
         fail(2, "execution stalled: every unfinished task is waiting for a join");
 }
 
-static sl_task *start(scheduler *pool, sl_func entry, rt_cell *out, rt_cell *env, rt_cell **args) {
-    sl_task *task = allocate(1, sizeof(*task));
-    task->result = out;
+static sl_task *start(scheduler *pool, sl_func entry, void *out, void *env, void **args,
+                      size_t result_size) {
+    if (result_size > SIZE_MAX - sizeof(sl_task)) rt_abort("task result size overflow");
+    sl_task *task = allocate(1, sizeof(*task) + result_size);
+    task->result_size = result_size;
+    if (result_size) out = task->result;
     atomic_init(&task->cancel, false);
     sl_stack_init(&task->stack, entry, out, env, args);
     pthread_mutex_lock(&pool->lock);
@@ -206,9 +210,9 @@ static void *worker_loop(void *arg) {
     return NULL;
 }
 
-sl_task *sl_scheduler_spawn(sl_func entry, rt_cell *result, rt_cell *work) {
+sl_task *sl_scheduler_spawn(sl_func entry, size_t result_size, void *work) {
     if (!running) fail(4, "spawn requires a running task");
-    return start(running->owner->pool, entry, result, work, NULL);
+    return start(running->owner->pool, entry, NULL, work, NULL, result_size);
 }
 
 sl_task_stack *sl_scheduler_wait(sl_task *child) {
@@ -220,14 +224,15 @@ sl_task_stack *sl_scheduler_wait(sl_task *child) {
     return stack;
 }
 
-rt_cell *sl_scheduler_take_result(sl_task *child) {
+void sl_scheduler_take_result(sl_task *child, void *out) {
     scheduler *pool = child->owner->pool;
     pthread_mutex_lock(&pool->lock);
     if (child->state != COMPLETED) fail(4, "task result is not ready");
-    rt_cell *result = child->result;
     pthread_mutex_unlock(&pool->lock);
+    // Completion publishes the bytes to the sole joiner. Moving into the
+    // vacant result slot and freeing the task transfers all owned resources.
+    if (child->result_size) memcpy(out, child->result, child->result_size);
     free(child);
-    return result;
 }
 
 void sl_scheduler_cancel(sl_task *task) { atomic_store(&task->cancel, true); }
@@ -246,7 +251,7 @@ static size_t worker_count(void) {
     return n;
 }
 
-void sl_run_root(rt_cell *out, rt_cell *env, rt_cell **args, sl_func entry) {
+void sl_run_root(void *out, void *env, void **args, sl_func entry) {
     scheduler pool = { .count = worker_count() };
     checked(pthread_mutex_init(&pool.lock, NULL));
     pool.workers = allocate(pool.count, sizeof(*pool.workers));
@@ -256,7 +261,7 @@ void sl_run_root(rt_cell *out, rt_cell *env, rt_cell **args, sl_func entry) {
         checked(pthread_mutex_init(&w->lock, NULL));
         checked(pthread_cond_init(&w->has_work, NULL));
     }
-    sl_task *root = start(&pool, entry, out, env, args);
+    sl_task *root = start(&pool, entry, out, env, args, 0);
     pthread_attr_t attr;
     checked(pthread_attr_init(&attr));
     checked(pthread_attr_setstacksize(&attr, 8 * 1024 * 1024));

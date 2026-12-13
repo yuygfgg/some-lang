@@ -73,9 +73,9 @@ typedef struct {
     sl_stacklet *current;
     sl_worker_stack *owner;
     sl_func entry;
-    rt_cell *out;
-    rt_cell *env;
-    rt_cell **args;
+    void *out;
+    void *env;
+    void **args;
     uint64_t worker_calls;
     bool finished;
     uint64_t growths;
@@ -91,13 +91,13 @@ struct sl_worker_stack {
 
 void sl_stack_worker_enter(sl_worker_stack *);
 void sl_stack_worker_leave(sl_worker_stack *);
-void sl_stack_init(sl_task_stack *, sl_func entry, rt_cell *out, rt_cell *env, rt_cell **args);
+void sl_stack_init(sl_task_stack *, sl_func entry, void *out, void *env, void **args);
 void sl_stack_destroy(sl_task_stack *);
 void sl_stack_resume(sl_worker_stack *, sl_task_stack *);
 void sl_stack_suspend(sl_task_stack *);
 
 /* Each callable entry has a frame gate, including indirect call targets. */
-void sl_call_on_stacklet(rt_cell *, rt_cell *, rt_cell **, sl_func);
-void sl_on_worker_stack(rt_cell *, rt_cell *, rt_cell **, sl_func);
+void sl_call_on_stacklet(void *, void *, void **, sl_func);
+void sl_on_worker_stack(void *, void *, void **, sl_func);
 #endif
 #endif

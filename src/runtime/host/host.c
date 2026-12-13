@@ -1,7 +1,7 @@
 // Each ordinary lane is a persistent OS thread. While a synchronous callback is
 // active it services nested calls on that very thread. Private waits use a
 // separate thread and release the logical worker until their result is ready.
-#include "rt.h"
+#include "host.h"
 #include "events.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -44,7 +44,7 @@ static void *array(size_t n, size_t size) {
 
 typedef struct command {
     uint64_t kind, call, body, count, result;
-    rt_cell **args;
+    sl_host_arg *args;
     struct command *next;
 } command;
 typedef struct {
@@ -71,34 +71,32 @@ static command *take(lane *w) {
 static void invoke(command *cmd) {
     if (cmd->kind != CALL)
         _Exit(4);
-    rt_cell out = {0};
-    sl_host_invoke(cmd->body, &out, cmd->args);
+    uint64_t result = sl_host_invoke(cmd->body, cmd->args);
     fflush(stdout);
     pthread_mutex_lock(&output_lock);
     put(CALL);
     put(cmd->call);
-    put(out.bits);
+    put(result);
     size_t written = 0;
     for (size_t i = 0; i < cmd->count; i++)
-        written += cmd->args[i]->written;
+        written += cmd->args[i].written;
     put(written);
     for (size_t i = 0; i < cmd->count; i++) {
-        rt_cell *cell = cmd->args[i];
-        if (cell->written) {
+        sl_host_arg *arg = &cmd->args[i];
+        if (arg->written) {
             put(i);
-            put(cell->size);
-            transfer(1, cell->bytes, cell->size);
+            put(arg->size);
+            transfer(1, arg->bytes, arg->size);
         }
-        free(cell->bytes);
-        free(cell);
+        if (arg->size)
+            free(arg->bytes);
     }
     pthread_mutex_unlock(&output_lock);
     free(cmd->args);
     free(cmd);
 }
 
-uint64_t rt_ffi_callback(rt_cell *arg, size_t count, const uint64_t *bits, int has_result) {
-    (void)has_result;
+uint64_t sl_host_callback(sl_host_arg *arg, size_t count, const uint64_t *bits) {
     if (!current)
         _Exit(4);
     fflush(stdout);
@@ -202,13 +200,13 @@ int main(int argc, char **argv) {
             cmd->count = get();
             cmd->args = array(cmd->count, sizeof(*cmd->args));
             for (size_t i = 0; i < cmd->count; i++) {
-                rt_cell *cell = cmd->args[i] = array(1, sizeof(*cell));
-                cell->call = cmd->call;
-                cell->parameter = i;
-                cell->bits = get();
-                cell->size = get();
-                cell->bytes = array(cell->size, 1);
-                transfer(0, cell->bytes, cell->size);
+                sl_host_arg *arg = &cmd->args[i];
+                arg->call = cmd->call;
+                arg->parameter = i;
+                arg->bits = get();
+                arg->size = get();
+                arg->bytes = arg->size ? array(arg->size, 1) : &arg->empty;
+                transfer(0, arg->bytes, arg->size);
             }
         } else
             return 4;

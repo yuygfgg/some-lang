@@ -542,11 +542,12 @@ scalars and handles. It returns a scalar, handle or `void`. Pass the supplied
 context as the callback's first argument. The binding model specifies how
 often the shim can call the callback.
 
-The adapter copies the contents of each byte slice to a contiguous buffer.
-It copies the entire mutable buffer back on normal return. The shim must
-respect the supplied length even for an empty slice. Both the buffer and
-callback context expire when the call returns. To keep bytes after return,
-the shim must make its own copy. See the [model rules](semantics.md#44-summaries-as-interfaces).
+Native calls borrow the contiguous bytes of each slice directly. The
+interpreter sends a copy to its host process and copies mutable bytes back
+on normal return. The shim must respect the supplied length even for an
+empty slice. Permission to use the pointer and callback context expires
+when the call returns. To keep bytes after return, the shim must make its
+own copy. See the [model rules](semantics.md#44-summaries-as-interfaces).
 
 ## 6. Structs, Enums, and Patterns
 

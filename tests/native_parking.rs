@@ -296,23 +296,27 @@ fn synchronous_c_callback_cannot_park_with_a_live_c_frame() {
 
 #[test]
 fn one_large_machine_frame_gets_a_segment_before_its_first_store() {
-    let parameters = (0..60)
+    // The typed ABI only needs a pointer per argument at the wide-call
+    // boundary. Force the argument area itself to exceed a 2 KiB segment.
+    let count = 300;
+    let parameters = (0..count)
         .map(|i| format!("p{i}: i64"))
         .collect::<Vec<_>>()
         .join(", ");
-    let arguments = (0..60)
+    let arguments = (0..count)
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let sum = (0..60)
-        .map(|i| format!("p{i}"))
+    let sum = (0..count)
+        .map(|i| format!("total += p{i};"))
         .collect::<Vec<_>>()
-        .join(" + ");
+        .join("\n");
     let source = format!(
         "fn large({parameters}) -> i64 {{
             let child = spawn(|| 1);
-            let result = join(move child);
-            {sum} + result
+            let @total = join(move child);
+            {sum}
+            total
         }}
         fn main() -> void {{ print_i64(large({arguments})); }}"
     );
@@ -321,7 +325,7 @@ fn one_large_machine_frame_gets_a_segment_before_its_first_store() {
         &Default::default(),
     )
     .unwrap();
-    run_both(&source, &checked, b"1771", |stats| {
+    run_both(&source, &checked, b"44851", |stats| {
         assert_eq!(stats["join_parks"], 1);
         assert!(stats["max_segment_bytes"] >= 4096, "{stats:?}");
     });
