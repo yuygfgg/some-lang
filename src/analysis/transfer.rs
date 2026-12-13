@@ -8541,10 +8541,30 @@ fn borrow(
     };
     let destination_place = destination;
     let guard = drop_guard(shape, body, source, may, must);
-    let (Some((target, source_base)), Some((destination, _))) = (
-        place_slot(shape, body, may, must, source),
-        place_slot(shape, body, may, must, destination),
-    ) else {
+    let borrowed = place_slot(shape, body, may, must, source).or_else(|| {
+        // A shared borrow of a dynamic element's field (including an enum
+        // payload) can conservatively keep the whole array borrowed. There
+        // is no separate field slot below a dynamically selected element.
+        // Do not use this approximation for writes or further dereferences.
+        if mode != RefMode::Shared {
+            return None;
+        }
+        let place = body.place(source)?;
+        let [Projection::Dereference, tail @ ..] = place.projections.as_slice() else {
+            return None;
+        };
+        if tail.is_empty() || structural_steps_after_dereference(place).is_none() {
+            return None;
+        }
+        let holder = shape.direct_local_slot(place.base)?;
+        let array = dereference_target_slot(shape, may, must, holder).ok()?;
+        shape
+            .is_owned_array_slot(array)
+            .then_some((array, Some(holder)))
+    });
+    let (Some((target, source_base)), Some((destination, _))) =
+        (borrowed, place_slot(shape, body, may, must, destination))
+    else {
         return false;
     };
     // A new exclusive access may not be carved out of a shared reference.

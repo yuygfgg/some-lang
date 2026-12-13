@@ -1,0 +1,45 @@
+export import ./utf8;
+
+// Only this module can construct or mutate an owned UTF-8 string.
+export struct String { private bytes: Array<u8>; }
+
+impl clone(s: &String) -> String { String { bytes: clone(&(*s).bytes) } }
+
+export fn new() -> String { String { bytes: array::<u8>() } }
+
+export fn from(data: &[u8]) -> Result<String, Utf8Error> = .to_string {
+    let @s = new();
+    push_str(&mut s, data)?;
+    Result::Ok(move s)
+}
+
+export fn from_utf8(data: Array<u8>) -> Result<String, Utf8Error> {
+    validate(&data[..])?;
+    Result::Ok(String { bytes: move data })
+}
+
+export fn as_bytes(s: &String) -> &[u8] = .as_bytes { &(*s).bytes[..] }
+export fn into_bytes(s: String) -> Array<u8> = .into_bytes { move s.bytes }
+export fn byte_len(s: &String) -> usize = .byte_len { len(as_bytes(s)) }
+
+export fn push_str(s: &mut String, data: &[u8]) -> Result<void, Utf8Error> = .push_str {
+    validate(data)?;
+    for (i in 0..len(data)) { push(&mut (*s).bytes, data[i]); }
+    Result::Ok(())
+}
+
+export fn equal(a: &[u8], b: &[u8]) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for (i in 0..len(a)) {
+        if (a[i] != b[i]) { return false; }
+    }
+    true
+}
+
+export fn starts_with(data: &[u8], prefix: &[u8]) -> bool {
+    len(prefix) <= len(data) && equal(&data[..len(prefix)], prefix)
+}
+
+export fn ends_with(data: &[u8], suffix: &[u8]) -> bool {
+    len(suffix) <= len(data) && equal(&data[len(data)-len(suffix)..], suffix)
+}

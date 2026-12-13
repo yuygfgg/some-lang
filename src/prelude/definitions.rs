@@ -13,7 +13,6 @@ use crate::types::interner::TypeInterner;
 pub struct PreludeTypeIds {
     pub array: TypeDefId,
     pub boxed: TypeDefId,
-    pub string: TypeDefId,
     pub matrix: TypeDefId,
     pub row_view: TypeDefId,
     pub option: TypeDefId,

@@ -1,0 +1,219 @@
+import /string as str;
+export import ./scan;
+import /fmt/decimal as decimal;
+import /fmt/float as floats;
+import ./number as num;
+
+export interface<T> fn encode(v: &T, out: &mut Array<u8>) -> Result<void, Error>;
+export interface<T> fn decode(c: &mut Cursor) -> Result<T, Error>;
+
+// A fresh output buffer keeps partial writes private on failure.
+export fn to_vec<T: encode>(v: &T) -> Result<Array<u8>, Error> {
+    let @out = array::<u8>();
+    encode(v, &mut out)?;
+    Result::Ok(move out)
+}
+
+export fn to_string<T: encode>(v: &T) -> Result<str::String, Error> = .to_json {
+    utf8(to_vec(v)?)
+}
+
+export fn read<T: decode>(c: &mut Cursor) -> Result<T, Error> {
+    let @input = *c;
+    space(&mut input);
+    let parsed: Result<T, Error> = decode(&mut input);
+    let value = (move parsed)?;
+    *c = input;
+    Result::Ok(move value)
+}
+
+export fn parse<T: decode>(data: &[u8]) -> Result<T, Error> {
+    let @c = cursor(data);
+    let v = read::<T>(&mut c)?;
+    space(&mut c);
+    if (position(&c) != len(data)) { return Result::Err(error(&c, Kind::TrailingData)); }
+    Result::Ok(move v)
+}
+
+impl encode(v: &str::String, out: &mut Array<u8>) { write_string(out, str::as_bytes(v)) }
+impl encode(v: &&[u8], out: &mut Array<u8>) { write_string(out, *v) }
+impl decode(c: &mut Cursor) -> Result<str::String, Error> { string(c) }
+
+impl encode(v: &void, out: &mut Array<u8>) {
+    write(out, "null");
+    Result::Ok(())
+}
+impl decode(c: &mut Cursor) -> Result<void, Error> { expect(c, "null") }
+
+impl encode(v: &bool, out: &mut Array<u8>) {
+    write(out, if (*v) { "true" } else { "false" });
+    Result::Ok(())
+}
+impl decode(c: &mut Cursor) -> Result<bool, Error> {
+    if (take(&mut *c, "true")) { return Result::Ok(true); }
+    if (take(&mut *c, "false")) { return Result::Ok(false); }
+    Result::Err(error(&*c, Kind::Syntax))
+}
+
+fn signed(v: i64, out: &mut Array<u8>) -> Result<void, Error> {
+    decimal::write_signed(out, v);
+    Result::Ok(())
+}
+
+fn unsigned(v: u64, out: &mut Array<u8>) -> Result<void, Error> {
+    decimal::write_unsigned(out, v);
+    Result::Ok(())
+}
+
+fn floating(out: &mut Array<u8>, bits: u64, mantissa: u64, exponent: u64) -> Result<void, Error> {
+    let mask: u64 = (1 << exponent) - 1;
+    if (((bits >> mantissa) & mask) == mask) {
+        return Result::Err(Error { kind: Kind::OutOfRange, offset: len(&out[..]) });
+    }
+    floats::write_float(out, bits, mantissa, exponent);
+    Result::Ok(())
+}
+
+impl encode(v: &f32, out: &mut Array<u8>) {
+    let bits: u32 = bit_cast(*v);
+    floating(out, bits as u64, 23, 8)
+}
+impl encode(v: &f64, out: &mut Array<u8>) { floating(out, bit_cast(*v), 52, 11) }
+impl decode(c: &mut Cursor) -> Result<f32, Error> {
+    let bits = num::float_bits(c, 23, 8)? as u32;
+    Result::Ok(bit_cast(bits))
+}
+impl decode(c: &mut Cursor) -> Result<f64, Error> {
+    let bits = num::float_bits(c, 52, 11)?;
+    Result::Ok(bit_cast(bits))
+}
+
+fn read_signed(c: &mut Cursor, min: i64, max: i64) -> Result<i64, Error> {
+    space(&mut *c);
+    let range = error(&*c, Kind::OutOfRange);
+    match (parse_i64(number(c, true)?)) {
+        Result::Ok(n) => {
+            if (n < min || n > max) { return Result::Err(range); }
+            Result::Ok(n)
+        },
+        Result::Err(_) => Result::Err(range),
+    }
+}
+
+fn read_unsigned(c: &mut Cursor, max: u64) -> Result<u64, Error> {
+    space(&mut *c);
+    let range = error(&*c, Kind::OutOfRange);
+    let token = number(c, true)?;
+    if (token[0] == 45) { return Result::Err(range); }
+    let @n: u64 = 0;
+    for (b in token) {
+        let digit = (*b - 48) as u64;
+        if (n > (max - digit) / 10) { return Result::Err(range); }
+        n = n * 10 + digit;
+    }
+    Result::Ok(n)
+}
+
+impl encode(v: &i8, out: &mut Array<u8>) { signed(*v as i64, out) }
+impl encode(v: &i16, out: &mut Array<u8>) { signed(*v as i64, out) }
+impl encode(v: &i32, out: &mut Array<u8>) { signed(*v as i64, out) }
+impl encode(v: &i64, out: &mut Array<u8>) { signed(*v, out) }
+impl encode(v: &u8, out: &mut Array<u8>) { unsigned(*v as u64, out) }
+impl encode(v: &u16, out: &mut Array<u8>) { unsigned(*v as u64, out) }
+impl encode(v: &u32, out: &mut Array<u8>) { unsigned(*v as u64, out) }
+impl encode(v: &u64, out: &mut Array<u8>) { unsigned(*v, out) }
+impl encode(v: &usize, out: &mut Array<u8>) { unsigned(*v as u64, out) }
+
+impl decode(c: &mut Cursor) -> Result<i8, Error> { Result::Ok(read_signed(c, -128, 127)? as i8) }
+impl decode(c: &mut Cursor) -> Result<i16, Error> { Result::Ok(read_signed(c, -32768, 32767)? as i16) }
+impl decode(c: &mut Cursor) -> Result<i32, Error> { Result::Ok(read_signed(c, -2147483648, 2147483647)? as i32) }
+impl decode(c: &mut Cursor) -> Result<i64, Error> { read_signed(c, -9223372036854775808, 9223372036854775807) }
+impl decode(c: &mut Cursor) -> Result<u8, Error> { Result::Ok(read_unsigned(c, 255)? as u8) }
+impl decode(c: &mut Cursor) -> Result<u16, Error> { Result::Ok(read_unsigned(c, 65535)? as u16) }
+impl decode(c: &mut Cursor) -> Result<u32, Error> { Result::Ok(read_unsigned(c, 4294967295)? as u32) }
+impl decode(c: &mut Cursor) -> Result<u64, Error> { read_unsigned(c, 18446744073709551615) }
+impl decode(c: &mut Cursor) -> Result<usize, Error> { Result::Ok(read_unsigned(c, 18446744073709551615)? as usize) }
+
+impl<T: encode> encode(v: &Option<T>, out: &mut Array<u8>) {
+    match (v) {
+        Option::Some(x) => encode(x, out),
+        Option::None => { write(out, "null"); Result::Ok(()) },
+    }
+}
+
+impl<T: decode> decode(c: &mut Cursor) -> Result<Option<T>, Error> {
+    if (take(&mut *c, "null")) { return Result::Ok(Option::None); }
+    Result::Ok(Option::Some(read::<T>(c)?))
+}
+
+impl<T: encode> encode(v: &Array<T>, out: &mut Array<u8>) {
+    push(out, 91);
+    let @first = true;
+    for (item in &v[..]) {
+        if (!first) { push(out, 44); }
+        first = false;
+        encode(item, &mut *out)?;
+    }
+    push(out, 93);
+    Result::Ok(())
+}
+
+impl<T: decode> decode(c: &mut Cursor) -> Result<Array<T>, Error> {
+    begin(&mut *c, "[")?;
+    let @items = array::<T>();
+    while (more(&mut *c, "]", len(&items[..]) == 0)?) {
+        let item = read::<T>(&mut *c)?;
+        push(&mut items, move item);
+    }
+    Result::Ok(move items)
+}
+
+impl<T: encode> encode(v: &Box<T>, out: &mut Array<u8>) { encode(&**v, out) }
+impl<T: decode> decode(c: &mut Cursor) -> Result<Box<T>, Error> { Result::Ok(boxed(read::<T>(c)?)) }
+
+// Index member positions in one scan. Only scalar offsets live across the
+// loop. Decoding each field then constructs its owner directly in the result.
+export struct Fields { private source: Cursor; private offsets: Array<(usize, usize)>; private close: usize; }
+
+export fn fields(c: &mut Cursor, names: &[&[u8]], strict: bool) -> Result<Fields, Error> {
+    let source = *c;
+    let @offsets = array::<(usize, usize)>();
+    for (i in 0..len(names)) { push(&mut offsets, (0, 0)); }
+    let @first = true;
+    while (more(c, "}", first)?) {
+        first = false;
+        let at = position(&*c);
+        let k = key(c)?;
+        let @slot = len(names);
+        for (i in 0..len(names)) {
+            if (matches(&k, names[i])) {
+                if (offsets[i].0 != 0) {
+                    return Result::Err(Error { kind: Kind::DuplicateField, offset: at });
+                }
+                slot = i;
+                break;
+            }
+        }
+        if (slot == len(names) && strict) {
+            return Result::Err(Error { kind: Kind::UnknownField, offset: at });
+        }
+        let start = position(&*c);
+        skip(c)?;
+        if (slot < len(names)) { offsets[slot] = (start, position(&*c)); }
+    }
+    Result::Ok(Fields { source: source, offsets: move offsets, close: position(&*c) - 1 })
+}
+
+export fn required<T: decode>(f: &Fields, index: usize) -> Result<T, Error> {
+    let (start, stop) = (*f).offsets[index];
+    if (start == 0) { return Result::Err(Error { kind: Kind::MissingField, offset: (*f).close }); }
+    let @c = member_cursor(&(*f).source, start, stop)?;
+    let value = read::<T>(&mut c)?;
+    if (position(&c) != stop) { return Result::Err(error(&c, Kind::TrailingData)); }
+    Result::Ok(move value)
+}
+
+export fn optional<T: decode>(f: &Fields, index: usize) -> Result<Option<T>, Error> {
+    if ((*f).offsets[index].0 == 0) { return Result::Ok(Option::None); }
+    required::<Option<T>>(f, index)
+}

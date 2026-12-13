@@ -2,7 +2,6 @@
 // Adapted from Cassio Neri's Teju Jagua (2021-2025), teju/src/teju.h.
 // See float.LICENSE. Both source precisions use 64-bit integer arithmetic.
 import ./powers as powers;
-import ./sink as sink;
 import ./decimal as decimal;
 
 // Compute the high and low words of the full 128-bit product.
@@ -86,15 +85,15 @@ fn shortest(m: u64, exponent: i64, narrow_left: bool) -> (u64, i64) {
     (nearest(twice, power), power)
 }
 
-export fn write_float(out: &mut sink::Formatter, bits: u64, fraction_width: u64, exponent_width: u64) -> void {
+export fn write_float<T: decimal::bytes>(out: &mut T, bits: u64, fraction_width: u64, exponent_width: u64) -> void {
     let unit: u64 = 1 << fraction_width;
     let fraction = bits & (unit - 1);
     let exp_mask: u64 = (1 << exponent_width) - 1;
     let field = (bits >> fraction_width) & exp_mask;
-    if (field == exp_mask && fraction != 0) { sink::write_bytes(out, "NaN"); return; }
-    if (bits >> (fraction_width + exponent_width) != 0) { sink::write_bytes(out, "-"); }
-    if (field == exp_mask) { sink::write_bytes(out, "inf"); return; }
-    if (field == 0 && fraction == 0) { sink::write_bytes(out, "0.0"); return; }
+    if (field == exp_mask && fraction != 0) { decimal::bytes(out, "NaN"); return; }
+    if (bits >> (fraction_width + exponent_width) != 0) { decimal::bytes(out, "-"); }
+    if (field == exp_mask) { decimal::bytes(out, "inf"); return; }
+    if (field == 0 && fraction == 0) { decimal::bytes(out, "0.0"); return; }
     let bias = (exp_mask / 2) as i64;
     let e = if (field == 0) { 1 } else { field as i64 };
     let m = if (field == 0) { fraction } else { fraction + unit };

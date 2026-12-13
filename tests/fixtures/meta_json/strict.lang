@@ -1,0 +1,34 @@
+import /json as j;
+
+struct Code { n: u16; }
+
+impl j::encode(v: &Code, out: &mut Array<u8>) { j::encode(&(*v).n, out) }
+impl j::decode(c: &mut j::Cursor) -> Result<Code, j::Error> {
+    Result::Ok(Code { n: j::read::<u16>(c)? })
+}
+
+@(|f| j::derive_with(f, &[j::Rule::DenyUnknown, j::Rule::Rename("code", "a\"b\\c")]))
+struct Reply { code: Box<Code>; }
+
+@(j::derive)
+struct Empty {}
+
+fn test() -> Result<void, j::Error> {
+    let r = j::parse::<Reply>(r#"{"a\"b\\c":65535}"#)?;
+    let bytes = j::to_vec(&r)?;
+    print(&bytes[..]);
+    match (j::parse::<Reply>(r#" { "other": null }"#)) {
+        Result::Ok(_) => abort(),
+        Result::Err(e) => {
+            if (e.offset != 3) { abort(); }
+            match (e.kind) { j::Kind::UnknownField => {}, _ => abort(), }
+        },
+    }
+    let e = j::parse::<Empty>(r#"{"extra":[false]}"#)?;
+    let b = j::to_vec(&e)?;
+    print(&b[..]);
+    Result::Ok(())
+}
+fn main() -> void {
+    match (test()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+}

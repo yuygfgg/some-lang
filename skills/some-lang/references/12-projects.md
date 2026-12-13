@@ -64,7 +64,7 @@ The prefix of an import path determines where the compiler looks for the module.
 
 | Import form | Resolution rule |
 | --- | --- |
-| `import /fmt as fmt;` | Imports a standard-library module. Others include `/io`, `/iter`, `/wait`, `/net`, `/meta`, and `/clone`. Common operations such as `clone` and `print` are visible by default |
+| `import /fmt as fmt;` | Imports a standard-library module. Others include `/io`, `/iter`, `/json`, `/string`, `/wait`, `/net`, `/meta`, and `/clone`. Common operations such as `clone` and `print` are visible by default |
 | `import ./gauge;`, `import ../gauge;` | Resolved relative to the current file's directory, omitting the `.lang` suffix. Without an alias, exported names are used directly |
 | `import sqlite as db;` | First looks for a public export of the dependency package, then for a same-named file in the same directory. With an alias, write `db::open_memory()` |
 | `export import ./gauge as g;` | Re-exports the module as a namespace. Omitting the alias re-exports public names directly |

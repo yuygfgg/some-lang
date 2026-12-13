@@ -10,8 +10,6 @@ unsafe interface Sync;
 // Moving a Box preserves the address of its contents.
 struct Array<T>;
 struct Box<T>;
-// Owned UTF-8 text. A string literal has type &[u8].
-struct String;
 struct Matrix<T>;
 // A RowView holds an exclusive loan on a set of rows in its source matrix.
 struct RowView<T>;

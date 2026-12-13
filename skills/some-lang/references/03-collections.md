@@ -178,7 +178,7 @@ The example uses `match` to handle the two outcomes of recombination separately.
 
 ## 3.4 Byte Representation of Text
 
-`"café"` is a `&[u8]` pointing to static UTF-8 data with length 5. Slicing by bytes may split a character, such as the two bytes of `é`. Ordinary strings support `\n`, `\r`, `\t`, `\0`, `\"`, and `\\`. Raw literals such as `r#"a"b"#` preserve internal quotes and backslashes and may span lines. There are no directly callable String methods or character literals. To compare against a delimiter, use `"\n"[0]` or the decimal byte 10.
+`"café"` is a `&[u8]` pointing to static UTF-8 data with length 5. Slicing by bytes may split a character, such as the two bytes of `é`. Ordinary strings support `\n`, `\r`, `\t`, `\0`, `\"`, and `\\`. Raw literals such as `r#"a"b"#` preserve internal quotes and backslashes and may span lines. There are no character literals. To compare against a delimiter, use `"\n"[0]` or the decimal byte 10.
 
 `==` applies to numbers and booleans. To compare the byte contents of two texts, compare their lengths first and then compare byte by byte. The following example uses this method to count occurrences of each word while preserving the order in which words first appear.
 
@@ -236,6 +236,8 @@ If words come from a file-reading buffer that is reused repeatedly, the next rea
 When comparing and printing, use `&(*row).key[..]` to borrow the bytes in the record. To concatenate text, the bytes of each part can also be appended in sequence to the same array and finally output with `print(&out[..]);`.
 
 **Checker limitation** If slices from two different dynamic arrays are stored in the same array, the current slice `s` may point to different storage regions during iteration. As long as every possible target is readable, the checker allows copying a value such as `s[0]`. However, taking a slice of `s` again, as in `&s[..]`, may still trigger `C001`. `print(s)` also slices internally. Call the processing function separately when the source is known, or store the text in a single byte array and record the start and end indices of each segment.
+
+[Chapter 14](14-text-json.md) uses `/string` to keep a validated UTF-8 copy of a slice and `/json` to decode owned records.
 
 **Exercise** Change `equal` to determine whether one byte string is a prefix of another. The empty prefix matches every input, and a prefix longer than the input returns `false` directly. When comparing, the loop bound should be the prefix length.
 

@@ -1,0 +1,52 @@
+import /string;
+import /json as j;
+
+@(|f| j::derive_with(f, &[j::Rule::Rename("Point", "xy")]))
+enum Event<T> { Idle, Point(T, String) }
+
+@(|f| j::derive_with(f, &[j::Rule::Rename("id", "recordId")]))
+struct Record {
+    private id: u64;
+    event: Event<i32>;
+    items: Array<Option<String>>;
+    enabled: Option<bool>;
+}
+
+fn check(data: &[u8], expected: i64) -> void {
+    match (j::parse::<Record>(data)) {
+        Result::Ok(item) => {
+            if (expected != 0) { abort(); }
+            match (item.j::to_json()) {
+                Result::Ok(out) => { print(out.as_bytes()); print("\n"); },
+                Result::Err(_) => abort(),
+            }
+        },
+        Result::Err(e) => {
+            let code = match (e.kind) {
+                j::Kind::MissingField => 1, j::Kind::DuplicateField => 2,
+                j::Kind::UnknownVariant => 3, j::Kind::TrailingData => 4,
+                _ => 5,
+            };
+            if (expected != code) { abort(); }
+        },
+    }
+}
+
+fn main() -> void {
+    check(r#" { "items" : [ "a\n\u0000", null, "\uD83D\uDE00" ],
+        "event": { "xy" : [-9,"\u96ea"] }, "record\u0049d":18446744073709551615,
+        "other":{"ignored":[null,-0.02E+3000,false,{},[]]} } "#, 0);
+    check(r#"{"recordId":2,"items":[],"enabled":true,"event":{"Idle":null}}"#, 0);
+    check(r#"{"recordId":2,"items":[],"event":{"Idle":null},"enabled":null}"#, 0);
+    check(r#"{"recordId":2,"event":{"Idle":null}}"#, 1);
+    check(r#"{"enabled":null,"en\u0061bled":true}"#, 2);
+    check(r#"{"recordId":2,"items":[],"event":{"other":3}}"#, 3);
+    check(r#"{"recordId":2,"items":[],"event":{"Idle":null}}x"#, 4);
+    check(r#"{"recordId":2,"items":[],"event":{"xy":[1]}}"#, 5);
+    check(r#"{"recordId":2,"items":[],"event":{"xy":[1,"x",2]}}"#, 5);
+    check(r#"{"recordId":2,"items":[],"event":{"Idle":null,"xy":[1,"x"]}}"#, 5);
+    check(r#"{"x":[1,]}"#, 5);
+    check(r#"{"x":{"more":"\uD834x"}}"#, 5);
+    check(r#"{"x":1.e4}"#, 5);
+    check(r#"{"recordId":2,"items":[],"event":{"Idle":null},}"#, 5);
+}

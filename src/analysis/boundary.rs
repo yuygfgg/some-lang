@@ -864,6 +864,68 @@ pub(super) fn reference_targets(state: &AbstractState, slot: SlotId) -> BTreeSet
     targets
 }
 
+/// A shared argument (for example the receiver selected from a slice of
+/// interface views) denotes one referent at a time. Keep the possible
+/// selections separate through the call. Only narrow the temporary's holder
+/// edges. All other holders and outstanding loan requirements stay live.
+pub(super) fn shared_argument_choices<'a>(
+    shape: &ContextShape,
+    input: &'a AbstractState,
+    arguments: &[CallArgument],
+) -> Option<impl Iterator<Item = AbstractState> + 'a> {
+    for argument in arguments {
+        if argument.convention.reference_mode() != Some(RefMode::Shared) {
+            continue;
+        }
+        let Some(slot) = argument
+            .operand
+            .as_local()
+            .and_then(|l| shape.direct_local_slot(l))
+        else {
+            continue;
+        };
+        if !shape.slot_is_temporary(slot) {
+            continue;
+        }
+        let mut choices = BTreeSet::new();
+        for (_, base) in input.iter() {
+            let held = super::transfer::loans_held_by(base.may()?, slot);
+            if held.is_empty() {
+                return None;
+            }
+            choices.extend(held);
+        }
+        if choices.len() < 2
+            || choices
+                .iter()
+                .any(|&loan| shape.loan_mode(loan) != Some(RefMode::Shared))
+            || reference_targets(input, slot).len() < 2
+        {
+            continue;
+        }
+        // Split one argument at a time to avoid a Cartesian product. Each
+        // reachable partition contributes to every choice it admits.
+        return Some(choices.into_iter().map(move |selected| {
+            AbstractState::from_entries(input.iter().filter_map(|(key, base)| {
+                let BaseState::Reachable { may, must } = base else {
+                    return None;
+                };
+                let mut narrowed = may.clone();
+                let mut present = false;
+                narrowed.retain(|fact| match fact {
+                    MayFact::HeldBy(loan, holder, _) if *holder == slot => {
+                        present |= *loan == selected;
+                        *loan == selected
+                    }
+                    _ => true,
+                });
+                present.then(|| (key.clone(), BaseState::reachable(narrowed, must.clone())))
+            }))
+        }));
+    }
+    None
+}
+
 /// True when `slot` holds an exclusive loan that targets `target`.
 fn exclusive_reference_target(state: &AbstractState, slot: SlotId, target: SlotId) -> bool {
     let mut exclusive_loans = BTreeSet::new();
@@ -2438,6 +2500,57 @@ fn returned_lender_targets(
     retargeted
 }
 
+// A shared reborrow of the same storage carries the caller's original
+// grant. Exporting the callee's static borrow-site role instead would make
+// two live results of the same accessor share one loan, even when the
+// arguments are unrelated. Never collapse a choice of lenders, an exclusive
+// reborrow, or a projection with an independently tracked target.
+fn shared_return_alias(
+    exit: &AbstractState,
+    callee: &PreparedBodyShape,
+    mapping: &CallMapping,
+) -> Option<(LoanRoleId, LoanRoleId)> {
+    if exit.entry_count() != 1
+        || mapping.shared_loans.is_empty()
+        || callee.shape.slot_convention(mapping.callee_return_slot)
+            != Some(super::shape::OwnershipConvention::Reference)
+    {
+        return None;
+    }
+    let may = exit.iter().next()?.1.may()?;
+    let returned = super::transfer::loans_held_by(may, mapping.callee_return_slot);
+    let child = *returned.first()?;
+    if returned.len() != 1
+        || !mapping.callee_local_loans.contains(&child)
+        || mapping.shared_loans.contains(&child)
+        || callee.shape.loan_mode(child) != Some(RefMode::Shared)
+        || callee.shape.array_payload_index(child).flatten().is_some()
+        || may.contains(&MayFact::SuspendsExclusive(child))
+    {
+        return None;
+    }
+    let mut parents = may.iter().filter_map(|fact| match *fact {
+        MayFact::Parent(c, parent) if c == child => Some(parent),
+        _ => None,
+    });
+    let parent = parents.next()?;
+    if parents.next().is_some()
+        || mapping.shared_loan_modes.get(&parent) != Some(&RefMode::Shared)
+        || may.contains(&MayFact::SuspendsExclusive(parent))
+    {
+        return None;
+    }
+    let mut targets = may.iter().filter_map(|fact| match *fact {
+        MayFact::Targets(loan, target) if loan == child || loan == parent => Some(target),
+        _ => None,
+    });
+    let target = targets.next()?;
+    (targets.all(|t| t == target)
+        && may.contains(&MayFact::targets(parent, target))
+        && may.contains(&MayFact::targets(child, target)))
+    .then_some((child, parent))
+}
+
 pub fn apply_exit(
     callee_exit: &AbstractState,
     callee: &PreparedBodyShape,
@@ -2490,15 +2603,22 @@ pub fn apply_exit_labeled(
         }
     }
     let translated;
-    let callee_exit = if mapping.entry_loan_aliases.is_empty() {
+    let shared = shared_return_alias(callee_exit, callee, mapping);
+    let callee_exit = if mapping.entry_loan_aliases.is_empty() && shared.is_none() {
         callee_exit
     } else {
+        let mut aliases = mapping.entry_loan_aliases.clone();
+        aliases.extend(shared);
         let mut state = AbstractState::new();
         for (key, base) in callee_exit.iter() {
             let base = match base {
                 BaseState::Reachable { may, must } => BaseState::reachable(
                     may.iter()
-                        .map(|f| rename_loan(*f, &mapping.entry_loan_aliases))
+                        .filter(|f| {
+                            !matches!(f, MayFact::Parent(child, parent)
+                            if shared == Some((*child, *parent)))
+                        })
+                        .map(|f| rename_loan(*f, &aliases))
                         .collect(),
                     must.clone(),
                 ),

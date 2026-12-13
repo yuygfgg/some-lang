@@ -1,0 +1,161 @@
+// Parse an already validated decimal as an exact ratio. Little-endian
+// base-2^32 words keep every multiply and carry within a u64. Both source
+// precisions round once, including at a subnormal boundary.
+import ./scan as s;
+
+fn scale(a: &mut Array<u32>, factor: u64, add: u64) -> void {
+    let @carry = add;
+    for (i in 0..len(&a[..])) {
+        let x = (a[i] as u64) * factor + carry;
+        a[i] = (x & 0xffffffff) as u32;
+        carry = x >> 32;
+    }
+    if (carry != 0) { push(a, carry as u32); }
+}
+
+fn fives(a: &mut Array<u32>, count: i64) -> void {
+    let @n = count;
+    while (n >= 13) { scale(a, 1220703125, 0); n -= 13; }
+    let @k: u64 = 1;
+    while (n > 0) { k *= 5; n -= 1; }
+    scale(a, k, 0);
+}
+
+fn shift(a: &mut Array<u32>, count: i64) -> void {
+    let words = (count / 32) as usize;
+    if (words != 0) {
+        let size = len(&a[..]);
+        for (i in 0..words) { push(a, 0); }
+        for (i in 0..size) {
+            let src = size - i - 1;
+            a[src + words] = a[src];
+        }
+        for (i in 0..words) { a[i] = 0; }
+    }
+    scale(a, 1 << ((count % 32) as u64), 0);
+}
+
+fn bits(a: &[u32]) -> i64 {
+    let @x = a[len(a)-1];
+    let @n = ((len(a)-1) as i64) * 32;
+    while (x != 0) { x = x >> 1; n += 1; }
+    n
+}
+
+fn compare(a: &[u32], b: &[u32]) -> i64 {
+    if (len(a) != len(b)) { return (len(a) as i64) - (len(b) as i64); }
+    let @i = len(a);
+    while (i > 0) {
+        i -= 1;
+        if (a[i] != b[i]) { return (a[i] as i64) - (b[i] as i64); }
+    }
+    0
+}
+
+fn subtract(a: &mut Array<u32>, b: &[u32]) -> void {
+    let @carry: u64 = 1;
+    for (i in 0..len(&a[..])) {
+        let sub: u64 = if (i < len(b)) { b[i] as u64 } else { 0 };
+        let x = (a[i] as u64) + (0xffffffff - sub) + carry;
+        a[i] = (x & 0xffffffff) as u32;
+        carry = x >> 32;
+    }
+    let @n = len(&a[..]);
+    while (n > 1 && a[n-1] == 0) { remove(a, n-1); n -= 1; }
+}
+
+// A decimal midpoint between adjacent binary64 values has fewer than
+// 800 significant digits (at most 54 binary bits times 5^1075). Beyond
+// that prefix a single sticky bit distinguishes a tie from a round up.
+fn coefficient(token: &[u8]) -> (Array<u32>, i64, i64, bool) {
+    let @a: Array<u32> = [0];
+    let @count: i64 = 0;
+    let @power: i64 = 0;
+    let @sticky = false;
+    let @fraction = false;
+    let @i: usize = if (token[0] == 45) { 1 } else { 0 };
+    while (i < len(token)) {
+        let b = token[i];
+        i += 1;
+        if (b == 46) { fraction = true; continue; }
+        if (b == 69 || b == 101) {
+            let negative = token[i] == 45;
+            if (negative || token[i] == 43) { i += 1; }
+            let @e: i64 = 0;
+            while (i < len(token) && e <= (len(token) as i64) + 400) {
+                e = e * 10 + ((token[i] - 48) as i64);
+                i += 1;
+            }
+            if (negative) { power -= e; } else { power += e; }
+            break;
+        }
+        if (fraction) { power -= 1; }
+        if (count == 0 && b == 48) { continue; }
+        if (count == 800) {
+            power += 1;
+            if (b != 48) { sticky = true; }
+        } else {
+            scale(&mut a, 10, (b - 48) as u64);
+            count += 1;
+        }
+    }
+    (move a, count, power, sticky)
+}
+
+export fn float_bits(c: &mut s::Cursor, fraction: u64, exponent: u64) -> Result<u64, s::Error> {
+    s::space(c);
+    let range = s::error(&*c, s::Kind::OutOfRange);
+    let token = s::number(c, false)?;
+    let sign: u64 = if (token[0] == 45) { 1 << (fraction + exponent) } else { 0 };
+    let (@a, count, power, sticky) = coefficient(token);
+    if (count == 0 || count + power < -323) { return Result::Ok(sign); }
+    if (count + power > 309) { return Result::Err(range); }
+
+    // For short decimals both operands are exactly representable. A single
+    // target-precision multiply or divide gives the correctly rounded result.
+    if (fraction == 52 && count <= 15 && power >= -22 && power <= 22) {
+        let @n = a[0] as u64;
+        if (len(&a[..]) == 2) { n += (a[1] as u64) << 32; }
+        let @factor: f64 = 1.0;
+        let places = if (power < 0) { -power } else { power };
+        for (i in 0..places) { factor *= 10.0; }
+        let value = if (power < 0) { (n as f64) / factor } else { (n as f64) * factor };
+        let raw: u64 = bit_cast(value);
+        return Result::Ok(sign | raw);
+    }
+    if (fraction == 23 && count <= 7 && power >= -10 && power <= 10) {
+        let @factor: f32 = 1.0;
+        let places = if (power < 0) { -power } else { power };
+        for (i in 0..places) { factor *= 10.0; }
+        let n = a[0] as f32;
+        let value = if (power < 0) { n / factor } else { n * factor };
+        let raw: u32 = bit_cast(value);
+        return Result::Ok(sign | (raw as u64));
+    }
+
+    // value = a / b * 2^power. Align the numerator and denominator so
+    // that 1 <= a / b < 2 before extracting the significand bits.
+    let @b: Array<u32> = [1];
+    if (power < 0) { fives(&mut b, -power); } else { fives(&mut a, power); }
+    let diff = bits(&a[..]) - bits(&b[..]);
+    if (diff < 0) { shift(&mut a, -diff); } else { shift(&mut b, diff); }
+    let @e = power + diff;
+    if (compare(&a[..], &b[..]) < 0) { scale(&mut a, 2, 0); e -= 1; }
+    let bias = ((1 << (exponent - 1)) - 1) as i64;
+    if (e > bias) { return Result::Err(range); }
+    let @digits = 1 + (fraction as i64);
+    if (e < 1 - bias) { digits -= 1 - bias - e; e = 1 - bias; }
+    if (digits < 0) { return Result::Ok(sign); }
+    let @q: u64 = 0;
+    while (digits > 0) {
+        q *= 2;
+        if (compare(&a[..], &b[..]) >= 0) { subtract(&mut a, &b[..]); q += 1; }
+        scale(&mut a, 2, 0);
+        digits -= 1;
+    }
+    let cmp = compare(&a[..], &b[..]);
+    if (cmp > 0 || (cmp == 0 && (sticky || q % 2 != 0))) { q += 1; }
+    let magnitude = (((e + bias - 1) as u64) << fraction) + q;
+    if (magnitude >= (((1 << exponent) - 1) << fraction)) { return Result::Err(range); }
+    Result::Ok(sign | magnitude)
+}

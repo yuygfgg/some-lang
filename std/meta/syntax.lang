@@ -1,3 +1,4 @@
+import /string/utf8 as utf8;
 export import ./kinds;
 
 // An origin is a byte offset in this invocation's input or the reserved
@@ -33,31 +34,10 @@ fn copy_bytes(data: &[u8]) -> Array<u8> {
 export fn bytes(f: &Fragment) -> &[u8] { &(*f).data[..] }
 export fn into_bytes(f: Fragment) -> Array<u8> { move f.data }
 
-// Exclude overlong encodings, surrogate code points and scalars above U+10FFFF.
-fn continuation_count(first: u8, second: u8) -> usize {
-    if (first < 194 || first > 244) { abort(); }
-    if (first < 224) { return 1; }
-    if (first == 224 && second < 160) { abort(); }
-    if (first == 237 && second >= 160) { abort(); }
-    if (first < 240) { return 2; }
-    if (first == 240 && second < 144) { abort(); }
-    if (first == 244 && second >= 144) { abort(); }
-    3
-}
-
 fn validate(data: &[u8]) -> void {
-    let @i: usize = 0;
-    while (i < len(data)) {
-        let first = data[i];
-        i += 1;
-        if (first < 128) { continue; }
-        if (i == len(data)) { abort(); }
-        let extra = continuation_count(first, data[i]);
-        if (len(data) - i < extra) { abort(); }
-        for (j in 0..extra) {
-            if ((data[i+j] & 192) != 128) { abort(); }
-        }
-        i += extra;
+    match (utf8::validate(data)) {
+        Result::Ok(()) => {},
+        Result::Err(_) => abort(),
     }
 }
 

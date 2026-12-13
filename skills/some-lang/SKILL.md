@@ -5,7 +5,7 @@ description: Write, explain, review, and debug some-lang .lang programs and some
 
 # some-lang Programming
 
-This tutorial is aimed at readers familiar with Python and with some background in Rust or C++. The first seven chapters use statistics over sensor readings as an example to introduce some-lang's types, ownership, and iteration mechanisms. The next six cover matrix operations, concurrency, C interoperability, metaprogramming, and project development.
+This tutorial is aimed at readers familiar with Python and with some background in Rust or C++. The first seven chapters use statistics over sensor readings as an example to introduce some-lang's types, ownership, and iteration mechanisms. The remaining chapters cover matrices, concurrency, C interoperability, metaprogramming, projects, networking, databases, strings, and JSON.
 
 ## Starting from a Set of Readings
 
@@ -43,6 +43,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 11. [Metaprogramming](references/11-meta.md) — Use `/meta` to parse source code, traverse syntax trees, and automatically generate implementations for structs.
 12. [Modules, Projects, and Compiler Diagnostics](references/12-projects.md) — Partition modules, configure local dependencies, and locate errors from diagnostics.
 13. [Networking and Databases](references/13-services.md) — Transmit readings over TCP, compare message boundaries in TCP and UDP, and store records in SQLite.
+14. [Strings and JSON](references/14-text-json.md) — Work with owned UTF-8 text and exchange typed records, arrays, and enums using `/string` and `/json`.
 
 ## Running the Examples
 

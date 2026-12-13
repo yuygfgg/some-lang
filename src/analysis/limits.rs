@@ -249,7 +249,12 @@ impl AnalysisLimits {
 
 impl Default for AnalysisLimits {
     fn default() -> Self {
-        Self::new(1_000_000, 65_536, 1_000_000)
+        // Calls through nested generic codecs and source transformations can
+        // retain several million facts across otherwise small contexts.
+        Self {
+            max_fact_visits: 32_000_000,
+            ..Self::new(4_000_000, 65_536, 1_000_000)
+        }
     }
 }
 

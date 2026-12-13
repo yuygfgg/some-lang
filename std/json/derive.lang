@@ -1,0 +1,306 @@
+import /fmt/digits as digits;
+import ./scan as scan;
+import /meta as m;
+import /string as str;
+
+export enum Rule { Rename(&[u8], &[u8]), DenyUnknown }
+
+// Resolve and check names once at expansion time. Names are always emitted
+// as some-lang string literals and escaped as JSON by the ordinary writer.
+fn member(d: &m::TypeDecl, i: usize) -> &m::Fragment {
+    if ((*d).is_enum) { &(*d).variants[i].name } else { &(*d).fields[i].name }
+}
+
+struct Key { literal: m::Fragment; label: m::Fragment; }
+
+fn key(data: &[u8]) -> Result<Key, m::Error> {
+    let @encoded = array::<u8>();
+    match (scan::write_string(&mut encoded, data)) {
+        Result::Ok(()) => {},
+        Result::Err(_) => { return Result::Err(m::error("invalid UTF-8 in JSON name")); },
+    }
+    push(&mut encoded, 58);
+    let @label = m::text("");
+    m::emit_string(&mut label, &encoded[..]);
+    let @literal = m::text("");
+    m::emit_string(&mut literal, data);
+    Result::Ok(Key { literal: move literal, label: move label })
+}
+
+fn names(d: &m::TypeDecl, rules: &[Rule]) -> Result<(Array<Key>, bool), m::Error> {
+    let n = if ((*d).is_enum) { len(&(*d).variants[..]) } else { len(&(*d).fields[..]) };
+    let @keys = array::<Key>();
+    let @strict = false;
+    let @matched: usize = 0;
+    for (i in 0..len(rules)) {
+        match (rules[i]) {
+            Rule::DenyUnknown => {
+                if ((*d).is_enum) { return Result::Err(m::error("DenyUnknown only applies to JSON structs")); }
+                strict = true;
+                matched += 1;
+            },
+            _ => {},
+        }
+    }
+    for (i in 0..n) {
+        let site = member(d, i);
+        let @renamed = false;
+        for (j in 0..len(rules)) {
+            match (rules[j]) {
+                Rule::Rename(from, to) => {
+                    if (str::equal(m::bytes(site), from)) {
+                        if (renamed) { return Result::Err(m::error_at(site, "repeated JSON rename")); }
+                        renamed = true;
+                        matched += 1;
+                        let k = key(to)?;
+                        push(&mut keys, move k);
+                    }
+                },
+                _ => {},
+            }
+        }
+        if (!renamed) {
+            let k = key(m::bytes(site))?;
+            push(&mut keys, move k);
+        }
+    }
+    for (i in 0..n) {
+        for (j in 0..i) {
+            if (str::equal(m::bytes(&keys[j].literal), m::bytes(&keys[i].literal))) {
+                return Result::Err(m::error_at(member(d, i), "duplicate JSON name"));
+            }
+        }
+    }
+    if (matched != len(rules)) { return Result::Err(m::error("JSON rename refers to an unknown field or variant")); }
+    Result::Ok((move keys, strict))
+}
+
+fn option_payload(ty: &m::Fragment) -> Result<Option<m::Fragment>, m::Error> {
+    let tree = m::parse_type(ty)?;
+    let root = m::root(&tree);
+    match (root.kind) {
+        m::Kind::TypePath => {
+            let head = m::source(ty, m::node(&tree, 1));
+            if (str::equal(m::bytes(&head), "Option")) {
+                match (m::child(&tree, root, m::Role::TypeArgument)) {
+                    Option::Some(arg) => { return Result::Ok(Option::Some(m::source(ty, arg))); },
+                    Option::None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    Result::Ok(Option::None)
+}
+
+// Keep the fresh module alias and all user identifiers as fragments. This
+// also keeps a plain import of /json free of nested quote expansions.
+fn qualified(out: &mut m::Fragment, ns: &m::Fragment, tail: &[u8]) -> void {
+    m::emit(out, ns);
+    m::emit(out, "::");
+    m::emit(out, tail);
+}
+
+fn write_key(out: &mut m::Fragment, ns: &m::Fragment, key: &m::Fragment) -> void {
+    qualified(out, ns, "write(out, ");
+    m::emit(out, key);
+    m::emit(out, "); ");
+}
+
+fn check_key(out: &mut m::Fragment, ns: &m::Fragment, key: &m::Fragment) -> void {
+    m::emit(out, "if (");
+    qualified(out, ns, "matches(&key, ");
+    m::emit(out, key);
+    m::emit(out, ")) { ");
+}
+
+fn write_record(out: &mut m::Fragment, ns: &m::Fragment, fields: &[m::Field], keys: &[Key]) -> void {
+    for (i in 0..len(fields)) {
+        if (i != 0) { m::emit(out, "push(out, 44); "); }
+        write_key(out, ns, &keys[i].label);
+        qualified(out, ns, "encode(&(*v).");
+        m::emit(out, &fields[i].name);
+        m::emit(out, ", out)?;\n");
+    }
+}
+
+fn read_record(out: &mut m::Fragment, ns: &m::Fragment, name: &m::Fragment, fields: &[m::Field],
+               keys: &[Key], strict: bool) -> Result<void, m::Error> {
+    if (len(fields) == 0) {
+        qualified(out, ns, if (strict) { "empty(c, true)?; " } else { "empty(c, false)?; " });
+        m::emit(out, "Result::Ok(");
+        m::emit(out, name);
+        m::emit(out, " {})");
+        return Result::Ok(());
+    }
+    m::emit(out, "let fields = ");
+    qualified(out, ns, "fields(c, &[");
+    for (i in 0..len(keys)) {
+        if (i != 0) { m::emit(out, ", "); }
+        m::emit(out, &keys[i].literal);
+    }
+    m::emit(out, if (strict) { "], true)?; " } else { "], false)?; " });
+    m::emit(out, "Result::Ok(");
+    m::emit(out, name);
+    m::emit(out, " { ");
+    for (i in 0..len(fields)) {
+        m::emit(out, &fields[i].name);
+        m::emit(out, ": ");
+        match (option_payload(&fields[i].ty)?) {
+            Option::Some(arg) => {
+                qualified(out, ns, "optional::<");
+                m::emit(out, &arg);
+            },
+            Option::None => {
+                qualified(out, ns, "required::<");
+                m::emit(out, &fields[i].ty);
+            },
+        }
+        m::emit(out, ">(&fields, ");
+        let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        let start = digits::unsigned(i as u64, &mut buf[..]);
+        m::emit(out, &buf[start..]);
+        m::emit(out, ")?, ");
+    }
+    m::emit(out, "})");
+    Result::Ok(())
+}
+
+// A tag always has one value. Zero payloads use null, one is unwrapped,
+// and several are packed into a fixed-length JSON array.
+fn payload(out: &mut m::Fragment, bindings: &mut m::Fragment, ns: &m::Fragment,
+           args: &[m::Fragment], writing: bool) -> void {
+    if (len(args) == 0) {
+        qualified(out, ns, if (writing) { "write(out, \"null\"); " } else { "expect(c, \"null\")?; " });
+        return;
+    }
+    m::emit(bindings, "(");
+    if (len(args) > 1) {
+        if (writing) { m::emit(out, "push(out, 91); "); }
+        else { qualified(out, ns, "begin(c, \"[\")?; "); }
+    }
+    for (i in 0..len(args)) {
+        if (i != 0) {
+            m::emit(bindings, ", ");
+            if (writing) { m::emit(out, "push(out, 44); "); }
+            else { qualified(out, ns, "expect(c, \",\")?; "); }
+        }
+        let arg = m::fresh("arg");
+        if (writing) {
+            qualified(out, ns, "encode(");
+            m::emit(out, &arg);
+            m::emit(out, ", out)?; ");
+        } else {
+            m::emit(bindings, "move ");
+            m::emit(out, "let ");
+            m::emit(out, &arg);
+            m::emit(out, " = ");
+            qualified(out, ns, "read::<");
+            m::emit(out, &args[i]);
+            m::emit(out, ">(c)?; ");
+        }
+        m::emit(bindings, &arg);
+    }
+    if (len(args) > 1) {
+        if (writing) { m::emit(out, "push(out, 93); "); }
+        else { qualified(out, ns, "end(c, \"]\")?; "); }
+    }
+    m::emit(bindings, ")");
+}
+
+fn tagged(out: &mut m::Fragment, ns: &m::Fragment, name: &m::Fragment, variants: &[m::Variant],
+          keys: &[Key], writing: bool) -> void {
+    if (writing) { m::emit(out, "match (v) {\n"); }
+    else {
+        qualified(out, ns, "space(c); let at = ");
+        qualified(out, ns, "position(&*c); let key = ");
+        qualified(out, ns, "key(c)?;\n");
+    }
+    for (i in 0..len(variants)) {
+        let @bindings = m::text("");
+        m::emit(&mut bindings, name);
+        m::emit(&mut bindings, "::");
+        m::emit(&mut bindings, &variants[i].name);
+        let @body = m::text("");
+        payload(&mut body, &mut bindings, ns, &variants[i].payload[..], writing);
+        if (writing) {
+            m::emit(out, &bindings);
+            m::emit(out, " => { ");
+            write_key(out, ns, &keys[i].label);
+            m::emit(out, &body);
+            m::emit(out, "},\n");
+        } else {
+            check_key(out, ns, &keys[i].literal);
+            m::emit(out, &body);
+            qualified(out, ns, "end(c, \"}\")?; return Result::Ok(");
+            m::emit(out, &bindings);
+            m::emit(out, "); }\n");
+        }
+    }
+    if (writing) { m::emit(out, "} "); }
+    else {
+        m::emit(out, "Result::Err(");
+        qualified(out, ns, "Error { offset: at, kind: ");
+        qualified(out, ns, "Kind::UnknownVariant })");
+    }
+}
+
+fn header(out: &mut m::Fragment, ns: &m::Fragment, d: &m::TypeDecl, writing: bool) -> void {
+    let @op = m::text("");
+    qualified(&mut op, ns, if (writing) { "encode" } else { "decode" });
+    m::emit(out, "impl");
+    m::emit_generic_bounds(out, d, &op);
+    m::emit(out, " ");
+    m::emit(out, &op);
+    if (writing) {
+        m::emit(out, "(v: &");
+        m::emit_type_path(out, d);
+        m::emit(out, ", out: &mut Array<u8>) { push(out, 123);\n");
+    } else {
+        m::emit(out, "(c: &mut ");
+        qualified(out, ns, "Cursor) -> Result<");
+        m::emit_type_path(out, d);
+        m::emit(out, ", ");
+        qualified(out, ns, "Error> { ");
+        qualified(out, ns, "begin(c, \"{\")?;\n");
+    }
+}
+
+fn generate(input: &m::Fragment, rules: &[Rule], writing: bool, reading: bool) -> Result<m::Expansion, m::Error> {
+    let d = m::parse_type_decl(input)?;
+    let (keys, strict) = names(&d, rules)?;
+    let ns = m::fresh("json");
+    let @code = m::text("import /json/codec as ");
+    m::emit(&mut code, &ns);
+    m::emit(&mut code, ";\n");
+    if (writing) {
+        header(&mut code, &ns, &d, true);
+        match (m::members(&d)) {
+            m::Members::Struct(fields) => write_record(&mut code, &ns, fields, &keys[..]),
+            m::Members::Enum(variants) => tagged(&mut code, &ns, &d.name, variants, &keys[..], true),
+        }
+        m::emit(&mut code, "push(out, 125); Result::Ok(()) }\n");
+    }
+    if (reading) {
+        header(&mut code, &ns, &d, false);
+        match (m::members(&d)) {
+            m::Members::Struct(fields) => read_record(&mut code, &ns, &d.name, fields, &keys[..], strict)?,
+            m::Members::Enum(variants) => tagged(&mut code, &ns, &d.name, variants, &keys[..], false),
+        }
+        m::emit(&mut code, " }\n");
+    }
+    m::append([move code])
+}
+
+export fn derive(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    generate(input, &[], true, true)
+}
+export fn derive_with(input: &m::Fragment, rules: &[Rule]) -> Result<m::Expansion, m::Error> {
+    generate(input, rules, true, true)
+}
+export fn derive_encode(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    generate(input, &[], true, false)
+}
+export fn derive_decode(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    generate(input, &[], false, true)
+}

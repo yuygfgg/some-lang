@@ -223,10 +223,6 @@ impl Module<'_> {
                         }
                         BuiltinType::Frame => Layout::handle(Kind::Generator),
                         BuiltinType::Range => self.record(vec![arguments[0]; 2], None)?,
-                        BuiltinType::String => {
-                            let byte = self.types.u8();
-                            Layout::new(Kind::Array, 24, 8, true).elements(byte, 1)
-                        }
                     },
                 }
             }

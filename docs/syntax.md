@@ -54,7 +54,8 @@ Raw strings start with `r`, zero or more `#` characters and a double quote.
 A double quote followed by the same number of hashes closes the literal.
 Raw strings preserve newlines and backslashes. For example, `r#"a"b"#` holds
 the three bytes `a"b`. A string literal produces `&[u8]` backed by immutable
-program-lifetime storage. The prelude reserves `String` but provides no string API. Use `Array<u8>` for owned bytes.
+program-lifetime storage. Use `Array<u8>` for owned bytes. The standard module
+[`/string`](../std/string/README.md) exports the owned UTF-8 type `String`.
 
 A file contains imports and declarations for types, functions, generators,
 destructors, interfaces, implementations, and external C bindings.
@@ -101,7 +102,7 @@ See [source transformations](meta.md) for stacking and expansion order.
 | `void`, `never` | The unit type with value `()`, and the type with no returning value. |
 | `(A, B)` | Tuple; `(x,)` is a one-element tuple. |
 | `[T; N]` | An inline array with a literal nonnegative length. |
-| `Array<T>`, `Box<T>`, `String` | Owners of growable array storage, a separate `T` allocation, and UTF-8 text. |
+| `Array<T>`, `Box<T>` | Owners of growable array storage and a separate `T` allocation. |
 | `&T`, `&mut T` | A shared reference or exclusive reference to a `T`. |
 | `&[T]`, `&mut [T]` | A shared or exclusive sequence view. |
 | `&dyn I<A>`, `&mut dyn I<A>` | A borrowed interface view. The receiver type is erased and the other type arguments are fixed. |
@@ -148,7 +149,7 @@ implicitly copyable. All copies and transfers still undergo capability checks.
 let limit: i64 = 16;
 let scale = 0.5;
 let @total: i64 = 0;
-let @pending: String;
+let @pending: Array<u8>;
 
 let view = &mut total;
 *view += 1;

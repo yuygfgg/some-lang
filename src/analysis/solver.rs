@@ -1413,7 +1413,20 @@ impl<'a> ProgramSolver<'a> {
             })?
         };
 
-        if let TerminatorKind::Call { target, .. } = &terminator.kind {
+        if let TerminatorKind::Call {
+            target, arguments, ..
+        } = &terminator.kind
+        {
+            if matches!(target, CallTarget::Direct(_)) {
+                if let Some(choices) =
+                    super::boundary::shared_argument_choices(shape, &input, arguments)
+                {
+                    for choice in choices {
+                        self.process_call(context, body_id, point, choice, &terminator.kind)?;
+                    }
+                    return Ok(());
+                }
+            }
             // Dispatch and suspend each choice with its own arguments and
             // captures. Joining them first would let two calls to the same
             // function value select different implementations.

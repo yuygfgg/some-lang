@@ -234,7 +234,7 @@ impl ShapeRules {
                         Rule::parameter(def.generics[0].id, prop)
                     }
                     (Shared, SEND | SYNC) => Rule::parameter(def.generics[0].id, SEND),
-                    (String | Atomic, SEND | SYNC) => Rule::constant(Some(true)),
+                    (Atomic, SEND | SYNC) => Rule::constant(Some(true)),
                     (Task | Claim | Frame, SEND | SYNC) => Rule::constant(None),
                     _ => Rule::constant(Some(false)),
                 }

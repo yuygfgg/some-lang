@@ -665,7 +665,8 @@ fn generic_record_and_enum_arguments_are_inferred() {
 #[test]
 fn string_literal_patterns_require_a_supported_comparison() {
     let errors = diagnostics(
-        "fn classify(s: String) -> void {\n\
+        "import /string;\n\
+         fn classify(s: String) -> void {\n\
              match (move s) {\n\
                  \"alpha\" => {},\n\
                  _ => {},\n\

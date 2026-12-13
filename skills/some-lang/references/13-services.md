@@ -212,4 +212,4 @@ The service task can hold a database connection that stays open across requests.
 
 Test the same station with the five readings from Chapter 1 in sequence. To satisfy the two-byte-per-request convention, send `"12"`, `"-2"`, `"07"`, `"00"`, and `"09"` in order. Negative numbers can still be stored in the database, but only non-negative readings are selected when computing the average. On receiving 7, the two most recent valid readings are 12 and 7, with an average of 9.5. After receiving 0, the two most recent valid readings become 7 and 0, with an average of 3.5.
 
-[Previous chapter](12-projects.md) · [Back to contents](../SKILL.md)
+[Previous chapter](12-projects.md) · [Next chapter · Strings and JSON](14-text-json.md) · [Contents](../SKILL.md)

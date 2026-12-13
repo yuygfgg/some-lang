@@ -9,7 +9,7 @@ use crate::diagnostic::{Diagnostic, DiagnosticCode, SyntaxCode};
 use crate::frontend::parser::Category;
 use crate::ids::Span;
 use crate::runtime::HostServices;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 pub(super) const MAX_PACKET: usize = 1 << 20;
@@ -35,7 +35,7 @@ pub(super) struct Expansion {
 pub(super) struct Services {
     input: Fragment,
     next_fresh: u64,
-    issued: HashSet<String>,
+    issued: BTreeSet<String>,
     site: Span,
     result: Option<Expansion>,
     diagnostics: Vec<Diagnostic>,
@@ -48,7 +48,7 @@ impl Services {
         Self {
             input,
             next_fresh,
-            issued: HashSet::new(),
+            issued: BTreeSet::new(),
             site,
             result: None,
             diagnostics: Vec::new(),
@@ -224,7 +224,7 @@ impl Fragment {
 
     // A fragment contains its UTF-8 text and zero or more copied slices.
     // Reject forged claims, overlapping origins and offsets inside UTF-8 code points.
-    fn decode(&self, data: &mut &[u8], issued: &HashSet<String>) -> Result<Fragment, String> {
+    fn decode(&self, data: &mut &[u8], issued: &BTreeSet<String>) -> Result<Fragment, String> {
         let length = word(data)?;
         let text = utf8(take(data, length)?)?;
         let mut origins = Vec::new();

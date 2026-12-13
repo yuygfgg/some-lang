@@ -1,0 +1,54 @@
+import /json as j;
+import /string;
+
+fn invalid<T: j::decode>(data: &[u8]) -> void {
+    match (j::parse::<T>(data)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+}
+
+fn check() -> Result<void, j::Error> {
+    let n = j::parse::<i8>("-128")?;
+    let x = j::parse::<u64>("18446744073709551615")?;
+    if (n != -128 || x != 18446744073709551615) { abort(); }
+    invalid::<i8>("-129");
+    invalid::<i8>("128");
+    invalid::<u64>("18446744073709551616");
+    invalid::<u64>("-1");
+    invalid::<i64>("01");
+    invalid::<i64>("+1");
+    invalid::<i64>("1.0");
+    invalid::<i64>("-");
+    invalid::<i64>("- 1");
+    invalid::<bool>("true false");
+    invalid::<bool>("TRUE");
+    j::parse::<void>(" \r\nnull\t")?;
+    let bytes = j::parse::<Array<u8>>("[0, 127, 255]")?;
+    let a = j::to_vec(&bytes)?;
+    print(&a[..]);
+    let word = j::parse::<String>(r#""\"\\\/\b\f\n\r\t\u001f\u00e9\u20ac\ud83d\ude00""#)?;
+    let b = j::to_vec(&word)?;
+    print(&b[..]);
+    invalid::<String>(r#""\x41""#);
+    invalid::<String>(r#""\u00x0""#);
+    invalid::<String>(r#""\uD800""#);
+    invalid::<String>(r#""\uD800\u0000""#);
+    invalid::<String>(r#""\uDFFF""#);
+    invalid::<String>("\"line\nbreak\"");
+    invalid::<String>("\0");
+    invalid::<String>("\"open");
+    invalid::<String>(&[34, 237, 160, 128, 34]);
+    let broken: [u8; 2] = [192, 128];
+    let view = &broken[..];
+    match (j::to_vec(&view)) {
+        Result::Ok(_) => abort(),
+        Result::Err(e) => match (e.kind) { j::Kind::InvalidUtf8 => {}, _ => abort(), },
+    }
+    match (j::parse::<bool>("true  !")) {
+        Result::Ok(_) => abort(),
+        Result::Err(e) => { if (e.offset != 6) { abort(); } },
+    }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    match (check()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+}

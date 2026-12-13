@@ -1,3 +1,4 @@
+import /string as str;
 import ./decimal as decimal;
 import ./float as floats;
 
@@ -28,6 +29,7 @@ impl format(value: &void, out: &mut Formatter) -> void { write_bytes(out, "()");
 impl format(value: &bool, out: &mut Formatter) -> void {
     if (*value) { write_bytes(out, "true"); } else { write_bytes(out, "false"); }
 }
+impl format(value: &str::String, out: &mut Formatter) -> void { write_bytes(out, str::as_bytes(value)); }
 impl format(value: &&[u8], out: &mut Formatter) -> void { write_bytes(out, *value); }
 
 // Each {} consumes the next argument. Double braces print a single brace.

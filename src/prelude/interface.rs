@@ -72,7 +72,7 @@ fn type_header(
 fn opaque_type(name: &str) -> BuiltinType {
     use BuiltinType::*;
     [
-        Array, Box, String, Matrix, RowView, Range, Frame, Atomic, Task, Shared, Claim,
+        Array, Box, Matrix, RowView, Range, Frame, Atomic, Task, Shared, Claim,
     ]
     .into_iter()
     .find(|kind| kind.name() == name)
@@ -204,7 +204,6 @@ pub(super) fn resolve(types: &mut TypeInterner) -> Prelude {
         type_ids: PreludeTypeIds {
             array: id("Array"),
             boxed: id("Box"),
-            string: id("String"),
             matrix: id("Matrix"),
             row_view: id("RowView"),
             option: id("Option"),

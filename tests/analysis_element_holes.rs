@@ -310,3 +310,38 @@ fn shared_prints_of_disjoint_exclusive_halves_do_not_retain_loans() {
         b"AB"
     );
 }
+
+#[test]
+fn borrowing_an_owned_payload_through_an_array_element_pins_the_array() {
+    let source = r#"
+        fn payload(v: &Option<Array<i64>>) -> &Array<i64> {
+            match (v) {
+                Option::Some(a) => a,
+                Option::None => abort(),
+            }
+        }
+        fn get(a: &Array<Option<Array<i64>>>, i: usize) -> &Array<i64> {
+            payload(&a[i])
+        }
+        fn main() -> void {
+            let @a = array::<Option<Array<i64>>>();
+            push(&mut a, Option::Some([42]));
+            let item = get(&a, 0);
+            print_i64(item[0]);
+        }"#;
+    assert_eq!(accepts_and_runs("shared_payload.lang", source), b"42");
+    for mutation in [
+        "drop a;",
+        "clear(&mut a);",
+        "a[0] = Option::None;",
+        "let stolen = move a[0];",
+    ] {
+        rejects(
+            "live_payload.lang",
+            &source.replace(
+                "print_i64(item[0]);",
+                &format!("{mutation} print_i64(item[0]);"),
+            ),
+        );
+    }
+}

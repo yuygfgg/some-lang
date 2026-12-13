@@ -259,13 +259,16 @@ arrays follow declaration order.
 Match on `m::members(&decl)` for a borrowed view of the declaration.
 `m::Members::Struct(fields)` supplies a `&[m::Field]` and
 `m::Members::Enum(variants)` supplies a `&[m::Variant]`. The
-[JSON example](../tests/fixtures/meta_json/derive.lang) uses these views
+[standard JSON derive](../std/json/derive.lang) uses these views
 to generate the two cases independently.
 
 Given `Pair<T: Copy, U>`, `m::emit_generics(&mut out, &decl, "Send")`
 writes `<T: Copy + Send, U: Send>`. An empty bound keeps the declared bounds.
 `m::emit_type_path(&mut out, &decl)` writes `Pair<T, U>`. Both helpers omit
-the angle brackets for a type without parameters.
+the angle brackets for a type without parameters. If the bound contains
+a fresh identifier, use `m::emit_generic_bounds(&mut out, &decl, &bound)`
+with a fragment to preserve that identifier's identity. The JSON generator
+uses this form for the fresh alias of its codec module.
 
 ## Inspect a syntax tree
 
@@ -372,6 +375,6 @@ limit diagnostic. Message sizes include encoding and source locations.
 A syntax tree can exceed the reply budget even when the input fits. If you
 hit that limit, parse smaller fragments or inspect the input with `m::bytes`.
 
-See the [JSON derives](../tests/fixtures/meta_json/derive.lang), the
+See the [JSON guide](../std/json/README.md), the
 [SQLite query generator](../tests/fixtures/meta_sql/query.lang) and the
 [CRC table](../examples/metaprogramming/crc.lang) for complete examples.

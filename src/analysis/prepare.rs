@@ -3378,30 +3378,34 @@ pub fn prepare_body_shape_with_constants(
     }
 
     let mut borrow_origins = BTreeMap::new();
-    // Immutable byte slices can share an abstract target across branch joins.
+    // All literal slices in a body are immutable and live for the whole
+    // program. As with copies of one shared reference, track their holders
+    // separately but give them one target and loan. A call with a different
+    // literal need not specialize the entire callee graph again.
     let mut literal_target = None;
     for (block, basic_block) in body.iter_blocks() {
         for (index, operation) in basic_block.operations.iter().enumerate() {
             let point = ProgramPoint::new(block, u32::try_from(index).unwrap_or(u32::MAX));
             if let OperationKind::Constant { value, .. } = operation.kind {
                 if constants.and_then(|pool| pool.bytes(value)).is_some() {
-                    let (slot, storage, allocation) = match literal_target {
+                    let (slot, storage, allocation, loan, origin) = match literal_target {
                         Some(target) => target,
                         None => *literal_target.insert((
                             roles.alloc_slot()?,
                             roles.alloc_storage_role()?,
                             roles.alloc_allocation_role()?,
+                            roles.alloc_loan_role()?,
+                            roles.alloc_loan_origin()?,
                         )),
                     };
-                    let mut literal =
-                        BorrowRoles::new(roles.alloc_loan_role()?, allocation, vec![storage]);
+                    let mut literal = BorrowRoles::new(loan, allocation, vec![storage]);
                     literal.static_target = Some(slot);
                     builder = builder
                         .slot_footprint(slot, [storage])
                         .storage_allocation(storage, allocation)
                         .copyable(slot, true)
                         .borrow(point, literal, RefMode::Shared);
-                    borrow_origins.insert(point, roles.alloc_loan_origin()?);
+                    borrow_origins.insert(point, origin);
                 }
                 continue;
             }

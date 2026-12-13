@@ -88,7 +88,7 @@ Output:
 hello
 ```
 
-`print` writes the exact bytes of a byte slice and adds no newline; `print_i64` prints a signed 64-bit integer. String literals have type `&[u8]` — text in some-lang is byte slices, not a heap-allocated string object.
+`print` writes the exact bytes of a byte slice and adds no newline; `print_i64` prints a signed 64-bit integer. String literals have type `&[u8]`. For owned UTF-8 text, import [`/string`](../std/string/README.md).
 
 **Native `build` vs. interpreter `run`:**
 - `check` parses, type-checks, and runs whole-program ownership analysis, exiting `0` silently on success.
@@ -208,7 +208,7 @@ Arithmetic is checked at runtime: integer overflow, division by zero, and unrepr
 - **Heap allocation**: `Box<T>` owns a separate, address-stable allocation.
 - **Callables**: `fn(A, B) -> R` is the type of function items and closures.
 - **Prelude types**: `Option<T>`, `Result<T, E>`, `Matrix<T>`, `RowView<T>`, `Frame<G>`, `Atomic<T>`, `Task<T>`, `Shared<T>`, `Claim<T>`.
-- **`String`**: Recognized as a prelude type name, though no `String` API is provided yet — use byte slices (`&[u8]`) for text.
+- **Owned text** comes from `import /string;`. Its `String` struct owns validated UTF-8 bytes.
 
 ```text
 fn main() -> void {
@@ -1476,14 +1476,22 @@ Every module has access to the built-in types and operations. The compiler embed
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Projects and standalone source files can import `/fmt`, `/io`, `/iter`, [`/meta`](meta.md), `/net`, and `/wait` from the bundled standard library.
+Projects and standalone source files can import `/fmt`, `/io`, `/iter`, [`/json`](../std/json/README.md), [`/meta`](meta.md), `/net`, [`/string`](../std/string/README.md), and `/wait` from the bundled standard library.
+
+### Owned strings and JSON
+
+[Chapter 14](../skills/some-lang/references/14-text-json.md) walks through building a label, reading a JSON document, and encoding a borrowed view.
+
+Use `import /string;` to work with `String`. The call `data.to_string()?` validates and copies a byte slice. `from_utf8(move bytes)?` reuses an owned buffer. Append with `s.push_str(suffix)?` and borrow the contents with `s.as_bytes()`. Validation errors carry the byte offset of the invalid sequence. See the [string API](../std/string/README.md).
+
+Use `import /json as json;` and place `@(json::derive)` before a struct or enum. In a function returning `Result<_, json::Error>`, decode a document with `let user = json::parse::<User>(data)?;` and encode it with `json::to_vec(&user)?` or `user.json::to_json()?`. The [JSON guide](../std/json/README.md) covers field names, optional values, enum payloads, and hand-written implementations.
 
 ### Formatting (`/fmt`)
 
 `import /fmt as fmt;` provides `fmt::Format`, `fmt::Formatter`, `fmt::write_fmt`, `fmt::println` (stdout), and `fmt::eprintln` (stderr).
 
 - Each `{}` consumes the next `&dyn fmt::Format` argument. Write `{{` and `}}` for literal braces. Pass `&[]` when there are no arguments. Unmatched braces or wrong argument counts abort.
-- Built-in implementations exist for all integer types (decimal), `bool` (`true`/`false`), `void` (`()`), `&[u8]` (raw bytes), and `f32`/`f64`.
+- Built-in implementations exist for all integer types (decimal), `bool` (`true`/`false`), `void` (`()`), `&[u8]` (raw bytes), `String` from `/string`, and `f32`/`f64`.
 - **Float formatting**: Prints the fewest significant decimal digits that round-trip to the original precision (e.g., `0.1` prints as `0.1`). Exponents in `-5..=15` use fixed notation (keeping `.0` on integral values); exponents outside that range use scientific notation (`1e-6`, `1e16`). Special values print as `0.0`, `-0.0`, `inf`, `-inf`, and `NaN`.
 - **Error handling**: `fmt::println`, `fmt::eprintln`, and `fmt::write_fmt` return `Result<void, io::IoError>`. A `Formatter` records its first write error and skips subsequent writes. (By contrast, the prelude shortcuts `print` and `print_i64` abort on write errors.)
 
@@ -1888,7 +1896,7 @@ some-lang dump analysis [file]  # Full ownership analysis of main
 Features not yet implemented in some-lang:
 
 - **Native target support**: Native LLVM compilation targets x86-64 GNU/Linux and macOS on arm64 or x86-64. Use `--no-default-features` on other platforms for the frontend, analyzer, and MIR interpreter.
-- **Standard library collections & strings**: Available collections are `Array<T>`, `[T; N]`, `Matrix<T>`, and `RowView<T>` (plus `/iter` adapters `map`, `take`, `fold`). There are no standard hash maps, sets, or `String` manipulation APIs yet — use `&[u8]` byte slices for text.
+- **Standard library collections & strings**: Available collections are `Array<T>`, `[T; N]`, `Matrix<T>`, and `RowView<T>` (plus `/iter` adapters `map`, `take`, `fold`). Use `&[u8]` for byte views and `String` from `/string` for owned UTF-8 text. The library has no standard hash maps or sets.
 - **Language ergonomics**: No automatic interface derivation, operator overloading, token splicing, default arguments, variadic functions, or struct-like enum variants (enum payloads use tuple-style syntax).
 - **Control flow & low-level features**: No `async`/`await` syntax (concurrency uses `spawn`/`join` and `/wait`), no source-level raw pointers outside `extern "C"` opaque handles, and no exceptions or stack unwinding.
 - **Debug info**: `-g` emits files, function names, and line tables, but not local-variable or suspended-generator-frame debugger descriptions.

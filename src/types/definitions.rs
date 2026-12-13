@@ -26,7 +26,6 @@ use crate::types::{ParameterContract, RefMode};
 pub enum BuiltinType {
     Array,
     Box,
-    String,
     Matrix,
     RowView,
     /// Compiler representation of `a..b`. Source syntax does not name it.
@@ -43,7 +42,6 @@ impl BuiltinType {
         match self {
             BuiltinType::Array => "Array",
             BuiltinType::Box => "Box",
-            BuiltinType::String => "String",
             BuiltinType::Matrix => "Matrix",
             BuiltinType::RowView => "RowView",
             BuiltinType::Range => "Range",
@@ -61,7 +59,6 @@ impl BuiltinType {
             self,
             BuiltinType::Array
                 | BuiltinType::Box
-                | BuiltinType::String
                 | BuiltinType::Matrix
                 | BuiltinType::RowView
                 | BuiltinType::Task

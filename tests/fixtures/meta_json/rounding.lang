@@ -1,0 +1,18 @@
+import /json as j;
+
+fn check() -> Result<void, j::Error> {
+    // 16,777,217 and 16,777,219 are exact halfway cases with opposite
+    // rounding directions. The last two values differ beyond f64 precision.
+    let values = j::parse::<Array<f32>>("[1e-45,3.4028235e38,16777217,16777219,1.000000059604644775390625,1.000000059604644775390626]")?;
+    let encoded = j::to_vec(&values)?;
+    print(&encoded[..]);
+    match (j::parse::<f64>("1.7976931348623159e308")) {
+        Result::Ok(_) => abort(),
+        Result::Err(e) => match (e.kind) { j::Kind::OutOfRange => {}, _ => abort(), },
+    }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    match (check()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+}

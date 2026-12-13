@@ -84,13 +84,19 @@ export fn parse_type_decl(f: &Fragment) -> Result<TypeDecl, Error> {
 
 // An empty extra bound keeps each parameter exactly as declared.
 export fn emit_generics(out: &mut Fragment, decl: &TypeDecl, bound: &[u8]) -> void {
+    let extra = text(bound);
+    emit_generic_bounds(out, decl, &extra);
+}
+
+// Preserve fresh names (e.g. a generated import alias) in a qualified bound.
+export fn emit_generic_bounds(out: &mut Fragment, decl: &TypeDecl, bound: &Fragment) -> void {
     let params = &(*decl).params[..];
     if (len(params) == 0) { return; }
     emit(out, "<");
     for (i in 0..len(params)) {
         if (i != 0) { emit(out, ", "); }
         emit(out, &params[i].declaration);
-        if (len(bound) != 0) {
+        if (len(bytes(bound)) != 0) {
             emit(out, if (params[i].has_bounds) { " + " } else { ": " });
             emit(out, bound);
         }

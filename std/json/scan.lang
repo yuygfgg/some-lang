@@ -1,0 +1,283 @@
+import /string as str;
+
+// All offsets are byte indices. A cursor always refers to the original input,
+// including when skipping an unknown member of a derived record.
+export enum Kind {
+    Syntax, TrailingData, InvalidNumber, OutOfRange, InvalidString, InvalidUtf8,
+    MissingField, DuplicateField, UnknownField, UnknownVariant, DepthLimit
+}
+export struct Error { kind: Kind; offset: usize; }
+export struct Cursor { private data: &[u8]; private pos: usize; private depth: usize; }
+
+export fn cursor(data: &[u8]) -> Cursor { Cursor { data: data, pos: 0, depth: 0 } }
+export fn position(c: &Cursor) -> usize { (*c).pos }
+export fn error(c: &Cursor, kind: Kind) -> Error { Error { kind: kind, offset: (*c).pos } }
+
+export fn write(out: &mut Array<u8>, data: &[u8]) -> void {
+    for (i in 0..len(data)) { push(out, data[i]); }
+}
+
+// Zero is never legal as an unescaped input byte.
+fn peek(c: Cursor) -> u8 {
+    if (c.pos == len(c.data)) { return 0; }
+    c.data[c.pos]
+}
+
+export fn space(c: &mut Cursor) -> void {
+    let @pos = (*c).pos;
+    let data = (*c).data;
+    while (pos < len(data)) {
+        let b = data[pos];
+        if (b != 32 && b != 9 && b != 10 && b != 13) { break; }
+        pos += 1;
+    }
+    (*c).pos = pos;
+}
+
+export fn take(c: &mut Cursor, token: &[u8]) -> bool {
+    space(&mut *c);
+    let i = (*c).pos;
+    if (len(token) > len((*c).data) - i || !str::equal(&(*c).data[i..i+len(token)], token)) {
+        return false;
+    }
+    (*c).pos += len(token);
+    true
+}
+
+export fn expect(c: &mut Cursor, token: &[u8]) -> Result<void, Error> {
+    if (take(&mut *c, token)) { return Result::Ok(()); }
+    Result::Err(error(&*c, Kind::Syntax))
+}
+
+export fn begin(c: &mut Cursor, token: &[u8]) -> Result<void, Error> {
+    if ((*c).depth >= 128) { return Result::Err(error(&*c, Kind::DepthLimit)); }
+    expect(&mut *c, token)?;
+    (*c).depth += 1;
+    Result::Ok(())
+}
+
+export fn end(c: &mut Cursor, token: &[u8]) -> Result<void, Error> {
+    expect(&mut *c, token)?;
+    if ((*c).depth == 0) { return Result::Err(error(&*c, Kind::Syntax)); }
+    (*c).depth -= 1;
+    Result::Ok(())
+}
+
+// Consume the closing delimiter or prepare to read exactly one more item.
+// A comma always requires another item, including in ignored values.
+export fn more(c: &mut Cursor, close: &[u8], first: bool) -> Result<bool, Error> {
+    if (take(&mut *c, close)) {
+        if ((*c).depth == 0) { return Result::Err(error(&*c, Kind::Syntax)); }
+        (*c).depth -= 1;
+        return Result::Ok(false);
+    }
+    if (!first) { expect(&mut *c, ",")?; }
+    space(&mut *c);
+    Result::Ok(true)
+}
+
+fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn digits(c: &mut Cursor) -> Result<void, Error> {
+    if (!digit(peek(*c))) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
+    while (digit(peek(*c))) { (*c).pos += 1; }
+    Result::Ok(())
+}
+
+// Keep token validation independent of conversion. An ignored number need
+// not fit any machine type, but must still have a valid mantissa and exponent.
+export fn number(c: &mut Cursor, integer: bool) -> Result<&[u8], Error> {
+    space(&mut *c);
+    let start = (*c).pos;
+    if (peek(*c) == 45) { (*c).pos += 1; }
+    if (peek(*c) == 48) {
+        (*c).pos += 1;
+        if (digit(peek(*c))) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
+    } else { digits(&mut *c)?; }
+    if (peek(*c) == 46) {
+        if (integer) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
+        (*c).pos += 1;
+        digits(&mut *c)?;
+    }
+    let e = peek(*c);
+    if (e == 69 || e == 101) {
+        if (integer) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
+        (*c).pos += 1;
+        let sign = peek(*c);
+        if (sign == 43 || sign == 45) { (*c).pos += 1; }
+        digits(&mut *c)?;
+    }
+    Result::Ok(&(*c).data[start..(*c).pos])
+}
+
+export fn write_string(out: &mut Array<u8>, data: &[u8]) -> Result<void, Error> {
+    push(out, 34);
+    let @i: usize = 0;
+    while (i < len(data)) {
+        let b = data[i];
+        if (b == 34 || b == 92) {
+            push(out, 92);
+            push(out, b);
+        } else if (b < 32) {
+            match (b) {
+                8 => write(out, "\\b"),
+                9 => write(out, "\\t"),
+                10 => write(out, "\\n"),
+                12 => write(out, "\\f"),
+                13 => write(out, "\\r"),
+                _ => {
+                    let hex = "0123456789abcdef";
+                    write(out, "\\u00");
+                    push(out, hex[(b / 16) as usize]);
+                    push(out, hex[(b % 16) as usize]);
+                },
+            }
+        } else if (b < 128) { push(out, b); }
+        else {
+            let n = str::width(data, i);
+            if (n == 0) { return Result::Err(Error { kind: Kind::InvalidUtf8, offset: i }); }
+            write(out, &data[i..i+n]);
+            i += n;
+            continue;
+        }
+        i += 1;
+    }
+    push(out, 34);
+    Result::Ok(())
+}
+
+fn hex4(c: &mut Cursor) -> Result<u32, Error> {
+    let @value: u32 = 0;
+    for (i in 0..4) {
+        let b = peek(*c);
+        let d = if (digit(b)) { b - 48 }
+            else if (b >= 65 && b <= 70) { b - 55 }
+            else if (b >= 97 && b <= 102) { b - 87 }
+            else { return Result::Err(error(&*c, Kind::InvalidString)); };
+        value = value * 16 + (d as u32);
+        (*c).pos += 1;
+    }
+    Result::Ok(value)
+}
+
+fn scalar(c: &mut Cursor) -> Result<u32, Error> {
+    let hi = hex4(&mut *c)?;
+    if (hi < 0xd800 || hi > 0xdfff) { return Result::Ok(hi); }
+    if (hi > 0xdbff || peek(*c) != 92) { return Result::Err(error(&*c, Kind::InvalidString)); }
+    (*c).pos += 1;
+    if (peek(*c) != 117) { return Result::Err(error(&*c, Kind::InvalidString)); }
+    (*c).pos += 1;
+    let lo = hex4(&mut *c)?;
+    if (lo < 0xdc00 || lo > 0xdfff) { return Result::Err(error(&*c, Kind::InvalidString)); }
+    Result::Ok(0x10000 + (hi - 0xd800) * 1024 + (lo - 0xdc00))
+}
+
+fn string_bytes(c: &mut Cursor, keep: bool) -> Result<Array<u8>, Error> {
+    let (bytes, next) = scan_string(*c, keep)?;
+    (*c).pos = next;
+    Result::Ok(move bytes)
+}
+
+fn scan_string(start: Cursor, keep: bool) -> Result<(Array<u8>, usize), Error> {
+    let @c = start;
+    expect(&mut c, "\"")?;
+    let @out = array::<u8>();
+    while (true) {
+        let b = peek(c);
+        if (b < 32) { return Result::Err(error(&c, Kind::InvalidString)); }
+        if (b == 34) { c.pos += 1; break; }
+        if (b == 92) {
+            c.pos += 1;
+            let escape = peek(c);
+            if (escape == 117) {
+                c.pos += 1;
+                let x = scalar(&mut c)?;
+                if (keep) { str::append_scalar(&mut out, x); }
+                continue;
+            }
+            let byte: u8 = match (escape) {
+                34 => 34, 47 => 47, 92 => 92, 98 => 8, 102 => 12,
+                110 => 10, 114 => 13, 116 => 9,
+                _ => { return Result::Err(error(&c, Kind::InvalidString)); },
+            };
+            c.pos += 1;
+            if (keep) { push(&mut out, byte); }
+        } else {
+            let i = c.pos;
+            let n = str::width(c.data, i);
+            if (n == 0) { return Result::Err(error(&c, Kind::InvalidUtf8)); }
+            if (keep) { write(&mut out, &c.data[i..i+n]); }
+            c.pos += n;
+        }
+    }
+    Result::Ok((move out, c.pos))
+}
+
+export fn utf8(data: Array<u8>) -> Result<str::String, Error> {
+    match (str::from_utf8(move data)) {
+        Result::Ok(s) => Result::Ok(move s),
+        Result::Err(e) => Result::Err(Error { kind: Kind::InvalidUtf8, offset: e.offset }),
+    }
+}
+
+export fn matches(key: &str::String, name: &[u8]) -> bool {
+    str::equal(str::as_bytes(key), name)
+}
+
+export fn string(c: &mut Cursor) -> Result<str::String, Error> {
+    utf8(string_bytes(c, true)?)
+}
+
+export fn key(c: &mut Cursor) -> Result<str::String, Error> {
+    let name = string(&mut *c)?;
+    expect(c, ":")?;
+    Result::Ok(move name)
+}
+
+export fn skip(c: &mut Cursor) -> Result<void, Error> {
+    let next = skip_at(*c)?;
+    (*c).pos = next;
+    Result::Ok(())
+}
+
+fn skip_at(start: Cursor) -> Result<usize, Error> {
+    let @c = start;
+    space(&mut c);
+    let b = peek(c);
+    if (b == 123 || b == 91) {
+        let object = b == 123;
+        begin(&mut c, if (object) { "{" } else { "[" })?;
+        let @first = true;
+        while (more(&mut c, if (object) { "}" } else { "]" }, first)?) {
+            first = false;
+            if (object) {
+                string_bytes(&mut c, false)?;
+                expect(&mut c, ":")?;
+            }
+            skip(&mut c)?;
+        }
+    } else if (b == 34) { string_bytes(&mut c, false)?; }
+    else if (b == 110) { expect(&mut c, "null")?; }
+    else if (b == 116) { expect(&mut c, "true")?; }
+    else if (b == 102) { expect(&mut c, "false")?; }
+    else { number(&mut c, false)?; }
+    Result::Ok(c.pos)
+}
+
+// A custom field decoder can only see its own value. Keep offsets absolute.
+export fn member_cursor(c: &Cursor, start: usize, stop: usize) -> Result<Cursor, Error> {
+    if (start > stop || stop > len((*c).data)) { return Result::Err(error(c, Kind::Syntax)); }
+    Result::Ok(Cursor { data: &(*c).data[..stop], pos: start, depth: (*c).depth })
+}
+
+export fn empty(c: &mut Cursor, strict: bool) -> Result<void, Error> {
+    let @first = true;
+    while (more(c, "}", first)?) {
+        first = false;
+        let at = position(&*c);
+        key(c)?;
+        if (strict) { return Result::Err(Error { kind: Kind::UnknownField, offset: at }); }
+        skip(c)?;
+    }
+    Result::Ok(())
+}

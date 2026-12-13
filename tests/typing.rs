@@ -240,7 +240,7 @@ fn resolves_structs_enums_generics_tuples_arrays_slices_refs_and_functions() {
             "  inline: [u8; 4];\n",
             "  exclusive: &mut [i64];\n",
             "  callable: fn(i64, bool) -> i64;\n",
-            "  nested: Option<Result<Array<T>, String>>;\n",
+            "  nested: Option<Result<Array<T>, ParseError>>;\n",
             "  empty: ();\n",
             "}\n",
         ),
@@ -403,7 +403,6 @@ fn copyability_matrix_matches_the_language_rules() {
     let owned = definitions.type_by_name("Owned").expect("Owned");
     let owned_ty = types.nominal(owned.id, Vec::new());
     let box_i64 = types.nominal(prelude.boxed, vec![i64_ty]);
-    let string = types.nominal(prelude.string, Vec::new());
     let matrix_i64 = types.nominal(prelude.matrix, vec![i64_ty]);
     let row_view_i64 = types.nominal(prelude.row_view, vec![i64_ty]);
     let frame = types.generator_frame(BodyId::from_u32(0), Vec::new());
@@ -420,7 +419,6 @@ fn copyability_matrix_matches_the_language_rules() {
         (owned_ty, false),
         (array_i64, false),
         (box_i64, false),
-        (string, false),
         (matrix_i64, false),
         (row_view_i64, false),
         (frame, false),

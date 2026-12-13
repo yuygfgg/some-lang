@@ -1,0 +1,31 @@
+import /json as j;
+
+fn depth(n: usize) -> void {
+    let @a = array::<u8>();
+    for (i in 0..n) { push(&mut a, 91); }
+    for (i in 0..n) { push(&mut a, 93); }
+    let @c = j::cursor(&a[..]);
+    match (j::skip(&mut c)) {
+        Result::Ok(()) => { if (n > 128 || j::position(&c) != n * 2) { abort(); } },
+        Result::Err(e) => {
+            match (e.kind) { j::Kind::DepthLimit => {}, _ => abort(), }
+            if (n <= 128 || e.offset != 128) { abort(); }
+        },
+    }
+}
+
+fn main() -> void {
+    depth(128);
+    depth(129);
+    let @c = j::cursor(" 1 false ");
+    match (j::read::<bool>(&mut c)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+    if (j::position(&c) != 0) { abort(); }
+    match (j::read::<u32>(&mut c)) {
+        Result::Ok(n) => { if (n != 1) { abort(); } },
+        Result::Err(_) => abort(),
+    }
+    match (j::read::<bool>(&mut c)) {
+        Result::Ok(b) => { if (b) { abort(); } },
+        Result::Err(_) => abort(),
+    }
+}

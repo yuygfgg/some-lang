@@ -14,7 +14,7 @@ python3 tools/test-tutorial.py --native
 python3 tools/test-tutorial.py skills/some-lang/references/05-iteration.md
 ```
 
-By default, it checks the examples in the entry, the 13 chapters, and the quick-reference page one by one. `--native` builds first and then executes. `--compiler PATH` selects another compiler. The cases include 60 runnable programs and 4 programs expected to be rejected. The script checks the exit code and byte-for-byte standard output of successful cases. For negative cases, `check` must return 1 and include the specified diagnostic code.
+By default, it checks the examples in the entry, the 14 chapters, and the quick-reference page one by one. `--native` builds first and then executes. `--compiler PATH` selects another compiler. It runs complete programs and checks the diagnostics of examples marked as expected failures. The script checks the exit code and byte-for-byte standard output of successful cases. For negative cases, `check` must return 1 and include the specified diagnostic code.
 
 When adding examples, use the following Markdown fences. The script does not execute shell commands, exercises, TOML, or CMake fragments scattered in prose.
 

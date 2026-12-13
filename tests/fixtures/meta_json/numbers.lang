@@ -1,0 +1,24 @@
+import /json as j;
+
+fn invalid(text: &[u8]) -> void {
+    match (j::parse::<f64>(text)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+}
+
+fn check() -> Result<void, j::Error> {
+    let a = j::parse::<Array<f64>>("[-0,0.1,1.5,1E-7,2.2250738585072014e-308,5e-324,1.7976931348623157e+308,1e-999999999999999]")?;
+    let b = j::to_vec(&a)?;
+    print(&b[..]);
+    invalid("1e");
+    invalid("1e+");
+    invalid("1.");
+    invalid(".2");
+    invalid("1e999999999999999");
+    invalid("NaN");
+    let nan: f64 = bit_cast(0x7ff8000000000001 as u64);
+    match (j::to_vec(&nan)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    match (check()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+}

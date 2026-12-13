@@ -581,3 +581,53 @@ fn read_and_set_execute_with_the_expected_numeric_results() {
     );
     assert!(integer_i64(&execute_function(set, "set_demo"), 5));
 }
+
+#[test]
+fn simultaneous_accessor_results_keep_their_own_lenders() {
+    let source = r#"
+        struct Owner { data: Array<u8>; }
+        fn bytes(x: &Owner) -> &[u8] { &(*x).data[..] }
+        fn main() -> void {
+            let @a = Owner { data: [65] };
+            let b = Owner { data: [66] };
+            let first = bytes(&a);
+            let second = bytes(&b);
+            print(second);
+            drop second;
+            drop b;
+            print(first);
+        }"#;
+    assert_eq!(program::run("two_views.lang", source), b"BA");
+    for change in ["drop a;", "clear(&mut a.data);"] {
+        program::capability_rejection(
+            "live_view.lang",
+            &source.replace("print(first);", &format!("{change} print(first);")),
+        );
+    }
+}
+
+#[test]
+fn a_selected_shared_argument_keeps_every_possible_owner_borrowed() {
+    let source = r#"
+        struct Owner { data: Array<u8>; }
+        fn bytes(x: &Owner) -> &[u8] { &(*x).data[..] }
+        fn select(xs: &[&Owner], i: usize) -> &[u8] { bytes(xs[i]) }
+        fn main() -> void {
+            let @a = Owner { data: [65] };
+            let @b = Owner { data: [66] };
+            let view = select(&[&a, &b], 1);
+            print(view);
+        }"#;
+    assert_eq!(program::run("select_view.lang", source), b"B");
+    for change in [
+        "drop a;",
+        "drop b;",
+        "clear(&mut a.data);",
+        "clear(&mut b.data);",
+    ] {
+        program::capability_rejection(
+            "selected_owner.lang",
+            &source.replace("print(view);", &format!("{change} print(view);")),
+        );
+    }
+}

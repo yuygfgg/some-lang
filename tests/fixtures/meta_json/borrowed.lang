@@ -1,0 +1,24 @@
+import /json as wire;
+import /string as text;
+
+@(|f| wire::derive_with(f, &[
+    wire::Rule::Rename("name", "displayName"),
+    wire::Rule::Rename("id", "_id"),
+]))
+struct User { id: u32; name: text::String; }
+
+@(wire::derive_encode)
+struct View { name: &[u8]; }
+
+fn render() -> Result<void, wire::Error> {
+    let user = wire::parse::<User>(r#"{"displayName":"Alice","_id":42}"#)?;
+    let view = View { name: text::as_bytes(&user.name) };
+    let data = wire::to_string(&view)?;
+    print(text::as_bytes(&data));
+    print(view.name);
+    Result::Ok(())
+}
+
+fn main() -> void {
+    match (render()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+}
