@@ -1,0 +1,353 @@
+export import ./kinds;
+
+// An origin is a byte offset in this invocation's input or the reserved
+// marker for a complete identifier issued by fresh in this invocation.
+struct Origin { start: usize; end: usize; input_offset: usize; }
+
+export struct Fragment {
+    private data: Array<u8>;
+    private origins: Array<Origin>;
+}
+
+export struct Expansion {
+    primary: Option<Fragment>;
+    items: Array<Fragment>;
+}
+
+export struct Error {
+    private message: Array<u8>;
+    private start: usize;
+    private end: usize;
+}
+
+fn extend(out: &mut Array<u8>, data: &[u8]) -> void {
+    for (i in 0..len(data)) { push(out, data[i]); }
+}
+
+fn copy_bytes(data: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    extend(&mut out, data);
+    move out
+}
+
+export fn bytes(f: &Fragment) -> &[u8] { &(*f).data[..] }
+export fn into_bytes(f: Fragment) -> Array<u8> { move f.data }
+
+// Exclude overlong encodings, surrogate code points and scalars above U+10FFFF.
+fn continuation_count(first: u8, second: u8) -> usize {
+    if (first < 194 || first > 244) { abort(); }
+    if (first < 224) { return 1; }
+    if (first == 224 && second < 160) { abort(); }
+    if (first == 237 && second >= 160) { abort(); }
+    if (first < 240) { return 2; }
+    if (first == 240 && second < 144) { abort(); }
+    if (first == 244 && second >= 144) { abort(); }
+    3
+}
+
+fn validate(data: &[u8]) -> void {
+    let @i: usize = 0;
+    while (i < len(data)) {
+        let first = data[i];
+        i += 1;
+        if (first < 128) { continue; }
+        if (i == len(data)) { abort(); }
+        let extra = continuation_count(first, data[i]);
+        if (len(data) - i < extra) { abort(); }
+        for (j in 0..extra) {
+            if ((data[i+j] & 192) != 128) { abort(); }
+        }
+        i += extra;
+    }
+}
+
+export fn from_bytes(data: Array<u8>) -> Fragment {
+    validate(&data[..]);
+    Fragment { data: move data, origins: array::<Origin>() }
+}
+
+export fn text(data: &[u8]) -> Fragment { from_bytes(copy_bytes(data)) }
+
+export fn slice(f: &Fragment, start: usize, end: usize) -> Fragment {
+    let all = bytes(f);
+    if ((start < len(all) && (all[start] & 192) == 128) ||
+        (end < len(all) && (all[end] & 192) == 128)) { abort(); }
+    let data = copy_bytes(&all[start..end]);
+    let @origins = array::<Origin>();
+    let source = &(*f).origins[..];
+    for (i in 0..len(source)) {
+        let o = source[i];
+        let left = if (start > o.start) { start } else { o.start };
+        let right = if (end < o.end) { end } else { o.end };
+        if (left < right) {
+            if (o.input_offset == 0xffffffff && (left != o.start || right != o.end)) { continue; }
+            push(&mut origins, Origin {
+                start: left - start, end: right - start, input_offset: o.input_offset + (left - o.start)
+            });
+        }
+    }
+    Fragment { data: move data, origins: move origins }
+}
+
+// Grow one fragment in place. Copied source keeps its input locations even
+// when the same fragment occurs more than once in the generated program.
+export interface<T> fn emit(out: &mut Fragment, part: T) -> void;
+
+impl emit(out: &mut Fragment, part: &[u8]) {
+    validate(part);
+    extend(&mut (*out).data, part);
+}
+
+impl emit(out: &mut Fragment, part: &Fragment) {
+    let offset = len(bytes(&*out));
+    extend(&mut (*out).data, bytes(part));
+    for (o in &(*part).origins[..]) {
+        push(&mut (*out).origins, Origin {
+            start: offset + (*o).start, end: offset + (*o).end, input_offset: (*o).input_offset
+        });
+    }
+}
+
+export fn concat(parts: Array<Fragment>) -> Fragment {
+    let @out = text("");
+    for (part in &parts[..]) { emit(&mut out, part); }
+    move out
+}
+
+// Quote data as one ordinary some-lang string, independent of raw delimiters.
+export fn emit_string(out: &mut Fragment, data: &[u8]) -> void {
+    validate(data);
+    push(&mut (*out).data, 34);
+    for (i in 0..len(data)) {
+        let b = data[i];
+        match (b) {
+            0 => extend(&mut (*out).data, "\\0"),
+            9 => extend(&mut (*out).data, "\\t"),
+            10 => extend(&mut (*out).data, "\\n"),
+            13 => extend(&mut (*out).data, "\\r"),
+            34 => extend(&mut (*out).data, "\\\""),
+            92 => extend(&mut (*out).data, "\\\\"),
+            _ => push(&mut (*out).data, b),
+        }
+    }
+    push(&mut (*out).data, 34);
+}
+
+export fn replace(f: Fragment) -> Result<Expansion, Error> {
+    Result::Ok(Expansion { primary: Option::Some(move f), items: array::<Fragment>() })
+}
+
+export fn append(items: Array<Fragment>) -> Result<Expansion, Error> {
+    Result::Ok(Expansion { primary: Option::None, items: move items })
+}
+
+export fn keep() -> Result<Expansion, Error> { append(array::<Fragment>()) }
+
+export fn error(message: &[u8]) -> Error {
+    Error { message: copy_bytes(message), start: 0, end: 0 }
+}
+
+// Select the first overlapping region for the primary diagnostic.
+fn located(f: &Fragment, start: usize, end: usize, message: &[u8]) -> Error {
+    let source = &(*f).origins[..];
+    for (i in 0..len(source)) {
+        let o = source[i];
+        if (o.input_offset == 0xffffffff) { continue; }
+        let left = if (start > o.start) { start } else { o.start };
+        let right = if (end < o.end) { end } else { o.end };
+        if (left < right) {
+            let offset = o.input_offset + (left - o.start);
+            return Error { message: copy_bytes(message), start: offset, end: offset + (right - left) };
+        }
+    }
+    error(message)
+}
+
+export fn error_at(f: &Fragment, message: &[u8]) -> Error {
+    located(f, 0, len(bytes(f)), message)
+}
+
+// The byte protocol uses unsigned little-endian 32-bit positions and lengths.
+fn write_pos(out: &mut Array<u8>, value: usize) -> void {
+    let n = value as u32;
+    push(out, (n & 255) as u8);
+    push(out, ((n >> 8) & 255) as u8);
+    push(out, ((n >> 16) & 255) as u8);
+    push(out, (n >> 24) as u8);
+}
+
+fn read_pos(data: &[u8], i: usize) -> usize {
+    data[i] as usize | (data[i+1] as usize << 8) |
+        (data[i+2] as usize << 16) | (data[i+3] as usize << 24)
+}
+
+fn request(code: u8, data: &[u8]) -> Array<u8> {
+    let @out: Array<u8> = [code];
+    extend(&mut out, data);
+    __meta_exchange(&out[..])
+}
+
+export fn fresh(prefix: &[u8]) -> Fragment {
+    let data = request(5, prefix);
+    let mark = Origin { start: 0, end: len(&data[..]), input_offset: 0xffffffff };
+    Fragment { data: move data, origins: [mark] }
+}
+
+fn send_error(code: u8, err: Error) -> void {
+    let @out: Array<u8> = [code];
+    write_pos(&mut out, err.start);
+    write_pos(&mut out, err.end);
+    extend(&mut out, &err.message[..]);
+    let _ = __meta_exchange(&out[..]);
+}
+
+export fn report(f: &Fragment, message: &[u8]) -> void { send_error(6, error_at(f, message)); }
+
+// Spans are half-open byte ranges relative to the fragment passed to the service.
+export struct Span { start: usize; end: usize; }
+
+export fn span_source(f: &Fragment, span: Span) -> Fragment { slice(f, span.start, span.end) }
+
+// Replace one source range, keeping the provenance of both unchanged sides.
+export fn rewrite(f: &Fragment, span: Span, replacement: Fragment) -> Fragment {
+    if (span.start > span.end) { abort(); }
+    concat([slice(f, 0, span.start), move replacement, slice(f, span.end, len(bytes(f)))])
+}
+
+// Syntax is a preorder tree. The root is its own parent. Node.next skips the
+// entire subtree. A node is a copyable value independent of the snapshot.
+export struct Syntax { private table: Array<u8>; }
+
+export struct Node {
+    index: usize;
+    parent: usize;
+    next: usize;
+    span: Span;
+    kind: Kind;
+    role: Role;
+}
+
+fn parse(f: &Fragment, code: u8) -> Result<Syntax, Error> {
+    let data = request(code, bytes(f));
+    if (data[0] != 0) {
+        return Result::Err(located(f, read_pos(&data[..], 1), read_pos(&data[..], 5), &data[9..]));
+    }
+    Result::Ok(Syntax { table: move data })
+}
+
+export fn parse_item(f: &Fragment) -> Result<Syntax, Error> { parse(f, 1) }
+export fn parse_expr(f: &Fragment) -> Result<Syntax, Error> { parse(f, 2) }
+export fn parse_type(f: &Fragment) -> Result<Syntax, Error> { parse(f, 3) }
+export fn parse_pattern(f: &Fragment) -> Result<Syntax, Error> { parse(f, 4) }
+
+export fn count(s: &Syntax) -> usize { read_pos(&(*s).table[..], 1) }
+
+export fn root(s: &Syntax) -> Node { node(s, 0) }
+
+fn record_offset(index: usize) -> usize { 5 + index * 18 }
+
+export fn node(s: &Syntax, index: usize) -> Node {
+    if (index >= count(s)) { abort(); }
+    // Four little-endian offsets and two one-byte tags per node.
+    let i = record_offset(index);
+    let data = &(*s).table[..];
+    Node {
+        index: index, parent: read_pos(data, i), next: read_pos(data, i+4),
+        span: Span { start: read_pos(data, i+8), end: read_pos(data, i+12) },
+        kind: decode_kind(data[i+16]), role: decode_role(data[i+17])
+    }
+}
+
+export fn source(f: &Fragment, n: Node) -> Fragment { span_source(f, n.span) }
+
+// Walk only the immediate children, even when a type has nested arguments.
+export struct Children { private syntax: &Syntax; private index: usize; private end: usize; }
+
+export fn children(s: &Syntax, parent: Node) -> Children {
+    Children { syntax: s, index: parent.index + 1, end: parent.next }
+}
+
+impl next<Node>(it: &mut Children) {
+    if ((*it).index >= (*it).end) { return Option::None; }
+    let child = node((*it).syntax, (*it).index);
+    (*it).index = child.next;
+    Option::Some(child)
+}
+
+// Use children for repeated roles such as arguments and parameters.
+export fn child(s: &Syntax, parent: Node, role: Role) -> Option<Node> {
+    let tag = role_tag(role);
+    let data = &(*s).table[..];
+    let @index = parent.index + 1;
+    while (index < parent.next) {
+        let i = record_offset(index);
+        if (data[i+17] == tag) { return Option::Some(node(s, index)); }
+        index = read_pos(data, i+4);
+    }
+    Option::None
+}
+
+// Tokens use the compiler lexer. Keep comments and whitespace in the gaps
+// between spans so a transformation can copy unchanged source verbatim.
+export struct Tokens { private table: Array<u8>; }
+export struct Token { kind: TokenKind; span: Span; }
+
+export fn lex(f: &Fragment) -> Result<Tokens, Error> {
+    let data = request(9, bytes(f));
+    if (data[0] != 0) {
+        return Result::Err(located(f, read_pos(&data[..], 1), read_pos(&data[..], 5), &data[9..]));
+    }
+    Result::Ok(Tokens { table: move data })
+}
+
+export fn token_count(tokens: &Tokens) -> usize { read_pos(&(*tokens).table[..], 1) }
+
+export fn token(tokens: &Tokens, index: usize) -> Token {
+    if (index >= token_count(tokens)) { abort(); }
+    let i = 5 + index * 9;
+    let data = &(*tokens).table[..];
+    Token {
+        kind: decode_token_kind(data[i+8]),
+        span: Span { start: read_pos(data, i), end: read_pos(data, i+4) }
+    }
+}
+
+// The synthetic entry calls these functions. Completion is committed only
+// after the interpreter and all ordinary cleanup finish successfully.
+export fn input() -> Fragment {
+    let cmd: [u8; 2] = [0, 1]; // Input service and /meta protocol version.
+    let data = __meta_exchange(&cmd[..]);
+    let origin = Origin { start: 0, end: len(&data[..]), input_offset: 0 };
+    Fragment { data: move data, origins: [origin] }
+}
+
+fn write_fragment(out: &mut Array<u8>, f: &Fragment) -> void {
+    write_pos(out, len(bytes(f)));
+    extend(out, bytes(f));
+    let source = &(*f).origins[..];
+    write_pos(out, len(source));
+    for (i in 0..len(source)) {
+        let o = source[i];
+        write_pos(out, o.start);
+        write_pos(out, o.end);
+        write_pos(out, o.input_offset);
+    }
+}
+
+export fn finish(result: Result<Expansion, Error>) -> void {
+    match (move result) {
+        Result::Err(err) => send_error(7, move err),
+        Result::Ok(e) => {
+            let @out: Array<u8> = [8];
+            match (&e.primary) {
+                Option::None => push(&mut out, 0),
+                Option::Some(f) => {
+                    push(&mut out, 1);
+                    write_fragment(&mut out, f);
+                },
+            }
+            for (i in 0..len(&e.items[..])) { write_fragment(&mut out, &e.items[i]); }
+            let _ = __meta_exchange(&out[..]);
+        },
+    }
+}

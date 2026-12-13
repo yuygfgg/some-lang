@@ -1,0 +1,111 @@
+import ./syntax;
+
+fn binding_name(t: Token, data: &[u8]) -> bool {
+    match (t.kind) {
+        TokenKind::Ident => t.span.end - t.span.start != 1 || data[t.span.start] != 95,
+        _ => false,
+    }
+}
+
+export fn is_identifier(data: &[u8]) -> bool {
+    for (b in data) {
+        if (*b >= 128) { return false; }
+    }
+    let f = text(data);
+    match (lex(&f)) {
+        Result::Err(_) => false,
+        Result::Ok(tokens) => {
+            if (token_count(&tokens) != 1) { return false; }
+            let t = token(&tokens, 0);
+            t.span.start == 0 && t.span.end == len(data) && binding_name(t, data)
+        },
+    }
+}
+
+// Quote borrows each interpolated variable, including borrowed fragments.
+impl emit(out: &mut Fragment, part: &&Fragment) { emit(out, *part); }
+
+fn emit_call(code: &mut Fragment, ns: &Fragment, dst: &Fragment) -> void {
+    emit(code, ns);
+    emit(code, "::emit(&mut ");
+    emit(code, dst);
+    emit(code, ", ");
+}
+
+fn missing_argument(f: &Fragment, marker: Token) -> Error {
+    let site = span_source(f, marker.span);
+    error_at(&site, "expected an identifier after $")
+}
+
+// Expand a template into ordinary library calls in the enclosing generator.
+// Only standalone '$' punctuation followed immediately by a name is special.
+export fn quote(f: &Fragment) -> Result<Expansion, Error> {
+    let tokens = lex(f)?;
+    let data = bytes(f);
+    let ns = fresh("meta");
+    let dst = fresh("quoted");
+    let @import_meta = text("import /meta as ");
+    emit(&mut import_meta, &ns);
+    emit(&mut import_meta, ";");
+    let @code = text("{ let @");
+    emit(&mut code, &dst);
+    emit(&mut code, " = ");
+    emit(&mut code, &ns);
+    emit(&mut code, "::text(");
+
+    let @start: usize = 0;
+    for (i in 0..token_count(&tokens)) {
+        let t = token(&tokens, i);
+        match (t.kind) {
+            TokenKind::Punct => {},
+            _ => { continue; },
+        }
+        if (data[t.span.start] != 36) { continue; }
+        if (i + 1 == token_count(&tokens)) { return Result::Err(missing_argument(f, t)); }
+        let arg = token(&tokens, i + 1);
+        if (arg.span.start != t.span.end || !binding_name(arg, data)) {
+            return Result::Err(missing_argument(f, t));
+        }
+        emit_string(&mut code, &data[start..t.span.start]);
+        emit(&mut code, "); ");
+        emit_call(&mut code, &ns, &dst);
+        emit(&mut code, "&");
+        let name = span_source(f, arg.span);
+        emit(&mut code, &name);
+        emit(&mut code, "); ");
+        emit_call(&mut code, &ns, &dst);
+        start = arg.span.end;
+    }
+    emit_string(&mut code, &data[start..]);
+    emit(&mut code, "); move ");
+    emit(&mut code, &dst);
+    emit(&mut code, " }");
+    Result::Ok(Expansion { primary: Option::Some(move code), items: [move import_meta] })
+}
+
+// Wrappers distinguish checked identifiers, quoted data and expressions
+// from verbatim source in the same template.
+export struct Ident { private data: &[u8]; }
+export struct StringLiteral { private data: &[u8]; }
+export struct Expr { private code: Fragment; }
+
+export fn ident(data: &[u8]) -> Result<Ident, Error> {
+    if (!is_identifier(data)) { return Result::Err(error("expected a single identifier")); }
+    Result::Ok(Ident { data: data })
+}
+
+export fn string_literal(data: &[u8]) -> StringLiteral { StringLiteral { data: data } }
+
+// Keep an interpolated expression grouped even inside a larger operand.
+export fn expression(f: &Fragment) -> Result<Expr, Error> {
+    let tree = parse_expr(f)?;
+    Result::Ok(Expr { code: source(f, root(&tree)) })
+}
+
+impl emit(out: &mut Fragment, part: &Ident) { emit(out, (*part).data); }
+impl emit(out: &mut Fragment, part: &StringLiteral) { emit_string(out, (*part).data); }
+impl emit(out: &mut Fragment, part: &Expr) {
+    emit(out, "(");
+    emit(out, &(*part).code);
+    emit(out, ")");
+}

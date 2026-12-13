@@ -29,7 +29,7 @@ fn syntax_snapshot_budget_exhaustion_is_an_execution_limit() {
     // contributes several nodes. Send a request literal to isolate that limit.
     let src = format!(
         "import /meta as m; @(|f| {{ let _ = __meta_exchange(\"\x01struct A{{{}}}\"); m::keep() }}) fn main() -> void {{}}",
-        "x:i64;".repeat(12_000)
+        "x:i64;".repeat(20_000)
     );
     let errors = rejected(&src);
     assert!(
@@ -53,10 +53,17 @@ fn syntax_views_are_explicit_and_leave_nested_sites_inert() {
             let ty = m::parse_type(&a)?;
             let b = m::text("Option::Some(@x)");
             let pat = m::parse_pattern(&b)?;
-            if (!m::is_kind(m::node(&ty, 0), "MutRef") ||
-                !m::is_kind(m::node(&pat, 0), "VariantPattern") ||
-                !m::is_kind(m::node(&expr, 0), "Binary") ||
-                !m::is_kind(m::node(&expr, 3), "Expansion")) { abort(); }
+            match (m::node(&ty, 0).kind) { m::Kind::MutRef => {}, _ => abort(), }
+            match (m::node(&pat, 0).kind) { m::Kind::VariantPattern => {}, _ => abort(), }
+            let root = m::node(&expr, 0);
+            match (root.kind) { m::Kind::Binary => {}, _ => abort(), }
+            match (root.role) { m::Role::Root => {}, _ => abort(), }
+            match (m::child(&expr, root, m::Role::Right)) {
+                Option::Some(rhs) => {
+                    match (rhs.kind) { m::Kind::Expansion => {}, _ => abort(), }
+                },
+                Option::None => abort(),
+            }
             match (m::parse_type(f)) {
                 Result::Ok(_) => abort(),
                 Result::Err(_) => {},
@@ -82,17 +89,75 @@ fn item_nodes_retain_generic_bounds_and_ordered_enum_payload_types() {
             let first = m::node(&tree, param.next);
             let second = m::node(&tree, first.next);
             let payload = m::node(&tree, second.index + 2);
-            if (!m::is_kind(root, "Enum") || root.next != m::count(&tree) ||
-                !m::is_kind(param, "Generic") || !m::is_kind(m::node(&tree, 4), "Bound") ||
-                !m::is_kind(first, "Variant") || !m::is_kind(second, "Variant") ||
-                payload.parent != second.index || !m::is_kind(payload, "TypePath") ||
-                !m::is_kind(m::node(&tree, payload.next), "Primitive")) { abort(); }
+            if (root.next != m::count(&tree) || payload.parent != second.index) { abort(); }
+            match (root.kind) { m::Kind::Enum => {}, _ => abort(), }
+            match (param.kind) { m::Kind::Generic => {}, _ => abort(), }
+            match (param.role) { m::Role::GenericParam => {}, _ => abort(), }
+            match (m::node(&tree, 4).kind) { m::Kind::Bound => {}, _ => abort(), }
+            match (first.kind) { m::Kind::Variant => {}, _ => abort(), }
+            match (second.kind) { m::Kind::Variant => {}, _ => abort(), }
+            match (payload.kind) { m::Kind::TypePath => {}, _ => abort(), }
+            match (payload.role) { m::Role::Payload => {}, _ => abort(), }
+            match (m::node(&tree, payload.next).kind) { m::Kind::Primitive => {}, _ => abort(), }
             m::keep()
         }) export enum Things<T: Copy> { A, B(Box<T>, bool) }
         fn main() -> void {}
     "#,
     )
     .unwrap();
+}
+
+#[test]
+fn identifiers_must_be_single_non_reserved_names() {
+    compile_source(
+        "meta.lang",
+        r#"
+        import /meta as m;
+        @(|f| {
+            if (!m::is_identifier("_Column2") || !m::is_identifier("private")) { abort(); }
+            let invalid = ["", "_", "0a", "fn", "i64", "@x", "x ", "x::y", "x/*c*/", "π"];
+            for (candidate in &invalid[..]) {
+                if (m::is_identifier(*candidate)) { abort(); }
+            }
+            m::keep()
+        }) fn main() -> void {}
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn emitted_enum_payloads_keep_their_locations_across_expansions() {
+    let src = r#"
+        import /meta as m;
+        @(|f| {
+            let d = m::parse_type_decl(f)?;
+            if (!d.is_enum || len(&d.variants[..]) != 2 ||
+                len(&d.variants[0].payload[..]) != 0 || len(&d.variants[1].payload[..]) != 2) {
+                abort();
+            }
+            let @out = m::text("struct Generated { first: ");
+            m::emit(&mut out, &d.variants[1].payload[0]);
+            m::emit(&mut out, "; second: ");
+            m::emit(&mut out, &d.variants[1].payload[1]);
+            m::emit(&mut out, "; }");
+            m::replace(move out)
+        })
+        @(|f| {
+            let d = m::parse_type_decl(f)?;
+            m::report(&d.fields[0].ty, "first");
+            Result::Err(m::error_at(&d.fields[1].ty, "second"))
+        })
+        enum Item<T> { Empty, Pair(Array<Box<T>>, bool) }
+    "#;
+    let errors = rejected(src);
+    for (message, ty) in [("first", "Array<Box<T>>"), ("second", "bool")] {
+        let e = errors
+            .iter()
+            .find(|e| e.message == message)
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        assert_eq!(&src[e.primary.start as usize..e.primary.end as usize], ty);
+    }
 }
 
 #[test]
@@ -108,11 +173,15 @@ fn syntax_views_skip_implicit_parts_of_signatures_and_keep_cast_sites() {
             let @i: usize = 0;
             while (i < m::count(&tree)) {
                 let n = m::node(&tree, i);
-                if (m::is_kind(n, "Expansion")) {
-                    if (!m::is_kind(m::node(&tree, n.parent), "Cast")) { abort(); }
-                    sites += 1;
+                match (n.kind) {
+                    m::Kind::Expansion => {
+                        match (n.role) { m::Role::Type => {}, _ => abort(), }
+                        match (m::node(&tree, n.parent).kind) { m::Kind::Cast => {}, _ => abort(), }
+                        sites += 1;
+                    },
+                    m::Kind::Block => { blocks += 1; },
+                    _ => {},
                 }
-                if (m::is_kind(n, "Block")) { blocks += 1; }
                 i += 1;
             }
             if (sites != 1 || blocks != 2) { abort(); }
@@ -170,6 +239,8 @@ fn syntax_errors_retain_the_invalid_token_and_utf8_boundaries_are_checked() {
         "m::slice(f, 1, 2)",
         "m::from_bytes([192, 128])",
         "m::from_bytes([237, 160, 128])",
+        r#"{ let @out = m::text(""); let bad: [u8; 1] = [194]; m::emit(&mut out, &bad[..]); move out }"#,
+        r#"{ let @out = m::text(""); m::emit_string(&mut out, &[244, 144, 128, 128]); move out }"#,
     ] {
         let src = format!("import /meta as m; @(|f| m::replace({fragment})) {{π}}");
         let errors = rejected(&src);

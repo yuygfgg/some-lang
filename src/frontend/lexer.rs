@@ -20,6 +20,16 @@ pub struct LexOutput {
 
 /// Lex `text` belonging to `file`.
 pub fn lex(file: FileId, text: &str) -> LexOutput {
+    lex_with_mode(file, text, false)
+}
+
+/// Tokenize a source fragment for a library-defined DSL. Preserve additional
+/// ASCII punctuation as tokens while keeping the language's literal rules.
+pub(crate) fn lex_fragment(file: FileId, text: &str) -> LexOutput {
+    lex_with_mode(file, text, true)
+}
+
+fn lex_with_mode(file: FileId, text: &str, extra_punctuation: bool) -> LexOutput {
     if !crate::source::source_length_fits(text.len() as u64) {
         let span = Span::empty(file, 0);
         return LexOutput {
@@ -31,7 +41,7 @@ pub fn lex(file: FileId, text: &str) -> LexOutput {
             )],
         };
     }
-    Lexer::new(file, text).run()
+    Lexer::new(file, text).run(extra_punctuation)
 }
 
 struct Lexer<'a> {
@@ -59,7 +69,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn run(mut self) -> LexOutput {
+    fn run(mut self, extra_punctuation: bool) -> LexOutput {
         // A header is ordinary code, including any nested transformation.
         // After its closing parenthesis switch modes before lexing the input.
         let mut parentheses = Vec::new();
@@ -97,7 +107,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'0'..=b'9' => self.lex_number(),
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => self.lex_ident(),
-                _ => self.lex_operator_or_unknown(),
+                _ => self.lex_operator_or_unknown(extra_punctuation),
             }
             if self.pos == start {
                 // Defensive progress: every branch above must advance.
@@ -423,7 +433,7 @@ impl<'a> Lexer<'a> {
         ));
     }
 
-    fn lex_operator_or_unknown(&mut self) {
+    fn lex_operator_or_unknown(&mut self, extra_punctuation: bool) {
         let start = self.pos;
         let bytes = self.bytes;
         let len = bytes.len();
@@ -533,6 +543,7 @@ impl<'a> Lexer<'a> {
                 b'~' => Some(TokenKind::Tilde),
                 b'?' => Some(TokenKind::Question),
                 b'@' => Some(TokenKind::At),
+                b if extra_punctuation && b.is_ascii_punctuation() => Some(TokenKind::Punct(b)),
                 _ => None,
             }
         };

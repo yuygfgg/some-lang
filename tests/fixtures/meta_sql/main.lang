@@ -6,9 +6,10 @@ fn read(wanted: i64) -> Result<i64, db::SqliteError> {
     sql::schema(&conn)?;
     db::exec(&conn, "INSERT INTO users VALUES (1, 5), (2, 40)")?;
     let row = @(sql::query) {
-        SELECT id AS member, score AS points FROM users WHERE id = ?
+        SELECT id AS "member_id", score AS points FROM users WHERE id = ?
+        /* The sequence "# must survive as SQL text. */
     };
-    Result::Ok(row.member + row.points)
+    Result::Ok(row.member_id + row.points)
 }
 
 fn main() -> void {

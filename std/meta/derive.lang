@@ -1,0 +1,111 @@
+import ./syntax;
+
+// A derive needs the original spelling (including bounds) for an impl and
+// just the parameter names when referring to the instantiated type.
+export struct TypeParam { name: Fragment; declaration: Fragment; has_bounds: bool; }
+export struct Field { name: Fragment; ty: Fragment; is_private: bool; }
+export struct Variant { name: Fragment; payload: Array<Fragment>; }
+export struct TypeDecl {
+    name: Fragment;
+    params: Array<TypeParam>;
+    is_enum: bool;
+    fields: Array<Field>;
+    variants: Array<Variant>;
+}
+
+export enum Members { Struct(&[Field]), Enum(&[Variant]) }
+
+export fn members(decl: &TypeDecl) -> Members {
+    if ((*decl).is_enum) { Members::Enum(&(*decl).variants[..]) }
+    else { Members::Struct(&(*decl).fields[..]) }
+}
+
+// Required roles are guaranteed by the parsed kind. Optional children are
+// exposed as Option<Node> through child().
+fn required(s: &Syntax, parent: Node, role: Role) -> Node {
+    match (child(s, parent, role)) {
+        Option::Some(n) => n,
+        Option::None => abort(),
+    }
+}
+
+fn variant_payload(f: &Fragment, s: &Syntax, member: Node) -> Array<Fragment> {
+    let @payload = array::<Fragment>();
+    let @parts = children(s, member);
+    for (part in &mut parts) {
+        match (part.role) {
+            Role::Payload => push(&mut payload, source(f, part)),
+            _ => {},
+        }
+    }
+    move payload
+}
+
+export fn parse_type_decl(f: &Fragment) -> Result<TypeDecl, Error> {
+    let tree = parse_item(f)?;
+    let root = node(&tree, 0);
+    let is_enum = match (root.kind) {
+        Kind::Struct => false,
+        Kind::Enum => true,
+        _ => { return Result::Err(error_at(f, "expected a struct or enum")); },
+    };
+    let @params = array::<TypeParam>();
+    let @fields = array::<Field>();
+    let @variants = array::<Variant>();
+    let @members = children(&tree, root);
+    for (member in &mut members) {
+        match (member.role) {
+            Role::GenericParam => {
+                let has_bounds = match (child(&tree, member, Role::Bound)) {
+                    Option::Some(_) => true, Option::None => false,
+                };
+                push(&mut params, TypeParam {
+                    name: source(f, required(&tree, member, Role::Name)),
+                    declaration: source(f, member), has_bounds: has_bounds
+                });
+            },
+            Role::Variant => push(&mut variants, Variant {
+                name: source(f, required(&tree, member, Role::Name)),
+                payload: variant_payload(f, &tree, member)
+            }),
+            Role::Field => push(&mut fields, Field {
+                name: source(f, required(&tree, member, Role::Name)),
+                ty: source(f, required(&tree, member, Role::Type)),
+                is_private: match (member.kind) { Kind::PrivateField => true, _ => false, }
+            }),
+            _ => {},
+        }
+    }
+    Result::Ok(TypeDecl {
+        name: source(f, required(&tree, root, Role::Name)), params: move params, is_enum: is_enum,
+        fields: move fields, variants: move variants
+    })
+}
+
+// An empty extra bound keeps each parameter exactly as declared.
+export fn emit_generics(out: &mut Fragment, decl: &TypeDecl, bound: &[u8]) -> void {
+    let params = &(*decl).params[..];
+    if (len(params) == 0) { return; }
+    emit(out, "<");
+    for (i in 0..len(params)) {
+        if (i != 0) { emit(out, ", "); }
+        emit(out, &params[i].declaration);
+        if (len(bound) != 0) {
+            emit(out, if (params[i].has_bounds) { " + " } else { ": " });
+            emit(out, bound);
+        }
+    }
+    emit(out, ">");
+}
+
+export fn emit_type_path(out: &mut Fragment, decl: &TypeDecl) -> void {
+    emit(out, &(*decl).name);
+    let params = &(*decl).params[..];
+    if (len(params) == 0) { return; }
+    emit(out, "<");
+    for (i in 0..len(params)) {
+        if (i != 0) { emit(out, ", "); }
+        emit(out, &params[i].name);
+    }
+    emit(out, ">");
+}

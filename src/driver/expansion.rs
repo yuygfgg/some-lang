@@ -24,7 +24,7 @@ use crate::{
     ids::{FileId, Span},
     native::LinkInputs,
     runtime::{ExecutionLimits, ExecutionOutcome, RuntimeErrorKind},
-    source::{Origin, SourceMap},
+    source::{Origin, OriginKind, SourceMap},
 };
 
 const MAX_DEPTH: usize = 12;
@@ -128,16 +128,19 @@ impl<'a> Session<'a> {
         let template = container.is_some().then_some(file);
         for round in 0..=MAX_ROUNDS {
             let mut lexed = lex(file, sources.text(file).expect("loaded source"));
-            if let Some(original) = template {
-                // Only identifiers written by the wrapper itself receive
-                // unspellable names. User imports and all generated source
-                // retain ordinary lexical lookup, even across nested rounds.
-                for token in &mut lexed.tokens {
-                    if let TokenKind::Ident(name) = &mut token.kind {
-                        if name.starts_with("__") && template_token(sources, token.span, original) {
-                            *name = format!("<{name}>");
-                        }
-                    }
+            // The parser uses unspellable names for compiler-owned bindings.
+            // Expanded source retains the human-readable spelling.
+            for token in &mut lexed.tokens {
+                let TokenKind::Ident(name) = &mut token.kind else {
+                    continue;
+                };
+                if !name.starts_with("__") {
+                    continue;
+                }
+                if sources.is_fresh(token.span) {
+                    *name = format!("<fresh:{name}>");
+                } else if template.is_some_and(|id| template_token(sources, token.span, id)) {
+                    *name = format!("<{name}>");
                 }
             }
             let (mut module, sites) = parse_skeleton_tokens(file, lexed)
@@ -200,7 +203,7 @@ impl<'a> Session<'a> {
             }
             let mut primary = Fragment {
                 text: sources.span_text(input).unwrap().to_owned(),
-                origins: vec![(0..input.len() as usize, input)],
+                origins: vec![(0..input.len() as usize, Some(input))],
             };
             let mut responsible = site.headers[0];
             let mut headers = site.headers.into_iter().peekable();
@@ -299,8 +302,8 @@ impl<'a> Session<'a> {
     move __f
 }
 fn __invoke() -> void {
-    let @__transform = __make();
     let __input = __meta::input();
+    let @__transform = __make();
     __meta::finish(__transform(&__input));
 }
 ",
@@ -390,8 +393,7 @@ impl Snapshot {
             .push_str(sources.span_text(span).expect("source span"));
         self.origins.push(Origin {
             range: start..self.text.len(),
-            source: Some(span),
-            header: None,
+            kind: OriginKind::Copied(span),
         });
     }
 
@@ -400,8 +402,7 @@ impl Snapshot {
         self.text.push_str(text);
         self.origins.push(Origin {
             range: start..self.text.len(),
-            source: None,
-            header: Some(header),
+            kind: OriginKind::Generated(header),
         });
     }
 
@@ -448,22 +449,19 @@ impl Fragment {
             if prev < range.start {
                 parts.push(Origin {
                     range: prev..range.start,
-                    source: None,
-                    header: Some(header),
+                    kind: OriginKind::Generated(header),
                 });
             }
             prev = range.end;
             parts.push(Origin {
                 range,
-                source: Some(*span),
-                header: None,
+                kind: span.map_or(OriginKind::Fresh(header), OriginKind::Copied),
             });
         }
         if prev < start + self.text.len() || parts.is_empty() {
             parts.push(Origin {
                 range: prev..start + self.text.len(),
-                source: None,
-                header: Some(header),
+                kind: OriginKind::Generated(header),
             });
         }
         parts
@@ -475,7 +473,10 @@ impl Fragment {
         header: Span,
     ) -> Result<(), CompileFailure> {
         let parts = self.segments(0, header);
-        if parts.iter().any(|part| part.source.is_none()) {
+        if parts
+            .iter()
+            .any(|part| !matches!(part.kind, OriginKind::Copied(_)))
+        {
             let id = sources
                 .add_expanded_file(
                     "<intermediate expansion>".into(),
@@ -486,10 +487,11 @@ impl Fragment {
             self.origins = parts
                 .into_iter()
                 .map(|o| {
-                    let source = o
-                        .source
-                        .unwrap_or_else(|| Span::new(id, o.range.start as u32, o.range.end as u32));
-                    (o.range, source)
+                    let source = match o.kind {
+                        OriginKind::Copied(source) => source,
+                        _ => Span::new(id, o.range.start as u32, o.range.end as u32),
+                    };
+                    (o.range, Some(source))
                 })
                 .collect();
         }

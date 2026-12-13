@@ -85,8 +85,14 @@ pub struct SourceFile {
 #[derive(Debug, Clone)]
 pub(crate) struct Origin {
     pub range: std::ops::Range<usize>,
-    pub source: Option<Span>,
-    pub header: Option<Span>,
+    pub kind: OriginKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OriginKind {
+    Copied(Span),
+    Generated(Span),
+    Fresh(Span),
 }
 
 impl SourceFile {
@@ -248,9 +254,7 @@ impl SourceMap {
         Ok(file)
     }
 
-    /// Follow only older snapshots. The parser and visibility checks always
-    /// see the final module's FileId, independently of diagnostic locations.
-    pub(crate) fn origin(&self, span: Span) -> Option<(Span, Option<Span>)> {
+    fn origin_part(&self, span: Span) -> Option<&Origin> {
         let origins = &self.file(span.file)?.origins;
         let start = span.start as usize;
         // A missing token at EOF points just past the last byte. For an
@@ -258,20 +262,45 @@ impl SourceMap {
         let part = origins.get(origins.partition_point(|o| {
             o.range.end < start || (o.range.end == start && !span.is_empty())
         }))?;
-        if start < part.range.start {
-            return None;
-        }
-        let source = if let Some(original) = part.source {
-            let offset = span.start - part.range.start as u32;
-            let lo = original.start.checked_add(offset)?;
-            let hi = lo.saturating_add(span.len()).min(original.end);
-            let origin = Span::new(original.file, lo, hi);
-            self.span_text(origin)?;
-            origin
-        } else {
-            part.header?
+        (start >= part.range.start).then_some(part)
+    }
+
+    /// Follow only older snapshots. The parser and visibility checks always
+    /// see the final module's FileId, independently of diagnostic locations.
+    pub(crate) fn origin(&self, span: Span) -> Option<(Span, Option<Span>)> {
+        let part = self.origin_part(span)?;
+        let (source, header) = match part.kind {
+            OriginKind::Copied(original) => {
+                let offset = span.start - part.range.start as u32;
+                let lo = original.start.checked_add(offset)?;
+                let hi = lo.saturating_add(span.len()).min(original.end);
+                let origin = Span::new(original.file, lo, hi);
+                self.span_text(origin)?;
+                (origin, None)
+            }
+            OriginKind::Generated(header) | OriginKind::Fresh(header) => (header, Some(header)),
         };
-        (source.file < span.file).then_some((source, part.header))
+        (source.file < span.file).then_some((source, header))
+    }
+
+    /// A mark belongs to an entire identifier. It survives byte-for-byte
+    /// copies through later expansion rounds, never a prefix or suffix.
+    pub(crate) fn is_fresh(&self, mut span: Span) -> bool {
+        while let Some(part) = self.origin_part(span) {
+            if span.end as usize > part.range.end {
+                return false;
+            }
+            match part.kind {
+                OriginKind::Fresh(_) => return part.range.len() == span.len() as usize,
+                OriginKind::Generated(_) => return false,
+                OriginKind::Copied(source) => {
+                    let offset = span.start - part.range.start as u32;
+                    let start = source.start + offset;
+                    span = Span::new(source.file, start, start + span.len());
+                }
+            }
+        }
+        false
     }
 
     /// Resolve copied text and generated headers through every expansion round.

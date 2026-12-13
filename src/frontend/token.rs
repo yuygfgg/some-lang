@@ -205,6 +205,8 @@ pub enum TokenKind {
     Str(StringLiteral),
     /// Opaque transformation input. The inner span excludes its delimiters.
     Fragment(Span),
+    /// Extra ASCII punctuation permitted only by the fragment lexer.
+    Punct(u8),
     Keyword(Keyword),
     Primitive(PrimitiveType),
 
@@ -268,6 +270,7 @@ impl TokenKind {
             TokenKind::Float(literal) => format!("float literal `{}`", literal.spelling),
             TokenKind::Str(_) => "string literal".to_owned(),
             TokenKind::Fragment(_) => "transformation input".to_owned(),
+            TokenKind::Punct(byte) => format!("`{}`", char::from(*byte)),
             TokenKind::Keyword(keyword) => format!("keyword `{}`", keyword.as_str()),
             TokenKind::Primitive(primitive) => format!("type name `{}`", primitive.as_str()),
             TokenKind::LParen => "`(`".to_owned(),

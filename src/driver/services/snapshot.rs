@@ -1,5 +1,6 @@
 //! A syntax-only view of a fragment. Keep the public labels independent of the
 //! compiler's AST layout. No name resolution or recursive expansion runs here.
+use super::schema::{Kind, Role};
 use super::MAX_PACKET;
 use crate::diagnostic::DiagnosticCode;
 use crate::frontend::{
@@ -31,17 +32,22 @@ pub(super) fn parse(text: &str, category: Category) -> Result<Vec<u8>, String> {
     };
     let mut tree = Tree::default();
     match syntax {
-        FragmentSyntax::Item(f) if f.items.len() + f.imports.len() == 1 => tree.file(&f),
-        FragmentSyntax::Item(f) => tree.branch("File", f.span, |t| t.file(&f)),
-        FragmentSyntax::Expr(e) => tree.expr(&e),
-        FragmentSyntax::Type(ty) => tree.ty(&ty),
-        FragmentSyntax::Pattern(p) => tree.pattern(&p),
+        FragmentSyntax::Item(f) if f.items.len() + f.imports.len() == 1 => {
+            tree.file(Role::Root, &f)
+        }
+        FragmentSyntax::Item(f) => {
+            tree.branch(Role::Root, Kind::File, f.span, |t| t.file(Role::Item, &f))
+        }
+        FragmentSyntax::Expr(e) => tree.expr(Role::Root, &e),
+        FragmentSyntax::Type(ty) => tree.ty(Role::Root, &ty),
+        FragmentSyntax::Pattern(p) => tree.pattern(Role::Root, &p),
     }
     tree.encode()
 }
 
 struct Node {
-    kind: &'static str,
+    role: Role,
+    kind: Kind,
     parent: usize,
     next: usize,
     span: Span,
@@ -54,40 +60,32 @@ struct Tree {
 }
 
 impl Tree {
-    /// Preorder layout permits a single pass or constant-time subtree skips.
-    /// Each six-word record references a name in the trailing string table.
+    /// A fixed-width record contains four little-endian u32 values and two
+    /// one-byte tags. The preorder position implicitly gives the node index.
     fn encode(self) -> Result<Vec<u8>, String> {
-        let size =
-            5 + self.nodes.len() * 24 + self.nodes.iter().map(|n| n.kind.len()).sum::<usize>();
+        const RECORD_BYTES: usize = 18;
+        let size = 5 + self.nodes.len() * RECORD_BYTES;
         if size > MAX_PACKET {
             return Err("syntax snapshot exceeds compiler service byte limit".into());
         }
         let mut bytes = Vec::with_capacity(size);
         bytes.push(0);
         bytes.extend((self.nodes.len() as u32).to_le_bytes());
-        let mut name = 5 + self.nodes.len() * 24;
-        for n in &self.nodes {
-            for field in [
-                n.parent,
-                n.next,
-                n.span.start as usize,
-                n.span.end as usize,
-                name,
-                name + n.kind.len(),
-            ] {
-                bytes.extend((field as u32).to_le_bytes());
-            }
-            name += n.kind.len();
-        }
-        for n in &self.nodes {
-            bytes.extend(n.kind.as_bytes());
+        for n in self.nodes {
+            bytes.extend((n.parent as u32).to_le_bytes());
+            bytes.extend((n.next as u32).to_le_bytes());
+            bytes.extend(n.span.start.to_le_bytes());
+            bytes.extend(n.span.end.to_le_bytes());
+            bytes.push(n.kind as u8);
+            bytes.push(n.role as u8);
         }
         Ok(bytes)
     }
 
-    fn branch(&mut self, kind: &'static str, span: Span, body: impl FnOnce(&mut Self)) {
+    fn branch(&mut self, role: Role, kind: Kind, span: Span, body: impl FnOnce(&mut Self)) {
         let index = self.nodes.len();
         self.nodes.push(Node {
+            role,
             kind,
             span,
             parent: self.parent,
@@ -99,94 +97,98 @@ impl Tree {
         self.nodes[index].next = self.nodes.len();
     }
 
-    fn leaf(&mut self, kind: &'static str, span: Span) {
-        self.branch(kind, span, |_| {});
+    fn leaf(&mut self, role: Role, kind: Kind, span: Span) {
+        self.branch(role, kind, span, |_| {});
     }
 
     fn name(&mut self, span: Span) {
-        self.leaf("Name", span);
+        self.leaf(Role::Name, Kind::Name, span);
     }
 
-    fn file(&mut self, f: &File) {
+    fn file(&mut self, role: Role, f: &File) {
         let mut imports = f.imports.iter().peekable();
         for item in &f.items {
             while let Some(i) = imports.next_if(|i| i.span.start < item.span.start) {
-                self.leaf("Import", i.span);
+                self.leaf(role, Kind::Import, i.span);
             }
-            self.item(item);
+            self.item(role, item);
         }
         for i in imports {
-            self.leaf("Import", i.span);
+            self.leaf(role, Kind::Import, i.span);
         }
     }
 
-    fn item(&mut self, item: &Item) {
+    fn item(&mut self, role: Role, item: &Item) {
         use ItemKind::*;
         let span = item.span;
         match &item.kind {
-            Struct(d) => self.branch("Struct", span, |t| {
+            Struct(d) => self.branch(role, Kind::Struct, span, |t| {
                 t.name(d.name_span);
                 t.generics(&d.generics);
                 for f in &d.fields {
-                    let kind = if f.private { "PrivateField" } else { "Field" };
-                    t.branch(kind, f.span, |t| {
+                    let kind = if f.private {
+                        Kind::PrivateField
+                    } else {
+                        Kind::Field
+                    };
+                    t.branch(Role::Field, kind, f.span, |t| {
                         t.name(f.name_span);
-                        t.ty(&f.ty);
+                        t.ty(Role::Type, &f.ty);
                     });
                 }
             }),
-            Enum(d) => self.branch("Enum", span, |t| {
+            Enum(d) => self.branch(role, Kind::Enum, span, |t| {
                 t.name(d.name_span);
                 t.generics(&d.generics);
                 for v in &d.variants {
-                    t.branch("Variant", v.span, |t| {
+                    t.branch(Role::Variant, Kind::Variant, v.span, |t| {
                         t.name(v.name_span);
                         if let VariantPayload::Tuple(payload) = &v.payload {
-                            t.types(payload);
+                            t.types(Role::Payload, payload);
                         }
                     });
                 }
             }),
-            Fn(f) => self.branch("Fn", span, |t| {
+            Fn(f) => self.branch(role, Kind::Fn, span, |t| {
                 t.signature(f);
-                t.block(&f.body);
+                t.block(Role::Body, &f.body);
             }),
-            Destructor(f) => self.branch("Destructor", span, |t| {
+            Destructor(f) => self.branch(role, Kind::Destructor, span, |t| {
                 t.generics(&f.generics);
                 t.params(&f.params);
-                t.block(&f.body);
+                t.block(Role::Body, &f.body);
             }),
-            Gen(g) => self.branch("Gen", span, |t| {
+            Gen(g) => self.branch(role, Kind::Gen, span, |t| {
                 t.name(g.name_span);
                 t.generics(&g.generics);
                 t.params(&g.params);
-                t.ty(&g.yielded);
-                t.block(&g.body);
+                t.ty(Role::YieldType, &g.yielded);
+                t.block(Role::Body, &g.body);
             }),
-            Interface(i) => self.branch("Interface", span, |t| t.signature(&i.function)),
-            InterfaceAlias(a) => self.branch("InterfaceAlias", span, |t| {
+            Interface(i) => self.branch(role, Kind::Interface, span, |t| t.signature(&i.function)),
+            InterfaceAlias(a) => self.branch(role, Kind::InterfaceAlias, span, |t| {
                 t.name(a.name_span);
                 t.generics(&a.generics);
                 t.bounds(&a.terms);
             }),
-            Impl(i) => self.branch("Impl", span, |t| {
+            Impl(i) => self.branch(role, Kind::Impl, span, |t| {
                 t.generics(&i.function.generics);
-                t.path(&i.interface);
-                t.types(&i.arguments);
+                t.path(Role::Interface, &i.interface);
+                t.types(Role::TypeArgument, &i.arguments);
                 t.params(&i.function.params);
                 // Omitted result types use a placeholder on the opening brace.
                 if i.function.result.span.start < i.function.body.span.start {
-                    t.ty(&i.function.result);
+                    t.ty(Role::ReturnType, &i.function.result);
                 }
-                t.block(&i.function.body);
+                t.block(Role::Body, &i.function.body);
             }),
-            Marker(m) => self.branch("Marker", span, |t| t.name(m.name_span)),
-            MarkerImpl(m) => self.branch("MarkerImpl", span, |t| {
+            Marker(m) => self.branch(role, Kind::Marker, span, |t| t.name(m.name_span)),
+            MarkerImpl(m) => self.branch(role, Kind::MarkerImpl, span, |t| {
                 t.generics(&m.generics);
-                t.path(&m.interface);
-                t.ty(&m.receiver);
+                t.path(Role::Interface, &m.interface);
+                t.ty(Role::Receiver, &m.receiver);
             }),
-            Invalid => self.leaf("Expansion", span),
+            Invalid => self.leaf(role, Kind::Expansion, span),
         }
     }
 
@@ -194,14 +196,14 @@ impl Tree {
         self.name(f.name_span);
         self.generics(&f.generics);
         self.params(&f.params);
-        self.ty(&f.result);
+        self.ty(Role::ReturnType, &f.result);
     }
 
     fn params(&mut self, list: &[Parameter]) {
         for p in list {
-            self.branch("Parameter", p.span, |t| {
+            self.branch(Role::Parameter, Kind::Parameter, p.span, |t| {
                 t.name(p.name_span);
-                t.ty(&p.ty);
+                t.ty(Role::Type, &p.ty);
             });
         }
     }
@@ -209,20 +211,25 @@ impl Tree {
     fn generics(&mut self, params: &[GenericParam]) {
         for p in params {
             let end = p.bounds.last().map_or(p.span.end, |b| b.span.end);
-            self.branch("Generic", Span { end, ..p.span }, |t| {
-                t.name(p.span);
-                t.bounds(&p.bounds);
-            });
+            self.branch(
+                Role::GenericParam,
+                Kind::Generic,
+                Span { end, ..p.span },
+                |t| {
+                    t.name(p.span);
+                    t.bounds(&p.bounds);
+                },
+            );
         }
     }
 
     fn bounds(&mut self, terms: &[ConstraintTerm]) {
         for term in terms {
-            self.branch("Bound", term.span, |t| {
-                t.path(&term.path);
+            self.branch(Role::Bound, Kind::Bound, term.span, |t| {
+                t.path(Role::Path, &term.path);
                 for arg in &term.args {
                     match arg {
-                        ConstraintArg::Type(ty) => t.ty(ty),
+                        ConstraintArg::Type(ty) => t.ty(Role::TypeArgument, ty),
                         ConstraintArg::Hidden(p) => t.generics(std::slice::from_ref(p)),
                     }
                 }
@@ -230,267 +237,351 @@ impl Tree {
         }
     }
 
-    fn path(&mut self, path: &PathExpr) {
-        self.branch("Path", path.span, |t| {
+    fn path(&mut self, role: Role, path: &PathExpr) {
+        self.branch(role, Kind::Path, path.span, |t| {
             for s in &path.segments {
-                t.name(s.name_span);
+                t.leaf(Role::Segment, Kind::Name, s.name_span);
             }
         });
     }
 
-    fn types(&mut self, types: &[Type]) {
+    fn types(&mut self, role: Role, types: &[Type]) {
         for ty in types {
-            self.ty(ty);
+            self.ty(role, ty);
         }
     }
 
-    fn ty(&mut self, ty: &Type) {
+    fn ty(&mut self, role: Role, ty: &Type) {
         use TypeKind::*;
         let span = ty.span;
         match &ty.kind {
-            Primitive(_) => self.leaf("Primitive", span),
+            Primitive(_) => self.leaf(role, Kind::Primitive, span),
             Dyn(p) | Path(p) => {
                 let kind = if matches!(ty.kind, Dyn(_)) {
-                    "Dyn"
+                    Kind::Dyn
                 } else {
-                    "TypePath"
+                    Kind::TypePath
                 };
-                self.branch(kind, span, |t| {
+                self.branch(role, kind, span, |t| {
                     for s in &p.segments {
-                        t.name(s.name_span);
-                        t.types(&s.args);
+                        t.leaf(Role::Segment, Kind::Name, s.name_span);
+                        t.types(Role::TypeArgument, &s.args);
                     }
                 });
             }
-            Reference { mutable, target } => {
-                self.branch(if *mutable { "MutRef" } else { "Ref" }, span, |t| {
-                    t.ty(target)
-                })
-            }
-            Tuple(args) => self.branch("TupleType", span, |t| t.types(args)),
-            Slice(ty) => self.branch("SliceType", span, |t| t.ty(ty)),
+            Reference { mutable, target } => self.branch(
+                role,
+                if *mutable { Kind::MutRef } else { Kind::Ref },
+                span,
+                |t| t.ty(Role::Type, target),
+            ),
+            Tuple(args) => self.branch(role, Kind::TupleType, span, |t| {
+                t.types(Role::Element, args)
+            }),
+            Slice(ty) => self.branch(role, Kind::SliceType, span, |t| t.ty(Role::Element, ty)),
             InlineArray {
                 element,
                 length_span,
                 ..
-            } => self.branch("ArrayType", span, |t| {
-                t.ty(element);
-                t.leaf("Length", *length_span);
+            } => self.branch(role, Kind::ArrayType, span, |t| {
+                t.ty(Role::Element, element);
+                t.leaf(Role::Length, Kind::Length, *length_span);
             }),
-            Function { params, result } => self.branch("FnType", span, |t| {
-                t.types(params);
-                t.ty(result);
+            Function { params, result } => self.branch(role, Kind::FnType, span, |t| {
+                t.types(Role::Parameter, params);
+                t.ty(Role::ReturnType, result);
             }),
-            GeneratorFrame { .. } => self.leaf("Frame", span),
-            Invalid => self.leaf("Expansion", span),
+            GeneratorFrame { .. } => self.leaf(role, Kind::Frame, span),
+            Invalid => self.leaf(role, Kind::Expansion, span),
         }
     }
 
-    fn pattern(&mut self, p: &Pattern) {
+    fn pattern(&mut self, role: Role, p: &Pattern) {
         use PatternKind::*;
         match &p.kind {
-            Wildcard => self.leaf("Wildcard", p.span),
-            Literal(_) => self.leaf("Literal", p.span),
-            Binding { name_span, .. } => self.branch("Binding", p.span, |t| t.name(*name_span)),
-            Tuple(items) => self.branch("TuplePattern", p.span, |t| {
+            Wildcard => self.leaf(role, Kind::Wildcard, p.span),
+            Literal(_) => self.leaf(role, Kind::Literal, p.span),
+            Binding { name_span, .. } => {
+                self.branch(role, Kind::Binding, p.span, |t| t.name(*name_span))
+            }
+            Tuple(items) => self.branch(role, Kind::TuplePattern, p.span, |t| {
                 for item in items {
-                    t.pattern(item);
+                    t.pattern(Role::Element, item);
                 }
             }),
-            Struct { path, fields } => self.branch("RecordPattern", p.span, |t| {
-                t.path(path);
+            Struct { path, fields } => self.branch(role, Kind::RecordPattern, p.span, |t| {
+                t.path(Role::Path, path);
                 for f in fields {
-                    t.branch("Field", f.span, |t| {
+                    t.branch(Role::Field, Kind::Field, f.span, |t| {
                         t.name(f.name_span);
-                        t.pattern(&f.pattern);
+                        t.pattern(Role::Pattern, &f.pattern);
                     });
                 }
             }),
-            Variant { path, payload } => self.branch("VariantPattern", p.span, |t| {
-                t.path(path);
+            Variant { path, payload } => self.branch(role, Kind::VariantPattern, p.span, |t| {
+                t.path(Role::Path, path);
                 for item in payload.iter().flatten() {
-                    t.pattern(item);
+                    t.pattern(Role::Payload, item);
                 }
             }),
-            Invalid => self.leaf("Expansion", p.span),
+            Invalid => self.leaf(role, Kind::Expansion, p.span),
         }
     }
 
-    fn block(&mut self, b: &Block) {
+    fn block(&mut self, role: Role, b: &Block) {
         use StmtKind::*;
-        self.branch("Block", b.span, |t| {
-            for s in &b.stmts {
+        self.branch(role, Kind::Block, b.span, |t| {
+            for (i, s) in b.stmts.iter().enumerate() {
                 match &s.kind {
-                    Let(l) => t.branch("Let", s.span, |t| {
-                        t.pattern(&l.pattern);
+                    Let(l) => t.branch(Role::Statement, Kind::Let, s.span, |t| {
+                        t.pattern(Role::Pattern, &l.pattern);
                         if let Some(ty) = &l.ty {
-                            t.ty(ty);
+                            t.ty(Role::Type, ty);
                         }
                         if let Some(e) = &l.init {
-                            t.expr(e);
+                            t.expr(Role::Initializer, e);
                         }
                     }),
-                    Assign(a) => t.branch("Assign", s.span, |t| {
-                        t.expr(&a.target);
-                        t.expr(&a.value);
+                    Assign(a) => t.branch(Role::Statement, Kind::Assign, s.span, |t| {
+                        t.expr(Role::Left, &a.target);
+                        t.expr(Role::Right, &a.value);
                     }),
-                    Drop(e) => t.branch("Drop", s.span, |t| t.expr(e)),
+                    Drop(e) => t.branch(Role::Statement, Kind::Drop, s.span, |t| {
+                        t.expr(Role::Operand, e)
+                    }),
                     Yield(e) | Return(e) => {
                         let kind = if matches!(s.kind, Yield(_)) {
-                            "Yield"
+                            Kind::Yield
                         } else {
-                            "Return"
+                            Kind::Return
                         };
-                        t.branch(kind, s.span, |t| {
+                        t.branch(Role::Statement, kind, s.span, |t| {
                             if let Some(e) = e {
-                                t.expr(e);
+                                t.expr(Role::Value, e);
                             }
                         });
                     }
-                    Break => t.leaf("Break", s.span),
-                    Continue => t.leaf("Continue", s.span),
-                    Expr { expr, .. } => t.expr(expr),
-                    Block(b) => t.block(b),
-                    Invalid => t.leaf("Expansion", s.span),
+                    Break => t.leaf(Role::Statement, Kind::Break, s.span),
+                    Continue => t.leaf(Role::Statement, Kind::Continue, s.span),
+                    Expr { expr, semicolon } => {
+                        let role = if !semicolon && i + 1 == b.stmts.len() {
+                            Role::Tail
+                        } else {
+                            Role::Statement
+                        };
+                        t.expr(role, expr);
+                    }
+                    Block(b) => t.block(Role::Statement, b),
+                    Invalid => t.leaf(Role::Statement, Kind::Expansion, s.span),
                 }
             }
         });
     }
 
-    fn condition(&mut self, c: &IfExpr) {
-        self.branch("If", c.span, |t| {
-            t.expr(&c.condition);
-            t.block(&c.then_branch);
+    fn condition(&mut self, role: Role, c: &IfExpr) {
+        self.branch(role, Kind::If, c.span, |t| {
+            t.expr(Role::Condition, &c.condition);
+            t.block(Role::Then, &c.then_branch);
             match &c.else_branch {
-                Some(ElseBranch::Block(b)) => t.block(b),
-                Some(ElseBranch::If(c)) => t.condition(c),
+                Some(ElseBranch::Block(b)) => t.block(Role::Else, b),
+                Some(ElseBranch::If(c)) => t.condition(Role::Else, c),
                 None => (),
             }
         });
     }
 
-    fn expr(&mut self, e: &Expr) {
+    fn expr(&mut self, role: Role, e: &Expr) {
         use ExprKind::*;
         let span = e.span;
         match &e.kind {
-            Int(_) => self.leaf("Int", span),
-            Float(_) => self.leaf("Float", span),
-            String(_) => self.leaf("String", span),
-            Bool(_) => self.leaf("Bool", span),
-            Path(p) => self.path(p),
+            Int(_) => self.leaf(role, Kind::Int, span),
+            Float(_) => self.leaf(role, Kind::Float, span),
+            String(_) => self.leaf(role, Kind::String, span),
+            Bool(_) => self.leaf(role, Kind::Bool, span),
+            Path(p) => self.path(role, p),
             Tuple(items) | Array(items) => {
                 let kind = if matches!(e.kind, Tuple(_)) {
-                    "Tuple"
+                    Kind::Tuple
                 } else {
-                    "Array"
+                    Kind::Array
                 };
-                self.branch(kind, span, |t| {
+                self.branch(role, kind, span, |t| {
                     for v in items {
-                        t.expr(v);
+                        t.expr(Role::Element, v);
                     }
                 });
             }
-            Record(r) => self.branch("Record", span, |t| {
-                t.expr(&r.path);
+            Record(r) => self.branch(role, Kind::Record, span, |t| {
+                t.expr(Role::Path, &r.path);
                 for field in &r.fields {
-                    t.branch("Field", field.span, |t| {
+                    t.branch(Role::Field, Kind::Field, field.span, |t| {
                         t.name(field.name_span);
-                        t.expr(&field.value);
+                        t.expr(Role::Value, &field.value);
                     });
                 }
             }),
-            Block(b) => self.block(b),
-            UnsafeBlock(b) => self.branch("Unsafe", span, |t| t.block(b)),
-            If(c) => self.condition(c),
-            Match(m) => self.branch("Match", span, |t| {
-                t.expr(&m.operand);
+            Block(b) => self.block(role, b),
+            UnsafeBlock(b) => self.branch(role, Kind::Unsafe, span, |t| t.block(Role::Body, b)),
+            If(c) => self.condition(role, c),
+            Match(m) => self.branch(role, Kind::Match, span, |t| {
+                t.expr(Role::Scrutinee, &m.operand);
                 for arm in &m.arms {
-                    t.branch("Arm", arm.span, |t| {
-                        t.pattern(&arm.pattern);
-                        t.expr(&arm.body);
+                    t.branch(Role::Arm, Kind::Arm, arm.span, |t| {
+                        t.pattern(Role::Pattern, &arm.pattern);
+                        t.expr(Role::Body, &arm.body);
                     });
                 }
             }),
-            While(w) => self.branch("While", span, |t| {
-                t.expr(&w.condition);
-                t.block(&w.body);
+            While(w) => self.branch(role, Kind::While, span, |t| {
+                t.expr(Role::Condition, &w.condition);
+                t.block(Role::Body, &w.body);
             }),
-            For(f) => self.branch("For", span, |t| {
-                t.pattern(&f.pattern);
-                t.expr(&f.iter);
-                t.block(&f.body);
+            For(f) => self.branch(role, Kind::For, span, |t| {
+                t.pattern(Role::Pattern, &f.pattern);
+                t.expr(Role::Iterable, &f.iter);
+                t.block(Role::Body, &f.body);
             }),
-            Closure(c) => self.branch("Closure", span, |t| {
+            Closure(c) => self.branch(role, Kind::Closure, span, |t| {
                 for p in &c.params {
-                    t.branch("Parameter", p.span, |t| {
+                    t.branch(Role::Parameter, Kind::Parameter, p.span, |t| {
                         t.name(p.name_span);
                         if let Some(ty) = &p.ty {
-                            t.ty(ty);
+                            t.ty(Role::Type, ty);
                         }
                     });
                 }
                 for cap in &c.captures {
-                    t.branch("Capture", cap.span, |t| {
+                    t.branch(Role::Capture, Kind::Capture, cap.span, |t| {
                         t.name(cap.name_span);
                         if let Some(ty) = &cap.ty {
-                            t.ty(ty);
+                            t.ty(Role::Type, ty);
                         }
-                        t.expr(&cap.init);
+                        t.expr(Role::Initializer, &cap.init);
                     });
                 }
-                t.expr(&c.body);
+                t.expr(Role::Body, &c.body);
             }),
-            Unary(u) => self.branch("Unary", span, |t| {
-                t.leaf("Operator", u.op_span);
-                t.expr(&u.expr);
+            Unary(u) => self.branch(role, Kind::Unary, span, |t| {
+                t.leaf(Role::Operator, Kind::Operator, u.op_span);
+                t.expr(Role::Operand, &u.expr);
             }),
-            Binary(b) => self.branch("Binary", span, |t| {
-                t.expr(&b.lhs);
-                t.leaf("Operator", b.op_span);
-                t.expr(&b.rhs);
+            Binary(b) => self.branch(role, Kind::Binary, span, |t| {
+                t.expr(Role::Left, &b.lhs);
+                t.leaf(Role::Operator, Kind::Operator, b.op_span);
+                t.expr(Role::Right, &b.rhs);
             }),
-            Call(c) => self.branch("Call", span, |t| {
-                t.expr(&c.callee);
+            Call(c) => self.branch(role, Kind::Call, span, |t| {
+                t.expr(Role::Callee, &c.callee);
                 for arg in &c.args {
-                    t.expr(&arg.expr);
+                    t.expr(Role::Argument, &arg.expr);
                 }
             }),
-            Field(f) => self.branch("Field", span, |t| {
-                t.expr(&f.base);
+            Field(f) => self.branch(role, Kind::Field, span, |t| {
+                t.expr(Role::Base, &f.base);
                 for q in &f.qualifier {
-                    t.name(q.name_span);
+                    t.leaf(Role::Qualifier, Kind::Name, q.name_span);
                 }
                 t.name(f.field.span());
             }),
-            Index(i) => self.branch("Index", span, |t| {
-                t.expr(&i.base);
-                t.expr(&i.index);
+            Index(i) => self.branch(role, Kind::Index, span, |t| {
+                t.expr(Role::Base, &i.base);
+                t.expr(Role::Index, &i.index);
             }),
-            Slice(s) => self.branch("Slice", span, |t| {
-                t.expr(&s.base);
+            Slice(s) => self.branch(role, Kind::Slice, span, |t| {
+                t.expr(Role::Base, &s.base);
                 if let Some(start) = &s.start {
-                    t.expr(start);
+                    t.expr(Role::Start, start);
                 }
                 if let Some(end) = &s.end {
-                    t.expr(end);
+                    t.expr(Role::End, end);
                 }
             }),
-            Generic(g) => self.branch("GenericExpr", span, |t| {
-                t.expr(&g.base);
-                t.types(&g.args);
+            Generic(g) => self.branch(role, Kind::GenericExpr, span, |t| {
+                t.expr(Role::Base, &g.base);
+                t.types(Role::TypeArgument, &g.args);
             }),
-            Cast(c) => self.branch("Cast", span, |t| {
-                t.expr(&c.expr);
+            Cast(c) => self.branch(role, Kind::Cast, span, |t| {
+                t.expr(Role::Operand, &c.expr);
                 let kind = if c.target.is_some() {
-                    "Primitive"
+                    Kind::Primitive
                 } else {
-                    "Expansion"
+                    Kind::Expansion
                 };
-                t.leaf(kind, c.target_span);
+                t.leaf(Role::Type, kind, c.target_span);
             }),
-            Try(v) => self.branch("Try", span, |t| t.expr(v)),
-            Paren(v) => self.branch("Paren", span, |t| t.expr(v)),
-            Invalid => self.leaf("Expansion", span),
+            Try(v) => self.branch(role, Kind::Try, span, |t| t.expr(Role::Operand, v)),
+            Paren(v) => self.branch(role, Kind::Paren, span, |t| t.expr(Role::Operand, v)),
+            Invalid => self.leaf(role, Kind::Expansion, span),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Decode the public layout independently of Tree, including its skip links.
+    fn assert_children(text: &str, category: Category, root: Kind, expected: &[(&str, Role)]) {
+        let bytes = parse(text, category).unwrap();
+        assert_eq!(bytes[0], 0, "{text}");
+        let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let count = word(1);
+        assert_eq!(bytes.len(), 5 + count * 18);
+        assert_eq!(word(5), 0);
+        assert_eq!(word(9), count);
+        assert_eq!(&bytes[21..23], &[root as u8, Role::Root as u8]);
+        let mut i = 1;
+        for &(spelling, role) in expected {
+            let pos = 5 + 18 * i;
+            assert_eq!(word(pos), 0);
+            assert_eq!(&text[word(pos + 8)..word(pos + 12)], spelling);
+            assert_eq!(bytes[pos + 17], role as u8, "{spelling}");
+            i = word(pos + 4);
+        }
+        assert_eq!(i, count);
+    }
+
+    #[test]
+    fn optional_slice_endpoints_have_distinct_roles() {
+        for (input, role) in [("f(x)[n..]", Role::Start), ("f(x)[..n]", Role::End)] {
+            assert_children(
+                input,
+                Category::Expr,
+                Kind::Slice,
+                &[("f(x)", Role::Base), ("n", role)],
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_type_and_pattern_roots_preserve_roles_and_spans() {
+        assert_children(
+            "fn take<T: Copy>(x: T) -> T { x }",
+            Category::Item,
+            Kind::Fn,
+            &[
+                ("take", Role::Name),
+                ("T: Copy", Role::GenericParam),
+                ("x: T", Role::Parameter),
+                ("T", Role::ReturnType),
+                ("{ x }", Role::Body),
+            ],
+        );
+        assert_children(
+            "fn(Array<u8>) -> bool",
+            Category::Type,
+            Kind::FnType,
+            &[("Array<u8>", Role::Parameter), ("bool", Role::ReturnType)],
+        );
+        assert_children(
+            "Choice::Pair((a,b), y)",
+            Category::Pattern,
+            Kind::VariantPattern,
+            &[
+                ("Choice::Pair", Role::Path),
+                ("(a,b)", Role::Payload),
+                ("y", Role::Payload),
+            ],
+        );
     }
 }

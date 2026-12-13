@@ -62,6 +62,57 @@ const TRANSFORMS: &str = r#"
 "#;
 
 #[test]
+fn emitted_strings_round_trip_delimiters_escapes_and_utf8() {
+    let p = Project::new(
+        r##"
+        import /meta as m;
+        fn main() -> void {
+            print(@(|f| {
+                let @out = m::text("");
+                m::emit_string(&mut out, "π水🌿\"#\\\t\r\n\0");
+                m::replace(move out)
+            }) {});
+        }
+        "##,
+    );
+    assert_eq!(
+        p.invoke(&["run"], 0).0.output,
+        "π水🌿\"#\\\t\r\n\0".as_bytes()
+    );
+}
+
+#[test]
+fn derive_helpers_separate_bounded_parameters_from_type_arguments() {
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        @(|f| {
+            let d = m::parse_type_decl(f)?;
+            if (d.is_enum || len(&d.fields[..]) != 2 || !d.fields[0].is_private ||
+                d.fields[1].is_private || len(&d.variants[..]) != 0) { abort(); }
+            let @out = m::text("fn read");
+            m::emit_generics(&mut out, &d, "Send");
+            m::emit(&mut out, "(v: &");
+            m::emit_type_path(&mut out, &d);
+            m::emit(&mut out, ") -> &");
+            m::emit(&mut out, &d.fields[0].ty);
+            m::emit(&mut out, " { &(*v).");
+            m::emit(&mut out, &d.fields[0].name);
+            m::emit(&mut out, " }");
+            m::append([move out])
+        })
+        struct Pair<T: Copy + Sync, U> { private data: Array<Box<T>>; other: U; }
+        fn main() -> void {}
+        "#,
+    );
+    let dump = p.dump();
+    assert!(
+        dump.contains("fn read<T: Copy + Sync + Send, U: Send>(v: &Pair<T, U>) -> &Array<Box<T>> { &(*v).data }"),
+        "{dump}"
+    );
+}
+
+#[test]
 fn expressions_bind_as_one_operand_and_generated_code_sees_target_locals() {
     let p = Project::new(
         r##"
