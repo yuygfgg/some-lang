@@ -19,6 +19,148 @@ fn run_without_check(name: &str, source: &str) -> ExecutionOutcome {
 }
 
 #[test]
+fn a_shared_record_cannot_delegate_exclusive_access_to_a_stored_slice() {
+    for operation in [
+        "(*s).data[0] = 123;",
+        "let r = &mut (*s).data[..]; drop r;",
+        "let value = move (*s).data[0];",
+        "drop (*s).data[0];",
+    ] {
+        let source = format!(
+            "struct S {{ data: &mut [u8]; }}
+             fn bad(s: &S) -> void {{ {operation} }}
+             fn main() -> void {{
+                 let @a: Array<u8> = [97, 98];
+                 let s = S {{ data: &mut a[..] }};
+                 bad(&s);
+             }}"
+        );
+        rejects("shared_descriptor.lang", &source);
+        assert!(
+            matches!(
+                run_without_check("shared_descriptor.lang", &source),
+                ExecutionOutcome::ResourceViolation { .. }
+            ),
+            "{operation}"
+        );
+    }
+    assert_eq!(
+        accepts_and_runs(
+            "owned_descriptor.lang",
+            r#"
+                struct S { data: &mut [u8]; }
+                fn read(s: &S) -> void { print(&(*s).data[..]); }
+                fn main() -> void {
+                    let @a: Array<u8> = [97, 98];
+                    let s = S { data: &mut a[..] };
+                    read(&s);
+                    s.data[0] = 99;
+                    drop s;
+                    print(&a[..]);
+                }
+            "#,
+        ),
+        b"abcb"
+    );
+}
+
+#[test]
+fn an_exclusive_parent_can_delegate_slices_of_different_owned_fields() {
+    let source = r#"
+        struct Record { a: Array<u8>; b: Array<u8>; n: i64; }
+        fn update(r: &mut Record) -> void {
+            let x = &(*r).a[..];
+            let y = &mut (*r).b[..];
+            let cell = &mut y[0];
+            *cell = 66;
+            drop cell;
+            print(x);
+            print(&y[..]);
+        }
+        fn main() -> void {
+            let @v = Record { a: [88], b: [65], n: 0 };
+            update(&mut v);
+        }
+    "#;
+    assert_eq!(accepts_and_runs("field_slices.lang", source), b"XB");
+    for operation in ["let z = &mut (*r).a[..];", "(*r).a[0] = 8;", "(*r).n = 8;"] {
+        let invalid = source.replace(
+            "let y = &mut (*r).b[..];",
+            &format!("{operation} let y = &mut (*r).b[..];"),
+        );
+        rejects("overlapping_slice.lang", &invalid);
+        assert!(matches!(
+            run_without_check("overlapping_slice.lang", &invalid),
+            ExecutionOutcome::ResourceViolation { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_write_to_one_array_field_cannot_repair_the_other_fields_hole() {
+    let source = r#"
+        struct Pair { a: Array<u8>; b: Array<u8>; }
+        fn update(p: &mut Pair) -> void {
+            let x = &mut (*p).a[..];
+            let y = &mut (*p).b[..];
+            drop y[0];
+            x[0] = 3;
+            let n = y[0];
+        }
+        fn main() -> void {
+            let @v = Pair { a: [1], b: [2] };
+            update(&mut v);
+        }
+    "#;
+    // The array fields have distinct member keys but both slices still pin
+    // the record. A move may conservatively fail at the pin check. A drop
+    // leaves a vacancy which only a write to the same field can repair.
+    for vacate in ["drop y[0];", "let old = move y[0];"] {
+        let invalid = source.replace("drop y[0];", vacate);
+        rejects("wrong_field_repair.lang", &invalid);
+        assert!(matches!(
+            run_without_check("wrong_field_repair.lang", &invalid),
+            ExecutionOutcome::ResourceViolation { .. }
+        ));
+        let repaired = invalid
+            .replace(vacate, &format!("drop x; {vacate}"))
+            .replace("x[0] = 3;", "y[0] = 3;");
+        accepts_and_runs("same_field_repair.lang", &repaired);
+    }
+    let same_index = source.replace("x[0] = 3;", "y[0] = 3;");
+    accepts_and_runs("repair_with_sibling.lang", &same_index);
+}
+
+#[test]
+fn a_vacancy_created_through_a_field_slice_reaches_the_caller() {
+    let source = r#"
+        struct Pair { a: Array<u8>; b: Array<u8>; }
+        fn remove_first(p: &mut Pair) -> void {
+            let view = &mut (*p).b[1..];
+            drop view[0];
+        }
+        fn main() -> void {
+            let @v = Pair { a: [1, 2], b: [3, 4] };
+            remove_first(&mut v);
+            v.a[1] = 9;
+            let n = v.b[1];
+        }
+    "#;
+    for remove in ["drop view[0];", "let old = move view[0];"] {
+        let invalid = source.replace("drop view[0];", remove);
+        rejects("missing_field_element.lang", &invalid);
+        assert!(matches!(
+            run_without_check("missing_field_element.lang", &invalid),
+            ExecutionOutcome::ResourceViolation { .. }
+        ));
+        accepts_and_runs(
+            "restore_field_element.lang",
+            &invalid.replace("v.a[1]", "v.b[1]"),
+        );
+    }
+}
+
+#[test]
 fn returned_reborrow_suspends_the_surviving_parent() {
     assert_eq!(
         accepts_and_runs(
@@ -250,4 +392,40 @@ fn main() -> void {
 }"#,
     );
     assert_eq!(output, b"1");
+}
+
+#[test]
+fn a_reborrow_can_outlive_the_descriptor_but_keeps_the_referent_alive() {
+    let program = |action: &str| {
+        format!(
+            r#"
+            struct Item {{ text: Array<u8>; }}
+            fn names(items: &[Item]) -> Array<&[u8]> {{
+                let @out = array::<&[u8]>();
+                for (item in items) {{ push(&mut out, &(*item).text[..]); }}
+                move out
+            }}
+            fn main() -> void {{
+                let @items = [Item {{ text: [97] }}, Item {{ text: [98] }}];
+                let parts = names(&items[..]);
+                {action}
+                for (s in move parts) {{ print(s); }}
+            }}
+            "#
+        )
+    };
+    assert_eq!(program::run("fields.lang", &program("")), b"ab");
+    for action in ["drop items;", "items[0].text[0] = 7;", "clear(&mut items);"] {
+        rejects("drop_referent.lang", &program(action));
+    }
+    assert_eq!(
+        program::run(
+            "release_reference.lang",
+            "fn main() -> void {
+                let x = 7; let parent = &x; let child = &*parent;
+                drop parent; print_i64(*child);
+            }"
+        ),
+        b"7"
+    );
 }

@@ -155,6 +155,7 @@ struct RoleCounts {
 pub struct RoleAllocator {
     next: RoleCounts,
     stride: u32,
+    literals: Option<(SlotId, StorageRoleId, AllocationRoleId)>,
 }
 
 impl RoleAllocator {
@@ -190,6 +191,7 @@ impl RoleAllocator {
                 selection: 0,
             },
             stride,
+            literals: None,
         }
     }
 
@@ -514,13 +516,113 @@ fn finish_shape(
             .copyable(slot, copyable)
             .convention(slot, convention);
         builder = match nominal_builtin(types, definitions, ty) {
-            Some(BuiltinType::Array) => builder.owned_array_slot(slot),
+            Some(BuiltinType::Array) => {
+                let mut depth = 0;
+                let mut item = ty;
+                while let Some((inner, None)) = array_shape(types, definitions, item) {
+                    depth += 1;
+                    item = inner;
+                }
+                builder.array_with_depth(slot, depth)
+            }
             Some(BuiltinType::Claim) => builder.claim_slot(slot),
             Some(BuiltinType::Matrix) => builder.matrix_slot(slot),
             Some(BuiltinType::RowView) => builder.row_view_slot(slot),
             Some(BuiltinType::Box) => builder.box_slot(slot),
             _ => builder,
         };
+    }
+    // A nested unit variant, such as None in Result<Option<&T>, E>,
+    // has no payload presence facts. Losing its tag at a call boundary
+    // would fabricate a Some path before any reference has been returned.
+    // Track structural carriers above references and explicitly borrowed
+    // enum fields. The latter need the same tags in intermediate aggregates,
+    // e.g. a tuple moved into a binding before one field is borrowed.
+    let borrowed: BTreeSet<_> = builder
+        .shape
+        .borrows()
+        .values()
+        .flat_map(|roles| roles.storage.iter().copied())
+        .collect();
+    let mut borrowed_types = BTreeSet::new();
+    let mut ancestors = BTreeSet::new();
+    for (&slot, &ty) in slot_types {
+        if builder.shape.is_field_slot(slot)
+            && builder
+                .shape
+                .footprint(slot)
+                .iter()
+                .any(|s| borrowed.contains(s))
+        {
+            borrowed_types.insert(ty);
+        }
+        if reference_mode(types, ty).is_none() {
+            continue;
+        }
+        let mut current = slot;
+        while let Some(parent) = builder.shape.field_parent(current) {
+            if !ancestors.insert(parent) {
+                break;
+            }
+            current = parent;
+        }
+    }
+    for (&slot, &ty) in slot_types {
+        if builder.shape.field_path(slot).is_some_and(|path| {
+            path.steps
+                .iter()
+                .any(|step| matches!(step, FieldStep::Element(_)))
+        }) {
+            continue;
+        }
+        // One position per container, never one per array element. The
+        // array label is known only when every member has the same tag.
+        let observed = match types.get(ty) {
+            Some(TypeKind::InlineArray { element, .. }) => *element,
+            Some(TypeKind::Nominal { arguments, .. })
+                if matches!(
+                    nominal_builtin(types, definitions, ty),
+                    Some(BuiltinType::Box | BuiltinType::Array)
+                ) =>
+            {
+                let Some(&element) = arguments.first() else {
+                    continue;
+                };
+                element
+            }
+            _ if builder.shape.is_field_slot(slot)
+                && (ancestors.contains(&slot) || borrowed_types.contains(&ty)) =>
+            {
+                ty
+            }
+            _ => continue,
+        };
+        if observed != ty && !ancestors.contains(&slot) {
+            // An erased array has no element slots. Its declared element
+            // type can still expose references, including through a generic
+            // parameter. Scalar-only instruction arrays need no partition.
+            let Some(TypeKind::Nominal {
+                definition,
+                arguments,
+            }) = types.get(observed)
+            else {
+                continue;
+            };
+            let Some(variants) = definitions.type_def(*definition).and_then(|d| d.variants())
+            else {
+                continue;
+            };
+            if !arguments
+                .iter()
+                .chain(variants.iter().flat_map(|v| &v.payload))
+                .any(|&t| reference_mode(types, t).is_some())
+            {
+                continue;
+            }
+        }
+        if let Some(labels) = variant_labels_for_type(types, definitions, observed) {
+            builder.shape.observe_field_tag(slot, labels);
+        }
     }
     let mut shape = builder.build();
     super::thread::prepare(
@@ -3025,8 +3127,23 @@ pub fn prepare_body_shape_with_constants(
     constants: Option<&ConstantPool>,
     allocator: &mut RoleAllocator,
 ) -> Result<PreparedBodyShape, PrepareError> {
+    // The constant pool lives for the entire program. A returned literal
+    // from a different body and a locally created one can meet at a join.
+    // Share their immutable storage, keeping loan identities body-local.
+    if allocator.literals.is_none() && constants.is_some_and(ConstantPool::has_byte_strings) {
+        let mut roles = allocator.begin_body();
+        let pool = (
+            roles.alloc_slot()?,
+            roles.alloc_storage_role()?,
+            roles.alloc_allocation_role()?,
+        );
+        roles.finish();
+        allocator.literals = Some(pool);
+    }
+    let literals = allocator.literals;
     let mut roles = allocator.begin_body();
     let mut builder = ContextShape::builder();
+    builder.shape.literal_pool = literals;
     let mut next_group_role = 0_u32;
     let mut local_slots: BTreeMap<LocalId, SlotId> = BTreeMap::new();
     let mut local_types: BTreeMap<SlotId, TypeId> = BTreeMap::new();
@@ -3382,21 +3499,17 @@ pub fn prepare_body_shape_with_constants(
     // program. As with copies of one shared reference, track their holders
     // separately but give them one target and loan. A call with a different
     // literal need not specialize the entire callee graph again.
-    let mut literal_target = None;
+    let mut literal_loan = None;
     for (block, basic_block) in body.iter_blocks() {
         for (index, operation) in basic_block.operations.iter().enumerate() {
             let point = ProgramPoint::new(block, u32::try_from(index).unwrap_or(u32::MAX));
             if let OperationKind::Constant { value, .. } = operation.kind {
                 if constants.and_then(|pool| pool.bytes(value)).is_some() {
-                    let (slot, storage, allocation, loan, origin) = match literal_target {
-                        Some(target) => target,
-                        None => *literal_target.insert((
-                            roles.alloc_slot()?,
-                            roles.alloc_storage_role()?,
-                            roles.alloc_allocation_role()?,
-                            roles.alloc_loan_role()?,
-                            roles.alloc_loan_origin()?,
-                        )),
+                    let (slot, storage, allocation) = literals.expect("prepared byte string pool");
+                    let (loan, origin) = match literal_loan {
+                        Some(loan) => loan,
+                        None => *literal_loan
+                            .insert((roles.alloc_loan_role()?, roles.alloc_loan_origin()?)),
                     };
                     let mut literal = BorrowRoles::new(loan, allocation, vec![storage]);
                     literal.static_target = Some(slot);

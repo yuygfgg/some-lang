@@ -36,6 +36,43 @@ fn assert_conflict(name: &str, source: &str, operation: &str) {
 }
 
 #[test]
+fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
+    let source = r#"
+        gen first(xs: &[i64; 2]) -> &i64 { yield &(*xs)[0]; }
+        fn main() -> void {
+            let xs: [i64; 2] = [3, 5];
+            let parent = &xs;
+            let @g = first(parent);
+            drop parent;
+            let item = next(&mut g);
+            match (move item) {
+                Option::Some(child) => print_i64(*child),
+                Option::None => abort(),
+            }
+        }
+    "#;
+    assert_eq!(run("shared_yield.lang", source), b"3");
+    for (drop, origin) in [("drop g;", "&(*xs)[0]"), ("drop xs;", "&xs")] {
+        let changed = source.replace(
+            "print_i64(*child)",
+            &format!("{{ {drop} print_i64(*child); }}"),
+        );
+        let program = compile("destroy_lender.lang", &changed);
+        let errors = analyze_main(&program, &AnalysisLimits::default()).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = &errors[0];
+        assert_eq!(
+            error.code,
+            DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)
+        );
+        assert_eq!(
+            program.sources.span_text(error.related[0].span),
+            Some(origin)
+        );
+    }
+}
+
+#[test]
 fn adapter_borrow_blocks_direct_child_resume() {
     let source = r#"
         gen once() -> i64 { yield 7; }
@@ -367,7 +404,6 @@ fn mixed_generator_moves_in_states_without_a_self_borrow() {
              let @h = move g;\n\
              let b = next(&mut h);\n\
              match (move b) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{}} }}\n\
-             drop b;\n\
              let c = next(&mut h);\n\
              drop c;\n\
              let @i = move h;\n\
@@ -375,6 +411,13 @@ fn mixed_generator_moves_in_states_without_a_self_borrow() {
          }}\n"
     );
     assert_eq!(run("mixed_initial_state_move.lang", &text), b"10");
+    // The match has already consumed b, including when its item is Copy.
+    let dropped = text.replace("let c = next", "drop b;\nlet c = next");
+    let diagnostics = reject("mixed_drop_after_match.lang", &dropped);
+    assert!(diagnostics.iter().any(|d| {
+        d.code == DiagnosticCode::Capability(CapabilityCode::UseAfterMove)
+            && d.primary.start as usize == dropped.find("drop b;").unwrap() + 5
+    }));
 }
 
 #[test]

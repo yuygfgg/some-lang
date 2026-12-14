@@ -8,7 +8,7 @@ use super::{
     TerminatorKind, TypedBody,
 };
 use crate::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
-use crate::ids::{BodyId, LocalId, PlaceId, Span};
+use crate::ids::{BlockId, BodyId, LocalId, PlaceId, Span};
 use crate::types::{Definitions, RefMode, TypeInterner, TypeKind};
 
 /// An open path also denotes arbitrary descendants, for example when a
@@ -201,19 +201,24 @@ enum Effect {
 struct BodyEffects {
     parameters: Vec<LocalId>,
     aliases: Aliases,
-    events: Vec<(Span, Path, Effect)>,
+    events: Vec<(BlockId, Span, Path, Effect)>,
+    predecessors: BTreeMap<BlockId, Vec<BlockId>>,
 }
 
 impl BodyEffects {
     fn new(body: &TypedBody, definitions: &Definitions, types: &TypeInterner) -> Self {
         let aliases = aliases(body, types);
         let mut events = Vec::new();
-        for (_, block) in body.iter_blocks() {
-            let mut write = |span, id: PlaceId| {
+        let mut predecessors: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+        for (id, block) in body.iter_blocks() {
+            for next in super::successors(&block.terminator.kind) {
+                predecessors.entry(next).or_default().push(id);
+            }
+            let mut write = |span, place: PlaceId| {
                 events.extend(
-                    resolve(&aliases, &body.places[id])
+                    resolve(&aliases, &body.places[place])
                         .into_iter()
-                        .map(|p| (span, p, Effect::Write)),
+                        .map(|p| (id, span, p, Effect::Write)),
                 );
             };
             let mut stores = Vec::new();
@@ -236,6 +241,7 @@ impl BodyEffects {
                     | OperationKind::Binary { destination, .. }
                     | OperationKind::Convert { destination, .. } => write(span, *destination),
                     OperationKind::Store { destination, .. } => stores.push((
+                        id,
                         span,
                         Path::exact(Place::direct(*destination)),
                         Effect::Write,
@@ -275,7 +281,7 @@ impl BodyEffects {
                     events.extend(
                         origins(&aliases, local)
                             .into_iter()
-                            .map(|p| (span, p, effect)),
+                            .map(|p| (id, span, p, effect)),
                     );
                 }
             }
@@ -290,7 +296,24 @@ impl BodyEffects {
             aliases,
             parameters,
             events,
+            predecessors,
         }
+    }
+
+    // The Err arm of `?` and explicit exits can destroy the base of the
+    // saved place. They never perform this write. Stop at the start of the
+    // RHS so a loop backedge cannot count a later assignment as this one.
+    fn continuing_blocks(&self, assignment: &SavedAssignment) -> BTreeSet<BlockId> {
+        let mut live = BTreeSet::new();
+        let mut pending = vec![assignment.rhs_exit];
+        while let Some(block) = pending.pop() {
+            if live.insert(block) && block != assignment.rhs_entry {
+                if let Some(previous) = self.predecessors.get(&block) {
+                    pending.extend(previous);
+                }
+            }
+        }
+        live
     }
 }
 
@@ -315,10 +338,12 @@ pub(super) fn check(
         let mut pending = Vec::new();
         let mut seen = BTreeSet::new();
         let mut invalid = None;
-        for (span, path, effect) in &effects.events {
+        let continuing = effects.continuing_blocks(assignment);
+        for (block, span, path, effect) in &effects.events {
             if span.file != assignment.rhs.file
                 || span.start < assignment.rhs.start
                 || span.end > assignment.rhs.end
+                || !continuing.contains(block)
             {
                 continue;
             }
@@ -355,7 +380,7 @@ pub(super) fn check(
                 place: Place::new(*param, projections),
                 open,
             };
-            for (operation, path, effect) in &callee.events {
+            for (_, operation, path, effect) in &callee.events {
                 // Rebinding the callee's local parameter leaves its referent in place.
                 if path.place.is_direct() {
                     continue;

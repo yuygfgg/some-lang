@@ -1,0 +1,135 @@
+import ./code;
+import /unicode as u;
+
+fn basic(p: &Program, flags: u32) -> bool {
+    (*p).bytes || (flags & ascii()) != 0
+}
+
+fn word(c: u32, basic_only: bool) -> bool {
+    if (c < 128) {
+        return c == 95 || (c >= 48 && c <= 57) ||
+               (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    }
+    !basic_only && u::is_alnum(c)
+}
+
+fn category(k: Category, c: u32, basic_only: bool) -> bool {
+    match (k) {
+        Category::Word => word(c, basic_only),
+        Category::Digit => {
+            if (basic_only) { c >= 48 && c <= 57 } else { u::is_decimal(c) }
+        },
+        Category::Space => {
+            if (basic_only) { c == 32 || (c >= 9 && c <= 13) } else { u::is_space(c) }
+        },
+    }
+}
+
+fn lower(c: u32, basic_only: bool) -> u32 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    if (c < 128 || basic_only) { c } else { u::lower(c) }
+}
+
+fn in_range(c: u32, lo: u32, hi: u32, fold: bool, basic_only: bool) -> bool {
+    if (lo <= c && c <= hi) { return true; }
+    if (!fold) { return false; }
+    if (!basic_only) {
+        if (u::case_in_range(c, lo, hi)) { return true; }
+        // CPython also runs RANGE_UNI_IGNORE on the entire interval
+        // when it crosses the BMP. Its uppercase check can see the first
+        // scalar of an expansion even for a BMP input such as U+0149.
+        if (lo < 0x10000 && hi >= 0x10000 && c < lo) {
+            let upper = u::upper_first(u::lower(c));
+            return lo <= upper && upper <= hi;
+        }
+        return false;
+    }
+    if (c >= 65 && c <= 90) { return lo <= c + 32 && c + 32 <= hi; }
+    c >= 97 && c <= 122 && lo <= c - 32 && c - 32 <= hi
+}
+
+fn contains(terms: &[Term], c: u32, fold: bool, basic_only: bool) -> bool {
+    for (i in 0..len(terms)) {
+        let hit = match (terms[i]) {
+            Term::Literal(x) => in_range(c, x, x, fold, basic_only),
+            Term::Range(lo, hi) => in_range(c, lo, hi, fold, basic_only),
+            Term::Class(k, negative) => category(k, c, basic_only) != negative,
+        };
+        if (hit) { return true; }
+    }
+    false
+}
+
+// Exactly the instructions which consume one input unit without side effects.
+export fn single(op: Op) -> bool {
+    match (op) {
+        Op::Char(_, _) => true,
+        Op::NotChar(_, _) => true,
+        Op::Any(_) => true,
+        Op::Set(_, _, _, _) => true,
+        _ => false,
+    }
+}
+
+fn equal(p: &Program, c: u32, x: u32, flags: u32) -> bool {
+    if (c == x) { return true; }
+    if ((flags & ignorecase()) == 0) { return false; }
+    if (basic(p, flags)) { lower(c, true) == lower(x, true) } else { u::case_equal(c, x) }
+}
+
+export fn accepts(p: &Program, op: Op, c: u32) -> bool {
+    match (op) {
+        Op::Char(x, flags) => equal(p, c, x, flags),
+        Op::NotChar(x, flags) => !equal(p, c, x, flags),
+        Op::Any(flags) => c != 10 || (flags & dotall()) != 0,
+        Op::Set(start, end, negative, flags) => {
+            let terms = &(*p).terms[start..end];
+            let fold = (flags & ignorecase()) != 0;
+            if (negative && fold && (flags & locale()) != 0) {
+                // CPython tests the entire negated set on both cases in
+                // locale mode. A single negated literal uses NotChar.
+                if (!contains(terms, c, false, true)) { return true; }
+                let letter = c | 32;
+                return letter >= 97 && letter <= 122 && !contains(terms, c ^ 32, false, true);
+            }
+            contains(terms, c, fold, basic(p, flags)) != negative
+        },
+        _ => false,
+    }
+}
+
+fn boundary(input: &[u32], pos: usize, endpos: usize, basic_only: bool) -> bool {
+    let left = pos > 0 && word(input[pos-1], basic_only);
+    let right = pos < endpos && word(input[pos], basic_only);
+    left != right
+}
+
+export fn at(p: &Program, input: &[u32], pos: usize, endpos: usize,
+             how: Anchor, flags: u32) -> bool {
+    match (how) {
+        Anchor::Start => pos == 0,
+        Anchor::End => pos == endpos,
+        Anchor::LineStart => pos == 0 || ((flags & multiline()) != 0 && input[pos-1] == 10),
+        Anchor::LineEnd => pos == endpos || (pos < len(input) && input[pos] == 10 &&
+                          ((flags & multiline()) != 0 || pos + 1 == endpos)),
+        Anchor::Boundary => boundary(input, pos, endpos, basic(p, flags)),
+        Anchor::NonBoundary => !boundary(input, pos, endpos, basic(p, flags)),
+    }
+}
+
+// Backreferences compare the lowercase forms only. For example, literal
+// sigma matches final sigma under (?i), but (σ)\1 does not match σς.
+export fn reference(p: &Program, input: &[u32], pos: usize,
+                    start: usize, end: usize, flags: u32) -> bool {
+    if (end == start) { return true; }
+    if (pos > len(input) || end - start > len(input) - pos) { return false; }
+    let simple = basic(p, flags);
+    for (i in 0..end-start) {
+        let a = input[start+i];
+        let b = input[pos+i];
+        if (a != b && ((flags & ignorecase()) == 0 || lower(a, simple) != lower(b, simple))) {
+            return false;
+        }
+    }
+    true
+}

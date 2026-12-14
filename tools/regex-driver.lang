@@ -1,0 +1,179 @@
+// Binary requests and one ASCII line per result for tools/test-regex.py.
+// Lengths include embedded zeroes. Only the driver knows this wire format.
+import /regex as re;
+import /io as io;
+import /fmt/digits as digits;
+
+struct Request {
+    op: u8; bytes: bool; flags: u32;
+    pos: usize; endpos: usize; limit: usize;
+    pattern: &[u8]; text: &[u8]; repl: &[u8];
+}
+
+fn word(data: &[u8], i: usize) -> usize {
+    (data[i] as usize) | ((data[i+1] as usize) << 8) |
+        ((data[i+2] as usize) << 16) | ((data[i+3] as usize) << 24)
+}
+
+fn request(data: &[u8]) -> (Request, usize) {
+    let a = 30 + word(data, 18);
+    let b = a + word(data, 22);
+    let c = b + word(data, 26);
+    (Request {
+        op: data[0], bytes: data[1] == 1, flags: word(data, 2) as u32,
+        pos: word(data, 6), endpos: word(data, 10), limit: word(data, 14),
+        pattern: &data[30..a], text: &data[a..b], repl: &data[b..c]
+    }, c)
+}
+
+fn mark(out: &mut Array<u8>, tag: u8) -> void {
+    push(out, tag);
+    push(out, 32);
+}
+
+fn number(out: &mut Array<u8>, n: usize) -> void {
+    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::unsigned(n as u64, &mut buf[..]);
+    for (b in &buf[start..]) { push(out, *b); }
+    push(out, 32);
+}
+
+// x represents an empty slice. A missing capture is a separate '-' token.
+fn blob(out: &mut Array<u8>, data: &[u8]) -> void {
+    let hex = "0123456789abcdef";
+    push(out, "x"[0]);
+    for (b in data) {
+        push(out, hex[(*b >> 4) as usize]);
+        push(out, hex[(*b & 15) as usize]);
+    }
+    push(out, 32);
+}
+
+fn optional(out: &mut Array<u8>, value: Option<&[u8]>) -> void {
+    match (value) {
+        Option::Some(text) => blob(out, text),
+        Option::None => mark(out, "-"[0]),
+    }
+}
+
+fn bounds(out: &mut Array<u8>, span: Option<(usize, usize)>) -> void {
+    match (span) {
+        Option::Some((a, b)) => { number(out, a); number(out, b); },
+        Option::None => mark(out, "-"[0]),
+    }
+}
+
+fn metadata(out: &mut Array<u8>, p: &re::Pattern, bytes: bool) -> void {
+    if (re::is_bytes(p) != bytes) { abort(); }
+    number(out, re::flags(p) as usize);
+    number(out, re::group_count(p));
+    for (i in 1..re::group_count(p)+1) { optional(out, re::groupname(p, i)); }
+}
+
+fn hit(out: &mut Array<u8>, m: &re::Match) -> void {
+    mark(out, "M"[0]);
+    number(out, (*m).pos);
+    number(out, (*m).endpos);
+    match (re::lastindex(m)) {
+        Option::Some(i) => number(out, i),
+        Option::None => mark(out, "-"[0]),
+    }
+    optional(out, re::lastgroup(m));
+    for (i in 0..re::group_count(re::pattern(m))+1) {
+        bounds(out, re::span(m, i));
+        bounds(out, re::byte_span(m, i));
+        optional(out, re::group(m, i));
+    }
+}
+
+fn single(out: &mut Array<u8>, result: Option<re::Match>) -> void {
+    match (move result) {
+        Option::None => {},
+        Option::Some(m) => hit(out, &m),
+    }
+}
+
+// The generated --literals test imports the same reporter. No runtime
+// pattern parser is reachable from this entry point.
+export fn report(p: re::Pattern, text: &[u8], bytes: bool) -> void {
+    let @out = array::<u8>();
+    metadata(&mut out, &p, bytes);
+    let @it = match (re::finditer(&p, text)) {
+        Result::Ok(cursor) => move cursor,
+        Result::Err(_) => abort(),
+    };
+    for (m in &mut it) { hit(&mut out, &m); }
+    print(&out[..]);
+    print("\n");
+}
+
+fn run(q: Request, out: &mut Array<u8>) -> Result<void, re::Error> {
+    if (q.op == 8) {
+        let escaped = re::escape(q.pattern);
+        blob(out, &escaped[..]);
+        return Result::Ok(());
+    }
+    let p = if (q.bytes) {
+        re::compile_bytes_flags(q.pattern, q.flags)?
+    } else { re::compile_flags(q.pattern, q.flags)? };
+    metadata(out, &p, q.bytes);
+    match (q.op) {
+        0 => {},
+        1 => single(out, re::search_in(&p, q.text, q.pos, q.endpos)?),
+        2 => single(out, re::match_in(&p, q.text, q.pos, q.endpos)?),
+        3 => single(out, re::fullmatch_in(&p, q.text, q.pos, q.endpos)?),
+        4 => {
+            let @it = re::finditer_in(&p, q.text, q.pos, q.endpos)?;
+            for (m in &mut it) { hit(out, &m); }
+        },
+        5 => {
+            let rows = re::findall_in(&p, q.text, q.pos, q.endpos)?;
+            for (row in move rows) {
+                mark(out, "R"[0]);
+                for (s in move row) { blob(out, s); }
+            }
+        },
+        6 => {
+            let parts = re::split(&p, q.text, q.limit)?;
+            for (s in move parts) { optional(out, s); }
+        },
+        7 => {
+            let (data, count) = re::subn(&p, q.repl, q.text, q.limit)?;
+            number(out, count);
+            blob(out, &data[..]);
+        },
+        9 => number(out, if (p.re::is_match(q.text)?) { 1 } else { 0 }),
+        _ => abort(),
+    }
+    Result::Ok(())
+}
+
+fn batch() -> Result<void, io::IoError> {
+    let @buf = array::<u8>();
+    for (i in 0..8192) { push(&mut buf, 0); }
+    let data = io::read_to_end(io::stdin(), &mut buf[..])?;
+    let @line = array::<u8>();
+    let @reply = array::<u8>();
+    let @i: usize = 0;
+    while (i < len(&data[..])) {
+        let (q, size) = request(&data[i..]);
+        i += size;
+        clear(&mut line);
+        match (run(q, &mut line)) {
+            Result::Ok(()) => {
+                for (b in &line[..]) { push(&mut reply, *b); }
+            },
+            Result::Err(e) => {
+                mark(&mut reply, "E"[0]);
+                number(&mut reply, e.offset);
+                blob(&mut reply, e.message);
+            },
+        }
+        push(&mut reply, 10);
+    }
+    io::write_all(io::stdout(), &reply[..])
+}
+
+fn main() -> void {
+    match (batch()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+}

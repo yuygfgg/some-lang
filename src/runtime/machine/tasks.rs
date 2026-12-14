@@ -230,6 +230,7 @@ impl Machine<'_> {
             allocation: entry.allocation,
             footprint: self.storage.inline_footprint(cell),
             authority: BTreeSet::new(),
+            read_only: false,
             sequence: None,
             temporary: false,
         })

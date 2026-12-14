@@ -12,6 +12,38 @@ use program::{capability_rejection as rejected, checked as accepted};
 const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 
 #[test]
+fn matching_an_unknown_tag_restores_only_its_present_inline_fields() {
+    let source = r#"
+        struct Value { n: i64; }
+        enum Choice { Left(Value), Right(Value) }
+        struct Record { choice: Choice; }
+        fn update(n: &mut i64) -> i64 { *n += 1; *n }
+        fn main() -> void {
+            for (i in 0..2) {
+                let @item = Record { choice: if (i == 0) {
+                    Choice::Left(Value { n: 1 })
+                } else {
+                    Choice::Right(Value { n: 2 })
+                } };
+                let n = match (&mut item.choice) {
+                    Choice::Left(v) => update(&mut (*v).n),
+                    Choice::Right(v) => update(&mut (*v).n),
+                };
+                print_i64(n);
+            }
+        }
+    "#;
+    assert_eq!(program::run("nested_choice.lang", source), b"23");
+    rejected(
+        "nested_choice_moved.lang",
+        &source.replace(
+            "Choice::Left(v) => update(&mut (*v).n)",
+            "Choice::Left(v) => { let old = move (*v).n; update(&mut (*v).n) }",
+        ),
+    );
+}
+
+#[test]
 fn conditional_field_move_then_second_move_is_rejected() {
     let text = format!(
         "{RECORD}\

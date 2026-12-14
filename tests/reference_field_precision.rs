@@ -14,6 +14,68 @@ use program::{capability_rejection as rejected, checked as accepted};
 const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 
 #[test]
+fn subslices_of_stored_references_borrow_the_underlying_data() {
+    let source = r#"
+        struct Cursor { data: &[u8]; pos: usize; }
+        fn suffix(c: &mut Cursor) -> &[u8] { &(*c).data[(*c).pos..] }
+        fn first(c: &Cursor) -> Option<&[u8]> { Option::Some(&(*c).data[..1]) }
+        fn collect(s: &[u8]) -> Array<Option<&[u8]>> {
+            let @out = array::<Option<&[u8]>>();
+            let @c = Cursor { data: s, pos: 1 };
+            let tail = suffix(&mut c);
+            print_i64(c.pos as i64);
+            push(&mut out, first(&c));
+            push(&mut out, Option::Some(tail));
+            move out
+        }
+        fn main() -> void {
+            let bytes: Array<u8> = [97, 98, 99];
+            for (item in collect(&bytes[..])) {
+                match (item) { Option::Some(s) => print(s), Option::None => abort(), }
+            }
+        }
+    "#;
+    assert_eq!(program::run("stored_slice.lang", source), b"1abc");
+}
+
+#[test]
+fn stored_reference_views_outlive_the_descriptor_but_not_the_owner() {
+    let view = |action| {
+        format!(
+            r#"
+            struct View {{ data: &[u8]; }}
+            fn main() -> void {{
+                let @bytes: Array<u8> = [97, 98, 99];
+                let @v = View {{ data: &bytes[..] }};
+                let r = &mut v;
+                let suffix = &(*r).data[1..];
+                drop r;
+                drop v;
+                {action}
+                print(suffix);
+            }}
+            "#
+        )
+    };
+    assert_eq!(program::run("descriptor.lang", &view("")), b"bc");
+    for action in ["drop bytes;", "bytes[1] = 42;", "push(&mut bytes, 42);"] {
+        rejected("owner.lang", &view(action));
+    }
+    rejected(
+        "owned_field.lang",
+        r#"
+        struct Owner { data: Array<u8>; }
+        fn part(s: &Owner) -> &[u8] { &(*s).data[..] }
+        fn bad() -> &[u8] {
+            let s = Owner { data: [97, 98] };
+            part(&s)
+        }
+        fn main() -> void { print(bad()); }
+        "#,
+    );
+}
+
+#[test]
 fn sibling_fields_move_independently_through_a_reference() {
     accepted(
         "deref_fields_siblings.lang",

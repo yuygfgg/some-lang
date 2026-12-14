@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Index};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::facts::{MayFact, MustFact};
 use super::partitions::PartitionKey;
@@ -16,24 +16,37 @@ use crate::mir::{Operand, OperationKind, TypedBody};
 enum Change {
     Remove(PartitionKey),
     Create(PartitionKey, BaseState),
+    FromCommon(PartitionKey, Arc<BaseState>),
     Toggle(PartitionKey, Vec<MayFact>, Vec<MustFact>),
 }
 
 impl Change {
-    fn between(before: &AbstractState, after: &AbstractState) -> Vec<Self> {
+    fn difference(old: &BaseState, new: &BaseState) -> Option<(Vec<MayFact>, Vec<MustFact>)> {
+        let may = old
+            .may()?
+            .symmetric_difference(new.may()?)
+            .copied()
+            .collect();
+        let must = old
+            .must()?
+            .symmetric_difference(new.must()?)
+            .copied()
+            .collect();
+        Some((may, must))
+    }
+
+    fn between(
+        before: &AbstractState,
+        after: &AbstractState,
+        common: Option<&Arc<BaseState>>,
+    ) -> Vec<Self> {
         let mut changes = Vec::new();
         for (key, old) in before.iter() {
             let Some(new) = after.get(key) else {
                 changes.push(Self::Remove(key.clone()));
                 continue;
             };
-            if let (
-                BaseState::Reachable { may: a, must: b },
-                BaseState::Reachable { may: c, must: d },
-            ) = (old, new)
-            {
-                let may: Vec<_> = a.symmetric_difference(c).copied().collect();
-                let must: Vec<_> = b.symmetric_difference(d).copied().collect();
+            if let Some((may, must)) = Self::difference(old, new) {
                 if !may.is_empty() || !must.is_empty() {
                     changes.push(Self::Toggle(key.clone(), may, must));
                 }
@@ -42,9 +55,24 @@ impl Change {
             }
         }
         for (key, new) in after.iter() {
-            if before.get(key).is_none() {
-                changes.push(Self::Create(key.clone(), new.clone()));
+            if before.get(key).is_some() {
+                continue;
             }
+            // Most block entries and enum alternatives share the same
+            // storage layout. Reuse it when the delta is smaller than a
+            // complete snapshot. The shared base never changes on a revisit.
+            if let Some(common) = common {
+                if let Some((may_delta, must_delta)) = Self::difference(common, new) {
+                    if may_delta.len() + must_delta.len() < new.fact_count() {
+                        changes.push(Self::FromCommon(key.clone(), common.clone()));
+                        if !may_delta.is_empty() || !must_delta.is_empty() {
+                            changes.push(Self::Toggle(key.clone(), may_delta, must_delta));
+                        }
+                        continue;
+                    }
+                }
+            }
+            changes.push(Self::Create(key.clone(), new.clone()));
         }
         changes
     }
@@ -56,6 +84,9 @@ impl Change {
             }
             Self::Create(key, base) => {
                 *state.entry_or_insert_reachable(key) = base.clone();
+            }
+            Self::FromCommon(key, common) => {
+                *state.entry_or_insert_reachable(key) = common.as_ref().clone();
             }
             Self::Toggle(key, may_changes, must_changes) => {
                 let Some(BaseState::Reachable { may, must }) = state.get_mut(key) else {
@@ -69,7 +100,7 @@ impl Change {
 
     fn facts(&self) -> usize {
         match self {
-            Self::Remove(_) => 0,
+            Self::Remove(_) | Self::FromCommon(..) => 0,
             Self::Create(_, base) => base.fact_count(),
             Self::Toggle(_, may, must) => may.len() + must.len(),
         }
@@ -99,19 +130,42 @@ pub struct PointStates {
     records: BTreeMap<ProgramPoint, Record>,
     latest: Option<(ProgramPoint, AbstractState)>,
     delta_facts: usize,
+    common: Option<Arc<BaseState>>,
     scalar_cursor: bool,
     max_entries: usize,
 }
 
 impl PartialEq for PointStates {
     fn eq(&self, other: &Self) -> bool {
-        self.records
-            .iter()
-            .map(|(p, r)| (p, &r.changes))
-            .eq(other.records.iter().map(|(p, r)| (p, &r.changes)))
+        // Insertion order determines the common base. Equal changes
+        // preserve equality of preceding states, but different encodings
+        // can also yield the same state.
+        self.len() == other.len()
+            && self
+                .records
+                .iter()
+                .zip(&other.records)
+                .all(|((p, a), (q, b))| {
+                    p == q && (a.changes == b.changes || self.load(p) == other.load(q))
+                })
     }
 }
 impl Eq for PointStates {}
+
+pub(super) struct ScalarStep {
+    pub visits: usize,
+    pub may_abort: bool,
+    pub successor: ScalarSuccessor,
+}
+
+pub(super) enum ScalarSuccessor {
+    /// A new point directly after the cached cursor. The entry count is
+    /// unchanged because a scalar operation preserves the partition keys.
+    Appended(usize),
+    /// An existing point or a different block. Use the normal solver join
+    /// so the successor still accounts for all previous visits.
+    Join(AbstractState),
+}
 
 impl PointStates {
     /// Implementations held by each slot at any reached point in this context.
@@ -127,34 +181,31 @@ impl PointStates {
             match change {
                 Change::Create(_, state) => state.may().into_iter().flatten().for_each(&mut record),
                 Change::Toggle(_, may, _) => may.iter().for_each(&mut record),
-                Change::Remove(_) => {}
+                Change::Remove(_) | Change::FromCommon(..) => {}
             }
         }
         candidates
     }
 
-    /// Append the ordinary transfer delta for independent scalar locals. With
-    /// no loans, aggregate fields, or partitions, all other facts are invariant.
-    /// Joins and operations with a wider footprint use the full transfer.
+    /// Apply a transfer whose footprint is restricted to independent direct
+    /// scalar locals. An operation on a loan, a projection or an aggregate
+    /// uses the complete transfer. Keep the original partition keys.
     pub(super) fn advance_scalar(
         &mut self,
         shape: &ContextShape,
         body: &TypedBody,
         point: ProgramPoint,
-    ) -> Option<(usize, bool)> {
-        if !self.scalar_cursor {
-            return None;
-        }
-        let next = ProgramPoint::new(point.block, point.operation.checked_add(1)?);
-        let (cursor, state) = self.latest.as_mut()?;
-        if *cursor != point || self.records.contains_key(&next) {
+    ) -> Option<ScalarStep> {
+        if shape.scalar_locals.is_empty() {
             return None;
         }
         let op = &body.operation_at(point)?.kind;
         let mut locals = Vec::new();
         match op {
-            OperationKind::StorageLive(local)
-            | OperationKind::StorageDead(local)
+            OperationKind::StorageLive(local) if !shape.construction_locals.contains(local) => {
+                locals.push(Some(*local));
+            }
+            OperationKind::StorageDead(local)
             | OperationKind::Store {
                 destination: local, ..
             } => locals.push(Some(*local)),
@@ -176,48 +227,85 @@ impl PointStates {
                 locals.push(Some(*local));
             }
         });
-        let key = PartitionKey::empty();
-        let BaseState::Reachable { may, must } = state.get(&key)? else {
-            return None;
+        let storage = matches!(op, OperationKind::StorageLive(_));
+        let slots = locals
+            .into_iter()
+            .map(|id| {
+                shape.direct_local_slot(id.filter(|i| storage || shape.scalar_locals.contains(i))?)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let sensitive = matches!(
+            op,
+            OperationKind::Drop { .. }
+                | OperationKind::Move { .. }
+                | OperationKind::Copy { .. }
+                | OperationKind::Store { .. }
+                | OperationKind::StorageDead(_)
+        );
+        let next = ProgramPoint::new(point.block, point.operation.checked_add(1)?);
+        let append = self.latest.as_ref().is_some_and(|(p, _)| *p == point)
+            && !self.records.contains_key(&next);
+        let mut loaded = if append {
+            None
+        } else {
+            Some(self.load(&point)?)
         };
-        let mut selected_must = BTreeSet::new();
-        let mut selected_may = BTreeSet::new();
-        for local in locals {
-            let local = local.filter(|id| shape.scalar_locals.contains(id))?;
-            let slot = shape.direct_local_slot(local)?;
-            selected_must.extend(
-                scalar_facts(slot)
-                    .into_iter()
-                    .chain(
-                        shape
-                            .footprint(slot)
-                            .iter()
-                            .copied()
-                            .map(MustFact::valid_storage),
-                    )
-                    .filter(|f| must.contains(f)),
-            );
-            for alternative in [
-                super::facts::InitAlternative::Full,
-                super::facts::InitAlternative::Vacant,
-            ] {
-                for fact in [
-                    MayFact::initialization(slot, alternative),
-                    MayFact::field_initialization(slot, alternative),
+        let state = match loaded.as_mut() {
+            Some(state) => state,
+            None => &mut self.latest.as_mut()?.1,
+        };
+        let mut before = AbstractState::new();
+        let mut visits = 0;
+        for (key, base) in state.iter() {
+            let BaseState::Reachable { may, must } = base else {
+                return None;
+            };
+            // Numeric operations only read scalar guarantees. A move, copy,
+            // drop or store can also affect references, dependencies and domain
+            // facts. Fall back if the selected cells have any such connection.
+            if sensitive && !(append && self.scalar_cursor) {
+                if !super::boundary::isolated_scalars(shape, &slots, may, must) {
+                    return None;
+                }
+                visits += may.len();
+            }
+            let mut selected_must = BTreeSet::new();
+            let mut selected_may = BTreeSet::new();
+            for &slot in &slots {
+                selected_must.extend(
+                    shape
+                        .footprint(slot)
+                        .iter()
+                        .copied()
+                        .map(MustFact::valid_storage)
+                        .filter(|f| must.contains(f)),
+                );
+                if storage {
+                    continue;
+                }
+                selected_must.extend(scalar_facts(slot).into_iter().filter(|f| must.contains(f)));
+                for alternative in [
+                    super::facts::InitAlternative::Full,
+                    super::facts::InitAlternative::Vacant,
                 ] {
-                    if may.contains(&fact) {
-                        selected_may.insert(fact);
+                    for fact in [
+                        MayFact::initialization(slot, alternative),
+                        MayFact::field_initialization(slot, alternative),
+                    ] {
+                        if may.contains(&fact) {
+                            selected_may.insert(fact);
+                        }
                     }
                 }
             }
+            before.insert(
+                key.clone(),
+                BaseState::Reachable {
+                    may: selected_may,
+                    must: selected_must,
+                },
+            );
         }
-        let before = AbstractState::single(
-            key,
-            BaseState::Reachable {
-                may: selected_may,
-                must: selected_must,
-            },
-        );
         let CheckedStep::Continue {
             successor: after,
             may_abort,
@@ -225,25 +313,36 @@ impl PointStates {
         else {
             return None;
         };
-        if !scalar_state(&after) {
+        let changes = Change::between(&before, &after, None);
+        if changes.iter().any(|c| !matches!(c, Change::Toggle(..))) {
             return None;
         }
-        let changes = Change::between(&before, &after);
         for change in &changes {
             change.apply(state);
-            self.delta_facts += change.facts();
         }
-        self.records.insert(
-            next,
-            Record {
-                changes,
-                entries: 1,
-                expanded: OnceLock::new(),
-            },
-        );
-        *cursor = next;
-        Some((before.fact_count(), may_abort))
+        let entries = state.entry_count();
+        let successor = if append {
+            self.delta_facts += changes.iter().map(Change::facts).sum::<usize>();
+            self.records.insert(
+                next,
+                Record {
+                    changes,
+                    entries,
+                    expanded: OnceLock::new(),
+                },
+            );
+            self.latest.as_mut()?.0 = next;
+            ScalarSuccessor::Appended(entries)
+        } else {
+            ScalarSuccessor::Join(loaded?)
+        };
+        Some(ScalarStep {
+            visits: visits + before.fact_count(),
+            may_abort,
+            successor,
+        })
     }
+
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -333,7 +432,21 @@ impl PointStates {
     }
 
     fn record(&mut self, point: ProgramPoint, before: &AbstractState, after: &AbstractState) {
-        let changes = Change::between(before, after);
+        // The first block after the entry prologue sees the allocated
+        // locals. Keep a single immutable baseline per invocation. Callable
+        // observations must remain explicit in the history, since the solver
+        // scans the deltas for implementation identities.
+        if self.common.is_none() && before.is_unreachable() && !self.records.is_empty() {
+            if let Some((_, BaseState::Reachable { may, must })) = after.iter().next() {
+                let mut may = may.clone();
+                may.retain(|f| !matches!(f, MayFact::Implementation(..)));
+                self.common = Some(Arc::new(BaseState::Reachable {
+                    may,
+                    must: must.clone(),
+                }));
+            }
+        }
+        let changes = Change::between(before, after, self.common.as_ref());
         self.delta_facts += changes.iter().map(Change::facts).sum::<usize>();
         let record = Record {
             changes,
@@ -352,6 +465,7 @@ impl PointStates {
 
     pub(crate) fn fact_count(&self) -> usize {
         self.delta_facts
+            + self.common.as_ref().map_or(0, |base| base.fact_count())
             + self
                 .latest
                 .as_ref()
@@ -431,6 +545,15 @@ mod tests {
             "let @s = 0; while (s < 4) { s += 1; } let pair = (s, s); drop pair;",
             "let x = 7; let y = move x; print_i64(x);",
             "let @x = 1; { let p = &mut x; *p = 3; } let y = x;",
+            "let @x = 1; let p = &x; let @y = 0; while (y < 4) { y += 1; } x = 3;",
+            "let @x = 1; let p = &mut x; let y = move x; *p += 1;",
+            "let @x = 1; let p = &x; let @y = 0;
+             while (y < 3) {
+                 let choice = if (y > 0) { Option::Some(1) } else { Option::None };
+                 y += 1;
+                 match (choice) { Option::Some(z) => { y += z; }, Option::None => {} }
+             }
+             let z = *p + y;",
         ] {
             let source = format!("fn main() -> void {{ {statements} }}");
             let program = crate::driver::compile_source("delta.lang", &source).unwrap();
@@ -452,6 +575,43 @@ mod tests {
                 "{statements}"
             );
         }
+    }
+
+    #[test]
+    fn common_block_layouts_save_space_without_changing_observations() {
+        let slot = SlotId::from_u32(3);
+        let implementation = ImplementationId::from_u32(7);
+        let block = |n| ProgramPoint::new(BlockId::from_u32(n), 0);
+        let state = |n| {
+            let mut state = AbstractState::new();
+            let base = state.entry_or_insert_reachable(&PartitionKey::empty());
+            for i in 0..200 {
+                base.insert_must(MustFact::full(SlotId::from_u32(i)));
+            }
+            base.insert_must(MustFact::can_read(SlotId::from_u32(n)));
+            if n == 1 {
+                base.insert_may(MayFact::Implementation(slot, implementation));
+            }
+            state
+        };
+        let mut forward = PointStates::default();
+        let mut reverse = PointStates::default();
+        for n in 0..20 {
+            forward.insert(block(n), state(n));
+            reverse.insert(block(19 - n), state(19 - n));
+        }
+        assert!(forward.fact_count() < 700);
+        assert_eq!(forward, reverse);
+        assert_eq!(
+            forward.callable_candidates()[&slot],
+            BTreeSet::from([implementation])
+        );
+        forward.insert(block(1), state(0));
+        assert_ne!(forward, reverse);
+        assert!(forward.callable_candidates().is_empty());
+        assert_eq!(forward.load(&block(2)), Some(state(2)));
+        forward.insert(block(1), state(1));
+        assert_eq!(forward, reverse);
     }
 
     #[test]

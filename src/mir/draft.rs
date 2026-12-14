@@ -289,6 +289,9 @@ pub struct SavedAssignment {
     /// Source assignments have an explicit destination, synthesized calls may not.
     pub lhs: Option<crate::ids::Span>,
     pub rhs: crate::ids::Span,
+    /// Blocks at the start of evaluation and on its normal continuation.
+    pub rhs_entry: BlockId,
+    pub rhs_exit: BlockId,
 }
 
 /// A complete lowered program.

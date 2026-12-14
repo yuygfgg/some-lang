@@ -1,0 +1,53 @@
+import ./code;
+
+// Extend a partial prefix by one input unit, preserving overlapping starts.
+// The caller has checked that at least one unit is still needed.
+export fn extend(table: &[(u32, usize)], @matched: usize, x: u32) -> usize {
+    while (matched > 0 && table[matched].0 != x) { matched = table[matched-1].1; }
+    if (table[matched].0 == x) { matched + 1 } else { 0 }
+}
+
+// Leading case-sensitive literals neither branch nor touch captures. Move
+// them out of the instruction stream so compiled literals only need a
+// compact array of (scalar, longest proper prefix which is also a suffix).
+// All jumps in the remaining program are relative.
+export fn extract(ops: Array<Op>) -> (Array<(u32, usize)>, Array<Op>) {
+    let @prefix = array::<(u32, usize)>();
+    let @matched: usize = 0;
+    for (i in 0..len(&ops[..])) {
+        let x = match (ops[i]) {
+            Op::Char(c, flags) => {
+                if ((flags & ignorecase()) != 0) { break; }
+                c
+            },
+            _ => { break; },
+        };
+        if (i > 0) { matched = extend(&prefix[..], matched, x); }
+        push(&mut prefix, (x, matched));
+    }
+    let n = len(&prefix[..]);
+    if (n == 0) { return (move prefix, move ops); }
+    let @tail = array::<Op>();
+    for (i in n..len(&ops[..])) { push(&mut tail, ops[i]); }
+    (move prefix, move tail)
+}
+
+// Knuth-Morris-Pratt search. The minimum width already bounds the last
+// candidate. On retry, matched units of a previous occurrence may overlap
+// the next one, so the input cursor start + matched never moves backwards.
+export fn locate(prefix: &[(u32, usize)], input: &[u32], @start: usize,
+                 limit: usize, @matched: usize) -> usize {
+    while (start <= limit) {
+        while (matched < len(prefix) && prefix[matched].0 == input[start+matched]) {
+            matched += 1;
+        }
+        if (matched == len(prefix)) { return start; }
+        if (matched == 0) { start += 1; }
+        else {
+            let keep = prefix[matched-1].1;
+            start += matched - keep;
+            matched = keep;
+        }
+    }
+    start
+}

@@ -395,3 +395,182 @@ fn reborrowing_a_subslice_preserves_its_origin() {
         accepts("nested_subslice_prefix.lang", &program(1));
     }
 }
+
+#[test]
+fn nested_enum_returns_preserve_borrowed_payload_tags() {
+    let source = r#"
+        struct Setting { enabled: bool; }
+        struct Row { value: &Setting; }
+        fn find(p: &Setting, n: usize) -> Result<Option<Row>, bool> {
+            if (n == 0) { return Result::Ok(Option::None); }
+            Result::Ok(Option::Some(Row { value: p }))
+        }
+        fn read(n: usize) -> Result<bool, bool> {
+            let p = Setting { enabled: true };
+            match (find(&p, n)?) {
+                Option::Some(row) => Result::Ok((*row.value).enabled),
+                Option::None => Result::Ok(false),
+            }
+        }
+        fn main() -> void {
+            match (read(0)) { Result::Ok(false) => {}, _ => abort(), }
+            match (read(1)) { Result::Ok(true) => {}, _ => abort(), }
+        }
+    "#;
+    assert!(program::run("nested_borrow.lang", source).is_empty());
+}
+
+#[test]
+fn optional_reference_arguments_keep_per_branch_restoration_obligations() {
+    let source = r#"
+        fn maybe(n: &i64, b: bool) -> Option<&i64> {
+            if (b) { Option::Some(n) } else { Option::None }
+        }
+        fn show(v: Option<&i64>) -> void {
+            match (v) { Option::Some(n) => print_i64(*n), Option::None => print("-"), }
+        }
+        fn main() -> void {
+            let n = 7;
+            show(maybe(&n, n > 0));
+            show(maybe(&n, n < 0));
+        }
+    "#;
+    assert_eq!(program::run("optional_reference.lang", source), b"7-");
+    rejects(
+        "optional_exclusive_hole.lang",
+        r#"
+        fn empty(v: Option<&mut i64>) -> void {
+            match (move v) { Option::Some(n) => { drop *n; }, Option::None => {}, }
+        }
+        fn main() -> void {
+            let @n = 7;
+            let v = if (n > 0) { Option::Some(&mut n) } else { Option::None };
+            empty(move v);
+            print_i64(n);
+        }
+        "#,
+    );
+}
+
+#[test]
+fn shared_enum_matches_and_copies_keep_unit_variants_across_calls() {
+    let source = r#"
+        struct View { value: &Result<Option<&i64>, bool>; }
+        fn find(x: &i64) -> Result<Option<&i64>, bool> {
+            if (*x < 0) { return Result::Err(false); }
+            if (*x == 0) { return Result::Ok(Option::None); }
+            Result::Ok(Option::Some(x))
+        }
+        fn show(v: &View) -> void {
+            match ((*v).value) {
+                Result::Ok(Option::Some(r)) => print_i64(**r),
+                Result::Ok(Option::None) => print("-"),
+                Result::Err(_) => print("!"),
+            }
+        }
+        fn test(x: i64) -> void {
+            let result = find(&x);
+            match (&result) {
+                Result::Ok(Option::Some(r)) => print_i64(**r),
+                _ => print("_"),
+            }
+            let view = View { value: &result };
+            show(&view);
+            match (*view.value) {
+                Result::Ok(Option::Some(r)) => print_i64(*r),
+                _ => print("_"),
+            }
+        }
+        fn main() -> void { test(0); test(7); test(-1); }
+    "#;
+    assert_eq!(program::run("borrowed_result.lang", source), b"_-_777_!_");
+    rejects(
+        "borrowed_result_lender.lang",
+        &source.replace("show(&view);", "drop x; show(&view);"),
+    );
+}
+
+#[test]
+fn borrowed_enum_tags_must_follow_the_current_value() {
+    let source = r#"
+        enum Choice { Idle, Ready, Read(&i64) }
+        struct State { choice: Choice; }
+        fn inspect(s: &State) -> void {
+            match (s) {
+                State { choice: Choice::Read(n) } => print_i64(**n),
+                State { choice: Choice::Idle } => print("-"),
+                State { choice: Choice::Ready } => print("+"),
+            }
+        }
+        fn set(s: &mut State, x: &i64) -> void { (*s).choice = Choice::Read(x); }
+        fn reset(s: &mut State) -> void {
+            inspect(&*s);
+            (*s).choice = Choice::Idle;
+        }
+        fn main() -> void {
+            let @x = 7;
+            let @state = State { choice: Choice::Idle };
+            reset(&mut state);
+            state.choice = Choice::Ready;
+            inspect(&state);
+            set(&mut state, &x);
+            reset(&mut state);
+            inspect(&state);
+            x = 8;
+        }
+    "#;
+    assert_eq!(program::run("borrowed_choice.lang", source), b"-+7-");
+    for action in ["x = 8;", "drop x;"] {
+        rejects(
+            "borrowed_choice_lender.lang",
+            &source.replace(
+                "set(&mut state, &x);",
+                &format!("set(&mut state, &x); {action}"),
+            ),
+        );
+    }
+}
+
+#[test]
+fn borrowing_a_tuple_field_preserves_its_payloadless_variant() {
+    let source = r#"
+        enum Status { Ready, Busy, Failed(i64) }
+        fn inspect(s: &Status) -> void {
+            let x = 3;
+            let r = &x;
+            match (s) { Status::Busy => { drop x; }, _ => {}, }
+            print_i64(*r);
+        }
+        fn main() -> void {
+            let value = (Status::Ready, 0);
+            inspect(&value.0);
+        }
+    "#;
+    assert_eq!(program::run("ready.lang", source), b"3");
+    rejects(
+        "busy.lang",
+        &source.replace("Status::Ready", "Status::Busy"),
+    );
+}
+
+#[test]
+fn container_moves_keep_a_proven_common_variant_without_payload_facts() {
+    let source = r#"
+        fn pass<T>(v: T) -> T { move v }
+        fn show(v: Option<&[u8]>) -> void {
+            match (v) { Option::Some(s) => print(s), Option::None => print("-"), }
+        }
+        fn main() -> void {
+            let items: Array<Option<&[u8]>> = [Option::None, Option::None];
+            for (v in pass(move items)) { show(v); }
+            let fixed: [Option<&[u8]>; 2] = [Option::None, Option::None];
+            show(fixed[1]);
+            let item: Box<Option<&[u8]>> = boxed(Option::None);
+            show(*item);
+            show(unbox(move item));
+            let mixed: Array<Option<&[u8]>> = [Option::None, Option::Some("x")];
+            for (v in move mixed) { show(v); }
+        }
+    "#;
+    assert_eq!(program::run("uniform_enum.lang", source), b"------x");
+}

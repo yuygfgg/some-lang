@@ -1,0 +1,309 @@
+export import ./common;
+import ./code as c;
+import ./parse as parser;
+import ./vm as vm;
+import ./prefix as prefix;
+import /string as str;
+import /utf8 as utf8;
+
+// A Pattern owns its instructions and group names. Neither compilation
+// nor matching retains a reference to the original pattern string.
+export struct Pattern { private program: c::Program; }
+
+// Constructor used by the literal transformation with a checked program.
+export fn precompiled(program: c::Program) -> Pattern {
+    Pattern { program: move program }
+}
+
+export fn compile_flags(pattern: &[u8], flags: u32) -> Result<Pattern, Error> {
+    Result::Ok(precompiled(parser::compile(pattern, flags, false)?))
+}
+
+export fn compile(pattern: &[u8]) -> Result<Pattern, Error> { compile_flags(pattern, 0) }
+
+export fn compile_bytes_flags(pattern: &[u8], flags: u32) -> Result<Pattern, Error> {
+    Result::Ok(precompiled(parser::compile(pattern, flags, true)?))
+}
+
+export fn compile_bytes(pattern: &[u8]) -> Result<Pattern, Error> { compile_bytes_flags(pattern, 0) }
+
+export fn flags(p: &Pattern) -> u32 = .flags { (*p).program.flags }
+export fn is_bytes(p: &Pattern) -> bool = .is_bytes { (*p).program.bytes }
+export fn group_count(p: &Pattern) -> usize = .group_count { (*p).program.groups }
+
+export fn groupindex(p: &Pattern, name: &[u8]) -> Option<usize> = .groupindex {
+    for (n in &(*p).program.names[..]) {
+        if (str::equal(&(*n).text[..], name)) { return Option::Some((*n).id); }
+    }
+    Option::None
+}
+
+export fn groupname(p: &Pattern, id: usize) -> Option<&[u8]> = .groupname {
+    for (n in &(*p).program.names[..]) {
+        if ((*n).id == id) { return Option::Some(&(*n).text[..]); }
+    }
+    Option::None
+}
+
+// Only the original subject and pattern are borrowed. Captures don't point
+// into the scanner, so a caller can keep a match after advancing the cursor.
+export struct Match {
+    private pattern: &Pattern;
+    private subject: &[u8];
+    private hit: c::Hit;
+    private byte_slots: Array<usize>;
+    pos: usize;
+    endpos: usize;
+}
+
+export fn pattern(m: &Match) -> &Pattern = .pattern { (*m).pattern }
+export fn subject(m: &Match) -> &[u8] = .subject { (*m).subject }
+
+export fn lastindex(m: &Match) -> Option<usize> = .lastindex {
+    if ((*m).hit.last == 0) { Option::None } else { Option::Some((*m).hit.last) }
+}
+
+export fn lastgroup(m: &Match) -> Option<&[u8]> = .lastgroup {
+    groupname((*m).pattern, (*m).hit.last)
+}
+
+fn bounds(slots: &[usize], id: usize) -> Option<(usize, usize)> {
+    if (id >= len(slots) / 2 || slots[2*id] == c::unset() || slots[2*id+1] == c::unset()) {
+        return Option::None;
+    }
+    Option::Some((slots[2*id], slots[2*id+1]))
+}
+
+export fn span(m: &Match, id: usize) -> Option<(usize, usize)> = .span {
+    bounds(&(*m).hit.slots[..], id)
+}
+
+export fn byte_span(m: &Match, id: usize) -> Option<(usize, usize)> = .byte_span {
+    if (len(&(*m).byte_slots[..]) == 0) { return span(m, id); }
+    bounds(&(*m).byte_slots[..], id)
+}
+
+export fn start(m: &Match, id: usize) -> Option<usize> = .start {
+    match (span(m, id)) {
+        Option::Some((a, _)) => Option::Some(a),
+        Option::None => Option::None,
+    }
+}
+
+export fn end(m: &Match, id: usize) -> Option<usize> = .end {
+    match (span(m, id)) {
+        Option::Some((_, b)) => Option::Some(b),
+        Option::None => Option::None,
+    }
+}
+
+export fn group(m: &Match, id: usize) -> Option<&[u8]> = .group {
+    match (byte_span(m, id)) {
+        Option::Some((a, b)) => Option::Some(&(*m).subject[a..b]),
+        Option::None => Option::None,
+    }
+}
+
+export fn named(m: &Match, name: &[u8]) -> Option<&[u8]> = .named {
+    match (groupindex((*m).pattern, name)) {
+        Option::Some(id) => group(m, id),
+        Option::None => Option::None,
+    }
+}
+
+export fn whole(m: &Match) -> &[u8] = .whole {
+    match (group(m, 0)) {
+        Option::Some(text) => text,
+        Option::None => abort(),
+    }
+}
+
+export fn groups(m: &Match) -> Array<Option<&[u8]>> = .groups {
+    let @out = array::<Option<&[u8]>>();
+    for (i in 1..group_count((*m).pattern)+1) { push(&mut out, group(m, i)); }
+    move out
+}
+
+export fn groupdict(m: &Match) -> Array<(&[u8], Option<&[u8]>)> = .groupdict {
+    let @out = array::<(&[u8], Option<&[u8]>)>();
+    for (n in &(*(*m).pattern).program.names[..]) {
+        push(&mut out, (&(*n).text[..], group(m, (*n).id)));
+    }
+    move out
+}
+
+export struct Matches {
+    private pattern: &Pattern;
+    private subject: &[u8];
+    private units: Array<u32>;
+    private offsets: Array<usize>;
+    private pos: usize;
+    private endpos: usize;
+    private cursor: usize;
+    private after_empty: bool;
+    private done: bool;
+}
+
+fn unit(text: &[u8], i: usize, bytes: bool) -> Result<(u32, usize), Error> {
+    let b = text[i];
+    if (bytes || b < 128) { return Result::Ok((b as u32, 1)); }
+    match (utf8::decode(text, i)) {
+        Result::Ok(pair) => Result::Ok(pair),
+        Result::Err(e) => Result::Err(Error { offset: e.offset, message: "invalid UTF-8 in subject" }),
+    }
+}
+
+// Keep the prefix before pos for ^, word boundaries and lookbehind. Only
+// the suffix after the first multibyte character needs an offset table.
+export fn finditer_in(p: &Pattern, text: &[u8], pos: usize, endpos: usize) -> Result<Matches, Error> = .finditer_in {
+    let @units = array::<u32>();
+    let @offsets = array::<usize>();
+    let bytes = is_bytes(p);
+    let @i: usize = 0;
+    while (i < len(text)) {
+        let (x, width) = unit(text, i, bytes)?;
+        push(&mut units, x);
+        i += width;
+        if (i != len(&units[..])) { push(&mut offsets, i); }
+    }
+    let n = len(&units[..]);
+    let a = if (pos < n) { pos } else { n };
+    let b = if (endpos < n) { endpos } else { n };
+    Result::Ok(Matches {
+        pattern: p, subject: text, units: move units, offsets: move offsets,
+        pos: a, endpos: b, cursor: a, after_empty: false, done: false
+    })
+}
+
+export fn finditer(p: &Pattern, text: &[u8]) -> Result<Matches, Error> = .finditer {
+    finditer_in(p, text, 0, len(text))
+}
+
+fn translate(slots: &[usize], n: usize, offsets: &[usize]) -> Array<usize> {
+    let @bytes = array::<usize>();
+    if (len(offsets) != 0) {
+        let base = n - len(offsets);
+        for (slot in slots) {
+            let i = *slot;
+            push(&mut bytes, if (i == c::unset() || i <= base) { i } else { offsets[i-base-1] });
+        }
+    }
+    move bytes
+}
+
+fn advance(it: &mut Matches, anchored: bool, full: bool) -> Option<Match> {
+    if ((*it).done) { return Option::None; }
+    let p = (*it).pattern;
+    let hit = match (vm::run(&(*p).program, &(*it).units[..], (*it).cursor,
+                             (*it).endpos, anchored, full, (*it).after_empty)) {
+        Option::None => { (*it).done = true; return Option::None; },
+        Option::Some(h) => move h,
+    };
+    // After an empty match only another empty match at that exact position
+    // is forbidden. A nonempty alternative may still start there.
+    (*it).cursor = hit.slots[1];
+    (*it).after_empty = hit.slots[0] == hit.slots[1];
+    let bytes = translate(&hit.slots[..], len(&(*it).units[..]), &(*it).offsets[..]);
+    Option::Some(Match {
+        pattern: p, subject: (*it).subject, hit: move hit, byte_slots: move bytes,
+        pos: (*it).pos, endpos: (*it).endpos
+    })
+}
+
+impl next<Match>(it: &mut Matches) { advance(it, false, false) }
+
+export fn search_in(p: &Pattern, text: &[u8], pos: usize, endpos: usize) -> Result<Option<Match>, Error> = .search_in {
+    let @it = finditer_in(p, text, pos, endpos)?;
+    Result::Ok(advance(&mut it, false, false))
+}
+
+export fn match_in(p: &Pattern, text: &[u8], pos: usize, endpos: usize) -> Result<Option<Match>, Error> = .match_in {
+    let @it = finditer_in(p, text, pos, endpos)?;
+    Result::Ok(advance(&mut it, true, false))
+}
+
+export fn fullmatch_in(p: &Pattern, text: &[u8], pos: usize, endpos: usize) -> Result<Option<Match>, Error> = .fullmatch_in {
+    let @it = finditer_in(p, text, pos, endpos)?;
+    Result::Ok(advance(&mut it, true, true))
+}
+
+export fn search(p: &Pattern, text: &[u8]) -> Result<Option<Match>, Error> = .search {
+    search_in(p, text, 0, len(text))
+}
+
+// 'match' is a language keyword.
+export fn match_prefix(p: &Pattern, text: &[u8]) -> Result<Option<Match>, Error> = .match_prefix {
+    match_in(p, text, 0, len(text))
+}
+
+export fn fullmatch(p: &Pattern, text: &[u8]) -> Result<Option<Match>, Error> = .fullmatch {
+    fullmatch_in(p, text, 0, len(text))
+}
+
+export fn is_match(p: &Pattern, text: &[u8]) -> Result<bool, Error> = .is_match {
+    // An exact literal needs no capture positions or random access. Run
+    // its prefix automaton directly over the bytes in constant space.
+    if (len(&(*p).program.ops[..]) == 1) {
+        let table = &(*p).program.prefix[..];
+        let bytes = is_bytes(p);
+        let @matched: usize = 0;
+        let @i: usize = 0;
+        // Keep validating the rest of a text subject after a hit.
+        while (i < len(text) && (!bytes || matched < len(table))) {
+            let (x, width) = unit(text, i, bytes)?;
+            if (matched < len(table)) { matched = prefix::extend(table, matched, x); }
+            i += width;
+        }
+        return Result::Ok(matched == len(table));
+    }
+    let it = finditer(p, text)?;
+    match (vm::run(&(*p).program, &it.units[..], 0, it.endpos, false, false, false)) {
+        Option::Some(_) => Result::Ok(true),
+        Option::None => Result::Ok(false),
+    }
+}
+
+// Each row has one entry for a pattern with zero or one capture, and
+// one per group otherwise. Only findall replaces absent groups with "".
+export fn findall(p: &Pattern, text: &[u8]) -> Result<Array<Array<&[u8]>>, Error> = .findall {
+    findall_in(p, text, 0, len(text))
+}
+
+export fn findall_in(p: &Pattern, text: &[u8], pos: usize, endpos: usize) -> Result<Array<Array<&[u8]>>, Error> = .findall_in {
+    let @out = array::<Array<&[u8]>>();
+    let n = group_count(p);
+    let first: usize = if (n == 0) { 0 } else { 1 };
+    let @it = finditer_in(p, text, pos, endpos)?;
+    for (m in &mut it) {
+        let @row = array::<&[u8]>();
+        for (id in first..n+1) {
+            match (group(&m, id)) {
+                Option::Some(s) => push(&mut row, s),
+                Option::None => push(&mut row, ""),
+            }
+        }
+        push(&mut out, move row);
+    }
+    Result::Ok(move out)
+}
+
+export fn split(p: &Pattern, text: &[u8], maxsplit: usize) -> Result<Array<Option<&[u8]>>, Error> = .split {
+    let @out = array::<Option<&[u8]>>();
+    let @last: usize = 0;
+    let @count: usize = 0;
+    let @it = finditer(p, text)?;
+    for (m in &mut it) {
+        match (byte_span(&m, 0)) {
+            Option::Some((a, b)) => {
+                push(&mut out, Option::Some(&text[last..a]));
+                last = b;
+            },
+            Option::None => abort(),
+        }
+        for (id in 1..group_count(p)+1) { push(&mut out, group(&m, id)); }
+        count += 1;
+        if (count == maxsplit) { break; }
+    }
+    push(&mut out, Option::Some(&text[last..]));
+    Result::Ok(move out)
+}

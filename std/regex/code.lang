@@ -1,0 +1,51 @@
+export import ./common;
+
+// The parser and the source transformation both produce this instruction set.
+// All forward skips are measured from the instruction itself, not its successor.
+// A body starts at pc + 1. "after" points just past the closing instruction.
+export enum Category { Digit, Space, Word }
+export enum Term {
+    Literal(u32),
+    Range(u32, u32),          // inclusive endpoints, including e.g. a-a
+    Class(Category, bool)     // category, negated
+}
+export enum Anchor { Start, End, LineStart, LineEnd, Boundary, NonBoundary }
+export enum Mode { Greedy, Lazy, Possessive }
+export enum Op {
+    Char(u32, u32),           // scalar, flags
+    NotChar(u32, u32),        // negated single literal, flags
+    Any(u32),                 // flags
+    Set(usize, usize, bool, u32), // terms[start..end], negated, flags
+    At(Anchor, u32),          // assertion, flags
+    Open(usize), Close(usize), // group numbers start at 1
+    Ref(usize, u32),          // backreference, flags
+    IfUnset(usize, usize),    // group, skip to else branch if unset
+    Split(usize),             // try pc + 1 first, then pc + skip
+    Jump(usize),
+    Repeat(usize, usize, Mode, usize), // min, max, mode, after
+    Again(usize),             // pc - distance points at Repeat
+    Assert(bool, usize, usize), // negative, lookbehind width (0 for forward), after
+    Atomic(usize),            // after
+    End,                      // end of assertion or atomic group
+    Accept
+}
+
+export struct Name { id: usize; text: Array<u8>; }
+export struct Program {
+    prefix: Array<(u32, usize)>; // literal units and overlap lengths
+    ops: Array<Op>;
+    terms: Array<Term>;
+    names: Array<Name>;
+    groups: usize;            // excluding group 0
+    flags: u32;               // effective global flags
+    bytes: bool;
+    minimum: usize;           // lower bound on the number of input units consumed
+}
+
+export fn unlimited() -> usize { 4294967295 }
+
+// The VM reports character (byte in bytes mode) positions. Slots 2*i and
+// 2*i+1 are the bounds of group i, including the whole match at i = 0.
+// An unmatched slot has the value unset(). A last index of 0 means none.
+export fn unset() -> usize { 9223372036854775807 }
+export struct Hit { slots: Array<usize>; last: usize; }

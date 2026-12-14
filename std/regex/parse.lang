@@ -1,0 +1,463 @@
+import ./code;
+import ./prefix as prefix;
+import ./parse_scan as scan;
+import ./parse_set as sets;
+import /string as str;
+
+// Track widths in input units as instructions are emitted. A lookbehind
+// may span up to 2^32-1 units. Saturating one beyond that limit keeps even
+// nested {m,n} products representable, including a later {0}.
+struct Width { lo: usize; hi: usize; }
+
+fn zero() -> Width { Width { lo: 0, hi: 0 } }
+fn cap(n: usize) -> usize {
+    if (n > unlimited()) { unlimited() + 1 } else { n }
+}
+
+fn concat(a: Width, b: Width) -> Width {
+    Width { lo: cap(a.lo + b.lo), hi: cap(a.hi + b.hi) }
+}
+
+fn either(a: Width, b: Width) -> Width {
+    Width {
+        lo: if (a.lo < b.lo) { a.lo } else { b.lo },
+        hi: if (a.hi > b.hi) { a.hi } else { b.hi }
+    }
+}
+
+fn repeated(w: Width, r: scan::Repeat) -> Width {
+    let hi = if (r.hi == unlimited() && w.hi != 0) { unlimited() + 1 }
+        else { cap(w.hi * r.hi) };
+    Width { lo: cap(w.lo * r.lo), hi: hi }
+}
+
+// Group numbers are assigned on opening, widths on closing. Only a numeric
+// condition may refer forward. Record those uses to validate at the end.
+struct Groups {
+    widths: Array<Option<Width>>;
+    names: Array<Name>;
+    forward: Array<(usize, usize)>;
+    bad_lookbehind: Option<(usize, bool)>;
+}
+
+// Like re, finish syntax and group validation before checking lookbehind
+// widths. In particular a malformed suffix takes priority over variable width.
+fn check_groups(groups: &Groups) -> Result<usize, Error> {
+    let count = len(&(*groups).widths[..]);
+    for (i in 0..len(&(*groups).forward[..])) {
+        let (id, at) = (*groups).forward[i];
+        if (id > count) { return Result::Err(Error { offset: at, message: "invalid group reference" }); }
+    }
+    match ((*groups).bad_lookbehind) {
+        Option::Some((at, large)) => {
+            let msg = if (large) { "looks too much behind" } else { "look-behind requires fixed-width pattern" };
+            Result::Err(Error { offset: at, message: msg })
+        },
+        Option::None => Result::Ok(count),
+    }
+}
+
+fn capture(groups: &mut Groups, at: usize) -> Result<usize, Error> {
+    if (len(&(*groups).widths[..]) + 1 >= scan::group_limit()) {
+        return Result::Err(Error { offset: at, message: "too many groups" });
+    }
+    push(&mut (*groups).widths, Option::None);
+    Result::Ok(len(&(*groups).widths[..]))
+}
+
+fn find_name(groups: &Groups, name: &[u8]) -> usize {
+    for (i in 0..len(&(*groups).names[..])) {
+        if (str::equal(name, &(*groups).names[i].text[..])) {
+            return (*groups).names[i].id;
+        }
+    }
+    0
+}
+
+fn named_capture(c: &mut scan::Cursor, groups: &mut Groups) -> Result<usize, Error> {
+    let at = (*c).pos;
+    let name = scan::name(c, 62)?;
+    scan::identifier(name, (*c).bytes, at)?;
+    if (find_name(&*groups, name) != 0) {
+        return Result::Err(Error { offset: at, message: "redefinition of group name" });
+    }
+    let @text = array::<u8>();
+    for (b in name) { push(&mut text, *b); }
+    let id = capture(groups, at)?;
+    push(&mut (*groups).names, Name { id: id, text: move text });
+    Result::Ok(id)
+}
+
+fn group_id(name: &[u8], bytes: bool, at: usize, groups: &Groups) -> Result<usize, Error> {
+    scan::identifier(name, bytes, at)?;
+    let id = find_name(groups, name);
+    if (id == 0) { return Result::Err(Error { offset: at, message: "unknown group name" }); }
+    Result::Ok(id)
+}
+
+// 'barrier' is the first group opened inside the outermost enclosing
+// lookbehind, or zero when no such assertion is open.
+fn reference(groups: &Groups, id: usize, at: usize, barrier: usize, end: usize) -> Result<Width, Error> {
+    if (id > len(&(*groups).widths[..])) {
+        return Result::Err(Error { offset: at + 1, message: "invalid group reference" });
+    }
+    match ((*groups).widths[id-1]) {
+        Option::None => Result::Err(Error { offset: at, message: "cannot refer to an open group" }),
+        Option::Some(w) => {
+            if (barrier != 0 && id >= barrier) {
+                return Result::Err(Error { offset: end, message: "cannot refer to group defined in the same lookbehind subpattern" });
+            }
+            Result::Ok(w)
+        },
+    }
+}
+
+fn condition(c: &mut scan::Cursor, groups: &mut Groups, barrier: usize) -> Result<usize, Error> {
+    let at = (*c).pos;
+    let name = scan::name(c, 41)?;
+    let @id: usize = 0;
+    if (scan::digit(name[0])) {
+        id = scan::group_number(name, at)?;
+        if (id == 0) { return Result::Err(Error { offset: at, message: "bad group number" }); }
+        if (id > len(&(*groups).widths[..])) { push(&mut (*groups).forward, (id, at)); }
+    } else { id = group_id(name, (*c).bytes, at, &*groups)?; }
+    if (barrier != 0) {
+        if (id > len(&(*groups).widths[..])) {
+            return Result::Err(Error { offset: (*c).pos, message: "cannot refer to an open group" });
+        }
+        reference(&*groups, id, (*c).pos, barrier, (*c).pos)?;
+    }
+    Result::Ok(id)
+}
+
+enum Kind {
+    Plain(bool), Capture(usize), Atomic, Assertion(bool, bool), Conditional(usize)
+}
+enum Header {
+    Begin(Kind, u32), Reference(usize, Width), Global(u32)
+}
+
+fn header(c: &mut scan::Cursor, groups: &mut Groups, flags: u32, barrier: usize) -> Result<Header, Error> {
+    (*c).pos += 1; // '('
+    if (!scan::eat(c, 63)) {
+        let id = capture(groups, (*c).pos - 1)?;
+        return Result::Ok(Header::Begin(Kind::Capture(id), flags));
+    }
+    let question = (*c).pos - 1;
+    if ((*c).pos == len((*c).data)) {
+        return Result::Err(Error { offset: (*c).pos, message: "unexpected end of pattern" });
+    }
+    if (scan::eat(c, 58)) { return Result::Ok(Header::Begin(Kind::Plain(false), flags)); }
+    if (scan::eat(c, 62)) { return Result::Ok(Header::Begin(Kind::Atomic, flags)); }
+    if (scan::eat(c, 80)) { // (?P<...>...) or (?P=...)
+        scan::extension(*c)?;
+        if (scan::eat(c, 60)) {
+            return Result::Ok(Header::Begin(Kind::Capture(named_capture(c, groups)?), flags));
+        }
+        if (scan::eat(c, 61)) {
+            let at = (*c).pos;
+            let name = scan::name(c, 41)?;
+            let id = group_id(name, (*c).bytes, at, &*groups)?;
+            let w = reference(&*groups, id, at, barrier, (*c).pos)?;
+            return Result::Ok(Header::Reference(id, w));
+        }
+        if ((*c).pos == len((*c).data)) {
+            return Result::Err(Error { offset: (*c).pos, message: "unexpected end of pattern" });
+        }
+        return Result::Err(Error { offset: question, message: "unknown extension ?P" });
+    }
+    if (scan::eat(c, 40)) {
+        return Result::Ok(Header::Begin(Kind::Conditional(condition(c, groups, barrier)?), flags));
+    }
+    let behind = scan::eat(c, 60);
+    let b = scan::peek(*c);
+    if (b == 61 || b == 33) {
+        (*c).pos += 1;
+        return Result::Ok(Header::Begin(Kind::Assertion(b == 33, behind), flags));
+    }
+    if (behind) {
+        scan::extension(*c)?;
+        if ((*c).pos == len((*c).data)) {
+            return Result::Err(Error { offset: (*c).pos, message: "unexpected end of pattern" });
+        }
+        return Result::Err(Error { offset: question, message: "unknown extension ?<" });
+    }
+    match (scan::inline_flags(c, flags)?) {
+        scan::Flags::Global(add) => Result::Ok(Header::Global(add)),
+        scan::Flags::Scoped(bits) => Result::Ok(Header::Begin(Kind::Plain(true), bits)),
+    }
+}
+
+// Each frame records a branch under construction. A group is reduced to
+// a single repeatable atom on ')'. Pattern depth does not use the host stack.
+struct Scope {
+    kind: Kind;
+    flags: u32;
+    barrier: usize;
+    offset: usize;
+    entry: usize;
+    branch: usize;
+    jump: usize;
+    scoped: usize; // earliest branch-relative offset of a nested flag group
+    alternatives: Width;
+    sequence: Width;
+}
+
+fn begin(ops: &mut Array<Op>, kind: Kind, flags: u32, barrier: usize, offset: usize) -> Scope {
+    let entry = len(&ops[..]);
+    match (kind) {
+        Kind::Plain(_) => {},
+        Kind::Capture(id) => push(ops, Op::Open(id)),
+        _ => push(ops, Op::Jump(0)), // patched when the group is closed
+    }
+    Scope {
+        kind: kind, flags: flags, barrier: barrier, offset: offset,
+        entry: entry, branch: len(&ops[..]), jump: 0, scoped: unset(),
+        alternatives: zero(), sequence: zero()
+    }
+}
+
+// Relative jumps in a complete atom or alternative remain valid when
+// prepending its Repeat or Split. No instruction enters the middle of it.
+fn prepend(ops: &mut Array<Op>, at: usize, instruction: Op) -> void {
+    let @i = len(&ops[..]);
+    push(ops, instruction);
+    while (i > at) {
+        ops[i] = ops[i-1];
+        i -= 1;
+    }
+    ops[at] = instruction;
+}
+
+// Link the pending exits through the Jump operands. At the final branch
+// we know the target and replace each link with its forward distance.
+fn alternate(ops: &mut Array<Op>, f: &mut Scope, at: usize) -> Result<void, Error> {
+    let start = (*f).branch;
+    let n = len(&ops[..]);
+    match ((*f).kind) {
+        Kind::Conditional(id) => {
+            if ((*f).jump != 0) {
+                return Result::Err(Error { offset: at, message: "conditional backref with more than two branches" });
+            }
+            ops[(*f).entry] = Op::IfUnset(id, n + 1 - (*f).entry);
+        },
+        _ => prepend(ops, start, Op::Split(n + 2 - start)),
+    }
+    if ((*f).jump == 0) { (*f).alternatives = (*f).sequence; }
+    else { (*f).alternatives = either((*f).alternatives, (*f).sequence); }
+    (*f).sequence = zero();
+    push(ops, Op::Jump((*f).jump));
+    (*f).branch = len(&ops[..]);
+    (*f).jump = (*f).branch - 1;
+    Result::Ok(())
+}
+
+fn finish(ops: &mut Array<Op>, terms: &mut Array<Term>, groups: &mut Groups, f: Scope) -> Width {
+    let @width = f.sequence;
+    if (f.jump != 0) {
+        width = either(f.alternatives, width);
+        let @jump = f.jump;
+        let end = len(&ops[..]);
+        while (jump != 0) {
+            let link = match (ops[jump]) { Op::Jump(next) => next, _ => abort(), };
+            ops[jump] = Op::Jump(end - jump);
+            jump = link;
+        }
+        let start = match (f.kind) {
+            Kind::Plain(_) => f.entry,
+            Kind::Conditional(_) => f.branch, // never combine conditional arms
+            _ => f.entry + 1,
+        };
+        if (start < f.branch && f.scoped != 0) {
+            sets::optimize(ops, terms, start, f.branch, f.flags, f.scoped);
+        }
+    }
+    let end = len(&ops[..]);
+    match (f.kind) {
+        Kind::Plain(_) => {},
+        Kind::Capture(id) => {
+            (*groups).widths[id-1] = Option::Some(width);
+            push(ops, Op::Close(id));
+        },
+        Kind::Atomic => {
+            ops[f.entry] = Op::Atomic(end + 1 - f.entry);
+            push(ops, Op::End);
+        },
+        Kind::Assertion(negative, behind) => {
+            if (behind && (width.lo > unlimited() || width.lo != width.hi)) {
+                let first = match ((*groups).bad_lookbehind) {
+                    Option::Some((at, _)) => f.offset < at,
+                    Option::None => true,
+                };
+                if (first) {
+                    (*groups).bad_lookbehind = Option::Some((f.offset, width.lo > unlimited()));
+                }
+            }
+            let distance = if (behind) { width.lo } else { 0 };
+            ops[f.entry] = Op::Assert(negative, distance, end + 1 - f.entry);
+            push(ops, Op::End);
+            width = zero();
+        },
+        Kind::Conditional(id) => {
+            if (f.jump == 0) {
+                ops[f.entry] = Op::IfUnset(id, end - f.entry);
+                width.lo = 0; // omitted else means the empty branch
+            }
+        },
+    }
+    width
+}
+
+// Hold the last atom's width out of the running sum until its quantifier
+// (if any) is known. Anchors are neither repeatable nor consuming.
+enum Last { Empty, Atom(usize, Width), Repeated(Width) }
+
+fn quantify(ops: &mut Array<Op>, last: Last, r: scan::Repeat, at: usize) -> Result<Last, Error> {
+    match (last) {
+        Last::Empty => Result::Err(Error { offset: at, message: "nothing to repeat" }),
+        Last::Repeated(_) => Result::Err(Error { offset: at, message: "multiple repeat" }),
+        Last::Atom(start, w) => {
+            let after = len(&ops[..]) + 2 - start;
+            prepend(ops, start, Op::Repeat(r.lo, r.hi, r.mode, after));
+            push(ops, Op::Again(after - 1));
+            Result::Ok(Last::Repeated(repeated(w, r)))
+        },
+    }
+}
+
+fn leaf(c: &mut scan::Cursor, ops: &mut Array<Op>, terms: &mut Array<Term>,
+        groups: &Groups, flags: u32, barrier: usize) -> Result<Last, Error> {
+    let start = len(&ops[..]);
+    let at = (*c).pos;
+    let b = scan::peek(*c);
+    let instruction = if (b == 46) {
+        (*c).pos += 1;
+        Op::Any(flags)
+    } else if (b == 91) {
+        scan::character_set(c, terms, flags)?
+    } else if (b == 94 || b == 36) {
+        (*c).pos += 1;
+        let anchor = if (b == 94) { Anchor::LineStart } else { Anchor::LineEnd };
+        push(ops, Op::At(anchor, flags));
+        return Result::Ok(Last::Empty);
+    } else {
+        match (scan::token(c, false)?) {
+            scan::Token::Literal(x) => Op::Char(x, flags),
+            scan::Token::Class(kind, negative) => {
+                let i = len(&terms[..]);
+                push(terms, Term::Class(kind, negative));
+                Op::Set(i, i + 1, false, flags)
+            },
+            scan::Token::At(anchor) => {
+                push(ops, Op::At(anchor, flags));
+                return Result::Ok(Last::Empty);
+            },
+            scan::Token::Reference(id) => {
+                let w = reference(groups, id, at, barrier, (*c).pos)?;
+                push(ops, Op::Ref(id, flags));
+                return Result::Ok(Last::Atom(start, w));
+            },
+        }
+    };
+    push(ops, instruction);
+    Result::Ok(Last::Atom(start, Width { lo: 1, hi: 1 }))
+}
+
+export fn compile(pattern: &[u8], flags: u32, bytes: bool) -> Result<Program, Error> {
+    let @c = scan::cursor(pattern, bytes)?;
+    let @ops = array::<Op>();
+    let @terms = array::<Term>();
+    let @groups = Groups { widths: [], names: [], forward: [], bad_lookbehind: Option::None };
+    let @stack = array::<Scope>();
+    let @raw = flags;
+    let @f = begin(&mut ops, Kind::Plain(false), scan::effective(raw, bytes), 0, 0);
+    let @initial = true;
+    let @last = Last::Empty;
+    while (true) {
+        scan::skip(&mut c, f.flags)?;
+        let at = c.pos;
+        let b = scan::peek(c);
+        if (b == 42 || b == 43 || b == 63 || b == 123) {
+            match (scan::repeat(&mut c)?) {
+                Option::Some(r) => {
+                    last = quantify(&mut ops, last, r, at)?;
+                    continue;
+                },
+                Option::None => {},
+            }
+        }
+        match (last) {
+            Last::Atom(_, w) => { f.sequence = concat(f.sequence, w); },
+            Last::Repeated(w) => { f.sequence = concat(f.sequence, w); },
+            Last::Empty => {},
+        }
+        last = Last::Empty;
+        if (at == len(pattern)) { break; }
+        if (b == 40) {
+            match (header(&mut c, &mut groups, f.flags, f.barrier)?) {
+                Header::Begin(kind, scoped) => {
+                    let @barrier = f.barrier;
+                    match (kind) {
+                        Kind::Assertion(_, true) => {
+                            if (barrier == 0) { barrier = len(&groups.widths[..]) + 1; }
+                        },
+                        _ => {},
+                    }
+                    push(&mut stack, f);
+                    f = begin(&mut ops, kind, scoped, barrier, at);
+                },
+                Header::Reference(id, w) => {
+                    last = Last::Atom(len(&ops[..]), w);
+                    push(&mut ops, Op::Ref(id, f.flags));
+                },
+                Header::Global(add) => {
+                    if (!initial) {
+                        return Result::Err(Error { offset: at, message: "global flags not at the start of the expression" });
+                    }
+                    raw = raw | add;
+                    f.flags = scan::effective(raw, bytes);
+                    f.offset = at;
+                    continue;
+                },
+            }
+        } else if (b == 41) {
+            let depth = len(&stack[..]);
+            if (depth == 0) { break; }
+            c.pos += 1;
+            // Scoped groups have no bytecode wrapper. Preserve their
+            // boundary for prefix comparison, even for (?i:) or when the
+            // effective flags do not change. A plain group is flattened.
+            let scoped = match (f.kind) {
+                Kind::Plain(true) => 0,
+                Kind::Plain(false) => f.scoped,
+                _ => unset(),
+            };
+            let entry = f.entry;
+            last = Last::Atom(entry, finish(&mut ops, &mut terms, &mut groups, f));
+            f = remove(&mut stack, depth - 1);
+            if (scoped != unset()) {
+                let limit = entry - f.branch + scoped;
+                if (limit < f.scoped) { f.scoped = limit; }
+            }
+        } else if (b == 124) {
+            c.pos += 1;
+            alternate(&mut ops, &mut f, at)?;
+        } else {
+            last = leaf(&mut c, &mut ops, &mut terms, &groups, f.flags, f.barrier)?;
+        }
+        initial = false;
+    }
+    if (len(&stack[..]) != 0) {
+        return Result::Err(Error { offset: f.offset, message: "missing ), unterminated subpattern" });
+    }
+    scan::check_flags(raw, bytes, f.offset)?;
+    if (c.pos != len(pattern)) { return Result::Err(Error { offset: c.pos, message: "unbalanced parenthesis" }); }
+    let width = finish(&mut ops, &mut terms, &mut groups, f);
+    let count = check_groups(&groups)?;
+    push(&mut ops, Op::Accept);
+    let (head, tail) = prefix::extract(move ops);
+    Result::Ok(Program {
+        prefix: move head, ops: move tail, terms: move terms, names: move groups.names,
+        groups: count, flags: f.flags, bytes: bytes, minimum: width.lo
+    })
+}

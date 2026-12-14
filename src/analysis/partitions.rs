@@ -125,6 +125,13 @@ impl PartitionKey {
             .unwrap_or(ObservationLabel::Inactive)
     }
 
+    /// Forget a consumed enum value. Frame states have their own transfer rules.
+    pub(super) fn clear_tag(&mut self, position: usize) {
+        if let Some(tag @ ObservationLabel::Tag(_)) = self.labels.get_mut(position) {
+            *tag = ObservationLabel::Inactive;
+        }
+    }
+
     /// Return a copy with `label` installed at `position`.
     ///
     /// Short keys are padded with `Inactive`; the result is positional and is

@@ -787,6 +787,11 @@ pub(super) struct DropAccess {
 /// Immutable prepared shape for one abstract context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextShape {
+    /// The program's immutable byte strings are readable on every path,
+    /// including paths on which no literal expression has executed.
+    pub(super) literal_pool: Option<(SlotId, StorageRoleId, AllocationRoleId)>,
+    /// Direct loans of immutable byte strings, including imported bodies.
+    literal_loans: BTreeSet<LoanRoleId>,
     /// Exact lengths of inline arrays and immutable array literals.
     pub(super) fixed_array_lengths: BTreeMap<SlotId, u64>,
     pub(super) construction_locals: BTreeSet<LocalId>,
@@ -842,7 +847,8 @@ pub struct ContextShape {
     split_at_result_slots: BTreeSet<SlotId>,
     matrix_slots: BTreeSet<SlotId>,
     row_view_slots: BTreeSet<SlotId>,
-    owned_array_slots: BTreeSet<SlotId>,
+    /// Number of consecutive Array layers at each owned array handle.
+    owned_array_slots: BTreeMap<SlotId, u32>,
     variant_observations: Vec<VariantObservation>,
     /// Erased function values have a fixed coordinate after the enum and
     /// frame positions. A collection can hold several bodies at once and
@@ -853,6 +859,8 @@ pub struct ContextShape {
     claim_slots: BTreeSet<SlotId>,
     generator_frame_slots: BTreeSet<SlotId>,
     variant_position_by_slot: BTreeMap<SlotId, usize>,
+    /// Nested enum carriers with reference payloads, indexed by each ancestor.
+    pub(super) nested_tags: BTreeMap<SlotId, Vec<(SlotId, usize)>>,
     variant_position_by_local: BTreeMap<LocalId, usize>,
     pub(super) boolean_slots: BTreeSet<SlotId>,
     pub(super) boolean_literals: BTreeMap<crate::ids::ConstantId, bool>,
@@ -1266,6 +1274,7 @@ impl ContextShape {
         }
         self.loan_modes
             .extend(other.loan_modes.iter().map(|(loan, mode)| (*loan, *mode)));
+        self.literal_loans.extend(&other.literal_loans);
         self.writable_slots
             .extend(other.writable_slots.iter().copied());
         for (slot, fields) in &other.env_field_slots {
@@ -1279,7 +1288,7 @@ impl ContextShape {
         self.box_slots.extend(other.box_slots.iter().copied());
         self.claim_slots.extend(other.claim_slots.iter().copied());
         self.owned_array_slots
-            .extend(other.owned_array_slots.iter().copied());
+            .extend(other.owned_array_slots.iter().map(|(&s, &d)| (s, d)));
         self.generator_frame_slots
             .extend(other.generator_frame_slots.iter().copied());
     }
@@ -1774,11 +1783,15 @@ impl ContextShape {
     /// Whether a prepared slot holds an owned `Array` handle whose backing
     /// cells are separate from the handle value.
     pub fn is_owned_array_slot(&self, slot: SlotId) -> bool {
-        self.owned_array_slots.contains(&slot)
-            || self
-                .foreign_schema
-                .as_ref()
-                .is_some_and(|schema| schema.owned_array_slots.contains(&slot))
+        self.array_depth(slot) != 0
+    }
+
+    pub(super) fn array_depth(&self, slot: SlotId) -> u32 {
+        self.owned_array_slots
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.owned_array_slots.get(&slot))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(super) fn fixed_array_length(&self, slot: SlotId) -> Option<u64> {
@@ -1851,6 +1864,26 @@ impl ContextShape {
     /// `Inactive`, and keys of a foreign width become all `Inactive`.
     pub fn canonical_partition_key(&self, key: &PartitionKey) -> PartitionKey {
         key.padded_for_width(self.variant_position_count() + self.callable_locals.len())
+    }
+
+    pub(super) fn observe_field_tag(
+        &mut self,
+        slot: SlotId,
+        labels: Vec<ObservationLabel>,
+    ) -> usize {
+        if let Some(&position) = self.variant_position_by_slot.get(&slot) {
+            return position;
+        }
+        let position = self.push_observation(None, slot, labels);
+        let mut current = slot;
+        while let Some(parent) = self.field_parent(current) {
+            self.nested_tags
+                .entry(parent)
+                .or_default()
+                .push((slot, position));
+            current = parent;
+        }
+        position
     }
 
     fn push_observation(
@@ -2031,6 +2064,30 @@ impl ContextShape {
     /// The prepared entry state for this context.
     pub fn entry_state(&self) -> &AbstractState {
         &self.entry_state
+    }
+
+    pub(super) fn literal_facts(&self) -> impl Iterator<Item = MustFact> {
+        self.literal_pool
+            .into_iter()
+            .flat_map(|(slot, storage, _)| {
+                [
+                    MustFact::full(slot),
+                    MustFact::can_read(slot),
+                    MustFact::valid_storage(storage),
+                ]
+            })
+    }
+
+    pub(super) fn is_literal_target(&self, slot: SlotId) -> bool {
+        self.literal_pool.is_some_and(|(s, _, _)| s == slot)
+    }
+
+    pub(super) fn is_literal_loan(&self, loan: LoanRoleId) -> bool {
+        self.literal_loans.contains(&loan)
+            || self
+                .foreign_schema
+                .as_ref()
+                .is_some_and(|s| s.literal_loans.contains(&loan))
     }
 
     /// The prepared exit obligations.
@@ -2244,6 +2301,9 @@ impl ContextShapeBuilder {
 
     /// Bind a borrow program point to its reserved loan roles and mode.
     pub fn borrow(mut self, point: ProgramPoint, roles: BorrowRoles, mode: RefMode) -> Self {
+        if roles.static_target.is_some() {
+            self.shape.literal_loans.insert(roles.loan);
+        }
         self.shape.loan_modes.insert(roles.loan, mode);
         self.shape.borrow_modes.insert(point, mode);
         self.shape.borrows.insert(point, roles);
@@ -2485,8 +2545,12 @@ impl ContextShapeBuilder {
     }
 
     /// Mark a slot as an owned `Array` handle.
-    pub fn owned_array_slot(mut self, slot: SlotId) -> Self {
-        self.shape.owned_array_slots.insert(slot);
+    pub fn owned_array_slot(self, slot: SlotId) -> Self {
+        self.array_with_depth(slot, 1)
+    }
+
+    pub(super) fn array_with_depth(mut self, slot: SlotId, depth: u32) -> Self {
+        self.shape.owned_array_slots.insert(slot, depth);
         self
     }
 
@@ -2572,7 +2636,7 @@ impl ContextShapeBuilder {
 
     /// Finish the immutable shape.
     pub fn build(mut self) -> ContextShape {
-        let mut must = BTreeSet::new();
+        let mut must = BTreeSet::from_iter(self.shape.literal_facts());
         for (slot, mode) in &self.parameters {
             must.insert(MustFact::full(*slot));
             must.insert(MustFact::owns(*slot));

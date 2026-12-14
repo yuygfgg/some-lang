@@ -184,8 +184,8 @@ fn arithmetic_and_loop_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 53,
-            facts: 359,
-            processed_items: 75,
+            facts: 313,
+            processed_items: 70,
         },
     );
 }
@@ -200,8 +200,8 @@ fn closure_measurement_is_deterministic() {
             contexts: 3,
             waiters: 2,
             partition_entries: 79,
-            facts: 625,
-            processed_items: 77,
+            facts: 600,
+            processed_items: 73,
         },
     );
 }
@@ -216,8 +216,8 @@ fn generator_measurement_is_deterministic() {
             contexts: 2,
             waiters: 0,
             partition_entries: 225,
-            facts: 6498,
-            processed_items: 263,
+            facts: 4697,
+            processed_items: 189,
         },
     );
 }
@@ -232,8 +232,8 @@ fn recursion_measurement_is_deterministic() {
             contexts: 4,
             waiters: 5,
             partition_entries: 155,
-            facts: 1081,
-            processed_items: 183,
+            facts: 854,
+            processed_items: 164,
         },
     );
 }
@@ -248,7 +248,7 @@ fn array_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 47,
-            facts: 362,
+            facts: 316,
             processed_items: 45,
         },
     );
@@ -268,4 +268,31 @@ fn row_pipeline_measurement_is_deterministic_and_sane() {
     println!(
         "measure row_pipeline bounds: contexts < 1000, waiters < 1000, partition-entries > 0, facts > 0, work-items > 0"
     );
+}
+
+#[test]
+fn equivalent_literal_calls_reuse_the_same_context() {
+    let checked = program::checked(
+        "literal_calls.lang",
+        r#"
+        fn choose(a: &[u8], b: &[u8]) -> &[u8] {
+            if (len(a) == 0) { b } else { a }
+        }
+        fn main() -> void {
+            let kept = choose("a", "b");
+            print(choose("c", "d"));
+            print(choose("", "e"));
+            print(kept);
+        }
+        "#,
+    );
+    let choose = program::body_id(&checked.program, "choose");
+    let calls = checked
+        .report
+        .analysis
+        .contexts
+        .iter()
+        .filter(|(_, c)| c.key().body == choose)
+        .count();
+    assert_eq!(calls, 1);
 }

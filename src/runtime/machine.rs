@@ -128,9 +128,25 @@ struct PlaceRef {
     allocation: AllocationId,
     footprint: BTreeSet<CellId>,
     authority: BTreeSet<LoanInstanceId>,
+    /// A shared descriptor on the path forbids exclusive access even
+    /// after a later dereference changes the active loan.
+    read_only: bool,
     sequence: Option<SequenceRef>,
     /// True for a direct compiler temporary destination.
     temporary: bool,
+}
+
+impl PlaceRef {
+    fn require_writable(&self) -> ExecResult<()> {
+        if self.read_only {
+            return Err(ResourceError::new(
+                ResourceErrorKind::SharedConflict,
+                "cannot use a reference exclusively through a shared borrow",
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 /// An ordered contiguous sequence range resolved from an array or slice.
@@ -798,6 +814,7 @@ impl<'a> Machine<'a> {
             ),
             OperationKind::Drop { target, reason } => {
                 let target = self.resolve_place(body, index, *target)?;
+                target.require_writable()?;
                 if self.storage.is_live(target.cell)
                     && matches!(
                         self.storage.cell(target.cell).map(|cell| &cell.state),
@@ -1171,6 +1188,24 @@ impl<'a> Machine<'a> {
         self.resolve_place_value(body, index, place)
     }
 
+    fn follow_reference(
+        &self,
+        cell: CellId,
+        reference: &ReferenceValue,
+        authority: &mut BTreeSet<LoanInstanceId>,
+    ) -> ExecResult<()> {
+        self.validate_reference(reference)?;
+        // An enclosing borrow authorizes reading the descriptor. The
+        // descriptor's own loans govern access to its referent. Retaining
+        // both would pin the outer record for every returned subslice.
+        if !authority.is_empty() {
+            self.check_access(cell, false, authority)?;
+            authority.clear();
+        }
+        authority.extend(reference.loans.iter().copied());
+        Ok(())
+    }
+
     fn resolve_place_value(
         &mut self,
         body: &TypedBody,
@@ -1187,6 +1222,7 @@ impl<'a> Machine<'a> {
                 .map(|declaration| declaration.role == crate::mir::LocalRole::Temporary)
                 .unwrap_or(false);
         let mut authority = BTreeSet::new();
+        let mut read_only = false;
         let mut sequence: Option<SequenceRef> = None;
 
         for projection in &place.projections {
@@ -1274,8 +1310,8 @@ impl<'a> Machine<'a> {
                 },
                 Projection::Dereference => match self.storage.value(cell)? {
                     RuntimeValue::Reference(reference) => {
-                        self.validate_reference(reference)?;
-                        authority.extend(reference.loans.iter().copied());
+                        self.follow_reference(cell, reference, &mut authority)?;
+                        read_only |= reference.mode == RefMode::Shared;
                         sequence = if reference.elements.is_some() {
                             let element_ty = self.sequence_element_type(reference)?;
                             reference.elements.as_ref().map(|elements| SequenceRef {
@@ -1322,8 +1358,8 @@ impl<'a> Machine<'a> {
                     } else {
                         if let RuntimeValue::Reference(reference) = self.storage.value(cell)? {
                             if reference.elements.is_some() {
-                                self.validate_reference(reference)?;
-                                authority.extend(reference.loans.iter().copied());
+                                self.follow_reference(cell, reference, &mut authority)?;
+                                read_only |= reference.mode == RefMode::Shared;
                             }
                         }
                         let length = self.index_cells_at(cell, span)?.len();
@@ -1342,7 +1378,13 @@ impl<'a> Machine<'a> {
                 Projection::Subslice { start, end } => {
                     let source = match sequence.take() {
                         Some(sequence) => sequence,
-                        None => self.sequence_at(cell, span)?,
+                        None => {
+                            if let RuntimeValue::Reference(reference) = self.storage.value(cell)? {
+                                self.follow_reference(cell, reference, &mut authority)?;
+                                read_only |= reference.mode == RefMode::Shared;
+                            }
+                            self.sequence_at(cell, span)?
+                        }
                     };
                     let length = source.cells.len();
                     let start_position = self.sequence_bound(index, *start, 0, span)?;
@@ -1403,6 +1445,7 @@ impl<'a> Machine<'a> {
             allocation,
             footprint,
             authority,
+            read_only: self.resource_checks && read_only,
             sequence,
             temporary,
         })
@@ -1982,6 +2025,7 @@ impl<'a> Machine<'a> {
     }
 
     fn ensure_vacant(&mut self, destination: &PlaceRef) -> ExecResult<()> {
+        destination.require_writable()?;
         if !self.storage.is_live(destination.cell) {
             return Err(InterpreterError::Resource(ResourceError::new(
                 ResourceErrorKind::StaleReference,
@@ -2123,7 +2167,16 @@ impl<'a> Machine<'a> {
         address.remove(&cell);
         for loan in self.loans.ancestor_closure(authority) {
             self.loans.add_target_cells(loan, &access);
-            self.loans.add_address_cells(loan, &address);
+            // The inline components require a stable address only if their
+            // containing cell does. A loan of an array handle covers its
+            // elements for access while allowing their allocation to grow.
+            if self
+                .loans
+                .get(loan)
+                .is_some_and(|grant| grant.address_requirements.contains(&cell))
+            {
+                self.loans.add_address_cells(loan, &address);
+            }
             self.permissions.extend_delegation(loan, &access);
         }
     }
@@ -2149,6 +2202,7 @@ impl<'a> Machine<'a> {
         destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<()> {
+        source.require_writable()?;
         if source.cell == destination.cell {
             return Ok(());
         }
@@ -2390,6 +2444,9 @@ impl<'a> Machine<'a> {
         target_allocation: AllocationId,
         holder: ValueOccurrenceId,
     ) -> ExecResult<(Arc<BTreeSet<CellId>>, LoanInstanceId)> {
+        if mode == RefMode::Exclusive {
+            source.require_writable()?;
+        }
         let mut address_requirements = BTreeSet::new();
         let region = if let Some(sequence) = &source.sequence {
             let mut target_cells = BTreeSet::new();

@@ -181,6 +181,7 @@ impl Machine<'_> {
                         BTreeSet::new()
                     },
                     authority: taken.authority,
+                    read_only: false,
                     sequence: None,
                     temporary: false,
                 };

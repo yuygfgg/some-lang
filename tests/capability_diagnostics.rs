@@ -471,3 +471,35 @@ fn cli_prints_specific_codes_once_and_keeps_the_rejection_exit_status() {
     assert!(text.contains("refs.lang:1:"), "{text}");
     assert!(text.contains("&mut *p"), "{text}");
 }
+
+#[test]
+fn only_effects_on_paths_to_the_saved_write_can_invalidate_it() {
+    let valid = r#"
+        struct S { value: u32; }
+        fn number(n: u32) -> Result<u32, bool> {
+            if (n == 0) { return Result::Err(false); }
+            Result::Ok(n)
+        }
+        fn test(n: u32) -> Result<u32, bool> {
+            let @s = S { value: 0 };
+            s.value = number(n)?;
+            s.value += if (n == 1) { drop s; return Result::Err(true); } else { number(2)? };
+            Result::Ok(s.value)
+        }
+        fn main() -> void { test(0); test(1); test(2); }
+    "#;
+    let program = compile_source("return_in_assignment.lang", valid).unwrap();
+    analyze_main(&program, &AnalysisLimits::default()).unwrap();
+
+    let invalid = r#"
+        fn shift(a: &mut Array<i64>) -> Result<i64, bool> { Result::Ok(remove(a, 0)) }
+        fn test() -> Result<void, bool> {
+            let @a: Array<i64> = [1, 2];
+            a[0] = shift(&mut a)?;
+            Result::Ok(())
+        }
+        fn main() -> void { test(); }
+    "#;
+    let errors = compile_source("invalid_try_assignment.lang", invalid).unwrap_err();
+    assert!(errors.iter().any(|d| d.code.code() == "C009"));
+}

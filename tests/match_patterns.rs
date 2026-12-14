@@ -425,6 +425,40 @@ fn tuple_patterns_destructure_in_let_and_match() {
 }
 
 #[test]
+fn copied_enum_payloads_in_a_tuple_are_fresh_on_each_iteration() {
+    let source = r#"
+        fn item(x: i64) -> Result<Option<i64>, bool> {
+            if (x > 0) { return Result::Ok(Option::Some(x)); }
+            if (x == 0) { return Result::Ok(Option::None); }
+            Result::Err(false)
+        }
+        fn pairs() -> Result<void, bool> {
+            let @items = array::<Option<i64>>();
+            for (i in 0..2) {
+                let a = item(1)?;
+                let b = item(2)?;
+                match ((a, b)) {
+                    (Option::Some(x), Option::Some(y)) => {
+                        push(&mut items, Option::Some(x + y));
+                        continue;
+                    },
+                    _ => {},
+                }
+            }
+            print_i64(len(&items[..]) as i64);
+            Result::Ok(())
+        }
+        fn main() -> void { pairs(); }
+    "#;
+    let program = compile_source("tuple_loop.lang", source).expect("compile");
+    let checked = check_main(program, &AnalysisLimits::default()).expect("check");
+    assert!(matches!(
+        execute_checked(&checked, ExecutionLimits::unlimited()),
+        ExecutionOutcome::Returned { output, .. } if output == b"2"
+    ));
+}
+
+#[test]
 fn a_single_variant_with_irrefutable_payloads_can_bind_in_let_and_for() {
     let source = r#"
         enum Item { Number(i64), }

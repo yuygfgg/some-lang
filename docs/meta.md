@@ -391,6 +391,7 @@ Message sizes include encoding and source locations.
 A syntax tree can exceed the reply budget even when the input fits. If you
 hit that limit, parse smaller fragments or inspect the input with `m::bytes`.
 
-See the [JSON guide](../std/json/README.md), the
+See [regular expression literals](../std/regex/README.md), the
+[JSON guide](../std/json/README.md), the
 [SQLite query generator](../tests/fixtures/meta_sql/query.lang) and the
 [CRC table](../examples/metaprogramming/crc.lang) for complete examples.

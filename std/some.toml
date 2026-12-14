@@ -11,7 +11,10 @@ kind = "stdlib"
 "/iter" = "iter/iter.lang"
 "/json" = "json/json.lang"
 "/meta" = "meta/meta.lang"
+"/regex" = "regex/regex.lang"
 "/string" = "string/string.lang"
+"/unicode" = "unicode/unicode.lang"
+"/utf8" = "utf8/utf8.lang"
 "/wait" = "wait/wait.lang"
 
 [dependencies.net]

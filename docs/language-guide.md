@@ -1486,6 +1486,12 @@ Use `import /string;` to work with `String`. The call `data.to_string()?` valida
 
 Use `import /json as json;` and place `@(json::derive)` before a struct or enum. In a function returning `Result<_, json::Error>`, decode a document with `let user = json::parse::<User>(data)?;` and encode it with `json::to_vec(&user)?` or `user.json::to_json()?`. The [JSON guide](../std/json/README.md) covers field names, optional values, enum payloads, and hand-written implementations.
 
+### Regular expressions and Unicode
+
+Import [`/regex`](../std/regex/README.md) with `import /regex as re;`. The expression `@(re::literal) r#"(?P<name>\w+)"#` uses a standard source transformation to compile a CPython-style pattern. For a dynamic pattern, use `let p = re::compile(data)?;` in a function returning `Result<_, re::Error>`. Both produce an owned `re::Pattern`. Search with `re::search(&p, text)?` or iterate with `let @it = re::finditer(&p, text)?;` followed by `for (m in &mut it) { print(m.re::whole()); }`.
+
+Text matches count Unicode code points. Use `m.re::byte_span(0)` for byte offsets, or `re::compile_bytes` to match arbitrary bytes. The [UTF-8](../std/utf8/README.md) and [Unicode](../std/unicode/README.md) modules also expose scalar decoding, character properties and case comparisons.
+
 ### Formatting (`/fmt`)
 
 `import /fmt as fmt;` provides `fmt::Format`, `fmt::Formatter`, `fmt::write_fmt`, `fmt::println` (stdout), and `fmt::eprintln` (stderr).
@@ -1783,6 +1789,12 @@ Diagnostics are written to stderr with stable prefixes:
 - `C` — Ownership, move, and borrow violations
 - `R` — Resource limits (analysis or execution budgets)
 - `I` — CLI usage, I/O, unsupported features, and internal checks
+
+The default ownership analysis allows 16 million stored facts and 128 million
+fact visits per analysis. If either budget runs out, `R002` reports the
+observed count and the limit, and the command exits with status 2.
+The interpreter and [source transformations](meta.md#execution-and-limits)
+have separate execution budgets.
 
 ### Ownership and Borrowing Diagnostics
 

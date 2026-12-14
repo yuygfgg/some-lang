@@ -17,9 +17,28 @@ pub fn expect_with_inputs(
     status: i32,
     stdout: &[u8],
 ) {
+    expect_with_limits(
+        program,
+        inputs,
+        Default::default(),
+        profiles,
+        status,
+        stdout,
+    );
+}
+
+/// Bound interpreter work in tests that guard against runaway iteration.
+pub fn expect_with_limits(
+    program: &CheckedProgram,
+    inputs: &some_lang::native::LinkInputs,
+    limits: some_lang::runtime::ExecutionLimits,
+    profiles: &[bool],
+    status: i32,
+    stdout: &[u8],
+) {
     use some_lang::driver::{execute_checked_with_inputs, EXIT_SOURCE_ABORT, EXIT_SUCCESS};
-    use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
-    let outcome = execute_checked_with_inputs(program, ExecutionLimits::unlimited(), inputs);
+    use some_lang::runtime::ExecutionOutcome;
+    let outcome = execute_checked_with_inputs(program, limits, inputs);
     let (code, bytes) = match outcome {
         ExecutionOutcome::Returned { output, .. } => (EXIT_SUCCESS, output),
         ExecutionOutcome::Aborted { output, .. } => (EXIT_SOURCE_ABORT, output),

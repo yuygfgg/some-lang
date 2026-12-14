@@ -1,0 +1,152 @@
+import ./name_tables as tables;
+import /string as str;
+
+// Only examine a hexadecimal suffix when preceded by '-'. Check both its
+// spelling and the exact assigned intervals, including holes between blocks.
+fn derived(name: &[u8]) -> Option<u32> {
+    let @start = len(name);
+    while (start > 0 && name[start - 1] != 45) { start -= 1; }
+    if (start == 0 || len(name) - start < 4 || len(name) - start > 5 || name[start] == 48) {
+        return Option::None;
+    }
+    let @cp: u32 = 0;
+    for (i in start..len(name)) {
+        let b = name[i];
+        if (b >= 48 && b <= 57) { cp = 16 * cp + ((b - 48) as u32); }
+        else if (b >= 65 && b <= 70) { cp = 16 * cp + ((b - 55) as u32); }
+        else { return Option::None; }
+    }
+    if (tables::is_derived(&name[..start], cp)) { Option::Some(cp) } else { Option::None }
+}
+
+// Select the longest leading, vowel or trailing jamo name. Some names
+// are empty, including the leading consonant in HANGUL SYLLABLE A.
+fn jamo(name: &[u8], forms: &[u8]) -> (u32, usize) {
+    let @part: u32 = 0;
+    let @best: u32 = 0;
+    let @count: usize = 0;
+    let @start: usize = 0;
+    for (i in 0..len(forms)) {
+        if (forms[i] == 124) {
+            if (i - start >= count && str::starts_with(name, &forms[start..i])) {
+                best = part;
+                count = i - start;
+            }
+            part += 1;
+            start = i + 1;
+        }
+    }
+    (best, count)
+}
+
+fn hangul(name: &[u8]) -> Option<u32> {
+    let (l, a) = jamo(name, "G|GG|N|D|DD|R|M|B|BB|S|SS||J|JJ|C|K|T|P|H|");
+    let (v, b) = jamo(&name[a..], "A|AE|YA|YAE|EO|E|YEO|YE|O|WA|WAE|OE|YO|U|WEO|WE|WI|YU|EU|YI|I|");
+    if (b == 0) { return Option::None; }
+    let (t, c) = jamo(&name[a+b..], "|G|GG|GS|N|NJ|NH|D|L|LG|LM|LB|LS|LT|LP|LH|M|B|BS|S|SS|NG|J|C|K|T|P|H|");
+    if (a + b + c != len(name)) { return Option::None; }
+    Option::Some(0xac00 + (l * 21 + v) * 28 + t)
+}
+
+// The name index uses printable base-90 digits starting at '$'.
+fn number(data: &[u8], start: usize, size: usize) -> usize {
+    let @n: usize = 0;
+    for (i in start..start+size) { n = 90 * n + ((data[i] - 36) as usize); }
+    n
+}
+
+fn before(name: &[u8], keys: &[u8], start: usize, end: usize) -> bool {
+    for (i in start..end) {
+        if (i - start == len(name)) { return true; }
+        let b = name[i - start];
+        if (b != keys[i]) { return b < keys[i]; }
+    }
+    false
+}
+
+// Each key is a distinguishing prefix of the first name on a page.
+fn page_for(name: &[u8]) -> &[u8] {
+    let keys = tables::keys();
+    let offsets = tables::offsets();
+    let @lo: usize = 0;
+    let @hi = len(offsets) / 2 - 1;
+    while (lo + 1 < hi) {
+        let mid = (lo + hi) / 2;
+        if (before(name, keys, number(offsets, 2 * mid, 2), number(offsets, 2 * mid + 2, 2))) {
+            hi = mid;
+        } else { lo = mid; }
+    }
+    // Every chunk starts with offsets to at most eight independent pages.
+    let chunk = tables::chunk(lo / 8);
+    let i = (lo % 8) * 3;
+    &chunk[number(chunk, i, 3)..number(chunk, i + 3, 3)]
+}
+
+// Each token expands to one to seven characters, padded with '!'.
+fn suffix(name: &[u8], start: usize, tokens: &[u8]) -> (usize, bool) {
+    let words = tables::words();
+    let @n = start;
+    for (i in 0..len(tokens)) {
+        let @j = 8 * ((tokens[i] - 32) as usize);
+        while (words[j] != 33) {
+            if (n == len(name) || name[n] != words[j]) { return (n, false); }
+            n += 1;
+            j += 1;
+        }
+    }
+    (n, n == len(name))
+}
+
+// Each record stores its prefix length in common with the previous name,
+// its suffix length and a code point. Short codes are deltas encoded in
+// zero, one or two base-90 digits. Longer codes are absolute values.
+fn search(name: &[u8], page: &[u8]) -> Option<u32> {
+    let @i: usize = 0;
+    let @matched: usize = 0;
+    let @cp: u32 = 0;
+    while (i < len(page)) {
+        let shared = (page[i] - 36) as usize;
+        // Once the common prefix shrinks, the query precedes this record.
+        if (shared < matched) { break; }
+        let tag = (page[i+1] - 36) as usize;
+        i += 2;
+        let digits = tag / 18;
+        let @size = 1 + tag % 18;
+        if (size == 18) {
+            size += (page[i] - 36) as usize;
+            i += 1;
+        }
+        let v = number(page, i, digits) as u32;
+        i += digits;
+        cp = match (digits) {
+            0 => cp + 1,
+            1 => cp + v - 45,
+            2 => cp + v - 4050,
+            _ => v,
+        };
+        if (shared == matched) {
+            let (n, same) = suffix(name, shared, &page[i..i+size]);
+            if (same) { return Option::Some(cp); }
+            matched = n;
+        }
+        i += size;
+    }
+    Option::None
+}
+
+// Unicode character names and aliases are ASCII and case-insensitive.
+// Named sequences, which would expand to multiple scalars, are excluded.
+export fn lookup(name: &[u8]) -> Option<u32> {
+    if (len(name) == 0 || len(name) > 88) { return Option::None; }
+    let @upper = array::<u8>();
+    for (i in 0..len(name)) {
+        let b = name[i];
+        push(&mut upper, if (b >= 97 && b <= 122) { b - 32 } else { b });
+    }
+    let key = &upper[..];
+    if (str::starts_with(key, "HANGUL SYLLABLE ")) { return hangul(&key[16..]); }
+    match (derived(key)) {
+        Option::Some(cp) => Option::Some(cp),
+        Option::None => search(key, page_for(key)),
+    }
+}

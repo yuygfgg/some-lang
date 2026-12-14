@@ -1,0 +1,11 @@
+// Values follow re.RegexFlag. Unicode is implicit for text patterns.
+export fn ignorecase() -> u32 { 2 }
+export fn locale() -> u32 { 4 }
+export fn multiline() -> u32 { 8 }
+export fn dotall() -> u32 { 16 }
+export fn unicode() -> u32 { 32 }
+export fn verbose() -> u32 { 64 }
+export fn ascii() -> u32 { 256 }
+
+// Offsets refer to bytes in the offending pattern, subject or replacement.
+export struct Error { offset: usize; message: &[u8]; }

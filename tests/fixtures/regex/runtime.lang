@@ -1,0 +1,131 @@
+import /regex as re;
+import /string as str;
+
+// Drop the pattern buffer before using the compiled program. Group names
+// and instructions must be independent of its original storage.
+fn dynamic(data: &[u8]) -> Result<re::Pattern, re::Error> {
+    let @buf = array::<u8>();
+    for (b in data) { push(&mut buf, *b); }
+    re::compile(&buf[..])
+}
+
+fn captures() -> Result<void, re::Error> {
+    let p = dynamic(r#"(?P<lhs>\w+)(?:=(?P<rhs>\d+))?"#)?;
+    let @it = re::finditer(&p, "猫=３ beta")?;
+    let first = match (it.next()) {
+        Option::Some(m) => move m,
+        Option::None => abort(),
+    };
+    let second = match (it.next()) {
+        Option::Some(m) => move m,
+        Option::None => abort(),
+    };
+    drop it;
+    if (!str::equal(first.re::whole(), "猫=３") || !str::equal(second.re::whole(), "beta")) { abort(); }
+    match ((first.re::span(2), first.re::byte_span(2), second.re::span(2))) {
+        (Option::Some((2, 3)), Option::Some((4, 7)), Option::None) => {},
+        _ => abort(),
+    }
+    let dict = first.re::groupdict();
+    let vals = second.re::groups();
+    if (len(&dict[..]) != 2 || len(&vals[..]) != 2) { abort(); }
+    for ((name, part) in move dict) {
+        print(name);
+        match (part) {
+            Option::Some(s) => { print("="); print(s); print("\n"); },
+            Option::None => abort(),
+        }
+    }
+    if (!str::equal(first.re::subject(), "猫=３ beta")) { abort(); }
+    match ((first.re::start(2), first.re::end(2), first.re::pattern().re::groupname(2))) {
+        (Option::Some(2), Option::Some(3), Option::Some(name)) => {
+            if (!str::equal(name, "rhs")) { abort(); }
+        },
+        _ => abort(),
+    }
+    match (re::groupindex(&p, "rhs")) { Option::Some(2) => {}, _ => abort(), }
+    match (re::group(&first, 99)) { Option::None => {}, _ => abort(), }
+    match (re::match_prefix(&p, "!beta")?) { Option::None => {}, _ => abort(), }
+    match (re::fullmatch_in(&p, "x猫=３!", 1, 4)?) {
+        Option::Some(m) => { if (m.pos != 1 || m.endpos != 4) { abort(); } },
+        Option::None => abort(),
+    }
+    let invalid: [u8; 2] = [65, 255];
+    match (p.re::search(&invalid[..])) {
+        Result::Err(e) => { if (e.offset != 1) { abort(); } },
+        Result::Ok(_) => abort(),
+    }
+    Result::Ok(())
+}
+
+fn formats() -> Result<void, re::Error> {
+    let p = dynamic(r#"(?P<word>a)(b)?"#)?;
+    let text = "a ab";
+    let (s, count) = p.re::subn(r#"\g<word>:\2\377"#, text, 0)?;
+    if (count != 2 || !str::equal(&s[..], "a:ÿ a:bÿ")) { abort(); }
+    let marked = re::sub_with(&p, |m| { [re::whole(m)[0], 33] }, text)?;
+    print(&marked[..]);
+    print("\n");
+    // Callback output is literal. A count of one leaves the second match alone.
+    let (once, n) = p.re::subn_with(|m| { [92, 49] }, text, 1)?;
+    if (n != 1 || !str::equal(&once[..], r#"\1 ab"#)) { abort(); }
+    match (p.re::sub_with(|m| { [97, 255] }, text)) {
+        Result::Err(e) => { if (e.offset != 1) { abort(); } },
+        Result::Ok(_) => abort(),
+    }
+    match (p.re::sub(r#"\3"#, "no hits")) {
+        Result::Err(e) => { if (e.offset != 1) { abort(); } },
+        Result::Ok(_) => abort(),
+    }
+    let binary = re::compile_bytes(r#"\xff"#)?;
+    let raw = binary.re::sub(r#"\377"#, &[255, 128])?;
+    if (!str::equal(&raw[..], &[255, 128])) { abort(); }
+    if (!binary.re::is_match(&[128, 255, 0])?) { abort(); }
+    let exact = dynamic("猫猫犬")?;
+    if (!exact.re::is_match("猫猫猫犬")? || exact.re::is_match("猫猫猫")?) { abort(); }
+    // A successful prefix hit cannot hide malformed trailing input.
+    let hit = dynamic("a")?;
+    match (hit.re::is_match(&[97, 98, 255])) {
+        Result::Err(e) => { if (e.offset != 2) { abort(); } },
+        Result::Ok(_) => abort(),
+    }
+    let escaped = re::escape("a [x]+#");
+    if (!str::equal(&escaped[..], r#"a\ \[x\]\+\#"#)) { abort(); }
+    Result::Ok(())
+}
+
+fn collections() -> Result<void, re::Error> {
+    let p = dynamic(r#"(?P<z>)|(a)"#)?;
+    let subject: Array<u8> = [97];
+    let all = p.re::findall(&subject[..])?;
+    let parts = p.re::split(&subject[..], 2)?;
+    drop p; // The result slices require only the subject.
+    if (len(&all[..]) != 3) { abort(); }
+    for (row in move all) {
+        print("[");
+        for (s in move row) { print(s); print(","); }
+        print("]");
+    }
+    print("\n");
+    for (part in move parts) {
+        match (part) {
+            Option::None => print("-"),
+            Option::Some(s) => { print("["); print(s); print("]"); },
+        }
+    }
+    print("\n");
+    Result::Ok(())
+}
+
+fn test() -> Result<void, re::Error> {
+    captures()?;
+    formats()?;
+    collections()
+}
+
+fn main() -> void {
+    match (test()) {
+        Result::Ok(()) => {},
+        Result::Err(e) => { print(e.message); abort(); },
+    }
+}

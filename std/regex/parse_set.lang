@@ -1,0 +1,201 @@
+import ./code;
+
+fn truncate<T>(a: &mut Array<T>, n: usize) -> void {
+    let @i = len(&a[..]);
+    while (i > n) {
+        i -= 1;
+        remove(a, i);
+    }
+}
+
+// Keep first occurrence order. Python compares the parsed terms of two
+// sets before optimizing a branch, so a literal and a-a are distinct.
+// Each Unicode endpoint fits in 21 bits. The first free values after the
+// Unicode range are used for categories.
+fn key(t: Term) -> usize {
+    match (t) {
+        Term::Literal(x) => x as usize,
+        Term::Range(lo, hi) => (((lo as usize) + 1) << 21) | (hi as usize),
+        Term::Class(kind, negative) => {
+            let id: usize = match (kind) {
+                Category::Digit => 0, Category::Word => 2, Category::Space => 4,
+            };
+            if (negative) { 1114113 + id } else { 1114112 + id }
+        },
+    }
+}
+
+export fn unique(terms: &mut Array<Term>, start: usize) -> void {
+    let end = len(&terms[..]);
+    let count = end - start;
+    if (count < 2) { return; }
+    if (count == 2) {
+        if (key(terms[start]) == key(terms[start+1])) { remove(terms, start+1); }
+        return;
+    }
+    // An open-addressed table avoids a quadratic scan of large classes.
+    let slots = 2 * count + 1;
+    let @seen = array::<usize>();
+    for (_ in 0..slots) { push(&mut seen, 0); }
+    let @next = start;
+    for (i in start..end) {
+        let item = terms[i];
+        let id = key(item) + 1;
+        let @slot = (id + (id >> 21)) % slots;
+        while (seen[slot] != 0 && seen[slot] != id) { slot = (slot + 1) % slots; }
+        if (seen[slot] == 0) {
+            seen[slot] = id;
+            if (next < i) { terms[next] = item; }
+            next += 1;
+        }
+    }
+    truncate(terms, next);
+}
+
+fn same_anchor(a: Anchor, b: Anchor) -> bool {
+    match ((a, b)) {
+        (Anchor::Start, Anchor::Start) => true,
+        (Anchor::End, Anchor::End) => true,
+        (Anchor::LineStart, Anchor::LineStart) => true,
+        (Anchor::LineEnd, Anchor::LineEnd) => true,
+        (Anchor::Boundary, Anchor::Boundary) => true,
+        (Anchor::NonBoundary, Anchor::NonBoundary) => true,
+        _ => false,
+    }
+}
+
+// CPython compares tokens after flattening plain noncapturing groups.
+// Repeats, assertions and other nested operations contain distinct
+// subpatterns even when the instructions in their bodies would be equal.
+fn identical(a: Op, b: Op, terms: &[Term]) -> bool {
+    match ((a, b)) {
+        (Op::Char(x, f), Op::Char(y, g)) => x == y && f == g,
+        (Op::NotChar(x, f), Op::NotChar(y, g)) => x == y && f == g,
+        (Op::Any(f), Op::Any(g)) => f == g,
+        (Op::At(x, f), Op::At(y, g)) => f == g && same_anchor(x, y),
+        (Op::Ref(x, f), Op::Ref(y, g)) => x == y && f == g,
+        (Op::Set(i, end, neg, f), Op::Set(j, stop, other, g)) => {
+            if (neg != other || f != g || end - i != stop - j) { return false; }
+            for (k in 0..end-i) {
+                if (key(terms[i+k]) != key(terms[j+k])) { return false; }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Sets own successive ranges of terms in instruction order. Removing
+// duplicate prefixes leaves gaps after the first branch's prefix. Close
+// those gaps before a suffix is merged or an outer group reuses the sets.
+fn compact(ops: &mut Array<Op>, terms: &mut Array<Term>, start: usize, @next: usize) -> void {
+    for (pc in start..len(&ops[..])) {
+        match (ops[pc]) {
+            Op::Set(i, end, negative, flags) => {
+                if (next < i) {
+                    for (k in 0..end-i) { terms[next+k] = terms[i+k]; }
+                    ops[pc] = Op::Set(next, next + (end-i), negative, flags);
+                }
+                next += end-i;
+            },
+            _ => {},
+        }
+    }
+    truncate(terms, next);
+}
+
+// Every alternative except the last has the form Split, body, Jump.
+// A leading run of equal tokens can run once before the first choice.
+// Inner jumps stay relative to their own branch. Keep even an empty
+// choice after a common prefix, as in (?:a|a)?.
+fn factor(ops: &mut Array<Op>, terms: &mut Array<Term>, start: usize,
+          last: usize, scoped: usize) -> (usize, usize) {
+    let end = len(&ops[..]);
+    let @n = end - last;
+    if (n > scoped) { n = scoped; }
+    let @branches: usize = 0;
+    let @pc = start;
+    while (pc < last) {
+        let skip = match (ops[pc]) { Op::Split(k) => k, _ => abort(), };
+        if (n > skip - 2) { n = skip - 2; }
+        let @i: usize = 0;
+        while (i < n && identical(ops[pc+1+i], ops[last+i], &terms[..])) {
+            i += 1;
+        }
+        if (i == 0) { return (start, last); }
+        n = i;
+        branches += 1;
+        pc += skip;
+    }
+
+    // Use the first branch's copies of the tokens. From here on the
+    // write cursor never gets ahead of the unread instructions.
+    let size = end - n * branches;
+    let @prefix_end: usize = 0;
+    pc = start;
+    let @out = start + n;
+    while (pc < last) {
+        let skip = match (ops[pc]) { Op::Split(k) => k, _ => abort(), };
+        if (pc == start) {
+            for (i in 0..n) {
+                let token = ops[start+i+1];
+                match (token) {
+                    Op::Set(_, stop, _, _) => { prefix_end = stop; },
+                    _ => {},
+                }
+                ops[start+i] = token;
+            }
+        }
+        ops[out] = Op::Split(skip - n);
+        out += 1;
+        for (i in pc+1+n..pc+skip-1) {
+            if (out != i) { ops[out] = ops[i]; }
+            out += 1;
+        }
+        ops[out] = Op::Jump(size - out);
+        out += 1;
+        pc += skip;
+    }
+    let tail = out;
+    for (i in last+n..end) { ops[out] = ops[i]; out += 1; }
+    truncate(ops, size);
+    if (prefix_end != 0) { compact(ops, terms, start+n, prefix_end); }
+    (start+n, tail)
+}
+
+// After factoring, fold unequal one-unit alternatives such as a|[b-c]|\w
+// into one character test. Identical sets still require the empty choice.
+export fn optimize(ops: &mut Array<Op>, terms: &mut Array<Term>,
+                   begin: usize, tail: usize, flags: u32, scoped: usize) -> void {
+    let (start, last) = factor(ops, terms, begin, tail, scoped);
+    if (scoped != unset() || len(&ops[..]) != last + 1) { return; }
+    let @merged = array::<Term>();
+    let @first = len(&terms[..]);
+    let @pc = start;
+    while (pc <= last) {
+        if (pc < last) {
+            match (ops[pc]) {
+                Op::Split(3) => {},
+                _ => { return; },
+            }
+            pc += 1;
+        }
+        let unit = ops[pc];
+        match (unit) {
+            Op::Char(x, _) => push(&mut merged, Term::Literal(x)),
+            Op::Set(i, end, false, _) => {
+                if (i < first) { first = i; }
+                for (j in i..end) { push(&mut merged, terms[j]); }
+            },
+            _ => { return; },
+        }
+        pc += 2;
+    }
+
+    // The alternatives are the entire pending suffix in both arrays.
+    truncate(ops, start);
+    truncate(terms, first);
+    for (t in &merged[..]) { push(terms, *t); }
+    unique(terms, first);
+    push(ops, Op::Set(first, len(&terms[..]), false, flags));
+}

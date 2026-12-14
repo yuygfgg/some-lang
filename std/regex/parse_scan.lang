@@ -1,0 +1,531 @@
+import ./code;
+import ./parse_set as sets;
+import /unicode as uni;
+import /utf8 as utf8;
+
+// Positions in the parser are always byte indices, including diagnostics.
+// Syntax is ASCII. Only a literal (including an escaped one) consumes a
+// complete scalar when parsing a text pattern.
+export struct Cursor { data: &[u8]; pos: usize; bytes: bool; }
+
+export fn cursor(data: &[u8], bytes: bool) -> Result<Cursor, Error> {
+    if (!bytes) {
+        match (utf8::validate(data)) {
+            Result::Ok(()) => {},
+            Result::Err(e) => {
+                return Result::Err(Error { offset: e.offset, message: "invalid UTF-8 pattern" });
+            },
+        }
+    }
+    Result::Ok(Cursor { data: data, pos: 0, bytes: bytes })
+}
+
+// Only used for tests against nonzero ASCII. A NUL in the pattern is a literal.
+export fn peek(c: Cursor) -> u8 {
+    if (c.pos < len(c.data)) { c.data[c.pos] } else { 0 }
+}
+
+export fn eat(c: &mut Cursor, b: u8) -> bool {
+    if (peek(*c) != b) { return false; }
+    (*c).pos += 1;
+    true
+}
+
+// The re tokenizer reads one token ahead. A final bare backslash is a
+// lexical error before the preceding token's meaning is checked.
+export fn lookahead(data: &[u8], next: usize) -> Result<void, Error> {
+    if (next + 1 == len(data) && data[next] == 92) {
+        return Result::Err(Error { offset: next, message: "bad escape (end of pattern)" });
+    }
+    Result::Ok(())
+}
+
+// An extension character can be any lexical token even if its spelling
+// will subsequently be rejected as a flag or group header.
+export fn extension(@c: Cursor) -> Result<void, Error> {
+    if (c.pos == len(c.data)) { return Result::Ok(()); }
+    lookahead(c.data, c.pos)?;
+    if (c.data[c.pos] == 92) { c.pos += 1; }
+    literal(&mut c);
+    lookahead(c.data, c.pos)
+}
+
+fn literal(c: &mut Cursor) -> u32 {
+    let b = (*c).data[(*c).pos];
+    if (b < 128 || (*c).bytes) {
+        (*c).pos += 1;
+        return b as u32;
+    }
+    match (utf8::decode((*c).data, (*c).pos)) {
+        Result::Ok((scalar, n)) => { (*c).pos += n; scalar },
+        Result::Err(_) => abort(), // already checked by cursor
+    }
+}
+
+// End a comment or name at an unescaped delimiter. Escaped newlines in
+// verbose comments, and escaped ')' in (?#...), do not end the comment.
+fn scan_to(c: &mut Cursor, end: u8) -> Result<bool, Error> {
+    let data = (*c).data;
+    let @i = (*c).pos;
+    while (i < len(data) && data[i] != end) {
+        if (data[i] == 92) {
+            i += 1;
+            if (i == len(data)) {
+                return Result::Err(Error { offset: i - 1, message: "bad escape (end of pattern)" });
+            }
+        }
+        i += 1;
+    }
+    (*c).pos = i;
+    Result::Ok(i < len(data))
+}
+
+export fn name(c: &mut Cursor, end: u8) -> Result<&[u8], Error> {
+    let start = (*c).pos;
+    let found = scan_to(c, end)?;
+    if (found) { lookahead((*c).data, (*c).pos + 1)?; }
+    if ((*c).pos == start) {
+        let msg = if (end == 125) { "missing character name" } else { "missing group name" };
+        return Result::Err(Error { offset: start, message: msg });
+    }
+    if (!found) {
+        let msg = match (end) {
+            125 => "missing }, unterminated name",
+            62 => "missing >, unterminated name",
+            _ => "missing ), unterminated name",
+        };
+        return Result::Err(Error { offset: start, message: msg });
+    }
+    (*c).pos += 1;
+    Result::Ok(&(*c).data[start..(*c).pos-1])
+}
+
+export fn skip(c: &mut Cursor, flags: u32) -> Result<void, Error> {
+    let extended = (flags & verbose()) != 0;
+    while ((*c).pos < len((*c).data)) {
+        let i = (*c).pos;
+        let b = (*c).data[i];
+        if (extended && (b == 32 || (b >= 9 && b <= 13))) {
+            (*c).pos += 1;
+        } else if (extended && b == 35) {
+            scan_to(c, 10)?;
+        } else if (b == 40 && i + 2 < len((*c).data) &&
+                   (*c).data[i+1] == 63 && (*c).data[i+2] == 35) {
+            (*c).pos += 3;
+            if (!scan_to(c, 41)?) {
+                return Result::Err(Error { offset: i, message: "missing ), unterminated comment" });
+            }
+            (*c).pos += 1;
+        } else { break; }
+    }
+    Result::Ok(())
+}
+
+export fn identifier(name: &[u8], bytes: bool, at: usize) -> Result<void, Error> {
+    if (bytes) {
+        for (b in name) {
+            if (*b >= 128) {
+                return Result::Err(Error { offset: at, message: "bad character in group name" });
+            }
+        }
+    }
+    if (!uni::is_identifier(name)) {
+        return Result::Err(Error { offset: at, message: "bad character in group name" });
+    }
+    Result::Ok(())
+}
+
+// Numeric group conditions and replacement references share the same limit.
+// Group 0 is valid in a template, but never in a condition.
+export fn group_limit() -> usize { 1073741823 }
+
+export fn group_number(name: &[u8], at: usize) -> Result<usize, Error> {
+    let @id: usize = 0;
+    for (b in name) {
+        if (!digit(*b)) {
+            return Result::Err(Error { offset: at, message: "bad character in group name" });
+        }
+        // Continue checking the spelling after overflow. A nondigit still
+        // makes the entire token an invalid name, even with a long prefix.
+        if (id < group_limit()) { id = id * 10 + ((*b - 48) as usize); }
+    }
+    if (id >= group_limit()) {
+        return Result::Err(Error { offset: at, message: "invalid group reference" });
+    }
+    Result::Ok(id)
+}
+
+export fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+export fn octal(b: u8) -> bool { b >= 48 && b <= 55 }
+export fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+// These are also used by replacement templates. Outside a character set,
+// \b is handled as an assertion before consulting the escape table.
+export fn simple_escape(b: u8) -> Option<u8> {
+    match (b) {
+        97 => Option::Some(7),   // a
+        98 => Option::Some(8),   // b
+        102 => Option::Some(12), // f
+        110 => Option::Some(10), // n
+        114 => Option::Some(13), // r
+        116 => Option::Some(9),  // t
+        118 => Option::Some(11), // v
+        92 => Option::Some(92),
+        _ => Option::None,
+    }
+}
+
+export enum Number { Octal(u8), Group(usize) }
+
+// 'at' points to the first digit after the backslash. In patterns and
+// templates, a leading zero or three octal digits take precedence over
+// group references. Sets never contain group references.
+export fn number(data: &[u8], at: usize, in_set: bool) -> Result<(Number, usize), Error> {
+    let b = data[at];
+    if (in_set || b == 48 ||
+        (at + 2 < len(data) && octal(b) && octal(data[at+1]) && octal(data[at+2]))) {
+        if (!octal(b)) {
+            lookahead(data, at + 1)?;
+            let msg = if (b == 56) { r"bad escape \8" } else { r"bad escape \9" };
+            return Result::Err(Error { offset: at - 1, message: msg });
+        }
+        let @n = (b - 48) as u32;
+        let @i = at + 1;
+        while (i < at + 3 && i < len(data) && octal(data[i])) {
+            n = n * 8 + ((data[i] - 48) as u32);
+            i += 1;
+        }
+        lookahead(data, i)?;
+        if (n > 255) {
+            return Result::Err(Error { offset: at - 1, message: "octal escape value outside of range 0-0o377" });
+        }
+        return Result::Ok((Number::Octal(n as u8), i));
+    }
+    let first = (b - 48) as usize;
+    if (at + 1 < len(data) && digit(data[at+1])) {
+        lookahead(data, at + 2)?;
+        return Result::Ok((Number::Group(first * 10 + ((data[at+1] - 48) as usize)), at + 2));
+    }
+    lookahead(data, at + 1)?;
+    Result::Ok((Number::Group(first), at + 1))
+}
+
+fn hex(c: &mut Cursor, digits: usize) -> Result<u32, Error> {
+    let start = (*c).pos - 2;
+    let @n: u32 = 0;
+    for (i in 0..digits) {
+        let b = peek(*c);
+        let d = if (digit(b)) { b - 48 }
+            else if (b >= 65 && b <= 70) { b - 55 }
+            else if (b >= 97 && b <= 102) { b - 87 }
+            else {
+                lookahead((*c).data, (*c).pos)?;
+                let msg = match (digits) {
+                    2 => r"incomplete escape \x",
+                    4 => r"incomplete escape \u",
+                    _ => r"incomplete escape \U",
+                };
+                return Result::Err(Error { offset: start, message: msg });
+            };
+        n = n * 16 + (d as u32);
+        (*c).pos += 1;
+    }
+    if (n > 0x10ffff) {
+        lookahead((*c).data, (*c).pos)?;
+        return Result::Err(Error { offset: start, message: r"bad escape \U" });
+    }
+    Result::Ok(n)
+}
+
+fn named_character(c: &mut Cursor) -> Result<u32, Error> {
+    let start = (*c).pos - 2;
+    if (!eat(c, 123)) {
+        return Result::Err(Error { offset: (*c).pos, message: "missing {" });
+    }
+    let value = name(c, 125)?;
+    match (uni::lookup(value)) {
+        Option::Some(scalar) => Result::Ok(scalar),
+        Option::None => Result::Err(Error { offset: start, message: "undefined character name" }),
+    }
+}
+
+export enum Token {
+    Literal(u32),
+    Class(Category, bool),
+    At(Anchor),
+    Reference(usize)
+}
+
+// Consume one literal or escape, interpreting \b and \1 in context.
+export fn token(c: &mut Cursor, in_set: bool) -> Result<Token, Error> {
+    if (!eat(c, 92)) { return Result::Ok(Token::Literal(literal(c))); }
+    let at = (*c).pos;
+    if (at == len((*c).data)) {
+        return Result::Err(Error { offset: at - 1, message: "bad escape (end of pattern)" });
+    }
+    let b = (*c).data[at];
+    if (digit(b)) {
+        let (n, next) = number((*c).data, at, in_set)?;
+        (*c).pos = next;
+        return Result::Ok(match (n) {
+            Number::Octal(value) => Token::Literal(value as u32),
+            Number::Group(id) => Token::Reference(id),
+        });
+    }
+    if (b >= 128) { return Result::Ok(Token::Literal(literal(c))); }
+    (*c).pos += 1;
+    lookahead((*c).data, (*c).pos)?;
+    if (!in_set) {
+        match (b) {
+            65 => { return Result::Ok(Token::At(Anchor::Start)); }, // A
+            90 => { return Result::Ok(Token::At(Anchor::End)); },   // Z
+            122 => { return Result::Ok(Token::At(Anchor::End)); },  // z
+            98 => { return Result::Ok(Token::At(Anchor::Boundary)); },
+            66 => { return Result::Ok(Token::At(Anchor::NonBoundary)); },
+            _ => {},
+        }
+    }
+    match (simple_escape(b)) {
+        Option::Some(value) => { return Result::Ok(Token::Literal(value as u32)); },
+        Option::None => {},
+    }
+    if (!letter(b)) { return Result::Ok(Token::Literal(b as u32)); }
+    // \x is available in both modes. \u, \U and \N require a text pattern.
+    let digits: usize = if (b == 120) { 2 }
+        else if (!(*c).bytes && b == 117) { 4 }
+        else if (!(*c).bytes && b == 85) { 8 }
+        else { 0 };
+    if (digits != 0) { return Result::Ok(Token::Literal(hex(c, digits)?)); }
+    if (!(*c).bytes && b == 78) { return Result::Ok(Token::Literal(named_character(c)?)); }
+    match (b | 32) {
+        100 => Result::Ok(Token::Class(Category::Digit, b == 68)),
+        115 => Result::Ok(Token::Class(Category::Space, b == 83)),
+        119 => Result::Ok(Token::Class(Category::Word, b == 87)),
+        _ => Result::Err(Error { offset: at - 1, message: "bad escape" }),
+    }
+}
+
+fn term(c: &mut Cursor) -> Result<Term, Error> {
+    Result::Ok(match (token(c, true)?) {
+        Token::Literal(x) => Term::Literal(x),
+        Token::Class(kind, negative) => Term::Class(kind, negative),
+        _ => abort(), // references and assertions are excluded inside sets
+    })
+}
+
+// CPython compiles a one-literal set (including duplicate literals) as a
+// single character test. A range such as a-a remains a range. For a
+// negated set the distinction is observable under locale folding.
+fn set_op(terms: &mut Array<Term>, first: usize, negate: bool, flags: u32) -> Op {
+    sets::unique(terms, first);
+    let end = len(&terms[..]);
+    if (first + 1 == end) {
+        match (terms[first]) {
+            Term::Literal(cp) => {
+                remove(terms, first);
+                return if (negate) { Op::NotChar(cp, flags) } else { Op::Char(cp, flags) };
+            },
+            _ => {},
+        }
+    }
+    Op::Set(first, end, negate, flags)
+}
+
+// A range diagnostic covers the last two lexical tokens and their dash.
+// Escape payloads such as the digits of \xNN are read after the token.
+fn range_offset(c: Cursor, left: usize, right: usize) -> usize {
+    let @n: usize = 3;
+    if (c.data[left] == 92) { n += 1; }
+    if (c.data[right] == 92) { n += 1; }
+    let @at = c.pos;
+    while (n > 0) {
+        at -= 1;
+        if (c.bytes || (c.data[at] & 192) != 128) { n -= 1; }
+    }
+    at
+}
+
+// The first ']' is data. A final '-' is data even after a category.
+export fn character_set(c: &mut Cursor, terms: &mut Array<Term>, flags: u32) -> Result<Op, Error> {
+    let open = (*c).pos;
+    (*c).pos += 1;
+    let negate = eat(c, 94);
+    let first = len(&terms[..]);
+    while ((*c).pos < len((*c).data)) {
+        if (len(&terms[..]) != first && eat(c, 93)) {
+            return Result::Ok(set_op(terms, first, negate, flags));
+        }
+        let at = (*c).pos;
+        let left = term(c)?;
+        if (!eat(c, 45)) {
+            push(terms, left);
+        } else if (peek(*c) == 93) {
+            push(terms, left);
+            push(terms, Term::Literal(45));
+        } else if ((*c).pos == len((*c).data)) { break; }
+        else {
+            let right_at = (*c).pos;
+            let right = term(c)?;
+            match ((left, right)) {
+                (Term::Literal(lo), Term::Literal(hi)) => {
+                    if (lo <= hi) {
+                        push(terms, Term::Range(lo, hi));
+                        continue;
+                    }
+                },
+                _ => {},
+            }
+            lookahead((*c).data, (*c).pos)?;
+            return Result::Err(Error { offset: range_offset(*c, at, right_at), message: "bad character range" });
+        }
+    }
+    Result::Err(Error { offset: open, message: "unterminated character set" })
+}
+
+export struct Repeat { lo: usize; hi: usize; mode: Mode; }
+
+// Saturate while scanning. A huge decimal in an incomplete '{...}' is
+// still literal text; it is an overflow error only after the closing '}'.
+fn count(c: &mut Cursor, fallback: usize) -> usize {
+    if (!digit(peek(*c))) { return fallback; }
+    let @n: usize = 0;
+    while (digit(peek(*c))) {
+        if (n < unlimited()) {
+            n = n * 10 + ((peek(*c) - 48) as usize);
+            if (n >= unlimited()) { n = unlimited() + 1; }
+        }
+        (*c).pos += 1;
+    }
+    n
+}
+
+export fn repeat(c: &mut Cursor) -> Result<Option<Repeat>, Error> {
+    let start = (*c).pos;
+    let @lo: usize = 0;
+    let @hi = unlimited();
+    match (peek(*c)) {
+        42 => { (*c).pos += 1; },              // *
+        43 => { (*c).pos += 1; lo = 1; },     // +
+        63 => { (*c).pos += 1; hi = 1; },     // ?
+        123 => {                               // {n}, {n,}, {,m}, {n,m}, {,}
+            (*c).pos += 1;
+            lo = count(c, 0);
+            hi = if (eat(c, 44)) { count(c, unlimited()) } else { lo };
+            if ((*c).pos == start + 1 || !eat(c, 125)) {
+                (*c).pos = start;
+                return Result::Ok(Option::None);
+            }
+        },
+        _ => { return Result::Ok(Option::None); },
+    }
+    lookahead((*c).data, (*c).pos)?;
+    if (lo > unlimited() || hi > unlimited()) {
+        return Result::Err(Error { offset: start + 1, message: "the repetition number is too large" });
+    }
+    if (lo > hi) {
+        return Result::Err(Error { offset: start + 1, message: "min repeat greater than max repeat" });
+    }
+    let mode = if (eat(c, 63)) { Mode::Lazy }
+        else if (eat(c, 43)) { Mode::Possessive }
+        else { Mode::Greedy };
+    Result::Ok(Option::Some(Repeat { lo: lo, hi: hi, mode: mode }))
+}
+
+fn flag(b: u8) -> u32 {
+    match (b) {
+        105 => ignorecase(), 76 => locale(), 109 => multiline(),
+        115 => dotall(), 117 => unicode(), 120 => verbose(),
+        97 => ascii(), _ => 0,
+    }
+}
+
+fn modes() -> u32 { ascii() | unicode() | locale() }
+
+fn flag_letter(@c: Cursor) -> bool {
+    let b = peek(c);
+    if (b < 128) { return letter(b); }
+    uni::is_alpha(literal(&mut c))
+}
+
+export fn effective(raw: u32, bytes: bool) -> u32 {
+    if (!bytes && (raw & ascii()) == 0) { raw | unicode() } else { raw }
+}
+
+export fn check_flags(raw: u32, bytes: bool, at: usize) -> Result<void, Error> {
+    if ((raw & ~(modes() | ignorecase() | multiline() | dotall() | verbose())) != 0) {
+        return Result::Err(Error { offset: at, message: "unsupported flags" });
+    }
+    if (bytes) {
+        if ((raw & unicode()) != 0) {
+            return Result::Err(Error { offset: at, message: "cannot use UNICODE flag with a bytes pattern" });
+        }
+        if ((raw & locale()) != 0 && (raw & ascii()) != 0) {
+            return Result::Err(Error { offset: at, message: "ASCII and LOCALE flags are incompatible" });
+        }
+        return Result::Ok(());
+    }
+    if ((raw & locale()) != 0) {
+        return Result::Err(Error { offset: at, message: "cannot use LOCALE flag with a str pattern" });
+    }
+    if ((raw & ascii()) != 0 && (raw & unicode()) != 0) {
+        return Result::Err(Error { offset: at, message: "ASCII and UNICODE flags are incompatible" });
+    }
+    Result::Ok(())
+}
+
+export enum Flags { Global(u32), Scoped(u32) }
+
+// A scoped a/u/L replaces any inherited mode. Global flags accumulate,
+// with the implicit Unicode default applied only after explicit flags.
+export fn inline_flags(c: &mut Cursor, inherited: u32) -> Result<Flags, Error> {
+    let @add: u32 = 0;
+    let @remove: u32 = 0;
+    let start = (*c).pos;
+    while (true) {
+        extension(*c)?;
+        let bit = flag(peek(*c));
+        if (bit == 0) { break; }
+        (*c).pos += 1;
+        if (!(*c).bytes && bit == locale()) {
+            return Result::Err(Error { offset: (*c).pos, message: "bad inline flags: cannot use 'L' flag with a str pattern" });
+        }
+        if ((*c).bytes && bit == unicode()) {
+            return Result::Err(Error { offset: (*c).pos, message: "bad inline flags: cannot use 'u' flag with a bytes pattern" });
+        }
+        add = add | bit;
+        if ((bit & modes()) != 0 && (add & modes()) != bit) {
+            return Result::Err(Error { offset: (*c).pos, message: "bad inline flags: flags 'a', 'u' and 'L' are incompatible" });
+        }
+    }
+    if (start == (*c).pos && peek(*c) != 45) {
+        return Result::Err(Error { offset: start - 1, message: "unknown extension ?" });
+    }
+    if (eat(c, 41)) { return Result::Ok(Flags::Global(add)); }
+    if (eat(c, 45)) {
+        while (true) {
+            extension(*c)?;
+            let bit = flag(peek(*c));
+            if (bit == 0) { break; }
+            remove = remove | bit;
+            (*c).pos += 1;
+            if ((remove & modes()) != 0) {
+                return Result::Err(Error { offset: (*c).pos, message: "bad inline flags: cannot turn off flags 'a', 'u' and 'L'" });
+            }
+        }
+        if (remove == 0) {
+            let msg = if (flag_letter(*c)) { "unknown flag" } else { "missing flag" };
+            return Result::Err(Error { offset: (*c).pos, message: msg });
+        }
+    }
+    if (!eat(c, 58)) {
+        let msg = if (flag_letter(*c)) { "unknown flag" }
+            else if (remove != 0) { "missing :" }
+            else { "missing -, : or )" };
+        return Result::Err(Error { offset: (*c).pos, message: msg });
+    }
+    if ((add & remove) != 0) {
+        return Result::Err(Error { offset: (*c).pos - 1, message: "bad inline flags: flag turned on and off" });
+    }
+    let base = if ((add & modes()) != 0) { inherited & ~modes() } else { inherited };
+    Result::Ok(Flags::Scoped((base | add) & ~remove))
+}

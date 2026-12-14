@@ -249,11 +249,11 @@ impl AnalysisLimits {
 
 impl Default for AnalysisLimits {
     fn default() -> Self {
-        // Calls through nested generic codecs and source transformations can
-        // retain several million facts across otherwise small contexts.
+        // A single entry point that uses several stateful library APIs can
+        // retain millions of facts even after sharing block snapshots.
         Self {
-            max_fact_visits: 32_000_000,
-            ..Self::new(4_000_000, 65_536, 1_000_000)
+            max_fact_visits: 128_000_000,
+            ..Self::new(16_000_000, 65_536, 1_000_000)
         }
     }
 }
@@ -261,6 +261,20 @@ impl Default for AnalysisLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_analysis_reports_both_fact_limits_at_the_first_excess() {
+        let limits = AnalysisLimits::default();
+        for (kind, limit) in [
+            (LimitKind::Facts, 16_000_000),
+            (LimitKind::FactVisits, 128_000_000),
+        ] {
+            limits.check(kind, limit, None, None).unwrap();
+            let error = limits.check(kind, limit + 1, None, None).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.counts, LimitCounts::new(limit + 1, limit));
+        }
+    }
 
     #[test]
     fn limits_are_value_owned_and_check_exact_boundaries() {

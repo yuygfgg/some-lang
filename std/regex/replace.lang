@@ -1,0 +1,185 @@
+import ./pattern;
+import ./parse_scan as scan;
+import /utf8 as utf8;
+
+fn special(b: u8) -> bool {
+    if (b == 32 || (b >= 9 && b <= 13)) { return true; }
+    for (ch in r#"()[]{}?*+-|^$\.&~#"#) {
+        if (*ch == b) { return true; }
+    }
+    false
+}
+
+// Escape a pattern fragment. Replacement strings have a different grammar.
+export fn escape(data: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    for (b in data) {
+        if (special(*b)) { push(&mut out, 92); }
+        push(&mut out, *b);
+    }
+    move out
+}
+
+fn append(out: &mut Array<u8>, data: &[u8]) -> void {
+    for (b in data) { push(out, *b); }
+}
+
+enum Part { Text(usize, usize), Byte(u8), Group(usize) }
+
+fn reference(p: &Pattern, id: usize, at: usize) -> Result<Part, Error> {
+    if (id > group_count(p)) {
+        return Result::Err(Error { offset: at, message: "invalid group reference" });
+    }
+    Result::Ok(Part::Group(id))
+}
+
+fn escaped(p: &Pattern, c: &mut scan::Cursor) -> Result<Part, Error> {
+    let at = (*c).pos;
+    let data = (*c).data;
+    if (at == len(data)) {
+        return Result::Err(Error { offset: at - 1, message: "bad escape (end of pattern)" });
+    }
+    let b = data[at];
+    if (scan::digit(b)) {
+        let (n, next) = scan::number(data, at, false)?;
+        (*c).pos = next;
+        return match (n) {
+            scan::Number::Group(id) => reference(p, id, at),
+            scan::Number::Octal(value) => Result::Ok(Part::Byte(value)),
+        };
+    }
+    (*c).pos += 1;
+    scan::lookahead(data, at + 1)?;
+    if (b == 103) { // \g<name> and \g<number>, including group 0
+        if (!scan::eat(c, 60)) {
+            return Result::Err(Error { offset: at + 1, message: "missing <" });
+        }
+        let start = (*c).pos;
+        let name = scan::name(c, 62)?;
+        if (scan::digit(name[0])) {
+            return reference(p, scan::group_number(name, start)?, start);
+        }
+        scan::identifier(name, is_bytes(p), start)?;
+        return match (groupindex(p, name)) {
+            Option::Some(id) => Result::Ok(Part::Group(id)),
+            Option::None => Result::Err(Error { offset: start, message: "unknown group name" }),
+        };
+    }
+    match (scan::simple_escape(b)) {
+        Option::Some(value) => Result::Ok(Part::Byte(value)),
+        Option::None => {
+            if (scan::letter(b)) {
+                return Result::Err(Error { offset: at - 1, message: "bad escape" });
+            }
+            // An unknown punctuation escape retains its backslash.
+            Result::Ok(Part::Text(at - 1, at + 1))
+        },
+    }
+}
+
+fn validate(data: &[u8]) -> Result<void, Error> {
+    match (utf8::validate(data)) {
+        Result::Ok(()) => Result::Ok(()),
+        Result::Err(e) => Result::Err(Error { offset: e.offset, message: "invalid UTF-8 in replacement" }),
+    }
+}
+
+// Validate once, even when the pattern has no matches. Text spans borrow
+// their bytes from the original template without making copies per match.
+fn template(p: &Pattern, data: &[u8]) -> Result<Array<Part>, Error> {
+    let bytes = is_bytes(p);
+    if (!bytes) { validate(data)?; }
+    let @c = scan::Cursor { data: data, pos: 0, bytes: bytes };
+    let @parts = array::<Part>();
+    while (c.pos < len(data)) {
+        let start = c.pos;
+        while (c.pos < len(data) && data[c.pos] != 92) { c.pos += 1; }
+        if (c.pos > start) { push(&mut parts, Part::Text(start, c.pos)); }
+        if (c.pos < len(data)) {
+            c.pos += 1;
+            let item = escaped(p, &mut c)?;
+            push(&mut parts, item);
+        }
+    }
+    Result::Ok(move parts)
+}
+
+fn write(out: &mut Array<u8>, m: &Match, data: &[u8], parts: &[Part]) -> void {
+    for (part in parts) {
+        match (*part) {
+            Part::Text(a, b) => append(out, &data[a..b]),
+            Part::Byte(b) => {
+                // Octal escapes denote a character in a text template and
+                // one raw byte in a bytes template.
+                if (b < 128 || is_bytes(pattern(m))) { push(out, b); }
+                else { utf8::append_scalar(out, b as u32); }
+            },
+            Part::Group(id) => {
+                match (group(m, id)) {
+                    Option::Some(text) => append(out, text),
+                    Option::None => {},
+                }
+            },
+        }
+    }
+}
+
+export fn expand(m: &Match, replacement: &[u8]) -> Result<Array<u8>, Error> = .expand {
+    let parts = template(pattern(m), replacement)?;
+    let @out = array::<u8>();
+    write(&mut out, m, replacement, &parts[..]);
+    Result::Ok(move out)
+}
+
+fn replace(p: &Pattern, text: &[u8], count: usize,
+           @emit: fn(&Match, &mut Array<u8>) -> Result<void, Error>) -> Result<(Array<u8>, usize), Error> {
+    let @out = array::<u8>();
+    let @last: usize = 0;
+    let @n: usize = 0;
+    let @it = finditer(p, text)?;
+    for (m in &mut it) {
+        match (byte_span(&m, 0)) {
+            Option::Some((a, b)) => {
+                append(&mut out, &text[last..a]);
+                emit(&m, &mut out)?;
+                last = b;
+            },
+            Option::None => abort(),
+        }
+        n += 1;
+        if (n == count) { break; }
+    }
+    append(&mut out, &text[last..]);
+    Result::Ok((move out, n))
+}
+
+export fn subn(p: &Pattern, replacement: &[u8], text: &[u8], count: usize) -> Result<(Array<u8>, usize), Error> = .subn {
+    let parts = template(p, replacement)?;
+    replace(p, text, count, |m, out| with (items = &parts[..]) {
+        write(out, m, replacement, items);
+        Result::Ok(())
+    })
+}
+
+export fn sub(p: &Pattern, replacement: &[u8], text: &[u8]) -> Result<Array<u8>, Error> = .sub {
+    let (out, _) = subn(p, replacement, text, 0)?;
+    Result::Ok(move out)
+}
+
+// A callback returns the literal replacement for this match. Backslashes in
+// its output are ordinary data, and text patterns require valid UTF-8.
+export fn subn_with(p: &Pattern, replacement: fn(&Match) -> Array<u8>, text: &[u8],
+                    count: usize) -> Result<(Array<u8>, usize), Error> = .subn_with {
+    let bytes = is_bytes(p);
+    replace(p, text, count, |m, out| with (f = move replacement) {
+        let value = f(m);
+        if (!bytes) { validate(&value[..])?; }
+        append(out, &value[..]);
+        Result::Ok(())
+    })
+}
+
+export fn sub_with(p: &Pattern, replacement: fn(&Match) -> Array<u8>, text: &[u8]) -> Result<Array<u8>, Error> = .sub_with {
+    let (out, _) = subn_with(p, move replacement, text, 0)?;
+    Result::Ok(move out)
+}

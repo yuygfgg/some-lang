@@ -1,0 +1,102 @@
+import /utf8 as utf8;
+import ./tables as tables;
+export import ./names;
+
+// Each two-byte entry is a pair of six-bit digits in a static byte slice.
+fn pair(data: &[u8], index: usize) -> usize {
+    ((data[2 * index] - 48) as usize) * 64 + ((data[2 * index + 1] - 48) as usize)
+}
+
+// A three-level trie shares identical blocks. Each leaf entry packs an
+// index into the property table and the number of a case mapping record.
+fn entry(c: u32) -> usize {
+    if (c > 0x10ffff) { return 0; }
+    let x = c as usize;
+    let page = (tables::index()[x >> 10] - 48) as usize;
+    let node = pair(tables::pages(), 16 * page + ((x >> 6) & 15));
+    let leaf = pair(tables::nodes(), 8 * node + ((x >> 3) & 7));
+    pair(tables::leaves(), 8 * leaf + (x & 7))
+}
+
+fn properties(c: u32) -> u8 {
+    if (c < 128) { return tables::ascii()[c as usize] - 48; }
+    let flags = tables::categories();
+    flags[entry(c) % len(flags)] - 48
+}
+
+fn case_record(c: u32) -> usize { entry(c) / len(tables::categories()) }
+
+export fn is_alpha(c: u32) -> bool { (properties(c) & 32) != 0 }
+export fn is_alnum(c: u32) -> bool { (properties(c) & 1) != 0 }
+export fn is_decimal(c: u32) -> bool { (properties(c) & 2) != 0 }
+export fn is_space(c: u32) -> bool { (properties(c) & 4) != 0 }
+export fn is_identifier_start(c: u32) -> bool { (properties(c) & 8) != 0 }
+export fn is_identifier_continue(c: u32) -> bool { (properties(c) & 16) != 0 }
+
+// As in Python, the first scalar must be XID_Start or an underscore.
+export fn is_identifier(name: &[u8]) -> bool {
+    let @i: usize = 0;
+    while (i < len(name)) {
+        match (utf8::decode(name, i)) {
+            Result::Err(_) => { return false; },
+            Result::Ok((c, n)) => {
+                if (i == 0) {
+                    if (!is_identifier_start(c)) { return false; }
+                } else if (!is_identifier_continue(c)) { return false; }
+                i += n;
+            },
+        }
+    }
+    i != 0
+}
+
+fn mapped(c: u32, i: usize) -> u32 {
+    let data = tables::deltas();
+    let a = (data[i] - 48) as u32;
+    let b = (data[i + 1] - 48) as u32;
+    let d = (data[i + 2] - 48) as u32;
+    c + ((a << 12) | (b << 6) | d) - 65536
+}
+
+// One scalar, even for U+0130. This is the simple lowercase mapping.
+export fn lower(c: u32) -> u32 {
+    if (c < 128) {
+        if (c >= 65 && c <= 90) { return c + 32; }
+        return c;
+    }
+    let record = case_record(c);
+    if (record == 0) { return c; }
+    mapped(c, 15 * record)
+}
+
+// The first scalar of the uppercase result, including expansions such as
+// U+0149 whose full uppercase mapping is U+02BC followed by N.
+export fn upper_first(c: u32) -> u32 {
+    if (c < 128) {
+        if (c >= 97 && c <= 122) { return c - 32; }
+        return c;
+    }
+    let record = case_record(c);
+    if (record == 0) { return c; }
+    mapped(c, 15 * record + 3)
+}
+
+// Check every case equivalent of c against the inclusive range. This covers
+// titlecase forms and equivalents such as final sigma and long s as well.
+export fn case_in_range(c: u32, lo: u32, hi: u32) -> bool {
+    if (lo <= c && c <= hi) { return true; }
+    if (c < 128 && hi < 128) {
+        let other = c ^ 32;
+        return other >= lo && other <= hi && ((c | 32) >= 97 && (c | 32) <= 122);
+    }
+    let record = case_record(c);
+    if (record == 0) { return false; }
+    for (i in 2..5) {
+        let other = mapped(c, 15 * record + 3 * i);
+        if (other == c) { break; }
+        if (other >= lo && other <= hi) { return true; }
+    }
+    false
+}
+
+export fn case_equal(a: u32, b: u32) -> bool { case_in_range(a, b, b) }

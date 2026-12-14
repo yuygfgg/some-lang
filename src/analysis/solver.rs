@@ -3,9 +3,10 @@
 //! [`analyze_body`] checks one body. [`analyze_program`]
 //! tabulates whole entry states for reached contexts: it interns immutable
 //! context keys, registers waiters, and drives calls, returns, status
-//! propagation, and recursion through one FIFO worklist. No analysis step uses
+//! propagation, and recursion through one ordered worklist. No analysis step uses
 //! host recursion.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
@@ -17,7 +18,7 @@ use crate::analysis::context::{ContextKey, ContextTable, ExitLabel, Waiter, Wait
 use crate::analysis::facts::{MayFact, MustFact};
 use crate::analysis::limits::{AnalysisIncomplete, AnalysisLimits};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
-use crate::analysis::point_states::PointStates;
+use crate::analysis::point_states::{PointStates, ScalarSuccessor};
 use crate::analysis::prepare::{PrepareError, PreparedBodyShapeTable};
 use crate::analysis::shape::{ContextShape, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState};
@@ -310,19 +311,22 @@ impl<'a> Solver<'a> {
     }
 
     fn process_point(&mut self, point: ProgramPoint) -> Result<(), AnalysisFailure> {
-        if let Some((visits, may_abort)) = self
+        if let Some(step) = self
             .node_states
             .advance_scalar(self.shape, self.body, point)
         {
             charge_fact_visits(
                 &mut self.fact_visits,
-                visits,
+                step.visits,
                 self.limits,
                 self.body.id,
                 point,
             )?;
-            self.may_abort |= may_abort;
+            self.may_abort |= step.may_abort;
             let next = ProgramPoint::new(point.block, point.operation + 1);
+            if let ScalarSuccessor::Join(state) = step.successor {
+                return self.join_into(next, state);
+            }
             self.queued.insert(next);
             self.worklist.push_back(next);
             return self.check_limits(next);
@@ -621,11 +625,36 @@ struct ProgramSolver<'a> {
     waiter_callables: BTreeMap<WaiterId, SlotId>,
     generator_contexts: BTreeMap<BodyId, BTreeSet<ContextId>>,
     generator_sites: BTreeMap<BodyId, BTreeSet<GeneratorSite>>,
-    worklist: VecDeque<WorkItem>,
-    pending: BTreeSet<WorkItem>,
+    worklist: BTreeSet<(Reverse<ContextId>, usize, WorkItem)>,
+    block_order: BTreeMap<BodyId, BTreeMap<BlockId, usize>>,
     destructor_sites: BTreeMap<ContextId, BTreeSet<(ContextId, ProgramPoint)>>,
     processed_items: u64,
     fact_visits: usize,
+}
+
+/// Iterative DFS, including loop edges without growing the host stack.
+fn reverse_postorder(body: &TypedBody) -> BTreeMap<BlockId, usize> {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(body.entry, false)];
+    let mut postorder = Vec::new();
+    while let Some((block, finish)) = pending.pop() {
+        if finish {
+            postorder.push(block);
+        } else if seen.insert(block) {
+            pending.push((block, true));
+            if let Some(data) = body.block(block) {
+                for next in crate::mir::successors(&data.terminator.kind) {
+                    pending.push((next, false));
+                }
+            }
+        }
+    }
+    postorder
+        .into_iter()
+        .rev()
+        .enumerate()
+        .map(|(i, block)| (block, i))
+        .collect()
 }
 
 impl<'a> ProgramSolver<'a> {
@@ -639,6 +668,10 @@ impl<'a> ProgramSolver<'a> {
         let mut field_schema = ContextShape::default();
         for (_, prepared) in prepared.iter() {
             field_schema.merge_foreign_field_schema(&prepared.shape);
+            // A reference can designate an entire caller local. Its type
+            // is needed to distinguish overwriting that value from writing a
+            // single element represented by a coarse owner slot.
+            field_schema.field_value_types.extend(&prepared.local_types);
         }
         Self {
             bodies,
@@ -662,8 +695,8 @@ impl<'a> ProgramSolver<'a> {
             waiter_callables: BTreeMap::new(),
             generator_contexts: BTreeMap::new(),
             generator_sites: BTreeMap::new(),
-            worklist: VecDeque::new(),
-            pending: BTreeSet::new(),
+            worklist: BTreeSet::new(),
+            block_order: BTreeMap::new(),
             destructor_sites: BTreeMap::new(),
             processed_items: 0,
             fact_visits: 0,
@@ -1181,20 +1214,29 @@ impl<'a> ProgramSolver<'a> {
         if !shape.scalar_locals.is_empty() {
             let nodes = &mut self.contexts.get_mut(context).expect("known context").nodes;
             let old_facts = nodes.fact_count();
-            if let Some((visits, may_abort)) =
-                nodes.advance_scalar(&shape, &self.bodies[&body_id], point)
-            {
+            if let Some(step) = nodes.advance_scalar(&shape, &self.bodies[&body_id], point) {
                 self.usage.facts = self.usage.facts - old_facts + nodes.fact_count();
-                self.usage.replace_entries(None, 1);
-                charge_fact_visits(&mut self.fact_visits, visits, self.limits, body_id, point)?;
-                if may_abort {
+                charge_fact_visits(
+                    &mut self.fact_visits,
+                    step.visits,
+                    self.limits,
+                    body_id,
+                    point,
+                )?;
+                if step.may_abort {
                     self.mark_may_abort(context, point.block);
                 }
                 let next = ProgramPoint::new(point.block, point.operation + 1);
-                self.enqueue(WorkItem::Visit {
-                    context,
-                    point: next,
-                });
+                match step.successor {
+                    ScalarSuccessor::Join(state) => self.join_node(context, next, state)?,
+                    ScalarSuccessor::Appended(entries) => {
+                        self.usage.replace_entries(None, entries);
+                        self.enqueue(WorkItem::Visit {
+                            context,
+                            point: next,
+                        });
+                    }
+                }
                 return self.check_limits(body_id, next);
             }
         }
@@ -1417,21 +1459,38 @@ impl<'a> ProgramSolver<'a> {
             target, arguments, ..
         } = &terminator.kind
         {
-            if matches!(target, CallTarget::Direct(_)) {
-                if let Some(choices) =
-                    super::boundary::shared_argument_choices(shape, &input, arguments)
+            // A generator, task or intrinsic can use an exclusive reference
+            // without returning through the ordinary call-exit mapping.
+            let input = match target {
+                CallTarget::Direct(_) | CallTarget::Callable(_) => input,
+                CallTarget::Intrinsic(_)
+                    if !arguments.iter().any(|a| {
+                        a.convention.reference_mode() == Some(crate::types::RefMode::Exclusive)
+                    }) =>
                 {
-                    for choice in choices {
-                        self.process_call(context, body_id, point, choice, &terminator.kind)?;
-                    }
-                    return Ok(());
+                    input
                 }
-            }
-            // Dispatch and suspend each choice with its own arguments and
-            // captures. Joining them first would let two calls to the same
-            // function value select different implementations.
+                _ => super::transfer::forget_aliased_tags(shape, input),
+            };
+            let mut dispatch = |input: AbstractState| {
+                if matches!(target, CallTarget::Direct(_)) {
+                    if let Some(choices) =
+                        super::boundary::shared_argument_choices(shape, &input, arguments)
+                    {
+                        for choice in choices {
+                            self.process_call(context, body_id, point, choice, &terminator.kind)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.process_call(context, body_id, point, input, &terminator.kind)
+            };
+            // A call mapping carries one set of borrowed targets and exit
+            // obligations. An absent payload (e.g. None in Option<&T>) must
+            // not acquire the obligations of a different input partition.
+            // Group real choices without forming a product of independent
+            // argument and callable alternatives.
             if input.entry_count() > 1
-                && !shape.callable_locals.is_empty()
                 && matches!(
                     target,
                     CallTarget::Callable(_)
@@ -1440,17 +1499,32 @@ impl<'a> ProgramSolver<'a> {
                         | CallTarget::Join
                 )
             {
-                let mut choices = BTreeMap::<Vec<_>, AbstractState>::new();
-                for (key, base) in input.into_entries() {
-                    let choice = key.labels()[shape.variant_position_count()..].to_vec();
-                    choices.entry(choice).or_default().insert(key, base);
+                let holders: BTreeSet<_> = arguments
+                    .iter()
+                    .filter_map(|a| shape.direct_local_slot(a.operand.as_local()?))
+                    .flat_map(|s| std::iter::once(s).chain(shape.field_descendants(s)))
+                    .filter(|&s| {
+                        shape.slot_convention(s)
+                            == Some(super::shape::OwnershipConvention::Reference)
+                    })
+                    .collect();
+                if !shape.callable_locals.is_empty() || !holders.is_empty() {
+                    let mut choices = BTreeMap::<_, AbstractState>::new();
+                    for (key, base) in input.into_entries() {
+                        let calls = key.labels()[shape.variant_position_count()..].to_vec();
+                        let bindings = super::boundary::argument_bindings(&base, &holders);
+                        choices
+                            .entry((calls, bindings))
+                            .or_default()
+                            .insert(key, base);
+                    }
+                    for choice in choices.into_values() {
+                        dispatch(choice)?;
+                    }
+                    return Ok(());
                 }
-                for choice in choices.into_values() {
-                    self.process_call(context, body_id, point, choice, &terminator.kind)?;
-                }
-                return Ok(());
             }
-            return self.process_call(context, body_id, point, input, &terminator.kind);
+            return dispatch(input);
         }
 
         let edges = {
@@ -1889,9 +1963,19 @@ impl<'a> ProgramSolver<'a> {
                     .shape
                     .add_frame_value_slot(target, caller_shape.frame_values()[&target].clone());
             }
+            let mut borrowed_tags = Vec::new();
+            for slot in mapping.borrowed_tags(caller_shape, &callee_entry, false) {
+                // Recursive activations can reuse local roles.
+                if !mapping.callee_local_roles.contains(&slot) {
+                    let from = caller_shape.variant_position_for_slot(slot).unwrap();
+                    let labels = caller_shape.variant_labels(from);
+                    let to = prepared.shape.observe_field_tag(slot, labels.to_vec());
+                    borrowed_tags.push((from, to));
+                }
+            }
             let callee_shape = &prepared.shape;
             let env_pair = callable_slot.zip(callee_shape.env_parameter());
-            let observations = super::boundary::observation_pairs(
+            let mut observations = super::boundary::observation_pairs(
                 caller_shape,
                 callee_shape,
                 mapping
@@ -1905,6 +1989,7 @@ impl<'a> ProgramSolver<'a> {
                             .map(|slot| (slot, slot)),
                     ),
             );
+            observations.extend(borrowed_tags);
             let callee_entry = translate_partitions(
                 &callee_entry,
                 &callee_shape.entry_partition_key(),
@@ -2527,6 +2612,9 @@ impl<'a> ProgramSolver<'a> {
 
             let mut released_may = may.clone();
             let mut released_must = must.clone();
+            let component = super::boundary::receiver_component(base, &caller_shape, frame_slot);
+            let mut writes = writable_targets(&caller_shape, [&component]);
+            writes.remove(&frame_slot);
             // Resuming proves the frame storage is initialized. A boxed frame
             // was consumed into its handle at construction time, so its frame
             // slot has no separate `Full` fact even though the live payload is
@@ -2777,6 +2865,12 @@ impl<'a> ProgramSolver<'a> {
                     }
                 }
                 let mut some_must = released_must.clone();
+                retain_external_observations(
+                    &caller_shape,
+                    &writes,
+                    &suspension.state,
+                    &mut some_must,
+                );
                 let child_storage: BTreeSet<crate::ids::StorageRoleId> =
                     frame_child_storage.iter().copied().collect();
                 strip_frame_must(
@@ -2813,6 +2907,12 @@ impl<'a> ProgramSolver<'a> {
                 let mut none_must = released_must.clone();
                 if !completed {
                     if let Some(completion_state) = completion.as_ref() {
+                        retain_external_observations(
+                            &caller_shape,
+                            &writes,
+                            completion_state,
+                            &mut none_must,
+                        );
                         none_may.extend(frame_state_may(
                             completion_state,
                             &generator_shape,
@@ -3203,8 +3303,32 @@ impl<'a> ProgramSolver<'a> {
                 .borrowed_frames(&caller_shape)
                 .map(|slot| (slot, slot)),
         );
-        let observations =
+        let mut observations =
             super::boundary::observation_pairs(&callee_shape.shape, &caller_shape, roots);
+        let writes = writable_targets(
+            &callee_shape.shape,
+            callee_data.key().entry.iter().map(|(_, base)| base),
+        );
+        let mut consumed_positions: Vec<_> = caller_shape
+            .variant_observations()
+            .iter()
+            .filter(|o| waiter.mapping.consumed_argument_slots.contains(&o.slot))
+            .map(|o| o.position)
+            .collect();
+        // An exclusive call can replace the entire referent. Forget the old
+        // tag even if no callee observation is available for the new value.
+        for slot in waiter
+            .mapping
+            .borrowed_tags(&caller_shape, &callee_data.key().entry, true)
+        {
+            let to = caller_shape.variant_position_for_slot(slot).unwrap();
+            consumed_positions.push(to);
+            if !waiter.mapping.callee_local_roles.contains(&slot) {
+                if let Some(from) = callee_shape.shape.variant_position_for_slot(slot) {
+                    observations.push((from, to));
+                }
+            }
+        }
         for (label, exit) in exits {
             // The callee exit is joined into one boundary component, but it is
             // installed under each caller partition rather than collapsed to
@@ -3225,14 +3349,24 @@ impl<'a> ProgramSolver<'a> {
             } else {
                 suspended_keys
             };
-            for (caller_key, caller_base) in partitions {
+            for (mut caller_key, caller_base) in partitions {
                 if caller_base.is_unreachable() {
                     continue;
                 }
+                // Consumed argument temporaries have no observable tag on
+                // return. Retaining their old tags multiplies partitions on
+                // each loop iteration. Keep live carriers and frame states.
+                for &position in &consumed_positions {
+                    caller_key.clear_tag(position);
+                }
                 let translated = translate_partitions(&exit, &caller_key, &observations);
                 for (key, base) in translated.iter() {
-                    let caller_suspended = AbstractState::single(key.clone(), caller_base.clone());
                     let rekeyed_exit = AbstractState::single(key.clone(), base.clone());
+                    let mut suspended = caller_base.clone();
+                    if let BaseState::Reachable { must, .. } = &mut suspended {
+                        retain_external_observations(&caller_shape, &writes, &rekeyed_exit, must);
+                    }
+                    let caller_suspended = AbstractState::single(key.clone(), suspended);
                     let result = match callable_slot {
                         Some(callable_slot) => apply_callable_exit(
                             &rekeyed_exit,
@@ -3586,14 +3720,28 @@ impl<'a> ProgramSolver<'a> {
     }
 
     fn enqueue(&mut self, item: WorkItem) {
-        if self.pending.insert(item) {
-            self.worklist.push_back(item);
-        }
+        // Prefer the newest callee, then reverse postorder within a body.
+        // Forward predecessors can contribute to a join before we analyze
+        // the continuation. In particular multiple return paths need not
+        // repeatedly specialize the entire downstream call graph.
+        let (context, point) = match item {
+            WorkItem::Visit { context, point } => (context, point),
+            WorkItem::ApplyExit { waiter } => {
+                let caller = self.waiters.get(waiter).expect("registered waiter");
+                (caller.caller, caller.call_point)
+            }
+        };
+        let body = self.body_of(context).expect("registered context");
+        let order = self
+            .block_order
+            .entry(body)
+            .or_insert_with(|| reverse_postorder(&self.bodies[&body]));
+        let rank = order.get(&point.block).copied().unwrap_or(usize::MAX);
+        self.worklist.insert((Reverse(context), rank, item));
     }
 
     fn drain_worklist(&mut self) -> Result<(), AnalysisFailure> {
-        while let Some(item) = self.worklist.pop_front() {
-            self.pending.remove(&item);
+        while let Some((_, _, item)) = self.worklist.pop_first() {
             self.processed_items = self.processed_items.saturating_add(1);
             match item {
                 WorkItem::Visit { context, point } => self.process_visit(context, point)?,
@@ -4033,6 +4181,53 @@ fn anchor_frame_addresses(
     }
 }
 
+/// Calls and resumes can also write through references stored in the
+/// environment or an argument record. Collect the granted storage roots.
+fn writable_targets<'a>(
+    shape: &ContextShape,
+    entries: impl IntoIterator<Item = &'a BaseState>,
+) -> BTreeSet<SlotId> {
+    let mut writes = BTreeSet::new();
+    for base in entries {
+        for fact in base.may().into_iter().flatten() {
+            if let MayFact::Targets(loan, target) = *fact {
+                if shape.loan_mode(loan) == Some(crate::types::RefMode::Shared) {
+                    continue;
+                }
+                writes.insert(target);
+            }
+        }
+    }
+    writes
+}
+
+/// A previous payload, Boolean or length can rule out a reachable branch.
+/// Retain such evidence on a borrowed target only if every outcome of this
+/// call still establishes it, even if the grant itself ends on return.
+fn retain_external_observations(
+    shape: &ContextShape,
+    writes: &BTreeSet<SlotId>,
+    outcome: &AbstractState,
+    must: &mut BTreeSet<MustFact>,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    must.retain(|fact| {
+        let slot = match *fact {
+            MustFact::BoolValue(s, _) | MustFact::EmptyArray(s) | MustFact::EmptyArraysAt(s, _) => {
+                s
+            }
+            MustFact::FieldFull(s) if shape.field_variant(s).is_some() => s,
+            _ => return true,
+        };
+        !std::iter::successors(Some(slot), |s| shape.field_parent(*s)).any(|s| writes.contains(&s))
+            || outcome
+                .iter()
+                .all(|(_, state)| state.must().is_some_and(|m| m.contains(fact)))
+    });
+}
+
 /// Project the guaranteed initialization/access facts of a body frame state.
 ///
 /// Only body-local slots and storage roles are projected; external caller
@@ -4111,6 +4306,7 @@ fn strip_frame_must(
         MustFact::ValidStorage(storage) => !child_storage.contains(&storage),
         MustFact::Full(slot)
         | MustFact::EmptyArray(slot)
+        | MustFact::EmptyArraysAt(slot, _)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)

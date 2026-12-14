@@ -75,6 +75,8 @@ café → café °C (9 bytes)
 The name occupies five bytes. Appending a space, a degree sign and the
 letter C adds four more. A byte slice can split a character. For example,
 validating `&"café"[..4]` reports offset 3, where the incomplete `é` begins.
+[`/utf8`](../utf8/README.md) provides the same validation and encoding
+operations and can decode one scalar at a time with `utf8::decode`.
 
 Pass `s.as_bytes()` to `print`, [`/io`](../io/README.md), and [`json::parse`](../json/README.md).
 A named view keeps the string borrowed until that view is released. Drop the

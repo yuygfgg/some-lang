@@ -1,0 +1,495 @@
+import ./code;
+import ./prefix as prefix;
+import ./vm_chars as chars;
+
+// Each choice records an alternative and enough state to resume it. In
+// particular, the capture log saves only overwritten slots, never a copy
+// of the whole group array. Loop and assertion contexts live on this same
+// stack, so neither nesting nor input length requires recursive calls.
+enum Action {
+    Branch, Rollback,               // try another arm, or undo the last one
+    Shorten(usize), Extend(usize),  // bounds of a single-unit repeat
+    Iteration(usize, bool),         // previous count, may exit on failure
+    TryBody(usize),                 // resume a lazy repeat
+    Positive, Negative, Atomic
+}
+
+struct Choice {
+    action: Action;
+    pc: usize;
+    pos: usize;
+    loop_index: usize;
+    log_size: usize;
+    marks: usize;
+    last: usize;
+}
+
+struct Change { slot: usize; old: usize; }
+struct Machine {
+    pc: usize;
+    pos: usize;
+    loop_index: usize;              // stack index of active Iteration, or unset()
+    stack: Array<Choice>;
+    log: Array<Change>;
+    slots: Array<usize>;
+    marks: usize;                   // one past the highest visible slot
+    last: usize;
+}
+
+fn capture(v: &mut Machine, slot: usize) -> void {
+    let depth = len(&(*v).stack[..]);
+    if (slot >= (*v).marks) {
+        (*v).marks = slot + 1;
+    } else if (depth > 0) {
+        let floor = (*v).stack[depth-1].log_size;
+        let n = len(&(*v).log[..]);
+        if (floor != unset() && (floor == n || (*v).log[n-1].slot != slot)) {
+            let change = Change { slot: slot, old: (*v).slots[slot] };
+            push(&mut (*v).log, change);
+        }
+    }
+    (*v).slots[slot] = (*v).pos;
+}
+
+fn participated(v: &Machine, group: usize) -> bool {
+    let start = (*v).slots[2*group];
+    let end = (*v).slots[2*group+1];
+    end != unset() && start <= end
+}
+
+// re restores the highest visible mark on every retry. Only a repeating
+// body and the choices inside it also restore earlier marks that changed.
+// This distinction is observable when a condition tests its own open group
+// after a nested capture, e.g. ((a?)(?(1)b|a))\1.
+fn restores_marks(loop_index: usize, action: Action) -> bool {
+    match (action) {
+        Action::Iteration(_, can_exit) => can_exit,
+        Action::Positive => false,
+        Action::Atomic => false,
+        _ => loop_index != unset(),
+    }
+}
+
+fn save(v: &mut Machine, action: Action, pc: usize, pos: usize) -> void {
+    let depth = len(&(*v).stack[..]);
+    // Keep the checkpoint of the nearest choice that can undo a write.
+    let log_size = if (restores_marks((*v).loop_index, action)) { len(&(*v).log[..]) }
+        else if (depth > 0) { (*v).stack[depth-1].log_size }
+        else { unset() };
+    let c = Choice {
+        action: action, pc: pc, pos: pos, loop_index: (*v).loop_index,
+        log_size: log_size, marks: (*v).marks, last: (*v).last
+    };
+    push(&mut (*v).stack, c);
+}
+
+fn pop(v: &mut Machine) -> Choice {
+    let i = len(&(*v).stack[..]) - 1;
+    remove(&mut (*v).stack, i)
+}
+
+fn release_log(v: &mut Machine) -> void {
+    let n = len(&(*v).stack[..]);
+    if (n == 0 || (*v).stack[n-1].log_size == unset()) { clear(&mut (*v).log); }
+}
+
+fn restore(v: &mut Machine, c: Choice) -> void {
+    (*v).pc = c.pc;
+    (*v).pos = c.pos;
+    (*v).loop_index = c.loop_index;
+    (*v).last = c.last;
+    if (restores_marks(c.loop_index, c.action)) {
+        while (len(&(*v).log[..]) > c.log_size) {
+            let i = len(&(*v).log[..]) - 1;
+            let change = remove(&mut (*v).log, i);
+            if (change.slot < c.marks) { (*v).slots[change.slot] = change.old; }
+        }
+    }
+    for (i in c.marks..(*v).marks) {
+        (*v).slots[i] = unset();
+    }
+    (*v).marks = c.marks;
+    release_log(v);
+}
+
+fn discard(v: &mut Machine, depth: usize) -> void {
+    while (len(&(*v).stack[..]) > depth) { pop(v); }
+    release_log(v);
+}
+
+// An assertion is atomic. A positive assertion keeps its captures but
+// restores the input position. A negative one succeeds on body failure,
+// handled by retry(), and contributes no captures.
+fn end_scope(v: &mut Machine) -> bool {
+    while (len(&(*v).stack[..]) > 0) {
+        let c = pop(v);
+        match (c.action) {
+            Action::Positive => { (*v).pos = c.pos; },
+            Action::Negative => { return false; },
+            Action::Atomic => {},
+            _ => { continue; },
+        }
+        release_log(v);
+        (*v).pc = c.pc;
+        return true;
+    }
+    abort()
+}
+
+fn enter(v: &mut Machine, count: usize, after: usize, can_exit: bool) -> void {
+    let i = len(&(*v).stack[..]);
+    let pos = (*v).pos;
+    save(v, Action::Iteration(count, can_exit), after, pos);
+    (*v).loop_index = i;
+    (*v).pc += 1;
+}
+
+// The last candidate of a branch, single-unit repeat or lazy loop still
+// owns a checkpoint. When it fails inside another repeat, a retry outside
+// that repeat can observe its overwritten capture marks via a condition.
+fn protect(v: &mut Machine, pc: usize, pos: usize) -> void {
+    if ((*v).loop_index != unset() && (*v).marks > 2) {
+        // Consecutive failures in the same alternation have no intervening
+        // retry. Only the first checkpoint can be observed.
+        let top = len(&(*v).stack[..]) - 1;
+        match ((*v).stack[top].action) { Action::Rollback => { return; }, _ => {}, }
+        save(v, Action::Rollback, pc, pos);
+    }
+}
+
+fn retry(v: &mut Machine, p: &Program, input: &[u32]) -> bool {
+    while (len(&(*v).stack[..]) > 0) {
+        let c = pop(v);
+        match (c.action) {
+            Action::Positive => { continue; },
+            Action::Atomic => { continue; },
+            Action::Iteration(_, false) => { continue; },
+            Action::Rollback => { restore(v, c); continue; },
+            Action::Branch => {
+                restore(v, c);
+                protect(v, c.pc, c.pos);
+            },
+            Action::TryBody(count) => {
+                restore(v, c);
+                enter(v, count, 0, false);
+            },
+            Action::Shorten(lo) => {
+                restore(v, c);
+                if (c.pos > lo) { save(v, c.action, c.pc, c.pos-1); }
+                else { protect(v, c.pc, c.pos); }
+            },
+            Action::Extend(hi) => {
+                restore(v, c);
+                if (!chars::accepts(p, (*p).ops[c.pc-2], input[c.pos])) { continue; }
+                (*v).pos += 1;
+                if (c.pos + 1 < hi) { save(v, c.action, c.pc, c.pos+1); }
+                else { protect(v, c.pc, c.pos+1); }
+            },
+            _ => restore(v, c),
+        }
+        return true;
+    }
+    false
+}
+
+// Each non-final arm has the layout Split, body, Jump. Two successful
+// single-unit tests with the same exit lead to the same continuation, as
+// do two empty arms left by prefix factoring. Inside a repeat the branch
+// checkpoint also restores every changed mark on failure. Only the first
+// of these equivalent paths needs to try the continuation.
+fn split(v: &mut Machine, p: &Program, input: &[u32], skip: usize) -> void {
+    let pc = (*v).pc;
+    let pos = (*v).pos;
+    let ops = &(*p).ops[..];
+    let width = skip - 2;
+    if ((*v).loop_index == unset() || width > 1 || (width == 1 && !chars::single(ops[pc+1]))) {
+        save(v, Action::Branch, pc+skip, pos);
+        (*v).pc += 1;
+        return;
+    }
+    if (width == 1 && (pos >= len(input) || !chars::accepts(p, ops[pc+1], input[pos]))) {
+        protect(v, pc, pos);
+        (*v).pc += skip;
+        return;
+    }
+    let @next = pc + skip;
+    let end = match (ops[next-1]) { Op::Jump(d) => next-1+d, _ => abort(), };
+    while (next + skip <= end) {
+        let jump = next + skip - 1;
+        match ((ops[next], ops[jump])) {
+            (Op::Split(s), Op::Jump(d)) => {
+                if (s != skip || jump+d != end || (width == 1 && !chars::single(ops[next+1]))) { break; }
+            },
+            _ => { break; },
+        }
+        next += skip;
+    }
+    if (next + width == end && (width == 0 || chars::single(ops[next]))) {
+        protect(v, pc, pos);
+    } else { save(v, Action::Branch, next, pos); }
+    (*v).pos += width;
+    (*v).pc = end;
+}
+
+// Greedy and lazy repeats of a character, set or dot need just one choice
+// regardless of their length. A lazy repeat checks extra units on demand.
+fn repeat_single(v: &mut Machine, p: &Program, input: &[u32],
+                 min: usize, max: usize, mode: Mode) -> bool {
+    let pos = (*v).pos;
+    if (pos > len(input) || min > len(input) - pos) { return false; }
+    let lo = pos + min;
+    let hi = if (max != unlimited() && max < len(input) - pos) { pos + max } else { len(input) };
+    let stop = match (mode) { Mode::Lazy => lo, _ => hi, };
+    let unit = (*p).ops[(*v).pc+1];
+    let @end = pos;
+    while (end < stop && chars::accepts(p, unit, input[end])) { end += 1; }
+    if (end < lo) { return false; }
+    let after = (*v).pc + 3;
+    match (mode) {
+        Mode::Greedy => {
+            if (end > lo) { save(v, Action::Shorten(lo), after, end-1); }
+            else { protect(v, after, end); }
+        },
+        Mode::Lazy => {
+            if (end < hi) { save(v, Action::Extend(hi), after, end); }
+            else { protect(v, after, end); }
+        },
+        Mode::Possessive => {},
+    }
+    (*v).pc = after;
+    (*v).pos = end;
+    true
+}
+
+fn repeat(v: &mut Machine, min: usize, max: usize, mode: Mode, skip: usize,
+          @count: usize, stalled: bool) -> void {
+    let pc = (*v).pc;
+    let pos = (*v).pos;
+    let after = pc + skip;
+    let lazy = match (mode) { Mode::Lazy => true, _ => false, };
+    // An empty body satisfies the required iterations without work. A
+    // lazy repeat can still retry its tail once, with the same position
+    // but a different visible end mark for an enclosing open group.
+    if (skip == 2 && count < min) { count = min; }
+    if ((count == max && max != unlimited()) || stalled || (skip == 2 && !lazy)) {
+        if (lazy) { protect(v, after, pos); }
+        (*v).pc = after;
+    } else if (count >= min && lazy) {
+        save(v, Action::TryBody(count), pc, pos);
+        (*v).pc = after;
+    } else {
+        enter(v, count, after, count >= min);
+    }
+}
+
+fn again(v: &mut Machine, p: &Program, distance: usize) -> void {
+    let i = (*v).loop_index;
+    let c = (*v).stack[i];
+    let (count, can_exit) = match (c.action) {
+        Action::Iteration(n, exit) => (n, exit),
+        _ => abort(),
+    };
+    (*v).loop_index = c.loop_index;
+    (*v).pc -= distance;
+    match ((*p).ops[(*v).pc]) {
+        Op::Repeat(min, max, mode, skip) => {
+            // Possessive repeats commit each iteration, even a mandatory
+            // one. A surrounding atomic group would commit only at the end.
+            let commit = match (mode) { Mode::Possessive => true, _ => false, };
+            if (commit || (!can_exit && i + 1 == len(&(*v).stack[..]))) {
+                discard(v, i);
+            }
+            // A mandatory empty iteration can change a conditional in the
+            // next one. Stop only if an optional iteration made no progress.
+            let stalled = count >= min && c.pos == (*v).pos;
+            repeat(v, min, max, mode, skip, count+1, stalled);
+        },
+        _ => abort(),
+    }
+}
+
+fn attempt(v: &mut Machine, p: &Program, subject: &[u32], endpos: usize,
+           full: bool, must_advance: bool) -> bool {
+    let input = &subject[..endpos];
+    while (true) {
+        let pc = (*v).pc;
+        let pos = (*v).pos;
+        let op = (*p).ops[pc];
+        match (op) {
+            Op::Accept => {
+                if ((!full || pos == len(input)) && (!must_advance || pos != (*v).slots[0])) {
+                    return true;
+                }
+            },
+            Op::At(how, flags) => {
+                if (chars::at(p, subject, pos, endpos, how, flags)) { (*v).pc += 1; continue; }
+            },
+            Op::Open(id) => {
+                capture(v, 2*id);
+                (*v).pc += 1;
+                continue;
+            },
+            Op::Close(id) => {
+                capture(v, 2*id+1);
+                (*v).last = id;
+                (*v).pc += 1;
+                continue;
+            },
+            Op::Ref(id, flags) => {
+                let start = (*v).slots[2*id];
+                let end = (*v).slots[2*id+1];
+                if (participated(&*v, id) && chars::reference(p, input, pos, start, end, flags)) {
+                    (*v).pos += end - start;
+                    (*v).pc += 1;
+                    continue;
+                }
+            },
+            Op::IfUnset(id, skip) => {
+                let set = participated(&*v, id);
+                (*v).pc += if (set) { 1 } else { skip };
+                continue;
+            },
+            Op::Split(skip) => { split(v, p, input, skip); continue; },
+            Op::Jump(skip) => { (*v).pc += skip; continue; },
+            Op::Repeat(min, max, mode, skip) => {
+                if (skip == 3 && chars::single((*p).ops[pc+1])) {
+                    if (repeat_single(v, p, input, min, max, mode)) { continue; }
+                } else {
+                    repeat(v, min, max, mode, skip, 0, false);
+                    continue;
+                }
+            },
+            Op::Again(distance) => { again(v, p, distance); continue; },
+            Op::Assert(negative, width, skip) => {
+                if (pos >= width) {
+                    let action = if (negative) { Action::Negative } else { Action::Positive };
+                    save(v, action, pc+skip, pos);
+                    (*v).pos -= width;
+                    (*v).pc += 1;
+                    continue;
+                }
+                if (negative) { (*v).pc += skip; continue; }
+            },
+            Op::Atomic(skip) => {
+                save(v, Action::Atomic, pc+skip, pos);
+                (*v).pc += 1;
+                continue;
+            },
+            Op::End => { if (end_scope(v)) { continue; } },
+            _ => {
+                if (pos < len(input) && chars::accepts(p, op, input[pos])) {
+                    (*v).pos += 1;
+                    (*v).pc += 1;
+                    continue;
+                }
+            },
+        }
+        if (!retry(v, p, input)) { break; }
+    }
+    false
+}
+
+// Skip impossible starting points before creating any captures or choices.
+fn first(ops: &[Op]) -> Op {
+    let @i: usize = 0;
+    while (i < len(ops)) {
+        match (ops[i]) {
+            Op::Open(_) => {},
+            Op::Atomic(_) => {},
+            Op::Repeat(min, _, _, _) => { if (min == 0) { break; } },
+            _ => { break; },
+        }
+        i += 1;
+    }
+    ops[i]
+}
+
+fn candidate(p: &Program, input: &[u32], op: Op, @i: usize, limit: usize) -> usize {
+    match (op) {
+        Op::Char(x, flags) => {
+            if ((flags & ignorecase()) == 0) {
+                while (i <= limit && i < len(input) && input[i] != x) { i += 1; }
+                return i;
+            }
+        },
+        Op::At(Anchor::Start, _) => { if (i != 0) { return limit + 1; } },
+        Op::At(Anchor::LineStart, flags) => {
+            if ((flags & multiline()) == 0 && i != 0) { return limit + 1; }
+            while (i <= limit && i > 0 && input[i-1] != 10) { i += 1; }
+        },
+        Op::At(Anchor::End, _) => { return len(input); },
+        Op::At(Anchor::LineEnd, flags) => {
+            if ((flags & multiline()) == 0) {
+                if (i < len(input) && input[len(input)-1] == 10) { return len(input)-1; }
+                return len(input);
+            }
+            while (i <= limit && i < len(input) && input[i] != 10) { i += 1; }
+        },
+        // A mandatory positive lookbehind cannot succeed before its full
+        // width is available. Forward assertions have a width of zero.
+        Op::Assert(false, width, _) => { if (i < width) { return width; } },
+        _ => {},
+    }
+    if (chars::single(op)) {
+        while (i <= limit && i < len(input) && !chars::accepts(p, op, input[i])) { i += 1; }
+    }
+    i
+}
+
+export fn run(p: &Program, input: &[u32], pos: usize, endpos: usize, anchored: bool,
+              full: bool, must_advance: bool) -> Option<Hit> {
+    if (pos > len(input) || endpos > len(input)) { return Option::None; }
+    // A reversed range is empty for searching and full matching. A prefix
+    // match can still satisfy a zero-width assertion at the requested pos.
+    let limit = if (pos > endpos) {
+        if (!anchored || full || (*p).minimum > 0) { return Option::None; }
+        pos
+    } else {
+        if ((*p).minimum > endpos - pos) { return Option::None; }
+        endpos - (*p).minimum
+    };
+    let head = first(&(*p).ops[..]);
+    let literal = &(*p).prefix[..];
+    let n = len(literal);
+    let @start = pos;
+    if (n > 0) {
+        let last = if (anchored) { pos } else { limit };
+        start = prefix::locate(literal, input, pos, last, 0);
+        if (start > last) { return Option::None; }
+        // A pure literal has no captures, choices or assertions.
+        if (len(&(*p).ops[..]) == 1) {
+            if (full && start + n != endpos) { return Option::None; }
+            return Option::Some(Hit { slots: [start, start+n], last: 0 });
+        }
+    }
+    let @v = Machine {
+        pc: 0, pos: pos, loop_index: unset(), marks: 2, last: 0,
+        stack: array::<Choice>(), log: array::<Change>(), slots: array::<usize>()
+    };
+    for (i in 0..2*((*p).groups+1)) { push(&mut v.slots, unset()); }
+    while (start <= limit) {
+        if (n == 0 && !anchored) {
+            start = candidate(p, &input[..endpos], head, start, limit);
+            if (start > limit) { break; }
+        }
+        v.slots[0] = start;
+        v.pos = start + n;
+        if (attempt(&mut v, p, input, endpos, full, start == pos && must_advance)) {
+            v.slots[1] = v.pos;
+            return Option::Some(Hit { slots: move v.slots, last: v.last });
+        }
+        if (anchored) { break; }
+        v.pc = 0;
+        v.last = 0;
+        v.loop_index = unset();
+        clear(&mut v.log);
+        for (i in 2..v.marks) { v.slots[i] = unset(); }
+        v.marks = 2;
+        if (n == 0) { start += 1; }
+        else {
+            let keep = literal[n-1].1;
+            start = prefix::locate(literal, input, start+n-keep, limit, keep);
+        }
+    }
+    Option::None
+}

@@ -400,10 +400,16 @@ impl LoanStore {
                 continue;
             }
             if authority.contains(&loan.id) {
-                // Delegation suspends exclusive authority. A shared parent
-                // remains readable alongside its shared children, and
-                // check_borrow forbids delegating exclusive access from it.
-                if loan.mode == RefMode::Exclusive && self.has_children(loan.id) {
+                // A shared delegation suspends writes, but both the parent
+                // and child can still read. An exclusive child suspends all
+                // access through its parent. Checking direct children suffices
+                // because check_borrow forbids strengthening a shared loan.
+                if loan.mode == RefMode::Exclusive
+                    && self.loans.values().any(|child| {
+                        child.parents.contains(&loan.id)
+                            && (write || child.mode == RefMode::Exclusive)
+                    })
+                {
                     return Err(ResourceError::new(
                         ResourceErrorKind::SuspendedAuthority,
                         format!("loan {} is suspended by a live child", loan.id),

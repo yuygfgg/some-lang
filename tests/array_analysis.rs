@@ -56,6 +56,73 @@ fn indexed_loop_reads_check() {
 }
 
 #[test]
+fn indexed_array_fields_use_the_borrow_of_the_enclosing_record() {
+    let program = r#"
+        struct State { items: Array<i64>; other: i64; }
+        fn put(s: &mut State, i: usize) -> void {
+            (*s).items[i] = (*s).other;
+        }
+        fn main() -> void {
+            let @s = State { items: [1, 2], other: 7 };
+            put(&mut s, 0);
+            print_i64(s.items[0]); print_i64(s.items[1]); print_i64(s.other);
+        }
+    "#;
+    assert_eq!(program::run("borrowed_field_write.lang", program), b"727");
+    for (before, after) in [
+        ("let r = &(*s).items[0];", "print_i64(*r);"),
+        ("let r = &mut (*s).items[0];", "print_i64(*r);"),
+        ("let a = move (*s).items;", "(*s).items = move a;"),
+    ] {
+        check_capability_rejection(
+            "unavailable_field_write.lang",
+            &program.replace(
+                "(*s).items[i] = (*s).other;",
+                &format!("{before} (*s).items[i] = 7; {after}"),
+            ),
+        );
+    }
+}
+
+#[test]
+fn indexed_repairs_resolve_the_same_family_as_the_move() {
+    let program = r#"
+        struct State { items: Array<i64>; }
+        fn update(s: &mut State, i: usize) -> i64 {
+            let old = move (*s).items[i];
+            (*s).items[i] = old + 3;
+            (*s).items[i]
+        }
+        fn main() -> void {
+            let @s = State { items: [1, 2] };
+            print_i64(update(&mut s, 1)); print_i64(s.items[1]);
+        }
+    "#;
+    for index in ["i", "1"] {
+        let source = program.replace("[i]", &format!("[{index}]"));
+        assert_eq!(program::run("borrowed_field_repair.lang", &source), b"55");
+        check_capability_rejection(
+            "borrowed_field_wrong_repair.lang",
+            &source.replace(&format!("[{index}] = old"), "[0] = old"),
+        );
+    }
+    let view = r#"
+        fn main() -> void {
+            let @a = [1, 2, 3];
+            let view = &mut a[1..];
+            let old = move view[0];
+            view[0] = old + 3;
+            print_i64(view[0]);
+        }
+    "#;
+    assert_eq!(program::run("view_member_repair.lang", view), b"5");
+    check_capability_rejection(
+        "view_wrong_repair.lang",
+        &view.replace("view[0] = old", "view[1] = old"),
+    );
+}
+
+#[test]
 fn array_intrinsic_push_and_len_check() {
     check_ok(
         "arrays_analysis_push_len.lang",
@@ -200,4 +267,45 @@ fn clear_with_an_external_element_loan_is_rejected() {
              drop element;\n\
          }\n",
     );
+}
+
+#[test]
+fn an_appended_subslice_keeps_its_lender_alive_across_a_call() {
+    let source = r#"
+        fn append(rows: &mut Array<&[u8]>, key: &[u8]) -> void {
+            push(rows, &key[1..]);
+        }
+        fn main() -> void {
+            let @rows = array::<&[u8]>();
+            let key: Array<u8> = [65, 66];
+            append(&mut rows, &key[..]);
+            let s = rows[0];
+            print_i64(s[0] as i64);
+            drop s;
+            drop rows;
+            drop key;
+        }
+    "#;
+    assert_eq!(program::run("append.lang", source), b"66");
+    check_capability_rejection(
+        "append_live.lang",
+        &source.replace("drop rows;\n            drop key;", "drop key; drop rows;"),
+    );
+}
+
+#[test]
+fn storing_a_literal_replaces_the_old_field_loan_in_the_caller() {
+    let source = r#"
+        struct Entry { key: &[u8]; }
+        fn set(e: &mut Entry) -> void { (*e).key = "A"; }
+        fn main() -> void {
+            let bytes: Array<u8> = [66];
+            let @e = Entry { key: &bytes[..] };
+            set(&mut e);
+            drop bytes;
+            print_i64(e.key[0] as i64);
+        }
+    "#;
+    assert_eq!(program::run("store_literal.lang", source), b"65");
+    check_capability_rejection("still_borrowed.lang", &source.replace("set(&mut e);", ""));
 }

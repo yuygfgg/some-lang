@@ -94,6 +94,136 @@ fn independent_scalar_operations_fit_a_linear_fact_visit_budget() {
     }
 }
 
+#[test]
+fn independent_scalars_keep_their_budget_alongside_a_borrow_and_enum() {
+    let statements = (0..128)
+        .map(|i| format!("value += {i};\n"))
+        .collect::<String>();
+    let program = compile(
+        "mixed_scalar.lang",
+        &format!(
+            "fn main() -> void {{
+                 let seed = 1;
+                 let held = &seed;
+                 let @value = 0;
+                 let mark = if (*held == 1) {{ Option::Some(1) }} else {{ Option::None }};
+                 {statements}
+                 let total = match (mark) {{
+                     Option::Some(v) => v + value,
+                     Option::None => value,
+                 }};
+                 if (total != 8129 || *held != 1) {{ abort(); }}
+             }}"
+        ),
+    );
+    let limits = AnalysisLimits {
+        max_fact_visits: 128 * 1024,
+        ..AnalysisLimits::default()
+    };
+    analyze_main(&program, &limits).expect("the borrowed slot is independent of the accumulator");
+}
+
+#[test]
+fn consumed_enum_arguments_do_not_multiply_loop_partitions() {
+    let limits = AnalysisLimits {
+        max_partition_entries: 2,
+        ..AnalysisLimits::default()
+    };
+    for call in ["consume(", "push(&mut events, "] {
+        let program = compile(
+            "argument_tags.lang",
+            &format!(
+                r#"
+                enum Event {{ Left, Right }}
+                fn consume(e: Event) -> void {{ drop e; }}
+                fn main() -> void {{
+                    let @events = array::<Event>();
+                    for (i in 0..3) {{
+                        {call}if (i == 0) {{ Event::Left }} else {{ Event::Right }});
+                        {call}if (i == 1) {{ Event::Left }} else {{ Event::Right }});
+                        {call}if (i == 2) {{ Event::Left }} else {{ Event::Right }});
+                    }}
+                }}
+                "#,
+            ),
+        );
+        analyze_main(&program, &limits).expect("only the current argument's tag is live");
+    }
+}
+
+#[test]
+fn scalar_enum_containers_do_not_split_independent_choices() {
+    let source = r#"
+        enum Event { Left, Right }
+        fn main() -> void {
+            let x = 3;
+            let a = [if (x > 0) { Event::Left } else { Event::Right }];
+            let b = [if (x > 1) { Event::Left } else { Event::Right }];
+            let c = boxed(if (x > 2) { Event::Left } else { Event::Right });
+            drop a; drop b; drop c;
+        }
+    "#;
+    let limits = AnalysisLimits {
+        max_partition_entries: 2,
+        ..AnalysisLimits::default()
+    };
+    let program = compile("scalar_containers.lang", source);
+    analyze_main(&program, &limits).expect("only the current initializer's tag is live");
+}
+
+#[test]
+fn enum_arrays_do_not_materialize_inactive_payload_storage() {
+    let variants = (0..24)
+        .map(|i| format!("V{i}(usize, usize)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = (0..36)
+        .map(|i| format!("Entry::V{}({i}, 1)", i % 24))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let program = compile(
+        "variant_array.lang",
+        &format!(
+            "enum Entry {{ {variants} }}
+             fn main() -> void {{
+                 let items = [{values}];
+                 if (len(&items[..]) != 36) {{ abort(); }}
+             }}"
+        ),
+    );
+    let limits = AnalysisLimits {
+        max_fact_visits: 200_000,
+        ..AnalysisLimits::default()
+    };
+    analyze_main(&program, &limits).expect("only active payloads need storage");
+}
+
+#[test]
+fn propagated_results_release_consumed_tags_before_the_loop_backedge() {
+    let source = r#"
+        fn f(x: usize) -> Result<usize, bool> {
+            if (x == 0) { Result::Err(false) } else { Result::Ok(x) }
+        }
+        fn total() -> Result<usize, bool> {
+            let @s: usize = 0;
+            for (i in 1..8) {
+                if (i == 1) { s += f(i)?; }
+                if (i == 2) { s += f(i)?; }
+                if (i == 3) { s += f(i)?; }
+                if (i == 4) { s += f(i)?; }
+            }
+            Result::Ok(s)
+        }
+        fn main() -> void { total(); }
+    "#;
+    let limits = AnalysisLimits {
+        max_partition_entries: 2,
+        ..AnalysisLimits::default()
+    };
+    let program = compile("try_loop.lang", source);
+    analyze_main(&program, &limits).expect("only the current Result is observable");
+}
+
 fn direct_analysis(
     program: &mut CompiledProgram,
     limits: &AnalysisLimits,

@@ -115,3 +115,62 @@ fn enum_destructor_sees_only_the_active_variant() {
         b"casecasecase4",
     );
 }
+
+#[test]
+fn an_early_exit_releases_pending_arguments_and_aggregate_fields() {
+    expect(
+        r#"
+        struct Guard { id: i64; }
+        drop(g: &mut Guard) { print_i64((*g).id); }
+        struct Pair { first: &mut i64; second: i64; }
+        enum Value { Pair(&mut i64, Pair) }
+
+        fn get(ok: bool) -> Result<i64, bool> {
+            if (ok) { Result::Ok(9) } else { Result::Err(false) }
+        }
+        fn apply(a: &mut i64, g: Guard, n: i64) -> void { *a += n; }
+        fn direct(ok: bool) -> Result<void, bool> {
+            let @a = 0;
+            apply(&mut a, Guard { id: 1 }, get(ok)?);
+            print_i64(a);
+            Result::Ok(())
+        }
+        fn indirect(ok: bool) -> Result<void, bool> {
+            let @a = 0;
+            let @f = |x: &mut i64, n: i64| { *x += n; };
+            f(&mut a, get(ok)?);
+            print_i64(a);
+            Result::Ok(())
+        }
+        fn immediate(ok: bool) -> Result<void, bool> {
+            let @a = 0;
+            (|x: i64| with (p = &mut a) { *p += x; })(get(ok)?);
+            print_i64(a);
+            Result::Ok(())
+        }
+        fn nested(ok: bool) -> Result<void, bool> {
+            let @a = 0;
+            let @b = 0;
+            let pair = (Guard { id: 2 },
+                        Value::Pair(&mut a, Pair { first: &mut b, second: get(ok)? }));
+            drop pair;
+            let entries = [Guard { id: 3 }, Guard { id: get(false)? }];
+            drop entries;
+            Result::Ok(())
+        }
+        fn run(ok: bool) -> void { direct(ok); indirect(ok); immediate(ok); nested(ok); }
+        fn main() -> void {
+            run(false);
+            print("|");
+            run(true);
+            print("|");
+            let @items = array::<i64>();
+            for (i in 0..2) {
+                push(&mut items, { if (i == 0) { continue; } break; });
+            }
+            print_i64(len(&items[..]) as i64);
+        }
+        "#,
+        b"12|199923|0",
+    );
+}

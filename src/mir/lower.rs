@@ -547,6 +547,9 @@ impl DraftBuilder {
 pub(crate) struct ScopeFrame {
     pub(crate) scope: ScopeId,
     pub(crate) locals: Vec<LocalId>,
+    /// Evaluated operands awaiting their call or aggregate construction.
+    /// Exiting this scope before the consumer runs must drop these first.
+    pending_operands: Vec<LocalId>,
     /// Nonempty only for the cleanup frame of direct borrowed array arguments.
     array_argument_spans: Vec<Span>,
 }
@@ -640,10 +643,6 @@ pub(crate) struct LoweringContext<'a, 'd> {
     pub(crate) mutates_environment: bool,
     /// Closure bodies created while lowering this body, in creation order.
     closures: Vec<ClosureChild>,
-    /// Capture-initializer values that are prepared but not yet moved into a
-    /// closure environment. An early `?` return while later captures are being
-    /// evaluated must clean these values (and any loans they hold).
-    pending_capture_cleanups: Vec<LocalId>,
     /// Matches whose scrutinee type was not concrete during lowering. They are
     /// re-checked after inference solves so payload patterns are not ignored.
     pub(crate) deferred_matches: Vec<DeferredMatch>,
@@ -725,6 +724,7 @@ fn lower_body(
     let mut scopes = vec![ScopeFrame {
         scope: root_scope,
         locals: Vec::new(),
+        pending_operands: Vec::new(),
         array_argument_spans: Vec::new(),
     }];
     let mut diagnostics = Vec::new();
@@ -833,7 +833,6 @@ fn lower_body(
         generator_completed: None,
         mutates_environment: false,
         closures: Vec::new(),
-        pending_capture_cleanups: Vec::new(),
         deferred_matches: Vec::new(),
         defer_integer_constants: false,
         depth: 0,
@@ -986,6 +985,7 @@ fn lower_closure_body<'d>(
     let mut scopes = vec![ScopeFrame {
         scope: root_scope,
         locals: Vec::new(),
+        pending_operands: Vec::new(),
         array_argument_spans: Vec::new(),
     }];
     let diagnostics = Vec::new();
@@ -1132,7 +1132,6 @@ fn lower_closure_body<'d>(
         generator_completed: None,
         mutates_environment: false,
         closures: Vec::new(),
-        pending_capture_cleanups: Vec::new(),
         deferred_matches: Vec::new(),
         defer_integer_constants: false,
         depth: 0,
@@ -1339,6 +1338,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.scopes.push(ScopeFrame {
             scope,
             locals: Vec::new(),
+            pending_operands: Vec::new(),
             array_argument_spans: Vec::new(),
         });
     }
@@ -1458,6 +1458,18 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.emit_cleanup_frame_mixed(index, reason, span, None);
     }
 
+    fn hold_operand(&mut self, operand: Operand) {
+        if let Operand::Local(local) = operand {
+            if self.builder.local_role(local) == Some(LocalRole::Temporary) {
+                self.scopes
+                    .last_mut()
+                    .expect("operand scope")
+                    .pending_operands
+                    .push(local);
+            }
+        }
+    }
+
     fn emit_cleanup_frame_mixed(
         &mut self,
         index: usize,
@@ -1465,6 +1477,18 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         span: Span,
         skip: Option<&BTreeSet<LocalId>>,
     ) {
+        // A later operand can return (including through `?`), break or
+        // continue before earlier values have been consumed. Drop them in
+        // reverse evaluation order, before destroying anything they borrow.
+        if matches!(
+            reason,
+            CleanupReason::Return | CleanupReason::Break | CleanupReason::Continue
+        ) {
+            let pending = self.scopes[index].pending_operands.clone();
+            for local in pending.into_iter().rev() {
+                self.emit_drop(local, reason, span);
+            }
+        }
         let needs_region = self
             .scopes
             .get(index)
@@ -1704,17 +1728,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         span: Span,
         skip: &BTreeSet<LocalId>,
     ) {
-        // Capture initializers prepared for an enclosing closure have not
-        // been moved into the environment yet. They are not scope locals, so
-        // an early `?` return must release them first: dropping their lender
-        // before the capture loan would leave the loan live across cleanup.
-        let pending = self.pending_capture_cleanups.clone();
-        for local in pending.into_iter().rev() {
-            if local == self.return_local || skip.contains(&local) {
-                continue;
-            }
-            self.emit_drop(local, reason, span);
-        }
         for index in (0..self.scopes.len()).rev() {
             if skip.is_empty() {
                 self.emit_cleanup_frame_mixed(index, reason, span, None);
@@ -2810,7 +2823,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return self.dummy(expression.span);
         }
         self.depth += 1;
+        // Operand temporaries belong to this expression until its consumer
+        // takes them. Nested expressions leave their enclosing operands live.
+        let scope = self.scopes.len() - 1;
+        let pending = self.scopes[scope].pending_operands.len();
         let value = self.lower_expr_inner(expression, expected);
+        self.scopes[scope].pending_operands.truncate(pending);
         self.depth -= 1;
         value
     }
@@ -3078,6 +3096,13 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         );
 
         let result_place = self.value_place(&value, span);
+        // Both Result variants have one field. Once it has moved, the
+        // temporary carrier is dead, including its tag. Keeping that tag
+        // across a loop would partition later iterations by earlier `?` sites.
+        let temporary = value
+            .operand
+            .as_local()
+            .filter(|&local| self.builder.local_role(local) == Some(LocalRole::Temporary));
         let ok_block = self.builder.alloc_block(span);
         let err_block = self.builder.alloc_block(span);
         let targets: Vec<_> = variants
@@ -3118,6 +3143,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 destination: error_destination,
             },
         );
+        if let Some(local) = temporary {
+            self.emit_drop(local, CleanupReason::Temporary, span);
+        }
         let return_place = self.direct_place(self.return_local);
         self.builder.emit_concrete(
             span,
@@ -3146,6 +3174,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 destination: ok_destination,
             },
         );
+        if let Some(local) = temporary {
+            self.emit_drop(local, CleanupReason::Temporary, span);
+        }
         Value {
             operand: Operand::Local(ok_local),
             ty: ok_ty,
@@ -3967,6 +3998,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     argument.span,
                 );
             }
+            self.hold_operand(value.operand);
             fields.push(value.operand);
         }
         if saw_never {
@@ -4138,7 +4170,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         expected: TypeTerm,
         span: Span,
     ) -> Value {
-        let capture_cleanup_base = self.pending_capture_cleanups.len();
         let captures: ClosureCaptures = {
             let mut probe = self.scope.clone();
             // Interface selection has already resolved a frame's next operation.
@@ -4176,12 +4207,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 // A diverging capture initializer prevents the environment
                 // from ever being constructed; later initializers and the
                 // closure body are unreachable.
-                self.pending_capture_cleanups.truncate(capture_cleanup_base);
                 return self.stop_with_never(span);
             }
-            if let Operand::Local(local) = value.operand {
-                self.pending_capture_cleanups.push(local);
-            }
+            self.hold_operand(value.operand);
             field_values.push(value);
             let source = self.simple_capture_source(&capture.init);
             inputs.push(ExplicitCaptureInput::new(
@@ -4216,9 +4244,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             match self.place_for_resolution(resolution, *use_span) {
                 Some(place) => {
                     let value = self.read_place(place, *use_span, ReadMode::Copy);
-                    if let Operand::Local(local) = value.operand {
-                        self.pending_capture_cleanups.push(local);
-                    }
                     implicit_values.push(value);
                 }
                 None => implicit_values.push(self.dummy(*use_span)),
@@ -4349,7 +4374,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 destination,
             },
         );
-        self.pending_capture_cleanups.truncate(capture_cleanup_base);
         self.closures.push(child);
         Value {
             operand: Operand::Local(local),
@@ -4428,6 +4452,17 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         if self.callable_requires_mutable_binding(&callee_place, span) {
             return self.stop_with_never(span);
         }
+        // An immediately invoked closure (or a callable field of a
+        // temporary) is itself an evaluated operand. Its captures may
+        // already borrow locals when a later argument exits early.
+        let temporary_callee = self
+            .builder
+            .place(callee_place.place)
+            .map(|p| p.base)
+            .filter(|&local| self.builder.local_role(local) == Some(LocalRole::Temporary));
+        if let Some(local) = temporary_callee {
+            self.hold_operand(Operand::Local(local));
+        }
         let parameter_terms = self.callable_parameter_terms(&callee_ty);
         if parameter_terms.is_none() {
             let resolved = self.inference.resolve_term(&callee_ty);
@@ -4490,6 +4525,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 value.ty
             });
             conventions.push(convention);
+            self.hold_operand(operand);
             arguments.push(CallArgument {
                 operand,
                 convention,
@@ -4561,6 +4597,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     reason: CleanupReason::Temporary,
                 },
             );
+            if let Some(local) = temporary_callee {
+                self.emit_drop(local, CleanupReason::Temporary, span);
+            }
         }
         Value {
             operand: Operand::Local(local),
@@ -5110,6 +5149,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             } else {
                 value.ty
             });
+            self.hold_operand(operand);
             arguments.push(CallArgument {
                 operand,
                 convention,
@@ -5372,6 +5412,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                             field_expectation,
                             field.span,
                         );
+                        self.hold_operand(value.operand);
                         operands[position] = Some(value.operand);
                     }
                 }
@@ -6000,7 +6041,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     ExpectedSource::Contextual,
                 );
             }
-            fields.push(self.coerce_callable_operand(value, &element_ty, element.span));
+            let operand = self.coerce_callable_operand(value, &element_ty, element.span);
+            self.hold_operand(operand);
+            fields.push(operand);
         }
         if saw_never {
             return self.stop_with_never(span);
@@ -6180,6 +6223,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 value.ty.clone()
             };
             element_terms.push(element_ty);
+            self.hold_operand(value.operand);
             values.push(value);
         }
         if saw_never {
@@ -7587,7 +7631,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     for_expr.iter.span,
                 )
                 .with_note(
-                    "expected a range, a shared or exclusive slice or array reference, or an owned Array",
+                    "expected a range, a slice or array reference, an owned array, or a mutable iterator reference (&mut it)",
                 ),
             );
             self.emit_cleanup_frame(loop_scope_index, CleanupReason::ScopeExit, span);
@@ -8234,11 +8278,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
         if let Some(compound) = assign.op {
             let current = self.read_place(target.clone(), assign.span, ReadMode::Copy);
+            let rhs_entry = self.builder.current_terminator_point().block;
             let rhs = self.lower_expr(&assign.value, target.ty.clone());
-            self.record_saved_assignment(target.place, assign);
             if self.is_never_term(&rhs.ty) {
                 return;
             }
+            self.record_saved_assignment(target.place, assign, rhs_entry);
             let Some(op) = compound_op(compound) else {
                 return;
             };
@@ -8272,11 +8317,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.write_to_place(target.clone(), value, assign.span);
         } else {
             self.check_indexed_place(target.place, assign.target.span);
+            let rhs_entry = self.builder.current_terminator_point().block;
             let rhs = self.lower_expr(&assign.value, target.ty.clone());
-            self.record_saved_assignment(target.place, assign);
             if self.is_never_term(&rhs.ty) {
                 return;
             }
+            self.record_saved_assignment(target.place, assign, rhs_entry);
             self.inference.equalize(
                 rhs.ty.clone(),
                 target.ty.clone(),
@@ -8288,7 +8334,12 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.drop_temporary_place_base(&target, assign.span);
     }
 
-    fn record_saved_assignment(&mut self, place: PlaceId, assign: &ast::AssignStmt) {
+    fn record_saved_assignment(
+        &mut self,
+        place: PlaceId,
+        assign: &ast::AssignStmt,
+        rhs_entry: BlockId,
+    ) {
         if self.builder.place(place).is_some_and(|p| !p.is_direct())
             || self.pending_field_projections.contains_key(&place)
         {
@@ -8298,6 +8349,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                     place,
                     lhs: Some(assign.target.span),
                     rhs: assign.value.span,
+                    rhs_entry,
+                    rhs_exit: self.builder.current_terminator_point().block,
                 });
         }
     }

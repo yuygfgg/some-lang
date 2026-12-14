@@ -91,6 +91,45 @@ fn reference_argument(local: LocalId, mode: RefMode) -> CallArgument {
 }
 
 #[test]
+fn replacing_an_aggregate_element_does_not_pin_the_array_backing() {
+    let source = r#"
+        struct Buffer { items: Array<(i64, i64)>; }
+        fn replace(a: &mut Array<(i64, i64)>) -> void {
+            a[0] = (3, 4);
+            push(a, (5, 6));
+        }
+        fn grow(b: &mut Buffer) -> void {
+            (*b).items[1] = (7, 8);
+            push(&mut (*b).items, (9, 0));
+        }
+        fn main() -> void {
+            let @b = Buffer { items: [(1, 2)] };
+            replace(&mut b.items);
+            grow(&mut b);
+            print_i64(b.items[0].0);
+            print_i64(b.items[1].1);
+            print_i64(b.items[2].0);
+        }
+    "#;
+    assert_eq!(program::run("replace_then_grow.lang", source), b"389");
+
+    // A real borrow into the replacement must still block relocation.
+    let pinned = source.replace(
+        "push(a, (5, 6));",
+        "let r = &a[0].0; push(a, (5, 6)); print_i64(*r);",
+    );
+    program::capability_rejection("pinned_after_replace.lang", &pinned);
+    let program = program::compile("pinned_after_replace.lang", &pinned);
+    let main = program::body_id(&program, "main");
+    let runtime = some_lang::driver::build_runtime_program(&program);
+    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
+    assert!(matches!(
+        machine.execute(main),
+        ExecutionOutcome::ResourceViolation { .. }
+    ));
+}
+
+#[test]
 fn owned_array_literal_index_read_write_and_move() {
     let mut builder = ProgramBuilder::new();
     let i64_ty = builder.integer_type(IntType::I64);

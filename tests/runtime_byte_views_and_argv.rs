@@ -118,6 +118,34 @@ fn shared_reborrow_keeps_its_shared_parent_readable() {
 }
 
 #[test]
+fn an_exclusive_parent_can_read_alongside_shared_children() {
+    assert_eq!(
+        run_checked(
+            r#"
+            struct Cursor { data: Array<u8>; pos: usize; }
+            fn at(data: &[u8], pos: usize) -> u8 { data[pos] }
+            fn read(c: &mut Cursor) -> u8 {
+                at(&(*c).data[..], (*c).pos)
+            }
+            fn main() -> void {
+                let @cursor = Cursor { data: [7, 8], pos: 1 };
+                print_i64(read(&mut cursor) as i64);
+                let @x = 5;
+                let parent = &mut x;
+                let child = &*parent;
+                print_i64(*parent + *child);
+                drop child;
+                *parent = 3;
+                drop parent;
+                print_i64(x);
+            }
+            "#,
+        ),
+        b"8103"
+    );
+}
+
+#[test]
 fn shared_reborrows_do_not_grant_write_or_override_exclusive_authority() {
     for conflict in [
         "let r = &x; let c = &mut *r;",

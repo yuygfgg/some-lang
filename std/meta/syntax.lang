@@ -1,4 +1,4 @@
-import /string/utf8 as utf8;
+import /utf8 as utf8;
 export import ./kinds;
 
 // An origin is a byte offset in this invocation's input or the reserved

@@ -124,7 +124,12 @@ impl ProgramSolver<'_> {
                             let effects = self.destructor_effects(
                                 destructor, &arguments, slot, shape, base, site,
                             )?;
-                            next.insert_join(partition.clone(), effects);
+                            // A destructor can mutate storage through an
+                            // exclusive reference held in the receiver. Its
+                            // summary contains base facts but no caller tags.
+                            let mut key = partition.clone();
+                            super::super::transfer::clear_aliased_tags(shape, base, &mut key);
+                            next.insert_join(key, effects);
                         }
                         current = next;
                     }

@@ -1,0 +1,15 @@
+export import ./encoding;
+
+// Decode the scalar at byte i and return its width in bytes. A bad leading
+// byte, incomplete scalar or index past the input all report i.
+export fn decode(data: &[u8], i: usize) -> Result<(u32, usize), Utf8Error> {
+    let n = width(data, i);
+    if (n == 0) { return Result::Err(Utf8Error { offset: i }); }
+    let first = data[i] as u32;
+    if (n == 1) { return Result::Ok((first, n)); }
+    let @value = first & (63 >> ((n - 1) as u32));
+    for (j in 1..n) {
+        value = (value << 6) | ((data[i+j] & 63) as u32);
+    }
+    Result::Ok((value, n))
+}

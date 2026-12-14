@@ -77,6 +77,157 @@ fn mutable_parameter_is_not_a_global_constant() {
 }
 
 #[test]
+fn replacing_an_enum_through_an_alias_discards_the_old_payload_evidence() {
+    for mutation in [
+        "let p = &mut e; *p = E::Empty; drop p;",
+        "change(&mut e);",
+        "let @f = || with (p = &mut e) { *p = E::Empty; }; f(); drop f;",
+        "let hook = Reset { p: &mut e }; drop hook;",
+        "let @g = reset(&mut e); next(&mut g); drop g;",
+    ] {
+        let source = format!(
+            r#"
+            enum E {{ Value(i64), Empty }}
+            struct Reset {{ p: &mut E; }}
+            drop(s: &mut Reset) {{ *(*s).p = E::Empty; }}
+            fn change(p: &mut E) -> void {{ *p = E::Empty; }}
+            gen reset(p: &mut E) -> i64 {{ *p = E::Empty; yield 1; }}
+            fn main() -> void {{
+                let @e = E::Value(3);
+                {mutation}
+                let x = 7;
+                let r = &x;
+                match (e) {{ E::Empty => {{ drop x; }}, _ => {{}}, }}
+                print_i64(*r);
+            }}
+            "#
+        );
+        rejects("changed_enum.lang", &source);
+        assert_eq!(
+            accepts_and_runs(
+                "read_enum.lang",
+                &source.replace("drop x;", "print(\"E\");")
+            ),
+            b"E7"
+        );
+    }
+}
+
+#[test]
+fn resume_updates_external_conditions_and_preserves_possible_reference_holders() {
+    let source = r#"
+        enum Value { Empty, Held(&i64) }
+        gen set(slot: &mut Value, changed: &mut bool, x: &i64) -> i64 {
+            if (*x > 0) { *slot = Value::Held(x); }
+            *changed = true;
+            yield 1;
+        }
+        fn main() -> void {
+            let x = 7;
+            let @slot = Value::Empty;
+            let @changed = false;
+            let @g = set(&mut slot, &mut changed, &x);
+            next(&mut g);
+            drop g;
+            if (changed) { print("Y"); }
+        }
+    "#;
+    assert_eq!(accepts_and_runs("resumed.lang", source), b"Y");
+    for check in ["drop x;", "if (changed) { drop x; }"] {
+        rejects(
+            "installed_reference.lang",
+            &source.replace("if (changed) { print(\"Y\"); }", check),
+        );
+    }
+}
+
+#[test]
+fn changing_container_elements_invalidates_prior_tag_and_payload_evidence() {
+    for (initial, edit, bad) in [
+        (
+            "Option::None",
+            "a[i] = Option::Some(&n);",
+            "Option::Some(_)",
+        ),
+        (
+            "Option::None",
+            "push(&mut a, Option::Some(&n));",
+            "Option::Some(_)",
+        ),
+        (
+            "Option::None",
+            "clear(&mut a); push(&mut a, Option::Some(&n));",
+            "Option::Some(_)",
+        ),
+        ("Option::Some(&n)", "a[i] = Option::None;", "Option::None"),
+        ("Option::Some(&n)", "empty(&mut a[1]);", "Option::None"),
+        (
+            "Option::Some(&n)",
+            "let @f = || with (p = &mut a) { (*p)[1] = Option::None; }; f(); drop f;",
+            "Option::None",
+        ),
+    ] {
+        let source = format!(
+            r#"
+            fn empty(p: &mut Option<&i64>) -> void {{ *p = Option::None; }}
+            fn test(i: usize) -> void {{
+                let n = 7;
+                let @a: Array<Option<&i64>> = [{initial}, {initial}];
+                {edit}
+                let h = 4;
+                let held = &h;
+                for (v in &a[..]) {{
+                    match (*v) {{ {bad} => {{ drop h; }}, _ => {{}}, }}
+                }}
+                print_i64(*held);
+            }}
+            fn main() -> void {{ test(1); }}
+            "#
+        );
+        rejects("changed_array.lang", &source);
+        assert_eq!(
+            accepts_and_runs(
+                "read_array.lang",
+                &source.replace("drop h;", "print(\"!\");")
+            ),
+            b"!4"
+        );
+    }
+    rejects(
+        "changed_box.lang",
+        r#"
+        fn main() -> void {
+            let n = 3;
+            let @b: Box<Option<&i64>> = boxed(Option::None);
+            *b = Option::Some(&n);
+            let h = 4;
+            let r = &h;
+            match (*b) { Option::Some(_) => { drop h; }, Option::None => {}, }
+            print_i64(*r);
+        }
+        "#,
+    );
+}
+
+#[test]
+fn dropping_a_vacant_declaration_is_distinct_from_dropping_a_tagged_value_twice() {
+    let declarations = r#"
+        let @unused: Option<Box<i64>>;
+        drop unused;
+        let none: Option<&i64> = Option::None;
+        let some = Option::Some(boxed(3));
+        let item: Box<Option<&i64>> = boxed(Option::None);
+        let list: Array<Option<&i64>> = [Option::None];
+        drop none; drop some; drop item; drop list;
+    "#;
+    let source = |extra: &str| format!("fn main() -> void {{ {declarations} {extra} }}");
+    assert!(accepts_and_runs("vacant_enum.lang", &source("")).is_empty());
+    for name in ["none", "some", "item", "list"] {
+        rejects("repeated_drop.lang", &source(&format!("drop {name};")));
+    }
+}
+
+#[test]
 fn exclusive_helper_mutation_replaces_caller_element_facts() {
     rejects(
         "audit_f2_helper_punch.lang",

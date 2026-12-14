@@ -14,7 +14,10 @@ receiver selectors such as `.take` are in scope directly.
 | [`/json`](json/README.md) | Encode and decode typed records, arrays and enums |
 | [`/meta`](meta/README.md) | Inspect source fragments and generate checked code at compile time |
 | [`/net`](net/README.md) | Exchange TCP streams and UDP datagrams |
+| [`/regex`](regex/README.md) | Search, capture, split and replace text or bytes using runtime or compile-time patterns |
 | [`/string`](string/README.md) | Own, validate and append UTF-8 text |
+| [`/unicode`](unicode/README.md) | Look up Unicode names, character properties and case equivalents |
+| [`/utf8`](utf8/README.md) | Decode, validate and encode UTF-8 scalars |
 | [`/wait`](wait/README.md) | Wait for completion, select an event or set a timer |
 
 ## Running the examples

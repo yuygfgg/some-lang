@@ -55,7 +55,10 @@ If the device sends data continuously through a pipe, the scope of the statistic
 | `/json` | Typed JSON encoding and decoding |
 | `/meta` | Compile-time source transformations |
 | `/net` | TCP and UDP sockets |
+| `/regex` | CPython-style regular expressions for text and bytes, including compile-time literals |
 | `/string` | Owned UTF-8 text |
+| `/unicode` | Character properties, case comparisons and character names |
+| `/utf8` | UTF-8 validation, decoding and encoding |
 | `/wait` | Events, timers and selectors |
 
 For APIs and runnable examples, read the module README in the some-lang source tree. Start at `std/README.md` or open `std/<module>/README.md` directly. The guide for `/clone` is in `std/prelude/README.md`. These paths are relative to the compiler repository, even when the skill is installed separately.

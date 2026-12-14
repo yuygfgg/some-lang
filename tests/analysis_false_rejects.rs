@@ -571,3 +571,69 @@ fn matrix_owner_moves_with_live_views_stay_conservative() {
          }\n",
     );
 }
+
+#[test]
+fn immutable_string_storage_survives_control_flow_and_call_joins() {
+    assert_eq!(
+        accepts_and_runs(
+            "literal_exits.lang",
+            r#"
+            struct Error { message: &[u8]; }
+            fn label() -> &[u8] { "empty" }
+            fn choose(text: &[u8]) -> &[u8] {
+                if (len(text) == 0) { label() } else { text }
+            }
+            fn read(text: &[u8]) -> Result<&[u8], Error> {
+                if (len(text) > 2) { return Result::Err(Error { message: "long" }); }
+                Result::Ok(text)
+            }
+            fn check(text: &[u8]) -> Result<void, Error> {
+                let value = read(text)?;
+                if (len(value) == 0) { return Result::Err(Error { message: "missing" }); }
+                Result::Ok(())
+            }
+            fn main() -> void {
+                let data: Array<u8> = [65];
+                print(choose(&data[..]));
+                print(choose(&data[..0]));
+                for (s in ["abc", ""]) {
+                    match (check(s)) {
+                        Result::Err(e) => print(e.message),
+                        Result::Ok(()) => abort(),
+                    }
+                }
+            }
+            "#,
+        ),
+        b"Aemptylongmissing"
+    );
+    // A literal alternative does not extend the other target's lifetime.
+    rejects(
+        "local_or_literal.lang",
+        r#"fn choose(n: usize) -> &[u8] {
+            let xs: Array<u8> = [65];
+            if (n == 0) { "literal" } else { &xs[..] }
+        }
+        fn main() -> void { print(choose(1)); }"#,
+    );
+}
+
+#[test]
+fn an_unrelated_literal_call_keeps_the_returned_view_valid() {
+    assert_eq!(
+        accepts_and_runs(
+            "literal_holders.lang",
+            r#"
+            fn source() -> &[u8] { "ax" }
+            fn show(b: &[u8]) -> void { print(b); }
+            fn main() -> void {
+                let a = source();
+                let b = "b";
+                show(b);
+                print_i64(a[0] as i64);
+            }
+            "#,
+        ),
+        b"b97"
+    );
+}

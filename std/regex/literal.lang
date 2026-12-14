@@ -1,0 +1,209 @@
+// Produce ordinary some-lang constructors, with the same parser and program
+// as compile(). No parsing or name resolution of the regex runs in the target.
+import /meta as m;
+import /fmt/digits as digits;
+import /utf8 as utf8;
+import ./code as c;
+import ./parse as parser;
+
+fn number(out: &mut m::Fragment, n: usize) -> void {
+    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let i = digits::unsigned(n as u64, &mut buf[..]);
+    m::emit(out, &buf[i..]);
+}
+
+fn boolean(out: &mut m::Fragment, b: bool) -> void {
+    m::emit(out, if (b) { "true" } else { "false" });
+}
+
+fn pair(out: &mut m::Fragment, a: usize, b: usize) -> void {
+    number(out, a);
+    m::emit(out, ", ");
+    number(out, b);
+}
+
+fn term(out: &mut m::Fragment, ns: &m::Fragment, item: c::Term) -> void {
+    m::emit(out, ns);
+    match (item) {
+        c::Term::Literal(x) => {
+            m::emit(out, "::Term::Literal(");
+            number(out, x as usize);
+        },
+        c::Term::Range(a, b) => {
+            m::emit(out, "::Term::Range(");
+            pair(out, a as usize, b as usize);
+        },
+        c::Term::Class(k, negated) => {
+            m::emit(out, "::Term::Class(");
+            m::emit(out, ns);
+            m::emit(out, match (k) {
+                c::Category::Digit => "::Category::Digit, ",
+                c::Category::Space => "::Category::Space, ",
+                c::Category::Word => "::Category::Word, ",
+            });
+            boolean(out, negated);
+        },
+    }
+    m::emit(out, ")");
+}
+
+fn op(out: &mut m::Fragment, ns: &m::Fragment, item: c::Op) -> void {
+    m::emit(out, ns);
+    m::emit(out, "::Op::");
+    match (item) {
+        c::Op::Char(x, flags) => {
+            m::emit(out, "Char(");
+            pair(out, x as usize, flags as usize);
+        },
+        c::Op::NotChar(x, flags) => {
+            m::emit(out, "NotChar(");
+            pair(out, x as usize, flags as usize);
+        },
+        c::Op::Any(flags) => { m::emit(out, "Any("); number(out, flags as usize); },
+        c::Op::Set(a, b, negated, flags) => {
+            m::emit(out, "Set(");
+            pair(out, a, b);
+            m::emit(out, ", ");
+            boolean(out, negated);
+            m::emit(out, ", ");
+            number(out, flags as usize);
+        },
+        c::Op::At(anchor, flags) => {
+            m::emit(out, "At(");
+            m::emit(out, ns);
+            m::emit(out, match (anchor) {
+                c::Anchor::Start => "::Anchor::Start, ",
+                c::Anchor::End => "::Anchor::End, ",
+                c::Anchor::LineStart => "::Anchor::LineStart, ",
+                c::Anchor::LineEnd => "::Anchor::LineEnd, ",
+                c::Anchor::Boundary => "::Anchor::Boundary, ",
+                c::Anchor::NonBoundary => "::Anchor::NonBoundary, ",
+            });
+            number(out, flags as usize);
+        },
+        c::Op::Open(id) => { m::emit(out, "Open("); number(out, id); },
+        c::Op::Close(id) => { m::emit(out, "Close("); number(out, id); },
+        c::Op::Ref(id, flags) => { m::emit(out, "Ref("); pair(out, id, flags as usize); },
+        c::Op::IfUnset(id, skip) => { m::emit(out, "IfUnset("); pair(out, id, skip); },
+        c::Op::Split(skip) => { m::emit(out, "Split("); number(out, skip); },
+        c::Op::Jump(skip) => { m::emit(out, "Jump("); number(out, skip); },
+        c::Op::Repeat(lo, hi, mode, skip) => {
+            m::emit(out, "Repeat(");
+            pair(out, lo, hi);
+            m::emit(out, ", ");
+            m::emit(out, ns);
+            m::emit(out, match (mode) {
+                c::Mode::Greedy => "::Mode::Greedy, ",
+                c::Mode::Lazy => "::Mode::Lazy, ",
+                c::Mode::Possessive => "::Mode::Possessive, ",
+            });
+            number(out, skip);
+        },
+        c::Op::Again(distance) => { m::emit(out, "Again("); number(out, distance); },
+        c::Op::Assert(negative, width, skip) => {
+            m::emit(out, "Assert(");
+            boolean(out, negative);
+            m::emit(out, ", ");
+            pair(out, width, skip);
+        },
+        c::Op::Atomic(skip) => { m::emit(out, "Atomic("); number(out, skip); },
+        c::Op::End => { m::emit(out, "End"); return; },
+        c::Op::Accept => { m::emit(out, "Accept"); return; },
+    }
+    m::emit(out, ")");
+}
+
+fn emit_program(out: &mut m::Fragment, ns: &m::Fragment, p: &c::Program) -> void {
+    m::emit(out, ns);
+    m::emit(out, "::Program { prefix: [");
+    for (i in 0..len(&(*p).prefix[..])) {
+        if (i > 0) { m::emit(out, ", "); }
+        m::emit(out, "(");
+        let (x, matched) = (*p).prefix[i];
+        pair(out, x as usize, matched);
+        m::emit(out, ")");
+    }
+    m::emit(out, "], ops: [");
+    for (i in 0..len(&(*p).ops[..])) {
+        if (i > 0) { m::emit(out, ", "); }
+        op(out, ns, (*p).ops[i]);
+    }
+    m::emit(out, "], terms: [");
+    for (i in 0..len(&(*p).terms[..])) {
+        if (i > 0) { m::emit(out, ", "); }
+        term(out, ns, (*p).terms[i]);
+    }
+    m::emit(out, "], names: [");
+    for (i in 0..len(&(*p).names[..])) {
+        if (i > 0) { m::emit(out, ", "); }
+        m::emit(out, ns);
+        m::emit(out, "::Name { id: ");
+        number(out, (*p).names[i].id);
+        m::emit(out, ", text: [");
+        let name = &(*p).names[i].text[..];
+        for (j in 0..len(name)) {
+            if (j > 0) { m::emit(out, ", "); }
+            number(out, name[j] as usize);
+        }
+        m::emit(out, "] }");
+    }
+    m::emit(out, "], groups: ");
+    number(out, (*p).groups);
+    m::emit(out, ", flags: ");
+    number(out, (*p).flags as usize);
+    m::emit(out, ", bytes: ");
+    boolean(out, (*p).bytes);
+    m::emit(out, ", minimum: ");
+    number(out, (*p).minimum);
+    m::emit(out, " }");
+}
+
+// Byte patterns can fail partway through a multibyte scalar. A source span
+// must still cover whole scalars. At EOF point at the preceding character.
+fn diagnostic(f: &m::Fragment, e: c::Error) -> m::Error {
+    let bytes = m::bytes(f);
+    let @at = e.offset;
+    while (at > 0 && (at == len(bytes) || (bytes[at] & 192) == 128)) { at -= 1; }
+    let site = m::slice(f, at, at + utf8::width(bytes, at));
+    let @msg = m::text("invalid regular expression at byte ");
+    number(&mut msg, e.offset);
+    m::emit(&mut msg, ": ");
+    m::emit(&mut msg, e.message);
+    m::error_at(&site, m::bytes(&msg))
+}
+
+fn expand(f: &m::Fragment, flags: u32, bytes: bool) -> Result<m::Expansion, m::Error> {
+    let program = match (parser::compile(m::bytes(f), flags, bytes)) {
+        Result::Ok(p) => move p,
+        Result::Err(e) => { return Result::Err(diagnostic(f, e)); },
+    };
+    let api = m::fresh("regex");
+    let ns = m::fresh("code");
+    let @imports = m::text("import /regex/pattern as ");
+    m::emit(&mut imports, &api);
+    m::emit(&mut imports, "; import /regex/code as ");
+    m::emit(&mut imports, &ns);
+    m::emit(&mut imports, ";");
+    let @out = m::text("");
+    m::emit(&mut out, &api);
+    m::emit(&mut out, "::precompiled(");
+    emit_program(&mut out, &ns, &program);
+    m::emit(&mut out, ")");
+    Result::Ok(m::Expansion { primary: Option::Some(move out), items: [move imports] })
+}
+
+export fn literal(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    expand(f, 0, false)
+}
+
+export fn literal_flags(f: &m::Fragment, flags: u32) -> Result<m::Expansion, m::Error> {
+    expand(f, flags, false)
+}
+
+export fn bytes_literal(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    expand(f, 0, true)
+}
+
+export fn bytes_literal_flags(f: &m::Fragment, flags: u32) -> Result<m::Expansion, m::Error> {
+    expand(f, flags, true)
+}

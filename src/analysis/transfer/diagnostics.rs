@@ -2,6 +2,7 @@
 //! evidence is never part of a state, a join, or a transfer precondition.
 
 use super::*;
+use crate::analysis::facts::DependencyTarget;
 use crate::analysis::point_states::PointStates;
 use crate::analysis::shape::LoanOriginSite;
 use crate::mir::{LocalRole, Place};
@@ -21,6 +22,46 @@ impl FailureReason {
         self.origin = loan_origin(shape, body, loan);
         self.imported_loan = self.origin.is_none().then_some(loan);
         self
+    }
+
+    /// Destroying the frame ends the lender of a yielded reborrow. The
+    /// resume marker identifies the frame instance, while the same item
+    /// carries the actual borrow with its source location in the generator.
+    /// A reborrow of caller storage has no lifetime dependency on the
+    /// descriptor in the frame, so follow the parent loans instead.
+    pub(super) fn with_yielded_borrow(
+        self,
+        shape: &ContextShape,
+        body: &TypedBody,
+        may: &MaySet,
+        outward: LoanRoleId,
+    ) -> Self {
+        let Some((&frame, schema)) = shape.frame_values().iter().find(|(frame, _)| {
+            may.contains(&MayFact::depends(**frame, DependencyTarget::Loan(outward)))
+        }) else {
+            return self.with_loan(shape, body, outward);
+        };
+        let mut lenders = loans_held_by(may, frame);
+        lenders.remove(&schema.internal);
+        for fact in may {
+            let MayFact::HeldBy(marker, holder, _) = *fact else {
+                continue;
+            };
+            if marker != outward {
+                continue;
+            }
+            for child in loans_held_by(may, holder) {
+                if child != outward
+                    && may.contains(&MayFact::live_loan(child))
+                    && lenders
+                        .iter()
+                        .any(|&loan| loan_descends_from(may, child, loan))
+                {
+                    return self.with_loan(shape, body, child);
+                }
+            }
+        }
+        self.with_loan(shape, body, outward)
     }
 
     pub(crate) fn with_origin(mut self, span: Span, label: &'static str) -> Self {
@@ -435,7 +476,7 @@ fn frame_drop_failure(
             Code::GeneratorBorrow,
             "cannot destroy a generator while a yielded value still borrows its frame",
         )
-        .with_loan(shape, body, loan)
+        .with_yielded_borrow(shape, body, may, loan)
         .with_note(
             "drop the yielded value and any references to it before destroying the generator",
         ),

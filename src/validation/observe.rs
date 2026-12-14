@@ -173,6 +173,9 @@ impl Default for ObservationConfig {
 /// an explicit mapping cell by cell.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RoleInterpretation {
+    // Static bytes are already in the program, even before a first read
+    // materializes their interpreter cells.
+    byte_pool: Option<(SlotId, StorageRoleId)>,
     cell_slots: BTreeMap<CellId, SlotId>,
     slot_roots: BTreeMap<SlotId, CellId>,
     cell_storage: BTreeMap<CellId, StorageRoleId>,
@@ -371,6 +374,8 @@ impl RoleInterpretation {
                     {
                         if let Some(cell) = machine.byte_constant_cell(*value) {
                             interpretation.map_cell(cell, target, roles.storage[0]);
+                        } else if machine.program().constants.bytes(*value).is_some() {
+                            interpretation.byte_pool = Some((target, roles.storage[0]));
                         }
                     }
                     continue;
@@ -1057,6 +1062,14 @@ pub fn observe_parts(
         labels: interpretation.labels().to_vec(),
         ..ConcreteObservation::default()
     };
+    if let Some((target, role)) = interpretation.byte_pool {
+        // Once materialized the ordinary storage walk checks the actual cell.
+        if interpretation.slot_root(target).is_none() {
+            observation.must.insert(MustFact::valid_storage(role));
+            observation.must.insert(MustFact::full(target));
+            observation.must.insert(MustFact::can_read(target));
+        }
+    }
     for (cell, _) in storage.iter_cells() {
         let (group, controller) = match storage.value(cell) {
             Ok(RuntimeValue::Shared(group)) => (group, false),

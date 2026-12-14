@@ -200,6 +200,8 @@ pub(crate) fn expand_projected_calls(
                 place: destination,
                 lhs: None,
                 rhs: source.primary,
+                rhs_entry: block,
+                rhs_exit: edge,
             });
         }
     }

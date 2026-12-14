@@ -634,6 +634,9 @@ pub enum MustFact {
     Full(SlotId),
     /// A whole owned array is known to contain no elements.
     EmptyArray(SlotId),
+    /// Every subarray reached by exactly this many indices is empty.
+    /// Depth is positive and bounded by the declared array nesting.
+    EmptyArraysAt(SlotId, u32),
     /// The current Boolean value in this slot.
     BoolValue(SlotId, bool),
     /// A slot is definitely vacant.
@@ -756,6 +759,7 @@ impl fmt::Display for MustFact {
             MustFact::ValidStorage(storage) => write!(f, "ValidStorage({storage})"),
             MustFact::Full(slot) => write!(f, "Full({slot})"),
             MustFact::EmptyArray(slot) => write!(f, "EmptyArray({slot})"),
+            MustFact::EmptyArraysAt(slot, depth) => write!(f, "EmptyArraysAt({slot}, {depth})"),
             MustFact::BoolValue(slot, value) => write!(f, "BoolValue({slot}, {value})"),
             MustFact::Vacant(slot) => write!(f, "Vacant({slot})"),
             MustFact::FieldFull(slot) => write!(f, "FieldFull({slot})"),

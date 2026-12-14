@@ -1,0 +1,66 @@
+import /regex as expr;
+import /string as __regex_0;
+import /utf8 as __code_1;
+
+// Include identifiers that a text-only source generator could capture.
+fn verify(p: &expr::Pattern, input: &[u8]) -> Result<void, expr::Error> {
+    if (p.expr::group_count() != 2 || __code_1::width(input, 0) != 4) { abort(); }
+    match (expr::search(p, input)?) {
+        Option::None => abort(),
+        Option::Some(m) => {
+            print(m.expr::whole());
+            match (m.expr::named("词")) {
+                Option::Some(s) => { print(" "); print(s); },
+                Option::None => abort(),
+            }
+            match ((m.expr::span(1), m.expr::byte_span(1))) {
+                (Option::Some((2, 4)), Option::Some((5, 11))) => {},
+                _ => abort(),
+            }
+            match ((m.expr::lastindex(), m.expr::lastgroup())) {
+                (Option::Some(2), Option::Some(s)) => {
+                    if (!__regex_0::equal(s, "n")) { abort(); }
+                },
+                _ => abort(),
+            }
+            let expanded = m.expr::expand(r#"\g<n>/\1"#)?;
+            print(" ");
+            print(&expanded[..]);
+            print("\n");
+        },
+    }
+    Result::Ok(())
+}
+
+fn test() -> Result<void, expr::Error> {
+    let p = @(expr::literal) r#"(?<=:)(?P<词>\w+?)-(?P<n>[0-9]++):(?P=词)(?(n)!|\?)(?!.)"#;
+    let bytes = @(expr::bytes_literal) r#"\A(?>\xff|[^x]){1,2}\Z"#;
+    let folded = @(|f| expr::literal_flags(f, expr::ignorecase())) r#"^k.\b$"#;
+    let binary = @(|f| expr::bytes_literal_flags(f, expr::ignorecase())) r#"a\Bz"#;
+    let overlap = @(expr::literal) r#"abab(?=x)"#;
+    verify(&p, "😀:汉字-23:汉字!")?;
+    let raw: [u8; 2] = [255, 0];
+    match (expr::fullmatch(&bytes, &raw[..])?) {
+        Option::Some(m) => { if (!__regex_0::equal(m.expr::whole(), &[255, 0])) { abort(); } },
+        Option::None => abort(),
+    }
+    if (!folded.expr::is_match("Ka")?) { abort(); }
+    if (!binary.expr::is_bytes() || !binary.expr::is_match("AZ")?) { abort(); }
+    match (overlap.expr::search("abababx")?) {
+        Option::Some(m) => {
+            match (m.expr::span(0)) {
+                Option::Some((2, 6)) => {},
+                _ => abort(),
+            }
+        },
+        Option::None => abort(),
+    }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    match (test()) {
+        Result::Ok(()) => {},
+        Result::Err(e) => { print(e.message); abort(); },
+    }
+}

@@ -203,6 +203,10 @@ impl ConstantPool {
         }
     }
 
+    pub(crate) fn has_byte_strings(&self) -> bool {
+        !self.byte_strings.is_empty()
+    }
+
     /// The number of stored constants.
     pub fn len(&self) -> usize {
         self.values.len()

@@ -148,6 +148,23 @@ the median time including startup was 16.86 ms at baseline `c8625be`
 for one worker, 9.77 ms for two, and 10.57 ms for four. Each measurement
 used three warm-ups and fifteen interleaved runs of the `-O2` executable.
 
+## Ownership analysis and memory use
+
+The [interprocedural solver](../src/analysis/solver.rs) visits newly created
+callees first and orders blocks by reverse postorder within each context.
+This lets incoming branches contribute to a join before the solver analyzes
+its continuation. Loops and recursive calls can still revisit a point.
+Arguments with different possible lenders or callable implementations keep
+separate call mappings.
+
+[Point histories](../src/analysis/point_states.rs) store changes within a
+block. A block entry can also share a common immutable base with other
+entries in its context. A scalar transfer uses only the facts for its
+operands when they are independent. Moves and writes that may affect loans
+or dependencies use the full state. [Analysis measurements](../tests/analysis_measurements.rs)
+check deterministic results and [limit tests](../tests/resource_limits.rs)
+exercise both explicit budgets and the defaults.
+
 ## Section 17 decisions
 
 | ID | Topic | Decision | Status | Milestone / condition |
