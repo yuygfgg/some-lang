@@ -13,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/some-lang"
+STD = ROOT / "std"
 COMPILER = ROOT / "target/release/some-lang"
 # For post-session verification only. These are never sent to the model.
 OUTPUTS = [
@@ -221,8 +222,16 @@ def main():
         parser.error("expected distinct valid task numbers")
     if args.verify:
         return verify(args.verify.resolve(), numbers)
-    pages = [*sorted((SKILL / "references").glob("*.md")), SKILL / "SKILL.md"]
-    docs = "\n".join(f"## {p.relative_to(SKILL)}\n" + p.read_text(encoding="utf-8") for p in pages)
+    pages = [
+        *sorted((SKILL / "references").glob("*.md")),
+        SKILL / "SKILL.md",
+        *sorted(STD.rglob("README.md")),
+    ]
+    docs = "\n".join(
+        f"## {p.relative_to(SKILL) if p.is_relative_to(SKILL) else p.relative_to(ROOT)}\n"
+        + p.read_text(encoding="utf-8")
+        for p in pages
+    )
     root = Path(tempfile.mkdtemp(prefix="some-eval-"))
     print(root, flush=True)
     with tempfile.TemporaryDirectory() as tmp:
