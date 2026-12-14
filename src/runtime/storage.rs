@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::ids::{AllocationId, CellId, IdCounter, TypeId};
 
-use super::error::{RuntimeError, RuntimeErrorKind};
+use super::error::{ExecutionLimit, RuntimeError, RuntimeErrorKind};
 use super::value::{AggregateShape, AggregateValue, ObservedValue, RuntimeValue};
 
 /// Whether a cell currently holds a value.
@@ -79,6 +79,10 @@ pub struct Storage {
     next_cell: IdCounter<CellId>,
     next_allocation: IdCounter<AllocationId>,
     allocated_cell_count: u64,
+    pub(super) max_cells: u64,
+    /// Upper bound on cell records still held by allocations, including
+    /// vacant slots and old array backings during relocation.
+    pub(crate) max_retained_cells: usize,
     /// Repeated whole-array borrows share the exact reachable cells.
     array_regions: BTreeMap<CellId, AccessRegion>,
     /// Reverse membership identifies the cached arrays affected by a write.
@@ -102,6 +106,8 @@ impl Storage {
             next_cell: IdCounter::new(),
             next_allocation: IdCounter::new(),
             allocated_cell_count: 0,
+            max_cells: u64::MAX,
+            max_retained_cells: usize::MAX,
             array_regions: BTreeMap::new(),
             array_roots: BTreeMap::new(),
         }
@@ -134,6 +140,23 @@ impl Storage {
         self.allocate_cell(allocation, ty, false)
     }
 
+    /// Check bulk requests before reserving space. Checking individual cells
+    /// as well covers nested values and allocations within a single MIR step.
+    pub(super) fn check_cell_capacity(&self, additional: usize) -> Result<(), RuntimeError> {
+        let limit = if additional as u64 > self.max_cells.saturating_sub(self.allocated_cell_count)
+        {
+            ExecutionLimit::Cells
+        } else if additional > self.max_retained_cells.saturating_sub(self.cells.len()) {
+            ExecutionLimit::RetainedCells
+        } else {
+            return Ok(());
+        };
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Limit(limit),
+            limit.message(),
+        ))
+    }
+
     /// Allocate a cell in an existing allocation.
     pub fn allocate_cell(
         &mut self,
@@ -141,6 +164,7 @@ impl Storage {
         ty: TypeId,
         live: bool,
     ) -> Result<CellId, RuntimeError> {
+        self.check_cell_capacity(1)?;
         if !self
             .allocations
             .get(&allocation)
@@ -836,6 +860,32 @@ impl Default for Storage {
 mod tests {
     use super::*;
     use crate::runtime::value::{ArrayHandle, BoxHandle};
+
+    #[test]
+    fn releasing_storage_frees_only_the_retained_cell_budget() {
+        let mut storage = Storage::new();
+        storage.max_cells = 2;
+        storage.max_retained_cells = 1;
+        let ty = TypeId::from_u32(0);
+        let allocation = storage
+            .allocate_allocation(AllocationKind::Local, None)
+            .unwrap();
+        let first = storage.allocate_cell(allocation, ty, false).unwrap();
+        assert_eq!(
+            storage
+                .allocate_cell(allocation, ty, true)
+                .unwrap_err()
+                .kind,
+            RuntimeErrorKind::Limit(ExecutionLimit::RetainedCells)
+        );
+        storage.release_cell(first);
+        storage.allocate_cell(allocation, ty, true).unwrap();
+        storage.release_allocation(allocation);
+        assert_eq!(
+            storage.check_cell_capacity(1).unwrap_err().kind,
+            RuntimeErrorKind::Limit(ExecutionLimit::Cells)
+        );
+    }
 
     #[test]
     fn array_borrow_regions_track_element_replacements_and_preserve_loan_snapshots() {

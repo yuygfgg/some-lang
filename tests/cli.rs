@@ -105,14 +105,16 @@ fn bounds_failures_name_the_projection_line() {
             "fn main() -> void {{\n    let a: Array<i64> = [1, 2];\n    {operation}\n}}"
         ));
         let path = source.display();
-        let (outcome, sources) = run(&["run", &path]);
-        let rendered = outcome.render(&sources);
-        assert_eq!(
-            outcome.code,
-            some_lang::driver::EXIT_SOURCE_ABORT,
-            "{rendered}"
-        );
-        assert!(rendered.contains(&format!("--> {path}:3:")), "{rendered}");
+        for args in [&["run", &path][..], &["run", "--no-run-checks", &path]] {
+            let (outcome, sources) = run(args);
+            let rendered = outcome.render(&sources);
+            assert_eq!(
+                outcome.code,
+                some_lang::driver::EXIT_SOURCE_ABORT,
+                "{rendered}"
+            );
+            assert!(rendered.contains(&format!("--> {path}:3:")), "{rendered}");
+        }
     }
 }
 
@@ -140,13 +142,48 @@ fn capability_violation_is_a_source_rejection() {
          }\n",
     );
     let path = source.display();
-    let (outcome, _sources) = run(&["check", &path]);
+    for args in [&["check", &path][..], &["run", "--no-run-checks", &path]] {
+        let (outcome, _sources) = run(args);
+        assert_eq!(outcome.code, EXIT_SOURCE_REJECTED);
+        assert!(outcome.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic.code,
+            DiagnosticCode::Capability(some_lang::diagnostic::CapabilityCode::UseAfterMove)
+        )));
+    }
+}
 
-    assert_eq!(outcome.code, EXIT_SOURCE_REJECTED);
-    assert!(outcome.diagnostics.iter().any(|diagnostic| matches!(
-        diagnostic.code,
-        DiagnosticCode::Capability(some_lang::diagnostic::CapabilityCode::UseAfterMove)
-    )));
+#[test]
+fn disabling_checks_preserves_slice_dependencies_and_destructors() {
+    let source = TempSource::new(
+        r#"
+        struct Guard { count: &mut i64; }
+        drop(g: &mut Guard) { *(*g).count += 1; }
+        fn main() -> void {
+            let @n = 0;
+            { let g = boxed(Guard { count: &mut n }); }
+            if (n != 1) { abort(); }
+            let @a: [i64; 3] = [1, 2, 3];
+            let (head, tail) = split_at(&mut a[..], 1);
+            let child = &mut (*head)[0];
+            match (recombine_slices(move head, move tail)) {
+                Result::Ok(all) => { drop all; abort(); },
+                Result::Err((left, right)) => {
+                    *child = 42;
+                    drop child;
+                    match (recombine_slices(move left, move right)) {
+                        Result::Ok(all) => { if (all[0] != 42) { abort(); } },
+                        Result::Err((a, b)) => { drop a; drop b; abort(); },
+                    }
+                },
+            }
+        }
+    "#,
+    );
+    let path = source.display();
+    for args in [&["run", &path][..], &["run", "--no-run-checks", &path]] {
+        let (outcome, sources) = run(args);
+        assert_eq!(outcome.code, EXIT_SUCCESS, "{}", outcome.render(&sources));
+    }
 }
 
 #[test]

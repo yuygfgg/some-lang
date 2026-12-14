@@ -2,7 +2,8 @@
 //!
 //! Execution uses an explicit activation vector. No source call or cleanup is
 //! implemented with recursive host calls. The interpreter consumes typed MIR
-//! directly and performs its own storage, loan, and permission checks.
+//! directly. The driver can skip independent ownership checks after static
+//! analysis. Execution budgets and language-level failures always apply.
 
 mod destruction;
 #[cfg(unix)]
@@ -106,10 +107,10 @@ impl From<ResourceError> for InterpreterError {
 
 impl From<RuntimeError> for InterpreterError {
     fn from(value: RuntimeError) -> Self {
-        if value.kind == RuntimeErrorKind::ResourceLimit {
-            Self::Limit(ExecutionLimit::Identities)
-        } else {
-            Self::Runtime(value)
+        match value.kind {
+            RuntimeErrorKind::ResourceLimit => Self::Limit(ExecutionLimit::Identities),
+            RuntimeErrorKind::Limit(limit) => Self::Limit(limit),
+            _ => Self::Runtime(value),
         }
     }
 }
@@ -248,6 +249,8 @@ struct ProgramConstant {
 /// The complete concrete machine.
 pub struct Machine<'a> {
     program: &'a RuntimeProgram,
+    /// Independently check the static analysis against concrete execution.
+    resource_checks: bool,
     services: Option<&'a mut dyn HostServices>,
     deadline: Option<Instant>,
     types: TypeInterner,
@@ -283,6 +286,17 @@ pub struct Machine<'a> {
 }
 
 impl<'a> Machine<'a> {
+    /// Only the driver can opt out, after checking the entire root.
+    pub(crate) fn for_checked_program(
+        program: &'a RuntimeProgram,
+        limits: ExecutionLimits,
+        resource_checks: bool,
+    ) -> Self {
+        let mut machine = Self::without_trace(program, limits);
+        machine.resource_checks = resource_checks;
+        machine
+    }
+
     /// Execute without retaining a diagnostic trace.
     pub fn without_trace(program: &'a RuntimeProgram, limits: ExecutionLimits) -> Self {
         let mut machine = Self::new(program, limits);
@@ -294,6 +308,7 @@ impl<'a> Machine<'a> {
     pub fn new(program: &'a RuntimeProgram, limits: ExecutionLimits) -> Self {
         Self {
             program,
+            resource_checks: true,
             services: None,
             deadline: None,
             types: program.types.clone(),
@@ -383,8 +398,11 @@ impl<'a> Machine<'a> {
             };
             next.services = self.services.take();
             next.deadline = self.deadline;
+            next.resource_checks = self.resource_checks;
+            next.storage.max_retained_cells = self.storage.max_retained_cells;
             *self = next;
         }
+        self.storage.max_cells = self.limits.max_cells.unwrap_or(u64::MAX);
         if let Some(limit) = self.limits.max_instructions {
             if limit == 0 {
                 let point = ProgramPoint::new(BlockId::from_u32(0), 0);
@@ -410,12 +428,6 @@ impl<'a> Machine<'a> {
                 if self.instructions >= limit {
                     let point = self.current_point();
                     return self.outcome_incomplete(ExecutionLimit::Instructions, point);
-                }
-            }
-            if let Some(limit) = self.limits.max_cells {
-                if self.storage.cell_count() > limit {
-                    let point = self.current_point();
-                    return self.outcome_incomplete(ExecutionLimit::Cells, point);
                 }
             }
             if let Some(selected) = boundary(self) {
@@ -843,60 +855,72 @@ impl<'a> Machine<'a> {
             )));
         }
 
-        let mut roots = Vec::with_capacity(data.roots.len());
+        let mut cells = Vec::with_capacity(data.roots.len());
+        let mut authority = BTreeSet::new();
         for place in &data.roots {
             let target = self.resolve_place(body, index, *place)?;
-            roots.push(target);
+            cells.push(target.cell);
+            if self.resource_checks {
+                authority.extend(target.authority);
+            }
         }
-        if roots.is_empty() {
+        if cells.is_empty() {
             return Ok(());
         }
 
-        let mut region_cells = BTreeSet::new();
-        let mut internal_holders = BTreeSet::new();
-        let mut authority = BTreeSet::new();
-        let mut root_cells = Vec::with_capacity(roots.len());
-        for root in &roots {
-            root_cells.push(root.cell);
-            region_cells.extend(self.storage.cells_in_tree(root.cell));
-            internal_holders.extend(self.storage.reference_holders(root.cell));
-            authority.extend(root.authority.iter().copied());
+        if self.resource_checks {
+            authority = self.loans.ancestor_closure(&authority);
+            self.end_cleanup_loans(&cells, &authority, false)?;
+            let order = self.cleanup_root_order(data, &cells)?;
+            cells = order.into_iter().map(|i| cells[i]).collect();
+        } else {
+            // User destructors have already run in dependency order. Structural
+            // cleanup releases references as it visits them in reverse order.
+            cells.reverse();
         }
-        internal_holders.extend(
-            self.storage
-                .region_row_view_dependency_holders(&region_cells),
-        );
-        let authorized = self.loans.ancestor_closure(&authority);
-        let ended = self.loans.end_internal_loans_allowing(
-            &region_cells,
-            &internal_holders,
-            &authorized,
-            &mut self.trace,
-        )?;
-        for loan in ended {
-            self.revoke_loan(loan);
-        }
-
-        let order = self.cleanup_root_order(data, &root_cells)?;
-        for root_index in order {
-            let root = &roots[root_index];
-            if !self.storage.is_live(root.cell) {
-                continue;
+        for cell in cells {
+            // Leave the compiler-assigned slots live for the next iteration.
+            if self.storage.cell(cell).is_some_and(|c| c.is_present()) {
+                self.cleanup_cell(cell, reason, false, false, &authority, span)?;
             }
-            let present = self
-                .storage
-                .cell(root.cell)
-                .map(|cell| cell.is_present())
-                .unwrap_or(false);
-            if !present {
-                continue;
-            }
-            // Cleanup leaves the compiler-assigned cells live and vacant so a
-            // loop can reuse the same local slots on the next iteration. The
-            // destroyed value, its loans, and its allocations are released.
-            self.cleanup_cell(root.cell, reason, false, false, &authorized, span)?;
         }
         self.debug_validate_optional();
+        Ok(())
+    }
+
+    /// Check the entire region before ending its outgoing loans. A single
+    /// cell, a cleanup set and a suspended frame all use the same rule.
+    fn end_cleanup_loans(
+        &mut self,
+        roots: &[CellId],
+        authorized: &BTreeSet<LoanInstanceId>,
+        allow_external_survivor: bool,
+    ) -> ExecResult<()> {
+        if !self.resource_checks {
+            return Ok(());
+        }
+        let Some((&first, rest)) = roots.split_first() else {
+            return Ok(());
+        };
+        let mut cells = self.storage.cells_in_tree(first);
+        let mut holders = self.storage.reference_holders(first);
+        for &root in rest {
+            cells.extend(self.storage.cells_in_tree(root));
+            holders.extend(self.storage.reference_holders(root));
+        }
+        holders.extend(self.storage.region_row_view_dependency_holders(&cells));
+        match self
+            .loans
+            .end_internal_loans_allowing(&cells, &holders, authorized, &mut self.trace)
+        {
+            Ok(ended) => {
+                for loan in ended {
+                    self.revoke_loan(loan);
+                }
+            }
+            Err(_) if allow_external_survivor => {}
+            Err(error) => return Err(error.with_point(self.current_point()).into()),
+        }
         Ok(())
     }
 
@@ -1298,50 +1322,8 @@ impl<'a> Machine<'a> {
                     } else {
                         if let RuntimeValue::Reference(reference) = self.storage.value(cell)? {
                             if reference.elements.is_some() {
-                                let loans = reference.loans.clone();
-                                let target_cell = reference.target.cell;
-                                let target_allocation = reference.target.allocation;
-                                if !self.storage.allocation_is_live(target_allocation) {
-                                    return Err(InterpreterError::Resource(
-                                        ResourceError::new(
-                                            ResourceErrorKind::DeadAllocation,
-                                            format!(
-                                                "reference target allocation {target_allocation} was released"
-                                            ),
-                                        ),
-                                    ));
-                                }
-                                if !self.storage.is_live(target_cell) {
-                                    return Err(InterpreterError::Resource(ResourceError::new(
-                                        ResourceErrorKind::StaleReference,
-                                        format!(
-                                            "reference target cell {target_cell} is no longer live"
-                                        ),
-                                    )));
-                                }
-                                for loan in &loans {
-                                    let Some(instance) = self.loans.get(*loan) else {
-                                        return Err(InterpreterError::Resource(
-                                            ResourceError::new(
-                                                ResourceErrorKind::DanglingLoan,
-                                                format!(
-                                                    "reference holder names missing loan {loan}"
-                                                ),
-                                            ),
-                                        ));
-                                    };
-                                    if !instance.holders.contains(&reference.holder) {
-                                        return Err(InterpreterError::Resource(
-                                            ResourceError::new(
-                                                ResourceErrorKind::DanglingLoan,
-                                                format!(
-                                                    "loan {loan} does not hold this occurrence"
-                                                ),
-                                            ),
-                                        ));
-                                    }
-                                }
-                                authority.extend(loans);
+                                self.validate_reference(reference)?;
+                                authority.extend(reference.loans.iter().copied());
                             }
                         }
                         let length = self.index_cells_at(cell, span)?.len();
@@ -1405,6 +1387,7 @@ impl<'a> Machine<'a> {
             .map(|sequence| sequence.allocation)
             .unwrap_or(entry.allocation);
         let footprint = match &sequence {
+            _ if !self.resource_checks => BTreeSet::new(),
             Some(sequence) => {
                 let mut footprint = BTreeSet::new();
                 for element in &sequence.cells {
@@ -1738,6 +1721,9 @@ impl<'a> Machine<'a> {
         write: bool,
         authority: &BTreeSet<LoanInstanceId>,
     ) -> ExecResult<()> {
+        if !self.resource_checks {
+            return Ok(());
+        }
         let footprint = self.storage.inline_footprint(cell);
         self.loans
             .check_access(&footprint, write, authority)
@@ -1957,11 +1943,7 @@ impl<'a> Machine<'a> {
         allocation: AllocationId,
         bytes: &[u8],
     ) -> ExecResult<Vec<CellId>> {
-        if self.limits.max_cells.is_some_and(|limit| {
-            bytes.len() as u64 > limit.saturating_sub(self.storage.cell_count())
-        }) {
-            return Err(InterpreterError::Limit(ExecutionLimit::Cells));
-        }
+        self.storage.check_cell_capacity(bytes.len())?;
         let ty = self.u8_type_id()?;
         let mut elements = Vec::new();
         elements
@@ -2035,6 +2017,9 @@ impl<'a> Machine<'a> {
                     ),
                 )));
             }
+        }
+        if !self.resource_checks {
+            return Ok(());
         }
         if self
             .storage
@@ -2129,7 +2114,7 @@ impl<'a> Machine<'a> {
     /// Extend every loan that authorizes a place to cover a newly installed
     /// value's components at that place.
     fn extend_authorized_targets(&mut self, cell: CellId, authority: &BTreeSet<LoanInstanceId>) {
-        if authority.is_empty() {
+        if !self.resource_checks || authority.is_empty() {
             return;
         }
         let mut access = self.storage.access_footprint(cell);
@@ -2143,6 +2128,21 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn relocation_conflicts(
+        &self,
+        cells: impl IntoIterator<Item = CellId>,
+    ) -> (BTreeSet<CellId>, Vec<LoanInstanceId>) {
+        if !self.resource_checks {
+            return Default::default();
+        }
+        let region = cells
+            .into_iter()
+            .flat_map(|cell| self.storage.relocation_footprint(cell))
+            .collect();
+        let blocked = self.loans.loans_blocking_relocation(&region);
+        (region, blocked)
+    }
+
     fn move_place(
         &mut self,
         source: &PlaceRef,
@@ -2152,10 +2152,11 @@ impl<'a> Machine<'a> {
         if source.cell == destination.cell {
             return Ok(());
         }
-        if self
-            .activations
-            .iter()
-            .any(|frame| frame.drop_receiver == Some(source.cell))
+        if self.resource_checks
+            && self
+                .activations
+                .iter()
+                .any(|frame| frame.drop_receiver == Some(source.cell))
         {
             return Err(ResourceError::new(
                 ResourceErrorKind::MoveBlockedByLoan,
@@ -2170,17 +2171,11 @@ impl<'a> Machine<'a> {
             // exclusive authority must not be suspended by a live child.
             self.check_access(source.cell, true, &source.authority)?;
         }
-        let mut relocation_region = source.footprint.clone();
-        for cell in source.footprint.iter().copied() {
-            relocation_region.extend(self.storage.relocation_footprint(cell));
+        let (relocation, mut blocked) = self.relocation_conflicts(source.footprint.iter().copied());
+        if !blocked.is_empty() {
+            let authorized = self.loans.ancestor_closure(&source.authority);
+            blocked.retain(|loan| !authorized.contains(loan));
         }
-        let authorized = self.loans.ancestor_closure(&source.authority);
-        let blocked: Vec<_> = self
-            .loans
-            .loans_blocking_relocation(&relocation_region)
-            .into_iter()
-            .filter(|loan| !authorized.contains(loan))
-            .collect();
         if !blocked.is_empty() {
             return Err(InterpreterError::Resource(
                 ResourceError::new(
@@ -2193,9 +2188,8 @@ impl<'a> Machine<'a> {
                 .with_point(self.current_point()),
             ));
         }
-        let relocation = relocation_region;
         // Only a move through a reference can detach cells from loan targets.
-        let vacated = (!source.authority.is_empty()).then(|| {
+        let vacated = (self.resource_checks && !source.authority.is_empty()).then(|| {
             let mut access = self.storage.access_footprint(source.cell);
             access.remove(&source.cell);
             let mut address = source.footprint.clone();
@@ -2296,6 +2290,26 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// Destruction order and the recoverable child-loan failure of
+    /// recombine_slices are observable. Keep these links even when we do
+    /// not need concrete access, relocation or delegation checks.
+    fn reference_dependency(
+        &mut self,
+        target: CellId,
+        mode: RefMode,
+        holder: ValueOccurrenceId,
+        parents: &BTreeSet<LoanInstanceId>,
+    ) -> ExecResult<LoanInstanceId> {
+        Ok(self.loans.create(
+            loan_origin(self.current_point()),
+            mode,
+            ConcreteFootprint::from_cells([target]),
+            parents.clone(),
+            holder,
+            Vec::new(),
+        )?)
+    }
+
     fn borrow_place(
         &mut self,
         source: &PlaceRef,
@@ -2304,39 +2318,13 @@ impl<'a> Machine<'a> {
         span: Span,
     ) -> ExecResult<()> {
         self.ensure_vacant(destination)?;
-        let region;
-        let mut address_requirements = BTreeSet::new();
         let (target_cell, target_allocation, elements, slice_source, length, element_ty) =
             if let Some(sequence) = &source.sequence {
-                let mut target_cells = BTreeSet::new();
-                for cell in &sequence.cells {
-                    // A region view may cover a partially moved array. Vacant
-                    // member cells stay part of the region and its address
-                    // requirements, but only present members contribute an
-                    // access footprint; reading or moving a vacant member
-                    // through the resulting view still fails at the access
-                    // point.
-                    if self
-                        .storage
-                        .cell(*cell)
-                        .map(|entry| entry.is_present())
-                        .unwrap_or(false)
-                    {
-                        target_cells.extend(self.storage.access_footprint(*cell));
-                    }
-                    address_requirements.extend(self.storage.inline_footprint(*cell));
-                }
                 let target_cell = sequence
                     .cells
                     .first()
                     .copied()
                     .unwrap_or(sequence.handle_cell);
-                if target_cells.is_empty() {
-                    // A zero-length sequence still needs a live descriptor and a
-                    // non-empty loan target. The handle cell names the view
-                    // without requiring any element address.
-                    target_cells.insert(sequence.handle_cell);
-                }
                 let target_allocation = if sequence.cells.is_empty() {
                     self.storage
                         .cell(sequence.handle_cell)
@@ -2345,7 +2333,6 @@ impl<'a> Machine<'a> {
                 } else {
                     sequence.allocation
                 };
-                region = self.storage.region_for_cells(target_cells);
                 (
                     target_cell,
                     target_allocation,
@@ -2355,19 +2342,93 @@ impl<'a> Machine<'a> {
                     Some(sequence.element_ty),
                 )
             } else {
-                for cell in &source.footprint {
-                    self.storage.value(*cell).map_err(|_| {
-                        InterpreterError::Resource(ResourceError::new(
-                            ResourceErrorKind::UninitializedUse,
-                            format!("cannot borrow uninitialized cell {cell}"),
-                        ))
-                    })?;
-                }
-                region = self.storage.borrow_region(source.cell);
-                address_requirements = source.footprint.clone();
                 (source.cell, source.allocation, None, None, None, None)
             };
+        let holder = self.next_occurrence.alloc().map_err(|error| {
+            InterpreterError::Resource(ResourceError::new(
+                ResourceErrorKind::ResourceLimit,
+                error.to_string(),
+            ))
+        })?;
+        let (footprint, loans) = if self.resource_checks {
+            let (footprint, loan) = self.checked_borrow(source, mode, target_allocation, holder)?;
+            (footprint, vec![loan])
+        } else if self.program.has_destructors()
+            || (mode == RefMode::Exclusive && elements.is_some())
+            || !source.authority.is_empty()
+        {
+            let loan = self.reference_dependency(target_cell, mode, holder, &source.authority)?;
+            (Arc::default(), vec![loan])
+        } else {
+            (Arc::default(), Vec::new())
+        };
+        let reference = RuntimeValue::Reference(ReferenceValue {
+            target: ReferenceTarget::new(target_cell, target_allocation, footprint),
+            mode,
+            loans,
+            holder,
+            elements,
+            source: slice_source,
+            length,
+            element_ty,
+        });
+        self.storage
+            .put(destination.cell, reference)
+            .map_err(InterpreterError::Resource)?;
+        self.trace.push(TraceEvent::CellWrite {
+            cell: destination.cell,
+        });
+        let _ = span;
+        self.debug_validate()?;
+        Ok(())
+    }
 
+    fn checked_borrow(
+        &mut self,
+        source: &PlaceRef,
+        mode: RefMode,
+        target_allocation: AllocationId,
+        holder: ValueOccurrenceId,
+    ) -> ExecResult<(Arc<BTreeSet<CellId>>, LoanInstanceId)> {
+        let mut address_requirements = BTreeSet::new();
+        let region = if let Some(sequence) = &source.sequence {
+            let mut target_cells = BTreeSet::new();
+            for cell in &sequence.cells {
+                // A region view may cover a partially moved array. Vacant
+                // member cells stay part of the region and its address
+                // requirements, but only present members contribute an
+                // access footprint; reading or moving a vacant member
+                // through the resulting view still fails at the access
+                // point.
+                if self
+                    .storage
+                    .cell(*cell)
+                    .map(|entry| entry.is_present())
+                    .unwrap_or(false)
+                {
+                    target_cells.extend(self.storage.access_footprint(*cell));
+                }
+                address_requirements.extend(self.storage.inline_footprint(*cell));
+            }
+            if target_cells.is_empty() {
+                // A zero-length sequence still needs a live descriptor and a
+                // non-empty loan target. The handle cell names the view
+                // without requiring any element address.
+                target_cells.insert(sequence.handle_cell);
+            }
+            self.storage.region_for_cells(target_cells)
+        } else {
+            for cell in &source.footprint {
+                self.storage.value(*cell).map_err(|_| {
+                    InterpreterError::Resource(ResourceError::new(
+                        ResourceErrorKind::UninitializedUse,
+                        format!("cannot borrow uninitialized cell {cell}"),
+                    ))
+                })?;
+            }
+            address_requirements = source.footprint.clone();
+            self.storage.borrow_region(source.cell)
+        };
         let target_cells = region.cells;
         self.loans
             .check_borrow(&target_cells, mode, &source.authority)
@@ -2377,12 +2438,6 @@ impl<'a> Machine<'a> {
             address_requirements,
         };
         let origin = loan_origin(self.current_point());
-        let holder = self.next_occurrence.alloc().map_err(|error| {
-            InterpreterError::Resource(ResourceError::new(
-                ResourceErrorKind::ResourceLimit,
-                error.to_string(),
-            ))
-        })?;
         let restoration = source
             .authority
             .iter()
@@ -2425,19 +2480,6 @@ impl<'a> Machine<'a> {
             });
         self.permissions
             .grant_shared(loan, mode, controller, target_cells.clone());
-        let reference = RuntimeValue::Reference(ReferenceValue {
-            target: ReferenceTarget::new(target_cell, target_allocation, target_cells.clone()),
-            mode,
-            loans: vec![loan],
-            holder,
-            elements,
-            source: slice_source,
-            length,
-            element_ty,
-        });
-        self.storage
-            .put(destination.cell, reference)
-            .map_err(InterpreterError::Resource)?;
         if self.trace.is_enabled() {
             self.trace.push(TraceEvent::BorrowCreated {
                 loan,
@@ -2446,12 +2488,7 @@ impl<'a> Machine<'a> {
                 parents: source.authority.iter().copied().collect(),
             });
         }
-        self.trace.push(TraceEvent::CellWrite {
-            cell: destination.cell,
-        });
-        let _ = span;
-        self.debug_validate()?;
-        Ok(())
+        Ok((target_cells, loan))
     }
 
     fn store(
@@ -2863,8 +2900,7 @@ impl<'a> Machine<'a> {
                 if local_is_void && !local_is_present {
                     return Ok(RuntimeValue::Unit);
                 }
-                let footprint = self.storage.relocation_footprint(cell);
-                let blocked = self.loans.loans_blocking_relocation(&footprint);
+                let (_, blocked) = self.relocation_conflicts([cell]);
                 if !blocked.is_empty() {
                     return Err(InterpreterError::Resource(
                         ResourceError::new(
@@ -3254,34 +3290,7 @@ impl<'a> Machine<'a> {
                 return Ok(());
             }
         }
-        let target_cells = self.storage.cells_in_tree(cell);
-        let mut internal_holders = self.storage.reference_holders(cell);
-        internal_holders.extend(
-            self.storage
-                .region_row_view_dependency_holders(&target_cells),
-        );
-
-        let end_result = self.loans.end_internal_loans_allowing(
-            &target_cells,
-            &internal_holders,
-            authorized,
-            &mut self.trace,
-        );
-        match end_result {
-            Ok(ended) => {
-                for loan in ended {
-                    self.revoke_loan(loan);
-                }
-            }
-            Err(error) if allow_external_survivor => {
-                let _ = error;
-            }
-            Err(error) => {
-                return Err(InterpreterError::Resource(
-                    error.with_point(self.current_point()),
-                ))
-            }
-        }
+        self.end_cleanup_loans(&[cell], authorized, allow_external_survivor)?;
 
         enum Task {
             Visit(CellId),
@@ -3308,6 +3317,10 @@ impl<'a> Machine<'a> {
                         reason,
                     });
                     match value {
+                        RuntimeValue::Reference(reference) if !self.resource_checks => {
+                            self.end_reference(reference.holder, &reference.loans);
+                            stack.push(Task::Finish(current));
+                        }
                         RuntimeValue::Shared(group) => {
                             self.release_group(group, reason, span)?;
                             stack.push(Task::Finish(current));
@@ -3685,18 +3698,20 @@ impl<'a> Machine<'a> {
     }
 
     fn validate_reference(&self, reference: &ReferenceValue) -> ExecResult<()> {
-        for loan in &reference.loans {
-            let Some(instance) = self.loans.get(*loan) else {
-                return Err(InterpreterError::Resource(ResourceError::new(
-                    ResourceErrorKind::DanglingLoan,
-                    format!("reference holder names missing loan {loan}"),
-                )));
-            };
-            if !instance.holders.contains(&reference.holder) {
-                return Err(InterpreterError::Resource(ResourceError::new(
-                    ResourceErrorKind::DanglingLoan,
-                    format!("loan {loan} does not hold this occurrence"),
-                )));
+        if self.resource_checks {
+            for loan in &reference.loans {
+                let Some(instance) = self.loans.get(*loan) else {
+                    return Err(InterpreterError::Resource(ResourceError::new(
+                        ResourceErrorKind::DanglingLoan,
+                        format!("reference holder names missing loan {loan}"),
+                    )));
+                };
+                if !instance.holders.contains(&reference.holder) {
+                    return Err(InterpreterError::Resource(ResourceError::new(
+                        ResourceErrorKind::DanglingLoan,
+                        format!("loan {loan} does not hold this occurrence"),
+                    )));
+                }
             }
         }
         if !self.storage.allocation_is_live(reference.target.allocation) {
@@ -3729,7 +3744,9 @@ impl<'a> Machine<'a> {
     }
 
     fn end_reference(&mut self, holder: ValueOccurrenceId, loans: &[LoanInstanceId]) {
-        let _ = loans;
+        if loans.is_empty() {
+            return;
+        }
         let ended = self.loans.end_holder(holder, &mut self.trace);
         for loan in ended {
             self.revoke_loan(loan);
@@ -3961,12 +3978,8 @@ impl<'a> Machine<'a> {
 
     fn grow_array_backing(&mut self, array_cell: CellId) -> ExecResult<AllocationId> {
         let snapshot = self.array_snapshot_at(array_cell)?;
-        let relocation = snapshot
-            .elements
-            .iter()
-            .flat_map(|cell| self.storage.relocation_footprint(*cell))
-            .collect();
-        let blocked = self.loans.loans_blocking_relocation(&relocation);
+        self.storage.check_cell_capacity(snapshot.elements.len())?;
+        let (relocation, blocked) = self.relocation_conflicts(snapshot.elements.iter().copied());
         if !blocked.is_empty() {
             return Err(InterpreterError::Resource(
                 ResourceError::new(
@@ -4089,11 +4102,8 @@ impl<'a> Machine<'a> {
                 span,
             });
         }
-        let mut relocation = BTreeSet::new();
-        for element in snapshot.elements.iter().skip(position) {
-            relocation.extend(self.storage.relocation_footprint(*element));
-        }
-        let blocked = self.loans.loans_blocking_relocation(&relocation);
+        let (relocation, blocked) =
+            self.relocation_conflicts(snapshot.elements[position..].iter().copied());
         if !blocked.is_empty() {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Resource(
@@ -4171,11 +4181,7 @@ impl<'a> Machine<'a> {
                 return Err(error);
             }
         };
-        let mut relocation = BTreeSet::new();
-        for element in &snapshot.elements {
-            relocation.extend(self.storage.relocation_footprint(*element));
-        }
-        let blocked = self.loans.loans_blocking_relocation(&relocation);
+        let (relocation, blocked) = self.relocation_conflicts(snapshot.elements.iter().copied());
         if !blocked.is_empty() {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Resource(
@@ -4316,8 +4322,7 @@ impl<'a> Machine<'a> {
 
         self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
-        let footprint = self.storage.relocation_footprint(handle.payload);
-        let blocked = self.loans.loans_blocking_relocation(&footprint);
+        let (footprint, blocked) = self.relocation_conflicts([handle.payload]);
         if !blocked.is_empty() {
             return Err(InterpreterError::Resource(
                 ResourceError::new(
@@ -4735,7 +4740,6 @@ impl<'a> Machine<'a> {
                 span,
             });
         }
-        let mut relocation = BTreeSet::new();
         for element in &handle.elements {
             let present = self
                 .storage
@@ -4748,9 +4752,8 @@ impl<'a> Machine<'a> {
                     format!("matrix value element {element} is not initialized"),
                 )));
             }
-            relocation.extend(self.storage.relocation_footprint(*element));
         }
-        let blocked = self.loans.loans_blocking_relocation(&relocation);
+        let (_, blocked) = self.relocation_conflicts(handle.elements.iter().copied());
         if !blocked.is_empty() {
             return Err(InterpreterError::Resource(
                 ResourceError::new(
@@ -5085,88 +5088,25 @@ impl<'a> Machine<'a> {
             );
         };
 
-        let mut target_cells = BTreeSet::new();
-        let mut address_requirements = BTreeSet::new();
-        for cell in &plan.cells {
-            target_cells.extend(self.storage.access_footprint(*cell));
-            address_requirements.extend(self.storage.inline_footprint(*cell));
-        }
-        let target_cell = if let Some(first) = plan.cells.first().copied() {
-            first
-        } else {
-            let handle = left.target.cell;
-            target_cells.insert(handle);
-            if plan.source.cells.is_empty() {
-                address_requirements.insert(handle);
-            } else {
-                for cell in &plan.source.cells {
-                    address_requirements.extend(self.storage.inline_footprint(*cell));
-                }
-            }
-            handle
-        };
         let mut parents: BTreeSet<LoanInstanceId> = left.loans.iter().copied().collect();
         parents.extend(right.loans.iter().copied());
-        self.loans
-            .check_borrow(&target_cells, RefMode::Exclusive, &parents)
-            .map_err(InterpreterError::Resource)?;
-        let holder = self.next_occurrence.alloc().map_err(|error| {
-            InterpreterError::Resource(ResourceError::new(
-                ResourceErrorKind::ResourceLimit,
-                error.to_string(),
-            ))
-        })?;
-        let target = ConcreteFootprint::from_cells(target_cells.iter().copied());
-        let origin = loan_origin(self.current_point());
-        let loan = self.loans.create(
-            origin,
-            RefMode::Exclusive,
-            target.clone(),
-            parents.clone(),
-            holder,
-            Vec::new(),
-        )?;
-        self.loans
-            .set_address_requirements(loan, address_requirements);
-        let mut lifetimes = BTreeSet::new();
-        lifetimes.insert(left.target.allocation);
-        lifetimes.insert(right.target.allocation);
-        for cell in &target_cells {
-            if let Some(entry) = self.storage.cell(*cell) {
-                lifetimes.insert(entry.allocation);
-            }
-        }
-        self.loans.set_lifetime_requirements(loan, lifetimes);
-        let controller = parents
-            .iter()
-            .next()
-            .map(|parent| Controller::Parent(*parent))
-            .unwrap_or(Controller::Root(target_cell));
-        self.permissions
-            .grant(loan, RefMode::Exclusive, controller, &target_cells);
-        self.trace.push(TraceEvent::BorrowCreated {
-            loan,
-            mode: RefMode::Exclusive,
-            cells: target_cells.iter().copied().collect(),
-            parents: parents.iter().copied().collect(),
-        });
-
         let element_ty = left.element_ty.or(right.element_ty).ok_or_else(|| {
             InterpreterError::Runtime(RuntimeError::new(
                 RuntimeErrorKind::InvalidLayout,
                 "recombine_slices views have no element type",
             ))
         })?;
-        let reference = ReferenceValue {
-            target: ReferenceTarget::new(target_cell, left.target.allocation, target_cells),
-            mode: RefMode::Exclusive,
-            loans: vec![loan],
-            holder,
-            elements: Some(plan.cells.clone()),
-            source: Some(plan.source),
-            length: Some(plan.cells.len() as u64),
-            element_ty: Some(element_ty),
-        };
+        let reference = self.slice_reference(
+            SequenceRef {
+                allocation: left.target.allocation,
+                cells: plan.cells,
+                source: plan.source,
+                element_ty,
+                handle_cell: left.target.cell,
+            },
+            parents,
+            None,
+        )?;
         self.end_reference(left.holder, &left.loans);
         self.end_reference(right.holder, &right.loans);
         self.install_slice_recombine_ok(destination, result_layout, reference, view_ty, span)
@@ -5481,15 +5421,7 @@ impl<'a> Machine<'a> {
         element_ty: TypeId,
         output: LoanOutput,
     ) -> ExecResult<ReferenceValue> {
-        let mut target_cells = BTreeSet::new();
-        let mut address_requirements = BTreeSet::new();
-        for cell in cells {
-            target_cells.extend(self.storage.access_footprint(*cell));
-            address_requirements.extend(self.storage.inline_footprint(*cell));
-        }
-        let target_cell = if let Some(first) = cells.first().copied() {
-            first
-        } else {
+        let handle_cell = if cells.is_empty() {
             // An empty half keeps a stable descriptor cell but owns no element
             // cells. A fresh handle avoids overlapping either sibling's range;
             // the source element addresses still pin relocation.
@@ -5507,78 +5439,127 @@ impl<'a> Machine<'a> {
                 ty: element_ty,
             });
             self.trace.push(TraceEvent::CellWrite { cell: handle });
-            target_cells.insert(handle);
-            if source.cells.is_empty() {
-                address_requirements.insert(handle);
-            } else {
-                for cell in &source.cells {
-                    address_requirements.extend(self.storage.inline_footprint(*cell));
-                }
-            }
             handle
+        } else {
+            taken.target_cell
         };
-        if !cells.is_empty() {
-            for cell in &target_cells {
-                self.storage.value(*cell).map_err(|_| {
-                    InterpreterError::Resource(ResourceError::new(
-                        ResourceErrorKind::UninitializedUse,
-                        format!("cannot split uninitialized slice element {cell}"),
-                    ))
-                })?;
-            }
-        }
-        let target = ConcreteFootprint::from_cells(target_cells.iter().copied());
-        let origin = loan_origin(self.current_point());
+        self.slice_reference(
+            SequenceRef {
+                allocation: taken.target_allocation,
+                cells: cells.to_vec(),
+                source,
+                element_ty,
+                handle_cell,
+            },
+            taken.authority.clone(),
+            Some(output),
+        )
+    }
+
+    /// Both split and recombination must retain the parent links, including
+    /// those that keep an empty view's descriptor alive.
+    fn slice_reference(
+        &mut self,
+        sequence: SequenceRef,
+        parents: BTreeSet<LoanInstanceId>,
+        split: Option<LoanOutput>,
+    ) -> ExecResult<ReferenceValue> {
+        let SequenceRef {
+            allocation,
+            cells,
+            source,
+            element_ty,
+            handle_cell,
+        } = sequence;
+        let target_cell = cells.first().copied().unwrap_or(handle_cell);
         let holder = self.next_occurrence.alloc().map_err(|error| {
             InterpreterError::Resource(ResourceError::new(
                 ResourceErrorKind::ResourceLimit,
                 error.to_string(),
             ))
         })?;
-        let parents: BTreeSet<LoanInstanceId> = taken.authority.iter().copied().collect();
-        let loan = self.loans.create(
-            origin,
-            RefMode::Exclusive,
-            target.clone(),
-            parents.clone(),
-            holder,
-            Vec::new(),
-        )?;
-        self.loans
-            .set_address_requirements(loan, address_requirements);
-        let mut lifetimes = BTreeSet::new();
-        for cell in &target_cells {
-            if let Some(entry) = self.storage.cell(*cell) {
-                lifetimes.insert(entry.allocation);
+        let mut target_cells = BTreeSet::new();
+        let loan = if self.resource_checks {
+            let mut address_requirements = BTreeSet::new();
+            for cell in &cells {
+                target_cells.extend(self.storage.access_footprint(*cell));
+                address_requirements.extend(self.storage.inline_footprint(*cell));
+            }
+            if cells.is_empty() {
+                target_cells.insert(target_cell);
+                if source.cells.is_empty() {
+                    address_requirements.insert(target_cell);
+                } else {
+                    for cell in &source.cells {
+                        address_requirements.extend(self.storage.inline_footprint(*cell));
+                    }
+                }
+            }
+            if split.is_none() {
+                self.loans
+                    .check_borrow(&target_cells, RefMode::Exclusive, &parents)?;
+            } else if !cells.is_empty() {
+                for cell in &target_cells {
+                    self.storage.value(*cell).map_err(|_| {
+                        InterpreterError::Resource(ResourceError::new(
+                            ResourceErrorKind::UninitializedUse,
+                            format!("cannot split uninitialized slice element {cell}"),
+                        ))
+                    })?;
+                }
+            }
+
+            let target = LoanTarget {
+                access: ConcreteFootprint::from_cells(target_cells.iter().copied()),
+                address_requirements,
+            };
+            let loan = self.loans.create_for_target(
+                loan_origin(self.current_point()),
+                RefMode::Exclusive,
+                target,
+                parents.clone(),
+                holder,
+                Vec::new(),
+            )?;
+            let mut lifetimes = BTreeSet::new();
+            for cell in &target_cells {
+                if let Some(entry) = self.storage.cell(*cell) {
+                    lifetimes.insert(entry.allocation);
+                }
+            }
+            lifetimes.insert(allocation);
+            self.loans.set_lifetime_requirements(loan, lifetimes);
+            let controller = parents
+                .iter()
+                .next()
+                .map(|parent| Controller::Parent(*parent))
+                .unwrap_or(Controller::Root(target_cell));
+            self.permissions
+                .grant(loan, RefMode::Exclusive, controller, &target_cells);
+            self.trace.push(TraceEvent::BorrowCreated {
+                loan,
+                mode: RefMode::Exclusive,
+                cells: target_cells.iter().copied().collect(),
+                parents: parents.iter().copied().collect(),
+            });
+            loan
+        } else {
+            self.reference_dependency(target_cell, RefMode::Exclusive, holder, &parents)?
+        };
+        if let Some(output) = split {
+            self.record_loan_site(loan, output);
+            if cells.is_empty() {
+                self.slice_descriptors.insert(loan, target_cell);
             }
         }
-        lifetimes.insert(taken.target_allocation);
-        self.loans.set_lifetime_requirements(loan, lifetimes);
-        let controller = parents
-            .iter()
-            .next()
-            .map(|parent| Controller::Parent(*parent))
-            .unwrap_or(Controller::Root(target_cell));
-        self.permissions
-            .grant(loan, RefMode::Exclusive, controller, &target_cells);
-        self.trace.push(TraceEvent::BorrowCreated {
-            loan,
-            mode: RefMode::Exclusive,
-            cells: target_cells.iter().copied().collect(),
-            parents: parents.iter().copied().collect(),
-        });
-        self.record_loan_site(loan, output);
-        if cells.is_empty() {
-            self.slice_descriptors.insert(loan, target_cell);
-        }
         Ok(ReferenceValue {
-            target: ReferenceTarget::new(target_cell, taken.target_allocation, target_cells),
+            target: ReferenceTarget::new(target_cell, allocation, target_cells),
             mode: RefMode::Exclusive,
             loans: vec![loan],
             holder,
-            elements: Some(cells.to_vec()),
-            source: Some(source),
             length: Some(cells.len() as u64),
+            elements: Some(cells),
+            source: Some(source),
             element_ty: Some(element_ty),
         })
     }
@@ -5959,7 +5940,7 @@ impl<'a> Machine<'a> {
                 span,
             });
         }
-        if taken.authority.is_empty() {
+        if self.resource_checks && taken.authority.is_empty() {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Resource(ResourceError::new(
                 ResourceErrorKind::ExclusiveConflict,
@@ -6026,14 +6007,6 @@ impl<'a> Machine<'a> {
                 "element_mut source cell is no longer live",
             )));
         }
-        let target_cells = self.storage.access_footprint(cell);
-        if target_cells.is_empty() {
-            self.end_reference(taken.holder, &taken.loans);
-            return Err(InterpreterError::Resource(ResourceError::new(
-                ResourceErrorKind::PermissionInvariant,
-                "element_mut produced an empty cell footprint",
-            )));
-        }
         // The child loan is delegated from the borrowed view and from the view
         // descriptor's retained source dependencies. Authority is not copied:
         // the child borrows the existing loans and the view descriptor remains
@@ -6041,6 +6014,39 @@ impl<'a> Machine<'a> {
         let mut parents = taken.authority.clone();
         for dependency in &snapshot.dependencies {
             parents.extend(dependency.loans.iter().copied());
+        }
+        let holder = self.next_occurrence.alloc().map_err(|error| {
+            InterpreterError::Resource(ResourceError::new(
+                ResourceErrorKind::ResourceLimit,
+                error.to_string(),
+            ))
+        })?;
+        if !self.resource_checks {
+            let loans = if self.program.has_destructors() || !parents.is_empty() {
+                vec![self.reference_dependency(cell, RefMode::Exclusive, holder, &parents)?]
+            } else {
+                Vec::new()
+            };
+            self.end_reference(taken.holder, &taken.loans);
+            let reference = RuntimeValue::Reference(ReferenceValue {
+                target: ReferenceTarget::new(cell, location.allocation, BTreeSet::new()),
+                mode: RefMode::Exclusive,
+                loans,
+                holder,
+                elements: None,
+                source: None,
+                length: None,
+                element_ty: Some(snapshot.element_ty),
+            });
+            return self.install_simple(destination, reference, span);
+        }
+        let target_cells = self.storage.access_footprint(cell);
+        if target_cells.is_empty() {
+            self.end_reference(taken.holder, &taken.loans);
+            return Err(InterpreterError::Resource(ResourceError::new(
+                ResourceErrorKind::PermissionInvariant,
+                "element_mut produced an empty cell footprint",
+            )));
         }
         for parent in &parents {
             if self.loans.get(*parent).is_none() {
@@ -6063,12 +6069,6 @@ impl<'a> Machine<'a> {
                 cells: Arc::new(target_cells.clone()),
             })
             .collect::<Vec<_>>();
-        let holder = self.next_occurrence.alloc().map_err(|error| {
-            InterpreterError::Resource(ResourceError::new(
-                ResourceErrorKind::ResourceLimit,
-                error.to_string(),
-            ))
-        })?;
         let loan = self.loans.create(
             origin,
             RefMode::Exclusive,
@@ -6404,6 +6404,9 @@ impl<'a> Machine<'a> {
                 "byte slice has the wrong borrow mode",
             )
             .into());
+        }
+        if !self.resource_checks {
+            return Ok(());
         }
         let authority = reference.loans.iter().copied().collect();
         let cells = reference
@@ -7243,6 +7246,9 @@ impl<'a> Machine<'a> {
             crate::mir::Operand::Constant(_) => return Vec::new(),
         };
         let _ = body;
+        if !self.resource_checks {
+            return Vec::new();
+        }
         let mut loans = BTreeSet::new();
         self.collect_cell_loans(cell, &mut loans, &mut BTreeSet::new());
         loans.into_iter().collect()
@@ -7424,39 +7430,7 @@ impl<'a> Machine<'a> {
             }
         }
         let active_scopes: BTreeSet<ScopeId> = snapshot.active_scopes.iter().copied().collect();
-        let target_cells: BTreeSet<CellId> = snapshot
-            .locals
-            .iter()
-            .flat_map(|cell| self.storage.cells_in_tree(*cell))
-            .collect();
-        let mut internal_holders = BTreeSet::new();
-        for cell in &snapshot.locals {
-            internal_holders.extend(self.storage.reference_holders(*cell));
-        }
-        internal_holders.extend(
-            self.storage
-                .region_row_view_dependency_holders(&target_cells),
-        );
-        let end_result = self.loans.end_internal_loans_allowing(
-            &target_cells,
-            &internal_holders,
-            authorized,
-            &mut self.trace,
-        );
-        match end_result {
-            Ok(ended) => {
-                for loan in ended {
-                    self.revoke_loan(loan);
-                }
-            }
-            Err(_error) if allow_external_survivor => {}
-            Err(error) => {
-                return Err(InterpreterError::Resource(
-                    error.with_point(self.current_point()),
-                ))
-            }
-        }
-
+        self.end_cleanup_loans(&snapshot.locals, authorized, allow_external_survivor)?;
         let active_locals: Vec<CellId> = body
             .iter_locals()
             .filter(|(_, declaration)| completion || active_scopes.contains(&declaration.scope))
@@ -7955,8 +7929,7 @@ impl<'a> Machine<'a> {
                     )?;
                 } else {
                     self.ensure_vacant(&destination)?;
-                    let footprint = self.storage.relocation_footprint(return_cell);
-                    let blocked = self.loans.loans_blocking_relocation(&footprint);
+                    let (footprint, blocked) = self.relocation_conflicts([return_cell]);
                     if !blocked.is_empty() {
                         return Err(InterpreterError::Resource(ResourceError::new(
                             ResourceErrorKind::MoveBlockedByLoan,
@@ -8019,7 +7992,7 @@ impl<'a> Machine<'a> {
     }
 
     fn debug_validate(&mut self) -> ExecResult<()> {
-        if cfg!(debug_assertions) {
+        if self.resource_checks && cfg!(debug_assertions) {
             self.loans
                 .validate(&self.permissions)
                 .map_err(InterpreterError::Resource)?;
@@ -8028,9 +8001,7 @@ impl<'a> Machine<'a> {
     }
 
     fn debug_validate_optional(&mut self) {
-        if cfg!(debug_assertions) {
-            let _ = self.loans.validate(&self.permissions);
-        }
+        let _ = self.debug_validate();
     }
 
     fn outcome_incomplete(&self, limit: ExecutionLimit, point: ProgramPoint) -> ExecutionOutcome {

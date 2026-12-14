@@ -351,10 +351,22 @@ Run `python3 tools/generate-meta-schema.py` to regenerate both sides and
 
 ## Execution and limits
 
-Each invocation uses a fresh checked MIR interpreter and, for reachable C
+Each invocation uses a fresh MIR interpreter and, for reachable C
 bindings, a fresh C host. The compiler commits the result after successful
 execution and cleanup. It can reuse a completed module's expanded source
 within one build. Interpreter storage and C handles stay local to each call.
+
+The compiler checks types and ownership before executing each transformation.
+By default the interpreter skips the independent runtime checks for borrow
+conflicts, relocation and cleanup. To compare an expansion with those checks
+enabled, use `some-lang dump expanded --meta-checks main.lang`. The flag
+applies to all transformations in the build, including nested headers.
+Bounds checks, arithmetic failures, compiler service validation and execution
+budgets apply in both modes.
+
+For `run`, runtime ownership checks on the target program are enabled by
+default. Use `some-lang run --no-run-checks main.lang` to skip them. You
+can combine both flags to check only the compile-time execution.
 
 The C host runs on the build machine, even when the final program targets
 another architecture. A header inside a library can call a generator
@@ -366,12 +378,16 @@ for the manifest format.
 | Scope | Limits |
 | --- | --- |
 | Compiler services per invocation | 1 MiB per request or reply, 16 MiB total traffic, 4096 extra item fragments and 64 diagnostics |
-| Execution per invocation | 5 million interpreter instructions, 512 activations, 2 million cells and 30 seconds including C host compilation, communication, foreign calls and cleanup |
+| Execution per invocation | 100 million MIR instructions, 4096 simultaneous activations and 60 seconds including C host compilation, communication, foreign calls and cleanup |
+| Storage per invocation | 20 million cells allocated in total, with at most 3.2 million retained at once |
 | Expansion | 32 rounds per module and 12 levels of recursive compilation |
 | Whole build | 1024 invocations, 16 MiB of generated source and 64 MiB of module and wrapper snapshots |
 
 Exceeding an execution or service budget stops expansion with a resource
-limit diagnostic. Message sizes include encoding and source locations.
+limit diagnostic. Released allocations still count toward the cumulative
+cell budget. During array growth, the old and new backing stores both
+count toward the retained cell budget until the old one is released.
+Message sizes include encoding and source locations.
 A syntax tree can exceed the reply budget even when the input fits. If you
 hit that limit, parse smaller fragments or inspect the input with `m::bytes`.
 

@@ -216,6 +216,11 @@ fn inline_closures_and_nested_header_sites_use_synthetic_scope() {
     );
     p.write("genlib", TRANSFORMS);
     p.run();
+    p.invoke(&["run", "--meta-checks", "--no-run-checks"], 0);
+    assert_eq!(
+        p.invoke(&["dump", "expanded", "--meta-checks"], 0).0.output,
+        p.dump().as_bytes()
+    );
     p.write(
         "main",
         r#"
@@ -224,6 +229,87 @@ fn inline_closures_and_nested_header_sites_use_synthetic_scope() {
     "#,
     );
     p.reject("local");
+}
+
+#[test]
+fn expansion_checks_preserve_arithmetic_aborts_and_static_ownership_errors() {
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        fn main() -> void {
+            let x = @(|f| {
+                let max: u8 = 255;
+                let overflow = max + 1;
+                m::keep()
+            }) { 1 };
+        }
+    "#,
+    );
+    for command in [&["check"][..], &["check", "--meta-checks"]] {
+        let error = p.invoke(command, 1).1;
+        assert!(
+            error.contains("transformation aborted") && error.contains("overflow"),
+            "{error}"
+        );
+    }
+    p.write(
+        "main",
+        r#"
+        import /meta as m;
+        fn main() -> void {
+            let x = @(|f| {
+                let a = [1];
+                let b = move a;
+                let bad = a[0];
+                m::keep()
+            }) { 1 };
+        }
+    "#,
+    );
+    for command in [&["check"][..], &["check", "--meta-checks"]] {
+        let error = p.invoke(command, 1).1;
+        assert!(error.contains("C005"), "{error}");
+    }
+}
+
+#[test]
+fn expansion_can_exceed_five_million_instructions_without_charging_main() {
+    // The loop lowers to 16 MIR instructions per iteration.
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        fn main() -> void {
+            let x = @(|f| {
+                let @i = 0;
+                while (i < 320000) { i += 1; }
+                if (i != 320000) { abort(); }
+                m::replace(m::text("42"))
+            }) {};
+            if (x != 42) { abort(); }
+        }
+    "#,
+    );
+    p.run();
+}
+
+#[test]
+fn expansion_supports_deeper_calls_and_still_bounds_recursion() {
+    let p = Project::new("import ./genlib as g; @(g::deep) fn main() -> void {}");
+    let helper = r#"
+        import /meta as m;
+        fn descend(n: i64) -> i64 {
+            if (n == 0) { 0 } else { 1 + descend(n - 1) }
+        }
+        export fn deep(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+            if (descend(600) != 600) { abort(); }
+            m::keep()
+        }
+    "#;
+    p.write("genlib", helper);
+    p.invoke(&["check"], 0);
+    p.write("genlib", &helper.replace("600", "5000"));
+    let error = p.invoke(&["check"], 2).1;
+    assert!(error.contains("activation limit reached"), "{error}");
 }
 
 #[test]

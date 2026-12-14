@@ -69,13 +69,15 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
-    "       some-lang run [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
+    "       some-lang run [file] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang --help\n",
     "       omit the source file to select a project entry from some.toml\n",
     "       project options: [--manifest-path FILE] [--entry NAME] [--package-root DIR]\n",
     "       use --std-root DIR to select a standard library root\n",
+    "       use --meta-checks to validate ownership at runtime during source expansion\n",
+    "       use --no-run-checks to skip runtime ownership validation in the target program\n",
 );
 
 /// A fully compiled source program with no unresolved requests.
@@ -1054,7 +1056,16 @@ pub fn execute_checked_with_inputs(
     limits: ExecutionLimits,
     inputs: &crate::native::LinkInputs,
 ) -> ExecutionOutcome {
-    execute_checked_with_location(checked, limits, inputs, true, None, None).0
+    execute_checked_with_location(
+        checked,
+        limits,
+        inputs,
+        Execution::Run {
+            capture_output: true,
+            checks: true,
+        },
+    )
+    .0
 }
 
 /// Observe checked execution before each instruction and once with the final outcome.
@@ -1068,22 +1079,31 @@ pub fn execute_checked_with_observer(
         checked,
         limits,
         &Default::default(),
-        true,
-        Some(&mut observer),
-        None,
+        Execution::Observe(&mut observer),
     )
     .0
 }
 
 type ExecutionObserver<'a> = dyn FnMut(&Machine<'_>, Option<&ExecutionOutcome>) + 'a;
 
+enum Execution<'a> {
+    Run {
+        capture_output: bool,
+        checks: bool,
+    },
+    Expand {
+        services: &'a mut dyn crate::runtime::HostServices,
+        deadline: std::time::Instant,
+        checks: bool,
+    },
+    Observe(&'a mut ExecutionObserver<'a>),
+}
+
 fn execute_checked_with_location(
     checked: &CheckedProgram,
     limits: ExecutionLimits,
     inputs: &crate::native::LinkInputs,
-    capture_output: bool,
-    mut observer: Option<&mut ExecutionObserver<'_>>,
-    services: Option<(&mut dyn crate::runtime::HostServices, std::time::Instant)>,
+    execution: Execution<'_>,
 ) -> (ExecutionOutcome, Span) {
     let Some(root_body) = checked
         .report
@@ -1105,16 +1125,34 @@ fn execute_checked_with_location(
         );
     };
     let runtime = build_runtime_program(&checked.program);
-    let mut machine = if observer.is_some() {
-        Machine::new(&runtime, limits)
-    } else {
-        Machine::without_trace(&runtime, limits)
+    let mut observer = None;
+    let mut deadline = None;
+    let mut capture_output = true;
+    let mut machine = match execution {
+        Execution::Run {
+            capture_output: capture,
+            checks,
+        } => {
+            capture_output = capture;
+            Machine::for_checked_program(&runtime, limits, checks)
+        }
+        Execution::Expand {
+            services,
+            deadline: end,
+            checks,
+        } => {
+            deadline = Some(end);
+            let mut machine = Machine::for_checked_program(&runtime, limits, checks);
+            machine.storage.max_retained_cells = expansion::MAX_RETAINED_CELLS;
+            machine.attach_services(services);
+            machine.set_deadline(end);
+            machine
+        }
+        Execution::Observe(observe) => {
+            observer = Some(observe);
+            Machine::new(&runtime, limits)
+        }
     };
-    let deadline = services.as_ref().map(|(_, d)| *d);
-    if let Some((services, deadline)) = services {
-        machine.attach_services(services);
-        machine.set_deadline(deadline);
-    }
     let host_error = |message: String| ExecutionOutcome::RuntimeError {
         error: RuntimeError::new(RuntimeErrorKind::ForeignHost, message),
         trace: TraceId::from_u64(0),
@@ -1480,6 +1518,7 @@ impl<'a> SomeLangDriver<'a> {
             input.packages,
             &invocation.link,
         );
+        session.meta_checks = invocation.meta_checks;
         if matches!(invocation.command, Command::Dump(DumpMode::Expanded)) {
             // The dump is useful even when the generated code fails name or type checking.
             return match session.dump(sources, &input.source) {
@@ -1504,9 +1543,10 @@ impl<'a> SomeLangDriver<'a> {
                 &checked,
                 ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
                 &invocation.link,
-                capture_output,
-                None,
-                None,
+                Execution::Run {
+                    capture_output,
+                    checks: invocation.run_checks,
+                },
             )),
             Command::Build => {
                 let ext = if invocation.build.emit_llvm {
@@ -1961,6 +2001,70 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("some-lang check"));
+    }
+
+    #[test]
+    fn interpreter_checks_are_independent_for_expansion_and_run() {
+        let parse = |args: &[&str]| {
+            cli::Invocation::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let defaults = parse(&["run"]).unwrap().unwrap();
+        assert!(!defaults.meta_checks && defaults.run_checks);
+        let both = parse(&["run", "--meta-checks"]).unwrap().unwrap();
+        assert!(both.meta_checks && both.run_checks);
+        let neither = parse(&["run", "--no-run-checks"]).unwrap().unwrap();
+        assert!(!neither.meta_checks && !neither.run_checks);
+        let reversed = parse(&["--meta-checks", "run", "--no-run-checks"])
+            .unwrap()
+            .unwrap();
+        assert!(reversed.meta_checks && !reversed.run_checks);
+        assert!(parse(&["check", "--no-run-checks"]).is_err());
+        assert!(parse(&["run", "--no-run-checks", "--no-run-checks"]).is_err());
+        assert!(parse(&["build", "--meta-checks", "--meta-checks"]).is_err());
+    }
+
+    #[test]
+    fn resource_checks_control_ordinary_loan_tracking_across_executions() {
+        let program = compile_source(
+            "borrow.lang",
+            r#"
+            fn main() -> void {
+                let @a: Array<i64> = [1, 2];
+                let p = &mut a;
+                push(move p, 3);
+            }
+        "#,
+        )
+        .unwrap();
+        let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+        let root = checked.program.body_of[&checked.program.entry_main().unwrap().def_id];
+        let runtime = build_runtime_program(&checked.program);
+        for checks in [true, false] {
+            let mut machine =
+                Machine::for_checked_program(&runtime, ExecutionLimits::unlimited(), checks);
+            for _ in 0..2 {
+                let mut saw_loan = false;
+                let result = machine.execute_with_boundary(root, |machine| {
+                    for (id, _) in machine.loans().iter() {
+                        saw_loan = true;
+                        assert!(machine.permissions().controller(id).is_some());
+                    }
+                });
+                assert!(
+                    matches!(result, ExecutionOutcome::Returned { .. }),
+                    "{result:?}"
+                );
+                assert_eq!(saw_loan, checks);
+            }
+            machine.storage.max_retained_cells = 1;
+            assert!(matches!(
+                machine.execute(root),
+                ExecutionOutcome::Incomplete {
+                    limit: crate::runtime::ExecutionLimit::RetainedCells,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

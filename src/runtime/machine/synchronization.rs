@@ -175,7 +175,11 @@ impl Machine<'_> {
                     ty: payload.payload_ty,
                     cell: payload.payload,
                     allocation: payload.allocation,
-                    footprint: self.storage.inline_footprint(payload.payload),
+                    footprint: if self.resource_checks {
+                        self.storage.inline_footprint(payload.payload)
+                    } else {
+                        BTreeSet::new()
+                    },
                     authority: taken.authority,
                     sequence: None,
                     temporary: false,
@@ -190,19 +194,22 @@ impl Machine<'_> {
                     (SharedPublish, RuntimeValue::Claim(group)) => {
                         let payload = group.storage.payload;
                         self.check_package_full(payload)?;
-                        let cells = self.storage.owned_footprint(payload);
-                        let mut internal = self.storage.reference_holders(payload);
-                        internal.extend(self.storage.region_row_view_dependency_holders(&cells));
-                        if self
-                            .loans
-                            .loans_intersecting(&cells)
-                            .any(|loan| !loan.holders.is_subset(&internal))
-                        {
-                            return Err(ResourceError::new(
-                                ResourceErrorKind::ExternalSurvivor,
-                                "cannot publish while an external loan needs the package",
-                            )
-                            .into());
+                        if self.resource_checks {
+                            let cells = self.storage.owned_footprint(payload);
+                            let mut internal = self.storage.reference_holders(payload);
+                            internal
+                                .extend(self.storage.region_row_view_dependency_holders(&cells));
+                            if self
+                                .loans
+                                .loans_intersecting(&cells)
+                                .any(|loan| !loan.holders.is_subset(&internal))
+                            {
+                                return Err(ResourceError::new(
+                                    ResourceErrorKind::ExternalSurvivor,
+                                    "cannot publish while an external loan needs the package",
+                                )
+                                .into());
+                            }
                         }
                         if !group.publish() {
                             return Err(ResourceError::new(
@@ -228,6 +235,9 @@ impl Machine<'_> {
     }
 
     fn check_package_full(&self, payload: CellId) -> ExecResult<()> {
+        if !self.resource_checks {
+            return Ok(());
+        }
         for cell in self.storage.access_footprint(payload) {
             self.storage.value(cell)?;
         }

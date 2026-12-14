@@ -20,6 +20,8 @@ pub(super) struct Invocation {
     pub output: Option<PathBuf>,
     pub build: BuildOptions,
     pub link: LinkInputs,
+    pub meta_checks: bool,
+    pub run_checks: bool,
 }
 
 impl Invocation {
@@ -28,6 +30,8 @@ impl Invocation {
         let mut selection = Selection::default();
         let mut build = BuildOptions::default();
         let mut link = LinkInputs::default();
+        let mut meta_checks = false;
+        let mut run_checks = true;
         let mut file = None;
         let mut output = None;
         let mut args = args.iter().map(String::as_str);
@@ -40,6 +44,10 @@ impl Invocation {
                     .ok_or_else(|| format!("{arg} requires an argument"))
             };
             match arg {
+                "--meta-checks" if !meta_checks => meta_checks = true,
+                "--no-run-checks" if matches!(command, Some(Command::Run)) && run_checks => {
+                    run_checks = false
+                }
                 "--std-root" if selection.std_root.is_none() => {
                     selection.std_root = Some(value()?.into())
                 }
@@ -109,6 +117,8 @@ impl Invocation {
             output,
             build,
             link,
+            meta_checks,
+            run_checks,
         }))
     }
 }

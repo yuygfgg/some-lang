@@ -10,7 +10,7 @@ use std::{
 use super::{
     check_root, compile_loaded, execute_checked_with_location, load_file,
     services::{Expansion, Fragment, Services, MAX_PACKET},
-    CompileFailure, CompileStage, Packages, Root,
+    CompileFailure, CompileStage, Execution, Packages, Root,
 };
 use crate::{
     analysis::AnalysisLimits,
@@ -32,14 +32,18 @@ const MAX_ROUNDS: usize = 32;
 const MAX_INVOCATIONS: usize = 1024;
 const MAX_GENERATED: usize = 16 << 20;
 const MAX_SNAPSHOTS: usize = 64 << 20;
+// Short-lived call frames can allocate millions of cells over an invocation.
+// Bound retained storage separately, including both backings during growth.
+pub(super) const MAX_RETAINED_CELLS: usize = 3_200_000;
 const EXECUTION_LIMITS: ExecutionLimits = ExecutionLimits {
-    max_instructions: Some(5_000_000),
-    max_activations: Some(512),
-    max_cells: Some(2_000_000),
+    max_instructions: Some(100_000_000),
+    max_activations: Some(4096),
+    max_cells: Some(20_000_000),
 };
 
 pub(super) struct Session<'a> {
     pub std_root: Option<&'a Path>,
+    pub meta_checks: bool,
     packages: Packages,
     pub completed: BTreeMap<PathBuf, FileId>,
     active: BTreeSet<PathBuf>,
@@ -75,6 +79,7 @@ impl<'a> Session<'a> {
     pub fn new(std_root: Option<&'a Path>, packages: Packages, link: &'a LinkInputs) -> Self {
         Self {
             std_root,
+            meta_checks: false,
             packages,
             link,
             completed: BTreeMap::new(),
@@ -320,14 +325,16 @@ fn __invoke() -> void {
             check_root(program, &AnalysisLimits::default(), Root::Expansion).map_err(failure)?;
         // Compiling a nested header may already have allocated fresh names.
         let mut services = Services::new(input.clone(), self.fresh, header);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let (outcome, location) = execute_checked_with_location(
             &checked,
             EXECUTION_LIMITS,
             self.link,
-            true,
-            None,
-            Some((&mut services, deadline)),
+            Execution::Expand {
+                services: &mut services,
+                deadline,
+                checks: self.meta_checks,
+            },
         );
         match outcome {
             ExecutionOutcome::Returned { .. } => {

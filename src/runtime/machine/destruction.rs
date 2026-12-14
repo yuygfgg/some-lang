@@ -176,6 +176,9 @@ impl Machine<'_> {
     }
 
     fn validate_cleanup_roots(&self, roots: &[Root]) -> ExecResult<()> {
+        if !self.resource_checks {
+            return Ok(());
+        }
         let mut cells = BTreeSet::new();
         let mut holders = BTreeSet::new();
         let mut authority = BTreeSet::new();

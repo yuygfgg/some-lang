@@ -1,6 +1,6 @@
 import /meta as meta;
 
-// The reflected CRC-32 polynomial, evaluated by the checked MIR interpreter.
+// The reflected CRC-32 polynomial, evaluated by the MIR interpreter.
 fn word(i: u32) -> u32 {
     let @v = i;
     for (j in 0..8) {

@@ -58,7 +58,7 @@ The CLI executable is `target/release/some-lang`. Its main commands are:
 
 ```sh
 some-lang check [file]
-some-lang run [file]
+some-lang run [file] [--no-run-checks]
 some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang dump expanded|mir|schema|analysis [file]
 ```
@@ -93,7 +93,7 @@ hello
 **Native `build` vs. interpreter `run`:**
 - `check` parses, type-checks, and runs whole-program ownership analysis, exiting `0` silently on success.
 - `build` runs the same checks and compiles to a native executable that supports full I/O, tasks, and C FFI.
-- `run` interprets checked MIR with runtime ownership validation and runs the same standard-library `print` and `print_i64` bodies as `build`. Their C bindings write to stdout. The CLI inherits the process streams, and the library execution API captures stdout bytes, including output written before an abort.
+- `run` interprets checked MIR with runtime ownership validation enabled by default and runs the same standard-library `print` and `print_i64` bodies as `build`. Their C bindings write to stdout. The CLI inherits the process streams, and the library execution API captures stdout bytes, including output written before an abort.
 
 ```sh
 some-lang run hello.lang
@@ -155,7 +155,9 @@ Import paths omit `.lang`. The prefix selects the module source.
 
 ### Source transformations
 
-A transformation runs an ordinary function in the checked MIR interpreter.
+A transformation runs an ordinary function in the MIR interpreter after
+static checking. Pass `--meta-checks` to enable additional runtime ownership
+checks while debugging transformations.
 The following example expands the right operand to `1 + 2` and prints `6`.
 
 ```text
@@ -1688,11 +1690,18 @@ The generated adapter passes the C function pointer and a `void *` context point
 
 ```sh
 some-lang [--std-root DIR] check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
-some-lang [--std-root DIR] run [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
+some-lang [--std-root DIR] run [file] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang [--std-root DIR] dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]
 some-lang --help
 ```
+
+All four commands accept `--meta-checks` to enable runtime ownership checks
+for [source transformations](meta.md#execution-and-limits). The target
+program has its own setting. Run `some-lang run --no-run-checks main.lang`
+to skip its runtime ownership checks, including on interpreter-only builds.
+Both options preserve static checking, runtime bounds and arithmetic checks,
+and the separate instruction budgets for expansion and `run`.
 
 ### Local projects and packages
 

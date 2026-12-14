@@ -137,6 +137,8 @@ pub enum RuntimeErrorKind {
     Unsupported,
     /// A deterministic identity or capacity domain was exhausted.
     ResourceLimit,
+    /// A storage operation would exceed an execution budget.
+    Limit(ExecutionLimit),
 }
 
 impl RuntimeErrorKind {
@@ -155,6 +157,7 @@ impl RuntimeErrorKind {
             RuntimeErrorKind::InvalidIdentity => "invalid runtime identity",
             RuntimeErrorKind::Unsupported => "unsupported operation",
             RuntimeErrorKind::ResourceLimit => "runtime resource capacity exhausted",
+            RuntimeErrorKind::Limit(limit) => limit.message(),
         }
     }
 }
@@ -323,6 +326,8 @@ pub enum ExecutionLimit {
     Activations,
     /// The cell budget was exhausted.
     Cells,
+    /// Too many cell records would be held at once.
+    RetainedCells,
     /// A deterministic runtime identity domain was exhausted.
     Identities,
     /// A deterministic runtime capacity allocation was exhausted.
@@ -337,6 +342,7 @@ impl ExecutionLimit {
             ExecutionLimit::Instructions => "instruction limit reached",
             ExecutionLimit::Activations => "activation limit reached",
             ExecutionLimit::Cells => "cell limit reached",
+            ExecutionLimit::RetainedCells => "retained cell limit reached",
             ExecutionLimit::Identities => "runtime identity limit reached",
             ExecutionLimit::Capacity => "runtime capacity limit reached",
         }

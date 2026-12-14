@@ -186,7 +186,7 @@ For a longer program, keep the failing call and the values it depends on, replac
 | C014 to C017 | Whether every path joins or publishes, whether cross-thread guarantees hold, and whether fields of a destructor-bearing object were moved out |
 | R, I | Check resource limits, commands, files, toolchains, unsupported features, or internal errors. Keep a minimal reproduction and the full diagnostic |
 
-`run` executes at most 500,000 MIR instructions by default. When encountering `R004`, first reduce the input size and look for an infinite loop. Large-scale computations are better suited to a native build.
+`run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Static ownership checking, bounds checks, arithmetic errors and the 500,000-instruction limit still apply. When encountering `R004`, first reduce the input size and look for an infinite loop. [Compile-time transformations](11-meta.md#114-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.
 
 Exit code 0 means success, 1 means the source failed checking, 2 means a problem with command usage, I/O, resources, or feature support, 3 means the program terminated, and 4 means an internal compiler error. When a program terminates at run time, check indices, overflow, type conversions, and explicit `abort` calls. Output already written before termination may remain.
 
