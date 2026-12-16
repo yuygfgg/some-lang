@@ -12,6 +12,7 @@ PROGRAM = r"""
 import /utf8 as utf8;
 import /unicode as u;
 import /io as io;
+import /unwrap;
 
 fn put(out: &mut Array<u8>, cp: u32) -> void {
     push(out, (cp & 255) as u8);
@@ -35,12 +36,8 @@ fn properties(out: &mut Array<u8>) -> void {
         put(out, u::upper_first(cp));
         clear(&mut buf);
         if (utf8::append_scalar(&mut buf, cp)) {
-            match (utf8::decode(&buf[..], 0)) {
-                Result::Ok((value, n)) => {
-                    if (cp != value || n != len(&buf[..])) { abort(); }
-                },
-                Result::Err(_) => abort(),
-            }
+            let (value, n) = utf8::decode(&buf[..], 0).unwrap();
+            if (cp != value || n != len(&buf[..])) { abort(); }
         } else if (cp < 0xd800 || cp > 0xdfff) { abort(); }
         for (b in &buf[..]) { push(out, *b); }
     }
@@ -50,10 +47,9 @@ fn cases(out: &mut Array<u8>, data: &[u8]) -> void {
     let @points = array::<u32>();
     let @pos: usize = 0;
     while (pos < len(data)) {
-        match (utf8::decode(data, pos)) {
-            Result::Ok((cp, n)) => { push(&mut points, cp); pos += n; },
-            Result::Err(_) => abort(),
-        }
+        let (cp, n) = utf8::decode(data, pos).unwrap();
+        push(&mut points, cp);
+        pos += n;
     }
     for (i in 0..len(&points[..])) {
         let lo = points[i];
@@ -78,10 +74,7 @@ fn run() -> Result<void, io::IoError> {
         if (data[i] == 10) {
             if (start == 0) { cases(&mut out, &data[..i]); }
             else {
-                match (u::lookup(&data[start..i])) {
-                    Option::Some(cp) => put(&mut out, cp),
-                    Option::None => put(&mut out, 0xffffff),
-                }
+                put(&mut out, u::lookup(&data[start..i]).unwrap_or(0xffffff));
             }
             start = i + 1;
         }
@@ -90,7 +83,7 @@ fn run() -> Result<void, io::IoError> {
 }
 
 fn main() -> void {
-    match (run()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+    run().unwrap();
 }
 """
 

@@ -1,4 +1,5 @@
 import /json as j;
+import /unwrap;
 
 fn depth(n: usize) -> void {
     let @a = array::<u8>();
@@ -18,14 +19,8 @@ fn main() -> void {
     depth(128);
     depth(129);
     let @c = j::cursor(" 1 false ");
-    match (j::read::<bool>(&mut c)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+    let _ = j::read::<bool>(&mut c).unwrap_err();
     if (j::position(&c) != 0) { abort(); }
-    match (j::read::<u32>(&mut c)) {
-        Result::Ok(n) => { if (n != 1) { abort(); } },
-        Result::Err(_) => abort(),
-    }
-    match (j::read::<bool>(&mut c)) {
-        Result::Ok(b) => { if (b) { abort(); } },
-        Result::Err(_) => abort(),
-    }
+    if (j::read::<u32>(&mut c).unwrap() != 1) { abort(); }
+    if (j::read::<bool>(&mut c).unwrap()) { abort(); }
 }

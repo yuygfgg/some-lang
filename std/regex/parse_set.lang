@@ -4,7 +4,7 @@ fn truncate<T>(a: &mut Array<T>, n: usize) -> void {
     let @i = len(&a[..]);
     while (i > n) {
         i -= 1;
-        remove(a, i);
+        let _ = remove(a, i);
     }
 }
 
@@ -30,7 +30,7 @@ export fn unique(terms: &mut Array<Term>, start: usize) -> void {
     let count = end - start;
     if (count < 2) { return; }
     if (count == 2) {
-        if (key(terms[start]) == key(terms[start+1])) { remove(terms, start+1); }
+        if (key(terms[start]) == key(terms[start+1])) { let _ = remove(terms, start+1); }
         return;
     }
     // An open-addressed table avoids a quadratic scan of large classes.

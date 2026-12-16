@@ -104,7 +104,7 @@ In some-lang, if the final expression of a block has no semicolon, its value is 
 
 **Effect of semicolons**
 
-Changing `{ x }` to `{ x; }` and running `some-lang check main.lang` makes the compiler report that the two branches have different types. A semicolon discards the expression's result. After the change, the first branch has value `()` and type `void`, while the second branch still returns an integer. The same distinction applies at the end of a function.
+Change `{ x }` to `{ x; }` and run `some-lang check main.lang`. The compiler rejects `x;` because the statement leaves an integer unused. An expression statement must produce `void` or diverge. To discard a value deliberately, write `let _ = x;`. That block now produces `void`, so the other branch must also produce `void` or diverge.
 
 `print_i64` writes an integer in decimal, and `print` writes bytes. Both terminate the program if output fails. Chapter 7 explains how to handle recoverable output errors.
 

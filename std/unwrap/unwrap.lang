@@ -1,0 +1,48 @@
+export fn option_unwrap<T>(value: Option<T>) -> T = .unwrap {
+    match (move value) {
+        Option::Some(x) => move x,
+        Option::None => abort(),
+    }
+}
+
+export fn option_unwrap_or<T>(value: Option<T>, fallback: T) -> T = .unwrap_or {
+    match (move value) {
+        Option::Some(x) => move x,
+        Option::None => move fallback,
+    }
+}
+
+export fn option_unwrap_or_else<T>(value: Option<T>, @fallback: fn() -> T) -> T = .unwrap_or_else {
+    match (move value) {
+        Option::Some(x) => move x,
+        Option::None => fallback(),
+    }
+}
+
+export fn result_unwrap<T, E>(value: Result<T, E>) -> T = .unwrap {
+    match (move value) {
+        Result::Ok(x) => move x,
+        Result::Err(_) => abort(),
+    }
+}
+
+export fn result_unwrap_err<T, E>(value: Result<T, E>) -> E = .unwrap_err {
+    match (move value) {
+        Result::Ok(_) => abort(),
+        Result::Err(e) => move e,
+    }
+}
+
+export fn result_unwrap_or<T, E>(value: Result<T, E>, fallback: T) -> T = .unwrap_or {
+    match (move value) {
+        Result::Ok(x) => move x,
+        Result::Err(_) => move fallback,
+    }
+}
+
+export fn result_unwrap_or_else<T, E>(value: Result<T, E>, @fallback: fn(E) -> T) -> T = .unwrap_or_else {
+    match (move value) {
+        Result::Ok(x) => move x,
+        Result::Err(e) => fallback(move e),
+    }
+}

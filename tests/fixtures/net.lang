@@ -1,6 +1,7 @@
 import /io as io;
 import /net as net;
 import /wait as wait;
+import /unwrap;
 
 fn tcp_client(target: net::SocketAddr) -> Result<void, io::IoError> {
     wait::sleep_ms(10);
@@ -52,7 +53,7 @@ fn udp_echo(socket: net::UdpSocket) -> Result<void, io::IoError> {
     if (empty.size != 0 || data[0] != 42) { abort(); }
     let packet = net::recv_from(&socket, &mut data[..])?;
     if (packet.size != 1 || data[0] != 255 || net::port(&packet.peer) != net::port(&empty.peer)) { abort(); }
-    net::send_to(&socket, &data[..], &packet.peer)?;
+    if (net::send_to(&socket, &data[..], &packet.peer)? != 1) { abort(); }
     Result::Ok(())
 }
 
@@ -102,7 +103,7 @@ fn main() -> void {
     let bad: [u8; 4] = [58,58,49,0];
     match (net::address(&bad[..], 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
     match (net::address("localhost", 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
-    match (exercise("127.0.0.1")) { Result::Ok(_) => {}, _ => abort(), }
-    match (exercise("::1")) { Result::Ok(_) => {}, _ => abort(), }
+    exercise("127.0.0.1").unwrap();
+    exercise("::1").unwrap();
     print("ok\n");
 }

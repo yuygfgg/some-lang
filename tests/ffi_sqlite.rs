@@ -109,10 +109,10 @@ fn live_statement_keeps_its_connection_borrowed() {
             let conn = db::open_memory()?;
             let stmt = db::prepare(&conn, "SELECT 1")?;
             db::close(move conn)?;
-            db::step(&stmt)?;
+            let _ = db::step(&stmt)?;
             Result::Ok(())
         }
-        fn main() -> void { invalid(); }
+        fn main() -> void { let _ = invalid(); }
         "#,
     )
     .unwrap();

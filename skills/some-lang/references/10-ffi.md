@@ -177,10 +177,7 @@ fn main() -> void {
     if (record_len(&[]) != 0) { abort(); }
     if (record_len("abc") != 3) { abort(); }
     let n = record_len(&bytes[..]);
-    match (fmt::println("{}", &[&n])) {
-        Result::Ok(()) => {},
-        Result::Err(_) => { abort(); },
-    }
+    @(fmt::println) { n };
 }
 ```
 

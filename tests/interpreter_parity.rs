@@ -28,6 +28,7 @@ fn concrete_layout_survives_vacancy_and_generic_calls() {
     let program = compile_source(
         "layouts.lang",
         r#"
+        import /unwrap;
         struct Point { x: i64; }
         struct Slot<T> { value: T; }
         fn roundtrip<T>(x: T) -> T {
@@ -67,10 +68,7 @@ fn concrete_layout_survives_vacancy_and_generic_calls() {
             let guard = Guard { value: old.x };
             let @g = one(mapper(old.x));
             drop guard;
-            match (next(&mut g)) {
-                Option::Some(n) => { if (n + filled.value.x != 8) { abort(); } },
-                Option::None => abort(),
-            }
+            if (next(&mut g).unwrap() + filled.value.x != 8) { abort(); }
         }
     "#,
     )

@@ -188,14 +188,13 @@ fn generic_push_preserves_nan_payloads_signed_zero_and_boolean_elements() {
 #[test]
 fn live_slice_tracking_is_preserved_for_recombination() {
     let source = r#"
+        import /unwrap;
         fn main() -> void {
             let @a = [1, 2, 3, 4];
             let (left, right) = split_at(&mut a[..], 2);
             for (x in &mut *left) { *x += 1; }
-            match (recombine_slices(move left, move right)) {
-                Result::Ok(xs) => { print_i64(xs[0] + xs[3]); },
-                Result::Err(_) => abort(),
-            }
+            let xs = recombine_slices(move left, move right).unwrap();
+            print_i64(xs[0] + xs[3]);
         }
     "#;
     let checked = check(source, b"6");

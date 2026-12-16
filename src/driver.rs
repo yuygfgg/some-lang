@@ -119,7 +119,9 @@ impl CompiledProgram {
         self.entry_value("main")
     }
 
-    fn entry_value(&self, entry: &str) -> Option<&crate::types::definitions::ValueDef> {
+    /// Look up an unqualified value name in the entry module, including
+    /// programs whose imports cause the compiler to qualify declarations.
+    pub fn entry_value(&self, entry: &str) -> Option<&crate::types::definitions::ValueDef> {
         self.definitions.values().find(|value| {
             value.span.file == self.file
                 && self

@@ -461,21 +461,21 @@ fn duplicate_literal_patterns_compare_values_not_spellings() {
             "dup_hex.lang",
             "fn main() -> void {\n\
                  let x: i64 = 255;\n\
-                 match (x) { 0xff => 1, 255 => 2, _ => 3, };\n\
+                 let _ = match (x) { 0xff => 1, 255 => 2, _ => 3, };\n\
              }\n",
         ),
         (
             "dup_hex16.lang",
             "fn main() -> void {\n\
                  let x: i64 = 16;\n\
-                 match (x) { 16 => 1, 0x10 => 2, _ => 3, };\n\
+                 let _ = match (x) { 16 => 1, 0x10 => 2, _ => 3, };\n\
              }\n",
         ),
         (
             "dup_float.lang",
             "fn main() -> void {\n\
                  let x: f64 = 1.0;\n\
-                 match (x) { 1.0 => 1, 1.00 => 2, _ => 3, };\n\
+                 let _ = match (x) { 1.0 => 1, 1.00 => 2, _ => 3, };\n\
              }\n",
         ),
     ] {

@@ -899,6 +899,10 @@ pub struct InferenceIncomplete {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferenceError {
+    UnusedValue {
+        span: Span,
+        ty: TypeId,
+    },
     Mismatch {
         span: Span,
         expected: ExpectedSource,
@@ -1036,7 +1040,8 @@ impl InferenceError {
 
     pub fn span(&self) -> Span {
         match self {
-            InferenceError::Mismatch { span, .. }
+            InferenceError::UnusedValue { span, .. }
+            | InferenceError::Mismatch { span, .. }
             | InferenceError::Occurs { span, .. }
             | InferenceError::UnknownTypeDef { span, .. }
             | InferenceError::ArityMismatch { span, .. }
@@ -1068,6 +1073,9 @@ impl InferenceError {
 
     pub fn message(&self) -> String {
         match self {
+            InferenceError::UnusedValue { ty, .. } => {
+                format!("expression statement discards a value of type `{ty}`")
+            }
             InferenceError::Mismatch {
                 expected,
                 left,
@@ -1183,6 +1191,11 @@ impl InferenceError {
         };
         let mut diagnostic = Diagnostic::new(code, self.message(), self.span());
         match self {
+            InferenceError::UnusedValue { .. } => {
+                diagnostic = diagnostic.with_note(
+                    "use the value or write `let _ = expression;` to discard it explicitly",
+                );
+            }
             InferenceError::MissingTypeInfo { related, .. } => {
                 for span in related {
                     diagnostic = diagnostic.with_related(*span, "another unresolved use");
@@ -1299,6 +1312,7 @@ pub struct TypeInference<'d> {
     requests: BTreeMap<RequestKey, TypeRequest>,
     copy_requests: BTreeMap<RequestKey, (TypeTerm, Span)>,
     branch_records: Vec<(RequestKey, TypeTerm, Span)>,
+    statement_results: Vec<(TypeTerm, Span)>,
     closure_results: BTreeMap<BodyId, TypeTerm>,
     closure_captures: Vec<(BodyId, Vec<TypeTerm>)>,
     bottom_defaults: Vec<(TypeTerm, Span, Vec<TypeVarId>)>,
@@ -1337,6 +1351,7 @@ impl<'d> TypeInference<'d> {
             requests: BTreeMap::new(),
             copy_requests: BTreeMap::new(),
             branch_records: Vec::new(),
+            statement_results: Vec::new(),
             closure_results: BTreeMap::new(),
             closure_captures: Vec::new(),
             bottom_defaults: Vec::new(),
@@ -3035,6 +3050,12 @@ impl<'d> TypeInference<'d> {
         expected
     }
 
+    /// Check the inferred result after defaulting. A semicolon must not
+    /// force an unconstrained generic result or numeric literal to be void.
+    pub(crate) fn statement_result(&mut self, term: TypeTerm, span: Span) {
+        self.statement_results.push((term, span));
+    }
+
     pub fn return_value(&mut self, value: TypeTerm, function_result: TypeTerm, span: Span) {
         self.equalize(
             value,
@@ -3275,6 +3296,13 @@ impl<'d> TypeInference<'d> {
             Ok(()) => {
                 if let Err(error) = self.apply_bottom_defaults(types) {
                     errors.push(error);
+                }
+                for (term, span) in &self.statement_results {
+                    match self.materialize(term, types) {
+                        Ok(ty) if ty == types.void() || ty == types.never() => {}
+                        Ok(ty) => errors.push(InferenceError::UnusedValue { span: *span, ty }),
+                        Err(error) => errors.push(error),
+                    }
                 }
                 // A closure can capture an earlier closure. Registration follows
                 // construction order, so its dependencies have been classified.

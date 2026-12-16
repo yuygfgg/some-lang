@@ -177,7 +177,7 @@ fn prelude_identities_come_from_collected_definitions() {
 fn a_missing_u8_identity_is_not_recovered_by_scanning() {
     let program = compile(
         "audit_registry_fixes_missing_u8.lang",
-        "fn main() -> void { len(\"x\"); }\n",
+        "fn main() -> void { let _ = len(\"x\"); }\n",
     );
     let main = main_body(&program);
     let mut runtime = build_runtime_program(&program);
@@ -198,7 +198,7 @@ fn a_missing_u8_identity_is_not_recovered_by_scanning() {
 fn a_mismatched_u8_identity_is_rejected_before_use() {
     let program = compile(
         "audit_registry_fixes_bad_u8.lang",
-        "fn main() -> void { len(\"x\"); }\n",
+        "fn main() -> void { let _ = len(\"x\"); }\n",
     );
     let main = main_body(&program);
     let mut runtime = build_runtime_program(&program);
@@ -219,7 +219,7 @@ fn a_mismatched_u8_identity_is_rejected_before_use() {
 fn prelude_identity_errors_are_not_debug_only() {
     let program = compile(
         "audit_registry_fixes_release_stable.lang",
-        "fn main() -> void { len(\"x\"); }\n",
+        "fn main() -> void { let _ = len(\"x\"); }\n",
     );
     let main = main_body(&program);
     for _ in 0..2 {

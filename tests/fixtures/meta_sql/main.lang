@@ -1,5 +1,6 @@
 import sqlite as db;
 import ./query as sql;
+import /unwrap;
 
 fn read(wanted: i64) -> Result<i64, db::SqliteError> {
     let conn = db::open_memory()?;
@@ -13,8 +14,5 @@ fn read(wanted: i64) -> Result<i64, db::SqliteError> {
 }
 
 fn main() -> void {
-    match (read(2)) {
-        Result::Ok(value) => print_i64(value),
-        Result::Err(_) => abort(),
-    }
+    print_i64(read(2).unwrap());
 }

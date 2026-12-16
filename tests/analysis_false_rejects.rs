@@ -295,14 +295,13 @@ fn frames_in_owned_arrays_resume_twice_and_push_siblings() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_array_resume_twice.lang",
-            r#"gen counter(n: i64) -> i64 { let @i: i64 = 0; while (i < n) { yield i; i += 1; } }
+            r#"import /unwrap;
+gen counter(n: i64) -> i64 { let @i: i64 = 0; while (i < n) { yield i; i += 1; } }
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @a = wrap(counter(2));
-    let x = next(&mut a[0]);
-    match (move x) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }
-    let y = next(&mut a[0]);
-    match (move y) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }
+    print_i64(next(&mut a[0]).unwrap_or(-1));
+    print_i64(next(&mut a[0]).unwrap_or(-1));
     drop a;
 }
 "#,
@@ -578,6 +577,7 @@ fn immutable_string_storage_survives_control_flow_and_call_joins() {
         accepts_and_runs(
             "literal_exits.lang",
             r#"
+            import /unwrap;
             struct Error { message: &[u8]; }
             fn label() -> &[u8] { "empty" }
             fn choose(text: &[u8]) -> &[u8] {
@@ -597,10 +597,7 @@ fn immutable_string_storage_survives_control_flow_and_call_joins() {
                 print(choose(&data[..]));
                 print(choose(&data[..0]));
                 for (s in ["abc", ""]) {
-                    match (check(s)) {
-                        Result::Err(e) => print(e.message),
-                        Result::Ok(()) => abort(),
-                    }
+                    print(check(s).unwrap_err().message);
                 }
             }
             "#,

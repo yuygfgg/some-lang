@@ -4,6 +4,7 @@ import ./parse as parser;
 import ./vm as vm;
 import ./prefix as prefix;
 import /string as str;
+import /unwrap;
 import /utf8 as utf8;
 
 // A Pattern owns its instructions and group names. Neither compilation
@@ -112,10 +113,7 @@ export fn named(m: &Match, name: &[u8]) -> Option<&[u8]> = .named {
 }
 
 export fn whole(m: &Match) -> &[u8] = .whole {
-    match (group(m, 0)) {
-        Option::Some(text) => text,
-        Option::None => abort(),
-    }
+    group(m, 0).unwrap()
 }
 
 export fn groups(m: &Match) -> Array<Option<&[u8]>> = .groups {
@@ -277,10 +275,7 @@ export fn findall_in(p: &Pattern, text: &[u8], pos: usize, endpos: usize) -> Res
     for (m in &mut it) {
         let @row = array::<&[u8]>();
         for (id in first..n+1) {
-            match (group(&m, id)) {
-                Option::Some(s) => push(&mut row, s),
-                Option::None => push(&mut row, ""),
-            }
+            push(&mut row, group(&m, id).unwrap_or(""));
         }
         push(&mut out, move row);
     }
@@ -293,13 +288,9 @@ export fn split(p: &Pattern, text: &[u8], maxsplit: usize) -> Result<Array<Optio
     let @count: usize = 0;
     let @it = finditer(p, text)?;
     for (m in &mut it) {
-        match (byte_span(&m, 0)) {
-            Option::Some((a, b)) => {
-                push(&mut out, Option::Some(&text[last..a]));
-                last = b;
-            },
-            Option::None => abort(),
-        }
+        let (a, b) = byte_span(&m, 0).unwrap();
+        push(&mut out, Option::Some(&text[last..a]));
+        last = b;
         for (id in 1..group_count(p)+1) { push(&mut out, group(&m, id)); }
         count += 1;
         if (count == maxsplit) { break; }

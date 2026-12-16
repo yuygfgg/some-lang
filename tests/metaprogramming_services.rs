@@ -46,6 +46,7 @@ fn syntax_views_are_explicit_and_leave_nested_sites_inert() {
     let program = compile_source(
         "meta.lang",
         r#"
+        import /unwrap;
         import /meta as m;
         @(|f| {
             let expr = m::parse_expr(f)?;
@@ -58,16 +59,9 @@ fn syntax_views_are_explicit_and_leave_nested_sites_inert() {
             let root = m::node(&expr, 0);
             match (root.kind) { m::Kind::Binary => {}, _ => abort(), }
             match (root.role) { m::Role::Root => {}, _ => abort(), }
-            match (m::child(&expr, root, m::Role::Right)) {
-                Option::Some(rhs) => {
-                    match (rhs.kind) { m::Kind::Expansion => {}, _ => abort(), }
-                },
-                Option::None => abort(),
-            }
-            match (m::parse_type(f)) {
-                Result::Ok(_) => abort(),
-                Result::Err(_) => {},
-            }
+            let rhs = m::child(&expr, root, m::Role::Right).unwrap();
+            match (rhs.kind) { m::Kind::Expansion => {}, _ => abort(), }
+            let _ = m::parse_type(f).unwrap_err();
             m::replace(m::text("fn main() -> void {}"))
         }) { 1 + @(unknown::derive) { SELECT id, 'string' } }
     "#,

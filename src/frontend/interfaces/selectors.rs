@@ -10,9 +10,14 @@ pub(super) struct SelectorCall {
     pub(super) borrow: Option<bool>,
 }
 
+pub(super) enum Receiver<'a> {
+    Known(&'a Type),
+    OpenEnum(&'a EnumDef),
+}
+
 pub(super) fn resolve<'a>(
     field: &FieldExpr,
-    actual: &Type,
+    receiver: Receiver<'_>,
     has_callable_field: bool,
     functions: impl Iterator<Item = &'a FnDef>,
     registry: &Registry,
@@ -30,6 +35,19 @@ pub(super) fn resolve<'a>(
             *span,
         ));
     }
+    let open;
+    let (actual, params) = match receiver {
+        Receiver::Known(ty) => (ty, &[][..]),
+        Receiver::OpenEnum(en) => {
+            let args = en
+                .generics
+                .iter()
+                .map(|p| super::named(&p.name, vec![], p.span))
+                .collect();
+            open = super::named(&en.name, args, field.span);
+            (&open, en.generics.as_slice())
+        }
+    };
     let mut matches = Vec::new();
     let mut visible = false;
     for function in functions {
@@ -46,8 +64,18 @@ pub(super) fn resolve<'a>(
         }
         visible = true;
         let parameter = &function.params[selector.parameter].ty;
-        let variables = super::param_names(function);
-        let accepts = |p| match_type(p, actual, &variables, &mut Bindings::new());
+        let accepts = |p| {
+            if params.is_empty() {
+                match_type(
+                    p,
+                    actual,
+                    &super::param_names(function),
+                    &mut Bindings::new(),
+                )
+            } else {
+                overlapping(p, &function.generics, actual, params)
+            }
+        };
         // A dynamic call passes the view itself to the selected operation.
         // Its adapter borrows the concrete receiver at the required mutability.
         let dynamic_receiver = selector.parameter == 0

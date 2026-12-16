@@ -30,6 +30,7 @@ Save the program as `main.lang` and run `some-lang run main.lang`.
 ```some-lang
 import /io as io;
 import /net as net;
+import /unwrap;
 
 fn serve(stream: net::TcpStream) -> Result<void, io::IoError> {
     let fd = net::descriptor(&stream);
@@ -63,10 +64,7 @@ fn run() -> Result<void, io::IoError> {
 }
 
 fn main() -> void {
-    match (run()) {
-        Result::Ok(()) => {},
-        Result::Err(_) => abort(),
-    }
+    run().unwrap();
 }
 ```
 

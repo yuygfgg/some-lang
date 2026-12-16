@@ -216,7 +216,7 @@ fn incompatible_numeric_patterns_point_to_the_pattern() {
 fn generic_closures_and_function_values_infer_their_error_and_type_arguments() {
     runs(
         "generic_error_closure.lang",
-        "enum E { Bad } fn take<T, E>(x: T, f: fn(T) -> Result<T, E>) -> Result<T, E> { f(move x) } fn main() -> void { match (take(1, |x: i64| Result::Err(E::Bad))) { Result::Ok(v) => { print_i64(v); }, Result::Err(e) => { drop e; print_i64(0); }, } }",
+        "import /unwrap; enum E { Bad } fn take<T, E>(x: T, f: fn(T) -> Result<T, E>) -> Result<T, E> { f(move x) } fn main() -> void { print_i64(take(1, |x: i64| Result::Err(E::Bad)).unwrap_or(0)); }",
         b"0",
     );
     runs(
@@ -263,7 +263,7 @@ fn unit_variants_are_ordinary_aggregate_values() {
     );
     runs(
         "unit_variant_struct.lang",
-        "struct S { value: Option<i64>; } fn main() -> void { let s = S { value: Option::None }; match (s.value) { Option::Some(x) => { print_i64(x); }, Option::None => { print_i64(9); }, } }",
+        "import /unwrap; struct S { value: Option<i64>; } fn main() -> void { let s = S { value: Option::None }; print_i64(s.value.unwrap_or(9)); }",
         b"9",
     );
     runs(

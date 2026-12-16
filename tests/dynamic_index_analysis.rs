@@ -234,7 +234,7 @@ fn writes_invalidate_an_empty_array_before_iteration() {
         "let r = &mut a; fill(&mut *r); drop r;",
         "fill(&mut a);",
         "let @f = || with (r = &mut a) { push(&mut *r, 3); }; f(); drop f;",
-        "let @g = add(&mut a); g.next(); drop g;",
+        "let @g = add(&mut a); let _ = g.next(); drop g;",
         "let t = spawn(|| with (r = &mut a) { push(&mut *r, 3); }); join(move t);",
     ] {
         let diagnostics = rejected(

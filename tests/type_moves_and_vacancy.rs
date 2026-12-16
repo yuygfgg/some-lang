@@ -2,7 +2,7 @@
 //!
 //! The cases here pin the remaining behavior after the audit fixes: immutable
 //! owned bindings are rejected, value-construction and `?` operands require an
-//! explicit `move`, and the accepted extensions (value statements, rvalue
+//! explicit `move`, and the accepted extensions (explicit discards, rvalue
 //! dereference, parameter reborrow, string views, callable values, and
 //! recursive `Box` data) keep working.
 
@@ -122,10 +122,10 @@ fn exclusive_reference_locals_can_write_through_their_referent() {
 }
 
 #[test]
-fn value_expression_statements_remain_a_sound_extension() {
+fn explicit_discards_accept_scalars_and_owned_temporaries() {
     runs(
         "value_statement.lang",
-        "fn make() -> Array<i64> { [1, 2] } fn main() -> void { 1; make(); let x = 3; x + 1; print_i64(7); }",
+        "fn make() -> Array<i64> { [1, 2] } fn main() -> void { let _ = 1; let _ = make(); let x = 3; let _ = x + 1; print_i64(7); }",
         b"7",
     );
 }
@@ -182,7 +182,7 @@ fn explicit_moves_into_aggregates_and_try_still_work() {
     );
     runs(
         "explicit_try.lang",
-        "fn g() -> Result<Array<i64>,void> { Result::Ok([1, 2]) } fn f() -> Result<i64,void> { let r = g(); let v = (move r)?; Result::Ok(len(&v[..]) as i64) } fn main() -> void { match (f()) { Result::Ok(v) => { print_i64(v); }, Result::Err(e) => { drop e; print_i64(0); }, } }",
+        "import /unwrap; fn g() -> Result<Array<i64>,void> { Result::Ok([1, 2]) } fn f() -> Result<i64,void> { let r = g(); let v = (move r)?; Result::Ok(len(&v[..]) as i64) } fn main() -> void { print_i64(f().unwrap_or(0)); }",
         b"2",
     );
 }
@@ -191,12 +191,12 @@ fn explicit_moves_into_aggregates_and_try_still_work() {
 fn unit_variants_are_ordinary_aggregate_values() {
     runs(
         "unit_variant_array.lang",
-        "fn main() -> void { let values: Array<Option<i64>> = [Option::None, Option::Some(1)]; match (values[1]) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(0); }, } }",
+        "import /unwrap; fn main() -> void { let values: Array<Option<i64>> = [Option::None, Option::Some(1)]; print_i64(values[1].unwrap_or(0)); }",
         b"1",
     );
     runs(
         "unit_variant_struct.lang",
-        "struct S { value: Option<i64>; } fn main() -> void { let s = S { value: Option::None }; match (s.value) { Option::Some(x) => { print_i64(x); }, Option::None => { print_i64(9); }, } }",
+        "import /unwrap; struct S { value: Option<i64>; } fn main() -> void { let s = S { value: Option::None }; print_i64(s.value.unwrap_or(9)); }",
         b"9",
     );
     runs(
@@ -322,7 +322,7 @@ fn callable_payloads_generic_function_values_and_vacant_callable_types_work() {
     );
     runs(
         "generic_result_closure.lang",
-        "enum E { Bad } fn take<T, E>(x: T, f: fn(T) -> Result<T, E>) -> Result<T, E> { f(move x) } fn main() -> void { match (take(1, |x: i64| Result::Err(E::Bad))) { Result::Ok(v) => { print_i64(v); }, Result::Err(e) => { drop e; print_i64(0); }, } }",
+        "import /unwrap; enum E { Bad } fn take<T, E>(x: T, f: fn(T) -> Result<T, E>) -> Result<T, E> { f(move x) } fn main() -> void { print_i64(take(1, |x: i64| Result::Err(E::Bad)).unwrap_or(0)); }",
         b"0",
     );
     runs(
@@ -377,7 +377,7 @@ fn closure_results_and_vacancy_contracts_are_inferred_from_context() {
     );
     rejects(
         "closure_vacant_missing_marker.lang",
-        "enum E { Bad } fn main() -> void { let f: fn(vacant &mut i64) -> Result<void, E> = |vacant p: &mut i64| { *p += 1; Result::Ok(()) }; let @x: i64 = 1; f(&mut x); }",
+        "enum E { Bad } fn main() -> void { let f: fn(vacant &mut i64) -> Result<void, E> = |vacant p: &mut i64| { *p += 1; Result::Ok(()) }; let @x: i64 = 1; let _ = f(&mut x); }",
     );
     rejects(
         "closure_vacant_contract_mismatch.lang",

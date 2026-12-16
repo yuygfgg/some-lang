@@ -1,8 +1,9 @@
 import /json as j;
 import /string;
+import /unwrap;
 
 fn invalid<T: j::decode>(data: &[u8]) -> void {
-    match (j::parse::<T>(data)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+    let _ = j::parse::<T>(data).unwrap_err();
 }
 
 fn check() -> Result<void, j::Error> {
@@ -38,17 +39,12 @@ fn check() -> Result<void, j::Error> {
     invalid::<String>(&[34, 237, 160, 128, 34]);
     let broken: [u8; 2] = [192, 128];
     let view = &broken[..];
-    match (j::to_vec(&view)) {
-        Result::Ok(_) => abort(),
-        Result::Err(e) => match (e.kind) { j::Kind::InvalidUtf8 => {}, _ => abort(), },
-    }
-    match (j::parse::<bool>("true  !")) {
-        Result::Ok(_) => abort(),
-        Result::Err(e) => { if (e.offset != 6) { abort(); } },
-    }
+    let err = j::to_vec(&view).unwrap_err();
+    match (err.kind) { j::Kind::InvalidUtf8 => {}, _ => abort(), }
+    if (j::parse::<bool>("true  !").unwrap_err().offset != 6) { abort(); }
     Result::Ok(())
 }
 
 fn main() -> void {
-    match (check()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+    check().unwrap();
 }

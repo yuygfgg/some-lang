@@ -365,7 +365,7 @@ fn documented_implementation_extensions_stay_sound() {
     runs(
         "non_void_statement_discard.lang",
         "fn value() -> i64 { 7 }\n\
-         fn main() -> void { value(); print_i64(1); }",
+         fn main() -> void { let _ = value(); print_i64(1); }",
         b"1",
     );
 }

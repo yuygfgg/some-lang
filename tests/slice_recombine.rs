@@ -131,13 +131,11 @@ fn temporary_reborrow_for_len_ends_before_recombining_halves() {
 #[test]
 fn temporary_reborrow_for_parse_ends_before_recombining_halves() {
     let source = r#"
+        import /unwrap;
         fn main() -> void {
             let @a: [u8; 4] = [49, 50, 51, 52];
             let (left, right) = split_at(&mut a[..], 2);
-            match (parse_i64(&*right)) {
-                Result::Ok(n) => print_i64(n),
-                Result::Err(_) => abort(),
-            }
+            print_i64(parse_i64(&*right).unwrap());
             match (recombine_slices(move left, move right)) {
                 Result::Ok(all) => print_i64(len(&*all) as i64),
                 Result::Err((left, right)) => { drop left; drop right; abort(); },

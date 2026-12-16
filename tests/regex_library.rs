@@ -87,6 +87,7 @@ fn main() -> void { let p = @(re::literal) r#"你好(?P<名>[z-a])"#; }
 fn a_match_keeps_both_pattern_and_subject_borrowed() {
     let source = r#"
         import /regex as re;
+        import /unwrap;
         fn test() -> Result<void, re::Error> {
             let p = re::compile("a")?;
             let subject: Array<u8> = [97];
@@ -99,7 +100,7 @@ fn a_match_keeps_both_pattern_and_subject_borrowed() {
             }
             Result::Ok(())
         }
-        fn main() -> void { match (test()) { Result::Ok(()) => {}, _ => abort(), } }
+        fn main() -> void { test().unwrap(); }
     "#;
     let errors = program::capability_rejection("lenders.lang", source);
     let rejected: BTreeSet<_> = errors

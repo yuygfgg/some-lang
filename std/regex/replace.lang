@@ -1,5 +1,6 @@
 import ./pattern;
 import ./parse_scan as scan;
+import /unwrap;
 import /utf8 as utf8;
 
 fn special(b: u8) -> bool {
@@ -112,14 +113,9 @@ fn write(out: &mut Array<u8>, m: &Match, data: &[u8], parts: &[Part]) -> void {
                 // Octal escapes denote a character in a text template and
                 // one raw byte in a bytes template.
                 if (b < 128 || is_bytes(pattern(m))) { push(out, b); }
-                else { utf8::append_scalar(out, b as u32); }
+                else { let _ = utf8::append_scalar(out, b as u32); }
             },
-            Part::Group(id) => {
-                match (group(m, id)) {
-                    Option::Some(text) => append(out, text),
-                    Option::None => {},
-                }
-            },
+            Part::Group(id) => append(out, group(m, id).unwrap_or("")),
         }
     }
 }
@@ -138,14 +134,10 @@ fn replace(p: &Pattern, text: &[u8], count: usize,
     let @n: usize = 0;
     let @it = finditer(p, text)?;
     for (m in &mut it) {
-        match (byte_span(&m, 0)) {
-            Option::Some((a, b)) => {
-                append(&mut out, &text[last..a]);
-                emit(&m, &mut out)?;
-                last = b;
-            },
-            Option::None => abort(),
-        }
+        let (a, b) = byte_span(&m, 0).unwrap();
+        append(&mut out, &text[last..a]);
+        emit(&m, &mut out)?;
+        last = b;
         n += 1;
         if (n == count) { break; }
     }

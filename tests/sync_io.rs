@@ -34,7 +34,7 @@ fn checked_stdout_uses_the_io_library() {
 #[test]
 fn a_descriptor_keeps_its_file_borrowed_and_its_number_private() {
     for body in [
-        "let copy = io::descriptor(&file); io::close(move file); io::write_all(copy, text);",
+        "let copy = io::descriptor(&file); io::close(move file).unwrap(); io::write_all(copy, text).unwrap();",
         "let forged = io::File { raw: 1 };",
         "let raw = file.raw;",
         "let io::File { raw: n } = move file;",
@@ -42,11 +42,10 @@ fn a_descriptor_keeps_its_file_borrowed_and_its_number_private() {
     ] {
         let source = format!(
             r#"import /io as io;
+            import /unwrap;
             fn trial(file: io::File, text: &[u8]) -> void {{ {body} }}
             fn main() -> void {{
-                match (io::create("example")) {{
-                    Result::Ok(file) => trial(move file, "x"), Result::Err(_) => abort(),
-                }}
+                trial(io::create("example").unwrap(), "x");
             }}"#
         );
         assert!(check(&source).is_err(), "accepted {body}");
@@ -59,6 +58,7 @@ fn short_writes_retry_the_unwritten_suffix() {
         r#"
         import /io/bytes as bytes;
         import /io/error;
+        import /unwrap;
         fn partial(src: &[u8]) -> Result<usize, IoError> {
             if (len(src) == 3 && src[0] == 97) { return Result::Ok(2); }
             if (len(src) == 1 && src[0] == 99) { return Result::Ok(1); }
@@ -67,17 +67,13 @@ fn short_writes_retry_the_unwritten_suffix() {
         fn stuck(src: &[u8]) -> Result<usize, IoError> { Result::Ok(0) }
         fn broken(src: &[u8]) -> Result<usize, IoError> { Result::Err(IoError::Os(9)) }
         fn main() -> void {
-            match (bytes::write_all_with("abc", partial)) {
-                Result::Ok(()) => {}, _ => abort(),
+            bytes::write_all_with("abc", partial).unwrap();
+            bytes::write_all_with("", broken).unwrap();
+            match (bytes::write_all_with("a", stuck).unwrap_err()) {
+                IoError::WriteZero => {}, _ => abort(),
             }
-            match (bytes::write_all_with("", broken)) {
-                Result::Ok(()) => {}, _ => abort(),
-            }
-            match (bytes::write_all_with("a", stuck)) {
-                Result::Err(IoError::WriteZero) => {}, _ => abort(),
-            }
-            match (bytes::write_all_with("a", broken)) {
-                Result::Err(IoError::Os(9)) => {}, _ => abort(),
+            match (bytes::write_all_with("a", broken).unwrap_err()) {
+                IoError::Os(9) => {}, _ => abort(),
             }
         }
     "#,
@@ -96,6 +92,7 @@ fn files_streams_and_formatters() {
     let source = r#"
         import /io as io;
         import /fmt as fmt;
+        import /unwrap;
         struct Distance { value: i64; }
         impl fmt::format(v: &Distance, out: &mut fmt::Formatter) {
             fmt::format(&(*v).value, out);
@@ -108,7 +105,7 @@ fn files_streams_and_formatters() {
                 let @out = fmt::formatter(io::descriptor(&file));
                 let distance = Distance { value: -8 };
                 let n: f64 = 1e-6;
-                fmt::write_fmt(&mut out, "{} {}", &[&distance, &n])?;
+                @(fmt::write_fmt) { &mut out, "{} {}", distance, n }?;
             }
             io::close(move file)?;
             {
@@ -122,18 +119,13 @@ fn files_streams_and_formatters() {
             io::write_all(io::stdout(), &buf[..n])?;
             if (io::read(io::descriptor(&input), &mut buf[..])? != 0) { abort(); }
             let @bad = fmt::formatter(io::descriptor(&input));
-            match (fmt::write_fmt(&mut bad, "x", &[])) {
-                Result::Ok(()) => abort(), Result::Err(_) => {},
-            }
-            match (fmt::write_fmt(&mut bad, "", &[])) {
-                Result::Ok(()) => abort(), Result::Err(_) => {},
-            }
-            fmt::eprintln("done", &[])
+            let _ = @(fmt::write_fmt) { &mut bad, "x" }.unwrap_err();
+            let _ = @(fmt::write_fmt) { &mut bad, "" }.unwrap_err();
+            let message = "done";
+            @(fmt::try_eprintln) { message }
         }
-        fn main() -> void {
-            match (exercise()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
-        }"#
-    .replace("FILE_PATH", path.to_str().unwrap());
+        fn main() -> void { exercise().unwrap(); }"#
+        .replace("FILE_PATH", path.to_str().unwrap());
     native::for_each_command(&source, &[false, true], |_, mut command| {
         let output = native::run_command(&mut command).unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -145,15 +137,69 @@ fn files_streams_and_formatters() {
 }
 
 #[test]
+fn a_fallible_line_write_requires_its_result_to_be_used() {
+    let error = check(
+        r#"import /fmt as fmt;
+           fn main() -> void { @(fmt::try_println) { "unchecked" }; }"#,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("discards a value of type `Result<void,"),
+        "{error}"
+    );
+    assert!(error.contains("let _ ="), "{error}");
+}
+
+#[test]
+fn closed_pipe_line_writes_return_an_error_or_abort() {
+    for (name, other) in [("println", "stderr"), ("eprintln", "stdout")] {
+        let source = format!(
+            r#"import /io as io;
+            import /fmt as fmt;
+            import /unwrap;
+            fn main() -> void {{
+                let error = @(fmt::try_{name}) {{ "" }}.unwrap_err();
+                match (error) {{
+                    io::IoError::Os({epipe}) => io::write_all(io::{other}(), "caught\n").unwrap(),
+                    _ => abort(),
+                }}
+                @(fmt::{name}) {{ "unwritable" }};
+            }}"#,
+            epipe = libc::EPIPE,
+        );
+        native::for_each_command(&source, &[false, true], |_, mut command| {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let output = if name == "println" {
+                command.stdout(writer).output().unwrap()
+            } else {
+                command.stderr(writer).output().unwrap()
+            };
+            let marker = if name == "println" {
+                &output.stderr
+            } else {
+                &output.stdout
+            };
+            assert!(marker.starts_with(b"caught\n"), "{name}: {output:?}");
+            assert_eq!(
+                output.status.code(),
+                Some(some_lang::driver::EXIT_SOURCE_ABORT)
+            );
+        });
+    }
+}
+
+#[test]
 fn closed_stdout_pipe_returns_epipe_for_write_and_write_all() {
     let source = format!(
         r#"import /io as io;
+        import /unwrap;
         fn check_writes() -> void {{
-            match (io::write(io::stdout(), "a")) {{
-                Result::Err(io::IoError::Os({epipe})) => {{}}, _ => abort(),
+            match (io::write(io::stdout(), "a").unwrap_err()) {{
+                io::IoError::Os({epipe}) => {{}}, _ => abort(),
             }}
-            match (io::write_all(io::stdout(), "b")) {{
-                Result::Err(io::IoError::Os({epipe})) => {{}}, _ => abort(),
+            match (io::write_all(io::stdout(), "b").unwrap_err()) {{
+                io::IoError::Os({epipe}) => {{}}, _ => abort(),
             }}
         }}
         fn main() -> void {{
@@ -231,6 +277,7 @@ fn concurrent_io_preserves_descriptor_state_and_short_counts() {
 fn stdin_and_invalid_paths() {
     let source = r#"
         import /io as io;
+        import /unwrap;
         fn copy() -> Result<void, io::IoError> {
             let @buf: [u8; 3] = [0,0,0];
             while (true) {
@@ -238,20 +285,18 @@ fn stdin_and_invalid_paths() {
                 if (n == 0) { break; }
                 io::write_all(io::stdout(), &buf[..n])?;
             }
-            match (io::open_read("")) {
-                Result::Err(io::IoError::Os(n)) => { if (n <= 0) { abort(); } },
+            match (io::open_read("").unwrap_err()) {
+                io::IoError::Os(n) => { if (n <= 0) { abort(); } },
                 _ => abort(),
             }
             let bad: [u8; 3] = [97,0,98];
-            match (io::open_read(&bad[..])) {
-                Result::Err(io::IoError::Os(n)) => { if (n <= 0) { abort(); } },
+            match (io::open_read(&bad[..]).unwrap_err()) {
+                io::IoError::Os(n) => { if (n <= 0) { abort(); } },
                 _ => abort(),
             }
             Result::Ok(())
         }
-        fn main() -> void {
-            match (copy()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
-        }
+        fn main() -> void { copy().unwrap(); }
     "#;
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input");
@@ -271,13 +316,12 @@ fn stdin_and_invalid_paths() {
 fn a_parked_pipe_reader_releases_its_only_worker_to_the_writer() {
     let source = r#"
         import /io as io;
+        import /unwrap;
         fn main() -> void {
             let producer = spawn(|| io::write_all(io::stdout(), "ok"));
             let @data: [u8; 2] = [0, 0];
-            match (io::read_exact(io::stdin(), &mut data[..])) {
-                Result::Ok(()) => {}, _ => abort(),
-            }
-            match (join(move producer)) { Result::Ok(()) => {}, _ => abort(), }
+            io::read_exact(io::stdin(), &mut data[..]).unwrap();
+            join(move producer).unwrap();
             if (data[0] != 111 || data[1] != 107) { abort(); }
         }"#;
     native::for_each_command(source, &[false, true], |_, mut command| {
@@ -296,20 +340,21 @@ fn a_parked_pipe_reader_releases_its_only_worker_to_the_writer() {
 fn io_helpers_handle_short_buffers_empty_files_and_early_eof() {
     let source = r#"
         import /io as io;
+        import /unwrap;
         fn check_files() -> Result<void, io::IoError> {
             let @buf: [u8; 2] = [0, 0];
             io::write_file("source", "abcdef")?;
             let src = io::open_read("source")?;
             let dst = io::create("copy")?;
-            match (io::copy(io::descriptor(&src), io::descriptor(&dst), &mut buf[0..0])) {
-                Result::Err(io::IoError::EmptyBuffer) => {}, _ => abort(),
+            match (io::copy(io::descriptor(&src), io::descriptor(&dst), &mut buf[0..0]).unwrap_err()) {
+                io::IoError::EmptyBuffer => {}, _ => abort(),
             }
             let count = io::copy(io::descriptor(&src), io::descriptor(&dst), &mut buf[..])?;
             io::close(move dst)?;
             if (count != 6) { abort(); }
             io::read_exact(io::descriptor(&src), &mut buf[0..0])?;
-            match (io::read_exact(io::descriptor(&src), &mut buf[..])) {
-                Result::Err(io::IoError::UnexpectedEof) => {}, _ => abort(),
+            match (io::read_exact(io::descriptor(&src), &mut buf[..]).unwrap_err()) {
+                io::IoError::UnexpectedEof => {}, _ => abort(),
             }
             let data = io::read_file("copy", &mut buf[..])?;
             if (len(&data[..]) != 6 || data[5] != 102) { abort(); }
@@ -318,7 +363,7 @@ fn io_helpers_handle_short_buffers_empty_files_and_early_eof() {
             if (len(&empty[..]) != 0) { abort(); }
             io::close(move src)
         }
-        fn main() -> void { match (check_files()) { Result::Ok(()) => {}, _ => abort(), } }
+        fn main() -> void { check_files().unwrap(); }
     "#;
     native::for_each_command(source, &[false], |_, mut command| {
         let dir = tempfile::tempdir().unwrap();

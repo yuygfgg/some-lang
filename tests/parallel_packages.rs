@@ -42,17 +42,12 @@ fn output(text: &str) -> Vec<u8> {
 #[test]
 fn cas_observes_old_values_on_both_paths() {
     let source = r#"
+import /unwrap;
 fn main() -> void {
     let x: Atomic<i64> = atomic(2);
     print_i64(atomic_exchange(&x, 3));
-    match (atomic_compare_exchange(&x, 3, 8)) {
-        Result::Ok(old) => { print_i64(old); },
-        Result::Err(_) => { abort(); },
-    }
-    match (atomic_compare_exchange(&x, 3, 9)) {
-        Result::Ok(_) => { abort(); },
-        Result::Err(old) => { print_i64(old); },
-    }
+    print_i64(atomic_compare_exchange(&x, 3, 8).unwrap());
+    print_i64(atomic_compare_exchange(&x, 3, 9).unwrap_err());
     print_i64(atomic_fetch_sub(&x, 1));
     print_i64(atomic_load(&x));
     let flag = atomic(false);
@@ -65,7 +60,7 @@ fn main() -> void {
 #[test]
 fn fetch_arithmetic_aborts_on_signed_overflow_and_unsigned_underflow() {
     for (ty, initial, op) in [("i8", 127, "add"), ("u8", 0, "sub")] {
-        let source = format!("fn main() -> void {{ let n: Atomic<{ty}> = atomic({initial}); atomic_fetch_{op}(&n, 1); }}");
+        let source = format!("fn main() -> void {{ let n: Atomic<{ty}> = atomic({initial}); let _ = atomic_fetch_{op}(&n, 1); }}");
         assert!(matches!(run(&source), ExecutionOutcome::Aborted { .. }));
     }
 }
@@ -73,29 +68,22 @@ fn fetch_arithmetic_aborts_on_signed_overflow_and_unsigned_underflow() {
 #[test]
 fn publish_makes_the_updated_payload_available_to_another_handle() {
     let src = r#"
+import /unwrap;
 fn main() -> void {
     let first = shared(4);
     let other = first.clone();
-    match (try_claim(&first)) {
-        Option::Some(@c) => {
-            match (try_claim(&other)) {
-                Option::Some(bad) => { publish(move bad); abort(); },
-                Option::None => {},
-            }
-            { let p = claim_mut(&mut c); *p = 7; }
-            publish(move c);
-        },
-        Option::None => { abort(); },
-    }
-    release(move first);
+    let @writer = try_claim(&first).unwrap();
     match (try_claim(&other)) {
-        Option::Some(@c) => {
-            { let p = claim_mut(&mut c); print_i64(*p); }
-            release(move other);
-            publish(move c);
-        },
-        Option::None => { abort(); },
+        Option::Some(bad) => { publish(move bad); abort(); },
+        Option::None => {},
     }
+    { let p = claim_mut(&mut writer); *p = 7; }
+    publish(move writer);
+    release(move first);
+    let @reader = try_claim(&other).unwrap();
+    { let p = claim_mut(&mut reader); print_i64(*p); }
+    release(move other);
+    publish(move reader);
 }"#;
     assert_eq!(output(src), b"7");
 }
@@ -103,21 +91,17 @@ fn main() -> void {
 #[test]
 fn a_self_borrowing_frame_can_be_published_and_resumed_in_place() {
     let step = r#"
-    match (try_claim(&group)) {
-        Option::Some(@claim) => {
-            {
-                let frame = claim_mut(&mut claim);
-                match (next(&mut *frame)) {
-                    Option::Some(value) => { print_i64(value); },
-                    Option::None => { abort(); },
-                }
-            }
-            publish(move claim);
-        },
-        Option::None => { abort(); },
+    {
+        let @claim = try_claim(&group).unwrap();
+        {
+            let frame = claim_mut(&mut claim);
+            print_i64(next(&mut *frame).unwrap());
+        }
+        publish(move claim);
     }"#;
     let source = format!(
         r#"
+import /unwrap;
 gen counter() -> i64 {{
     let @cell: i64 = 8;
     let saved = &mut cell;
@@ -138,29 +122,27 @@ fn main() -> void {{
 #[test]
 fn a_live_yielded_loan_blocks_publication() {
     let src = r#"
+import /unwrap;
 gen scratch() -> &mut i64 {
     let @cell: i64 = 8;
     yield &mut cell;
 }
 fn main() -> void {
     let group = shared(scratch());
-    match (try_claim(&group)) {
-        Option::Some(@claim) => {
-            let item = {
-                let frame = claim_mut(&mut claim);
-                match (next(&mut *frame)) {
-                    Option::Some(r) => { move r },
-                    Option::None => { abort(); },
-                }
-            };
-            publish(move claim);
-            print_i64(*item);
-        },
-        Option::None => { abort(); },
-    }
+    let @claim = try_claim(&group).unwrap();
+    let item = {
+        let frame = claim_mut(&mut claim);
+        // Match here so the loan reaches publish directly, without a helper call.
+        match (next(&mut *frame)) {
+            Option::Some(r) => { move r },
+            Option::None => { abort(); },
+        }
+    };
+    publish(move claim);
+    print_i64(*item);
 }"#;
     let program = compile_source("yield.lang", src).unwrap();
-    let main = program.body_of[&program.definitions.value("main").unwrap().def_id];
+    let main = program.body_of[&program.entry_main().unwrap().def_id];
     let runtime = build_runtime_program(&program);
     let diagnostics = check_main(program, &AnalysisLimits::default()).unwrap_err();
     assert!(
@@ -221,7 +203,7 @@ fn update(g: &Shared<i64>) -> i64 {
     }
 }
 
-fn main() -> void { trial(); }
+fn main() -> void { let _ = trial(); }
 fn trial() -> i64 {
     let g = shared(0);
     let t = spawn(|| with (p = &g) update(p));
@@ -233,7 +215,7 @@ fn trial() -> i64 {
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let program = &checked.program;
     let runtime = build_runtime_program(program);
-    let main = program.body_of[&program.definitions.value("trial").unwrap().def_id];
+    let main = program.body_of[&program.entry_value("trial").unwrap().def_id];
     for (child_first, expected) in [(true, 10), (false, 1)] {
         let mut machine = Machine::new(&runtime, ExecutionLimits::default());
         let mut saw_claim = false;
@@ -275,7 +257,7 @@ fn exchange_values(x: &Atomic<i64>, y: &Atomic<i64>) -> i64 {
     atomic_store(x, 1);
     atomic_load(y)
 }
-fn main() -> void { trial(); }
+fn main() -> void { let _ = trial(); }
 fn trial() -> i64 {
     let x = atomic(0);
     let y = atomic(0);
@@ -288,7 +270,7 @@ fn trial() -> i64 {
         &AnalysisLimits::default(),
     )
     .unwrap();
-    let main = checked.program.body_of[&checked.program.definitions.value("trial").unwrap().def_id];
+    let main = checked.program.body_of[&checked.program.entry_value("trial").unwrap().def_id];
     let runtime = build_runtime_program(&checked.program);
     // Each number chooses the parent (0) or child (1) for the next memory operation.
     for order in [

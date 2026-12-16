@@ -1,4 +1,5 @@
 import /utf8 as utf8;
+import /unwrap;
 export import ./kinds;
 
 // An origin is a byte offset in this invocation's input or the reserved
@@ -34,15 +35,8 @@ fn copy_bytes(data: &[u8]) -> Array<u8> {
 export fn bytes(f: &Fragment) -> &[u8] { &(*f).data[..] }
 export fn into_bytes(f: Fragment) -> Array<u8> { move f.data }
 
-fn validate(data: &[u8]) -> void {
-    match (utf8::validate(data)) {
-        Result::Ok(()) => {},
-        Result::Err(_) => abort(),
-    }
-}
-
 export fn from_bytes(data: Array<u8>) -> Fragment {
-    validate(&data[..]);
+    utf8::validate(&data[..]).unwrap();
     Fragment { data: move data, origins: array::<Origin>() }
 }
 
@@ -74,7 +68,7 @@ export fn slice(f: &Fragment, start: usize, end: usize) -> Fragment {
 export interface<T> fn emit(out: &mut Fragment, part: T) -> void;
 
 impl emit(out: &mut Fragment, part: &[u8]) {
-    validate(part);
+    utf8::validate(part).unwrap();
     extend(&mut (*out).data, part);
 }
 
@@ -96,7 +90,7 @@ export fn concat(parts: Array<Fragment>) -> Fragment {
 
 // Quote data as one ordinary some-lang string, independent of raw delimiters.
 export fn emit_string(out: &mut Fragment, data: &[u8]) -> void {
-    validate(data);
+    utf8::validate(data).unwrap();
     push(&mut (*out).data, 34);
     for (i in 0..len(data)) {
         let b = data[i];

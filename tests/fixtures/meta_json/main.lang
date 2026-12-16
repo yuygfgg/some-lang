@@ -1,5 +1,6 @@
 import /json as json;
 import ./derive as derive;
+import /unwrap;
 
 @(json::derive)
 enum State { Ready, Failed(i64) }
@@ -16,10 +17,8 @@ fn check(text: &[u8], valid: bool) -> void {
     match (json::parse::<WireUser<i64>>(text)) {
         Result::Ok(user) => {
             if (!valid) { abort(); }
-            match (json::to_vec(&user)) {
-                Result::Ok(bytes) => print(&bytes[..]),
-                Result::Err(_) => abort(),
-            }
+            let bytes = json::to_vec(&user).unwrap();
+            print(&bytes[..]);
             print("\n");
         },
         Result::Err(_) => { if (valid) { abort(); } },

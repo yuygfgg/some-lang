@@ -129,12 +129,10 @@ fn dropping_one_frame_releases_only_its_own_lender() {
 #[test]
 fn named_frames_and_dynamic_receivers_share_next() {
     run(r#"
+        import /unwrap;
         gen once<T>(x: T) -> T { yield move x; }
         fn expect(item: Option<i64>, n: i64) -> void {
-            match (move item) {
-                Option::Some(x) => { if (x != n) { abort(); } },
-                Option::None => { if (n != 0) { abort(); } },
-            }
+            if (item.unwrap_or(0) != n) { abort(); }
         }
         fn erased(@it: &mut dyn Iterator<i64>) -> void {
             expect(it.next(), 5);

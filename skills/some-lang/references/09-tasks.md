@@ -49,7 +49,7 @@ fn main() -> void {
 
 The checker reports `C014`. This rule is related to borrow lifetimes. If a child task borrows a local array from the parent and the parent can return directly, the array could be released while the child is still writing to it.
 
-Therefore, a function that creates a task must complete `join` on every normal exit path. The same rule applies even when the child in this example borrows no data. If the result is not needed, add `join(move pending);` at the end of the function.
+Therefore, a function that creates a task must complete `join` on every normal exit path. The same rule applies even when the child in this example borrows no data. If the result is not needed, add `let _ = join(move pending);` at the end of the function.
 
 ### Suspending and Resuming Tasks
 
@@ -172,8 +172,8 @@ fn main() -> void {
     let done = w::event();
     let timer = w::after_ms(3);
     let s = w::selector();
-    w::add(&s, &done);
-    w::add(&s, &timer);
+    let _ = w::add(&s, &done);
+    let _ = w::add(&s, &timer);
     let child = spawn(|| with (e = w::retain_event(&done)) work(move e));
     match (w::select(&s)) {
         Option::Some(0) => {},
@@ -226,8 +226,8 @@ The final result is 2, and the parent's update is lost. Even if each individual 
 ```some-lang
 fn main() -> void {
     let count: Atomic<i64> = atomic(0);
-    let t = spawn(|| with (p = &count) { atomic_fetch_add(p, 2); });
-    atomic_fetch_add(&count, 3);
+    let t = spawn(|| with (p = &count) { let _ = atomic_fetch_add(p, 2); });
+    let _ = atomic_fetch_add(&count, 3);
     join(move t);
     print_i64(atomic_load(&count));
     print("\n");
@@ -249,6 +249,8 @@ The two fields of `Stats` must therefore be treated as a unit when reading and w
 In the following program, the child records 12 first and the parent records 7 afterward. Both updates use the same `add` function.
 
 ```some-lang
+import /unwrap;
+
 struct Stats { n: i64; total: i64; }
 
 fn add(g: &Shared<Stats>, x: i64) -> bool {
@@ -271,15 +273,11 @@ fn main() -> void {
     let t = spawn(|| with (g = retain(&group)) add(&g, 12));
     if (!join(move t)) { abort(); }
     if (!add(&group, 7)) { abort(); }
-    match (try_claim(&group)) {
-        Option::Some(@c) => {
-            let total = { let p = claim_mut(&mut c); (*p).total };
-            publish(move c);
-            print_i64(total);
-            print("\n");
-        },
-        Option::None => abort(),
-    }
+    let @c = try_claim(&group).unwrap();
+    let total = { let p = claim_mut(&mut c); (*p).total };
+    publish(move c);
+    print_i64(total);
+    print("\n");
     release(move group);
 }
 ```

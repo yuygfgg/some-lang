@@ -78,7 +78,7 @@ fn for_over_mutable_generator_sums_and_cleans_each_item() {
 #[test]
 fn early_break_ends_the_yielded_loan_without_completing() {
     let text = format!(
-        "{COUNTER}\
+        "import /unwrap;\n{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
              for (value in &mut g) {{\n\
@@ -86,7 +86,7 @@ fn early_break_ends_the_yielded_loan_without_completing() {
                  print_i64(value);\n\
              }}\n\
              let r = next(&mut g);\n\
-             match (move r) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             print_i64((move r).unwrap_or(-1));\n\
              drop g;\n\
          }}\n"
     );
@@ -112,12 +112,12 @@ fn continue_ends_each_yielded_loan_and_keeps_iterating() {
 #[test]
 fn second_loop_after_completion_resumes_to_none() {
     let text = format!(
-        "{COUNTER}\
+        "import /unwrap;\n{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(2);\n\
              for (value in &mut g) {{ print_i64(value); }}\n\
              let r = next(&mut g);\n\
-             match (move r) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             print_i64((move r).unwrap_or(-1));\n\
              for (value in &mut g) {{ print_i64(value + 10); }}\n\
              drop g;\n\
          }}\n"

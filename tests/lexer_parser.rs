@@ -737,8 +737,8 @@ fn one() -> (i64,) { (1,) }
 fn unit_type() -> () { () }
 
 fn callback(f: fn(i64, i64) -> i64, bytes: &[u8]) -> void {
-    f;
-    bytes;
+    let _ = f;
+    let _ = bytes;
 }
 
 fn target() -> never { abort(); }

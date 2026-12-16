@@ -288,14 +288,18 @@ fn record_initializers_and_inferred_bindings_select_the_declaring_module() {
 
 #[test]
 fn the_standard_library_exposes_public_signatures_while_typing() {
-    let snapshot = check("import /fmt as fmt; fn main() -> void { fmt::pri", &[]);
-    let result = snapshot.completions(after(&snapshot, "fmt::pri"));
-    let println = result.iter().find(|item| item.label == "println").unwrap();
-    assert!(println
-        .detail
-        .as_ref()
-        .unwrap()
-        .contains("args: &[&dyn Format]"));
+    let snapshot = check("import /fmt as fmt; fn main() -> void { @(fmt::", &[]);
+    let result = snapshot.completions(after(&snapshot, "fmt::"));
+    for name in [
+        "println",
+        "eprintln",
+        "try_println",
+        "try_eprintln",
+        "write_fmt",
+    ] {
+        let item = result.iter().find(|item| item.label == name).unwrap();
+        assert!(item.detail.as_ref().unwrap().contains("f: &m::Fragment"));
+    }
     assert!(result.iter().all(|item| item.label != "main"));
 }
 

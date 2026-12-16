@@ -46,15 +46,13 @@ fn main() -> void { let r = forward::<i64, E>(id, 1); drop r; }
     assert_eq!(
         accepts_and_runs(
             "audit2_last_generic_forward_result.lang",
-            r#"enum E { Bad }
+            r#"import /unwrap;
+enum E { Bad }
 fn apply<T, E>(@f: fn(T) -> Result<T, E>, x: T) -> Result<T, E> { f(move x) }
 fn forward<T, E>(@f: fn(T) -> Result<T, E>, x: T) -> Result<T, E> { apply::<T, E>(move f, move x) }
 fn id(x: i64) -> Result<i64, E> { Result::Ok(x) }
 fn main() -> void {
-    match (forward::<i64, E>(id, 1)) {
-        Result::Ok(v) => { print_i64(v); },
-        Result::Err(E::Bad) => { print_i64(-1); },
-    }
+    print_i64(forward::<i64, E>(id, 1).unwrap_or(-1));
 }
 "#,
         ),

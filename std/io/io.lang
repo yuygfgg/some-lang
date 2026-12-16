@@ -53,7 +53,7 @@ fn close_file(file: &mut File) -> i32 {
     unsafe { task::sl_std_fd_close(fd) }
 }
 
-drop(file: &mut File) { close_file(file); }
+drop(file: &mut File) { let _ = close_file(file); }
 
 export fn close(@file: File) -> Result<void, IoError> {
     let code = close_file(&mut file);

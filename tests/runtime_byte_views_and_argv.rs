@@ -40,7 +40,7 @@ fn run_checked(text: &str) -> Vec<u8> {
 }
 
 fn main_body(program: &CompiledProgram) -> BodyId {
-    let definition = program.definitions.value("main").expect("main").def_id;
+    let definition = program.entry_main().expect("main").def_id;
     *program.body_of.get(&definition).expect("main body")
 }
 
@@ -175,37 +175,31 @@ fn print_and_parse_accept_array_inline_and_subslice_byte_views() {
     );
     assert_eq!(
         run_checked(
-            "fn main() -> void {\n\
+            "import /unwrap;\n\
+             fn main() -> void {\n\
                  let a: Array<u8> = [52, 50];\n\
-                 match (parse_i64(&a[..])) {\n\
-                     Result::Ok(v) => { print_i64(v); },\n\
-                     Result::Err(e) => { drop e; print_i64(-1); },\n\
-                 }\n\
+                 print_i64(parse_i64(&a[..]).unwrap_or(-1));\n\
              }\n"
         ),
         b"42"
     );
     assert_eq!(
         run_checked(
-            "fn main() -> void {\n\
+            "import /unwrap;\n\
+             fn main() -> void {\n\
                  let a: [u8; 3] = [45, 52, 50];\n\
-                 match (parse_i64(&a[..])) {\n\
-                     Result::Ok(v) => { print_i64(v); },\n\
-                     Result::Err(e) => { drop e; print_i64(-1); },\n\
-                 }\n\
+                 print_i64(parse_i64(&a[..]).unwrap_or(-1));\n\
              }\n"
         ),
         b"-42"
     );
     assert_eq!(
         run_checked(
-            "fn main() -> void {\n\
+            "import /unwrap;\n\
+             fn main() -> void {\n\
                  let a: Array<u8> = [52, 50];\n\
                  let s = &a[..];\n\
-                 match (parse_i64(&s[..])) {\n\
-                     Result::Ok(v) => { print_i64(v); },\n\
-                     Result::Err(e) => { drop e; print_i64(-1); },\n\
-                 }\n\
+                 print_i64(parse_i64(&s[..]).unwrap_or(-1));\n\
              }\n"
         ),
         b"42"

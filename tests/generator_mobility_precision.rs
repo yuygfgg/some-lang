@@ -537,7 +537,7 @@ fn external_yield_allows_reentry_after_the_item_is_dropped() {
 
 #[test]
 fn early_return_before_a_later_yield_completes_once() {
-    let text = "gen early(stop: bool) -> i64 {\n\
+    let text = "import /unwrap;\ngen early(stop: bool) -> i64 {\n\
         if (stop) { return; }\n\
         yield 5;\n\
     }\n\
@@ -545,8 +545,8 @@ fn early_return_before_a_later_yield_completes_once() {
         let @g = early(true);\n\
         let a = next(&mut g);\n\
         let b = next(&mut g);\n\
-        match (move a) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
-        match (move b) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+        print_i64((move a).unwrap_or(-1));\n\
+        print_i64((move b).unwrap_or(-1));\n\
         let @h = move g;\n\
         drop h;\n\
     }\n";

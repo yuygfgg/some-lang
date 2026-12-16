@@ -297,12 +297,12 @@ fn dereferences_of_reference_rvalues_are_accepted() {
 fn unit_variants_work_inside_aggregates() {
     runs(
         "unit_variant_array.lang",
-        "fn main() -> void { let values: Array<Option<i64>> = [Option::None, Option::Some(1)]; match (values[1]) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(0); }, } }",
+        "import /unwrap; fn main() -> void { let values: Array<Option<i64>> = [Option::None, Option::Some(1)]; print_i64(values[1].unwrap_or(0)); }",
         b"1",
     );
     runs(
         "unit_variant_struct.lang",
-        "struct S { value: Option<i64>; } fn main() -> void { let s = S { value: Option::None }; match (s.value) { Option::Some(x) => { print_i64(x); }, Option::None => { print_i64(9); }, } }",
+        "import /unwrap; struct S { value: Option<i64>; } fn main() -> void { let s = S { value: Option::None }; print_i64(s.value.unwrap_or(9)); }",
         b"9",
     );
     runs(
@@ -377,7 +377,7 @@ fn callable_payload_expected_types_flow_into_closures() {
     );
     runs(
         "generic_result_closure.lang",
-        "enum E { Bad } fn take<T, E>(x: T, f: fn(T) -> Result<T, E>) -> Result<T, E> { f(move x) } fn main() -> void { match (take(1, |x: i64| Result::Err(E::Bad))) { Result::Ok(v) => { print_i64(v); }, Result::Err(e) => { drop e; print_i64(0); }, } }",
+        "import /unwrap; enum E { Bad } fn take<T, E>(x: T, f: fn(T) -> Result<T, E>) -> Result<T, E> { f(move x) } fn main() -> void { print_i64(take(1, |x: i64| Result::Err(E::Bad)).unwrap_or(0)); }",
         b"0",
     );
 }
@@ -429,7 +429,7 @@ fn closure_parameters_carry_vacancy_contracts() {
     );
     rejects(
         "closure_vacant_missing_marker.lang",
-        "enum E { Bad } fn main() -> void { let f: fn(vacant &mut i64) -> Result<void, E> = |vacant p: &mut i64| { *p += 1; Result::Ok(()) }; let @x: i64 = 1; f(&mut x); }",
+        "enum E { Bad } fn main() -> void { let f: fn(vacant &mut i64) -> Result<void, E> = |vacant p: &mut i64| { *p += 1; Result::Ok(()) }; let @x: i64 = 1; let _ = f(&mut x); }",
     );
     rejects(
         "closure_vacant_contract_mismatch.lang",

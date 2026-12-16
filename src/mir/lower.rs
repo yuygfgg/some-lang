@@ -8039,44 +8039,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             StmtKind::Return(expression) => self.lower_return(expression.as_ref(), statement.span),
             StmtKind::Break => self.lower_break(statement.span),
             StmtKind::Continue => self.lower_continue(statement.span),
-            StmtKind::Expr { expr, semicolon: _ } => {
-                // Control-flow expressions keep the historical void statement
-                // expectation; other value expressions may be discarded after
-                // evaluation, which also drops any owned temporary.
-                let control_flow = matches!(
-                    strip_parens(expr).kind,
-                    ast::ExprKind::Match(_)
-                        | ast::ExprKind::If(_)
-                        | ast::ExprKind::Block(_)
-                        | ast::ExprKind::UnsafeBlock(_)
-                        | ast::ExprKind::While(_)
-                        | ast::ExprKind::For(_)
-                );
-                if control_flow {
-                    let void_ty = TypeTerm::Resolved(self.types.void());
-                    let value = self.lower_expr(expr, void_ty.clone());
-                    if !self.is_never_term(&value.ty) {
-                        self.inference.equalize(
-                            value.ty,
-                            void_ty,
-                            statement.span,
-                            ExpectedSource::Contextual,
-                        );
-                    }
-                } else {
-                    let expectation = self.fresh_var(statement.span, "expression statement");
-                    let value = self.lower_expr(expr, expectation);
-                    if !self.is_never_term(&value.ty)
-                        && !self.is_unit_term(&value.ty)
-                        && !self.builder.terminated
-                    {
-                        self.discard_value(value, statement.span);
-                    }
-                }
+            StmtKind::Expr { expr, .. } => {
+                let expected = self.fresh_var(expr.span, "expression statement");
+                let value = self.lower_expr(expr, expected);
+                self.inference.statement_result(value.ty, expr.span);
             }
             StmtKind::Block(block) => {
-                let void_ty = TypeTerm::Resolved(self.types.void());
-                let _ = self.lower_block_value(block, void_ty);
+                let expected = self.fresh_var(block.span, "block statement");
+                let value = self.lower_block_value(block, expected);
+                self.inference.statement_result(value.ty, block.span);
             }
             StmtKind::Invalid => {}
         }

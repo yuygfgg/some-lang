@@ -55,8 +55,7 @@ pub fn returned(outcome: ExecutionOutcome) -> ObservedValue {
 
 pub fn body_id(program: &CompiledProgram, name: &str) -> BodyId {
     let value = program
-        .definitions
-        .value(name)
+        .entry_value(name)
         .unwrap_or_else(|| panic!("missing value {name}"));
     *program
         .body_of

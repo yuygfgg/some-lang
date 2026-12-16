@@ -1,4 +1,5 @@
 import /json as j;
+import /unwrap;
 
 struct Code { n: u16; }
 
@@ -17,18 +18,14 @@ fn test() -> Result<void, j::Error> {
     let r = j::parse::<Reply>(r#"{"a\"b\\c":65535}"#)?;
     let bytes = j::to_vec(&r)?;
     print(&bytes[..]);
-    match (j::parse::<Reply>(r#" { "other": null }"#)) {
-        Result::Ok(_) => abort(),
-        Result::Err(e) => {
-            if (e.offset != 3) { abort(); }
-            match (e.kind) { j::Kind::UnknownField => {}, _ => abort(), }
-        },
-    }
+    let err = j::parse::<Reply>(r#" { "other": null }"#).unwrap_err();
+    if (err.offset != 3) { abort(); }
+    match (err.kind) { j::Kind::UnknownField => {}, _ => abort(), }
     let e = j::parse::<Empty>(r#"{"extra":[false]}"#)?;
     let b = j::to_vec(&e)?;
     print(&b[..]);
     Result::Ok(())
 }
 fn main() -> void {
-    match (test()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+    test().unwrap();
 }

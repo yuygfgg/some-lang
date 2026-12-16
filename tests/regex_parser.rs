@@ -12,6 +12,7 @@ fn relative_jumps_widths_and_pattern_diagnostics() {
         r##"
         import /regex/parse as parser;
         import /regex/code;
+        import /unwrap;
 
         // Wrapping an already emitted group in a repeat or an alternative
         // must preserve every inner jump, including empty branches.
@@ -47,10 +48,9 @@ fn relative_jumps_widths_and_pattern_diagnostics() {
         }
 
         fn parsed(pattern: &[u8]) -> Program {
-            match (parser::compile(pattern, 0, false)) {
-                Result::Ok(p) => { validate(&p); move p },
-                Result::Err(_) => abort(),
-            }
+            let p = parser::compile(pattern, 0, false).unwrap();
+            validate(&p);
+            move p
         }
 
         // Each alternative starts with "aba". The remainder is a single

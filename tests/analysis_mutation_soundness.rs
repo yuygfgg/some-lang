@@ -83,7 +83,7 @@ fn replacing_an_enum_through_an_alias_discards_the_old_payload_evidence() {
         "change(&mut e);",
         "let @f = || with (p = &mut e) { *p = E::Empty; }; f(); drop f;",
         "let hook = Reset { p: &mut e }; drop hook;",
-        "let @g = reset(&mut e); next(&mut g); drop g;",
+        "let @g = reset(&mut e); let _ = next(&mut g); drop g;",
     ] {
         let source = format!(
             r#"
@@ -127,7 +127,7 @@ fn resume_updates_external_conditions_and_preserves_possible_reference_holders()
             let @slot = Value::Empty;
             let @changed = false;
             let @g = set(&mut slot, &mut changed, &x);
-            next(&mut g);
+            let _ = next(&mut g);
             drop g;
             if (changed) { print("Y"); }
         }

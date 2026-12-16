@@ -12,7 +12,7 @@ fn scheduled(
 ) -> ExecutionOutcome {
     let compiled = compile_source("task_execution.lang", source)
         .unwrap_or_else(|errors| panic!("failed to compile fixture: {errors:#?}"));
-    let main = compiled.body_of[&compiled.definitions.value("main").unwrap().def_id];
+    let main = compiled.body_of[&compiled.entry_main().unwrap().def_id];
     let runtime = build_runtime_program(&compiled);
     Machine::new(&runtime, ExecutionLimits::default()).execute_with_scheduler(main, select)
 }
@@ -118,7 +118,7 @@ fn child_abort_is_process_wide() {
         fn worker() -> i64 { abort(); }
         fn main() -> void {
             let t = spawn(|| worker());
-            join(move t);
+            let _ = join(move t);
         }
     "#;
     for newest_first in [false, true] {
@@ -243,13 +243,11 @@ fn returning_a_reference_to_worker_storage_fails_at_completion() {
 fn join_preserves_an_error_result_and_its_payload() {
     assert_checked_schedules(
         r#"
+        import /unwrap;
         fn worker() -> Result<i64, i64> { Result::Err(13) }
         fn main() -> void {
             let t = spawn(|| worker());
-            match (join(move t)) {
-                Result::Ok(n) => { abort(); },
-                Result::Err(e) => { if (e != 13) { abort(); } },
-            }
+            if (join(move t).unwrap_err() != 13) { abort(); }
         }
     "#,
     );

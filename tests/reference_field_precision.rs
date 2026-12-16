@@ -16,6 +16,7 @@ const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 #[test]
 fn subslices_of_stored_references_borrow_the_underlying_data() {
     let source = r#"
+        import /unwrap;
         struct Cursor { data: &[u8]; pos: usize; }
         fn suffix(c: &mut Cursor) -> &[u8] { &(*c).data[(*c).pos..] }
         fn first(c: &Cursor) -> Option<&[u8]> { Option::Some(&(*c).data[..1]) }
@@ -31,7 +32,7 @@ fn subslices_of_stored_references_borrow_the_underlying_data() {
         fn main() -> void {
             let bytes: Array<u8> = [97, 98, 99];
             for (item in collect(&bytes[..])) {
-                match (item) { Option::Some(s) => print(s), Option::None => abort(), }
+                print(item.unwrap());
             }
         }
     "#;

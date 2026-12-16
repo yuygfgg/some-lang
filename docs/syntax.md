@@ -355,14 +355,20 @@ fn magnitude(x: i64) -> i64 {
 let size = if (compact) { 16 } else { 64 };
 ```
 
-Assignment, binding, drop, yield, and explicit exits are statements. Blocks and
-control-flow constructs can stand as statements without a trailing semicolon
-when they produce `void` or do not continue; a block or control-flow statement
-may also carry a trailing semicolon, which does not change its value. Control-flow
-expression statements retain the `void` expectation. Other expression statements
-use `;` and may evaluate and discard any value. A discarded non-`void` value
-receives its normal cleanup at the end of the statement. `let _ = expression;`
-remains an explicit way to discard a value, including a `Result`.
+An expression statement must produce `void` or diverge (`never`). A
+semicolon ends a statement. It does not discard a value. Blocks and
+control-flow statements can omit the semicolon. A final expression without
+a semicolon supplies the value of the enclosing block.
+
+Use `let _ = expression;` to discard a value explicitly. The program
+evaluates the expression once and cleans up its result at the end of the
+statement. Ownership rules still apply. For example, a `Task` requires
+`join` before destruction.
+
+```text
+let _ = parse_i64(text);   // Ignore the entire Result.
+let _ = parse_i64(text)?;  // Propagate an error and discard the integer.
+```
 
 Standalone `{ ... }` blocks create nested scopes. A block used as an initializer,
 argument, or result follows the ordinary expression rules. No block placement

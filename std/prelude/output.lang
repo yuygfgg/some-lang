@@ -1,12 +1,10 @@
 // Implicit prelude functions for programs that use bare print or print_i64.
 import ../io/bytes as bytes;
 import ../fmt/digits as digits;
+import ../unwrap/unwrap;
 
 export fn print(text: &[u8]) -> void {
-    match (bytes::stdout_write_all(text)) {
-        Result::Ok(()) => {},
-        Result::Err(_) => abort(),
-    }
+    bytes::stdout_write_all(text).unwrap();
 }
 
 export fn print_i64(value: i64) -> void {

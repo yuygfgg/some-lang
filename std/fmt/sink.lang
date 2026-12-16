@@ -1,4 +1,5 @@
 import /io as io;
+import /unwrap;
 
 // Keep the first write error across nested format implementations.
 export struct Formatter { private fd: io::Fd; private error: Option<io::IoError>; }
@@ -12,6 +13,15 @@ export fn status(out: &Formatter) -> Result<void, io::IoError> {
         Option::Some(err) => Result::Err(err),
         Option::None => Result::Ok(()),
     }
+}
+
+export fn try_finish_line(@out: Formatter) -> Result<void, io::IoError> {
+    write_bytes(&mut out, "\n");
+    status(&out)
+}
+
+export fn finish_line(out: Formatter) -> void {
+    try_finish_line(move out).unwrap();
 }
 
 export fn write_bytes(out: &mut Formatter, text: &[u8]) -> void {

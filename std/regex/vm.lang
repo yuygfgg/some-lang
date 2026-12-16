@@ -113,7 +113,7 @@ fn restore(v: &mut Machine, c: Choice) -> void {
 }
 
 fn discard(v: &mut Machine, depth: usize) -> void {
-    while (len(&(*v).stack[..]) > depth) { pop(v); }
+    while (len(&(*v).stack[..]) > depth) { let _ = pop(v); }
     release_log(v);
 }
 

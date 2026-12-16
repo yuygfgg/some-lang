@@ -148,17 +148,13 @@ can consume the matches directly. Here `take(2)` stops before the tax amount.
 ```some-lang
 import /regex as re;
 import /iter;
+import /unwrap;
 
 fn subtotal(text: &[u8]) -> Result<i64, re::Error> {
     let p = @(re::literal) r#"[0-9]+"#;
     let total = p.re::finditer(text)?
         .take(2)
-        .map(|m| {
-            match (parse_i64(m.re::whole())) {
-                Result::Ok(n) => n,
-                Result::Err(_) => abort(),
-            }
-        })
+        .map(|m| parse_i64(m.re::whole()).unwrap())
         .fold(0, |sum, n| sum + n);
     Result::Ok(total)
 }

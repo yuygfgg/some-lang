@@ -10,27 +10,24 @@ fn strings_own_valid_utf8_and_append_atomically() {
         r#"
         import /string;
         import /fmt as fmt;
+        import /unwrap;
 
         fn bad(data: &[u8], offset: usize) -> void {
-            match (from(data)) {
-                Result::Err(e) => { if (e.offset != offset) { abort(); } },
-                Result::Ok(_) => abort(),
-            }
+            let error = from(data).unwrap_err();
+            if (error.offset != offset) { abort(); }
         }
 
         fn test() -> Result<void, Utf8Error> {
             let @s = "café".to_string()?;
             let old = clone(&s);
             s.push_str("☀")?;
-            match (s.push_str(&[97, 255])) {
-                Result::Ok(()) => abort(),
-                Result::Err(e) => { if (e.offset != 1) { abort(); } },
-            }
+            let error = s.push_str(&[97, 255]).unwrap_err();
+            if (error.offset != 1) { abort(); }
             if (!equal(old.as_bytes(), "café") || !equal(s.as_bytes(), "café☀")) { abort(); }
             if (!starts_with(s.as_bytes(), "") || !ends_with(s.as_bytes(), "☀")) { abort(); }
             if (starts_with("a", "ab") || ends_with("", "a")) { abort(); }
             let size = s.byte_len();
-            fmt::println("{} {} {}", &[&s, &size, &old]);
+            @(fmt::println) { "{} {} {}", s, size, old };
             let @buf = into_bytes(move s);
             if (append_scalar(&mut buf, 0xd800) || append_scalar(&mut buf, 0x110000)) { abort(); }
             if (!append_scalar(&mut buf, 0x1f600)) { abort(); }
@@ -44,9 +41,7 @@ fn strings_own_valid_utf8_and_append_atomically() {
             bad(&[0xc2, 97], 0);
             Result::Ok(())
         }
-        fn main() -> void {
-            match (test()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
-        }
+        fn main() -> void { test().unwrap(); }
     "#,
     );
     native::expect(

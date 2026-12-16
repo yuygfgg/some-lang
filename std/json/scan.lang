@@ -192,7 +192,7 @@ fn scan_string(start: Cursor, keep: bool) -> Result<(Array<u8>, usize), Error> {
             if (escape == 117) {
                 c.pos += 1;
                 let x = scalar(&mut c)?;
-                if (keep) { str::append_scalar(&mut out, x); }
+                if (keep) { let _ = str::append_scalar(&mut out, x); }
                 continue;
             }
             let byte: u8 = match (escape) {
@@ -251,16 +251,16 @@ fn skip_at(start: Cursor) -> Result<usize, Error> {
         while (more(&mut c, if (object) { "}" } else { "]" }, first)?) {
             first = false;
             if (object) {
-                string_bytes(&mut c, false)?;
+                let _ = string_bytes(&mut c, false)?;
                 expect(&mut c, ":")?;
             }
             skip(&mut c)?;
         }
-    } else if (b == 34) { string_bytes(&mut c, false)?; }
+    } else if (b == 34) { let _ = string_bytes(&mut c, false)?; }
     else if (b == 110) { expect(&mut c, "null")?; }
     else if (b == 116) { expect(&mut c, "true")?; }
     else if (b == 102) { expect(&mut c, "false")?; }
-    else { number(&mut c, false)?; }
+    else { let _ = number(&mut c, false)?; }
     Result::Ok(c.pos)
 }
 
@@ -275,7 +275,7 @@ export fn empty(c: &mut Cursor, strict: bool) -> Result<void, Error> {
     while (more(c, "}", first)?) {
         first = false;
         let at = position(&*c);
-        key(c)?;
+        let _ = key(c)?;
         if (strict) { return Result::Err(Error { kind: Kind::UnknownField, offset: at }); }
         skip(c)?;
     }

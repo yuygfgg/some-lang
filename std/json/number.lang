@@ -61,7 +61,7 @@ fn subtract(a: &mut Array<u32>, b: &[u32]) -> void {
         carry = x >> 32;
     }
     let @n = len(&a[..]);
-    while (n > 1 && a[n-1] == 0) { remove(a, n-1); n -= 1; }
+    while (n > 1 && a[n-1] == 0) { let _ = remove(a, n-1); n -= 1; }
 }
 
 // A decimal midpoint between adjacent binary64 values has fewer than

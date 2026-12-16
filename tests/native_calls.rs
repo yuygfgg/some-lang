@@ -37,6 +37,7 @@ fn nested_worker_returns_a_parent_borrow_and_cancellation_is_task_local() {
 fn dropping_a_suspended_frame_runs_user_cleanup_at_its_active_state() {
     expect_output(
         r#"
+        import /unwrap;
         struct Token { n: i64; }
         drop(t: &mut Token) { print_i64((*t).n); }
         gen ticks() -> i64 {
@@ -46,10 +47,7 @@ fn dropping_a_suspended_frame_runs_user_cleanup_at_its_active_state() {
         }
         fn main() -> void {
             let @g = ticks();
-            match (next(&mut g)) {
-                Option::Some(n) => { print_i64(n); },
-                Option::None => { abort(); },
-            }
+            print_i64(next(&mut g).unwrap());
             drop g;
         }
     "#,
@@ -78,6 +76,7 @@ fn closure_drops_independent_captures_in_field_order() {
 fn retained_handles_publish_updates_between_workers() {
     expect_output(
         r#"
+        import /unwrap;
         fn increment(g: Shared<i64>) -> void {
             let @done = false;
             while (!done) {
@@ -100,13 +99,9 @@ fn retained_handles_publish_updates_between_workers() {
             let b = spawn(|| with (g = move right) increment(move g));
             join(move a);
             join(move b);
-            match (try_claim(&group)) {
-                Option::Some(@c) => {
-                    { let p = claim_mut(&mut c); print_i64(*p); }
-                    publish(move c);
-                },
-                Option::None => { abort(); },
-            }
+            let @c = try_claim(&group).unwrap();
+            { let p = claim_mut(&mut c); print_i64(*p); }
+            publish(move c);
             release(move group);
         }
         "#,

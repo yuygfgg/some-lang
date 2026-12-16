@@ -1,3 +1,5 @@
+import /unwrap;
+
 enum MyError {
     Bad,
 }
@@ -12,12 +14,9 @@ fn use_it() -> Result<i64, MyError> {
 }
 
 fn main() -> void {
-    let r = use_it();
+    let _ = use_it();
 }
 
 fn compute() -> i64 {
-    match (use_it()) {
-        Result::Ok(n) => n,
-        Result::Err(MyError::Bad) => 0,
-    }
+    use_it().unwrap_or(0)
 }

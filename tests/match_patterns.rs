@@ -448,7 +448,7 @@ fn copied_enum_payloads_in_a_tuple_are_fresh_on_each_iteration() {
             print_i64(len(&items[..]) as i64);
             Result::Ok(())
         }
-        fn main() -> void { pairs(); }
+        fn main() -> void { let _ = pairs(); }
     "#;
     let program = compile_source("tuple_loop.lang", source).expect("compile");
     let checked = check_main(program, &AnalysisLimits::default()).expect("check");

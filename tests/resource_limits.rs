@@ -214,7 +214,7 @@ fn propagated_results_release_consumed_tags_before_the_loop_backedge() {
             }
             Result::Ok(s)
         }
-        fn main() -> void { total(); }
+        fn main() -> void { let _ = total(); }
     "#;
     let limits = AnalysisLimits {
         max_partition_entries: 2,

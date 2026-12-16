@@ -7,15 +7,12 @@ and follow the text conventions of CPython 3.14.
 ```some-lang
 import /unicode as u;
 import /utf8 as utf8;
+import /unwrap;
 
 fn main() -> void {
     let @text = array::<u8>();
-    match (u::lookup("Greek small letter pi")) {
-        Option::Some(cp) => {
-            if (!utf8::append_scalar(&mut text, cp)) { abort(); }
-        },
-        Option::None => abort(),
-    }
+    let cp = u::lookup("Greek small letter pi").unwrap();
+    if (!utf8::append_scalar(&mut text, cp)) { abort(); }
     if (u::is_identifier(&text[..])) { print(&text[..]); print("\n"); }
     if (u::case_in_range(0x212a, 65, 90)) { print("Kelvin sign matches A-Z\n"); }
 }

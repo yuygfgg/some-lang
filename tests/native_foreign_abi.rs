@@ -23,7 +23,7 @@ fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_le
     expect_binding(
         r#"
         extern "C" fn sample(@visit: fn(i8, f64) -> f32) -> f32 model {
-            visit(-4, 3.5);
+            let _ = visit(-4, 3.5);
             visit(-4, 3.5)
         }
         extern "C" fn marker() -> i8 model { model_unknown::<i8>() }
@@ -102,8 +102,8 @@ fn callbacks_round_trip_opaque_handles_and_null() {
         r#"
         extern "C" type Token;
         extern "C" fn visit_handles(@visit: fn(Token) -> Token) -> bool model {
-            visit(model_unknown::<Token>());
-            visit(model_unknown::<Token>());
+            let _ = visit(model_unknown::<Token>());
+            let _ = visit(model_unknown::<Token>());
             model_unknown::<bool>()
         }
         fn main() -> void {

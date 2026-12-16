@@ -56,7 +56,7 @@ fn show(data: &[u8]) -> Result<void, Utf8Error> {
     let @label = clone(&name);
     label.push_str(" °C")?;
     let size = label.byte_len();
-    fmt::println("{} → {} ({} bytes)", &[&name, &label, &size]);
+    @(fmt::println) { "{} → {} ({} bytes)", name, label, size };
     Result::Ok(())
 }
 

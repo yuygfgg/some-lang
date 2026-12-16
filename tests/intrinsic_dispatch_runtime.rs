@@ -281,32 +281,19 @@ fn array_intrinsic_is_supported_by_registry_id() {
 
 #[test]
 fn source_level_parse_i64_runs_through_the_driver() {
-    let source = "fn main() -> void {\n\
-                      let parsed = parse_i64(\"12\");\n\
-                      match (parsed) {\n\
-                          Result::Ok(value) => { print_i64(value); },\n\
-                          Result::Err(error) => { drop error; abort(); },\n\
-                      }\n\
-                  }\n";
+    let source = r#"import /unwrap;
+                      fn main() -> void { print_i64(parse_i64("12").unwrap()); }"#;
     let checked = checked(source);
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
     assert_eq!(output_of(outcome), b"12");
 }
 
-fn parse_i64_match_source(literal: &str) -> String {
-    format!(
-        "fn main() -> void {{\n\
-             let parsed = parse_i64(\"{literal}\");\n\
-             match (parsed) {{\n\
-                 Result::Ok(value) => {{ print_i64(value); }},\n\
-                 Result::Err(error) => {{ drop error; print_i64(-1); }},\n\
-             }}\n\
-         }}\n"
-    )
-}
-
 fn assert_cli_run(literal: &str, expected_stdout: &[u8]) {
-    let output = run_cli_source(&parse_i64_match_source(literal));
+    let source = format!(
+        r#"import /unwrap;
+           fn main() -> void {{ print_i64(parse_i64("{literal}").unwrap_or(-1)); }}"#
+    );
+    let output = run_cli_source(&source);
     assert_eq!(
         output.status.code(),
         Some(EXIT_SUCCESS),

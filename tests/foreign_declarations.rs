@@ -89,7 +89,7 @@ fn model_unknown_uses_the_lexical_model_scope() {
             let sample = || model_unknown::<bool>();
             sample()
         }
-        fn main() -> void { unsafe { coin(); } }
+        fn main() -> void { unsafe { let _ = coin(); } }
     "#;
     let program = compile_source("model_closure.lang", model).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
@@ -226,7 +226,7 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
     std::fs::write(sdk.join("runtime/task_abi.lang"), custom).unwrap();
     std::fs::write(
         &entry,
-        "import /runtime/task_abi as abi; fn main() -> void { unsafe { abi::fd_close(-1); } }",
+        "import /runtime/task_abi as abi; fn main() -> void { unsafe { let _ = abi::fd_close(-1); } }",
     )
     .unwrap();
     let program = compile().unwrap();

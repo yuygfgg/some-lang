@@ -1,5 +1,6 @@
 import /string;
 import /json as j;
+import /unwrap;
 
 @(|f| j::derive_with(f, &[j::Rule::Rename("Point", "xy")]))
 enum Event<T> { Idle, Point(T, String) }
@@ -16,10 +17,9 @@ fn check(data: &[u8], expected: i64) -> void {
     match (j::parse::<Record>(data)) {
         Result::Ok(item) => {
             if (expected != 0) { abort(); }
-            match (item.j::to_json()) {
-                Result::Ok(out) => { print(out.as_bytes()); print("\n"); },
-                Result::Err(_) => abort(),
-            }
+            let out = item.j::to_json().unwrap();
+            print(out.as_bytes());
+            print("\n");
         },
         Result::Err(e) => {
             let code = match (e.kind) {

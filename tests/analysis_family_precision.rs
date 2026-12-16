@@ -234,7 +234,7 @@ fn a_write_after_remove_keeps_the_surviving_array_iterable() {
         r#"
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
-    remove(&mut a, 1);
+    let _ = remove(&mut a, 1);
     a[0] = a[0];
     for (v in &a[..]) { print_i64(*v); }
 }
@@ -248,13 +248,16 @@ fn remove_shifts_an_appended_value_or_hole_into_a_prepared_element() {
 fn main() -> void {
     let @a: Array<i64> = [10, 20];
     push(&mut a, 30);
-    remove(&mut a, 0);
+    let _ = remove(&mut a, 0);
     a[0] = a[0];
     print_i64(a[1]);
 }
 "#;
     accepts_and_runs("remove_shifts_appended_value.lang", source);
-    let with_hole = source.replace("remove(&mut a, 0);", "drop a[2]; remove(&mut a, 0);");
+    let with_hole = source.replace(
+        "let _ = remove(&mut a, 0);",
+        "drop a[2]; let _ = remove(&mut a, 0);",
+    );
     rejects("remove_shifts_appended_hole.lang", &with_hole);
 }
 

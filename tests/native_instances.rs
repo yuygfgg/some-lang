@@ -75,6 +75,7 @@ fn negative_narrow_indices_and_slice_bounds_abort() {
 #[test]
 fn closures_and_generator_frames_keep_the_construction_type_arguments() {
     let source = r#"
+        import /unwrap;
         struct Token { n: i64; }
         drop(t: &mut Token) { print_i64((*t).n); }
         struct Packet<T> { value: T; }
@@ -84,10 +85,7 @@ fn closures_and_generator_frames_keep_the_construction_type_arguments() {
         fn relay<T>(x: T) -> T {
             let pass = |v: T| move v;
             let @g = once(pass(move x));
-            match (next(&mut g)) {
-                Option::Some(item) => move item,
-                Option::None => abort(),
-            }
+            next(&mut g).unwrap()
         }
         fn main() -> void {
             let n: i64 = relay(7);

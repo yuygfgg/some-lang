@@ -10,6 +10,7 @@ It runs without opening a connection.
 ```some-lang
 import /net as net;
 import /io as io;
+import /unwrap;
 
 fn show() -> Result<void, io::IoError> {
     let addr = net::address("127.0.0.1", 8080)?;
@@ -23,10 +24,7 @@ fn show() -> Result<void, io::IoError> {
 }
 
 fn main() -> void {
-    match (show()) {
-        Result::Ok(()) => {},
-        Result::Err(_) => abort(),
-    }
+    show().unwrap();
 }
 ```
 

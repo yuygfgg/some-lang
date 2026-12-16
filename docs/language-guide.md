@@ -618,7 +618,8 @@ Conditions in `if`, `while`, and `for` are parenthesized: `if (cond)`, `while (c
 - `if`/`else` and `{ ... }` blocks are expressions; all continuing branches of an `if` must share a type.
 - `&&` and `||` short-circuit.
 - `break` and `continue` target the nearest enclosing loop.
-- Non-`void` expression statements discard their value and run its cleanup automatically.
+- An expression statement must produce `void` or diverge. Write `let _ = expression;` to discard a value and run its cleanup at the end of the statement.
+- A final expression without a semicolon supplies the block's value.
 
 ### `Option`, `Result`, and `?`
 
@@ -626,7 +627,11 @@ Conditions in `if`, `while`, and `for` are parenthesized: `if (cond)`, `while (c
 
 Inside a function returning `Result<_, E>`, the postfix `?` operator unwraps `Result::Ok(v)` or returns `Result::Err(e)` early after running normal local cleanup. Error types must match exactly (no implicit conversion), `?` does not apply to `Option`, and generator bodies cannot use `?`.
 
+Import [`/unwrap`](../std/unwrap/README.md) to extract a value from an `Option` or a `Result`. The method `unwrap()` aborts on `None` or `Err`. The method `unwrap_or(default)` always evaluates the default. Use `unwrap_or_else(callback)` to compute it only on failure. For a `Result`, the callback receives the error. For an `Option`, it takes no arguments. Use `unwrap_err()` to extract an error and abort on `Ok`.
+
 ```text
+import /unwrap;
+
 enum MyError {
     Bad,
 }
@@ -641,15 +646,9 @@ fn add_one(ok: bool) -> Result<i64, MyError> {
 }
 
 fn main() -> void {
-    match (add_one(true)) {
-        Result::Ok(v) => { print_i64(v); },
-        Result::Err(e) => { drop e; print_i64(-1); },
-    }
+    print_i64(add_one(true).unwrap_or(-1));
     print(" ");
-    match (add_one(false)) {
-        Result::Ok(v) => { print_i64(v); },
-        Result::Err(e) => { drop e; print_i64(-1); },
-    }
+    print_i64(add_one(false).unwrap_or(-1));
     print("\n");
 }
 ```
@@ -753,6 +752,8 @@ Here `apply` returns `12`, and the two calls to `next()` print `1` and `2` adjac
 Declare a generator with `gen` instead of `fn`. Calling a generator does not run its body; it constructs an independent generator frame (`Frame<G>`). Resuming the frame with `next(&mut frame)` or `frame.next()` runs until the next `yield` (returning `Option::Some(value)`) or completion (returning `Option::None`). Resuming an already-completed frame returns `Option::None` again without repeating cleanup or creating new borrows.
 
 ```text
+import /unwrap;
+
 gen counter(n: i64) -> i64 {
     let @i: i64 = 0;
     while (i < n) {
@@ -767,15 +768,9 @@ fn main() -> void {
         print_i64(value);
         print(" ");
     }
-    match (g.next()) {
-        Option::Some(v) => { print_i64(v); },
-        Option::None => { print_i64(-1); },
-    }
+    print_i64(g.next().unwrap_or(-1));
     print(" ");
-    match (next(&mut g)) {
-        Option::Some(v) => { print_i64(v); },
-        Option::None => { print_i64(-1); },
-    }
+    print_i64(next(&mut g).unwrap_or(-1));
     print("\n");
 }
 ```
@@ -956,6 +951,8 @@ Output:
 **Splitting and recombining slices:**
 
 ```text
+import /unwrap;
+
 fn main() -> void {
     let @values: [i64; 4] = [1, 2, 3, 4];
     let whole = &mut values[..];
@@ -963,18 +960,9 @@ fn main() -> void {
     print_i64(left[0]);
     print(" ");
     print_i64(right[0]);
-    match (recombine_slices(move left, move right)) {
-        Result::Ok(@joined) => {
-            print(" ");
-            print_i64(joined[3]);
-            drop joined;
-        },
-        Result::Err((a, b)) => {
-            drop a;
-            drop b;
-            abort();
-        },
-    }
+    let joined = recombine_slices(move left, move right).unwrap();
+    print(" ");
+    print_i64(joined[3]);
     print("\n");
 }
 ```
@@ -988,16 +976,12 @@ Output:
 **Parsing text and boxing values:**
 
 ```text
+import /unwrap;
+
 fn main() -> void {
-    match (parse_i64("42")) {
-        Result::Ok(v) => { print_i64(v); },
-        Result::Err(e) => { drop e; print_i64(-1); },
-    }
+    print_i64(parse_i64("42").unwrap_or(-1));
     print(" ");
-    match (parse_i64("not a number")) {
-        Result::Ok(v) => { print_i64(v); },
-        Result::Err(e) => { drop e; print_i64(-1); },
-    }
+    print_i64(parse_i64("not a number").unwrap_or(-1));
     print(" ");
 
     let boxed_value = boxed(41);
@@ -1110,15 +1094,11 @@ impl fmt::format(distance: &Distance, out: &mut fmt::Formatter) -> void {
     fmt::write_bytes(out, " m");
 }
 
-fn print_one<T: fmt::Format>(value: &T) -> void {
-    fmt::println("{}", &[value]);
-}
-
 fn main() -> void {
     let walk = Distance { metres: 12 };
     let ready = true;
-    print_one(&walk);
-    fmt::println("walk={} ready={}", &[&walk, &ready]);
+    @(fmt::println) { walk };
+    @(fmt::println) { "walk={} ready={}", walk, ready };
 }
 ```
 
@@ -1129,17 +1109,15 @@ Output:
 walk=12 m ready=true
 ```
 
-In `print_one(&walk)`, `T = Distance` is inferred and its `impl fmt::format` is selected statically. Only an `impl` satisfies an interface bound — an ordinary function with the same name does not.
+The first expression borrows `walk` and calls the `fmt::format` implementation for `Distance`. The second expression can use `walk` again. Only an `impl` satisfies an interface bound.
 
 ### Dynamic Dispatch with `&dyn`
 
-`fmt::println` takes `args: &[&dyn fmt::Format]`. Each `&dyn fmt::Format` borrows one value of an erased concrete type alongside its dispatch information, letting a single slice or branch mix heterogeneous types (`&walk` and `&ready`).
-
-The same call written out explicitly:
+The previous example passes each value directly. To store values of different types in the same array, use `&dyn fmt::Format`. Each reference carries the dispatch information for its value. The compiler still checks the number of arguments at expansion time.
 
 ```text
 let args: [&dyn fmt::Format; 2] = [&walk, &ready];
-fmt::println("walk={} ready={}", &args[..]);
+@(fmt::println) { "walk={} ready={}", args[0], args[1] };
 ```
 
 Dynamic views retain the borrow of the underlying value:
@@ -1297,23 +1275,16 @@ Row groups cannot be mixed across distinct `Matrix<T>` instances. Preserve the `
 **Checked row layout:**
 
 ```text
+import /unwrap;
+
 fn main() -> void {
     let @matrix = matrix_from_values(2, 2, [1, 2, 3, 4]);
-    let @view = matrix_rows(&mut matrix);
-    let @rows = row_count(&view);
-    match (try_row_layout(move view, RowLayout { first: 0, count: rows, step: 1 })) {
-        Result::Ok(@compact) => {
-            let cell = element_mut(&mut compact, 1, 0);
-            print_i64(*cell);
-            drop cell;
-            drop compact;
-        },
-        Result::Err((original, error)) => {
-            drop error;
-            drop original;
-            abort();
-        },
-    }
+    let view = matrix_rows(&mut matrix);
+    let rows = row_count(&view);
+    let layout = RowLayout { first: 0, count: rows, step: 1 };
+    let @compact = try_row_layout(move view, layout).unwrap();
+    let cell = element_mut(&mut compact, 1, 0);
+    print_i64(*cell);
     print("\n");
 }
 ```
@@ -1327,15 +1298,14 @@ Output:
 **Routing and recombining rows:**
 
 ```text
+import /unwrap;
+
 fn main() -> void {
     let @matrix = matrix_from_values(3, 2, [1, 2, 3, 4, 5, 6]);
     let @view = matrix_rows(&mut matrix);
     let (@empty, @tail) = split_rows(move view, 0);
 
-    match (take_row(&mut tail)) {
-        Option::Some(row) => { append_rows(&mut empty, move row); },
-        Option::None => { abort(); },
-    }
+    append_rows(&mut empty, take_row(&mut tail).unwrap());
 
     let cell = element_mut(&mut empty, 0, 1);
     *cell += 10;
@@ -1414,8 +1384,8 @@ borrowed until the result releases it.
 fn main() -> void {
     let count: Atomic<i64> = atomic(0);
     let t = spawn(|| with (p = &count) atomic_fetch_add(p, 1));
-    atomic_fetch_add(&count, 1);
-    join(move t);
+    let _ = atomic_fetch_add(&count, 1);
+    let _ = join(move t);
     print_i64(atomic_load(&count));
 }
 ```
@@ -1494,12 +1464,15 @@ Text matches count Unicode code points. Use `m.re::byte_span(0)` for byte offset
 
 ### Formatting (`/fmt`)
 
-`import /fmt as fmt;` provides `fmt::Format`, `fmt::Formatter`, `fmt::write_fmt`, `fmt::println` (stdout), and `fmt::eprintln` (stderr).
+Import [`/fmt`](../std/fmt/README.md) with `import /fmt as fmt;`. Use `@(fmt::println) { "n={}", n }` for standard output or `@(fmt::eprintln) { "n={}", n }` for standard error. Both append a newline. Use `@(fmt::write_fmt) { &mut out, "n={}", n }` to write to a `fmt::Formatter` without a newline.
 
-- Each `{}` consumes the next `&dyn fmt::Format` argument. Write `{{` and `}}` for literal braces. Pass `&[]` when there are no arguments. Unmatched braces or wrong argument counts abort.
+- Pass a single value directly, as in `@(fmt::println) { n }`. A leading string literal selects formatted output.
+- Each `{}` consumes one expression. Write `{{` and `}}` for literal braces. Use `@(fmt::println) { "ready" }` for fixed text.
+- The [transformation](meta.md) rejects invalid braces and mismatched argument counts at compile time. It generates direct calls to `fmt::write_bytes` and `fmt::format`. Arguments evaluate once in source order before output begins.
 - Built-in implementations exist for all integer types (decimal), `bool` (`true`/`false`), `void` (`()`), `&[u8]` (raw bytes), `String` from `/string`, and `f32`/`f64`.
 - **Float formatting**: Prints the fewest significant decimal digits that round-trip to the original precision (e.g., `0.1` prints as `0.1`). Exponents in `-5..=15` use fixed notation (keeping `.0` on integral values); exponents outside that range use scientific notation (`1e-6`, `1e16`). Special values print as `0.0`, `-0.0`, `inf`, `-inf`, and `NaN`.
-- **Error handling**: `fmt::println`, `fmt::eprintln`, and `fmt::write_fmt` return `Result<void, io::IoError>`. A `Formatter` records its first write error and skips subsequent writes. (By contrast, the prelude shortcuts `print` and `print_i64` abort on write errors.)
+- `println` and `eprintln` return `void` and abort on a write failure. To handle the error, use `@(fmt::try_println) { n }` or `@(fmt::try_eprintln) { n }`. These two macros and `write_fmt` return `Result<void, io::IoError>`.
+- A `Formatter` records its first write error and skips subsequent writes. Nested formatting operations share this state.
 
 See [examples/println.lang](../examples/println.lang) (`some-lang --std-root std build examples/println.lang -o points && ./points`).
 
@@ -1515,7 +1488,7 @@ fn report(path: &[u8], n: i64) -> Result<void, io::IoError> {
     let file = io::create(path)?;
     {
         let @out = fmt::formatter(io::descriptor(&file));
-        fmt::write_fmt(&mut out, "count={}\n", &[&n])?;
+        @(fmt::write_fmt) { &mut out, "count={}\n", n }?;
     }
     io::close(move file)
 }

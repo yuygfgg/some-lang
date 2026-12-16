@@ -13,7 +13,7 @@ fn save_note(note: &[u8]) -> Result<Array<u8>, sqlite::SqliteError> {
         sqlite::Step::Done => abort(),
     }
     let receipt = sqlite::column_text(&stmt, 0)?;
-    sqlite::step(&stmt)?;
+    let _ = sqlite::step(&stmt)?;
     sqlite::finalize(move stmt)?;
     sqlite::close(move db)?;
     Result::Ok(move receipt)

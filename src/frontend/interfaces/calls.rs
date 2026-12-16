@@ -2,6 +2,33 @@ use super::expressions::unbound;
 use super::*;
 
 impl Elaborator {
+    // A variant or function call can establish the enum before all its
+    // type arguments are known. Use that information for lookup only.
+    fn receiver_enum(&self, expr: &Expr, scope: &Scope) -> Option<&EnumDef> {
+        let path = match &expr.kind {
+            ExprKind::Paren(inner) => return self.receiver_enum(inner, scope),
+            ExprKind::Call(call) => expr_name(&call.callee)?,
+            _ => expr_name(expr)?,
+        };
+        match path.segments.as_slice() {
+            [ty, variant] => self
+                .enums
+                .get(&ty.name)
+                .filter(|en| en.variants.iter().any(|v| v.name == variant.name)),
+            [f] if matches!(expr.kind, ExprKind::Call(_))
+                && !scope.locals.contains_key(&f.name)
+                && !self.generators.contains(&f.name) =>
+            {
+                let function = self.functions.get(&f.name)?;
+                let TypeKind::Path(result) = &function.result.kind else {
+                    return None;
+                };
+                self.enums.get(&result.segments.last()?.name)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn call(
         &mut self,
         expr: &mut Expr,
@@ -27,14 +54,20 @@ impl Elaborator {
         let mut field_type = None;
         if let ExprKind::Field(f) = &mut base.kind {
             let actual = self.expr(&mut f.base, s, None)?;
-            if let Some(actual) = actual {
-                field_type = self.field_type(&actual, &f.field, s);
+            let lookup = actual.as_ref().map(selectors::Receiver::Known).or_else(|| {
+                self.receiver_enum(&f.base, s)
+                    .map(selectors::Receiver::OpenEnum)
+            });
+            if let Some(lookup) = lookup {
+                field_type = actual
+                    .as_ref()
+                    .and_then(|t| self.field_type(t, &f.field, s));
                 let callable = field_type
                     .as_ref()
                     .is_some_and(|t| matches!(t.kind, TypeKind::Function { .. }));
                 if let Some(sel) = selectors::resolve(
                     f,
-                    &actual,
+                    lookup,
                     callable,
                     self.functions.values(),
                     &self.registry,
@@ -49,7 +82,7 @@ impl Elaborator {
                                 expr: Box::new(expr),
                             }),
                         };
-                        reference(m, actual)
+                        actual.map(|t| reference(m, t))
                     } else {
                         actual
                     };
@@ -208,7 +241,7 @@ impl Elaborator {
                 }
             }
             let actual = if let Some((_, t)) = receiver.as_ref().filter(|(j, _)| *j == i) {
-                Some(t.clone())
+                t.clone()
             } else {
                 self.expr(&mut a.expr, s, hint.as_ref())?
             };

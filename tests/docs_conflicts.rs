@@ -54,21 +54,62 @@ fn exclusive_parameter_reborrow_is_allowed_but_locals_still_need_move() {
 }
 
 #[test]
-fn non_void_expression_statements_are_discarded_with_cleanup() {
-    let output = run(
-        "docs_discarded_values.lang",
-        "fn make_array() -> Array<i64> { [1, 2] }\n\
-         fn make_result() -> Result<i64, i64> { Result::Ok(1) }\n\
-         fn make_number() -> i64 { 7 }\n\
-         fn main() -> void {\n\
-             make_array();\n\
-             make_result();\n\
-             make_number();\n\
-             1;\n\
-             print_i64(7);\n\
-         }\n",
+fn expression_statements_require_explicit_discard() {
+    let source = r#"
+        fn make_array() -> Array<i64> { [1, 2] }
+        fn main() -> void {
+            make_array();
+            parse_i64("bad");
+            42;
+            1 + 2;
+            if (true) { 1 } else { 2 };
+            match (true) { true => true, false => false };
+            { 3 };
+            let f = || { 4; };
+        }
+    "#;
+    let errors = compile_source("unused.lang", source).unwrap_err();
+    let discarded = errors
+        .iter()
+        .map(|error| {
+            assert_eq!(error.code.code(), "T001");
+            assert!(error.message.contains("discards a value"), "{error:?}");
+            assert!(error.notes.iter().any(|note| note.contains("let _ = ")));
+            &source[error.primary.start as usize..error.primary.end as usize]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        discarded,
+        [
+            "make_array()",
+            r#"parse_i64("bad")"#,
+            "42",
+            "1 + 2",
+            "if (true) { 1 } else { 2 }",
+            "match (true) { true => true, false => false }",
+            "{ 3 }",
+            "4"
+        ]
     );
-    assert_eq!(output, b"7");
+    assert!(errors[1].message.contains("Result<i64, ParseError>"));
+}
+
+#[test]
+fn try_propagates_the_error_but_the_success_value_still_needs_a_use() {
+    let source = r#"
+        fn read() -> Result<void, ParseError> {
+            parse_i64("1")?;
+            Result::Ok(())
+        }
+        fn main() -> void { let _ = read(); }
+    "#;
+    let errors = compile_source("unused_try.lang", source).unwrap_err();
+    assert!(
+        errors[0].message.contains("discards a value of type `i64`"),
+        "{errors:?}"
+    );
+    let fixed = source.replace("parse_i64", "let _ = parse_i64");
+    assert_eq!(run("discard_try.lang", &fixed), b"");
 }
 
 #[test]

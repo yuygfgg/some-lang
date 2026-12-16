@@ -1,6 +1,7 @@
 // Binary requests and one ASCII line per result for tools/test-regex.py.
 // Lengths include embedded zeroes. Only the driver knows this wire format.
 import /regex as re;
+import /unwrap;
 import /io as io;
 import /fmt/digits as digits;
 
@@ -98,10 +99,7 @@ fn single(out: &mut Array<u8>, result: Option<re::Match>) -> void {
 export fn report(p: re::Pattern, text: &[u8], bytes: bool) -> void {
     let @out = array::<u8>();
     metadata(&mut out, &p, bytes);
-    let @it = match (re::finditer(&p, text)) {
-        Result::Ok(cursor) => move cursor,
-        Result::Err(_) => abort(),
-    };
+    let @it = re::finditer(&p, text).unwrap();
     for (m in &mut it) { hit(&mut out, &m); }
     print(&out[..]);
     print("\n");
@@ -175,5 +173,5 @@ fn batch() -> Result<void, io::IoError> {
 }
 
 fn main() -> void {
-    match (batch()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+    batch().unwrap();
 }

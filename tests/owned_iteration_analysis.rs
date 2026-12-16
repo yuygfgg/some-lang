@@ -261,6 +261,7 @@ fn a_consumed_dynamic_row_keeps_references_from_all_prepared_elements() {
 #[test]
 fn an_empty_row_cannot_yield_a_reference_after_a_result_boundary() {
     let source = r#"
+        import /unwrap;
         fn rows(text: &[u8]) -> Result<Array<Array<Array<&[u8]>>>, i64> {
             let @out = array::<Array<Array<&[u8]>>>();
             for (i in 0..len(text)) {
@@ -285,8 +286,8 @@ fn an_empty_row_cannot_yield_a_reference_after_a_result_boundary() {
             Result::Ok(())
         }
         fn main() -> void {
-            match (walk("abc")) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
-            match (walk("")) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+            walk("abc").unwrap();
+            walk("").unwrap();
         }
     "#;
     assert_eq!(program::run("nested_empty_rows.lang", source), b"979798");

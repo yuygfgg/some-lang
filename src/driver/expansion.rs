@@ -198,6 +198,12 @@ impl<'a> Session<'a> {
                         report.entry = file;
                     }
                 }
+                // Keep the editor's syntax above. While a header is incomplete,
+                // resolve its imports for completion without binding placeholders.
+                if file == ENTRY && parsed.has_errors() && !parsed.sites.is_empty() {
+                    parsed.file.items.clear();
+                    parsed.sites.clear();
+                }
             }
             // Recovery must not start another transformation or cache a
             // partially parsed module as a completed expansion.

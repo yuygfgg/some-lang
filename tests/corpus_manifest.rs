@@ -1198,8 +1198,7 @@ fn assert_diagnostics(
 
 fn run_compute(program: CompiledProgram, function: &str) -> Result<ObservedValue, String> {
     let definition = program
-        .definitions
-        .value(function)
+        .entry_value(function)
         .ok_or_else(|| format!("missing compute value `{function}`"))?
         .def_id;
     let body = *program

@@ -125,7 +125,7 @@ fn condition(c: &mut scan::Cursor, groups: &mut Groups, barrier: usize) -> Resul
         if (id > len(&(*groups).widths[..])) {
             return Result::Err(Error { offset: (*c).pos, message: "cannot refer to an open group" });
         }
-        reference(&*groups, id, (*c).pos, barrier, (*c).pos)?;
+        let _ = reference(&*groups, id, (*c).pos, barrier, (*c).pos)?;
     }
     Result::Ok(id)
 }

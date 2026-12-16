@@ -1,4 +1,5 @@
 import ./raw as c;
+import /unwrap;
 
 export enum OpenMode { ReadWriteCreate, ReadOnly, ReadWrite }
 export enum Step { Row, Done }
@@ -13,10 +14,10 @@ export struct Statement {
 }
 
 fn db_handle(db: &Connection) -> c::Db {
-    match ((*db).handle) { Option::Some(raw) => raw, Option::None => abort(), }
+    (*db).handle.unwrap()
 }
 fn stmt_handle(stmt: &Statement) -> c::Stmt {
-    match ((*stmt).handle) { Option::Some(raw) => raw, Option::None => abort(), }
+    (*stmt).handle.unwrap()
 }
 
 fn status(code: i32) -> Result<void, SqliteError> {
@@ -55,7 +56,7 @@ fn close_connection(db: &mut Connection) -> i32 {
         },
     }
 }
-drop(db: &mut Connection) { close_connection(db); }
+drop(db: &mut Connection) { let _ = close_connection(db); }
 export fn close(@db: Connection) -> Result<void, SqliteError> { status(close_connection(&mut db)) }
 
 export fn exec(db: &Connection, sql: &[u8]) -> Result<void, SqliteError> {
@@ -90,7 +91,7 @@ fn finalize_statement(stmt: &mut Statement) -> i32 {
         },
     }
 }
-drop(stmt: &mut Statement) { finalize_statement(stmt); }
+drop(stmt: &mut Statement) { let _ = finalize_statement(stmt); }
 export fn finalize(@stmt: Statement) -> Result<void, SqliteError> { status(finalize_statement(&mut stmt)) }
 export fn reset(s: &Statement) -> Result<void, SqliteError> {
     status(unsafe { c::dbshim_reset(stmt_handle(s)) })
@@ -182,7 +183,7 @@ fn copy_to(s: &Statement, i: usize, kind: i32, dst: &mut [u8]) -> Result<usize, 
 fn owned(s: &Statement, i: usize, kind: i32) -> Result<Array<u8>, SqliteError> {
     let size = byte_length(s, i, kind)?;
     let @bytes = zero_bytes(size);
-    read_bytes(s, i, kind, &mut bytes[..])?;
+    let _ = read_bytes(s, i, kind, &mut bytes[..])?;
     Result::Ok(move bytes)
 }
 
@@ -252,14 +253,14 @@ export fn version() -> Array<u8> {
     let @empty: [u8; 0] = [];
     let size = unsafe { c::dbshim_version(&mut empty[..]) };
     let @bytes = zero_bytes(size);
-    unsafe { c::dbshim_version(&mut bytes[..]); }
+    let _ = unsafe { c::dbshim_version(&mut bytes[..]) };
     move bytes
 }
 export fn error_message(error: &SqliteError) -> Array<u8> {
     let @empty: [u8; 0] = [];
     let size = unsafe { c::dbshim_error_message((*error).code, &mut empty[..]) };
     let @bytes = zero_bytes(size);
-    unsafe { c::dbshim_error_message((*error).code, &mut bytes[..]); }
+    let _ = unsafe { c::dbshim_error_message((*error).code, &mut bytes[..]) };
     move bytes
 }
 export fn last_error_message(db: &Connection) -> Array<u8> {
@@ -267,7 +268,7 @@ export fn last_error_message(db: &Connection) -> Array<u8> {
     let raw = db_handle(db);
     let size = unsafe { c::dbshim_db_message(raw, &mut empty[..]) };
     let @bytes = zero_bytes(size);
-    unsafe { c::dbshim_db_message(raw, &mut bytes[..]); }
+    let _ = unsafe { c::dbshim_db_message(raw, &mut bytes[..]) };
     move bytes
 }
 

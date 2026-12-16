@@ -67,11 +67,11 @@ fn format_covers_integer_limits_and_unit() {
         ("usize", "0", "18446744073709551615"),
     ] {
         source.push_str(&format!(
-            r#"{{ let a: {ty} = {lo}; let b: {ty} = {hi}; fmt::println("{{}} {{}}", &[&a, &b]); }}"#
+            r#"{{ let a: {ty} = {lo}; let b: {ty} = {hi}; @(fmt::println) {{ "{{}} {{}}", a, b }}; }}"#
         ));
         expected.push_str(&format!("{lo} {hi}\n"));
     }
-    source.push_str(r#"let unit = (); fmt::println("{}", &[&unit]); }"#);
+    source.push_str("@(fmt::println) { () }; }");
     expected.push_str("()\n");
     assert_output(&format_program(&source), expected.as_bytes());
 }
@@ -80,11 +80,11 @@ const FLOAT_FORMATTERS: &str = r#"
     import /fmt as fmt;
     fn show_f32(bits: u32) -> void {
         let v: f32 = bit_cast(bits);
-        fmt::println("{}", &[&v]);
+        @(fmt::println) { v };
     }
     fn show_f64(bits: u64) -> void {
         let v: f64 = bit_cast(bits);
-        fmt::println("{}", &[&v]);
+        @(fmt::println) { v };
     }
 "#;
 
@@ -277,43 +277,120 @@ fn println_formats_a_type_implemented_by_an_importer() {
 
 #[test]
 fn println_escapes_braces_and_formats_borrowed_text_and_a_boolean() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("main.lang");
-    std::fs::write(
-        &path,
+    let program = format_program(
         r#"
         import /fmt as fmt;
         fn main() -> void {
             let text = "ok";
             let yes = true;
-            fmt::println("{{{}}} {}", &[&text, &yes]);
+            let args: [&dyn fmt::Format; 2] = [&text, &yes];
+            @(fmt::println) { "{{{}}} {} {}", args[0], args[1], &yes };
         }
-    "#,
-    )
-    .unwrap();
-    assert_output(&library_program(&path), b"{ok} true\n");
+        "#,
+    );
+    assert_output(&program, b"{ok} true true\n");
 }
 
 #[test]
-fn println_aborts_on_unpaired_braces_or_wrong_argument_counts() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("main.lang");
-    for (fmt, args) in [
-        ("{", "&[]"),
-        ("}", "&[]"),
-        ("{x", "&[]"),
-        ("{}", "&[]"),
-        ("", "&[&n]"),
+fn a_single_expression_prints_its_value_without_parsing_runtime_text() {
+    let program = format_program(
+        r#"
+        import /fmt as f;
+        import /io as io;
+        import /unwrap;
+        fn main() -> void {
+            let @out = f::formatter(io::stdout());
+            let text = "raw {} {{ }";
+            @(f::write_fmt) { &mut out, (text) }.unwrap();
+            @(f::println) { 20 + 22 };
+            @(f::println) { text };
+        }
+        "#,
+    );
+    assert_output(&program, b"raw {} {{ }42\nraw {} {{ }\n");
+}
+
+#[test]
+fn format_evaluates_the_destination_and_arguments_once_before_writing() {
+    let program = format_program(
+        r###"
+        import /fmt as __fmt_0;
+        import /io as io;
+        import /unwrap;
+
+        fn select(out: &mut __fmt_0::Formatter, n: &mut i64) -> &mut __fmt_0::Formatter {
+            *n += 1;
+            move out
+        }
+        fn step(n: &mut i64, amount: i64) -> i64 {
+            print("+");
+            *n += amount;
+            *n
+        }
+        fn main() -> void {
+            let @n = 0;
+            let @out = __fmt_0::formatter(io::stdout());
+            let __out_1 = "ok";
+            @(__fmt_0::write_fmt) {
+                select(&mut out, &mut n),
+                r##"{{{}"#{}}}\n"##, step(&mut n, 1), step(&mut n, 3),
+            }.unwrap();
+            @(__fmt_0::println) { "\"{}\"\t{}\\{}\0", __out_1, n + 1, true };
+        }
+        "###,
+    );
+    assert_output(&program, b"++{2\"#5}\\n\"ok\"\t6\\true\0\n");
+}
+
+#[test]
+fn format_rejects_bad_literals_and_counts_at_the_offending_source() {
+    for (call, message, offending) in [
+        (r#"@(f::println) { "{" }"#, "expected '{}' or '{{'", "{"),
+        (r#"@(f::println) { "{}" }"#, "expected 1, got 0", "{}"),
+        (r#"@(f::eprintln) { "bad }" }"#, "unmatched '}'", "}"),
+        (
+            r#"@(f::write_fmt) { &mut out, "{x}" }"#,
+            "expected '{}' or '{{'",
+            "{",
+        ),
+        (
+            r##"@(f::println) { r#"π {{}} {} {}"#, n }"##,
+            "expected 2, got 1",
+            "{}",
+        ),
+        (
+            r#"@(f::eprintln) { "{{}}", n + 1 }"#,
+            "expected 0, got 1",
+            "n + 1",
+        ),
+        (
+            r#"@(f::write_fmt) { &mut out, pattern, n }"#,
+            "expected a format string literal",
+            "pattern",
+        ),
     ] {
         let source = format!(
-            r#"import /fmt as fmt; fn main()->void {{ let n=1; fmt::println("{fmt}",{args}); }}"#
+            r#"import /fmt as f;
+               import /io as io;
+               fn main() -> void {{
+                   let @out = f::formatter(io::stdout());
+                   let pattern = "{{}}";
+                   let n = 1;
+                   {call};
+               }}"#
         );
-        std::fs::write(&path, source).unwrap();
-        let outcome = execute_checked(&library_program(&path), ExecutionLimits::unlimited());
-        assert!(
-            matches!(outcome,ExecutionOutcome::Aborted{ref reason,..} if reason.kind==some_lang::runtime::AbortReasonKind::SourceAbort),
-            "{fmt:?} with {args}: {outcome:?}"
+        let errors = compile_source("invalid.lang", &source).unwrap_err();
+        let error = &errors[0];
+        assert!(error.message.contains(message), "{call}: {errors:?}");
+        let span = error.primary;
+        assert_eq!(
+            &source[span.start as usize..span.end as usize],
+            offending,
+            "{call}"
         );
+        if offending == "{}" {
+            assert_eq!(span.start as usize, source.rfind(offending).unwrap());
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 import sqlite as db;
+import /unwrap;
 
 fn require(ok: bool) -> void { if (!ok) { abort(); } }
 fn same(bytes: &[u8], expected: &[u8]) -> bool {
@@ -11,10 +12,7 @@ fn same(bytes: &[u8], expected: &[u8]) -> bool {
     true
 }
 fn require_error<T>(result: Result<T, db::SqliteError>, code: i32) -> void {
-    match (move result) {
-        Result::Err(e) => require(e.code == code),
-        Result::Ok(_) => abort(),
-    }
+    require((move result).unwrap_err().code == code);
 }
 fn require_row(s: &db::Statement) -> Result<void, db::SqliteError> {
     match (db::step(s)?) { db::Step::Row => Result::Ok(()), db::Step::Done => abort(), }
@@ -93,9 +91,8 @@ fn insert(conn: &db::Connection) -> Result<i64, db::SqliteError> {
     db::last_insert_rowid(conn)
 }
 fn cancel(conn: &db::Connection) -> Result<i64, i64> {
-    match (db::exec(conn, "INSERT INTO notes VALUES (99)")) {
-        Result::Ok(_) => Result::Err(17), Result::Err(_) => abort(),
-    }
+    db::exec(conn, "INSERT INTO notes VALUES (99)").unwrap();
+    Result::Err(17)
 }
 fn invalid_foreign_key(conn: &db::Connection) -> Result<void, db::SqliteError> {
     db::exec(conn, "INSERT INTO child VALUES (12345)")
@@ -112,9 +109,7 @@ fn transactions(conn: &db::Connection) -> Result<void, db::SqliteError> {
         _ => abort(),
     }
     require(!db::in_transaction(conn));
-    match (db::with_transaction(conn, insert)) {
-        Result::Ok(id) => require(id == 42), _ => abort(),
-    }
+    require(db::with_transaction(conn, insert).unwrap() == 42);
     require(db::changes(conn)? == 1);
     require(db::total_changes(conn)? == 3);
     Result::Ok(())
@@ -127,30 +122,25 @@ fn only_note(s: &db::Statement) -> Result<i64, db::SqliteError> {
     Result::Ok(n)
 }
 fn verify_file(conn: &db::Connection) -> Result<void, db::SqliteError> {
-    match (db::with_statement(conn, "SELECT n FROM notes", only_note)) {
-        Result::Ok(n) => require(n == 42), _ => abort(),
-    }
+    require(db::with_statement(conn, "SELECT n FROM notes", only_note).unwrap() == 42);
     Result::Ok(())
 }
 
 fn exercise() -> Result<void, db::SqliteError> {
     let version = db::version();
     require(len(&version[..]) > 0);
-    match (db::with_memory(values)) { Result::Ok(_) => {}, _ => abort(), }
+    db::with_memory(values).unwrap();
     require_error(db::open_with_mode("notes.db", db::OpenMode::ReadWrite), 14);
     let conn = db::open("notes.db")?;
     require_error(db::busy_timeout(&conn, -1), 25);
     db::busy_timeout(&conn, 25)?;
     db::interrupt(&conn);
-    match (db::prepare(&conn, "SELECT invalid_column")) {
-        Result::Err(e) => require(e.code == 1),
-        Result::Ok(_) => abort(),
-    }
+    require_error(db::prepare(&conn, "SELECT invalid_column"), 1);
     let message = db::last_error_message(&conn);
     require(len(&message[..]) > 0);
     transactions(&conn)?;
     db::close(move conn)?;
-    match (db::with_open("notes.db", verify_file)) { Result::Ok(_) => {}, _ => abort(), }
+    db::with_open("notes.db", verify_file).unwrap();
     let ro = db::open_with_mode("file:notes.db?mode=ro", db::OpenMode::ReadOnly)?;
     require_error(db::exec(&ro, "DELETE FROM notes"), 8);
     verify_file(&ro)?;

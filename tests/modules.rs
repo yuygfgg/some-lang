@@ -172,6 +172,7 @@ fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
     let p = Project::new(&[(
         "main.lang",
         r#"
+        import /unwrap;
         struct Count { value: i64; }
         interface<C -> Item> fn read(c: &C) -> Item = .read;
         interface Reader<Item> = read<Item>;
@@ -186,10 +187,8 @@ fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
         fn main() -> void {
             let c = Count { value: 7 };
             let @g = once(&c);
-            match (next(&mut g)) {
-                Option::Some(x) => print_i64(x.twice()),
-                Option::None => abort(),
-            }
+            let x = next(&mut g).unwrap();
+            print_i64(x.twice());
             let @another = forward(once(&c), &c);
             for (x in &mut another) { print_i64(x.twice()); }
             let @third = forward(unchanged(3), &c);
@@ -580,6 +579,7 @@ fn default_clone_preserves_values_and_allocates_distinct_owners() {
     let p = Project::new(&[(
         "main.lang",
         r#"
+        import /unwrap;
         fn duplicate_option<T: Clone>(value: &Option<T>) -> Option<T> { clone(value) }
         fn duplicate_result<T: Clone, E: Clone>(value: &Result<T, E>) -> Result<T, E> {
             clone(value)
@@ -593,20 +593,11 @@ fn default_clone_preserves_values_and_allocates_distinct_owners() {
             print_i64(*copy[0]);
 
             let some: Option<Box<i64>> = Option::Some(boxed(3));
-            match (duplicate_option(&some)) {
-                Option::Some(value) => { print_i64(*value); },
-                Option::None => { abort(); },
-            }
+            print_i64(*duplicate_option(&some).unwrap());
             let result: Result<i64, Box<i64>> = Result::Err(boxed(5));
-            match (duplicate_result(&result)) {
-                Result::Ok(_) => { abort(); },
-                Result::Err(value) => { print_i64(*value); },
-            }
+            print_i64(*duplicate_result(&result).unwrap_err());
             let plain = Option::Some(8);
-            match (plain.clone()) {
-                Option::Some(n) => { print_i64(n); },
-                Option::None => { abort(); },
-            }
+            print_i64(plain.clone().unwrap());
         }
     "#,
     )]);

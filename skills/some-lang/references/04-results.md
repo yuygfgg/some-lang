@@ -199,6 +199,32 @@ For inputs `"12"` and `"7"`, `pair` stores the two integers in an array. `values
 
 If the second input is changed to `"7\n"`, the second parse fails. The `?` in `pair` returns early, the `?` in `values` propagates the error to `main`, and the append is not executed.
 
+### Extracting a value or choosing a default
+
+Import [`/unwrap`](../../../std/unwrap/README.md) for methods on `Option` and `Result`. Use `unwrap()` when failure must stop the program. Use `unwrap_or(value)` for a fixed fallback. The caller evaluates the fallback on every call. With `unwrap_or_else`, only a missing value or an error runs the callback.
+
+```some-lang
+import /unwrap;
+
+fn main() -> void {
+    let limit: Option<i64> = Option::None;
+    print_i64(limit.unwrap_or(10));
+    print(" ");
+    print_i64(parse_i64("42").unwrap());
+    print(" ");
+    print_i64(parse_i64("bad").unwrap_or_else(|error| -1));
+    print("\n");
+}
+```
+
+```output
+10 42 -1
+```
+
+The callback receives no arguments for `Option` and the error for `Result`. Use `unwrap_err()` to extract the error from a `Result` and abort on success. Each method takes the receiver by value. For a noncopyable local, write `(move result).unwrap()`.
+
+To ignore a successful value and propagate any error, write `let _ = parse_i64(text)?;`. To ignore the entire result, write `let _ = parse_i64(text);`. Both forms evaluate the call and clean up the discarded value before the next statement.
+
 ### Matching by Reference and by Value
 
 A result just returned by a function can be used directly as `pair(a, b)?`. If a noncopyable result is already stored in a variable, use `(move result)?`; the parentheses indicate that the value is moved before the result is processed.

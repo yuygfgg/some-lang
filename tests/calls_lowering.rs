@@ -352,7 +352,7 @@ fn unreachable_top_level_functions_and_their_calls_are_still_lowered() {
 fn reserved_intrinsic_calls_lower_with_prelude_targets_and_type_arguments() {
     let finalized = finalized(
         "fn main() -> void {\n\
-             cancel_requested();\n\
+             let _ = cancel_requested();\n\
              let values: Array<i64> = array::<i64>();\n\
          }\n",
     );

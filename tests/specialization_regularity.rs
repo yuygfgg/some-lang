@@ -36,9 +36,8 @@ fn a_mir_signature_can_share_an_id_with_an_unrelated_declaration() {
     for n in 1..offset {
         source.push_str(&format!("fn filler_{n}() -> void {{}}\n"));
     }
-    source.push_str(
-        "fn id<T>(x: T) -> T { move x }\nfn main() -> void { print_i64(id(ordinary())); }",
-    );
+    source
+        .push_str("fn id<T>(x: T) -> T { move x }\nfn main() -> void { let _ = id(ordinary()); }");
     let program = compile("signatures.lang", &source);
     let def = program.definitions.value("ordinary").unwrap().def_id;
     let ordinary = program.definitions.signature_for(def).unwrap();

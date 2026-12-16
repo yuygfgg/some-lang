@@ -34,6 +34,26 @@ fn unit_variants_infer_selector_receivers_without_a_binding_annotation() {
 }
 
 #[test]
+fn receiver_selectors_can_infer_enum_arguments_from_the_rest_of_the_call() {
+    run(
+        r#"
+        enum Choice<T> { Empty, Item(T) }
+        fn choose<T>(x: Choice<T>, fallback: T) -> T = .or_value {
+            match (move x) {
+                Choice::Empty => move fallback,
+                Choice::Item(value) => move value,
+            }
+        }
+        fn main() -> void {
+            print_i64(Choice::Empty.or_value(7));
+            print_i64(Choice::Item(8).or_value(3));
+        }
+        "#,
+        b"78",
+    );
+}
+
+#[test]
 fn ordinary_record_literals_keep_contextual_type_inference() {
     run(
         r#"

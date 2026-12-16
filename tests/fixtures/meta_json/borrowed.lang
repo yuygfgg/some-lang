@@ -1,5 +1,6 @@
 import /json as wire;
 import /string as text;
+import /unwrap;
 
 @(|f| wire::derive_with(f, &[
     wire::Rule::Rename("name", "displayName"),
@@ -20,5 +21,5 @@ fn render() -> Result<void, wire::Error> {
 }
 
 fn main() -> void {
-    match (render()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+    render().unwrap();
 }

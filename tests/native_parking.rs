@@ -214,11 +214,11 @@ fn dead_calls_do_not_require_a_synchronous_callback_proof_or_a_c_symbol() {
         fn identity(n: i64) -> i64 { n }
         fn callback() -> i64 { if (false) { identity(9) } else { 1 } }
         fn choose(flag: bool) -> i64 { if (flag) { identity(8) } else { callback() } }
-        fn stop() -> void { abort(); unsafe { missing(|| 2); } }
+        fn stop() -> void { abort(); unsafe { let _ = missing(|| 2); } }
         struct Guard {}
-        drop(g: &mut Guard) { if (false) { unsafe { missing(|| 4); } } }
+        drop(g: &mut Guard) { if (false) { unsafe { let _ = missing(|| 4); } } }
         fn main() -> void {
-            if (false) { unsafe { missing(|| 3); } }
+            if (false) { unsafe { let _ = missing(|| 3); } }
             { let guard = [Guard {}]; }
             print_i64(choose(true));
             print_i64(choose(false));

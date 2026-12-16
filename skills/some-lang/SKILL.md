@@ -58,6 +58,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 | `/regex` | CPython-style regular expressions for text and bytes, including compile-time literals |
 | `/string` | Owned UTF-8 text |
 | `/unicode` | Character properties, case comparisons and character names |
+| `/unwrap` | Extracting values from `Option` and `Result` or choosing defaults |
 | `/utf8` | UTF-8 validation, decoding and encoding |
 | `/wait` | Events, timers and selectors |
 

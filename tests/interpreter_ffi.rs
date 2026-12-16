@@ -166,14 +166,13 @@ fn a_single_worker_releases_a_pending_pipe_read_and_writes_back_only_the_view() 
         dir.path().join("main.lang"),
         r#"
         import /io as io;
+        import /unwrap;
         fn main() -> void {
-            let producer=spawn(|| io::write_all(io::stdout(),"ok"));
-            let @bytes: [u8;4]=[77,0,0,88];
-            match (io::read(io::stdin(), &mut bytes[1..3])) {
-                Result::Ok(n)=>{if(n!=2){abort();}}, _=>abort(),
-            }
-            match (join(move producer)) {Result::Ok(())=>{},_=>abort(),}
-            if(bytes[0]!=77 || bytes[1]!=111 || bytes[2]!=107 || bytes[3]!=88){abort();}
+            let producer = spawn(|| io::write_all(io::stdout(), "ok"));
+            let @bytes: [u8; 4] = [77, 0, 0, 88];
+            if (io::read(io::stdin(), &mut bytes[1..3]).unwrap() != 2) { abort(); }
+            join(move producer).unwrap();
+            if (bytes[0] != 77 || bytes[1] != 111 || bytes[2] != 107 || bytes[3] != 88) { abort(); }
         }
     "#,
     )

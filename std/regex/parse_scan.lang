@@ -1,6 +1,7 @@
 import ./code;
 import ./parse_set as sets;
 import /unicode as uni;
+import /unwrap;
 import /utf8 as utf8;
 
 // Positions in the parser are always byte indices, including diagnostics.
@@ -46,7 +47,7 @@ export fn extension(@c: Cursor) -> Result<void, Error> {
     if (c.pos == len(c.data)) { return Result::Ok(()); }
     lookahead(c.data, c.pos)?;
     if (c.data[c.pos] == 92) { c.pos += 1; }
-    literal(&mut c);
+    let _ = literal(&mut c);
     lookahead(c.data, c.pos)
 }
 
@@ -56,10 +57,10 @@ fn literal(c: &mut Cursor) -> u32 {
         (*c).pos += 1;
         return b as u32;
     }
-    match (utf8::decode((*c).data, (*c).pos)) {
-        Result::Ok((scalar, n)) => { (*c).pos += n; scalar },
-        Result::Err(_) => abort(), // already checked by cursor
-    }
+    // The cursor constructor validated the entire pattern.
+    let (scalar, n) = utf8::decode((*c).data, (*c).pos).unwrap();
+    (*c).pos += n;
+    scalar
 }
 
 // End a comment or name at an unescaped delimiter. Escaped newlines in
@@ -108,7 +109,7 @@ export fn skip(c: &mut Cursor, flags: u32) -> Result<void, Error> {
         if (extended && (b == 32 || (b >= 9 && b <= 13))) {
             (*c).pos += 1;
         } else if (extended && b == 35) {
-            scan_to(c, 10)?;
+            let _ = scan_to(c, 10)?;
         } else if (b == 40 && i + 2 < len((*c).data) &&
                    (*c).data[i+1] == 63 && (*c).data[i+2] == 35) {
             (*c).pos += 3;
@@ -322,7 +323,7 @@ fn set_op(terms: &mut Array<Term>, first: usize, negate: bool, flags: u32) -> Op
     if (first + 1 == end) {
         match (terms[first]) {
             Term::Literal(cp) => {
-                remove(terms, first);
+                let _ = remove(terms, first);
                 return if (negate) { Op::NotChar(cp, flags) } else { Op::Char(cp, flags) };
             },
             _ => {},

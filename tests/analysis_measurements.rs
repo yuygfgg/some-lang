@@ -130,8 +130,8 @@ const ARITHMETIC_LOOP: &str = "fn main() -> void {\n\
 const CLOSURES: &str = "fn main() -> void {\n\
         let offset: i64 = 10;\n\
         let f = |v: i64| v + offset;\n\
-        f(2);\n\
-        f(3);\n\
+        let _ = f(2);\n\
+        let _ = f(3);\n\
     }\n";
 
 const GENERATORS: &str = "gen counter(n: i64) -> i64 {\n\

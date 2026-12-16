@@ -6,13 +6,11 @@ is enough even when the input is longer.
 
 ```some-lang
 import /io as io;
+import /unwrap;
 
 fn main() -> void {
     let @buf: [u8; 4] = [0, 0, 0, 0];
-    match (io::copy(io::stdin(), io::stdout(), &mut buf[..])) {
-        Result::Ok(_) => {},
-        Result::Err(_) => abort(),
-    }
+    let _ = io::copy(io::stdin(), io::stdout(), &mut buf[..]).unwrap();
 }
 ```
 

@@ -74,7 +74,7 @@ fn main() -> void { let t = leak(); print_i64(join(move t)); }
 
 #[test]
 fn removing_an_array_member_transfers_its_join_obligation() {
-    accepts("fn main() -> void { let @tasks = [spawn(|| 1)]; let t = remove(&mut tasks, 0); join(move t); }");
+    accepts("fn main() -> void { let @tasks = [spawn(|| 1)]; let t = remove(&mut tasks, 0); let _ = join(move t); }");
     rejects(
         "fn main() -> void { let @tasks = [spawn(|| 1)]; clear(&mut tasks); }",
         "Clear",
@@ -102,18 +102,15 @@ fn main() -> void {
 fn retained_handle_keeps_an_external_borrow_alive() {
     accepts(
         r#"
+import /unwrap;
 fn main() -> void {
     let x: i64 = 9;
     let first = shared(&x);
     let second = retain(&first);
     release(move first);
-    match (try_claim(&second)) {
-        Option::Some(@claim) => {
-            { let p = claim_mut(&mut claim); print_i64(**p); }
-            publish(move claim);
-        },
-        Option::None => { abort(); },
-    }
+    let @claim = try_claim(&second).unwrap();
+    { let p = claim_mut(&mut claim); print_i64(**p); }
+    publish(move claim);
     release(move second);
 }"#,
     );
@@ -182,7 +179,7 @@ fn ownership_and_shared_access_cross_task_boundaries_independently() {
     rejects(&program("Observer", "&mut"), "Send");
     rejects(&program("Observer", "move"), "Send");
     rejects(
-        &format!("{definitions} fn main() -> void {{ let task = spawn(|| Observer {{ value: 7 }}); join(move task); }}"),
+        &format!("{definitions} fn main() -> void {{ let task = spawn(|| Observer {{ value: 7 }}); let _ = join(move task); }}"),
         "thread-bound",
     );
 }
@@ -198,14 +195,14 @@ fn unsafe_foreign_contract_applies_to_its_wrapper_and_preserves_other_loans() {
         fn make() -> Decoder { Decoder { handle: unsafe { acquire() } } }
     "#;
     let program = |body: &str| format!("{binding} fn main() -> void {{ {body} }}");
-    accepts(&program("let d = make(); let task = spawn(|| with (x = move d) { ffi_is_null(x.handle) }); join(move task);"));
-    rejects(&program("let d = make(); let task = spawn(|| with (x = &d) { ffi_is_null((*x).handle) }); join(move task);"), "thread-bound");
-    accepts(&program("let owner = boxed(make()); let task = spawn(|| with (d = move owner) { ffi_is_null((*d).handle) }); join(move task);"));
+    accepts(&program("let d = make(); let task = spawn(|| with (x = move d) { ffi_is_null(x.handle) }); let _ = join(move task);"));
+    rejects(&program("let d = make(); let task = spawn(|| with (x = &d) { ffi_is_null((*x).handle) }); let _ = join(move task);"), "thread-bound");
+    accepts(&program("let owner = boxed(make()); let task = spawn(|| with (d = move owner) { ffi_is_null((*d).handle) }); let _ = join(move task);"));
     accepts(&program("let @owners = array::<Decoder>(); push(&mut owners, make()); let task = spawn(|| with (ds = move owners) { drop ds; }); join(move task);"));
     accepts(&program("let group = shared(make()); let task = spawn(|| with (g = &group) { let other = retain(g); release(move other); }); join(move task); release(move group);"));
     accepts(&program("let group = shared(make()); let task = spawn(|| with (g = move group) { release(move g); }); join(move task);"));
-    rejects(&program("let d = make(); let raw = d.handle; let t = spawn(|| with (p = raw) { ffi_is_null(p) }); join(move t);"), "thread-bound");
-    rejects(&program("let d = make(); let a = (move d, unsafe { acquire() }); let t = spawn(|| with (p = move a) { ffi_is_null(p.1) }); join(move t);"), "thread-bound");
+    rejects(&program("let d = make(); let raw = d.handle; let t = spawn(|| with (p = raw) { ffi_is_null(p) }); let _ = join(move t);"), "thread-bound");
+    rejects(&program("let d = make(); let a = (move d, unsafe { acquire() }); let t = spawn(|| with (p = move a) { ffi_is_null(p.1) }); let _ = join(move t);"), "thread-bound");
 }
 
 #[test]
@@ -218,8 +215,8 @@ fn a_foreign_owner_can_admit_shared_access_without_admitting_transfer() {
         fn make() -> Monitor { Monitor { handle: unsafe { acquire() } } }
     "#;
     let program = |body: &str| format!("{declarations} fn main() -> void {{ {body} }}");
-    accepts(&program("let m = make(); let task = spawn(|| with (r = &m) { ffi_is_null((*r).handle) }); join(move task);"));
-    rejects(&program("let m = make(); let task = spawn(|| with (x = move m) { ffi_is_null(x.handle) }); join(move task);"), "thread-bound");
+    accepts(&program("let m = make(); let task = spawn(|| with (r = &m) { ffi_is_null((*r).handle) }); let _ = join(move task);"));
+    rejects(&program("let m = make(); let task = spawn(|| with (x = move m) { ffi_is_null(x.handle) }); let _ = join(move task);"), "thread-bound");
 }
 
 #[test]
@@ -262,7 +259,7 @@ fn a_shared_capture_does_not_hand_back_its_contents_by_value() {
             let @n = Local { value: 1 };
             let reading = Reading { value: &mut n };
             let task = spawn(|| with (r = &reading) { (*(*r).value).value });
-            join(move task);
+            let _ = join(move task);
         }
     "#,
     );

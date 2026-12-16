@@ -36,15 +36,15 @@ MOVES = {
 }
 
 USES = {
-    "box_i": ["*b", "b", "*b = 5", "b = boxed(3)", "drop b", "print_i64(*b)", "print_i64(b.0)"],
-    "box_t": ["*b", "(*b).0", "b", "(*b).0 = 5", "drop b"],
-    "box_s": ["*b", "(*b).a", "b", "(*b).a = 5", "drop b"],
-    "tuple": ["t", "t.0", "t.0 = 5", "drop t"],
-    "struct": ["s", "s.a", "s.a = 5", "drop s"],
-    "inline": ["a", "a[0]", "a[0] = 5", "len(&a[..])", "push(&mut a, 3)", "drop a"],
-    "owned": ["a", "a[0]", "a[0] = 5", "len(&a[..])", "push(&mut a, 3)", "remove(&mut a, 1)", "drop a"],
-    "ref": ["r", "*r", "*r = 5", "r = &mut x", "drop r"],
-    "nested": ["n", "n.p", "*n.p", "n.p = boxed(2)", "drop n"],
+    "box_i": ["let _ = *b", "let _ = b", "*b = 5", "b = boxed(3)", "drop b", "print_i64(*b)", "print_i64(b.0)"],
+    "box_t": ["let _ = *b", "let _ = (*b).0", "let _ = b", "(*b).0 = 5", "drop b"],
+    "box_s": ["let _ = *b", "let _ = (*b).a", "let _ = b", "(*b).a = 5", "drop b"],
+    "tuple": ["let _ = t", "let _ = t.0", "t.0 = 5", "drop t"],
+    "struct": ["let _ = s", "let _ = s.a", "s.a = 5", "drop s"],
+    "inline": ["let _ = a", "let _ = a[0]", "a[0] = 5", "let _ = len(&a[..])", "push(&mut a, 3)", "drop a"],
+    "owned": ["let _ = a", "let _ = a[0]", "a[0] = 5", "let _ = len(&a[..])", "push(&mut a, 3)", "let _ = remove(&mut a, 1)", "drop a"],
+    "ref": ["let _ = r", "let _ = *r", "*r = 5", "r = &mut x", "drop r"],
+    "nested": ["let _ = n", "let _ = n.p", "let _ = *n.p", "n.p = boxed(2)", "drop n"],
 }
 
 

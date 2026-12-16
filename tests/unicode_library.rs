@@ -9,22 +9,18 @@ fn utf8_decode_checks_one_scalar_and_preserves_error_offsets() {
         "utf8.lang",
         r#"
         import /utf8 as u;
+        import /unwrap;
         import /string as str;
 
         fn scalar(data: &[u8], i: usize, value: u32, n: usize) -> void {
             if (u::width(data, i) != n) { abort(); }
-            match (u::decode(data, i)) {
-                Result::Ok((cp, size)) => { if (cp != value || n != size) { abort(); } },
-                Result::Err(_) => abort(),
-            }
+            let (cp, size) = u::decode(data, i).unwrap();
+            if (cp != value || n != size) { abort(); }
         }
 
         fn invalid(data: &[u8], i: usize) -> void {
             if (u::width(data, i) != 0) { abort(); }
-            match (u::decode(data, i)) {
-                Result::Ok(_) => abort(),
-                Result::Err(e) => { if (e.offset != i) { abort(); } },
-            }
+            if (u::decode(data, i).unwrap_err().offset != i) { abort(); }
         }
 
         fn main() -> void {
@@ -43,10 +39,7 @@ fn utf8_decode_checks_one_scalar_and_preserves_error_offsets() {
             invalid(&[0x61, 0xf0, 0x90, 0x80], 1);
             scalar(&[0x61, 0xff], 0, 0x61, 1);
             let validated: Result<void, str::Utf8Error> = u::validate(&[0x61, 0xff]);
-            match (validated) {
-                Result::Ok(_) => abort(),
-                Result::Err(e) => { if (e.offset != 1) { abort(); } },
-            }
+            if (validated.unwrap_err().offset != 1) { abort(); }
             let @bytes = array::<u8>();
             if (!u::append_scalar(&mut bytes, 0x10ffff)) { abort(); }
             if (u::append_scalar(&mut bytes, 0xdfff) || len(&bytes[..]) != 4) { abort(); }
@@ -78,12 +71,10 @@ fn unicode_properties_equivalence_and_character_names() {
         "characters.lang",
         r#"
         import /unicode as u;
+        import /unwrap;
 
         fn named(name: &[u8], cp: u32) -> void {
-            match (u::lookup(name)) {
-                Option::Some(v) => { if (v != cp) { abort(); } },
-                Option::None => abort(),
-            }
+            if (u::lookup(name).unwrap() != cp) { abort(); }
         }
 
         fn missing(name: &[u8]) -> void {

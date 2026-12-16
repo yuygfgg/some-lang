@@ -218,7 +218,7 @@ fn closure_diagnostics_distinguish_the_function_from_its_captures() {
     );
     evidence(
         "C005",
-        "fn main() -> void { let f = |v: i64| v + 1; let g = move f; g(1); f(2); }",
+        "fn main() -> void { let f = |v: i64| v + 1; let g = move f; let _ = g(1); let _ = f(2); }",
         "cannot call",
         "f(2)",
         "move f",
@@ -261,7 +261,7 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
             let f: fn(vacant &mut i64) -> Result<void, E> =
                 |vacant p: &mut i64| { *p += 1; Result::Ok(()) };
             let @x: i64 = 1;
-            f(&mut x);
+            let _ = f(&mut x);
         }",
         "argument 1 must be marked `vacant`",
         "f(&mut x)",
@@ -313,7 +313,7 @@ fn scope_cleanup_and_generator_reentry_show_the_lender() {
 fn intrinsic_rejections_name_the_failed_requirement() {
     let error = evidence(
         "C007",
-        "fn main() -> void { let @a: Array<i64> = [1, 2]; let x = move a[0]; remove(&mut a, 0); }",
+        "fn main() -> void { let @a: Array<i64> = [1, 2]; let x = move a[0]; let _ = remove(&mut a, 0); }",
         "cannot remove an array element",
         "remove(&mut a, 0)",
         "move a[0]",
@@ -486,7 +486,11 @@ fn only_effects_on_paths_to_the_saved_write_can_invalidate_it() {
             s.value += if (n == 1) { drop s; return Result::Err(true); } else { number(2)? };
             Result::Ok(s.value)
         }
-        fn main() -> void { test(0); test(1); test(2); }
+        fn main() -> void {
+            let _ = test(0);
+            let _ = test(1);
+            let _ = test(2);
+        }
     "#;
     let program = compile_source("return_in_assignment.lang", valid).unwrap();
     analyze_main(&program, &AnalysisLimits::default()).unwrap();
@@ -498,7 +502,7 @@ fn only_effects_on_paths_to_the_saved_write_can_invalidate_it() {
             a[0] = shift(&mut a)?;
             Result::Ok(())
         }
-        fn main() -> void { test(); }
+        fn main() -> void { let _ = test(); }
     "#;
     let errors = compile_source("invalid_try_assignment.lang", invalid).unwrap_err();
     assert!(errors.iter().any(|d| d.code.code() == "C009"));

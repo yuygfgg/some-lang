@@ -1,8 +1,7 @@
 import /string as str;
 import ./decimal as decimal;
 import ./float as floats;
-
-import /io as io;
+export import ./literal;
 export import ./sink;
 
 export interface<T> fn format(value: &T, out: &mut Formatter) -> void;
@@ -31,45 +30,5 @@ impl format(value: &bool, out: &mut Formatter) -> void {
 }
 impl format(value: &str::String, out: &mut Formatter) -> void { write_bytes(out, str::as_bytes(value)); }
 impl format(value: &&[u8], out: &mut Formatter) -> void { write_bytes(out, *value); }
-
-// Each {} consumes the next argument. Double braces print a single brace.
-// Unmatched braces and an incorrect argument count abort the program.
-export fn write_fmt(out: &mut Formatter, fmt: &[u8], args: &[&dyn Format]) -> Result<void, io::IoError> {
-    let @i: usize = 0;
-    let @start: usize = 0;
-    let @arg: usize = 0;
-    while (i < len(fmt)) {
-        let byte = fmt[i];
-        if (byte == 123 || byte == 125) {
-            write_bytes(out, &fmt[start..i]);
-            if (i + 1 == len(fmt)) { abort(); }
-            let next = fmt[i + 1];
-            if (byte == next) {
-                write_bytes(out, &fmt[i..i + 1]);
-            } else if (byte == 123 && next == 125 && arg < len(args)) {
-                format(args[arg], out);
-                arg += 1;
-            } else { abort(); }
-            i += 2;
-            start = i;
-        } else { i += 1; }
-    }
-    if (arg != len(args)) { abort(); }
-    write_bytes(out, &fmt[start..]);
-    status(&*out)
-}
-
-fn line(fd: io::Fd, fmt: &[u8], args: &[&dyn Format]) -> Result<void, io::IoError> {
-    let @out = formatter(fd);
-    write_fmt(&mut out, fmt, args)?;
-    write_bytes(&mut out, "\n");
-    status(&out)
-}
-
-export fn println(fmt: &[u8], args: &[&dyn Format]) -> Result<void, io::IoError> {
-    line(io::stdout(), fmt, args)
-}
-
-export fn eprintln(fmt: &[u8], args: &[&dyn Format]) -> Result<void, io::IoError> {
-    line(io::stderr(), fmt, args)
-}
+impl<T: Format> format(value: &&T, out: &mut Formatter) { format(*value, out); }
+impl format(value: &&dyn Format, out: &mut Formatter) { format(*value, out); }

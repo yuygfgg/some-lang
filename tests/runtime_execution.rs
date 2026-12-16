@@ -1053,7 +1053,7 @@ fn recursive_calls_return_and_depth_limits_are_structured() {
 
 #[test]
 fn executing_again_releases_the_previous_run() {
-    let program = compile_and_analyze(r#"fn n() -> i64 { 5 } fn main() -> void { n(); }"#);
+    let program = compile_and_analyze(r#"fn n() -> i64 { 5 } fn main() -> void { let _ = n(); }"#);
     let entry = body_id(&program, "n");
     let runtime = some_lang::driver::build_runtime_program(&program);
     let mut machine = Machine::without_trace(&runtime, ExecutionLimits::unlimited());

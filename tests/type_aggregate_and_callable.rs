@@ -122,21 +122,26 @@ fn never_calls_terminate_enclosing_blocks() {
 }
 
 #[test]
-fn discarded_value_statements_evaluate_and_clean_up() {
+fn explicit_discard_evaluates_and_cleans_up_before_the_next_statement() {
     assert_eq!(
         run(
             "discard_value_statements.lang",
-            "fn make_array() -> Array<i64> { [1, 2] }\n\
-             fn make_result() -> Result<i64, i64> { Result::Ok(1) }\n\
-             fn main() -> void {\n\
-                 make_array();\n\
-                 make_result();\n\
-                 let x = 1;\n\
-                 x + 1;\n\
-                 print_i64(7);\n\
-             }\n",
+            r#"
+            struct Guard { id: i64; }
+            drop(g: &mut Guard) { print_i64((*g).id); }
+            fn make() -> Result<Guard, Guard> {
+                print("start");
+                Result::Err(Guard { id: 1 })
+            }
+            fn main() -> void {
+                let _ = make();
+                let _ = [Guard { id: 2 }];
+                let _ = if (true) { Guard { id: 3 } } else { abort() };
+                print("end");
+            }
+            "#,
         ),
-        b"7"
+        b"start123end"
     );
 }
 
@@ -209,17 +214,15 @@ fn try_consumes_its_operand() {
     assert_eq!(
         run(
             "try_owned_operand.lang",
-            "fn make() -> Result<Array<i64>, i64> { Result::Ok([1, 2]) }\n\
+            "import /unwrap;\n\
+             fn make() -> Result<Array<i64>, i64> { Result::Ok([1, 2]) }\n\
              fn run() -> Result<i64, i64> {\n\
                  let r = make();\n\
                  let x = (move r)?;\n\
                  Result::Ok(len(&x[..]) as i64)\n\
              }\n\
              fn main() -> void {\n\
-                 match (run()) {\n\
-                     Result::Ok(v) => { print_i64(v); },\n\
-                     Result::Err(_) => { print_i64(-1); },\n\
-                 }\n\
+                 print_i64(run().unwrap_or(-1));\n\
              }\n",
         ),
         b"2"
@@ -254,7 +257,7 @@ fn missing_move_and_wrong_source_recombination_stay_rejected() {
              let @right: Matrix<i64> = matrix_from_values(1, 1, [2]);\n\
              let a: RowView<i64> = matrix_rows(&mut left);\n\
              let b: RowView<i64> = matrix_rows(&mut right);\n\
-             join_row_parts(move a, move b);\n\
+             let _ = join_row_parts(move a, move b);\n\
          }\n",
     );
 }

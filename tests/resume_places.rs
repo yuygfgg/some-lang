@@ -184,13 +184,10 @@ fn boxed_frame_resumes_through_dereferenced_box_place() {
 #[test]
 fn boxed_counter_checks_and_runs_after_handle_move() {
     let text = format!(
-        "{COUNTER}\
+        "import /unwrap;\n{COUNTER}\
          fn main() -> void {{\n\
              let @source = boxed(counter(1, 3));\n\
-             match (next(&mut *source)) {{\n\
-                 Option::Some(item) => {{ print_i64(item); }},\n\
-                 Option::None => {{ print_i64(-1); }},\n\
-             }}\n\
+             print_i64(next(&mut *source).unwrap_or(-1));\n\
              let @relocated = move source;\n\
              while (true) {{\n\
                  match (next(&mut *relocated)) {{\n\
@@ -312,17 +309,14 @@ fn resume_through_a_mutable_frame_reference_reborrows_the_frame() {
 #[test]
 fn closure_parameter_resume_move_frame_lowers_and_checks() {
     let text = format!(
-        "{COUNTER}\
+        "import /unwrap;\n{COUNTER}\
          fn apply<T>(frame: &mut T, @step: fn(&mut T) -> Option<i64>) -> Option<i64> {{\n\
              step(&mut *frame)\n\
          }}\n\
          fn main() -> void {{\n\
              let @g = counter(1, 2);\n\
              let a = apply(&mut g, |frame| next(move frame));\n\
-             match (move a) {{\n\
-                 Option::Some(item) => {{ print_i64(item); }},\n\
-                 Option::None => {{ print_i64(-1); }},\n\
-             }}\n\
+             print_i64((move a).unwrap_or(-1));\n\
          }}\n"
     );
     let program = compile(&text);
@@ -408,11 +402,10 @@ fn resume_borrow_targets_the_box_payload_generator() {
 #[test]
 fn next_inside_a_generator_body_advances_its_child() {
     let text = format!(
-        "{COUNTER}\
+        "import /unwrap;\n{COUNTER}\
          gen outer() -> i64 {{\n\
              let @g = counter(1, 2);\n\
-             let a = next(&mut g);\n\
-             match (move a) {{ Option::Some(n) => {{ yield n; }}, Option::None => {{ abort(); }}, }}\n\
+             yield next(&mut g).unwrap();\n\
          }}\n\
          fn main() -> void {{ let @it = outer(); for (n in &mut it) {{ print_i64(n); }} }}\n"
     );

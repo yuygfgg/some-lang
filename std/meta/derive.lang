@@ -1,4 +1,5 @@
 import ./syntax;
+import /unwrap;
 
 // A derive needs the original spelling (including bounds) for an impl and
 // just the parameter names when referring to the instantiated type.
@@ -18,15 +19,6 @@ export enum Members { Struct(&[Field]), Enum(&[Variant]) }
 export fn members(decl: &TypeDecl) -> Members {
     if ((*decl).is_enum) { Members::Enum(&(*decl).variants[..]) }
     else { Members::Struct(&(*decl).fields[..]) }
-}
-
-// Required roles are guaranteed by the parsed kind. Optional children are
-// exposed as Option<Node> through child().
-fn required(s: &Syntax, parent: Node, role: Role) -> Node {
-    match (child(s, parent, role)) {
-        Option::Some(n) => n,
-        Option::None => abort(),
-    }
 }
 
 fn variant_payload(f: &Fragment, s: &Syntax, member: Node) -> Array<Fragment> {
@@ -60,24 +52,24 @@ export fn parse_type_decl(f: &Fragment) -> Result<TypeDecl, Error> {
                     Option::Some(_) => true, Option::None => false,
                 };
                 push(&mut params, TypeParam {
-                    name: source(f, required(&tree, member, Role::Name)),
+                    name: source(f, child(&tree, member, Role::Name).unwrap()),
                     declaration: source(f, member), has_bounds: has_bounds
                 });
             },
             Role::Variant => push(&mut variants, Variant {
-                name: source(f, required(&tree, member, Role::Name)),
+                name: source(f, child(&tree, member, Role::Name).unwrap()),
                 payload: variant_payload(f, &tree, member)
             }),
             Role::Field => push(&mut fields, Field {
-                name: source(f, required(&tree, member, Role::Name)),
-                ty: source(f, required(&tree, member, Role::Type)),
+                name: source(f, child(&tree, member, Role::Name).unwrap()),
+                ty: source(f, child(&tree, member, Role::Type).unwrap()),
                 is_private: match (member.kind) { Kind::PrivateField => true, _ => false, }
             }),
             _ => {},
         }
     }
     Result::Ok(TypeDecl {
-        name: source(f, required(&tree, root, Role::Name)), params: move params, is_enum: is_enum,
+        name: source(f, child(&tree, root, Role::Name).unwrap()), params: move params, is_enum: is_enum,
         fields: move fields, variants: move variants
     })
 }

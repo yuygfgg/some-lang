@@ -106,7 +106,7 @@ fn vacancy_marker_cannot_authorize_a_partial_move_out_of_a_destructor_type() {
         fn take(vacant slot: &mut Box<i64>) -> Result<void, void> {
             let lost = move *slot; Result::Err(())
         }
-        fn main() -> void { let @g = G { payload: boxed(5) }; take(vacant &mut g.payload); }",
+        fn main() -> void { let @g = G { payload: boxed(5) }; let _ = take(vacant &mut g.payload); }",
         "field of a value with a destructor",
     );
 }

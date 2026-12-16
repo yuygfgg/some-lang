@@ -1,4 +1,5 @@
 import /wait as w;
+import /unwrap;
 
 extern "C" fn extension_arm(event: w::Handle) -> void model {}
 extern "C" fn extension_trigger() -> void model {}
@@ -16,8 +17,8 @@ fn main() -> void {
     let second = w::event();
     let both = w::selector();
     print_index(w::select(&both));
-    w::add(&both, &first);
-    w::add(&both, &second);
+    if (w::add(&both, &first).unwrap() != 0) { abort(); }
+    if (w::add(&both, &second).unwrap() != 1) { abort(); }
     let sender = second.clone();
     let task = spawn(|| with (e = move sender) {
         w::signal(&e);
@@ -28,7 +29,7 @@ fn main() -> void {
     join(move task);
 
     let other = w::selector();
-    w::add(&other, &first);
+    if (w::add(&other, &first).unwrap() != 0) { abort(); }
     let cancel = other.clone();
     let stop = spawn(|| with (s = move cancel) w::cancel(&s));
     print_index(w::select(&other));
@@ -46,11 +47,8 @@ fn main() -> void {
     let pending = w::event();
     let deadline = w::after_ms(5);
     let timers = w::selector();
-    w::add(&timers, &pending);
-    w::add(&timers, &deadline);
-    match (w::select(&timers)) {
-        Option::Some(n) => { if (n != 1) { abort(); } },
-        Option::None => abort(),
-    }
+    if (w::add(&timers, &pending).unwrap() != 0) { abort(); }
+    if (w::add(&timers, &deadline).unwrap() != 1) { abort(); }
+    if (w::select(&timers).unwrap() != 1) { abort(); }
     w::sleep_ms(0);
 }

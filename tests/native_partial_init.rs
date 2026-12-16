@@ -158,7 +158,12 @@ fn an_early_exit_releases_pending_arguments_and_aggregate_fields() {
             drop entries;
             Result::Ok(())
         }
-        fn run(ok: bool) -> void { direct(ok); indirect(ok); immediate(ok); nested(ok); }
+        fn run(ok: bool) -> void {
+            let _ = direct(ok);
+            let _ = indirect(ok);
+            let _ = immediate(ok);
+            let _ = nested(ok);
+        }
         fn main() -> void {
             run(false);
             print("|");

@@ -334,10 +334,7 @@ impl<T: fmt::Format> fmt::format(x: &Interval<T>, out: &mut fmt::Formatter) {
 
 fn main() -> void {
     let range = Interval { low: -2, high: 12 };
-    match (fmt::println("range={}", &[&range])) {
-        Result::Ok(()) => {},
-        Result::Err(_) => abort(),
-    }
+    @(fmt::println) { "range={}", range };
 }
 ```
 

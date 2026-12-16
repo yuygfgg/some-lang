@@ -1,13 +1,14 @@
+import /unwrap;
 import sqlite as sqlite;
 
 fn add_notes(db: &sqlite::Connection) -> Result<void, sqlite::SqliteError> {
     let stmt = sqlite::prepare(db, "INSERT INTO notes(title) VALUES (:title)")?;
     let title = sqlite::bind_parameter_index(&stmt, ":title")?;
     sqlite::bind_text(&stmt, title, "first note")?;
-    sqlite::step(&stmt)?;
+    let _ = sqlite::step(&stmt)?;
     sqlite::reset(&stmt)?;
     sqlite::bind_text(&stmt, title, "second note")?;
-    sqlite::step(&stmt)?;
+    let _ = sqlite::step(&stmt)?;
     sqlite::finalize(move stmt)
 }
 
@@ -38,12 +39,9 @@ fn run() -> Result<void, sqlite::SqliteError> {
 }
 
 fn main() -> void {
-    match (run()) {
-        Result::Ok(_) => {},
-        Result::Err(error) => {
-            let message = sqlite::error_message(&error);
-            print(&message[..]);
-            abort();
-        },
-    }
+    run().unwrap_or_else(|error| {
+        let message = sqlite::error_message(&error);
+        print(&message[..]);
+        abort();
+    });
 }

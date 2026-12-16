@@ -1,7 +1,8 @@
 import /json as j;
+import /unwrap;
 
 fn invalid(text: &[u8]) -> void {
-    match (j::parse::<f64>(text)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+    let _ = j::parse::<f64>(text).unwrap_err();
 }
 
 fn check() -> Result<void, j::Error> {
@@ -15,10 +16,10 @@ fn check() -> Result<void, j::Error> {
     invalid("1e999999999999999");
     invalid("NaN");
     let nan: f64 = bit_cast(0x7ff8000000000001 as u64);
-    match (j::to_vec(&nan)) { Result::Ok(_) => abort(), Result::Err(_) => {}, }
+    let _ = j::to_vec(&nan).unwrap_err();
     Result::Ok(())
 }
 
 fn main() -> void {
-    match (check()) { Result::Ok(()) => {}, Result::Err(_) => abort(), }
+    check().unwrap();
 }

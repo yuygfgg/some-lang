@@ -83,7 +83,7 @@ fn a_stream_cannot_close_while_its_descriptor_is_in_use() {
             net::close(move stream)?;
             io::write_all(fd, "x")
         }
-        fn main() -> void { trial(); }
+        fn main() -> void { let _ = trial(); }
     "#,
     )
     .unwrap();

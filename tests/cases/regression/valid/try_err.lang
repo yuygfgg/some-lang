@@ -12,7 +12,7 @@ fn use_it() -> Result<i64, MyError> {
 }
 
 fn main() -> void {
-    let r = use_it();
+    let _ = use_it();
 }
 
 fn compute() -> i64 {

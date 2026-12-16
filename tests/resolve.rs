@@ -121,7 +121,7 @@ fn same_scope_duplicate_let_is_an_error() {
 fn shadowing_in_a_nested_block_is_allowed() {
     let (_file_id, file, definitions) = parse_with_definitions(
         "shadow.lang",
-        "fn main() -> void { let x = 1; { let x = 2; x; } x; }",
+        "fn main() -> void { let x = 1; { let x = 2; let _ = x; } let _ = x; }",
     );
     let function = fn_named(&file, "main");
     let mut stack = ScopeStack::new(&definitions);
@@ -268,7 +268,7 @@ fn duplicate_names_in_one_pattern_are_errors() {
 fn resolves_local_versus_global_function() {
     let (_file_id, file, definitions) = parse_with_definitions(
         "globals.lang",
-        "fn helper() -> void {} fn main() -> void { let x = 1; helper(); x; }",
+        "fn helper() -> void {} fn main() -> void { let x = 1; helper(); let _ = x; }",
     );
     let main = fn_named(&file, "main");
     let helper = fn_named(&file, "helper");
@@ -631,7 +631,7 @@ fn duplicate_parameters_are_errors() {
 fn loop_item_binding_is_scoped_to_the_loop_body() {
     let (_file_id, file, definitions) = parse_with_definitions(
         "loop-scope.lang",
-        "fn main() -> void { for (item in 0..3) { item; } item; }",
+        "fn main() -> void { for (item in 0..3) { let _ = item; } item; }",
     );
     let function = fn_named(&file, "main");
     let trailing_span = match &function.body.stmts[1].kind {
@@ -656,7 +656,7 @@ fn loop_item_binding_is_scoped_to_the_loop_body() {
 fn a_loop_item_is_visible_inside_the_body() {
     let (_file_id, file, definitions) = parse_with_definitions(
         "loop-inside.lang",
-        "fn main() -> void { for (item in 0..3) { item; } }",
+        "fn main() -> void { for (item in 0..3) { let _ = item; } }",
     );
     let function = fn_named(&file, "main");
     let mut stack = ScopeStack::new(&definitions);

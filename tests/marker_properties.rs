@@ -137,6 +137,7 @@ fn complementary_structural_bounds_do_not_cover_an_unconstrained_parameter() {
 #[test]
 fn cloneable_payloads_with_erased_callbacks_clone_through_generic_enums() {
     let source = r#"
+        import /unwrap;
         struct Callback { call: fn() -> i64; }
         fn answer() -> i64 { 42 }
         impl clone(value: &Callback) -> Callback { Callback { call: answer } }
@@ -145,15 +146,11 @@ fn cloneable_payloads_with_erased_callbacks_clone_through_generic_enums() {
         fn result<T: Clone, E: Clone>(value: &Result<T, E>) -> Result<T, E> { duplicate(value) }
         fn main() -> void {
             let a = Option::Some(Callback { call: answer });
-            match (option(&a)) {
-                Option::Some(cb) => { print_i64((cb.call)()); },
-                Option::None => { abort(); },
-            }
+            let success = option(&a).unwrap();
+            print_i64((success.call)());
             let b: Result<i64, Callback> = Result::Err(Callback { call: answer });
-            match (result(&b)) {
-                Result::Ok(_) => { abort(); },
-                Result::Err(cb) => { print_i64((cb.call)()); },
-            }
+            let error = result(&b).unwrap_err();
+            print_i64((error.call)());
         }
     "#;
     assert_eq!(program::run("clone_callback.lang", source), b"4242");

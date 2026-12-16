@@ -40,7 +40,7 @@ fn yielded_elements_retain_exclusive_access_to_their_own_view() {
     // reference survives. Losing that context would hide the conflict.
     let invalid = source.replace(
         "adjust(&mut right, -1);",
-        "let @it = cells(&mut right); let live = it.next(); it.next(); drop live; drop it;",
+        "let @it = cells(&mut right); let live = it.next(); let _ = it.next(); drop live; drop it;",
     );
     let errors = rejects("live_yielded_cell.lang", &invalid);
     use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};

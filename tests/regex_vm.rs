@@ -11,6 +11,7 @@ fn match_order_lastindex_and_group_spans() {
         "match.lang",
         r##"
         import /regex as re;
+        import /unwrap;
 
         enum Mode { All, Prefix, Full }
 
@@ -18,10 +19,7 @@ fn match_order_lastindex_and_group_spans() {
         // distinct from a participating group whose capture is empty.
         fn show(m: &re::Match) -> void {
             print("[");
-            match (re::lastindex(m)) {
-                Option::Some(i) => print_i64(i as i64),
-                Option::None => print("0"),
-            }
+            print_i64(re::lastindex(m).unwrap_or(0) as i64);
             for (g in 0..re::group_count(re::pattern(m))+1) {
                 print(" ");
                 match (re::span(m, g)) {
@@ -123,7 +121,7 @@ fn match_order_lastindex_and_group_spans() {
         }
 
         fn main() -> void {
-            match (test()) { Result::Ok(()) => {}, _ => abort(), }
+            test().unwrap();
         }
         "##,
     );

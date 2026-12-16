@@ -115,6 +115,8 @@ How a closure captures a variable depends on how the variable will be used later
 The opening example calls `next` explicitly twice. To iterate over all remaining elements, use `for (x in &mut g)`. The loop calls `next` repeatedly until it returns `None`. If `break` exits early, the loop only returns the borrow of `g` when it ends, and the generator itself retains its current progress.
 
 ```some-lang
+import /unwrap;
+
 gen offsets(start: i64, count: i64) -> i64 {
     for (i in 0..count) { yield start + i; }
 }
@@ -125,10 +127,7 @@ fn main() -> void {
         print_i64(x);
         break;
     }
-    match (g.next()) {
-        Option::Some(x) => { print_i64(x); },
-        Option::None => abort(),
-    }
+    print_i64(g.next().unwrap());
     for (x in &mut g) { print_i64(x); }
     match (next(&mut g)) {
         Option::None => { print(" done\n"); },
@@ -261,6 +260,8 @@ Dropping `item` ends the first borrow. The generator can use `saved` again. The 
 To transfer ownership during that suspension, put the frame in a `Box` **before** the first resume. At the first suspension the caller writes 41. After the transfer the generator adds one.
 
 ```some-lang
+import /unwrap;
+
 gen scratch() -> &mut i64 {
     let @n = 0;
     let saved = &mut n;
@@ -271,9 +272,9 @@ gen scratch() -> &mut i64 {
 
 fn main() -> void {
     let @p = boxed(scratch());
-    match (next(&mut *p)) {
-        Option::Some(x) => { *x = 41; },
-        Option::None => abort(),
+    {
+        let x = next(&mut *p).unwrap();
+        *x = 41;
     }
     let @q = move p;
     for (x in &mut *q) { print_i64(*x); }
@@ -285,7 +286,7 @@ fn main() -> void {
 42
 ```
 
-`x` leaves scope at the end of its match arm. Moving `p` to `q` transfers the handle and leaves the frame at its original address, just as moving an [array handle](03-collections.md#moving-an-array-while-an-element-is-borrowed) leaves its buffer in place. At this suspension `unbox(move p)` would move the frame itself and is rejected. Boxing an already self-borrowing inline frame would also require moving it.
+`x` leaves scope at the end of the inner block. Moving `p` to `q` transfers the handle and leaves the frame at its original address, just as moving an [array handle](03-collections.md#moving-an-array-while-an-element-is-borrowed) leaves its buffer in place. At this suspension `unbox(move p)` would move the frame itself and is rejected. Boxing an already self-borrowing inline frame would also require moving it.
 
 ## 5.6 When Can a Generator Frame Move?
 
@@ -345,6 +346,8 @@ Calibrate four readings using a generator that lends out the same bias twice. Af
 Here `zip` is an ordinary `gen` defined in the program. It borrows two cursors and takes a function for advancing each one. Its [selector](01-start.md#19-receiver-selectors-on-ordinary-functions) makes `left.zip(&mut right, f, g)` equivalent to `zip(&mut left, &mut right, f, g)`. Only the left argument gets an automatic borrow.
 
 ```some-lang
+import /unwrap;
+
 gen cells(xs: &mut [i64]) -> &mut i64 {
     for (i in 0..len(&*xs)) { yield &mut xs[i]; }
 }
@@ -384,10 +387,7 @@ fn main() -> void {
     drop paired;
 
     let @tail = move left;
-    match (tail.next()) {
-        Option::Some(x) => { *x = 0; },
-        Option::None => abort(),
-    }
+    *tail.next().unwrap() = 0;
     drop right;
     drop tail;
     for (x in &data[..]) { print_i64(*x); print("\n"); }
@@ -425,7 +425,7 @@ Rust's standard [`Iterator`](https://doc.rust-lang.org/std/iter/trait.Iterator.h
 
 **Unequal inputs** In `zip`, replace the array with `[10, 20, 30]`. Predict the result of `tail.next()` before running the program. How can you make the code handle an exhausted tail?
 
-**Approach** The third attempt still consumes 30, so `tail.next()` returns `None`. The example currently calls `abort()` in that arm. Replace it with an empty block to leave the three readings as 11, 22, and 30.
+**Approach** The third attempt still consumes 30, so `tail.next()` returns `None`. The call to `unwrap()` would abort. Replace the assignment with `match (tail.next()) { Option::Some(x) => { *x = 0; }, Option::None => {}, }` to keep 11, 22 and 30.
 
 **Prefix sums** Implement a generator that produces prefix sums one at a time. For input `[2, 1, 4]`, it should produce 2, 3, and 7 in order. With `take(2)`, it should produce only 2 and 3. For an empty input array, the generator should produce no elements. If only the final total is needed, compare the state that must be retained when using the generator versus using `fold` directly.
 
