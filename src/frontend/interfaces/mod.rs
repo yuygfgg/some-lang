@@ -99,23 +99,17 @@ fn expr_name(expr: &Expr) -> Option<&PathExpr> {
     }
 }
 fn generics_with_hidden(params: &[GenericParam]) -> Vec<GenericParam> {
-    let mut out = params.to_vec();
-    let mut pos = 0;
-    while pos < out.len() {
-        let bounds = std::mem::take(&mut out[pos].bounds);
-        for arg in bounds.into_iter().flat_map(|term| term.args) {
-            if let ConstraintArg::Hidden(param) = arg {
-                out.push(param);
-            }
-        }
-        pos += 1;
-    }
-    out
+    GenericParam::with_hidden(params)
+        .map(|p| GenericParam {
+            name: p.name.clone(),
+            span: p.span,
+            bounds: Vec::new(),
+        })
+        .collect()
 }
 fn param_names(f: &FnDef) -> BTreeSet<String> {
-    generics_with_hidden(&f.generics)
-        .into_iter()
-        .map(|p| p.name)
+    GenericParam::with_hidden(&f.generics)
+        .map(|p| p.name.clone())
         .collect()
 }
 #[derive(Default, Clone)]

@@ -1,0 +1,63 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { before, test } = require("node:test");
+const onig = require("vscode-oniguruma");
+const { Registry, INITIAL } = require("vscode-textmate");
+
+const manifest = require("../package.json");
+const [grammar] = manifest.contributes.grammars;
+let language;
+
+before(async () => {
+    await onig.loadWASM(fs.readFileSync(require.resolve("vscode-oniguruma/release/onig.wasm")));
+    const registry = new Registry({
+        onigLib: Promise.resolve(onig),
+        loadGrammar: async () => require("../" + grammar.path),
+    });
+    language = await registry.loadGrammar(grammar.scopeName);
+});
+
+function tokens(source) {
+    let stack = INITIAL;
+    return source.split("\n").flatMap(line => {
+        const result = language.tokenizeLine(line, stack);
+        stack = result.ruleStack;
+        return result.tokens.map(token => [
+            line.slice(token.startIndex, token.endIndex),
+            token.scopes.at(-1),
+        ]);
+    });
+}
+
+test("uses the compiler's reserved words and primitive type names", () => {
+    const source = fs.readFileSync(require.resolve("../../../src/frontend/token.rs"), "utf8");
+    const names = [...source.matchAll(/^\s*\w+\s*=>\s*"(\w+)",/gm)];
+    assert.ok(names.length > 0);
+    for (const [, name] of names) {
+        assert.match(tokens(name)[0][1], /^(keyword|constant\.language|storage\.type)\./, name);
+    }
+});
+
+test("distinguishes ranges, literals and generic functions", () => {
+    const parts = tokens("fn read<T>() { 0..10; 4.5e-3; 0xA_B; 0b10; }");
+    const numbers = parts.filter(([, scope]) => scope.startsWith("constant.numeric"));
+    assert.deepEqual(numbers.map(([text]) => text), ["0", "10", "4.5e-3", "0xA_B", "0b10"]);
+    assert.equal(new Map(parts).get("read"), "entity.name.function.some-lang");
+});
+
+test("contextual words can also name values", () => {
+    const parts = tokens("private n: i64; owned interface I; no_park model {}");
+    const modifiers = parts.filter(([, scope]) => scope === "storage.modifier.some-lang");
+    assert.deepEqual(modifiers.map(([text]) => text), ["private", "owned", "no_park", "model"]);
+    assert.ok(tokens("let model = 1;").every(([, scope]) => scope !== "storage.modifier.some-lang"));
+});
+
+test("raw strings preserve comments, escapes and unmatched fences across lines", () => {
+    const parts = tokens('r##"// "\\n"#\ntrue"##; /* false */ "ok\\n" // done');
+    const scopes = new Map(parts);
+    assert.equal(scopes.get('// "\\n"#'), "string.quoted.other.raw.some-lang");
+    assert.equal(scopes.get("true"), "string.quoted.other.raw.some-lang");
+    assert.equal(scopes.get(" false "), "comment.block.some-lang");
+    assert.equal(scopes.get("\\n"), "constant.character.escape.some-lang");
+    assert.equal(scopes.get("// done"), "comment.line.double-slash.some-lang");
+});

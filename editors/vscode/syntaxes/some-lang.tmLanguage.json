@@ -1,0 +1,71 @@
+{
+  "scopeName": "source.some-lang",
+  "patterns": [
+    {
+      "name": "comment.line.double-slash.some-lang",
+      "match": "//.*$"
+    },
+    {
+      "name": "comment.block.some-lang",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "string.quoted.other.raw.some-lang",
+      "begin": "\\br(#*)\"",
+      "end": "\"\\1"
+    },
+    {
+      "name": "string.quoted.double.some-lang",
+      "begin": "\"",
+      "end": "\"|$",
+      "patterns": [
+        { "name": "constant.character.escape.some-lang", "match": "\\\\[nrt0\"\\\\]" },
+        { "name": "invalid.illegal.escape.some-lang", "match": "\\\\." }
+      ]
+    },
+    {
+      "name": "constant.numeric.some-lang",
+      "match": "\\b(?:0x[0-9a-fA-F_]+|0b[01_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)\\b"
+    },
+    {
+      "name": "constant.language.boolean.some-lang",
+      "match": "\\b(true|false)\\b"
+    },
+    {
+      "name": "storage.type.primitive.some-lang",
+      "match": "\\b(bool|void|never|[iu](8|16|32|64)|usize|f32|f64)\\b"
+    },
+    {
+      "name": "keyword.control.some-lang",
+      "match": "\\b(break|continue|else|for|if|in|match|return|while|yield)\\b"
+    },
+    {
+      "match": "\\b(fn|gen)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+      "captures": {
+        "1": { "name": "keyword.other.some-lang" },
+        "2": { "name": "entity.name.function.some-lang" }
+      }
+    },
+    {
+      "name": "keyword.other.some-lang",
+      "match": "\\b(as|drop|dyn|enum|export|extern|fn|gen|impl|import|interface|let|move|mut|struct|unsafe|vacant|with)\\b"
+    },
+    {
+      "name": "storage.modifier.some-lang",
+      "match": "\\b(?:private(?=\\s+\\w+\\s*:)|owned(?=\\s+interface\\b)|no_park(?=\\s+model\\b)|model(?=\\s*\\{))"
+    },
+    {
+      "name": "entity.name.function.some-lang",
+      "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*(?:\\(|::<))"
+    },
+    {
+      "name": "entity.name.type.some-lang",
+      "match": "\\b[A-Z][A-Za-z_0-9]*\\b"
+    },
+    {
+      "name": "keyword.operator.some-lang",
+      "match": "::|\\.\\.|->|=>|[-+*/%=<>!&|^~?@]"
+    }
+  ]
+}

@@ -8944,21 +8944,11 @@ fn sanitize_type_text(input: &str, types: &TypeInterner, definitions: &Definitio
         let rest = &input[index..];
         if let Some((raw, end)) = parse_id_after(rest, "GenericParamId(") {
             let parameter = crate::ids::GenericParamId::from_u32(raw);
-            let generics = definitions
-                .values()
-                .flat_map(|value| &value.generics)
-                .chain(
-                    definitions
-                        .type_names()
-                        .filter_map(|(_, id)| definitions.type_def(id))
-                        .flat_map(|ty| &ty.generics),
-                );
-            let name = generics
-                .into_iter()
-                .find(|p| p.id == parameter)
-                .and_then(|p| definitions.symbol_name(p.name))
-                .unwrap_or("generic type");
-            output.push_str(name);
+            output.push_str(
+                definitions
+                    .generic_name(parameter)
+                    .unwrap_or("generic type"),
+            );
             index += end;
             continue;
         }
@@ -8992,7 +8982,7 @@ fn sanitize_type_text(input: &str, types: &TypeInterner, definitions: &Definitio
         if rest.starts_with("TypeId(") {
             if let Some((raw, end)) = parse_id_after(rest, "TypeId(") {
                 let id = crate::ids::TypeId::from_u32(raw);
-                output.push_str(&describe_type_id(id, types, definitions));
+                output.push_str(&types.describe(id, definitions, |name| name));
                 index += end;
                 continue;
             }
@@ -9030,75 +9020,4 @@ fn take_angle_group(input: &str) -> Option<(&str, usize)> {
         }
     }
     None
-}
-
-fn describe_type_id(
-    id: crate::ids::TypeId,
-    types: &TypeInterner,
-    definitions: &Definitions,
-) -> String {
-    match types.get(id) {
-        Some(TypeKind::Bool) => "bool".to_owned(),
-        Some(TypeKind::Void) => "void".to_owned(),
-        Some(TypeKind::Never) => "never".to_owned(),
-        Some(TypeKind::Integer(integer)) => format!("{integer:?}").to_lowercase(),
-        Some(TypeKind::Float(float)) => format!("{float:?}").to_lowercase(),
-        Some(TypeKind::Tuple(elements)) => {
-            let parts = elements
-                .iter()
-                .map(|element| describe_type_id(*element, types, definitions))
-                .collect::<Vec<_>>();
-            format!("({})", parts.join(", "))
-        }
-        Some(TypeKind::InlineArray { element, length }) => format!(
-            "[{}; {length}]",
-            describe_type_id(*element, types, definitions)
-        ),
-        Some(TypeKind::Slice { element }) => {
-            format!("[{}]", describe_type_id(*element, types, definitions))
-        }
-        Some(TypeKind::Reference { mode, target }) => {
-            let target = describe_type_id(*target, types, definitions);
-            match mode {
-                crate::types::RefMode::Shared => format!("&{target}"),
-                crate::types::RefMode::Exclusive => format!("&mut {target}"),
-            }
-        }
-        Some(TypeKind::Nominal {
-            definition,
-            arguments,
-        }) => {
-            let name = definitions
-                .type_name(*definition)
-                .unwrap_or("unknown")
-                .to_owned();
-            if arguments.is_empty() {
-                name
-            } else {
-                let parts = arguments
-                    .iter()
-                    .map(|argument| describe_type_id(*argument, types, definitions))
-                    .collect::<Vec<_>>();
-                format!("{name}<{}>", parts.join(", "))
-            }
-        }
-        Some(TypeKind::Function(signature)) => {
-            if let Some(signature) = types.callable(*signature) {
-                let parameters = signature
-                    .parameters
-                    .iter()
-                    .map(|parameter| describe_type_id(parameter.passing_type, types, definitions))
-                    .collect::<Vec<_>>();
-                let result = describe_type_id(signature.result, types, definitions);
-                format!("fn({}) -> {result}", parameters.join(", "))
-            } else {
-                "fn(...)".to_owned()
-            }
-        }
-        Some(TypeKind::Closure { .. }) => "closure".to_owned(),
-        Some(TypeKind::GeneratorFrame { .. }) => "generator".to_owned(),
-        Some(TypeKind::Parameter(_)) => "generic type".to_owned(),
-        Some(TypeKind::Internal(_)) => "internal type".to_owned(),
-        None => "unknown type".to_owned(),
-    }
 }

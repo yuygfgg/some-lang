@@ -1,0 +1,108 @@
+{
+  "name": "some-lang",
+  "displayName": "some-lang",
+  "description": "Highlight, complete, and check some-lang code with the some-lang compiler.",
+  "version": "0.1.0",
+  "publisher": "some-lang",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yuygfgg/some-lang.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "main": "./dist/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "some-lang",
+        "aliases": [
+          "some-lang"
+        ],
+        "extensions": [
+          ".lang"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "some-lang",
+        "scopeName": "source.some-lang",
+        "path": "./syntaxes/some-lang.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "some-lang.restartServer",
+        "category": "some-lang",
+        "title": "Restart Language Server"
+      }
+    ],
+    "configurationDefaults": {
+      "[some-lang]": {
+        "editor.semanticHighlighting.enabled": true
+      }
+    },
+    "configuration": {
+      "title": "some-lang",
+      "properties": {
+        "some-lang.server.path": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Required. Set the absolute path to the some-lang-lsp executable in User Settings."
+        },
+        "some-lang.server.stdRoot": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Required. Set the absolute path to the standard library directory that contains some.toml in User Settings."
+        },
+        "some-lang.server.meta": {
+          "type": "string",
+          "scope": "machine",
+          "default": "interpreted",
+          "enum": ["interpreted", "off", "full"],
+          "enumDescriptions": [
+            "Run source transformations in the MIR interpreter. Skip native builds and stop at a C call if execution reaches it.",
+            "Skip all source transformations.",
+            "Allow C calls and native builds from project manifests during editing. Use only for trusted projects. Native code can modify files."
+          ],
+          "description": "Control which source transformations the server can run in trusted workspaces."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/extension.ts --platform=node --target=node20 --bundle --external:vscode --outfile=dist/extension.js",
+    "test": "tsc --outDir dist/test --rootDir src && node --test test/*.test.js",
+    "test:vscode": "npm run build && sh test/vscode.sh",
+    "vscode:prepublish": "npm run build -- --minify",
+    "package": "npx --yes @vscode/vsce@4.1.1 package --skip-license"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.100.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.3",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  }
+}

@@ -8,13 +8,17 @@ use std::{
 };
 
 use super::{
-    check_root, compile_loaded, execute_checked_with_location, load_file,
+    check_root, compile_loaded,
+    editor::{self, MetaMode, ENTRY},
+    execute_checked_with_location, load_file,
     services::{Expansion, Fragment, Services, MAX_PACKET},
     CompileFailure, CompileStage, Execution, Packages, Root,
 };
 use crate::{
     analysis::AnalysisLimits,
-    diagnostic::{Diagnostic, DiagnosticCode, RelatedSpan, ResourceLimitCode, TypeCode},
+    diagnostic::{
+        Diagnostic, DiagnosticCode, InternalCode, RelatedSpan, ResourceLimitCode, TypeCode,
+    },
     frontend::{
         ast,
         lexer::lex,
@@ -42,8 +46,8 @@ const EXECUTION_LIMITS: ExecutionLimits = ExecutionLimits {
 };
 
 pub(super) struct Session<'a> {
-    pub std_root: Option<&'a Path>,
     pub meta_checks: bool,
+    pub editor: Option<editor::Snapshot<'a>>,
     packages: Packages,
     pub completed: BTreeMap<PathBuf, FileId>,
     active: BTreeSet<PathBuf>,
@@ -57,6 +61,14 @@ pub(super) struct Session<'a> {
 
 fn failure(diagnostics: Vec<Diagnostic>) -> CompileFailure {
     CompileFailure::new(CompileStage::Expand, diagnostics)
+}
+
+fn unavailable(at: Span, message: &str) -> CompileFailure {
+    failure(vec![Diagnostic::new(
+        DiagnosticCode::Internal(InternalCode::NotImplemented),
+        message,
+        at,
+    )])
 }
 
 fn rejected(at: Span, message: impl Into<String>) -> CompileFailure {
@@ -76,10 +88,10 @@ fn limit(at: Span, message: &str) -> CompileFailure {
 }
 
 impl<'a> Session<'a> {
-    pub fn new(std_root: Option<&'a Path>, packages: Packages, link: &'a LinkInputs) -> Self {
+    pub fn new(packages: Packages, link: &'a LinkInputs) -> Self {
         Self {
-            std_root,
             meta_checks: false,
+            editor: None,
             packages,
             link,
             completed: BTreeMap::new(),
@@ -89,6 +101,21 @@ impl<'a> Session<'a> {
             invocations: 0,
             generated: 0,
             snapshots: 0,
+        }
+    }
+
+    /// The wrapper for a transformation has its own isolated import graph.
+    /// Only target modules belong in the editor's symbol index.
+    fn target_report(&mut self) -> Option<&mut editor::Report> {
+        if !self.active.is_empty() {
+            return None;
+        }
+        Some(self.editor.as_mut()?.report)
+    }
+
+    pub fn record_import(&mut self, from: Span, target: FileId) {
+        if let Some(report) = self.target_report() {
+            report.imports.entry(from.file).or_default().push(target);
         }
     }
 
@@ -136,10 +163,15 @@ impl<'a> Session<'a> {
                 format!("cyclic expansion dependency through '{}'", path.display()),
             ));
         }
+        let original = file;
         let container = self.wrappers.remove(&file);
         let template = container.is_some().then_some(file);
         for round in 0..=MAX_ROUNDS {
-            let mut lexed = lex(file, sources.text(file).expect("loaded source"));
+            let text = sources.text(file).expect("loaded source");
+            let mut lexed = match &mut self.editor {
+                Some(editor) if file == ENTRY => editor.lex_entry(text),
+                _ => lex(file, text),
+            };
             // The parser uses unspellable names for compiler-owned bindings.
             // Expanded source retains the human-readable spelling.
             for token in &mut lexed.tokens {
@@ -156,6 +188,17 @@ impl<'a> Session<'a> {
                 }
             }
             let mut parsed = parse_lexed(file, lexed);
+            // Preserve the unexpanded syntax if evaluation fails. On success
+            // the final syntax replaces it before name qualification begins.
+            if let Some(report) = self.target_report() {
+                if file == original || parsed.sites.is_empty() {
+                    report.parsed.remove(&original);
+                    report.parsed.insert(file, parsed.file.clone());
+                    if original == ENTRY {
+                        report.entry = file;
+                    }
+                }
+            }
             // Recovery must not start another transformation or cache a
             // partially parsed module as a completed expansion.
             if parsed.has_errors() || !allow_expansion && !parsed.sites.is_empty() {
@@ -168,6 +211,7 @@ impl<'a> Session<'a> {
                     parsed.file.imports.push(ast::Import {
                         path: "/meta".into(),
                         alias: Some("<__meta>".into()),
+                        alias_span: None,
                         exported: false,
                         span: Span::empty(file, 0),
                     });
@@ -176,6 +220,17 @@ impl<'a> Session<'a> {
                 }
                 return Ok(parsed);
             };
+            if let Some(editor) = &self.editor {
+                if editor.meta == MetaMode::Off {
+                    return Err(unavailable(
+                        first.span,
+                        "source transformations are disabled in the editor",
+                    ));
+                }
+                if Instant::now() >= editor.deadline {
+                    return Err(limit(first.span, "editor transformation deadline exceeded"));
+                }
+            }
             if round == MAX_ROUNDS {
                 return Err(limit(first.span, "source expansion round limit exceeded"));
             }
@@ -336,7 +391,11 @@ fn __invoke() -> void {
             check_root(program, &AnalysisLimits::default(), Root::Expansion).map_err(failure)?;
         // Compiling a nested header may already have allocated fresh names.
         let mut services = Services::new(input.clone(), self.fresh, header);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = self.editor.as_ref().map_or_else(
+            || Instant::now() + Duration::from_secs(60),
+            |editor| editor.deadline,
+        );
+        let editor_mode = self.editor.as_ref().map(|e| e.meta);
         let (outcome, location) = execute_checked_with_location(
             &checked,
             EXECUTION_LIMITS,
@@ -345,6 +404,7 @@ fn __invoke() -> void {
                 services: &mut services,
                 deadline,
                 checks: self.meta_checks,
+                editor_mode,
             },
         );
         match outcome {
@@ -356,6 +416,12 @@ fn __invoke() -> void {
             ExecutionOutcome::Aborted { reason, span, .. } => {
                 Err(rejected(span, format!("transformation aborted: {reason}")))
             }
+            ExecutionOutcome::Unsupported {
+                feature: crate::runtime::UnsupportedFeature::ForeignCall, ..
+            } if editor_mode == Some(MetaMode::Interpreted) => Err(unavailable(
+                header,
+                "this transformation called a foreign function. Full expansion requires a trusted project and --meta full",
+            )),
             ExecutionOutcome::Stalled { .. } => {
                 Err(limit(header, "transformation execution stalled"))
             }

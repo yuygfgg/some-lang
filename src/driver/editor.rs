@@ -1,0 +1,257 @@
+//! Check open documents with the compiler's module and expansion session.
+//! The default interpreter has no foreign host. Never execute the target main.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::analysis::AnalysisLimits;
+use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode};
+use crate::frontend::{ast, lexer, parse_lexed, parser, token::Token, LexOutput};
+use crate::ids::{FileId, Span};
+use crate::package::{sdk, Packages};
+use crate::source::SourceMap;
+
+use super::{
+    check_in_place, compile_loaded, modules::load_module, prioritize_diagnostics, CompiledProgram,
+    Root, Session,
+};
+
+/// Control execution of transformation functions during editor checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetaMode {
+    /// Parse transformation sites without invoking them.
+    Off,
+    /// Run checked transformations in the MIR interpreter without a C host.
+    #[default]
+    Interpreted,
+    /// Permit native builds and foreign calls for trusted projects.
+    Full,
+}
+
+/// The document passed to [`check`] is the first source in its snapshot.
+pub const ENTRY: FileId = FileId::from_u32(0);
+
+/// All file IDs and spans belong to this snapshot.
+#[derive(Debug)]
+pub struct Report {
+    /// The entry syntax after expansion. Use ENTRY for the document text.
+    pub entry: FileId,
+    pub sources: SourceMap,
+    /// Tokens and comment ranges for [`ENTRY`] before parsing.
+    pub tokens: Vec<Token>,
+    pub comments: Vec<Span>,
+    /// Module syntax before name qualification and interface elaboration.
+    pub parsed: BTreeMap<FileId, ast::File>,
+    /// Resolved prefix of each module's explicit imports, in source order.
+    pub imports: BTreeMap<FileId, Vec<FileId>>,
+    /// Modules that expose public names without a written import.
+    pub prelude: Vec<FileId>,
+    /// SDK declarations for compiler-provided builtins. These files use
+    /// interface syntax and do not contribute application definitions.
+    pub builtins: BTreeSet<FileId>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Available after successful lowering, even if ownership checking fails.
+    pub program: Option<CompiledProgram>,
+}
+
+/// Normalize an absolute document path for use as a buffer key. Resolve
+/// symlinks in the existing prefix even if the file has never been saved.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    for prefix in path.ancestors() {
+        if let Ok(mut resolved) = prefix.canonicalize() {
+            for part in path.strip_prefix(prefix).unwrap().components() {
+                if part == Component::ParentDir {
+                    resolved.pop();
+                } else {
+                    resolved.push(part);
+                }
+            }
+            return resolved;
+        }
+    }
+    path.to_owned()
+}
+
+/// Validate the SDK and its dependencies before opening a protocol connection.
+pub fn validate_std_root(root: &Path) -> Result<(), String> {
+    Packages::validate_sdk(root)
+}
+
+/// Check an entry using the nearest package manifest and the selected SDK.
+/// Supply absolute, normalized paths. An open buffer overrides a file on disk
+/// and can name a file that has never been saved.
+pub fn check(path: &Path, buffers: &BTreeMap<PathBuf, String>, std_root: &Path) -> Report {
+    check_with_meta(path, buffers, std_root, MetaMode::default())
+}
+
+/// Check the current unsaved snapshot with the selected transformation policy.
+pub fn check_with_meta(
+    path: &Path,
+    buffers: &BTreeMap<PathBuf, String>,
+    std_root: &Path,
+    meta: MetaMode,
+) -> Report {
+    let mut sources = SourceMap::new();
+    let mut report = Report {
+        entry: ENTRY,
+        sources: SourceMap::new(),
+        tokens: Vec::new(),
+        comments: Vec::new(),
+        parsed: BTreeMap::new(),
+        imports: BTreeMap::new(),
+        prelude: Vec::new(),
+        builtins: BTreeSet::new(),
+        diagnostics: Vec::new(),
+        program: None,
+    };
+    let sdk = sdk::Sdk::external(std_root);
+    let interfaces: Vec<_> = crate::types::prelude::FILES
+        .iter()
+        .map(|name| sdk.prelude(name))
+        .collect();
+    let snapshot = Snapshot {
+        buffers,
+        meta,
+        report: &mut report,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let errors = match snapshot.compile(
+        &mut sources,
+        path,
+        std_root,
+        interfaces.iter().any(|p| p == path),
+    ) {
+        Ok(None) => Vec::new(),
+        Ok(Some(mut program)) => {
+            let errors = if program.entry_main().is_some() {
+                check_in_place(&mut program, &AnalysisLimits::default(), Root::Target).err()
+            } else {
+                None
+            };
+            report.program = Some(program);
+            errors.unwrap_or_default()
+        }
+        Err(errors) => errors,
+    };
+    report.diagnostics = prioritize_diagnostics(errors);
+    // LSP clients only have the original documents, never the transient
+    // wrapper programs or generated snapshots used by the compiler.
+    for error in &mut report.diagnostics {
+        error.primary = sources.original_span(error.primary);
+        for label in &mut error.related {
+            label.span = sources.original_span(label.span);
+        }
+    }
+    report.sources = sources;
+    report.index_prelude(&sdk, interfaces, buffers);
+    report
+}
+
+impl Report {
+    /// Reuse modules from this check. The compiler loads output functions on
+    /// demand, but completion needs their declarations before the first call.
+    fn index_prelude(
+        &mut self,
+        sdk: &sdk::Sdk,
+        interfaces: Vec<PathBuf>,
+        buffers: &BTreeMap<PathBuf, String>,
+    ) {
+        for member in [sdk::CLONE, sdk::OUTPUT] {
+            if let Some(id) = self.index_file(&sdk.prelude(member), buffers, parser::parse_source) {
+                self.prelude.push(id);
+            }
+        }
+        for path in interfaces {
+            if let Some(id) = self.index_file(&path, buffers, parser::parse_prelude) {
+                self.builtins.insert(id);
+            }
+        }
+    }
+
+    fn index_file(
+        &mut self,
+        path: &Path,
+        buffers: &BTreeMap<PathBuf, String>,
+        parse: fn(FileId, &str) -> parser::ParseOutput,
+    ) -> Option<FileId> {
+        if let Some(&id) = self
+            .parsed
+            .keys()
+            .find(|&&id| self.sources.file_name(id).map(Path::new) == Some(path))
+        {
+            return Some(id);
+        }
+        let buffer = buffers.get(path).map(String::as_str);
+        let file = load_module(&mut self.sources, path, buffer).ok()?;
+        let syntax = parse(file, self.sources.text(file)?);
+        self.parsed.insert(file, syntax.file);
+        Some(file)
+    }
+}
+
+pub(super) struct Snapshot<'a> {
+    pub buffers: &'a BTreeMap<PathBuf, String>,
+    pub meta: MetaMode,
+    pub deadline: Instant,
+    pub report: &'a mut Report,
+}
+
+impl Snapshot<'_> {
+    fn compile(
+        mut self,
+        sources: &mut SourceMap,
+        path: &Path,
+        std_root: &Path,
+        builtin: bool,
+    ) -> Result<Option<CompiledProgram>, Vec<Diagnostic>> {
+        let buffer = self.buffers.get(path).map(String::as_str);
+        let entry = load_module(sources, path, buffer).map_err(|error| vec![error])?;
+        if builtin {
+            // A file reached by Go to Definition is an interface fragment,
+            // not a module with executable bodies.
+            let lexed = self.lex_entry(sources.text(entry).unwrap());
+            let parsed = parser::parse_prelude_lexed(entry, lexed);
+            self.report.parsed.insert(entry, parsed.file);
+            return if parsed.diagnostics.is_empty() {
+                Ok(None)
+            } else {
+                Err(parsed.diagnostics)
+            };
+        }
+        let packages = Packages::for_editor(path, std_root).map_err(|message| {
+            // Retain syntax and lexical diagnostics when a manifest is broken.
+            let lexed = self.lex_entry(sources.text(entry).unwrap());
+            let parsed = parse_lexed(entry, lexed);
+            self.report.parsed.insert(entry, parsed.file);
+            let mut errors = parsed.diagnostics;
+            errors.push(Diagnostic::new(
+                DiagnosticCode::Internal(InternalCode::Io),
+                message,
+                Span::empty(entry, 0),
+            ));
+            errors
+        })?;
+        let inputs = Default::default();
+        let mut session = Session::new(packages, &inputs);
+        session.editor = Some(self);
+        compile_loaded(sources, entry, path, &mut session)
+            .map(Some)
+            .map_err(super::CompileFailure::into_diagnostics)
+    }
+
+    pub fn lex_entry(&mut self, text: &str) -> LexOutput {
+        let (lexed, comments) = lexer::lex_with_comments(ENTRY, text);
+        self.report.tokens = lexed.tokens.clone();
+        self.report.comments = comments;
+        lexed
+    }
+
+    pub fn unsaved_path(&self, path: &Path) -> Option<PathBuf> {
+        let normalized = normalize_path(path);
+        self.buffers.contains_key(&normalized).then_some(normalized)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -128,6 +128,11 @@ impl SourceFile {
         self.line_starts.len()
     }
 
+    /// Byte offset of the first character of a zero-based line.
+    pub fn line_start(&self, line: u32) -> Option<u32> {
+        self.line_starts.get(line as usize).copied()
+    }
+
     pub fn line_col(&self, byte: u32) -> Option<LineColumn> {
         if byte as usize > self.text.len() {
             return None;
@@ -145,7 +150,7 @@ impl SourceFile {
 
     /// Text of a zero-based line, without its terminating newline.
     pub fn line_text(&self, line: u32) -> Option<&str> {
-        let start = *self.line_starts.get(line as usize)? as usize;
+        let start = self.line_start(line)? as usize;
         let end = self
             .line_starts
             .get(line as usize + 1)
@@ -304,11 +309,49 @@ impl SourceMap {
     }
 
     /// Resolve copied text and generated headers through every expansion round.
-    pub(crate) fn original_span(&self, mut span: Span) -> Span {
+    pub fn original_span(&self, mut span: Span) -> Span {
         while let Some((origin, _)) = self.origin(span) {
             span = origin;
         }
         span
+    }
+
+    /// Map both ends of a range that can cross several expansion fragments.
+    /// A generated or reordered range falls back to the origin of its start.
+    pub fn original_range(&self, span: Span) -> Span {
+        let start = self.original_span(span);
+        if start.file == span.file || span.is_empty() {
+            return start;
+        }
+        let end = self.original_span(Span::empty(span.file, span.end));
+        if end.file == start.file && end.end >= start.end {
+            Span {
+                end: end.end,
+                ..start
+            }
+        } else {
+            start
+        }
+    }
+
+    /// Original ranges copied verbatim into an expanded module. An editor can
+    /// use these to distinguish preserved language input from opaque DSL text.
+    pub fn copied_spans(&self, file: FileId) -> impl Iterator<Item = Span> + '_ {
+        self.file(file)
+            .into_iter()
+            .flat_map(|source| &source.origins)
+            .filter_map(|part| {
+                let OriginKind::Copied(mut span) = part.kind else {
+                    return None;
+                };
+                while let Some((origin, generated)) = self.origin(span) {
+                    if generated.is_some() || origin.len() != span.len() {
+                        return None;
+                    }
+                    span = origin;
+                }
+                Some(span)
+            })
     }
 
     pub fn file_name(&self, id: FileId) -> Option<&str> {

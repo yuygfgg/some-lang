@@ -1,0 +1,97 @@
+# some-lang for VS Code
+
+The extension provides semantic highlighting, completion, signature help,
+inlay hints, hover information, diagnostics, Go to Definition, and the
+document outline.
+The VSIX contains the client and a TextMate grammar. Configure the server
+executable and standard library separately.
+
+## Install from source
+
+Use VS Code 1.100 or later, Node.js 22 or later, npm, and the repository's
+Rust toolchain. Run these commands from the repository root.
+
+```sh
+cargo build --release --locked -p some-lang-lsp
+cd editors/vscode
+npm ci
+npm run package
+code --install-extension some-lang-0.1.0.vsix
+```
+
+## Configure the server
+
+Both paths are required. Set them in **User Settings** on the machine
+that runs the extension. Use absolute paths to existing files and directories.
+
+1. Run **Preferences: Open User Settings (JSON)** in the Command Palette.
+2. Add both settings below.
+3. Replace `/path/to/some-lang` with the absolute path to your checkout.
+4. Save the settings.
+5. Open a `.lang` file in a trusted workspace.
+
+```json
+{
+    "some-lang.server.path": "/path/to/some-lang/target/release/some-lang-lsp",
+    "some-lang.server.stdRoot": "/path/to/some-lang/std"
+}
+```
+
+| Setting | Value |
+| --- | --- |
+| `some-lang.server.path` | Absolute path to the executable file. The extension does not search `PATH`. |
+| `some-lang.server.stdRoot` | Absolute path to the standard library directory that contains a readable `some.toml`. |
+| `some-lang.server.meta` | Select which source transformations the server can run. The default is `interpreted`. |
+
+The extension restarts the server when you change a setting. After a
+rebuild, run **some-lang: Restart Language Server** in the Command Palette.
+Open **Output** and select **some-lang** to read startup errors.
+
+## Check a project
+
+Save new files with the `.lang` extension. The server checks unsaved edits
+in open files and uses the nearest `some.toml` to resolve dependencies.
+
+### Source transformations
+
+The server can run `@(...)` transformations as you edit. All expansions in
+one editor check share a 10-second execution deadline. Set
+`some-lang.server.meta` in **User Settings** to select a mode.
+
+| Mode | Behavior |
+| --- | --- |
+| `interpreted` | Run transformations in the MIR interpreter with compiler limits. Skip native builds. Stop a transformation if execution reaches a C call. |
+| `off` | Skip all transformations. Code that depends on generated declarations may lack type information. |
+| `full` | Allow transformations to call C functions and trigger native builds from project manifests. |
+
+In `interpreted` mode, a C call in a branch that the transformation skips
+does not prevent expansion.
+
+**Use `full` only for trusted projects.** Native builds and C calls can
+modify files or start processes before you save a change. The setting
+applies to all trusted workspaces on the machine. Return to `interpreted`
+when you finish.
+
+## Test the extension
+
+Run `npm test` in `editors/vscode` to check TypeScript, path validation,
+and the grammar.
+
+To test the server in a separate VS Code profile, pass the desktop
+executable to `npm run test:vscode`. The test builds a debug server and
+sets both paths in a temporary profile. It opens a temporary file, checks
+editor commands and diagnostics, and restarts the server.
+
+```sh
+npm run test:vscode -- "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
+```
+
+On Linux, use the desktop executable in your VS Code installation, such as
+`/usr/share/code/code`.
+
+To test the installed extension, add the path to the VSIX as the second
+argument. This test requires the `code` command on `PATH`.
+
+```sh
+npm run test:vscode -- "/Applications/Visual Studio Code.app/Contents/MacOS/Code" ./some-lang-0.1.0.vsix
+```

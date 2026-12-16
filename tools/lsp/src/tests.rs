@@ -1,0 +1,494 @@
+//! Exercise editor queries against real compiler snapshots.
+
+use super::{features::Snapshot, highlight, positions};
+use lsp_types::{
+    HoverContents, InlayHintKind, InlayHintLabel, MarkedString, ParameterLabel, Position, Range,
+    Url,
+};
+use std::collections::BTreeMap;
+
+fn check(source: &str, modules: &[(&str, &str)]) -> Snapshot {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("main.lang");
+    let mut buffers = BTreeMap::from([(main.clone(), source.to_string())]);
+    for (file, text) in modules {
+        buffers.insert(root.join(file), text.to_string());
+    }
+    let uris = buffers
+        .keys()
+        .map(|path| (path.clone(), Url::from_file_path(path).unwrap()))
+        .collect();
+    let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    Snapshot::check(&main, &buffers, &sdk, uris, Default::default())
+}
+
+fn after(snapshot: &Snapshot, prefix: &str) -> Position {
+    let offset = snapshot.file().text().rfind(prefix).unwrap() + prefix.len();
+    positions::position(snapshot.file(), offset as u32).unwrap()
+}
+
+fn hover(snapshot: &Snapshot, prefix: &str) -> String {
+    let result = snapshot.hover(after(snapshot, prefix)).unwrap();
+    let HoverContents::Scalar(MarkedString::LanguageString(code)) = result.contents else {
+        panic!()
+    };
+    code.value
+}
+
+fn labels(snapshot: &Snapshot, prefix: &str) -> Vec<String> {
+    snapshot
+        .completions(after(snapshot, prefix))
+        .into_iter()
+        .map(|c| c.label)
+        .collect()
+}
+
+fn type_hints(snapshot: &Snapshot, range: Range) -> Vec<(Position, String)> {
+    snapshot
+        .inlay_hints(range)
+        .into_iter()
+        .map(|hint| {
+            assert_eq!(hint.kind, Some(InlayHintKind::TYPE));
+            assert!(hint.text_edits.is_none());
+            let InlayHintLabel::String(label) = hint.label else {
+                panic!()
+            };
+            (hint.position, label)
+        })
+        .collect()
+}
+
+#[test]
+fn type_hints_follow_unannotated_let_bindings_in_source_order() {
+    let snapshot = check(
+        "fn pair() -> (i64, bool) { (7, true) }
+         fn main() -> void {
+             /* 🦀 */ let @z = [1, 2];
+             let (n, flag) = pair();
+             let explicit: i64 = n;
+             let (a, b): (i64, bool) = pair();
+             let _ = explicit;
+             { let n = &z[..]; }
+             for (item in &z[..]) { }
+         }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let full = Range::new(Position::default(), after(&snapshot, "}"));
+    let expected = [
+        (after(&snapshot, "@z"), ": Array<i64>".to_owned()),
+        (after(&snapshot, "(n"), ": i64".to_owned()),
+        (after(&snapshot, "flag"), ": bool".to_owned()),
+        (after(&snapshot, "let n"), ": &[i64]".to_owned()),
+    ];
+    assert_eq!(type_hints(&snapshot, full), expected);
+    let part = Range::new(expected[1].0, expected[3].0);
+    assert_eq!(type_hints(&snapshot, part), expected[1..3]);
+}
+
+#[test]
+fn hints_do_not_guess_types_when_lowering_failed() {
+    let snapshot = check("fn main() -> void { let value = unknown(); }", &[]);
+    assert!(!snapshot.diagnostics.is_empty());
+    assert!(snapshot
+        .inlay_hints(Range::new(Position::default(), after(&snapshot, "}")))
+        .is_empty());
+}
+
+#[test]
+fn lookup_obeys_local_scopes_and_initializer_order() {
+    let snapshot = check(
+        "fn read(x: i64) -> i64 {
+        { let x = x > 0; let condition = x; }
+        x
+    }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert_eq!(hover(&snapshot, "let x = x"), "x: i64");
+    assert_eq!(hover(&snapshot, "condition = x"), "let x: bool");
+    assert_eq!(hover(&snapshot, "x"), "x: i64");
+    let position = after(&snapshot, "condition = x");
+    let location = snapshot.definition(position).unwrap();
+    assert_eq!(location.range.start, after(&snapshot, "{ let "));
+    assert!(!labels(&snapshot, "x")
+        .iter()
+        .any(|name| name == "condition"));
+}
+
+#[test]
+fn partial_member_and_namespace_completions_follow_exports() {
+    let modules = [
+        ("facade.lang", "export import ./data as api;"),
+        (
+            "data.lang",
+            "export struct Data { private secret: i64; value: i64; }
+                       export fn read(d: &Data) -> i64 = .read { (*d).value }
+                       fn internal() -> void {}",
+        ),
+    ];
+    let prefix = "import ./facade as f; fn consume(d: f::api::Data) -> void { ";
+    let ns = check(&format!("{prefix}f::api::"), &modules);
+    assert_eq!(labels(&ns, "::"), ["Data", "read"]);
+    let location = ns.definition(after(&ns, "./facade")).unwrap();
+    assert!(location.uri.path().ends_with("/facade.lang"));
+    let field = check(&format!("{prefix}d."), &modules);
+    let names = labels(&field, ".");
+    assert!(names.iter().any(|name| name == "value"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "secret"));
+    let selector = check(&format!("{prefix}d.f::api::"), &modules);
+    assert_eq!(labels(&selector, "::"), ["read"]);
+}
+
+#[test]
+fn dot_completion_filters_unrelated_types_and_keeps_generic_selectors() {
+    let snapshot = check(
+        "struct Point { x: i64; }
+        struct Size { width: i64; }
+        fn get(p: &Point) -> i64 = .get { (*p).x }
+        fn resize(s: Size) -> void = .resize {}
+        fn main() -> void { let p = Point { x: 1 }; p.",
+        &[],
+    );
+    let names = labels(&snapshot, "p.");
+    for label in ["x", "get", "clone"] {
+        assert!(names.iter().any(|s| s == label), "{names:?}");
+    }
+    assert!(!names.iter().any(|s| s == "width" || s == "resize"));
+}
+
+#[test]
+fn prelude_is_visible_during_recovery() {
+    let snapshot = check("fn main() -> void { let n = 7; ", &[]);
+    let names = labels(&snapshot, "; ");
+    for label in [
+        "n",
+        "print",
+        "print_i64",
+        "array",
+        "Option",
+        "Clone",
+        "bool",
+        "while",
+    ] {
+        assert!(names.iter().any(|s| s == label), "{label} missing");
+    }
+    let option = check("fn main() -> void { Option::", &[]);
+    assert_eq!(labels(&option, "Option::"), ["None", "Some"]);
+    let complete = check("fn main() -> void { let xs = array::<i64>(); }", &[]);
+    assert_eq!(hover(&complete, "array"), "fn array<T>() -> Array<T>");
+}
+
+#[test]
+fn signature_help_uses_the_innermost_call_and_omits_the_receiver() {
+    let snapshot = check(
+        "fn add(x: i64, y: i64) -> i64 = y.plus { x + y }
+        fn main() -> void { let n = add(add(1, 2), 3); let m = n.plus(4); }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let signature = |text| snapshot.signature_help(after(&snapshot, text)).unwrap();
+    assert_eq!(signature("add(1, ").active_parameter, Some(1));
+    assert_eq!(signature("add(1, 2)").active_parameter, Some(0));
+    assert_eq!(signature("add(1, 2), ").active_parameter, Some(1));
+    let call = signature("n.plus(");
+    let parameters = call.signatures[0].parameters.as_ref().unwrap();
+    assert_eq!(parameters.len(), 1);
+    assert_eq!(parameters[0].label, ParameterLabel::Simple("x: i64".into()));
+    assert!(snapshot
+        .signature_help(after(&snapshot, "n.plus(4)"))
+        .is_none());
+    let unfinished = check("fn main() -> void { push(&mut xs, ", &[]);
+    assert_eq!(
+        unfinished
+            .signature_help(after(&unfinished, ", "))
+            .unwrap()
+            .active_parameter,
+        Some(1)
+    );
+}
+
+#[test]
+fn tokens_cover_utf16_line_fragments_and_distinguish_declarations() {
+    let snapshot = check("/* 🦀\r\ncomment */ fn read(x: i64) -> i64 {\r\n    let s = r#\"λ\ntext\"#; // x\r\n    x\r\n}", &[]);
+    let legend = highlight::legend();
+    let mut start = Position::default();
+    let mut tokens = Vec::new();
+    for t in snapshot.semantic_tokens().data {
+        if t.delta_line > 0 {
+            start.character = 0;
+            start.line += t.delta_line;
+        }
+        start.character += t.delta_start;
+        let end = Position::new(start.line, start.character + t.length);
+        let lo = positions::offset(snapshot.file(), start).unwrap();
+        let hi = positions::offset(snapshot.file(), end).unwrap();
+        let text = &snapshot.file().text()[lo as usize..hi as usize];
+        assert_eq!(text.encode_utf16().count(), t.length as usize);
+        let ty = legend.token_types[t.token_type as usize].as_str();
+        tokens.push((text, ty, t.token_modifiers_bitset));
+    }
+    for token in [
+        ("/* 🦀", "comment", 0),
+        ("comment */", "comment", 0),
+        ("read", "function", 1),
+        ("x", "parameter", 1),
+        ("i64", "type", 2),
+        ("r#\"λ", "string", 0),
+        ("text\"#", "string", 0),
+        ("x", "parameter", 0),
+    ] {
+        assert!(tokens.contains(&token), "{tokens:?}");
+    }
+    assert!(labels(&snapshot, "comment").is_empty());
+    assert!(labels(&snapshot, "text").is_empty());
+}
+
+#[test]
+fn record_initializers_and_inferred_bindings_select_the_declaring_module() {
+    let snapshot = check(
+        "import ./left as a; import ./right as b;
+         fn main() -> void {
+             let first = a::Item { value: true };
+             let second = b::create();
+             let sum = second.value + 1;
+         }",
+        &[
+            ("left.lang", "export struct Item { value: bool; }"),
+            (
+                "right.lang",
+                "export struct Item { value: i64; }
+                 export fn create() -> Item { Item { value: 1 } }",
+            ),
+        ],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert!(hover(&snapshot, "{ value").contains("bool"));
+    assert!(hover(&snapshot, "second.value").contains("i64"));
+    let location = snapshot.definition(after(&snapshot, "second.val")).unwrap();
+    assert!(location.uri.path().ends_with("/right.lang"));
+}
+
+#[test]
+fn the_standard_library_exposes_public_signatures_while_typing() {
+    let snapshot = check("import /fmt as fmt; fn main() -> void { fmt::pri", &[]);
+    let result = snapshot.completions(after(&snapshot, "fmt::pri"));
+    let println = result.iter().find(|item| item.label == "println").unwrap();
+    assert!(println
+        .detail
+        .as_ref()
+        .unwrap()
+        .contains("args: &[&dyn Format]"));
+    assert!(result.iter().all(|item| item.label != "main"));
+}
+
+#[test]
+fn generated_functions_and_copied_locals_use_original_locations() {
+    let snapshot = check(
+        r#"import /meta as m;
+@(|f| m::replace(m::text("fn combine(a: i64, b: i64) -> i64 { a + b }"))) { opaque $ % }
+fn main() -> void {
+    let before = 40;
+    let result = combine(@(|f| m::replace(m::text("before"))) {}, 2);
+    let saved = result;
+}"#,
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let generated = Position::new(1, 2);
+    assert!(labels(&snapshot, "opaque").is_empty());
+    let call = after(&snapshot, "let result = comb");
+    assert_eq!(snapshot.definition(call).unwrap().range.start, generated);
+    assert_eq!(
+        hover(&snapshot, "let result = comb"),
+        "fn combine(a: i64, b: i64) -> i64"
+    );
+    assert_eq!(hover(&snapshot, "let saved = res"), "let result: i64");
+    let hints = type_hints(
+        &snapshot,
+        Range::new(Position::default(), after(&snapshot, "}")),
+    );
+    assert_eq!(
+        hints,
+        [
+            (after(&snapshot, "let before"), ": i64".to_owned()),
+            (after(&snapshot, "let result"), ": i64".to_owned()),
+            (after(&snapshot, "let saved"), ": i64".to_owned()),
+        ]
+    );
+    assert_eq!(
+        snapshot
+            .definition(after(&snapshot, "let saved = res"))
+            .unwrap()
+            .range
+            .start,
+        Position::new(4, 8),
+    );
+    let names = labels(&snapshot, "let saved = ");
+    assert!(names.iter().any(|s| s == "before"));
+    assert!(names.iter().any(|s| s == "combine"));
+    assert!(!names
+        .iter()
+        .any(|s| s == "a" || s == "b" || s.starts_with('<')));
+    let signature = |prefix| snapshot.signature_help(after(&snapshot, prefix)).unwrap();
+    assert_eq!(signature("))) {}").active_parameter, Some(0));
+    assert_eq!(signature("))) {}, ").active_parameter, Some(1));
+    let outline = snapshot.outline();
+    let find = |name| outline.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(find("combine").selection_range.start, generated);
+    assert_eq!(find("main").selection_range.start, Position::new(2, 3));
+    assert_eq!(find("main").range.end, Position::new(6, 1));
+}
+
+#[test]
+fn expanded_modules_keep_their_type_identity_for_record_fields() {
+    let snapshot = check(
+        r#"import /meta as m;
+import ./records as r;
+@(|f| m::keep()) fn main() -> void {
+    let row = r::create();
+    let saved = r::Row { value: row.value };
+}"#,
+        &[(
+            "records.lang",
+            r#"import /meta as m;
+@(|f| m::replace(m::text("export struct Row { value: i64; }"))) {}
+export fn create() -> Row { Row { value: 1 } }"#,
+        )],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let original = snapshot.definition(after(&snapshot, "r::cre")).unwrap();
+    assert_eq!(original.range.start, Position::new(2, 10));
+    for prefix in ["r::Ro", "Row { val", "row.val"] {
+        let location = snapshot.definition(after(&snapshot, prefix)).unwrap();
+        assert!(location.uri.path().ends_with("/records.lang"));
+        assert_eq!(location.range.start, Position::new(1, 2));
+    }
+    assert_eq!(hover(&snapshot, "row.val"), "value: i64");
+    assert!(labels(&snapshot, "row.").iter().any(|s| s == "value"));
+}
+
+#[test]
+fn generated_imports_do_not_capture_the_transformation_header() {
+    let snapshot = check(
+        r#"import ./transform as t;
+@(t::inject) {}
+fn main() -> void { let n = injected::number(); }"#,
+        &[
+            (
+                "transform.lang",
+                r#"import /meta as m;
+export fn inject(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    m::replace(m::text("import ./api as injected;"))
+}"#,
+            ),
+            ("api.lang", "export fn number() -> i64 { 42 }"),
+        ],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert!(hover(&snapshot, "t::inj").starts_with("fn inject("));
+    let transform = snapshot.definition(after(&snapshot, "t::inj")).unwrap();
+    assert!(transform.uri.path().ends_with("/transform.lang"));
+    assert_eq!(hover(&snapshot, "injected::num"), "fn number() -> i64");
+    let api = snapshot
+        .definition(after(&snapshot, "injected::num"))
+        .unwrap();
+    assert!(api.uri.path().ends_with("/api.lang"));
+}
+
+#[test]
+fn a_copied_braced_input_exposes_its_original_identifiers() {
+    let snapshot = check(
+        r#"import /meta as m;
+@(|f| {
+    let name = m::fresh("hidden");
+    let @code = m::text("fn ");
+    m::emit(&mut code, &name);
+    m::emit(&mut code, "() -> void {}");
+    m::append([move code])
+}) {
+    fn kept(n: i64) -> i64 { /* retained */ n + 1 }
+}
+fn main() -> void { let value = kept(41); }"#,
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert_eq!(hover(&snapshot, "fn kep"), "fn kept(n: i64) -> i64");
+    assert_eq!(hover(&snapshot, "*/ n"), "n: i64");
+    assert!(labels(&snapshot, "retained").is_empty());
+    let location = snapshot
+        .definition(after(&snapshot, "value = kep"))
+        .unwrap();
+    assert_eq!(location.range.start, Position::new(8, 7));
+    assert!(!snapshot
+        .outline()
+        .iter()
+        .any(|symbol| symbol.name.contains("hidden")));
+}
+
+#[test]
+fn builtin_names_resolve_to_their_sdk_declarations() {
+    let snapshot = check(
+        "fn main() -> void {
+            let layout = RowLayout { first: 0, count: 1, step: 1 };
+            let x: Option<i64> = Option::Some(7);
+            let xs = array::<i64>();
+        }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    for (name, file) in [
+        ("RowLayout", "types.lang"),
+        ("first", "types.lang"),
+        ("Some", "types.lang"),
+        ("array", "collections.lang"),
+    ] {
+        let location = snapshot.definition(after(&snapshot, name)).unwrap();
+        let path = location.uri.to_file_path().unwrap();
+        assert!(path.ends_with(format!("prelude/builtins/{file}")));
+        let source = std::fs::read_to_string(path).unwrap();
+        let range = location.range;
+        let line = source.lines().nth(range.start.line as usize).unwrap();
+        assert_eq!(
+            &line[range.start.character as usize..range.end.character as usize],
+            name
+        );
+    }
+}

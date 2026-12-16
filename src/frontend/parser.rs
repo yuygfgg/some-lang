@@ -72,10 +72,13 @@ pub fn parse_lexed(file: FileId, lexed: lexer::LexOutput) -> ParseOutput {
     Parser::new(file, lexed).parse_file_output()
 }
 
-/// Parse the embedded prelude. Only this entry point accepts opaque struct
-/// declarations and requires function headers to end in a semicolon.
 pub(crate) fn parse_prelude(file: FileId, text: &str) -> ParseOutput {
-    let mut parser = Parser::new(file, lexer::lex(file, text));
+    parse_prelude_lexed(file, lexer::lex(file, text))
+}
+
+/// Built-in interfaces allow opaque structs and bodyless function signatures.
+pub(crate) fn parse_prelude_lexed(file: FileId, lexed: lexer::LexOutput) -> ParseOutput {
+    let mut parser = Parser::new(file, lexed);
     parser.prelude = true;
     parser.parse_file_output()
 }
@@ -504,13 +507,15 @@ impl Parser {
             path.push('/');
             path.push_str(&self.expect_ident("a module path component").0);
         }
-        let alias = self
+        let (alias, alias_span) = self
             .eat_keyword(Keyword::As)
-            .then(|| self.expect_ident("a module alias").0);
+            .then(|| self.expect_ident("a module alias"))
+            .unzip();
         self.expect(&TokenKind::Semi, "`;`");
         Import {
             path,
             alias,
+            alias_span,
             exported,
             span: Span::new(self.file, start, self.consumed_end()),
         }

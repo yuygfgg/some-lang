@@ -1,0 +1,15 @@
+[package]
+name = "some-lang-lsp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+some-lang = { path = "../..", default-features = false }
+crossbeam-channel = "0.5"
+lsp-server = "0.10"
+lsp-types = "0.95.1"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

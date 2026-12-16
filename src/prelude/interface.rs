@@ -10,18 +10,27 @@ use crate::ids::{FileId, IntrinsicId};
 use crate::types::definitions::{BuiltinType, Definitions, GenericParam, TypeDef};
 use crate::types::TypeInterner;
 
-// Declaration order preserves the identities used by MIR fixtures.
-const SOURCE: &str = concat!(
-    include_str!("../../std/prelude/builtins/types.lang"),
-    include_str!("../../std/prelude/builtins/collections.lang"),
-    include_str!("../../std/prelude/builtins/matrix.lang"),
-    include_str!("../../std/prelude/builtins/scalars.lang"),
-    include_str!("../../std/prelude/builtins/slices.lang"),
-    include_str!("../../std/prelude/builtins/concurrency.lang"),
-    include_str!("../../std/prelude/builtins/ffi.lang"),
-);
+// Keep the compiler's declaration order and the SDK paths used for navigation
+// in one list. Declaration order determines the identities used by MIR fixtures.
+macro_rules! builtin_files {
+    ($($path:literal),+ $(,)?) => {
+        pub(crate) const FILES: &[&str] = &[$($path),+];
+        pub const SOURCE: &str = concat!($(include_str!(concat!("../../std/", $path))),+);
+    };
+}
 
-pub(crate) fn interface() -> &'static ast::File {
+builtin_files! {
+    "prelude/builtins/types.lang",
+    "prelude/builtins/collections.lang",
+    "prelude/builtins/matrix.lang",
+    "prelude/builtins/scalars.lang",
+    "prelude/builtins/slices.lang",
+    "prelude/builtins/concurrency.lang",
+    "prelude/builtins/ffi.lang",
+}
+
+/// Built-in declarations with byte ranges into [`SOURCE`].
+pub fn interface() -> &'static ast::File {
     static FILE: OnceLock<ast::File> = OnceLock::new();
     FILE.get_or_init(|| parse_interface(SOURCE))
 }

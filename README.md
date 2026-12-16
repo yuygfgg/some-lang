@@ -4,6 +4,11 @@
 
 An experimental compiler with whole-program ownership and borrow checking, a MIR interpreter, and an LLVM native backend for macOS (`arm64` / `x86_64`) and x86-64 Linux (glibc).
 
+For editor support, [install the VS Code extension](editors/vscode/README.md) or
+[connect another LSP client](tools/lsp/README.md). Configure the paths to
+`some-lang-lsp` and the [standard library](std/). The language server builds
+without LLVM.
+
 ```sh
 cargo build --release                        # native + interpreter (LLVM 23.1 and Clang 23)
 cargo build --release --no-default-features  # interpreter only

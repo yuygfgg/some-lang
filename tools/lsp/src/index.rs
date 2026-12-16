@@ -1,0 +1,358 @@
+//! Resolve editor queries against the compiler's import graph and original names.
+//! Keep each declaration once, even when several modules re-export it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
+
+use some_lang::{
+    driver::editor::{Report, ENTRY},
+    frontend::token::{Keyword, Token, TokenKind},
+    ids::{FileId, Span},
+    source::SourceMap,
+    types::prelude,
+};
+
+use crate::symbols::{self, Kind, References, Symbol};
+
+#[derive(Clone, Default)]
+struct Module {
+    names: BTreeMap<String, Vec<Symbol>>,
+    aliases: BTreeMap<String, FileId>,
+    // This module, then the modules whose exports it exposes without an alias.
+    visible: Vec<FileId>,
+}
+
+impl Module {
+    fn add(&mut self, symbol: Symbol) {
+        self.names
+            .entry(symbol.name.clone())
+            .or_default()
+            .push(symbol);
+    }
+
+    fn matching(&self, name: Option<&str>) -> impl Iterator<Item = &Symbol> {
+        let range = match name {
+            Some(name) => self.names.range::<str, _>((
+                std::ops::Bound::Included(name),
+                std::ops::Bound::Included(name),
+            )),
+            None => self.names.range::<str, _>(..),
+        };
+        range.flat_map(|(_, symbols)| symbols)
+    }
+}
+
+/// Compiler signatures are authoritative. Use the matching declaration in
+/// the selected SDK for its position, even if comments or line endings differ.
+fn builtins(report: &Report) -> Module {
+    static SIGNATURES: OnceLock<Module> = OnceLock::new();
+    let mut module = SIGNATURES
+        .get_or_init(|| {
+            let mut module = Module::default();
+            let mut sources = SourceMap::new();
+            let id = sources.add_file("builtins", prelude::SOURCE).unwrap();
+            for mut symbol in
+                symbols::builtin_headers(prelude::source_declarations(), sources.file(id).unwrap())
+            {
+                symbol.module = FileId::INVALID;
+                symbol.span = Span::synthetic();
+                symbol.name_span = Span::synthetic();
+                module.add(symbol);
+            }
+            module
+        })
+        .clone();
+    for &id in &report.builtins {
+        let source = report.sources.file(id).expect("indexed interface");
+        for declaration in symbols::builtin_headers(&report.parsed[&id], source) {
+            let Some(candidates) = module.names.get_mut(&declaration.name) else {
+                continue;
+            };
+            if let Some(builtin) = candidates
+                .iter_mut()
+                .find(|s| s.kind == declaration.kind && s.owner == declaration.owner)
+            {
+                builtin.name_span = declaration.name_span;
+                builtin.span = declaration.span;
+            }
+        }
+    }
+    module
+}
+
+pub struct Index {
+    // Module identity follows the compiler's final snapshots. Cursor positions
+    // and declaration locations always refer to the original files.
+    entry: FileId,
+    modules: BTreeMap<FileId, Module>,
+    builtins: Module,
+    pub references: References,
+    imports: Vec<(Span, FileId)>,
+}
+
+impl Index {
+    pub fn new(report: &Report) -> Self {
+        let mut modules = BTreeMap::new();
+        let mut references = References::default();
+        for (&id, file) in &report.parsed {
+            if id != report.entry && report.builtins.contains(&id) {
+                continue;
+            }
+            let mut module = Module::default();
+            let source = report.sources.file(id).expect("parsed module");
+            let mut declarations = if id == report.entry {
+                let (symbols, sites) = symbols::collect(file, source, report.program.as_ref());
+                references = sites;
+                if id != ENTRY {
+                    references.map_to_source(&report.sources);
+                }
+                symbols
+            } else {
+                symbols::exports(file, source)
+            };
+            for (i, import) in file.imports.iter().enumerate() {
+                let (Some(alias), Some(name_span)) = (&import.alias, import.alias_span) else {
+                    continue;
+                };
+                if alias.starts_with('<') || (id != report.entry && !import.exported) {
+                    continue;
+                }
+                if let Some(target) = report.imports.get(&id).and_then(|edges| edges.get(i)) {
+                    module.aliases.insert(alias.clone(), *target);
+                }
+                let mut symbol = Symbol::new(
+                    Kind::Namespace,
+                    alias,
+                    name_span,
+                    import.span,
+                    format!("import {} as {alias};", import.path),
+                );
+                symbol.exported = import.exported;
+                declarations.push(symbol);
+            }
+            for symbol in declarations {
+                if let Some(symbol) = symbol.in_source(&report.sources) {
+                    module.add(symbol);
+                }
+            }
+            module.visible = visible_modules(id, report);
+            modules.insert(id, module);
+        }
+        // A generated import contributes names to the scope, but its
+        // transformation header is a reference to the transformation itself.
+        let mut imports: Vec<_> = report
+            .parsed
+            .get(&report.entry)
+            .into_iter()
+            .flat_map(|file| &file.imports)
+            .zip(report.imports.get(&report.entry).into_iter().flatten())
+            .filter_map(|(import, &target)| {
+                let span = report.sources.original_range(import.span);
+                let token = report
+                    .tokens
+                    .binary_search_by_key(&span.start, |t| t.span.start)
+                    .ok()?;
+                (report.tokens[token].kind == TokenKind::Keyword(Keyword::Import))
+                    .then_some((span, target))
+            })
+            .collect();
+        // Transformations may append or reorder declarations and imports.
+        imports.sort_by_key(|(span, _)| span.end);
+        Self {
+            entry: report.entry,
+            builtins: builtins(report),
+            modules,
+            references,
+            imports,
+        }
+    }
+
+    pub fn import_at(&self, offset: u32) -> Option<FileId> {
+        let index = self.imports.partition_point(|(span, _)| span.end <= offset);
+        let (span, file) = self.imports.get(index)?;
+        (span.start <= offset).then_some(*file)
+    }
+
+    pub fn declarations(&self) -> impl Iterator<Item = &Symbol> {
+        self.modules
+            .get(&self.entry)
+            .into_iter()
+            .flat_map(|module| module.matching(None))
+    }
+
+    fn visible(&self, root: FileId) -> impl Iterator<Item = &Module> {
+        self.modules
+            .get(&root)
+            .into_iter()
+            .flat_map(|m| &m.visible)
+            .filter_map(|id| self.modules.get(id))
+            .chain((root == self.entry || !root.is_valid()).then_some(&self.builtins))
+    }
+
+    pub fn resolve(&self, tokens: &[Token], index: usize) -> Option<&Symbol> {
+        let token = tokens.get(index)?;
+        let TokenKind::Ident(name) = &token.kind else {
+            return None;
+        };
+        if let Some(declaration) = self
+            .modules
+            .get(&self.entry)?
+            .names
+            .get(name)
+            .and_then(|same| same.iter().find(|s| s.name_span == token.span))
+        {
+            return Some(declaration);
+        }
+        if self.import_at(token.span.start).is_some() {
+            return None;
+        }
+        if let Some(owner) = self.references.record_fields.get(&token.span) {
+            let i = tokens.partition_point(|t| t.span.start < owner.start);
+            if tokens.get(i)?.span != *owner {
+                return None;
+            }
+            let ty = self.resolve(tokens, i)?;
+            return self
+                .visible(ty.module)
+                .flat_map(|module| module.matching(Some(name)))
+                .find(|s| s.kind == Kind::Property && s.owner.as_ref() == Some(&ty.name));
+        }
+        self.candidates(&tokens[..index], token.span.start, Some(name))
+            .into_iter()
+            .next()
+    }
+
+    fn alias(&self, root: FileId, name: &str) -> Option<FileId> {
+        self.visible(root)
+            .find_map(|m| m.aliases.get(name))
+            .copied()
+    }
+
+    /// Share shadowing, namespace and member rules between completion and lookup.
+    pub fn candidates(&self, before: &[Token], at: u32, name: Option<&str>) -> Vec<&Symbol> {
+        let mut end = before.len();
+        while end >= 2
+            && before[end - 1].kind == TokenKind::ColonColon
+            && before[end - 2].kind.is_ident()
+        {
+            end -= 2;
+        }
+        let mut root = self.entry;
+        let mut qualifiers = before[end..].iter().step_by(2).peekable();
+        while let Some(segment) = qualifiers.next() {
+            let TokenKind::Ident(qualifier) = &segment.kind else {
+                unreachable!()
+            };
+            if let Some(target) = self.alias(root, qualifier) {
+                root = target;
+            } else if qualifiers.peek().is_none() {
+                return self
+                    .visible(root)
+                    .flat_map(|module| module.matching(name))
+                    .filter(|s| s.kind == Kind::EnumMember && s.owner.as_ref() == Some(qualifier))
+                    .collect();
+            } else {
+                return Vec::new();
+            }
+        }
+        if end > 0 && before[end - 1].kind == TokenKind::Dot {
+            return self.members(root, &before[..end - 1], name);
+        }
+        let mut names: Vec<_> = self
+            .visible(root)
+            .flat_map(|module| module.matching(name))
+            .filter(|s| {
+                s.kind != Kind::Method
+                    && s.owner.is_none()
+                    && s.scope
+                        .is_none_or(|scope| scope.start <= at && at < scope.end)
+            })
+            .collect();
+        names.sort_by_key(|s| std::cmp::Reverse(s.scope.map(|scope| scope.start)));
+        names
+    }
+
+    fn members(&self, root: FileId, before: &[Token], name: Option<&str>) -> Vec<&Symbol> {
+        let receiver = self.receiver(before);
+        let mut members = Vec::new();
+        // A field belongs to the receiver's type, even through an import alias.
+        // Selectors instead come from the namespace after the dot.
+        if root == self.entry {
+            let source = receiver.map_or(self.entry, |(file, _)| file);
+            members.extend(
+                self.visible(source)
+                    .flat_map(|module| module.matching(name))
+                    .filter(|s| {
+                        s.kind == Kind::Property
+                            && receiver.is_none_or(|(_, ty)| s.owner.as_deref() == Some(ty))
+                    }),
+            );
+        }
+        members.extend(
+            self.visible(root)
+                .flat_map(|module| module.matching(name))
+                .filter(|s| match s.kind {
+                    Kind::Namespace => root == self.entry,
+                    Kind::Method => receiver
+                        .is_none_or(|(_, ty)| s.owner.as_deref().is_none_or(|owner| owner == ty)),
+                    _ => false,
+                }),
+        );
+        members
+    }
+
+    fn receiver(&self, before: &[Token]) -> Option<(FileId, &str)> {
+        let token = before.last()?;
+        let TokenKind::Ident(name) = &token.kind else {
+            return None;
+        };
+        let binding = self
+            .candidates(&[], token.span.start, Some(name))
+            .into_iter()
+            .next()?;
+        let ty = binding
+            .ty
+            .as_deref()?
+            .trim_start_matches('&')
+            .trim_start_matches("mut ");
+        let head = ty.split('<').next()?;
+        let (namespace, name) = head.rsplit_once("::").unwrap_or(("", head));
+        let mut path = namespace
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .map(str::trim);
+        let file = match self.references.nominal_files.get(&binding.name_span) {
+            Some(id) if id.is_valid() => *id,
+            _ => path.try_fold(self.entry, |root, alias| self.alias(root, alias))?,
+        };
+        Some((file, name.trim()))
+    }
+}
+
+fn visible_modules(root: FileId, report: &Report) -> Vec<FileId> {
+    let mut seen = BTreeSet::new();
+    let mut visible = vec![root];
+    seen.insert(root);
+    let mut cursor = 0;
+    while cursor < visible.len() {
+        let id = visible[cursor];
+        cursor += 1;
+        let (Some(file), Some(edges)) = (report.parsed.get(&id), report.imports.get(&id)) else {
+            continue;
+        };
+        for (import, &target) in file.imports.iter().zip(edges) {
+            if import.alias.is_none()
+                && (id == report.entry || import.exported)
+                && seen.insert(target)
+            {
+                visible.push(target);
+            }
+        }
+    }
+    if root == report.entry {
+        visible.extend(report.prelude.iter().copied().filter(|id| seen.insert(*id)));
+    }
+    visible
+}

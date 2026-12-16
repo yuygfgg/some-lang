@@ -21,6 +21,7 @@ pub struct Import {
     /// The written module path, including its namespace or relative prefix.
     pub path: String,
     pub alias: Option<String>,
+    pub alias_span: Option<Span>,
     pub exported: bool,
     pub span: Span,
 }
@@ -54,6 +55,23 @@ pub struct GenericParam {
     pub name: String,
     pub bounds: Vec<ConstraintTerm>,
     pub span: Span,
+}
+
+impl GenericParam {
+    /// Enumerate the declared parameters first, then the hidden outputs of
+    /// their constraints. Elaboration uses this order for type arguments.
+    pub fn with_hidden(params: &[Self]) -> impl Iterator<Item = &Self> {
+        let mut pending: std::collections::VecDeque<_> = params.iter().collect();
+        std::iter::from_fn(move || {
+            let param = pending.pop_front()?;
+            for arg in param.bounds.iter().flat_map(|term| &term.args) {
+                if let ConstraintArg::Hidden(hidden) = arg {
+                    pending.push_back(hidden);
+                }
+            }
+            Some(param)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +143,7 @@ pub struct ImplDef {
 pub struct ReceiverSelector {
     pub parameter: usize,
     pub name: String,
+    pub name_span: Span,
     pub span: Span,
 }
 

@@ -37,3 +37,6 @@ tempfile = "3"
 [features]
 default = ["native"]
 native = ["dep:addr2line", "dep:object", "dep:llvm-sys"]
+
+[workspace]
+members = ["tools/lsp"]

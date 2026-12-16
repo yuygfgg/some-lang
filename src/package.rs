@@ -12,20 +12,20 @@ use crate::native::NativeTarget;
 
 pub(crate) const MANIFEST: &str = "some.toml";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum PackageSource {
     #[default]
     Local,
     LocalSdk,
-    Bundled,
+    Bundled(&'static sdk::Bundle),
 }
 
 impl PackageSource {
     fn path(self, path: &Path) -> Result<PathBuf, String> {
         match self {
             Self::Local | Self::LocalSdk => canonical(path),
-            Self::Bundled => {
-                let root = Path::new(sdk::ROOT);
+            Self::Bundled(bundle) => {
+                let root = Path::new(bundle.root);
                 member(root, path.strip_prefix(root).map_err(|e| e.to_string())?)
             }
         }
@@ -34,9 +34,10 @@ impl PackageSource {
     fn load(self, path: &Path) -> Result<Manifest, String> {
         match self {
             Self::Local | Self::LocalSdk => Manifest::load(path),
-            Self::Bundled => Manifest::parse(
+            Self::Bundled(bundle) => Manifest::parse(
                 path,
-                sdk::text(path)
+                bundle
+                    .text(path)
                     .ok_or_else(|| format!("missing bundled manifest '{}'", path.display()))?,
             ),
         }
@@ -289,18 +290,14 @@ impl ModuleOwners {
                 .is_some_and(|owner| Some(owner) == self.0.get(&right))
     }
 
-    pub(crate) fn record(
-        &mut self,
-        file: FileId,
-        path: &Path,
-        packages: &Packages,
-        entry: &Path,
-        sdk_root: &Path,
-    ) {
+    pub(crate) fn record(&mut self, file: FileId, path: &Path, packages: &Packages, entry: &Path) {
         // A nested dependency has its own package even when the project root contains it.
         let owner = path.ancestors().skip(1).find(|parent| {
-            *parent == sdk_root
-                || *parent == Path::new(sdk::ROOT)
+            *parent == packages.sdk.root
+                || packages
+                    .sdk
+                    .bundle
+                    .is_some_and(|b| *parent == Path::new(b.root))
                 || packages
                     .manifests
                     .values()
@@ -318,8 +315,9 @@ impl ModuleOwners {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Packages {
+    pub sdk: sdk::Sdk,
     exports: BTreeMap<String, PathBuf>,
     owners: BTreeMap<PathBuf, PathBuf>,
     manifests: BTreeMap<PathBuf, Manifest>,
@@ -327,6 +325,16 @@ pub(crate) struct Packages {
 }
 
 impl Packages {
+    fn new(sdk: sdk::Sdk) -> Self {
+        Self {
+            sdk,
+            exports: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            manifests: BTreeMap::new(),
+            active: BTreeSet::new(),
+        }
+    }
+
     pub fn resolve_import(&self, name: &str, directory: &Path) -> Result<PathBuf, String> {
         match self.exports.get(name) {
             Some(path) => Ok(path.clone()),
@@ -390,7 +398,7 @@ impl Packages {
                     PackageSource::Local | PackageSource::LocalSdk => {
                         file.canonicalize().unwrap_or_else(|_| file.clone())
                     }
-                    PackageSource::Bundled => file.clone(),
+                    PackageSource::Bundled(_) => file.clone(),
                 };
                 if self.owners.insert(file.clone(), path.clone()).is_some()
                     || self.exports.insert(name.clone(), file).is_some()
@@ -425,7 +433,7 @@ impl PackageInputs {
                 PackageSource::Local | PackageSource::LocalSdk => {
                     target.path.canonicalize().ok().as_deref() == Some(path)
                 }
-                PackageSource::Bundled => sdk::contains(path),
+                PackageSource::Bundled(bundle) => bundle.contains(path),
             })
     }
 }
@@ -449,7 +457,7 @@ impl Selection {
         if file.is_some() && self.entry.is_some() {
             return Err("choose a source file or --entry".into());
         }
-        let mut packages = Packages::default();
+        let mut packages = Packages::new(sdk::Sdk::compiler(self.std_root.as_deref()));
         let mut libraries: Vec<_> = self
             .libraries
             .iter()
@@ -478,26 +486,93 @@ impl Selection {
                 input
             }
         };
-        let (sdk_source, root) = match self.std_root.as_deref() {
-            Some(dir) => (PackageSource::LocalSdk, dir),
-            None => (PackageSource::Bundled, Path::new(sdk::ROOT)),
-        };
-        let path = sdk_source.path(&root.join(MANIFEST))?;
+        packages.load_dependencies(libraries)?;
+        Ok(Input {
+            source,
+            project_output,
+            packages,
+        })
+    }
+
+    fn project_path(&self, file: Option<&Path>) -> Result<Option<PathBuf>, String> {
+        if let Some(path) = &self.manifest {
+            return canonical(path).map(Some);
+        }
+        if file.is_some() {
+            return Ok(None);
+        }
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let path = nearest_manifest(&cwd)?.ok_or("supply a source file or a project some.toml")?;
+        Ok(Some(path))
+    }
+}
+
+fn nearest_manifest(directory: &Path) -> Result<Option<PathBuf>, String> {
+    for parent in directory.ancestors() {
+        let path = parent.join(MANIFEST);
+        if path
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+        {
+            return canonical(&path).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+impl Packages {
+    pub fn validate_sdk(root: &Path) -> Result<(), String> {
+        let mut packages = Self::new(sdk::Sdk::external(root));
+        packages.load_dependencies(Vec::new())?;
+        for module in [sdk::CLONE, sdk::OUTPUT] {
+            let path = packages.sdk.prelude(module);
+            if !path.is_file() {
+                return Err(format!(
+                    "missing standard library module '{}'",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// An editor can open any module of a project or library as its root.
+    pub fn for_editor(file: &Path, std_root: &Path) -> Result<Self, String> {
+        let mut packages = Self::new(sdk::Sdk::external(std_root));
+        let mut libraries = Vec::new();
+        if let Some(path) = nearest_manifest(file.parent().unwrap_or(Path::new(".")))? {
+            let manifest = Manifest::load(&path)?;
+            if manifest.package.kind != Kind::Stdlib {
+                libraries.extend(dependencies(&manifest, PackageSource::Local));
+                packages.register(path, manifest, PackageSource::Local)?;
+            }
+        }
+        packages.load_dependencies(libraries)?;
+        Ok(packages)
+    }
+
+    fn load_dependencies(
+        &mut self,
+        mut libraries: Vec<(Option<String>, PathBuf, PackageSource)>,
+    ) -> Result<(), String> {
+        let sdk_source = self.sdk.source();
+        let path = sdk_source.path(&self.sdk.root.join(MANIFEST))?;
         let sdk = sdk_source.load(&path)?;
         if sdk.package.kind != Kind::Stdlib {
             return Err(format!("{}: expected a stdlib package", path.display()));
         }
         libraries.extend(dependencies(&sdk, sdk_source));
-        packages.register(path, sdk, sdk_source)?;
+        self.register(path, sdk, sdk_source)?;
         while let Some((expected, dir, source)) = libraries.pop() {
             let path = source.path(&dir.join(MANIFEST))?;
-            if !packages.manifests.contains_key(&path) {
+            if !self.manifests.contains_key(&path) {
                 let lib = source.load(&path)?;
                 libraries.extend(dependencies(&lib, source));
-                packages.register(path.clone(), lib, source)?;
+                self.register(path.clone(), lib, source)?;
             }
-            let package = &packages.manifests[&path].package;
-            let sdk_component = source != PackageSource::Local && package.kind == Kind::Stdlib;
+            let package = &self.manifests[&path].package;
+            let sdk_component =
+                !matches!(source, PackageSource::Local) && package.kind == Kind::Stdlib;
             if package.kind != Kind::Library && !sdk_component {
                 return Err(format!("{}: expected a library package", path.display()));
             }
@@ -511,30 +586,7 @@ impl Selection {
                 }
             }
         }
-        Ok(Input {
-            source,
-            project_output,
-            packages,
-        })
-    }
-    fn project_path(&self, file: Option<&Path>) -> Result<Option<PathBuf>, String> {
-        if let Some(path) = &self.manifest {
-            return canonical(path).map(Some);
-        }
-        if file.is_some() {
-            return Ok(None);
-        }
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        for parent in cwd.ancestors() {
-            let path = parent.join(MANIFEST);
-            if path
-                .try_exists()
-                .map_err(|e| format!("{}: {e}", path.display()))?
-            {
-                return canonical(&path).map(Some);
-            }
-        }
-        Err("supply a source file or a project some.toml".into())
+        Ok(())
     }
 }
 

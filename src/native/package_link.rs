@@ -1,6 +1,6 @@
 //! Package and SDK inputs shared by the executable and interpreter C host.
 use crate::native::LinkInputs;
-use crate::package::{sdk, CmakeTarget, PackageSource};
+use crate::package::{CmakeTarget, PackageSource};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -41,8 +41,11 @@ pub(crate) fn append_packages(
     // CMake requires a real source tree. Keep the bundled SDK in this output's
     // locked build cache so incremental builds see stable paths and timestamps.
     let sdk_dir = root.join("sdk").join(env!("SOME_LANG_SDK_ID"));
-    if targets.iter().any(|t| t.source == PackageSource::Bundled) {
-        for (name, contents) in sdk::FILES {
+    if let Some(bundle) = targets.iter().find_map(|t| match t.source {
+        PackageSource::Bundled(bundle) => Some(bundle),
+        _ => None,
+    }) {
+        for (name, contents) in bundle.files {
             let file = sdk_dir.join(name);
             fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
             write_changed(&file, contents)?;
@@ -51,7 +54,9 @@ pub(crate) fn append_packages(
     for target in targets {
         let path = match target.source {
             PackageSource::Local | PackageSource::LocalSdk => target.path.clone(),
-            PackageSource::Bundled => sdk_dir.join(target.path.strip_prefix(sdk::ROOT).unwrap()),
+            PackageSource::Bundled(bundle) => {
+                sdk_dir.join(target.path.strip_prefix(bundle.root).unwrap())
+            }
         };
         if !path.is_file() {
             return Err(format!(

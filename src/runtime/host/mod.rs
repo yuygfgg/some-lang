@@ -89,13 +89,27 @@ pub(crate) struct Host {
     stdout: Option<File>,
     _build: tempfile::TempDir,
 }
+/// An editor can omit the C process or detach it from protocol input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Disabled,
+    Detached,
+    Inherit,
+}
+
 impl Host {
     pub fn open_until(
         checked: &CheckedProgram,
         inputs: &LinkInputs,
         capture_output: bool,
         deadline: Option<Instant>,
+        access: Access,
     ) -> Result<Option<Self>, String> {
+        // Without a host, the interpreter stops only if it reaches a foreign
+        // call. Do not compile C adapters or start package builds in this mode.
+        if access == Access::Disabled {
+            return Ok(None);
+        }
         let bindings = build::bindings(checked)?;
         if bindings.is_empty() {
             return Ok(None);
@@ -114,6 +128,9 @@ impl Host {
                 .then(tempfile::tempfile)
                 .transpose()?;
             let mut cmd = Command::new(exe);
+            if access == Access::Detached {
+                cmd.stdin(std::process::Stdio::null());
+            }
             let fds = [input.as_raw_fd(), output.as_raw_fd()];
             cmd.args(fds.map(|n| n.to_string()))
                 .arg(workers.to_string());
@@ -310,6 +327,7 @@ mod tests {
             &inputs,
             true,
             Some(Instant::now() + Duration::from_secs(10)),
+            Access::Inherit,
         )
         .unwrap()
         .unwrap();

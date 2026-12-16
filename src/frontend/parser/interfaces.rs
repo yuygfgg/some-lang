@@ -147,6 +147,7 @@ impl Parser {
         Some(ReceiverSelector {
             parameter,
             name,
+            name_span: end,
             span: Span::new(self.file, start.start, end.end),
         })
     }

@@ -179,6 +179,80 @@ impl TypeInterner {
         self.kinds.get(id.index())
     }
 
+    /// Render a resolved type for diagnostics and editor queries. The caller
+    /// controls how much of each module-qualified nominal name to show.
+    pub fn describe(
+        &self,
+        id: TypeId,
+        definitions: &super::Definitions,
+        display_name: impl Fn(&str) -> &str + Copy,
+    ) -> String {
+        let describe = |ty| self.describe(ty, definitions, display_name);
+        let list = |tys: &[TypeId]| {
+            tys.iter()
+                .copied()
+                .map(describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match self.get(id) {
+            Some(TypeKind::Bool) => "bool".into(),
+            Some(TypeKind::Void) => "void".into(),
+            Some(TypeKind::Never) => "never".into(),
+            Some(TypeKind::Integer(integer)) => format!("{integer:?}").to_lowercase(),
+            Some(TypeKind::Float(float)) => format!("{float:?}").to_lowercase(),
+            Some(TypeKind::Tuple(elements)) => {
+                let trailing = if elements.len() == 1 { "," } else { "" };
+                format!("({}{trailing})", list(elements))
+            }
+            Some(TypeKind::InlineArray { element, length }) => {
+                format!("[{}; {length}]", describe(*element))
+            }
+            Some(TypeKind::Slice { element }) => format!("[{}]", describe(*element)),
+            Some(TypeKind::Reference { mode, target }) => {
+                let prefix = match mode {
+                    RefMode::Shared => "&",
+                    RefMode::Exclusive => "&mut ",
+                };
+                format!("{prefix}{}", describe(*target))
+            }
+            Some(TypeKind::Nominal {
+                definition,
+                arguments,
+            }) => {
+                let name = display_name(definitions.type_name(*definition).unwrap_or("unknown"));
+                if arguments.is_empty() {
+                    name.into()
+                } else {
+                    format!("{name}<{}>", list(arguments))
+                }
+            }
+            Some(TypeKind::Function(signature)) => {
+                let Some(signature) = self.callable(*signature) else {
+                    return "fn(...)".into();
+                };
+                let parameters = signature
+                    .parameters
+                    .iter()
+                    .map(|parameter| describe(parameter.passing_type))
+                    .collect::<Vec<_>>();
+                format!(
+                    "fn({}) -> {}",
+                    parameters.join(", "),
+                    describe(signature.result)
+                )
+            }
+            Some(TypeKind::Closure { .. }) => "closure".into(),
+            Some(TypeKind::GeneratorFrame { .. }) => "generator".into(),
+            Some(TypeKind::Parameter(param)) => definitions
+                .generic_name(*param)
+                .unwrap_or("generic type")
+                .into(),
+            Some(TypeKind::Internal(_)) => "internal type".into(),
+            None => "unknown type".into(),
+        }
+    }
+
     /// Look up a type without changing the intern table.
     pub fn id_of(&self, kind: &TypeKind) -> Option<TypeId> {
         self.lookup.get(kind).copied()

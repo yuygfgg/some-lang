@@ -66,117 +66,91 @@ pub struct StringLiteral {
     pub value: Vec<u8>,
 }
 
-/// Reserved words. Primitive type names are tracked separately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Keyword {
-    Interface,
-    Impl,
-    Dyn,
-    Extern,
-    Unsafe,
-    Export,
-    Import,
-    As,
-    Break,
-    Continue,
-    Drop,
-    Else,
-    Enum,
-    False,
-    Fn,
-    For,
-    Gen,
-    If,
-    In,
-    Let,
-    Match,
-    Move,
-    Mut,
-    Return,
-    Struct,
-    True,
-    Vacant,
-    While,
-    With,
-    Yield,
+// The lexer, diagnostics and completion lists must agree on every spelling.
+macro_rules! words {
+    ($(#[$doc:meta])* $name:ident { $($variant:ident => $text:literal,)* }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)*
+                }
+            }
+
+            pub(super) fn from_spelling(word: &str) -> Option<Self> {
+                match word {
+                    $($text => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl Keyword {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Keyword::Interface => "interface",
-            Keyword::Impl => "impl",
-            Keyword::Dyn => "dyn",
-            Keyword::Extern => "extern",
-            Keyword::Unsafe => "unsafe",
-            Keyword::As => "as",
-            Keyword::Export => "export",
-            Keyword::Import => "import",
-            Keyword::Break => "break",
-            Keyword::Continue => "continue",
-            Keyword::Drop => "drop",
-            Keyword::Else => "else",
-            Keyword::Enum => "enum",
-            Keyword::False => "false",
-            Keyword::Fn => "fn",
-            Keyword::For => "for",
-            Keyword::Gen => "gen",
-            Keyword::If => "if",
-            Keyword::In => "in",
-            Keyword::Let => "let",
-            Keyword::Match => "match",
-            Keyword::Move => "move",
-            Keyword::Mut => "mut",
-            Keyword::Return => "return",
-            Keyword::Struct => "struct",
-            Keyword::True => "true",
-            Keyword::Vacant => "vacant",
-            Keyword::While => "while",
-            Keyword::With => "with",
-            Keyword::Yield => "yield",
-        }
+words! {
+    /// Reserved words, excluding primitive types.
+    Keyword {
+        Interface => "interface",
+        Impl => "impl",
+        Dyn => "dyn",
+        Extern => "extern",
+        Unsafe => "unsafe",
+        As => "as",
+        Export => "export",
+        Import => "import",
+        Break => "break",
+        Continue => "continue",
+        Drop => "drop",
+        Else => "else",
+        Enum => "enum",
+        False => "false",
+        Fn => "fn",
+        For => "for",
+        Gen => "gen",
+        If => "if",
+        In => "in",
+        Let => "let",
+        Match => "match",
+        Move => "move",
+        Mut => "mut",
+        Return => "return",
+        Struct => "struct",
+        True => "true",
+        Vacant => "vacant",
+        While => "while",
+        With => "with",
+        Yield => "yield",
     }
 }
 
-/// Primitive type names. These identifiers are reserved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PrimitiveType {
-    Bool,
-    Void,
-    Never,
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-    Usize,
-    F32,
-    F64,
+words! {
+    /// Reserved primitive type names.
+    PrimitiveType {
+        Bool => "bool",
+        Void => "void",
+        Never => "never",
+        I8 => "i8",
+        I16 => "i16",
+        I32 => "i32",
+        I64 => "i64",
+        U8 => "u8",
+        U16 => "u16",
+        U32 => "u32",
+        U64 => "u64",
+        Usize => "usize",
+        F32 => "f32",
+        F64 => "f64",
+    }
 }
 
 impl PrimitiveType {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            PrimitiveType::Bool => "bool",
-            PrimitiveType::Void => "void",
-            PrimitiveType::Never => "never",
-            PrimitiveType::I8 => "i8",
-            PrimitiveType::I16 => "i16",
-            PrimitiveType::I32 => "i32",
-            PrimitiveType::I64 => "i64",
-            PrimitiveType::U8 => "u8",
-            PrimitiveType::U16 => "u16",
-            PrimitiveType::U32 => "u32",
-            PrimitiveType::U64 => "u64",
-            PrimitiveType::Usize => "usize",
-            PrimitiveType::F32 => "f32",
-            PrimitiveType::F64 => "f64",
-        }
-    }
-
     /// A concrete numeric type usable as an `as` conversion target.
     pub const fn is_numeric(self) -> bool {
         matches!(

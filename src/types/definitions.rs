@@ -633,6 +633,18 @@ impl Definitions {
             .and_then(|symbol| self.type_names.get(&symbol).copied())
     }
 
+    pub(crate) fn generic_name(&self, id: GenericParamId) -> Option<&str> {
+        self.values()
+            .flat_map(|value| &value.generics)
+            .chain(
+                self.type_names()
+                    .filter_map(|(_, id)| self.type_def(id))
+                    .flat_map(|ty| &ty.generics),
+            )
+            .find(|parameter| parameter.id == id)
+            .and_then(|parameter| self.symbol_name(parameter.name))
+    }
+
     pub fn type_name(&self, id: TypeDefId) -> Option<&str> {
         self.type_def(id)
             .and_then(|definition| self.symbol_name(definition.name))

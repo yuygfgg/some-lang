@@ -1,0 +1,113 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
+const vscode = require("vscode");
+
+const source = `fn increment(x: i64) -> i64 { x + 1 }
+fn main() -> void {
+    let inferred = increment(41);
+    let annotated: i64 = inferred;
+    print_i64(annotated);
+}
+`;
+
+const transformed = `import /meta as m;
+fn main() -> void {
+    let value: i64 = @(|input| m::replace(m::text("false"))) {};
+}
+`;
+
+const matrixExample = `fn main() -> void {
+    let @matrix = matrix_from_values(1, 1, [7]);
+    let layout = RowLayout { first: 0, count: 1, step: 1 };
+    let result = try_row_layout(matrix_rows(&mut matrix), layout);
+}
+`;
+
+async function followBuiltin(doc, name, file) {
+    const root = vscode.workspace.getConfiguration("some-lang.server").get("stdRoot");
+    const at = doc.positionAt(doc.getText().indexOf(name));
+    const targets = await vscode.commands.executeCommand("vscode.executeDefinitionProvider", doc.uri, at);
+    assert.equal(targets.length, 1, `Expected one definition for ${name}`);
+    const [{ uri, range }] = targets;
+    assert.equal(uri.fsPath, path.join(root, "prelude", "builtins", file));
+    const target = await vscode.workspace.openTextDocument(uri);
+    assert.equal(target.getText(range), name);
+    const symbols = await vscode.commands.executeCommand("vscode.executeDocumentSymbolProvider", uri);
+    assert.ok(symbols.some(symbol => symbol.name === name), `Missing ${name} in ${file}`);
+    await expectError(uri, false);
+    return target;
+}
+
+async function expectError(uri, expected) {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+        const errors = vscode.languages.getDiagnostics(uri)
+            .filter(d => d.source === "some-lang" && d.severity === vscode.DiagnosticSeverity.Error);
+        if (Boolean(errors.length) === expected) return errors[0];
+        await delay(50);
+    }
+    assert.fail(`Expected error: ${expected}. Got ${JSON.stringify(vscode.languages.getDiagnostics(uri))}`);
+}
+
+exports.run = async function run() {
+    const file = path.join(process.env.SOME_LANG_TEST_DIR, "main.lang");
+    fs.writeFileSync(file, source);
+    const doc = await vscode.workspace.openTextDocument(file);
+    const editor = await vscode.window.showTextDocument(doc);
+    assert.equal(doc.languageId, "some-lang");
+    await vscode.extensions.getExtension("some-lang.some-lang").activate();
+
+    const { uri } = doc;
+    const call = doc.positionAt(source.lastIndexOf("increment") + 3);
+    const execute = (command, ...args) => vscode.commands.executeCommand("vscode." + command, uri, ...args);
+    const tokens = await execute("provideDocumentSemanticTokens");
+    assert.ok(tokens?.data.length > 0, "Expected semantic tokens");
+    const items = await execute("executeCompletionItemProvider", call);
+    assert.ok(items.items.some(item => item.label === "increment"), "Expected function completion");
+    const definitions = await execute("executeDefinitionProvider", call);
+    assert.ok(definitions.length, "Expected a function definition");
+    const symbols = await execute("executeDocumentSymbolProvider");
+    assert.ok(symbols.some(symbol => symbol.name === "increment"), "Expected an outline entry");
+
+    const range = new vscode.Range(doc.positionAt(0), doc.positionAt(source.length));
+    const hints = await execute("executeInlayHintProvider", range);
+    const types = hints.filter(hint => hint.kind === vscode.InlayHintKind.Type);
+    assert.equal(types.length, 1, "Only the unannotated binding should have a type hint");
+    assert.equal(types[0].label, ": i64");
+    assert.equal(doc.offsetAt(types[0].position), source.indexOf("inferred") + "inferred".length);
+
+    const arg = source.indexOf("41");
+    const help = await execute("executeSignatureHelpProvider", doc.positionAt(arg));
+    assert.match(help.signatures[0].label, /increment.*i64/);
+    assert.equal(help.activeParameter, 0);
+
+    async function replace(start, length, text) {
+        const range = new vscode.Range(doc.positionAt(start), doc.positionAt(start + length));
+        assert.ok(await editor.edit(edit => edit.replace(range, text)));
+    }
+    await replace(arg, 2, "false");
+    await expectError(uri, true);
+    await replace(arg, 5, "41");
+    await expectError(uri, false);
+    await doc.save();
+
+    await vscode.commands.executeCommand("some-lang.restartServer");
+    const hovers = await execute("executeHoverProvider", call);
+    assert.match(hovers[0].contents[0].value, /increment.*i64/);
+
+    // The default mode must check the generated expression at its source site.
+    await replace(0, source.length, transformed);
+    const diagnostic = await expectError(uri, true);
+    assert.equal(diagnostic.code, "T001");
+    assert.equal(diagnostic.range.start.line, 2);
+    await replace(transformed.indexOf("false"), 5, "42");
+    await expectError(uri, false);
+    await replace(0, doc.getText().length, matrixExample);
+    await doc.save();
+    const matrix = await followBuiltin(doc, "try_row_layout", "matrix.lang");
+    await expectError(uri, false);
+    await followBuiltin(matrix, "RowLayout", "types.lang");
+    console.log("some-lang VS Code integration passed");
+};

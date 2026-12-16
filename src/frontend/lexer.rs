@@ -20,16 +20,28 @@ pub struct LexOutput {
 
 /// Lex `text` belonging to `file`.
 pub fn lex(file: FileId, text: &str) -> LexOutput {
-    lex_with_mode(file, text, false)
+    lex_with_mode(file, text, false, None)
+}
+
+/// Keep comment ranges separate from the parser's token stream.
+pub fn lex_with_comments(file: FileId, text: &str) -> (LexOutput, Vec<Span>) {
+    let mut comments = Vec::new();
+    let output = lex_with_mode(file, text, false, Some(&mut comments));
+    (output, comments)
 }
 
 /// Tokenize a source fragment for a library-defined DSL. Preserve additional
 /// ASCII punctuation as tokens while keeping the language's literal rules.
 pub(crate) fn lex_fragment(file: FileId, text: &str) -> LexOutput {
-    lex_with_mode(file, text, true)
+    lex_with_mode(file, text, true, None)
 }
 
-fn lex_with_mode(file: FileId, text: &str, extra_punctuation: bool) -> LexOutput {
+fn lex_with_mode(
+    file: FileId,
+    text: &str,
+    extra_punctuation: bool,
+    comments: Option<&mut Vec<Span>>,
+) -> LexOutput {
     if !crate::source::source_length_fits(text.len() as u64) {
         let span = Span::empty(file, 0);
         return LexOutput {
@@ -41,7 +53,7 @@ fn lex_with_mode(file: FileId, text: &str, extra_punctuation: bool) -> LexOutput
             )],
         };
     }
-    Lexer::new(file, text).run(extra_punctuation)
+    Lexer::new(file, text).run(extra_punctuation, comments)
 }
 
 struct Lexer<'a> {
@@ -69,12 +81,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn run(mut self, extra_punctuation: bool) -> LexOutput {
+    fn run(mut self, extra_punctuation: bool, mut comments: Option<&mut Vec<Span>>) -> LexOutput {
         // A header is ordinary code, including any nested transformation.
         // After its closing parenthesis switch modes before lexing the input.
         let mut parentheses = Vec::new();
         while self.pos < self.bytes.len() {
-            self.skip_trivia();
+            self.skip_trivia(comments.as_deref_mut());
             if self.pos >= self.bytes.len() {
                 break;
             }
@@ -91,7 +103,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     self.push(TokenKind::RParen, start);
                     if parentheses.pop() == Some(true) {
-                        self.skip_trivia();
+                        self.skip_trivia(comments.as_deref_mut());
                         self.capture_input();
                     }
                 }
@@ -122,14 +134,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn skip_trivia(&mut self) {
+    fn skip_trivia(&mut self, mut comments: Option<&mut Vec<Span>>) {
         while self.pos < self.bytes.len() {
             let byte = self.bytes[self.pos];
             if byte == b'/' {
+                let start = self.pos;
                 match self.peek_byte(1) {
                     Some(b'/') => self.skip_line_comment(),
                     Some(b'*') => self.lex_block_comment(),
                     _ => break,
+                }
+                if let Some(spans) = &mut comments {
+                    spans.push(self.span(start, self.pos));
                 }
                 continue;
             }
@@ -577,61 +593,11 @@ impl<'a> Lexer<'a> {
 }
 
 fn keyword_or_ident(word: &str) -> TokenKind {
-    let keyword = match word {
-        "interface" => Some(Keyword::Interface),
-        "impl" => Some(Keyword::Impl),
-        "dyn" => Some(Keyword::Dyn),
-        "as" => Some(Keyword::As),
-        "export" => Some(Keyword::Export),
-        "extern" => Some(Keyword::Extern),
-        "unsafe" => Some(Keyword::Unsafe),
-        "import" => Some(Keyword::Import),
-        "break" => Some(Keyword::Break),
-        "continue" => Some(Keyword::Continue),
-        "drop" => Some(Keyword::Drop),
-        "else" => Some(Keyword::Else),
-        "enum" => Some(Keyword::Enum),
-        "false" => Some(Keyword::False),
-        "fn" => Some(Keyword::Fn),
-        "for" => Some(Keyword::For),
-        "gen" => Some(Keyword::Gen),
-        "if" => Some(Keyword::If),
-        "in" => Some(Keyword::In),
-        "let" => Some(Keyword::Let),
-        "match" => Some(Keyword::Match),
-        "move" => Some(Keyword::Move),
-        "mut" => Some(Keyword::Mut),
-        "return" => Some(Keyword::Return),
-        "struct" => Some(Keyword::Struct),
-        "true" => Some(Keyword::True),
-        "vacant" => Some(Keyword::Vacant),
-        "while" => Some(Keyword::While),
-        "with" => Some(Keyword::With),
-        "yield" => Some(Keyword::Yield),
-        _ => None,
-    };
-    if let Some(keyword) = keyword {
+    if let Some(keyword) = Keyword::from_spelling(word) {
         return TokenKind::Keyword(keyword);
     }
-    let primitive = match word {
-        "bool" => Some(PrimitiveType::Bool),
-        "void" => Some(PrimitiveType::Void),
-        "never" => Some(PrimitiveType::Never),
-        "i8" => Some(PrimitiveType::I8),
-        "i16" => Some(PrimitiveType::I16),
-        "i32" => Some(PrimitiveType::I32),
-        "i64" => Some(PrimitiveType::I64),
-        "u8" => Some(PrimitiveType::U8),
-        "u16" => Some(PrimitiveType::U16),
-        "u32" => Some(PrimitiveType::U32),
-        "u64" => Some(PrimitiveType::U64),
-        "usize" => Some(PrimitiveType::Usize),
-        "f32" => Some(PrimitiveType::F32),
-        "f64" => Some(PrimitiveType::F64),
-        _ => None,
-    };
-    if let Some(primitive) = primitive {
-        return TokenKind::Primitive(primitive);
+    if let Some(ty) = PrimitiveType::from_spelling(word) {
+        return TokenKind::Primitive(ty);
     }
     TokenKind::Ident(word.to_owned())
 }

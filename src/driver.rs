@@ -46,6 +46,7 @@ use crate::types::prelude::IntrinsicKind;
 use crate::types::{IntType, TypeKind};
 
 mod cli;
+pub mod editor;
 mod expansion;
 mod modules;
 mod services;
@@ -301,7 +302,7 @@ pub fn compile_file(
     compile_path(
         sources,
         entry,
-        &mut Session::new(std_root, packages, &Default::default()),
+        &mut Session::new(packages, &Default::default()),
     )
     .map_err(CompileFailure::into_diagnostics)
 }
@@ -353,7 +354,7 @@ pub(crate) fn compile_source_detailed(
         &mut sources,
         file,
         path,
-        &mut Session::new(None, packages, &Default::default()),
+        &mut Session::new(packages, &Default::default()),
     )
     .map_err(|mut failure| {
         // The string entry point drops its source map on failure. Resolve
@@ -1028,6 +1029,16 @@ fn check_root(
     limits: &AnalysisLimits,
     execution: Root,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    let report = check_in_place(&mut program, limits, execution)?;
+    Ok(CheckedProgram { program, report })
+}
+
+/// Keep the typed program available even when ownership checking fails.
+fn check_in_place(
+    program: &mut CompiledProgram,
+    limits: &AnalysisLimits,
+    execution: Root,
+) -> Result<AnalysisReport, Vec<Diagnostic>> {
     if crate::mir::call_results::has_projected_calls(&program.bodies) {
         let issues = crate::mir::VerifyContext::new(&program.signatures)
             .with_types(&program.types)
@@ -1049,8 +1060,7 @@ fn check_root(
             &program.constants,
         )?;
     }
-    let report = analyze_root(&program, limits, execution)?;
-    Ok(CheckedProgram { program, report })
+    analyze_root(program, limits, execution)
 }
 
 /// Build the concrete runtime program for a compiled source program.
@@ -1138,6 +1148,7 @@ enum Execution<'a> {
         services: &'a mut dyn crate::runtime::HostServices,
         deadline: std::time::Instant,
         checks: bool,
+        editor_mode: Option<editor::MetaMode>,
     },
     Observe(&'a mut ExecutionObserver<'a>),
 }
@@ -1171,6 +1182,18 @@ fn execute_checked_with_location(
     let mut observer = None;
     let mut deadline = None;
     let mut capture_output = true;
+    #[cfg(unix)]
+    let host_access = match &execution {
+        Execution::Expand {
+            editor_mode: Some(editor::MetaMode::Full),
+            ..
+        } => crate::runtime::host::Access::Detached,
+        Execution::Expand {
+            editor_mode: Some(_),
+            ..
+        } => crate::runtime::host::Access::Disabled,
+        _ => crate::runtime::host::Access::Inherit,
+    };
     let mut machine = match execution {
         Execution::Run {
             capture_output: capture,
@@ -1183,6 +1206,7 @@ fn execute_checked_with_location(
             services,
             deadline: end,
             checks,
+            ..
         } => {
             deadline = Some(end);
             let mut machine = Machine::for_checked_program(&runtime, limits, checks);
@@ -1202,7 +1226,13 @@ fn execute_checked_with_location(
         output: Vec::new(),
     };
     #[cfg(unix)]
-    match crate::runtime::host::Host::open_until(checked, inputs, capture_output, deadline) {
+    match crate::runtime::host::Host::open_until(
+        checked,
+        inputs,
+        capture_output,
+        deadline,
+        host_access,
+    ) {
         Ok(Some(host)) => machine.attach_host(host),
         Ok(None) => {}
         Err(message) => return (host_error(message), Span::synthetic()),
@@ -1556,11 +1586,7 @@ impl<'a> SomeLangDriver<'a> {
                 Err(message) => return CliOutcome::usage_error(message),
             };
         }
-        let mut session = Session::new(
-            invocation.selection.std_root.as_deref(),
-            input.packages,
-            &invocation.link,
-        );
+        let mut session = Session::new(input.packages, &invocation.link);
         session.meta_checks = invocation.meta_checks;
         if matches!(invocation.command, Command::Dump(DumpMode::Expanded)) {
             // The dump is useful even when the generated code fails name or type checking.

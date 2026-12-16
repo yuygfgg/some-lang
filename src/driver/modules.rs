@@ -16,12 +16,12 @@ use crate::types::prelude::Prelude;
 use crate::package::{sdk, ModuleOwners};
 const TASK_ABI: &str = include_str!("../../std/runtime/task_abi.lang");
 
-fn load_module(
+pub(super) fn load_module(
     sources: &mut SourceMap,
     path: &Path,
-    bundled_sdk: bool,
+    buffer: Option<&str>,
 ) -> Result<FileId, Diagnostic> {
-    if let Some(text) = sdk::text(path).filter(|_| bundled_sdk) {
+    if let Some(text) = buffer {
         return sources
             .add_file(path.to_string_lossy(), text)
             .map_err(|err| {
@@ -133,17 +133,31 @@ fn prepare_module(
     session: &mut Session<'_>,
     sources: &mut SourceMap,
     path: &Path,
-    bundled_sdk: bool,
+    sdk: &sdk::Sdk,
     diagnostics: &mut FrontendDiagnostics,
     import: Option<Span>,
 ) -> Result<ast::File, CompileFailure> {
     let source = match session.completed.get(path) {
         Some(&file) => Ok(file),
-        None => load_module(sources, path, bundled_sdk)
-            .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error])),
+        None => {
+            let buffer = session
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.buffers.get(path))
+                .map(String::as_str)
+                .or_else(|| sdk.bundle.and_then(|bundle| bundle.text(path)));
+            load_module(sources, path, buffer)
+                .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))
+        }
     };
-    let mut parsed =
-        source.and_then(|file| session.prepare(sources, file, path, diagnostics.first.is_none()));
+    let mut parsed = source.and_then(|file| {
+        let parsed = session.prepare(sources, file, path, diagnostics.first.is_none());
+        if let Some(span) = import {
+            let target = parsed.as_ref().map_or(file, |p| p.file.span.file);
+            session.record_import(span, target);
+        }
+        parsed
+    });
     if let Some(span) = import {
         let errors = match &mut parsed {
             Ok(module) => &mut module.diagnostics,
@@ -190,22 +204,11 @@ pub(super) fn load(
     let entry = span.file;
     let mut uses_interfaces = false;
     let single_entry = file.imports.is_empty();
-    let std_root = session.std_root;
+    let sdk = packages.sdk.clone();
     let entry_dir = parent(&path).to_owned();
     let mut owners = ModuleOwners::default();
-    let prelude_path = |member: &str| {
-        std_root
-            .and_then(|root| root.join(member).canonicalize().ok())
-            .unwrap_or_else(|| Path::new(sdk::ROOT).join(member))
-    };
-    let output_path = prelude_path("prelude/output.lang");
-    let default_path = prelude_path("prelude/clone.lang");
-    let sdk_directory = std_root.and_then(|root| root.canonicalize().ok());
-    let bundled_sdk = sdk_directory.as_deref() != Some(Path::new(sdk::ROOT));
-    let std_root = sdk_directory
-        .as_deref()
-        .or(std_root)
-        .unwrap_or(Path::new(sdk::ROOT));
+    let output_path = sdk.prelude(sdk::OUTPUT);
+    let default_path = sdk.prelude(sdk::CLONE);
     let mut ids = BTreeMap::from([(path.clone(), entry)]);
     let mut stack = vec![Module::new(file, path)];
     // Bind the default library as ordinary source. Its exported names have lower
@@ -214,14 +217,7 @@ pub(super) fn load(
     let default_id = if let Some(&id) = ids.get(&default_path) {
         id
     } else {
-        let file = prepare_module(
-            session,
-            sources,
-            &default_path,
-            bundled_sdk,
-            diagnostics,
-            None,
-        )?;
+        let file = prepare_module(session, sources, &default_path, &sdk, diagnostics, None)?;
         let id = file.span.file;
         stack.push(Module::new(file, default_path.clone()));
         ids.insert(default_path.clone(), id);
@@ -276,14 +272,24 @@ pub(super) fn load(
             let requested = packages
                 .resolve_import(&import.path, parent(&module.path))
                 .map_err(import_error)?;
-            let path = sdk::module_path(&requested, bundled_sdk).map_err(|err| {
-                import_error(format!(
-                    "cannot resolve import '{}' at '{}': {err}",
-                    import.path,
-                    display_name(&requested.to_string_lossy())
-                ))
-            })?;
+            let path = sdk
+                .module_path(&requested)
+                .or_else(|error| {
+                    session
+                        .editor
+                        .as_ref()
+                        .and_then(|editor| editor.unsaved_path(&requested))
+                        .ok_or(error)
+                })
+                .map_err(|err| {
+                    import_error(format!(
+                        "cannot resolve import '{}' at '{}': {err}",
+                        import.path,
+                        display_name(&requested.to_string_lossy())
+                    ))
+                })?;
             if let Some(&target) = ids.get(&path) {
+                session.record_import(import.span, target);
                 needs_defaults |= target == default_id;
                 if !exports.contains_key(&target) {
                     let mut error = name_error(
@@ -309,7 +315,7 @@ pub(super) fn load(
                 session,
                 sources,
                 &path,
-                bundled_sdk,
+                &sdk,
                 diagnostics,
                 Some(import.span),
             )?;
@@ -323,7 +329,7 @@ pub(super) fn load(
         let module = stack.pop().expect("module on stack");
         packages.visit(&module.path);
         let file_id = module.file.span.file;
-        owners.record(file_id, &module.path, packages, &entry_dir, std_root);
+        owners.record(file_id, &module.path, packages, &entry_dir);
         let is_output = module.path == output_path;
         // A copied SDK can use the compiler's private ABI. A custom module
         // at the same path retains ordinary C linkage for its declarations.
@@ -464,14 +470,7 @@ pub(super) fn load(
         }
         exports.insert(file_id, public);
         if stack.is_empty() && needs_output && !ids.contains_key(&output_path) {
-            let file = prepare_module(
-                session,
-                sources,
-                &output_path,
-                bundled_sdk,
-                diagnostics,
-                None,
-            )?;
+            let file = prepare_module(session, sources, &output_path, &sdk, diagnostics, None)?;
             let id = file.span.file;
             stack.push(Module::new(file, output_path.clone()));
             ids.insert(output_path.clone(), id);

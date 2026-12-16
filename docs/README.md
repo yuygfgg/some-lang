@@ -19,6 +19,7 @@ This tutorial is aimed at readers familiar with Python and with some background 
 
 ## Looking Up Rules and Maintaining the Compiler
 
+- For editor setup, see the [VS Code extension](../editors/vscode/README.md) and the [language server](../tools/lsp/README.md).
 - For source syntax and precedence, see [Syntax](syntax.md). For the runtime model, borrowing, and interprocedural inference, see [Semantics](semantics.md). The syntax document contains context-dependent fragments.
 - For supported scope and corresponding tests, see [Conformance Map](conformance-map.md). For toolchain, backend, and runtime tradeoffs, see [Implementation Decisions](implementation-decisions.md).
 - For false rejections, missed reports, and backend differences encountered in the tutorial examples, see [reproductions and regression records](tutorial-regressions.md). The test tooling has a separate [fuzz guide](../tools/fuzz/README.md).

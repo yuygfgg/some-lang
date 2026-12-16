@@ -1,0 +1,9 @@
+**/*
+!package.json
+!README.md
+!language-configuration.json
+!syntaxes/*.json
+!dist/extension.js
+!node_modules/**/LICENSE*
+!node_modules/**/License.txt
+!node_modules/**/thirdpartynotices.txt
