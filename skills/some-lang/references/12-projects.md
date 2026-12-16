@@ -142,7 +142,9 @@ Three names at different levels are used here. The dependency key `gauges` must 
 
 To verify the import source, temporarily rename the existing `gauge.lang` in the `measure` directory, run `some-lang run` in that directory, and confirm that the program still outputs 7. Then temporarily change the reading upper limit in the library's `create` to 6; the output should become `invalid`. Restore the original limit after verifying.
 
-Libraries can also be introduced by specifying `--package-root DIR` multiple times on the command line. Only the standard library and its components can export paths beginning with a slash. `some-lang --std-root DIR run main.lang` explicitly selects an SDK. Native targets are configured in `[[native.cmake]]`, as described in [Chapter 10](10-ffi.md). Platform conditions can be written as `when = { os = ["linux", "macos"], arch = ["x86_64"] }`, meaning that both the operating system and architecture must match.
+Use `--package-root DIR` once for each additional library. For an import path that starts with `/`, the compiler requires an exact entry in `[some.exports]` of the SDK or one of its `stdlib` components. The command `some-lang --std-root DIR run main.lang` selects the SDK described by `DIR/some.toml`.
+
+Configure native targets in `[[native.cmake]]`, as described in [Chapter 10](10-ffi.md). The condition `when = { os = ["linux", "macos"], arch = ["x86_64"] }` requires a match for both the operating system and the architecture.
 
 ## 12.4 Locating Errors from Diagnostics
 

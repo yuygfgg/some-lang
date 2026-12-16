@@ -201,6 +201,7 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
         name = "std"
         kind = "stdlib"
         [some.exports]
+        "/runtime/task_abi" = "runtime/task_abi.lang"
         "/wait" = "wait/wait.lang"
         "#,
     )

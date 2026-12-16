@@ -498,6 +498,12 @@ fn capability_analysis_follows_loans_across_module_boundaries() {
 }
 
 #[test]
+fn bundled_sdk_imports_require_an_exact_export() {
+    let p = Project::new(&[("main.lang", "import /fmt/fmt; fn main() -> void {}")]);
+    p.rejected_at("main.lang", "cannot resolve import '/fmt/fmt'");
+}
+
+#[test]
 fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
     let p = Project::new(&[
         (
@@ -511,6 +517,16 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
         (
             "std/output.lang",
             "export fn emit() -> void { print(\"default\"); }",
+        ),
+        (
+            "sdk/some.toml",
+            r#"manifest_version = 1
+            [package]
+            name = "std"
+            kind = "stdlib"
+            [some.exports]
+            "/std/output" = "std/output.lang"
+            "#,
         ),
         (
             "sdk/std/output.lang",

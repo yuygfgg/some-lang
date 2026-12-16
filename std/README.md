@@ -33,10 +33,14 @@ python3 tools/test-tutorial.py --native std/*/README.md
 
 ## Working on the library
 
-[The SDK manifest](some.toml) maps public import paths to their source
-files. [The network package](net/some.toml) declares its own export and
-CMake target. Use `some-lang check main.lang --std-root std` from the
-repository root to try edits to library source before rebuilding the SDK.
+Declare each absolute import path in `[some.exports]` in the
+[SDK manifest](some.toml) or a component manifest. Include paths that
+source transformations emit, such as `/json/codec`. Use relative imports
+for private modules. [The network package](net/some.toml) declares its
+own export and CMake target.
+
+Use `some-lang check main.lang --std-root std` from the repository root
+to try edits to library source before rebuilding the SDK.
 
 The [built-in declarations](prelude/builtins/README.md) are embedded in
 the compiler. The [runtime bindings](runtime/README.md) connect library

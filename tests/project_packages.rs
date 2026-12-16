@@ -51,6 +51,15 @@ kind = "library"
 "bridge" = "api.lang"
 "#;
 
+const SDK: &str = r#"
+manifest_version = 1
+[package]
+name = "std"
+kind = "stdlib"
+[some.exports]
+"/bridge" = "api.lang"
+"#;
+
 const NATIVE_TARGETS: &str = r#"
 [[native.cmake]]
 path = "CMakeLists.txt"
@@ -143,7 +152,8 @@ fn import_prefix_selects_the_sdk_package_or_sibling_with_the_same_name() {
         "export fn value() -> i64 { 2 }",
     );
     write(dir, "src/bridge.lang", "export fn value() -> i64 { 3 }");
-    write(dir, "sdk/bridge.lang", "export fn value() -> i64 { 1 }");
+    write(dir, "sdk/some.toml", SDK);
+    write(dir, "sdk/api.lang", "export fn value() -> i64 { 1 }");
     write(
         dir,
         "src/app.lang",
@@ -160,6 +170,36 @@ fn import_prefix_selects_the_sdk_package_or_sibling_with_the_same_name() {
     let missing = cli(dir, &["check"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot resolve import '/bridge'"));
+}
+
+#[test]
+fn sdk_files_are_private_until_exported() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "main.lang", "import /hidden; fn main() -> void {}");
+    write(dir, "sdk/hidden.lang", "export fn value() -> i64 { 7 }");
+    let check = || cli(dir, &["--std-root", "sdk", "check", "main.lang"]);
+    let missing = check();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("sdk/some.toml"));
+
+    write(dir, "sdk/some.toml", SDK);
+    write(dir, "sdk/api.lang", "export import ./hidden;");
+    let private = check();
+    assert_eq!(private.status.code(), Some(1));
+    let diagnostic = String::from_utf8_lossy(&private.stderr);
+    assert!(diagnostic.contains("cannot resolve import '/hidden'"));
+    assert!(diagnostic.contains("does not export"));
+
+    write(
+        dir,
+        "main.lang",
+        "import /bridge; fn main() -> void { print_i64(value()); }",
+    );
+    assert_eq!(
+        success(cli(dir, &["--std-root", "sdk", "run", "main.lang"])),
+        b"7"
+    );
 }
 
 #[test]

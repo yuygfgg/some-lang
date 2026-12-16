@@ -20,7 +20,8 @@ tempfile = "3"
 unicode-width = "0.2"
 
 addr2line = { version = "0.25", features = ["std"], default-features = false, optional = true }
-object = { version = "0.37", features = ["macho", "elf", "read_core", "write_std"], default-features = false, optional = true }
+# Mach-O segments with zero sections can yield an unaligned empty byte slice.
+object = { version = "0.37", features = ["macho", "elf", "read_core", "unaligned", "write_std"], default-features = false, optional = true }
 
 [target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 llvm-sys = { version = "231.0.2", features = ["prefer-dynamic", "strict-versioning"], optional = true }

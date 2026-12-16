@@ -227,19 +227,21 @@ pub(super) fn load(
                     ));
                 }
             }
-            let requested = packages.resolve_import(&import.path, parent(&module.path), std_root);
-            let path = sdk::module_path(&requested, bundled_sdk).map_err(|err| {
+            let import_error = |message: String| {
                 CompileFailure::new(
                     CompileStage::Collect,
-                    vec![name_error(
-                        import.span,
-                        format!(
-                            "cannot resolve import '{}' at '{}': {err}",
-                            import.path,
-                            display_name(&requested.to_string_lossy())
-                        ),
-                    )],
+                    vec![name_error(import.span, message)],
                 )
+            };
+            let requested = packages
+                .resolve_import(&import.path, parent(&module.path))
+                .map_err(import_error)?;
+            let path = sdk::module_path(&requested, bundled_sdk).map_err(|err| {
+                import_error(format!(
+                    "cannot resolve import '{}' at '{}': {err}",
+                    import.path,
+                    display_name(&requested.to_string_lossy())
+                ))
             })?;
             if let Some(&target) = ids.get(&path) {
                 needs_defaults |= target == default_id;

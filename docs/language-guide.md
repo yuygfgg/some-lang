@@ -145,7 +145,7 @@ Build and run with `some-lang build main.lang -o example && ./example`.
 
 Import paths omit `.lang`. The prefix selects the module source.
 
-- `import /fmt;` loads a standard library module. The compiler uses the bundled SDK by default. Use `--std-root DIR` to select another SDK. The compiler checks the SDK exports first, then looks for the source path under the SDK root.
+- `import /fmt;` loads a standard library module. Each path that starts with `/` must match an exact key in `[some.exports]` of the SDK or one of its `stdlib` components. For example, exporting `/fmt` does not expose `/fmt/digits`. The compiler uses the bundled SDK by default. Use `--std-root DIR` to select an SDK with a `DIR/some.toml` manifest.
 - `import sqlite;` loads the declared package export named `sqlite`. If no package exports that name, the compiler looks for `sqlite.lang` next to the importing file.
 - `import ./math;` always loads `math.lang` next to the importing file. Use `../` to start in the parent directory.
 - **Aliased imports**: `import ./math as math;` exposes exports only under the qualifier `math::`.
@@ -1478,7 +1478,7 @@ Every module has access to the built-in types and operations. The compiler embed
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Projects and standalone source files can import modules from the bundled SDK. The [standard library index](../std/README.md) lists every public import path and links to its README.
+Projects and standalone source files can import modules from the bundled SDK. The [standard library index](../std/README.md) links to the module guides. The [SDK manifest](../std/some.toml) and its [network component](../std/net/some.toml) list all public import paths.
 
 ### Owned strings and JSON
 

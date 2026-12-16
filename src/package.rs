@@ -327,15 +327,14 @@ pub(crate) struct Packages {
 }
 
 impl Packages {
-    pub fn resolve_import(&self, name: &str, directory: &Path, std_root: &Path) -> PathBuf {
-        if let Some(path) = self.exports.get(name) {
-            return path.clone();
+    pub fn resolve_import(&self, name: &str, directory: &Path) -> Result<PathBuf, String> {
+        match self.exports.get(name) {
+            Some(path) => Ok(path.clone()),
+            None if name.starts_with('/') => Err(format!(
+                "cannot resolve import '{name}': the selected SDK does not export this module"
+            )),
+            None => Ok(directory.join(name).with_extension("lang")),
         }
-        match name.strip_prefix('/') {
-            Some(path) => std_root.join(path),
-            None => directory.join(name),
-        }
-        .with_extension("lang")
     }
 
     pub fn visit(&mut self, source: &Path) {
@@ -479,28 +478,17 @@ impl Selection {
                 input
             }
         };
-        let sdk = match &self.std_root {
-            Some(dir) => {
-                let path = dir.join(MANIFEST);
-                if path
-                    .try_exists()
-                    .map_err(|e| format!("{}: {e}", path.display()))?
-                {
-                    Some((PackageSource::LocalSdk, canonical(&path)?))
-                } else {
-                    None
-                }
-            }
-            None => Some((PackageSource::Bundled, Path::new(sdk::ROOT).join(MANIFEST))),
+        let (sdk_source, root) = match self.std_root.as_deref() {
+            Some(dir) => (PackageSource::LocalSdk, dir),
+            None => (PackageSource::Bundled, Path::new(sdk::ROOT)),
         };
-        if let Some((source, path)) = sdk {
-            let sdk = source.load(&path)?;
-            if sdk.package.kind != Kind::Stdlib {
-                return Err(format!("{}: expected a stdlib package", path.display()));
-            }
-            libraries.extend(dependencies(&sdk, source));
-            packages.register(path, sdk, source)?;
+        let path = sdk_source.path(&root.join(MANIFEST))?;
+        let sdk = sdk_source.load(&path)?;
+        if sdk.package.kind != Kind::Stdlib {
+            return Err(format!("{}: expected a stdlib package", path.display()));
         }
+        libraries.extend(dependencies(&sdk, sdk_source));
+        packages.register(path, sdk, sdk_source)?;
         while let Some((expected, dir, source)) = libraries.pop() {
             let path = source.path(&dir.join(MANIFEST))?;
             if !packages.manifests.contains_key(&path) {
