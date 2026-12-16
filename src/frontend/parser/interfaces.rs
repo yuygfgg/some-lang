@@ -105,7 +105,7 @@ impl Parser {
                 kind: op,
                 path,
                 args,
-                span: Span::new(self.file, start.start, self.consumed_end()),
+                span: self.span_from(start.start),
             });
             if self.eat(&TokenKind::Plus) {
                 op = ConstraintKind::Require;
@@ -174,7 +174,7 @@ impl Parser {
                         unsafe_,
                     }),
                     exported: false,
-                    span: Span::new(self.file, start.start, self.consumed_end()),
+                    span: self.span_from(start.start),
                 };
             }
             if negative {
@@ -206,7 +206,7 @@ impl Parser {
                     invalid: false,
                 }
             } else {
-                self.parse_block()
+                self.parse_callable_body()
             };
             let span = Span::new(self.file, start.start, body.span.end);
             let name = format!("<impl@{}:{}>", self.file.index(), start.start);
@@ -238,7 +238,7 @@ impl Parser {
                 let selector = self.parse_receiver_selector(&params);
                 let end = self.current().span;
                 self.expect(&TokenKind::Semi, "`;` after the interface signature");
-                let span = Span::new(self.file, start.start, self.consumed_end());
+                let span = self.span_from(start.start);
                 let function = FnDef {
                     name,
                     name_span,
@@ -276,7 +276,7 @@ impl Parser {
                             unsafe_,
                         }),
                         exported: false,
-                        span: Span::new(self.file, start.start, self.consumed_end()),
+                        span: self.span_from(start.start),
                     };
                 }
                 if unsafe_ {
@@ -292,7 +292,7 @@ impl Parser {
                 self.expect(&TokenKind::Eq, "`=` after the interface alias name");
                 let terms = self.constraint_expr(false);
                 self.expect(&TokenKind::Semi, "`;` after the interface alias");
-                let span = Span::new(self.file, start.start, self.consumed_end());
+                let span = self.span_from(start.start);
                 ItemKind::InterfaceAlias(InterfaceAlias {
                     name,
                     name_span,
@@ -309,7 +309,7 @@ impl Parser {
         Item {
             kind,
             exported: false,
-            span: Span::new(self.file, start.start, self.consumed_end()),
+            span: self.span_from(start.start),
         }
     }
 }

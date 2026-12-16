@@ -276,7 +276,8 @@ pub struct TypePathSegment {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub span: Span,
-    /// True when parsing produced an error node or diagnostic in this block.
+    /// True if parsing or binding failed in this block. The driver can
+    /// retain the signature but omit the statements of an invalid body.
     pub invalid: bool,
 }
 

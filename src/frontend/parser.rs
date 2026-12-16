@@ -20,7 +20,6 @@ use super::lexer;
 mod expansion;
 mod interfaces;
 use super::token::{IntBase, IntLiteral, Keyword, Token, TokenKind};
-pub(crate) use expansion::parse_skeleton_tokens;
 pub use expansion::{parse_fragment, parse_skeleton, Category, FragmentSyntax, Site};
 
 const BP_OR: u8 = 4;
@@ -45,10 +44,15 @@ const MAX_PARSE_DEPTH: usize = 128;
 // Iterative productions can build a much taller tree than the parse stack.
 const MAX_EXPRESSION_DEPTH: usize = crate::mir::DEFAULT_MAX_LOWER_DEPTH;
 
-/// Result of parsing one file.
+/// A complete or recovered file. Sites contain the outermost transformations
+/// in source order. Their placeholders require expansion before binding.
 #[derive(Debug, Clone)]
 pub struct ParseOutput {
     pub file: File,
+    pub sites: Vec<Site>,
+    /// True when the parser completed and all errors are confined to
+    /// callable bodies. Outstanding sites still require expansion.
+    pub declarations_valid: bool,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -60,16 +64,18 @@ impl ParseOutput {
 
 /// Lex and parse source text.
 pub fn parse_source(file: FileId, text: &str) -> ParseOutput {
-    let lexed = lexer::lex(file, text);
-    let parser = Parser::with_diagnostics(file, lexed.tokens, lexed.diagnostics);
-    parser.parse_file_output()
+    parse_lexed(file, lexer::lex(file, text))
+}
+
+/// Parse tokens and retain the lexer's diagnostics and local error ranges.
+pub fn parse_lexed(file: FileId, lexed: lexer::LexOutput) -> ParseOutput {
+    Parser::new(file, lexed).parse_file_output()
 }
 
 /// Parse the embedded prelude. Only this entry point accepts opaque struct
 /// declarations and requires function headers to end in a semicolon.
 pub(crate) fn parse_prelude(file: FileId, text: &str) -> ParseOutput {
-    let lexed = lexer::lex(file, text);
-    let mut parser = Parser::with_diagnostics(file, lexed.tokens, lexed.diagnostics);
+    let mut parser = Parser::new(file, lexer::lex(file, text));
     parser.prelude = true;
     parser.parse_file_output()
 }
@@ -79,17 +85,24 @@ pub(crate) fn parse_prelude(file: FileId, text: &str) -> ParseOutput {
 /// The caller keeps responsibility for any lexer diagnostics; this entry point
 /// only reports parser diagnostics.
 pub fn parse_tokens(file: FileId, tokens: Vec<Token>) -> ParseOutput {
-    Parser::new(file, tokens).parse_file_output()
+    parse_lexed(
+        file,
+        lexer::LexOutput {
+            tokens,
+            diagnostics: Vec::new(),
+        },
+    )
 }
 
 struct Parser {
     prelude: bool,
-    sites: Option<Vec<Site>>,
+    sites: Vec<Site>,
     file: FileId,
     tokens: Vec<Token>,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
-    prior_errors: bool,
+    lex_errors: Vec<u32>,
+    body_errors: usize,
     depth: usize,
     /// Height in edges of the current expression's tallest branch.
     expression_depth: usize,
@@ -97,13 +110,14 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(file: FileId, tokens: Vec<Token>) -> Self {
-        Self::with_diagnostics(file, tokens, Vec::new())
-    }
-
-    fn with_diagnostics(file: FileId, tokens: Vec<Token>, diagnostics: Vec<Diagnostic>) -> Self {
-        let prior_errors = !diagnostics.is_empty();
-        let mut tokens = tokens;
+    fn new(file: FileId, lexed: lexer::LexOutput) -> Self {
+        let lexer::LexOutput {
+            mut tokens,
+            diagnostics,
+        } = lexed;
+        // A string diagnostic can follow a more local escape diagnostic.
+        let mut lex_errors: Vec<_> = diagnostics.iter().map(|d| d.primary.start).collect();
+        lex_errors.sort_unstable();
         if tokens.is_empty() {
             tokens.push(Token::new(TokenKind::Eof, Span::empty(file, 0)));
         }
@@ -113,12 +127,13 @@ impl Parser {
         }
         Self {
             prelude: false,
-            sites: None,
+            sites: Vec::new(),
             file,
             tokens,
             pos: 0,
             diagnostics,
-            prior_errors,
+            lex_errors,
+            body_errors: 0,
             depth: 0,
             expression_depth: 0,
             aborted: false,
@@ -184,6 +199,8 @@ impl Parser {
         let file = self.parse_file(false);
         ParseOutput {
             file,
+            declarations_valid: !self.aborted && self.body_errors == self.diagnostics.len(),
+            sites: self.sites,
             diagnostics: self.diagnostics,
         }
     }
@@ -251,6 +268,11 @@ impl Parser {
         self.pos
             .checked_sub(1)
             .map_or(self.current().span.start, |i| self.tokens[i].span.end)
+    }
+
+    // A production can return without consuming a token during recovery.
+    fn span_from(&self, start: u32) -> Span {
+        Span::new(self.file, start, self.consumed_end().max(start))
     }
 
     fn expect_binding(&mut self, what: &str) -> (String, Span) {
@@ -355,15 +377,7 @@ impl Parser {
             }
             (name, span)
         } else {
-            let span = self.current().span;
-            self.expected(what);
-            if !self.at(&TokenKind::Eof)
-                && !self.at(&TokenKind::Semi)
-                && !self.at(&TokenKind::RBrace)
-                && !self.at(&TokenKind::Comma)
-            {
-                self.bump();
-            }
+            let span = self.recover_node(what, &[TokenKind::Semi, TokenKind::Comma]);
             (String::new(), span)
         }
     }
@@ -373,28 +387,72 @@ impl Parser {
             && self.peek(1).kind == TokenKind::Keyword(Keyword::Interface)
     }
 
-    fn recover_to_item(&mut self) {
-        while !self.at(&TokenKind::Eof) {
-            if matches!(
-                self.current().kind,
-                TokenKind::Keyword(
-                    Keyword::Struct
-                        | Keyword::Interface
-                        | Keyword::Impl
-                        | Keyword::Unsafe
-                        | Keyword::Extern
-                        | Keyword::Enum
-                        | Keyword::Fn
-                        | Keyword::Gen
-                        | Keyword::Drop
-                        | Keyword::Import
-                        | Keyword::Export
-                )
-            ) || self.at_owned_interface()
-            {
-                return;
+    /// Only unambiguous declarations can end an unfinished block. In
+    /// particular, `unsafe {}`, `drop (x);` and function types are legal inside.
+    fn at_declaration(&self) -> bool {
+        match self.current().kind {
+            TokenKind::Keyword(Keyword::Fn) => self.peek(1).kind.is_ident(),
+            TokenKind::Keyword(Keyword::Unsafe) => {
+                matches!(
+                    self.peek(1).kind,
+                    TokenKind::Keyword(Keyword::Impl | Keyword::Interface)
+                ) || matches!(&self.peek(1).kind, TokenKind::Ident(name) if name == "owned"
+                && self.peek(2).kind == TokenKind::Keyword(Keyword::Interface))
             }
+            TokenKind::Keyword(Keyword::Drop) => {
+                self.peek(1).kind == TokenKind::Lt
+                    || (self.peek(1).kind == TokenKind::LParen
+                        && self.peek(3).kind == TokenKind::Colon)
+            }
+            TokenKind::Keyword(
+                Keyword::Struct
+                | Keyword::Interface
+                | Keyword::Impl
+                | Keyword::Extern
+                | Keyword::Enum
+                | Keyword::Gen
+                | Keyword::Import
+                | Keyword::Export,
+            ) => true,
+            _ => self.at_owned_interface(),
+        }
+    }
+
+    fn recover_to_item(&mut self) {
+        while !self.at(&TokenKind::Eof) && !self.at_declaration() && !self.at_site() {
             self.bump();
+        }
+    }
+
+    fn at_brace_boundary(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::RBrace | TokenKind::Eof | TokenKind::Keyword(Keyword::Else)
+        ) || self.at_declaration()
+    }
+
+    fn close_brace(&mut self, open: Span) {
+        if self.eat(&TokenKind::RBrace) || self.aborted {
+            return;
+        }
+        let insertion = Span::empty(self.file, self.consumed_end());
+        self.diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::Syntax(SyntaxCode::UnexpectedToken),
+                format!("expected `}}`, found {}", self.current().kind.describe()),
+                insertion,
+            )
+            .with_related(open, "opening brace here"),
+        );
+    }
+
+    /// Leave a delimiter for the caller. A missing node occupies no bytes.
+    fn recover_node(&mut self, expected: &str, delimiters: &[TokenKind]) -> Span {
+        self.expected(expected);
+        if self.at_brace_boundary() || delimiters.contains(&self.current().kind) {
+            Span::empty(self.file, self.current().span.start)
+        } else {
+            self.bump().span
         }
     }
 
@@ -468,8 +526,9 @@ impl Parser {
         let generics = self.parse_generics();
         let mut fields = Vec::new();
         let opaque = self.prelude && self.eat(&TokenKind::Semi);
+        let open = self.current().span;
         if !opaque && self.expect(&TokenKind::LBrace, "`{`") {
-            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            while !self.at_brace_boundary() {
                 let field_start = self.current().span;
                 let private =
                     self.peek(1).kind.is_ident() && self.eat(&TokenKind::Ident("private".into()));
@@ -488,7 +547,7 @@ impl Parser {
                     span: Span::new(self.file, field_start.start, field_end.end),
                 });
             }
-            self.expect(&TokenKind::RBrace, "`}`");
+            self.close_brace(open);
         }
         let end = self.consumed_end();
         Item {
@@ -510,8 +569,9 @@ impl Parser {
         let (name, name_span) = self.expect_ident("an enum name");
         let generics = self.parse_generics();
         let mut variants = Vec::new();
+        let open = self.current().span;
         if self.expect(&TokenKind::LBrace, "`{`") {
-            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            while !self.at_brace_boundary() {
                 let variant_start = self.current().span;
                 let (variant_name, variant_name_span) = self.expect_ident("a variant name");
                 let payload = if self.eat(&TokenKind::LParen) {
@@ -536,25 +596,21 @@ impl Parser {
                 } else {
                     VariantPayload::Unit
                 };
-                let end = self.consumed_end();
                 variants.push(EnumVariant {
                     name: variant_name,
                     name_span: variant_name_span,
                     payload,
-                    span: Span::new(self.file, variant_start.start, end),
+                    span: self.span_from(variant_start.start),
                 });
                 if self.eat(&TokenKind::Comma) {
                     continue;
                 }
-                if self.at(&TokenKind::RBrace) {
-                    break;
+                if !self.at_brace_boundary() {
+                    self.expected("`,` or `}`");
                 }
-                self.expected("`,` or `}`");
-                if !self.at(&TokenKind::Eof) {
-                    break;
-                }
+                break;
             }
-            self.expect(&TokenKind::RBrace, "`}`");
+            self.close_brace(open);
         }
         let end = self.consumed_end();
         Item {
@@ -661,7 +717,7 @@ impl Parser {
                     self.unexpected("an external function requires a `model` block");
                 }
             }
-            self.parse_block()
+            self.parse_callable_body()
         };
         let span = Span::new(self.file, start.start, body.span.end);
         let kind = if keyword == Keyword::Gen {
@@ -756,14 +812,27 @@ impl Parser {
         (mutable, vacant)
     }
 
+    /// These keywords introduce statements but cannot start expressions.
+    fn starts_statement_only(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::Keyword(
+                Keyword::Let
+                    | Keyword::Drop
+                    | Keyword::Yield
+                    | Keyword::Return
+                    | Keyword::Break
+                    | Keyword::Continue
+            )
+        ) && !self.at_declaration()
+    }
+
     fn recover_statement_separator(&mut self) {
-        while !self.at(&TokenKind::Eof)
-            && !self.at(&TokenKind::Semi)
-            && !self.at(&TokenKind::RBrace)
-        {
-            self.bump();
+        while !self.at_brace_boundary() && !self.starts_statement_only() {
+            if self.bump().kind == TokenKind::Semi {
+                break;
+            }
         }
-        self.eat(&TokenKind::Semi);
     }
 
     // ------------------------------------------------------------------
@@ -861,7 +930,9 @@ impl Parser {
                 ty.span.start = start.start;
                 ty
             }
-            TokenKind::Keyword(Keyword::Fn) => self.parse_function_type(start),
+            TokenKind::Keyword(Keyword::Fn) if !self.at_declaration() => {
+                self.parse_function_type(start)
+            }
             TokenKind::Primitive(primitive) => {
                 self.bump();
                 let end = self.consumed_end();
@@ -872,24 +943,19 @@ impl Parser {
                 }
             }
             TokenKind::Ident(_) => self.parse_path_type(),
-            _ => {
-                self.expected("a type");
-                if !self.at(&TokenKind::Eof)
-                    && !self.at(&TokenKind::Comma)
-                    && !self.at(&TokenKind::Semi)
-                    && !self.at(&TokenKind::RBrace)
-                    && !self.at(&TokenKind::RParen)
-                    && !self.at(&TokenKind::RBracket)
-                {
-                    self.bump();
-                }
-                let end = self.consumed_end();
-                Type {
-                    vacant: false,
-                    kind: TypeKind::Invalid,
-                    span: Span::new(self.file, start.start, end),
-                }
-            }
+            _ => Type {
+                vacant: false,
+                kind: TypeKind::Invalid,
+                span: self.recover_node(
+                    "a type",
+                    &[
+                        TokenKind::Comma,
+                        TokenKind::Semi,
+                        TokenKind::RParen,
+                        TokenKind::RBracket,
+                    ],
+                ),
+            },
         }
     }
 
@@ -986,8 +1052,7 @@ impl Parser {
             }
             break;
         }
-        let end = self.consumed_end();
-        let span = Span::new(self.file, start.start, end);
+        let span = self.span_from(start.start);
         Type {
             vacant: false,
             kind: TypeKind::Path(PathType { segments, span }),
@@ -1058,6 +1123,20 @@ impl Parser {
     // Statements and blocks
     // ------------------------------------------------------------------
 
+    fn lexical_errors_in(&self, span: Span) -> usize {
+        let before = |point| self.lex_errors.partition_point(|&offset| offset < point);
+        before(span.end) - before(span.start)
+    }
+
+    // Count errors at the grammar boundary, independent of where a diagnostic
+    // points. A missing token can point at the next declaration or at EOF.
+    fn parse_callable_body(&mut self) -> Block {
+        let before = self.diagnostics.len();
+        let body = self.parse_block();
+        self.body_errors += self.diagnostics.len() - before + self.lexical_errors_in(body.span);
+        body
+    }
+
     fn parse_block(&mut self) -> Block {
         let span = self.current().span;
         if !self.enter_nesting() {
@@ -1073,29 +1152,39 @@ impl Parser {
     }
 
     fn parse_block_inner(&mut self) -> Block {
-        let start = self.current().span;
+        let open = self.current().span;
         let diagnostics_before = self.diagnostics.len();
         let mut stmts = Vec::new();
         let opened = self.expect(&TokenKind::LBrace, "`{`");
-        if opened {
-            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+        if opened || self.starts_statement_only() {
+            while !self.at_brace_boundary() {
                 let before = self.pos;
-                let stmt = self.parse_stmt();
-                stmts.push(stmt);
-                if self.pos == before {
-                    self.unexpected("expected a statement");
-                    self.bump();
+                let errors = self.diagnostics.len();
+                stmts.push(self.parse_stmt());
+                // A damaged list can leave separators in statement position.
+                // Resume at the next statement instead of parsing each element.
+                if self.pos == before
+                    || self.diagnostics.len() != errors
+                        && matches!(
+                            self.current().kind,
+                            TokenKind::Comma
+                                | TokenKind::Colon
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                        )
+                {
+                    self.recover_statement_separator();
                 }
             }
+            if opened {
+                self.close_brace(open);
+            } else {
+                self.eat(&TokenKind::RBrace);
+            }
         }
-        if opened {
-            self.expect(&TokenKind::RBrace, "`}`");
-        }
-        let after = self.consumed_end();
-        let span = Span::new(self.file, start.start, after);
-        let invalid = self.prior_errors
-            || self.diagnostics.len() > diagnostics_before
-            || stmts.iter().any(stmt_is_invalid);
+        let span = self.span_from(open.start);
+        let invalid =
+            self.diagnostics.len() > diagnostics_before || self.lexical_errors_in(span) > 0;
         Block {
             stmts,
             span,
@@ -1270,15 +1359,14 @@ impl Parser {
 
         let semicolon = if self.eat(&TokenKind::Semi) {
             true
-        } else if self.at(&TokenKind::RBrace) || is_block_like(&expr.kind) {
+        } else if self.at_brace_boundary() || is_block_like(&expr.kind) {
             false
         } else {
             self.expected("`;`");
             false
         };
-        let end = self.consumed_end();
         Stmt {
-            span: Span::new(self.file, start.start, end),
+            span: self.span_from(start.start),
             kind: StmtKind::Expr { expr, semicolon },
         }
     }
@@ -1422,24 +1510,19 @@ impl Parser {
                 }
             }
             TokenKind::LParen => self.parse_tuple_pattern(start),
-            _ => {
-                self.expected("a pattern");
-                if !self.at(&TokenKind::Eof)
-                    && !self.at(&TokenKind::Comma)
-                    && !self.at(&TokenKind::RParen)
-                    && !self.at(&TokenKind::RBrace)
-                    && !self.at(&TokenKind::FatArrow)
-                    && !self.at(&TokenKind::Eq)
-                    && !self.at(&TokenKind::Colon)
-                {
-                    self.bump();
-                }
-                let end = self.consumed_end();
-                Pattern {
-                    kind: PatternKind::Invalid,
-                    span: Span::new(self.file, start.start, end),
-                }
-            }
+            _ => Pattern {
+                kind: PatternKind::Invalid,
+                span: self.recover_node(
+                    "a pattern",
+                    &[
+                        TokenKind::Comma,
+                        TokenKind::RParen,
+                        TokenKind::FatArrow,
+                        TokenKind::Eq,
+                        TokenKind::Colon,
+                    ],
+                ),
+            },
         }
     }
 
@@ -1550,8 +1633,9 @@ impl Parser {
 
     fn parse_struct_pattern_fields(&mut self) -> Vec<PatternField> {
         let mut fields = Vec::new();
+        let open = self.current().span;
         self.expect(&TokenKind::LBrace, "`{`");
-        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+        while !self.at_brace_boundary() {
             let start = self.current().span;
             let (name, name_span) = self.expect_ident("a field pattern name");
             let pattern = if self.eat(&TokenKind::Colon) {
@@ -1578,7 +1662,7 @@ impl Parser {
             }
             break;
         }
-        self.expect(&TokenKind::RBrace, "`}`");
+        self.close_brace(open);
         fields
     }
 
@@ -1767,14 +1851,13 @@ impl Parser {
                     } else {
                         None
                     };
-                    let end = self.consumed_end();
                     params.push(ClosureParam {
                         name,
                         name_span,
                         mutable,
                         vacant,
                         ty,
-                        span: Span::new(self.file, param_start.start, end),
+                        span: self.span_from(param_start.start),
                     });
                     if self.eat(&TokenKind::Comma) {
                         if self.at(&TokenKind::Pipe) {
@@ -1817,13 +1900,8 @@ impl Parser {
             self.expect(&TokenKind::RParen, "`)`");
         }
 
-        let body = if self.at(&TokenKind::LBrace) {
-            let block = self.parse_block();
-            let span = block.span;
-            Expr {
-                kind: ExprKind::Block(block),
-                span,
-            }
+        let body = if self.at(&TokenKind::LBrace) || self.starts_statement_only() {
+            self.parse_block_expr()
         } else {
             self.parse_expr()
         };
@@ -1970,7 +2048,7 @@ impl Parser {
                 self.expected("a field name or tuple index");
                 FieldName::Named {
                     name: String::new(),
-                    span: dot,
+                    span: Span::empty(self.file, dot.end),
                 }
             }
         };
@@ -2046,9 +2124,9 @@ impl Parser {
     }
 
     fn parse_record(&mut self, path: Expr) -> Expr {
-        self.bump();
+        let open = self.bump().span;
         let mut fields = Vec::new();
-        while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+        while !self.at_brace_boundary() {
             let start = self.current().span;
             let (name, name_span) = self.expect_ident("a record field name");
             self.expect(&TokenKind::Colon, "`:`");
@@ -2065,7 +2143,7 @@ impl Parser {
             }
             break;
         }
-        self.expect(&TokenKind::RBrace, "`}`");
+        self.close_brace(open);
         let end = self.consumed_end();
         let span = Span::new(self.file, path.span.start, end);
         Expr {
@@ -2075,6 +2153,14 @@ impl Parser {
                 span,
             }),
             span,
+        }
+    }
+
+    fn parse_block_expr(&mut self) -> Expr {
+        let block = self.parse_block();
+        Expr {
+            span: block.span,
+            kind: ExprKind::Block(block),
         }
     }
 
@@ -2146,14 +2232,7 @@ impl Parser {
                 }
             }
             TokenKind::LBracket => self.parse_array_expr(start),
-            TokenKind::LBrace => {
-                let block = self.parse_block();
-                let span = block.span;
-                Expr {
-                    kind: ExprKind::Block(block),
-                    span,
-                }
-            }
+            TokenKind::LBrace => self.parse_block_expr(),
             TokenKind::Keyword(Keyword::If) => {
                 let if_expr = self.parse_if();
                 let span = if_expr.span;
@@ -2186,23 +2265,18 @@ impl Parser {
                     span,
                 }
             }
-            _ => {
-                self.expected("an expression");
-                if !self.at(&TokenKind::Eof)
-                    && !self.at(&TokenKind::Semi)
-                    && !self.at(&TokenKind::RBrace)
-                    && !self.at(&TokenKind::RParen)
-                    && !self.at(&TokenKind::RBracket)
-                    && !self.at(&TokenKind::Comma)
-                {
-                    self.bump();
-                }
-                let end = self.consumed_end();
-                Expr {
-                    kind: ExprKind::Invalid,
-                    span: Span::new(self.file, start.start, end),
-                }
-            }
+            _ => Expr {
+                kind: ExprKind::Invalid,
+                span: self.recover_node(
+                    "an expression",
+                    &[
+                        TokenKind::Semi,
+                        TokenKind::RParen,
+                        TokenKind::RBracket,
+                        TokenKind::Comma,
+                    ],
+                ),
+            },
         }
     }
 
@@ -2210,15 +2284,23 @@ impl Parser {
         let start = self.current().span;
         let (name, name_span) = self.expect_binding("a path name");
         let mut segments = vec![PathExprSegment { name, name_span }];
-        while self.at(&TokenKind::ColonColon) && self.peek(1).kind.is_ident() {
-            self.bump();
+        while self.at(&TokenKind::ColonColon) && self.peek(1).kind != TokenKind::Lt {
+            let separator = self.bump().span;
+            if !self.current().kind.is_ident() {
+                let name_span = Span::empty(self.file, separator.end);
+                self.unexpected_at(name_span, "expected a path segment after `::`");
+                segments.push(PathExprSegment {
+                    name: String::new(),
+                    name_span,
+                });
+                break;
+            }
             let (name, name_span) = self.expect_ident("a path segment");
             segments.push(PathExprSegment { name, name_span });
         }
-        let end = self.consumed_end();
         PathExpr {
             segments,
-            span: Span::new(self.file, start.start, end),
+            span: self.span_from(start.start),
         }
     }
 
@@ -2326,12 +2408,17 @@ impl Parser {
         let start = self.bump().span;
         let operand = self.parse_condition();
         let mut arms = Vec::new();
+        let open = self.current().span;
         if self.expect(&TokenKind::LBrace, "`{`") {
-            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            while !self.at_brace_boundary() {
                 let arm_start = self.current().span;
                 let pattern = self.parse_pattern();
                 self.expect(&TokenKind::FatArrow, "`=>`");
-                let body = self.parse_expr();
+                let body = if self.starts_statement_only() {
+                    self.parse_block_expr()
+                } else {
+                    self.parse_expr()
+                };
                 let span = Span::new(self.file, arm_start.start, body.span.end);
                 arms.push(MatchArm {
                     pattern,
@@ -2341,15 +2428,12 @@ impl Parser {
                 if self.eat(&TokenKind::Comma) {
                     continue;
                 }
-                if self.at(&TokenKind::RBrace) {
-                    break;
+                if !self.at_brace_boundary() {
+                    self.expected("`,` or `}`");
                 }
-                self.expected("`,` or `}`");
-                if !self.at(&TokenKind::Eof) {
-                    break;
-                }
+                break;
             }
-            self.expect(&TokenKind::RBrace, "`}`");
+            self.close_brace(open);
         }
         let end = self.consumed_end();
         MatchExpr {
@@ -2391,29 +2475,6 @@ fn let_kind_span(kind: &StmtKind) -> Option<Span> {
     match kind {
         StmtKind::Let(stmt) => Some(stmt.span),
         _ => None,
-    }
-}
-
-fn stmt_is_invalid(stmt: &Stmt) -> bool {
-    match &stmt.kind {
-        StmtKind::Invalid => true,
-        StmtKind::Block(block) => block.invalid,
-        StmtKind::Let(let_stmt) => let_stmt
-            .init
-            .as_ref()
-            .is_some_and(|expr| matches!(expr.kind, ExprKind::Invalid)),
-        StmtKind::Assign(assign) => {
-            matches!(assign.target.kind, ExprKind::Invalid)
-                || matches!(assign.value.kind, ExprKind::Invalid)
-        }
-        StmtKind::Drop(expr) | StmtKind::Expr { expr, .. } => {
-            matches!(expr.kind, ExprKind::Invalid)
-        }
-        StmtKind::Yield(Some(expr)) | StmtKind::Return(Some(expr)) => {
-            matches!(expr.kind, ExprKind::Invalid)
-        }
-        StmtKind::Yield(None) | StmtKind::Return(None) => false,
-        StmtKind::Break | StmtKind::Continue => false,
     }
 }
 

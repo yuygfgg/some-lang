@@ -3,7 +3,8 @@
 //! A skeleton with outstanding sites must never enter name resolution.
 
 use super::{
-    lexer, Diagnostic, Expr, File, FileId, Keyword, Parser, Pattern, Span, TokenKind, Type,
+    lexer, parse_source, Diagnostic, Expr, File, FileId, Keyword, Parser, Pattern, Span, TokenKind,
+    Type,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +15,7 @@ pub enum Category {
     Pattern,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
     /// Range of the whole invocation, including headers and delimiters.
     pub span: Span,
@@ -35,20 +36,11 @@ pub enum FragmentSyntax {
 
 /// Collect outermost sites in source order and only the exposed imports.
 pub fn parse_skeleton(file: FileId, text: &str) -> Result<(File, Vec<Site>), Vec<Diagnostic>> {
-    parse_skeleton_tokens(file, lexer::lex(file, text))
-}
-
-pub(crate) fn parse_skeleton_tokens(
-    file: FileId,
-    lexed: lexer::LexOutput,
-) -> Result<(File, Vec<Site>), Vec<Diagnostic>> {
-    let mut parser = Parser::with_diagnostics(file, lexed.tokens, lexed.diagnostics);
-    parser.sites = Some(Vec::new());
-    let module = parser.parse_file(false);
-    if parser.diagnostics.is_empty() {
-        Ok((module, parser.sites.unwrap()))
+    let parsed = parse_source(file, text);
+    if parsed.has_errors() {
+        Err(parsed.diagnostics)
     } else {
-        Err(parser.diagnostics)
+        Ok((parsed.file, parsed.sites))
     }
 }
 
@@ -59,7 +51,7 @@ pub fn parse_fragment(
     text: &str,
     category: Category,
 ) -> Result<FragmentSyntax, Vec<Diagnostic>> {
-    let mut parser = Parser::skeleton(file, text);
+    let mut parser = Parser::new(file, lexer::lex(file, text));
     let node = match category {
         Category::Item => FragmentSyntax::Item(parser.parse_file(true)),
         Category::Expr => FragmentSyntax::Expr(parser.parse_expr()),
@@ -75,20 +67,13 @@ pub fn parse_fragment(
 }
 
 impl Parser {
-    fn skeleton(file: FileId, text: &str) -> Self {
-        let lexed = lexer::lex(file, text);
-        let mut parser = Self::with_diagnostics(file, lexed.tokens, lexed.diagnostics);
-        parser.sites = Some(Vec::new());
-        parser
-    }
-
     pub(super) fn at_site(&self) -> bool {
-        self.sites.is_some() && self.at(&TokenKind::At) && self.peek(1).kind == TokenKind::LParen
+        !self.prelude && self.at(&TokenKind::At) && self.peek(1).kind == TokenKind::LParen
     }
 
     pub(super) fn parse_site(&mut self, category: Category) -> Span {
         let start = self.current().span.start;
-        let outer_count = self.sites.as_ref().unwrap().len();
+        let outer_count = self.sites.len();
         // The header and input are parsed independently. Neither tree
         // becomes a child of the placeholder in the containing expression.
         let outer_depth = self.expression_depth;
@@ -112,18 +97,17 @@ impl Parser {
             } else {
                 self.parse_item();
             }
-            Span::new(self.file, first, self.consumed_end())
+            self.span_from(first)
         } else {
             self.expected("a braced or raw transformation input");
             self.current().span
         };
         let span = Span::new(self.file, start, self.consumed_end());
         self.expression_depth = outer_depth;
-        let sites = self.sites.as_mut().unwrap();
         // Inner headers expand in a synthetic module. Sites inside the
         // attached declaration only become visible if the output retains them.
-        sites.truncate(outer_count);
-        sites.push(Site {
+        self.sites.truncate(outer_count);
+        self.sites.push(Site {
             span,
             headers,
             input,

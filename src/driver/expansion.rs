@@ -18,7 +18,7 @@ use crate::{
     frontend::{
         ast,
         lexer::lex,
-        parser::{parse_fragment, parse_skeleton_tokens, Category, Site},
+        parser::{parse_fragment, parse_lexed, Category, ParseOutput, Site},
         token::TokenKind,
     },
     ids::{FileId, Span},
@@ -107,9 +107,15 @@ impl<'a> Session<'a> {
     ) -> Result<Vec<u8>, CompileFailure> {
         let file = load_file(sources, path).map_err(|e| failure(vec![e]))?;
         let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        let expanded = self.prepare(sources, file, &path)?;
+        let expanded = self.prepare(sources, file, &path, true)?;
+        if expanded.has_errors() {
+            return Err(CompileFailure::new(
+                CompileStage::Parse,
+                expanded.diagnostics,
+            ));
+        }
         Ok(sources
-            .text(expanded.span.file)
+            .text(expanded.file.span.file)
             .unwrap()
             .as_bytes()
             .to_vec())
@@ -122,7 +128,8 @@ impl<'a> Session<'a> {
         sources: &mut SourceMap,
         mut file: FileId,
         path: &Path,
-    ) -> Result<ast::File, CompileFailure> {
+        allow_expansion: bool,
+    ) -> Result<ParseOutput, CompileFailure> {
         if self.active.contains(path) {
             return Err(rejected(
                 Span::empty(file, 0),
@@ -148,13 +155,17 @@ impl<'a> Session<'a> {
                     *name = format!("<{name}>");
                 }
             }
-            let (mut module, sites) = parse_skeleton_tokens(file, lexed)
-                .map_err(|errors| CompileFailure::new(CompileStage::Parse, errors))?;
-            let Some(first) = sites.first() else {
+            let mut parsed = parse_lexed(file, lexed);
+            // Recovery must not start another transformation or cache a
+            // partially parsed module as a completed expansion.
+            if parsed.has_errors() || !allow_expansion && !parsed.sites.is_empty() {
+                return Ok(parsed);
+            }
+            let Some(first) = parsed.sites.first() else {
                 if template.is_some() {
                     // This implementation detail must never be exposed to
                     // transformations nested in the header expression.
-                    module.imports.push(ast::Import {
+                    parsed.file.imports.push(ast::Import {
                         path: "/meta".into(),
                         alias: Some("<__meta>".into()),
                         exported: false,
@@ -163,7 +174,7 @@ impl<'a> Session<'a> {
                 } else {
                     self.completed.insert(path.to_owned(), file);
                 }
-                return Ok(module);
+                return Ok(parsed);
             };
             if round == MAX_ROUNDS {
                 return Err(limit(first.span, "source expansion round limit exceeded"));
@@ -179,8 +190,8 @@ impl<'a> Session<'a> {
             let next = self.round(
                 sources,
                 container.as_deref().unwrap_or(path),
-                &module,
-                sites,
+                &parsed.file,
+                parsed.sites,
             );
             self.active.remove(path);
             file = next?;

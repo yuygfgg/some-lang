@@ -5,9 +5,9 @@ mod bind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::{expansion::Session, load_file, CompileFailure, CompileStage};
+use super::{expansion::Session, load_file, CompileFailure, CompileStage, FrontendDiagnostics};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
-use crate::frontend::ast;
+use crate::frontend::{ast, ParseOutput};
 use crate::ids::{FileId, Span};
 use crate::source::{display_name, SourceMap};
 use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
@@ -117,18 +117,49 @@ impl Module {
     }
 }
 
+/// Never bind incomplete headers or unexpanded placeholders.
+fn admit_module(
+    parsed: ParseOutput,
+    diagnostics: &mut FrontendDiagnostics,
+) -> Result<ast::File, CompileFailure> {
+    if !parsed.declarations_valid || !parsed.sites.is_empty() {
+        return Err(CompileFailure::new(CompileStage::Parse, parsed.diagnostics));
+    }
+    diagnostics.record(CompileStage::Parse, parsed.diagnostics);
+    Ok(parsed.file)
+}
+
 fn prepare_module(
     session: &mut Session<'_>,
     sources: &mut SourceMap,
     path: &Path,
     bundled_sdk: bool,
+    diagnostics: &mut FrontendDiagnostics,
+    import: Option<Span>,
 ) -> Result<ast::File, CompileFailure> {
-    let file = match session.completed.get(path) {
-        Some(&file) => file,
+    let source = match session.completed.get(path) {
+        Some(&file) => Ok(file),
         None => load_module(sources, path, bundled_sdk)
-            .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))?,
+            .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error])),
     };
-    session.prepare(sources, file, path)
+    let mut parsed =
+        source.and_then(|file| session.prepare(sources, file, path, diagnostics.first.is_none()));
+    if let Some(span) = import {
+        let errors = match &mut parsed {
+            Ok(module) => &mut module.diagnostics,
+            Err(failure) => &mut failure.diagnostics,
+        };
+        for diagnostic in errors {
+            if diagnostic.primary.is_synthetic() {
+                diagnostic.primary = span;
+            } else {
+                diagnostic
+                    .related
+                    .push(crate::diagnostic::RelatedSpan::new(span, "imported here"));
+            }
+        }
+    }
+    admit_module(parsed?, diagnostics)
 }
 
 fn name_error(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -146,13 +177,15 @@ pub(super) fn load(
     session: &mut Session<'_>,
     prelude: &Prelude,
     packages: &mut crate::package::Packages,
+    diagnostics: &mut FrontendDiagnostics,
 ) -> Result<(ast::File, bool, ModuleOwners), CompileFailure> {
     // An in-memory entry can import real modules next to its supplied filename.
     let path = path
         .canonicalize()
         .or_else(|_| std::path::absolute(path))
         .unwrap_or_else(|_| path.to_owned());
-    let file = session.prepare(sources, entry, &path)?;
+    let parsed = session.prepare(sources, entry, &path, true)?;
+    let file = admit_module(parsed, diagnostics)?;
     let span = file.span;
     let entry = span.file;
     let mut uses_interfaces = false;
@@ -181,7 +214,14 @@ pub(super) fn load(
     let default_id = if let Some(&id) = ids.get(&default_path) {
         id
     } else {
-        let file = prepare_module(session, sources, &default_path, bundled_sdk)?;
+        let file = prepare_module(
+            session,
+            sources,
+            &default_path,
+            bundled_sdk,
+            diagnostics,
+            None,
+        )?;
         let id = file.span.file;
         stack.push(Module::new(file, default_path.clone()));
         ids.insert(default_path.clone(), id);
@@ -265,20 +305,14 @@ pub(super) fn load(
                 module.targets.push(target);
                 continue;
             }
-            let file =
-                prepare_module(session, sources, &path, bundled_sdk).map_err(|mut failure| {
-                    for diagnostic in &mut failure.diagnostics {
-                        if diagnostic.primary.is_synthetic() {
-                            diagnostic.primary = import.span;
-                        } else {
-                            diagnostic.related.push(crate::diagnostic::RelatedSpan::new(
-                                import.span,
-                                "imported here",
-                            ));
-                        }
-                    }
-                    failure
-                })?;
+            let file = prepare_module(
+                session,
+                sources,
+                &path,
+                bundled_sdk,
+                diagnostics,
+                Some(import.span),
+            )?;
             let target = file.span.file;
             ids.insert(path.clone(), target);
             module.targets.push(target);
@@ -411,7 +445,7 @@ pub(super) fn load(
             }
             *name = qualified(&prefixes[&file_id], name);
         }
-        let uses = bind::bind(
+        let (uses, body_errors) = bind::bind(
             &mut declarations,
             &visible,
             &exports,
@@ -419,6 +453,7 @@ pub(super) fn load(
             exports.get(&default_id),
         )
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
+        diagnostics.record(CompileStage::Collect, body_errors);
         needs_output |= uses.output;
         needs_defaults |= uses.defaults;
         if file_id == default_id {
@@ -429,7 +464,14 @@ pub(super) fn load(
         }
         exports.insert(file_id, public);
         if stack.is_empty() && needs_output && !ids.contains_key(&output_path) {
-            let file = prepare_module(session, sources, &output_path, bundled_sdk)?;
+            let file = prepare_module(
+                session,
+                sources,
+                &output_path,
+                bundled_sdk,
+                diagnostics,
+                None,
+            )?;
             let id = file.span.file;
             stack.push(Module::new(file, output_path.clone()));
             ids.insert(output_path.clone(), id);

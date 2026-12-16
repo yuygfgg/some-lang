@@ -104,6 +104,36 @@ pub fn lower_program(
     signatures: &mut SignatureTable,
     constants: &mut ConstantPool,
 ) -> LowerOutput {
+    lower_selected(file, definitions, types, signatures, constants, |_| true)
+}
+
+/// Use the same signature table and inference rules for intact siblings.
+/// Never expose a draft with missing bodies to finalization or verification.
+pub(crate) fn diagnose_bodies(
+    file: &ast::File,
+    definitions: &Definitions,
+    types: &mut TypeInterner,
+    failed: &BTreeSet<usize>,
+) -> Vec<Diagnostic> {
+    lower_selected(
+        file,
+        definitions,
+        types,
+        &mut SignatureTable::new(),
+        &mut ConstantPool::new(),
+        |index| !failed.contains(&index),
+    )
+    .diagnostics
+}
+
+fn lower_selected(
+    file: &ast::File,
+    definitions: &Definitions,
+    types: &mut TypeInterner,
+    signatures: &mut SignatureTable,
+    constants: &mut ConstantPool,
+    include: impl Fn(usize) -> bool,
+) -> LowerOutput {
     let mut diagnostics = Vec::new();
     let mut bodies = Vec::new();
     let mut requests = Vec::new();
@@ -178,7 +208,9 @@ pub fn lower_program(
         signature_of.insert(value.def_id, signature_id);
         body_of.insert(value.def_id, body_id);
         body_signatures.insert(body_id, signature_id);
-        plan.push((index, signature_id, body_id));
+        if include(index) {
+            plan.push((index, signature_id, body_id));
+        }
     }
 
     let mut scope = ScopeStack::new(definitions);

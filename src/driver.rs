@@ -216,6 +216,32 @@ impl CompileFailure {
     }
 }
 
+/// Recoverable errors belong to one compilation root. Retain the first
+/// failing stage even if a later phase cannot continue.
+#[derive(Default)]
+struct FrontendDiagnostics {
+    first: Option<CompileStage>,
+    errors: Vec<Diagnostic>,
+}
+
+impl FrontendDiagnostics {
+    fn record(&mut self, stage: CompileStage, errors: Vec<Diagnostic>) {
+        if !errors.is_empty() {
+            self.first.get_or_insert(stage);
+            self.errors.extend(errors);
+        }
+    }
+
+    fn stop(&mut self, mut failure: CompileFailure) -> CompileFailure {
+        if let Some(first) = self.first {
+            failure.stage = first;
+            self.errors.append(&mut failure.diagnostics);
+            failure.diagnostics = std::mem::take(&mut self.errors);
+        }
+        failure
+    }
+}
+
 /// One completed interprocedural capability analysis.
 #[derive(Debug)]
 pub struct AnalysisReport {
@@ -352,12 +378,21 @@ fn compile_loaded(
     let mut types = TypeInterner::new();
     use crate::types::prelude::Prelude;
     let prelude = Prelude::new(&mut types);
-    let (parsed, uses_interfaces, owners) =
-        modules::load(sources, file, path, session, &prelude, &mut packages)?;
+    let mut diagnostics = FrontendDiagnostics::default();
+    let (parsed, uses_interfaces, owners) = modules::load(
+        sources,
+        file,
+        path,
+        session,
+        &prelude,
+        &mut packages,
+        &mut diagnostics,
+    )
+    .map_err(|failure| diagnostics.stop(failure))?;
     let file = parsed.span.file;
     let (parsed, interface_arguments) = if uses_interfaces {
         crate::frontend::interfaces::elaborate(parsed, owners)
-            .map_err(|errors| CompileFailure::new(CompileStage::Check, errors))?
+            .map_err(|errors| diagnostics.stop(CompileFailure::new(CompileStage::Check, errors)))?
     } else {
         (parsed, Default::default())
     };
@@ -365,16 +400,24 @@ fn compile_loaded(
     let definitions = collected.definitions;
     let mut declaration_diagnostics = collected.diagnostics;
     declaration_diagnostics.extend(interface_arguments.check(&definitions, &mut types));
-    if !declaration_diagnostics.is_empty() {
-        return Err(CompileFailure::new(
-            CompileStage::Collect,
-            declaration_diagnostics,
-        ));
-    }
+    let valid_declarations = declaration_diagnostics.is_empty();
+    diagnostics.record(CompileStage::Collect, declaration_diagnostics);
 
-    let check_diagnostics = crate::frontend::check::check_source(&parsed, &definitions);
-    if !check_diagnostics.is_empty() {
-        return Err(CompileFailure::new(CompileStage::Check, check_diagnostics));
+    let checks = crate::frontend::check::check_bodies(&parsed, &definitions);
+    diagnostics.record(CompileStage::Check, checks.diagnostics);
+    if let Some(stage) = diagnostics.first {
+        // Inference needs complete signatures. Never finalize a partial draft.
+        if valid_declarations && diagnostics.errors.iter().all(has_source_code) {
+            diagnostics
+                .errors
+                .extend(crate::mir::lower::diagnose_bodies(
+                    &parsed,
+                    &definitions,
+                    &mut types,
+                    &checks.failed,
+                ));
+        }
+        return Err(CompileFailure::new(stage, diagnostics.errors));
     }
 
     let mut signatures = SignatureTable::new();

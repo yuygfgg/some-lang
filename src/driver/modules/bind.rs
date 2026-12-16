@@ -20,7 +20,7 @@ pub(super) fn bind(
     exports: &BTreeMap<FileId, Names>,
     prefixes: &BTreeMap<FileId, String>,
     defaults: Option<&Names>,
-) -> Result<Uses, Vec<Diagnostic>> {
+) -> Result<(Uses, Vec<Diagnostic>), Vec<Diagnostic>> {
     let mut binder = Binder {
         uses: Uses::default(),
         defaults,
@@ -30,12 +30,13 @@ pub(super) fn bind(
         locals: Vec::new(),
         generics: BTreeSet::new(),
         diagnostics: Vec::new(),
+        body_errors: 0,
     };
     for item in items {
         binder.item(item);
     }
-    if binder.diagnostics.is_empty() {
-        Ok(binder.uses)
+    if binder.body_errors == binder.diagnostics.len() {
+        Ok((binder.uses, binder.diagnostics))
     } else {
         Err(binder.diagnostics)
     }
@@ -50,6 +51,7 @@ struct Binder<'a> {
     locals: Vec<String>,
     generics: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
+    body_errors: usize,
 }
 
 fn unique(name: &str, span: Span, candidates: &Candidates) -> Result<FileId, Diagnostic> {
@@ -278,7 +280,17 @@ impl<'a> Binder<'a> {
             self.locals.push(param.name.clone());
         }
         self.ty(result);
-        self.block(body);
+        // Preserve a callable's signature even when parsing or binding its
+        // body failed. Interface elaboration must never see a partial body.
+        if !body.invalid {
+            let before = self.diagnostics.len();
+            self.block(body);
+            self.body_errors += self.diagnostics.len() - before;
+            body.invalid = self.diagnostics.len() != before;
+        }
+        if body.invalid {
+            body.stmts.clear();
+        }
     }
 
     fn ty(&mut self, ty: &mut Type) {

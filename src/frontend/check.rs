@@ -4,7 +4,7 @@
 //! reject source-level name and place errors as ordinary diagnostics so the
 //! driver never has to turn invalid recovery MIR into an internal defect.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::ids::Span;
@@ -23,6 +23,17 @@ const MAX_SOURCE_CHECK_DEPTH: usize = 512;
 /// lowering. Name resolution stays in lowering so its existing diagnostics and
 /// recovery notes are preserved.
 pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnostic> {
+    check_bodies(file, definitions).diagnostics
+}
+
+/// Item indices are local to this elaborated file. Generated items can
+/// share source spans, so a diagnostic location cannot identify a body.
+pub(crate) struct BodyChecks {
+    pub diagnostics: Vec<Diagnostic>,
+    pub failed: BTreeSet<usize>,
+}
+
+pub(crate) fn check_bodies(file: &ast::File, definitions: &Definitions) -> BodyChecks {
     let mut checker = SourceChecker {
         definitions,
         diagnostics: Vec::new(),
@@ -32,25 +43,25 @@ pub fn check_source(file: &ast::File, definitions: &Definitions) -> Vec<Diagnost
         unsafe_allowed: false,
         in_foreign_model: false,
     };
-    for item in &file.items {
-        match &item.kind {
-            ast::ItemKind::Fn(function) | ast::ItemKind::Destructor(function) => {
-                checker.check_body(&function.params, &function.body, function.foreign.is_some());
+    let mut failed = BTreeSet::new();
+    for (index, item) in file.items.iter().enumerate() {
+        let (params, body, foreign) = match &item.kind {
+            ast::ItemKind::Fn(f) | ast::ItemKind::Destructor(f) => {
+                (&f.params, &f.body, f.foreign.is_some())
             }
-            ast::ItemKind::Gen(generator) => {
-                checker.check_body(&generator.params, &generator.body, false);
-            }
-            ast::ItemKind::Struct(_)
-            | ast::ItemKind::Enum(_)
-            | ast::ItemKind::Interface(_)
-            | ast::ItemKind::Marker(_)
-            | ast::ItemKind::MarkerImpl(_)
-            | ast::ItemKind::InterfaceAlias(_)
-            | ast::ItemKind::Impl(_)
-            | ast::ItemKind::Invalid => {}
+            ast::ItemKind::Gen(g) => (&g.params, &g.body, false),
+            _ => continue,
+        };
+        let before = checker.diagnostics.len();
+        checker.check_body(params, body, foreign);
+        if body.invalid || checker.diagnostics.len() != before {
+            failed.insert(index);
         }
     }
-    checker.diagnostics
+    BodyChecks {
+        diagnostics: checker.diagnostics,
+        failed,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

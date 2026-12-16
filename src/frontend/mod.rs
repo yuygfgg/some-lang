@@ -12,7 +12,7 @@ pub mod resolve;
 pub mod token;
 
 pub use lexer::{lex, LexOutput};
-pub use parser::{parse_source, parse_tokens, ParseOutput};
+pub use parser::{parse_lexed, parse_source, parse_tokens, ParseOutput, Site};
 pub use resolve::{
     let_mutability, pattern_binding_names, Binding, BindingId, BindingKind, BindingMutability,
     CaptureUse, ClosureCaptures, ExplicitCaptureInput, LocalRef, PatternBindingName, Resolution,
