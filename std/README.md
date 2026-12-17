@@ -1,27 +1,82 @@
 # some-lang standard library
 
-The compiler bundles the standard library. Import a module by its absolute
-path in a standalone file or a project. For example, `import /io as io;`
-makes `io::read` available. With `import /iter;` the exported names and
-receiver selectors such as `.take` are in scope directly.
+Use the [module index](#module-index) to find a task. Each module starts
+with a **Quick lookup** table. Follow a name to its signature, arguments,
+result and failure conditions. For a narrower import, see
+[additional import paths](#additional-import-paths).
 
-| Module | Use it to |
+## Module index
+
+| Module | Common tasks | Direct links |
+| --- | --- | --- |
+| [Built-ins](prelude/builtins/README.md) | Manage values, collections, matrices and tasks without an import | [Arrays](prelude/builtins/README.md#arrays-and-boxes) · [Slices](prelude/builtins/README.md#exclusive-slices) · [Rows](prelude/builtins/README.md#matrix-ownership) · [Tasks](prelude/builtins/README.md#tasks-and-cancellation) · [Atomics](prelude/builtins/README.md#atomic-cells) |
+| [Prelude and `/clone`](prelude/README.md) | Copy values and write simple output | [`clone`](prelude/README.md#clone) · [`print`](prelude/README.md#print) · [`print_i64`](prelude/README.md#print_i64) |
+| [`/fmt`](fmt/README.md) | Format values or implement a formatter | [Input forms](fmt/README.md#println) · [`write_fmt`](fmt/README.md#write_fmt) · [`Format`](fmt/README.md#format-interface) |
+| [`/io`](io/README.md) | Open files and transfer bytes | [Open modes](io/README.md#open-and-close-files) · [Transfers](io/README.md#transfer-a-slice) · [Errors](io/README.md#ioerror-enum) |
+| [`/iter`](iter/README.md) | Adapt an iterator or consume it | [`map`](iter/README.md#map) · [`take`](iter/README.md#take) · [`fold`](iter/README.md#fold) |
+| [`/json`](json/README.md) | Exchange typed JSON | [`parse`](json/README.md#parse) · [`to_string`](json/README.md#to_string) · [`derive`](json/README.md#derive) · [Wire types](json/README.md#wire-representation) |
+| [`/meta`](meta/README.md) | Inspect and transform source at compile time | [Quotation](meta/README.md#quote) · [Syntax](meta/README.md#parse-syntax) · [Declarations](meta/README.md#type-declarations) |
+| [`/net`](net/README.md) | Address hosts and exchange data | [Addresses](net/README.md#ip-addresses) · [TCP](net/README.md#tcp-streams) · [UDP](net/README.md#udp-datagrams) |
+| [`/regex`](regex/README.md) | Search, capture, split and replace | [`literal`](regex/README.md#literal) · [`compile`](regex/README.md#compile) · [Search](regex/README.md#search) · [Captures](regex/README.md#capture-contents) · [Replacement](regex/README.md#replacement) |
+| [`/sql`](sql/README.md) | Compose typed queries | [Tables](sql/README.md#table) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
+| [`/sqlite`](sqlite/README.md) | Store rows in a file or memory | [Connections](sqlite/README.md#connections) · [Bindings](sqlite/README.md#bind-values) · [Columns](sqlite/README.md#columns-and-storage-classes) · [Checked SQL](sqlite/checked.md) |
+| [`/string`](string/README.md) | Own UTF-8 text and edit it | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [Comparison](string/README.md#compare-byte-slices) |
+| [`/unicode`](unicode/README.md) | Inspect code points and names | [Properties](unicode/README.md#scalar-tests) · [`lookup`](unicode/README.md#lookup) · [Case](unicode/README.md#case-mapping-and-comparison) |
+| [`/unwrap`](unwrap/README.md) | Extract payloads or supply defaults | [`Option`](unwrap/README.md#option-methods) · [`Result`](unwrap/README.md#result-methods) |
+| [`/utf8`](utf8/README.md) | Decode, validate or encode scalars | [`decode`](utf8/README.md#decode) · [`validate`](utf8/README.md#validate) · [`append_scalar`](utf8/README.md#append_scalar) |
+| [`/wait`](wait/README.md) | Coordinate tasks and deadlines | [Events](wait/README.md#event-lifetime) · [Timers](wait/README.md#timers) · [Selectors](wait/README.md#select-among-events) |
+
+## Read a signature
+
+An absolute import such as `import /io as io;` works in a standalone file
+or a project. Use `io::read(fd, &mut buf[..])` with the alias. A direct
+import such as `import /iter;` also brings receiver selectors into scope.
+
+The **Method** lines show the direct-import form. With an alias, qualify the
+selector too. For example, `import /regex as re;` gives `p.re::search(text)`.
+A call such as `(move source).take(2)` consumes an existing iterator.
+A newly created iterator can take `.take(2)` directly.
+
+| Notation | How to use it |
 | --- | --- |
-| [Prelude and `/clone`](prelude/README.md) | Use the default types, copy owned data and print simple values |
-| [`/fmt`](fmt/README.md) | Format numbers, text and application types for a stream |
-| [`/io`](io/README.md) | Read and write bytes, open files and handle short transfers |
-| [`/iter`](iter/README.md) | Transform, limit and reduce an iterator |
-| [`/json`](json/README.md) | Encode and decode typed records, arrays and enums |
-| [`/meta`](meta/README.md) | Inspect source fragments and generate checked code at compile time |
-| [`/net`](net/README.md) | Exchange TCP streams and UDP datagrams |
-| [`/regex`](regex/README.md) | Search, capture, split and replace text or bytes using runtime or compile-time patterns |
-| [`/sql`](sql/README.md) | Compose typed queries, join and group rows, and stream results |
-| [`/sqlite`](sqlite/README.md) | Open SQLite databases, bind parameters and read rows |
-| [`/string`](string/README.md) | Own, validate and append UTF-8 text |
-| [`/unicode`](unicode/README.md) | Look up Unicode names, character properties and case equivalents |
-| [`/unwrap`](unwrap/README.md) | Extract values from `Option` and `Result` or supply a fallback |
-| [`/utf8`](utf8/README.md) | Decode, validate and encode UTF-8 scalars |
-| [`/wait`](wait/README.md) | Wait for completion, select an event or set a timer |
+| `fn` and `gen` | A function returns a value. Calling a generator creates a frame. Its arrow names the type of each yielded item. |
+| `value: T` | Pass a fresh value directly. Transfer a named noncopyable value with `move value`. |
+| `@value: T` | The callee can update its local binding. Ownership still follows `T`. |
+| `&T` and `&mut T` | Lend shared or exclusive access. A returned view can keep its input borrowed. |
+| `= .name` and `= q.name` | The first or named parameter supplies the receiver. For example, `(move q).execute(conn)` uses `q` as the receiver. Only this parameter can borrow automatically. |
+| `Result<T, E>` | `Ok` carries `T` and `Err` carries `E`. Use `?` to propagate a matching error type. `Ok(())` means success without data. |
+| `Option<T>` | `Some` carries `T`. `None` represents absence. In `Result<Option<T>, E>`, `Ok(None)` is a successful lookup with no value. |
+| `@(name) { ... }` | The transformation receives source at compile time. Its generated expression can have a different result type at run time. |
+
+## Similar names
+
+| If you need to… | Choose |
+| --- | --- |
+| Convert text or produce JSON | [`data.to_string()`](string/README.md#from) copies UTF-8. [`value.to_json()`](json/README.md#to_string) serializes a value and escapes string contents. |
+| Limit a stream of items or a query | [`iter::take`](iter/README.md#take) limits requests to a cursor. [`sql::take`](sql/README.md#take) limits a result page. |
+| Wait for a child or combine rows | [`join`](prelude/builtins/README.md#join) collects a task result. [`(move left).join(move right, on)`](sql/README.md#inner_join) builds an SQL join. |
+| Find a position in UTF-8 text | [`span`](regex/README.md#span) counts Unicode scalars in text mode. [`byte_span`](regex/README.md#byte_span) returns byte indices for slicing. |
+| Build a query from source | [`sql::query`](sql/README.md#query) transforms builder syntax. [`sqlite::query`](sqlite/README.md#query) checks a SQLite statement. |
+| Wait for several events or project columns | [`wait::select`](wait/README.md#select) returns a ready index. [`sql::select`](sql/README.md#select) selects the output fields. |
+
+## Additional import paths
+
+These paths expose subsets of the main modules or supporting operations.
+Follow the links for the full signatures and the meaning of each parameter.
+
+| Path | Available operations |
+| --- | --- |
+| [`/fmt/decimal`](fmt/README.md#decimal-sinks) | Byte sinks and decimal rendering |
+| [`/fmt/digits`](fmt/README.md#digit-buffers) | Signed and unsigned decimal digits in a caller buffer |
+| [`/fmt/float`](fmt/README.md#floating-point-output) | Decimal rendering from IEEE floating-point bits |
+| [`/io/bytes`](io/README.md#byte-helpers) | Raw writes and a complete-write loop for callbacks |
+| [`/io/error`](io/README.md#ioerror-enum) | The `IoError` type also exported by `/io` |
+| [`/json/codec`](json/README.md#read-and-write-values) | Encoders, decoders, cursors and scanning helpers |
+| [`/regex/pattern`](regex/README.md#runtime-patterns) | Runtime compilation, flags, pattern inspection, searching and captures |
+| [`/regex/parse`](regex/README.md#parsecompile) | Compile a pattern to a program |
+| [`/regex/code`](regex/README.md#program-struct) | Compiled program types, flag masks and errors |
+| [`/sql/core`](sql/README.md#build-a-query) | Query operations and driver interfaces without the source transformations |
+| [`/string/utf8`](utf8/README.md#validation-and-encoding) and [`/utf8/encoding`](utf8/README.md#validation-and-encoding) | `Utf8Error`, `width`, `validate` and `append_scalar` |
 
 ## Running the examples
 
@@ -33,20 +88,3 @@ all module examples from the repository root after a release build, run
 python3 tools/test-tutorial.py std/*/README.md std/sqlite/checked.md
 python3 tools/test-tutorial.py --native std/*/README.md std/sqlite/checked.md
 ```
-
-## Working on the library
-
-Declare each absolute import path in `[some.exports]` in the
-[SDK manifest](some.toml) or a component manifest. Include paths that
-source transformations emit, such as `/json/codec`. Use relative imports
-for private modules. [Networking](net/some.toml) and [SQLite](sqlite/some.toml)
-each declare their own exports and CMake target. The compiler extracts the
-native sources for the components a program imports.
-
-Use `some-lang check main.lang --std-root std` from the repository root
-to try edits to library source before rebuilding the SDK.
-
-The [built-in declarations](prelude/builtins/README.md) are embedded in
-the compiler. The [runtime bindings](runtime/README.md) connect library
-operations to the interpreter and native scheduler. Changes to those
-interfaces require a matching compiler build.

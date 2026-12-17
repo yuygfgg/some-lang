@@ -1,11 +1,76 @@
 # Networking with `/net`
 
-The standard library provides TCP streams and UDP datagrams through `/net` on macOS and x86-64 Linux. Both protocols support IPv4 and IPv6. A native build compiles the socket shim with CMake when the program imports `/net`.
+Use `import /net as net;` for IPv4 and IPv6 on macOS and x86-64 Linux.
+A native build compiles the socket shim with CMake. Pending operations
+can park the current task. Socket failures use [`io::IoError`](../io/README.md#ioerror-enum).
 
-## Addresses
+## Quick lookup
 
-This example parses a numeric address and writes its IP text and port.
-It runs without opening a connection.
+| Topic | Reference |
+| --- | --- |
+| [IP addresses](#ip-addresses) | [`SocketAddr`](#socketaddr-struct) · [`address`](#address) · [`port`](#port) · [`write_ip`](#write_ip) · [`local_addr`](#local_addr) · [`peer_addr`](#peer_addr) |
+| [TCP streams](#tcp-streams) | [`TcpListener`](#tcplistener-struct) · [`TcpStream`](#tcpstream-struct) · [`listen`](#listen) · [`connect`](#connect) · [`accept`](#accept) · [`descriptor`](#descriptor) · [`shutdown_write`](#shutdown_write) |
+| [UDP datagrams](#udp-datagrams) | [`UdpSocket`](#udpsocket-struct) · [`Datagram`](#datagram-struct) · [`udp_bind`](#udp_bind) · [`send_to`](#send_to) · [`recv_from`](#recv_from) |
+| [Socket cleanup](#socket-cleanup) | [`close`](#close) |
+
+[Format an address](#write_ip) · [TCP example](../../examples/tcp_notes.lang) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+
+## IP addresses
+
+| Call | Address returned | When to use it |
+| --- | --- | --- |
+| [`address`](#address) | The IP and port supplied by the caller | Before binding or connecting |
+| [`local_addr`](#local_addr) | The address the OS assigned locally | After binding with port zero |
+| [`peer_addr`](#peer_addr) | The remote TCP endpoint | After `accept` or `connect` |
+| [`recv_from`](#recv_from) | The UDP sender in `packet.peer` | When replying to a packet |
+
+### `SocketAddr` struct
+
+An IPv4 or IPv6 address with a port. Obtain one from `address`, a socket query or
+`Datagram.peer`. The value is independent of the socket.
+
+### `address`
+
+Parse an IP literal and attach a port without DNS lookup.
+
+`fn address(ip: &[u8], port: u16) -> Result<SocketAddr, io::IoError>`
+
+**Args**
+- `ip` — Nonempty numeric IPv4 or IPv6 text. Omit brackets, port and terminating zero.
+- `port` — Port in host order. Pass zero to a bind operation for a system-assigned port.
+
+**Returns** — `Ok(addr)` containing the address family, numeric IP and port.
+
+**Errors** — `Os(EINVAL)` for malformed text, embedded zeros or a host name. Other system
+failures carry their positive error number.
+
+### `port`
+
+Read the port from an address.
+
+`fn port(addr: &SocketAddr) -> u16`
+
+**Args**
+- `addr` — Local, peer or manually constructed address.
+
+**Returns** — A `u16` in host order. For an ephemeral port, first obtain the bound address
+with `local_addr`.
+
+### `write_ip`
+
+Format only the numeric IP into caller storage.
+
+`fn write_ip(addr: &SocketAddr, dst: &mut [u8]) -> Result<usize, io::IoError>`
+
+**Args**
+- `addr` — Address whose IP to format. An IPv6 scope ID can add a `%` suffix.
+- `dst` — Writable byte buffer. Allow 56 bytes for an IPv6 literal with a numeric scope.
+
+**Returns** — `Ok(n)` with the text in `dst[..n]`. The output has no terminating zero or port.
+
+**Errors** — `Os(ENOSPC)` if the entire text does not fit. No partial address is copied.
+
+**Example — print an address without opening a connection**
 
 ```some-lang
 import /fmt as fmt;
@@ -30,27 +95,193 @@ fn main() -> void {
 127.0.0.1:8080
 ```
 
-Socket operations return `Result` with [`io::IoError`](../io/README.md#errors). An OS error contains the platform's positive `errno` value.
+### `local_addr`
 
-`net::address(ip, port)` accepts a numeric IP literal and a `u16` port. For example, use `"127.0.0.1"` or `"::1"` for loopback. Use port zero when binding to let the OS select a port.
+Read the address assigned to a socket.
 
-`net::local_addr(&socket)` returns the bound address. `net::peer_addr(&stream)` returns the remote TCP address. `net::port(&addr)` reads the port. `net::write_ip(&addr, dst)` writes the IP text and returns its byte count. A short buffer gives `ENOSPC`.
+`interface<T> fn local_addr(socket: &T) -> Result<SocketAddr, io::IoError>`
 
-## TCP
+**Args**
+- `socket` — Borrow a `TcpListener`, `TcpStream` or `UdpSocket`.
 
-1. Call `net::listen(&addr)` to create a listener.
-2. Call `net::connect(&addr)` from the client.
-3. Call `net::accept(&listener)` to receive a connected stream.
-4. Use `net::descriptor(&stream)` with `io::read`, `io::read_exact`, or `io::write_all`.
+**Returns** — `Ok(addr)` with the current local IP and bound port, including a port selected
+by the OS.
 
-A TCP read can return part of a message. `net::shutdown_write(&stream)` ends the outgoing byte stream and keeps the incoming stream open. A read into a nonempty buffer returns zero at EOF.
+**Errors** — `Os(code)` if the system cannot query the socket.
 
-## UDP
+### `peer_addr`
 
-`net::udp_bind(&addr)` creates a socket. `net::send_to(&socket, data, &peer)` sends one datagram. `net::recv_from(&socket, dst)` consumes one datagram and returns its sender in `peer` and its copied byte count in `size`. An empty datagram returns zero. If the datagram exceeds the buffer, the kernel discards the remaining bytes.
+Read the other endpoint of a TCP connection.
 
-A pending network operation suspends the current task. Other tasks can use the same worker. Each socket closes at scope exit. Call `net::close(move socket)` to check the close result. A borrowed TCP descriptor keeps its stream alive.
+`fn peer_addr(stream: &TcpStream) -> Result<SocketAddr, io::IoError>`
 
-The [TCP notes example](../../examples/tcp_notes.lang) stores one client message with [`/sqlite`](../sqlite/README.md).
+**Args**
+- `stream` — The connected stream to inspect.
 
-[Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+**Returns** — `Ok(addr)` with the remote IP and port. A UDP sender appears in
+`Datagram.peer` instead.
+
+**Errors** — `Os(code)` if the peer query fails.
+
+## TCP streams
+
+A server calls [`listen`](#listen) once and [`accept`](#accept) per client.
+A client calls [`connect`](#connect). Both sides can pass [`descriptor`](#descriptor)
+to [`/io`](../io/README.md#transfer-a-slice).
+
+### `TcpListener` struct
+
+Own a listening socket. Each successful `accept` creates a separate stream. Dropping the
+listener stops new accepts and leaves existing streams usable.
+
+### `TcpStream` struct
+
+Own one connected, bidirectional stream of bytes. Reads can split or combine application
+messages. Define message boundaries in the application.
+
+### `listen`
+
+Bind a local TCP address and start listening.
+
+`fn listen(addr: &SocketAddr) -> Result<TcpListener, io::IoError>`
+
+**Args**
+- `addr` — The requested local endpoint. Use port zero for automatic assignment.
+
+**Returns** — `Ok(listener)` ready for repeated `accept` calls.
+
+**Errors** — `Os(code)` on socket setup, bind or listen failure, for example when the port
+is in use.
+
+### `connect`
+
+Establish an outbound TCP connection.
+
+`fn connect(addr: &SocketAddr) -> Result<TcpStream, io::IoError>`
+
+**Args**
+- `addr` — Remote numeric endpoint of the listening service.
+
+**Returns** — `Ok(stream)` after connection establishment. A pending connection waits for
+writability and checks the completion status.
+
+**Errors** — `Os(code)` for creation, readiness or connection failure, including refusal.
+
+### `accept`
+
+Wait for one incoming TCP connection.
+
+`fn accept(listener: &TcpListener) -> Result<TcpStream, io::IoError>`
+
+**Args**
+- `listener` — The listener to keep open for subsequent clients.
+
+**Returns** — `Ok(stream)` for one client. Use `peer_addr` to identify the client. The call
+retries after temporary unavailability.
+
+**Errors** — `Os(code)` for a failed wait or accept.
+
+### `descriptor`
+
+Borrow a stream for [`/io`](../io/README.md) transfers.
+
+`fn descriptor(stream: &TcpStream) -> io::Fd`
+
+**Args**
+- `stream` — The connected stream to read or write.
+
+**Returns** — A copyable `io::Fd`. Every copy keeps the stream borrowed. Use
+`io::read_exact` only when the required byte count is known.
+
+### `shutdown_write`
+
+Finish sending while continuing to receive.
+
+`fn shutdown_write(stream: &TcpStream) -> Result<void, io::IoError>`
+
+**Args**
+- `stream` — The stream whose outgoing direction to close.
+
+**Returns** — `Ok(())` after shutdown. The peer can read queued data before observing EOF.
+The caller retains the stream.
+
+**Errors** — `Os(code)` if shutdown fails.
+
+## UDP datagrams
+
+### `UdpSocket` struct
+
+Own a bound datagram socket. Each send chooses a peer. Each receive identifies the sender.
+Delivery, order and uniqueness are not guaranteed.
+
+### `Datagram` struct
+
+Describe the packet just received. The caller owns the actual bytes in the destination buffer.
+
+**Fields**
+- `size: usize` — Number of copied bytes, possibly zero. A full buffer can indicate truncation.
+- `peer: SocketAddr` — The sender address and port to use for a reply.
+
+### `udp_bind`
+
+Bind a socket for datagram traffic.
+
+`fn udp_bind(addr: &SocketAddr) -> Result<UdpSocket, io::IoError>`
+
+**Args**
+- `addr` — Requested local IP and port. Zero requests an available port.
+
+**Returns** — `Ok(socket)` for sending and receiving datagrams.
+
+**Errors** — `Os(code)` on socket creation, configuration or bind failure.
+
+### `send_to`
+
+Submit one UDP datagram, retrying after temporary unavailability.
+
+`fn send_to(socket: &UdpSocket, src: &[u8], peer: &SocketAddr) -> Result<usize, io::IoError>`
+
+**Args**
+- `socket` — The bound sending socket.
+- `src` — Complete payload of one packet. An empty slice sends an empty datagram.
+- `peer` — Destination IP and port.
+
+**Returns** — `Ok(n)` with the byte count accepted by the local system. This gives no
+delivery confirmation.
+
+**Errors** — `Os(code)` if the wait or send fails, for example when the payload is too large.
+
+### `recv_from`
+
+Wait for and consume one UDP datagram.
+
+`fn recv_from(socket: &UdpSocket, dst: &mut [u8]) -> Result<Datagram, io::IoError>`
+
+**Args**
+- `socket` — The bound receiving socket.
+- `dst` — Writable space for this packet. An undersized buffer discards the excess bytes.
+
+**Returns** — `Ok(packet)`. Read `dst[..packet.size]` and reply to `packet.peer`. A size of
+zero is valid, including with an empty buffer.
+
+**Errors** — `Os(code)` if the readiness wait or receive fails.
+
+## Socket cleanup
+
+### `close`
+
+Consume a socket and check the operating system close result.
+
+`interface<T> fn close(socket: T) -> Result<void, io::IoError>`
+
+**Args**
+- `socket` — An owned listener, stream or datagram socket. Release any borrowed descriptors
+  first.
+
+**Returns** — `Ok(())` on successful close. Implicit scope cleanup performs the close
+without reporting a result.
+
+**Errors** — `Err(io::IoError::Os(code))` on failure. The owner has been consumed even on
+this path.
+
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)

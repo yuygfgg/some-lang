@@ -5,6 +5,14 @@ The compiler checks the SQL in a fresh in-memory database. The expansion
 builds a [`/sql`](../sql/README.md) command. The application supplies the
 connection and executes the command at run time.
 
+| Entry point | Input | Generated command |
+| --- | --- | --- |
+| [`query`](README.md#query) | One SQL statement that prepares in an empty database | Bind local values by name. Decode result columns by alias. |
+| [`query_with`](README.md#query_with) | The same statement plus a trusted schema script | Resolve application tables against the temporary schema. |
+| [`statement`](README.md#statement) | Runtime SQL and an ordered array of [`Value`](README.md#value-enum) parameters | Use the caller's explicit row type. The driver checks the statement at execution. |
+
+[Bind a local variable](#bind-a-local-variable) · [Supply the schema](#supply-the-schema) · [Read results](#read-results)
+
 ## Bind a local variable
 
 Use a colon followed by a local name. SQLite assigns one parameter slot to
@@ -34,7 +42,7 @@ fn main() -> void {
 The command owns the parameter data. For text, bind a `&[u8]` or a
 `&String`. For a blob, bind a `&Array<u8>`. To bind a reference, first
 give the reference its own local name. Use `Option<T>` for a nullable
-parameter. For positional parameters, use [`prepare`](README.md) instead.
+parameter. For positional parameters, use [`prepare`](README.md#prepare) instead.
 
 ## Supply the schema
 
@@ -91,19 +99,9 @@ request a specific decoder. The decoder checks each value at run time.
 | `"data: Array<u8>"` | Blob |
 | `"score: Option<i64>"` | NULL or integer. `Option` accepts any of the five types above. |
 
-Use `fetch_optional` to read the first row, `fetch_all` to collect all rows,
-or `fetch` to iterate over results. A statement with no result columns
-supports `execute`. Each operation consumes the command.
-
-## Inspect a prepared statement
-
-The transformation uses three [SQLite](README.md) operations that are
-also available at run time.
-
-| Operation | Result |
-| --- | --- |
-| `db::prepare_single(&conn, sql)` | Prepares one statement. Empty input and extra statements return code 21. |
-| `db::bind_parameter_name(&stmt, index)` | Returns the name with its prefix or `None` for an unnamed slot. Indices start at zero. |
-| `db::error_offset(&conn)` | Returns the UTF-8 byte offset of the token that caused the last SQL error, if available. |
+Consume the generated command with a [row reader](../sql/README.md#fetch)
+or use [`execute`](../sql/README.md#execute) when it has no result columns.
+The [SQLite reference](README.md#typed-sqlite-commands) lists the checks
+the driver performs at run time.
 
 [SQLite](README.md) · [Source transformations](../../docs/meta.md)

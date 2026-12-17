@@ -4,10 +4,50 @@ Every module can use `Option`, `Result`, `Array`, `Box`, `next` and the other
 [built-in declarations](builtins/README.md). The standard library also
 provides `clone`, `Clone`, `print` and `print_i64` without an import.
 
-## Cloning an owned value
+## Quick lookup
 
-Use `clone(&value)` or `value.clone()` to keep the original available.
-If a local function has the same name, import `/clone` under an alias.
+| Topic | Reference |
+| --- | --- |
+| [Built-ins](builtins/README.md) | [Collections](builtins/README.md#arrays-and-boxes) · [Iterators](builtins/README.md#iteration) · [Matrices](builtins/README.md#matrix-ownership) · [Tasks](builtins/README.md#tasks-and-cancellation) |
+| [Copy and clone](#copy-and-clone) | [`Clone`](#clone-interface) · [`clone`](#clone) |
+| [Standard output](#standard-output) | [`print`](#print) · [`print_i64`](#print_i64) |
+
+[Clone an array](#clone) · [Standard library](../README.md) · [Ownership and borrowing](../../skills/some-lang/references/02-ownership.md)
+
+## Copy and clone
+
+### `Clone` interface
+
+Use `T: Clone` when a generic caller needs a second value while keeping the original. The
+bound requires the `clone` operation. A clone can share the original storage.
+
+`interface Clone = clone`
+
+### `clone`
+
+Construct another `T` using the implementation for its type.
+
+`owned interface<T> fn clone(value: &T) -> T = .clone`
+
+**Method** — `value.clone()`.
+
+**Args**
+- `value` — Borrow the original. For a container, each clonable element supplies its own
+  copying policy.
+
+**Returns** — A second `T`. The implementation determines which storage is shared.
+
+**Implementations** — A `Copy` value has a default implementation. For a custom
+type, implement `clone` in the package that defines the type.
+
+| Value | Result of cloning |
+| --- | --- |
+| `T: Copy` | An ordinary copy. A copied shared reference still borrows its original target |
+| `Array<T>` or `Box<T>` | A new allocation with cloned contents |
+| `Option<T>` or `Result<T, E>` | The same variant with its active payload cloned |
+| `Shared<T>` | Another handle to the same allocation |
+
+**Example — modify a copy without changing the original**
 
 ```some-lang
 import /clone as copying;
@@ -27,25 +67,37 @@ fn main() -> void {
 3 9
 ```
 
-What the clone shares depends on the value.
+Use an alias for `/clone` if a local name hides `clone`.
 
-| Value | Result of cloning |
-| --- | --- |
-| `T: Copy` | An ordinary copy. A copied shared reference still borrows its original target |
-| `Array<T>` or `Box<T>` | A new allocation with cloned contents |
-| `Option<T>` or `Result<T, E>` | The same variant with its active payload cloned |
-| `Shared<T>` | Another handle to the same allocation |
+## Standard output
 
-The container implementations require the component types to support
-`Clone`. A generic function that needs an independent value can use
-`T: Clone` and call `clone`. For a user-defined type, implement the
-[clone operation](clone.lang) in the package that defines the type.
+### `print`
 
-## Printing
+Write a byte slice to standard output in order.
 
-[`print(data)` and `print_i64(n)`](output.lang) write bytes or a decimal
-integer to standard output. Neither adds a newline. A write failure aborts
-the program. Use [`/io`](../io/README.md) to handle write errors or
-[`/fmt`](../fmt/README.md) to format several values in one call.
+`fn print(text: &[u8]) -> void`
 
-[Standard library](../README.md) · [Ownership and borrowing](../../skills/some-lang/references/02-ownership.md)
+**Args**
+- `text` — All bytes to write, including embedded zeros. Include `"\n"` explicitly for a
+  line ending.
+
+**Effect** — Waits until the write completes. An empty slice produces no output.
+
+**Failure** — A write error or a write that makes no progress aborts the program.
+
+### `print_i64`
+
+Write a signed integer in base ten.
+
+`fn print_i64(value: i64) -> void`
+
+**Args**
+- `value` — The value to print, including the minimum `i64`.
+
+**Effect** — Writes digits and a leading minus sign for negative values. Adds no padding,
+separator or newline.
+
+**Failure** — Aborts on a failed output operation. Use
+[`try_println`](../fmt/README.md#try_println) for a recoverable line write.
+
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Ownership and borrowing](../../skills/some-lang/references/02-ownership.md)

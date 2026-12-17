@@ -1,16 +1,109 @@
 # Typed queries with `/sql`
 
-Use `/sql` to compose a query and [`/sqlite`](../sqlite/README.md) to run
-it. SQLite is the only database driver in the SDK. Import both modules
-directly from the SDK. You need CMake 3.20 or later and a C/C++ toolchain
-to run SQLite programs.
+Use `import /sql;` for query builders and selectors. A dialect determines how
+to render SQL. A connection executes the command. The SDK supplies the
+[SQLite driver](../sqlite/README.md).
 
-For a fixed SQL statement, see [checked SQLite statements](../sqlite/checked.md).
-For a complete join, see the [player report](../../examples/sql_report.lang).
+## Quick lookup
 
-## Select the top scores
+| Topic | Reference |
+| --- | --- |
+| [Table and query transformations](#table-and-query-transformations) | [`table`](#table) · [`table_as`](#table_as) · [`table_named`](#table_named) · [`query`](#query) |
+| [Build a query](#build-a-query) | [`Query`](#query-struct) · [`scan`](#scan) · [`where`](#where) · [`or_where`](#or_where) · [`select`](#select) · [`inner_join` (`.join`)](#inner_join) |
+| [Ordering and pages](#ordering-and-pages) | [`order_by`](#order_by) · [`order_by_desc`](#order_by_desc) · [`then_by`](#then_by) · [`then_by_desc`](#then_by_desc) · [`take`](#take) · [`skip`](#skip) |
+| [Predicates](#predicates) | [`Predicate`](#predicate-struct) · [`eq`](#eq) · [`ne`](#ne) · [`lt`](#lt) · [`le`](#le) · [`gt`](#gt) · [`ge`](#ge) · [`is_null`](#is_null) · [`is_not_null`](#is_not_null) · [`and`](#and) · [`or`](#or) · [`not`](#not) |
+| [Aggregation](#aggregation) | [`Expr`](#expr-struct) · [`avg`](#avg) · [`count_rows`](#count_rows) · [`aggregate`](#aggregate) · [`count`](#count) · [`Grouped`](#grouped-struct) · [`group_by`](#group_by) · [`grouped_aggregate` (`.aggregate`)](#grouped_aggregate) · [`grouped_count` (`.count`)](#grouped_count) |
+| [Commands and execution](#commands-and-execution) | [`Command`](#command-struct) · [`compile`](#compile) · [`execute`](#execute) · [`Rows`](#rows-struct) · [`fetch`](#fetch) · [`fetch_all`](#fetch_all) · [`fetch_optional`](#fetch_optional) |
+| [Cursor implementations](#cursor-implementations) | [`Cursor`](#cursor-interface) · [`open_rows`](#open_rows) · [`advance`](#advance) · [`read`](#read) · [`take_null`](#take_null) · [`finish_row`](#finish_row) |
+| [Columns and projections](#columns-and-projections) | [`Column`](#column-struct) · [`column`](#column) · [`field`](#field) · [`Projection`](#projection-interface) · [`project`](#project) · [`Relation`](#relation-enum) · [`alias`](#alias) · [`Field`](#field-struct) · [`named_field`](#named_field) · [`projected`](#projected) · [`write_field`](#write_field) |
+| [Build SQL fragments](#build-sql-fragments) | [`Part`](#part-enum) · [`predicate`](#predicate) · [`parts`](#parts) · [`extend_sql`](#extend_sql) · [`parameter`](#parameter) · [`operand`](#operand) · [`compare`](#compare) |
+| [Dialect implementations](#dialect-implementations) | [`Dialect`](#dialect-interface) · [`placeholder`](#placeholder) · [`identifier`](#identifier) · [`pagination`](#pagination) · [`ordering`](#ordering) · [`standard_order`](#standard_order) · [`append_sql`](#append_sql) · [`decimal`](#decimal) · [`quoted`](#quoted) |
 
-Save the example as `main.lang`. Run `some-lang run main.lang`.
+[Top scores](#query) · [Join example](../../examples/sql_report.lang) · [Checked SQL](../sqlite/checked.md) · [Standard library](../README.md) · [SQLite](../sqlite/README.md)
+
+## Table and query transformations
+
+These four entries require `/sql`. The remaining entries are also available from
+`/sql/core`. The alias `m` in the signatures means [`/meta`](../meta/README.md).
+
+### `table`
+
+Map a row type to a table and generate a query entry point.
+
+`fn table(input: &m::Fragment) -> Result<m::Expansion, m::Error>`
+
+**Args**
+- `input` — One nonempty struct declaration with no type parameters. Each field supplies its
+  SQL name and expected decoder type.
+
+**Returns** — `Ok(expansion)` keeping the struct and adding a column bundle, query function,
+projection and decoder. `HTTPEvent` generates `HTTPEventColumns<D>` and `http_events(d)` for
+table `http_events`.
+
+**Errors** — `Err(m::Error)` for invalid declarations or generated names. This
+transformation neither connects to the database nor creates the table.
+
+The default name uses snake case followed by `s`. Private fields stay private.
+The decoder follows projection order, regardless of physical column order.
+
+| Declaration before `struct Player` | SQL table | Function |
+| --- | --- | --- |
+| `@(table)` | `players` | `players(d)` |
+| `@(\|f\| table_as(f, "roster"))` | `roster` | `roster(d)` |
+| `@(\|f\| table_named(f, "2026 roster", "roster"))` | `2026 roster` | `roster(d)` |
+
+### `table_as`
+
+Override both default names with a single spelling.
+
+`fn table_as(input: &m::Fragment, name: &[u8]) -> Result<m::Expansion, m::Error>`
+
+**Args**
+- `input` — Same declaration as [`table`](#table).
+- `name` — A valid some-lang identifier to use as both SQL table name and generated function
+  name.
+
+**Returns** — The same expansion as `table` with the supplied name. For example, `"people"`
+selects table `people` through `people(d)`.
+
+**Errors** — The checks from `table` apply. Use `table_named` when the SQL name cannot be a
+function name.
+
+### `table_named`
+
+Choose the database and some-lang names separately.
+
+`fn table_named(input: &m::Fragment, name: &[u8], entry: &[u8]) -> Result<m::Expansion, m::Error>`
+
+**Args**
+- `input` — Same declaration as [`table`](#table).
+- `name` — Nonempty UTF-8 table name without zero bytes. Spaces are permitted.
+- `entry` — One valid some-lang binding name for the generated query function.
+
+**Returns** — A table expansion using `entry(d)` to scan `name`. An exported row also
+exports the function and column bundle.
+
+**Errors** — Invalid names or a rejected row declaration give `Err(m::Error)`.
+
+### `query`
+
+Transform query notation into ordinary builder calls.
+
+`fn query(f: &m::Fragment) -> Result<m::Expansion, m::Error>`
+
+**Args**
+- `f` — A method chain or the clause form below. In comparisons, put a
+  column on the left. Use one range variable in the clause form.
+
+**Returns** — `Ok(expansion)` containing the rewritten expression. At run time it constructs
+the same typed query as the corresponding method calls.
+
+**Errors** — Malformed syntax yields a compile-time diagnostic. The compiler then checks the
+generated operations and operand types.
+
+**See also** — [`sqlite::query`](../sqlite/README.md#query) checks SQLite statement text.
+
+**Example — select the top two qualifying scores**
 
 ```some-lang
 import /fmt as fmt;
@@ -64,81 +157,10 @@ ORDER BY t."score" DESC NULLS LAST, t."id" ASC NULLS LAST
 LIMIT 2
 ```
 
-## Declare a table
+**Equivalent predicate syntax**
 
-`@(table)` keeps the struct and generates a column bundle, a query function,
-a projection and a row decoder. For `Player` the generated type is
-`PlayerColumns<D>`. The function `players(d)` returns
-`Query<D, PlayerColumns<D>>`. An exported struct also exports the function
-and column bundle. Private fields stay private.
-
-| Declaration before `struct Player` | SQL table | Function |
-| --- | --- | --- |
-| `@(table)` | `players` | `players(d)` |
-| `@(\|f\| table_as(f, "roster"))` | `roster` | `roster(d)` |
-| `@(\|f\| table_named(f, "2026 roster", "roster"))` | `2026 roster` | `roster(d)` |
-
-The default name uses snake case followed by the letter `s`. Specify the name
-for irregular plurals. Each field name selects the column of the same name.
-Use a nonempty struct without type parameters. The decoder reads columns in
-projection order, independent of their physical order in the table.
-
-The declaration describes the expected schema. It does not create a table or
-inspect a database. The compiler checks field names and types against the
-declaration. SQLite checks the actual identifiers when it prepares the query.
-The decoder checks each value when it reads the row.
-
-## Choose the query syntax
-
-Three forms build the same query. Each example assumes the `Player` declaration
-above and a local `minimum: i64`. The first uses ordinary function calls.
-
-```text
-players(db::SQLite {})
-    .where(|p| p.score.ge(minimum))
-    .order_by_desc(|p| p.score)
-    .select(|p| p.name)
-```
-
-The transformation `@(query)` rewrites operators in the predicates of
-`where`, `or_where` and `join`. Run `some-lang dump expanded main.lang` to
-inspect the calls before type checking.
-
-```text
-@(query) {
-    players(db::SQLite {})
-        .where(|p| p.score >= minimum)
-        .order_by_desc(|p| p.score)
-        .select(|p| p.name)
-}
-```
-
-The clause form introduces one range variable. It accepts an optional
-`where`, an optional `orderby` and a final `select`. The default order is
-ascending. Use the method form for joins and additional sort keys.
-
-```text
-@(query) {
-    from p in players(db::SQLite {})
-    where p.score >= minimum
-    orderby p.score descending
-    select p.name
-}
-```
-
-Use `import /sql;` to bring the selectors into scope. With
-`import /sql as sql;` use `@(sql::table)`, `@(sql::query)` and qualified
-selectors such as `.sql::where(...)` and `.sql::fetch_all(&conn)`.
-If you also need iterator adapters, use `import /iter as iter;` to keep
-`.iter::take(n)` separate from SQL `.take(n)`.
-
-### Predicates and parameters
-
-Put a column on the left of each comparison. The right operand can be a
-compatible column or a host value. For example, `p.score >= floor + 1`
-computes `floor + 1` once when the query is built. Each builder closure runs
-once on column descriptors. The database evaluates the resulting SQL for
-the rows. A host function that expects a row value cannot consume a column.
+Inside `@(query)`, use operators in `where`, `or_where` and `join`.
+Outside the transformation, use the corresponding methods.
 
 | Predicate syntax | Calls after expansion |
 | --- | --- |
@@ -149,71 +171,631 @@ the rows. A host function that expects a row value cannot consume a column.
 | `p.score.is_null()`, `p.score.is_not_null()` | Test a nullable column directly |
 | `p.name.db::glob("A*")`, `p.name.db::like("A%")` | Use the SQLite pattern operators |
 
-SQL uses three-valued logic. A comparison with NULL gives an unknown result.
-`WHERE` keeps only true results. Use `is_null` to include rows without a score.
-Both sides of a logical operator build SQL. Do not rely on host short-circuit
-evaluation for their argument expressions.
+**Clause form**
 
-The SQLite adapter copies text and blob parameters into the query. Use a
-byte slice or `&str::String` for text and `&Array<u8>` for a blob. For an
-owned local, capture a borrow explicitly, for example
-`.where(|p| with (name = &label) p.name.eq(name))`. Values go through
-parameter binding. A value cannot change the table, column or SQL operator.
-
-## Compose and execute
-
-A named query transfers ownership with `move`. A fresh expression can go
-directly into the next operation. A function can return a query and its
-caller can add a filter or choose the projection.
+In the same scope as the example above, the clause form uses one range
+variable, an optional `where`, an optional
+`orderby` and a final `select`. Ordering defaults to ascending. Use the
+method form for joins and multiple sort keys.
 
 ```text
-fn eligible(n: i64) -> Query<db::SQLite, PlayerColumns<db::SQLite>> {
-    players(db::SQLite {}).where(|p| p.score.ge(n))
+@(query) {
+    from p in players(db::SQLite {})
+    where p.score >= minimum
+    orderby p.score descending
+    select p.name
 }
-
-let @q = eligible(70);
-if (exclude_first) { q = (move q).where(|p| p.id.ne(1)); }
-let names = (move q).select(|p| p.name).fetch_all(&conn)?;
 ```
 
-| Operation | Effect |
-| --- | --- |
-| `where`, `or_where` | Combine the existing filter with the new predicate using AND or OR. |
-| `order_by`, `order_by_desc` | Start an ordering. The SQLite adapter puts NULL last in either direction. |
-| `then_by`, `then_by_desc` | Append a sort key. Use a unique last key for reproducible pages. |
-| `skip(n)`, `take(n)` | Skip or retain rows at this position in the chain. Both counts have type `usize`. |
-| `select(\|p\| p.id)` | Select one column. A pair or triple selects several values. Tuples can nest. The default projection decodes the complete record. |
-| `join(other, \|a, b\| a.id.eq(b.owner_id))` | Inner join two queries of the same dialect. Subsequent closures receive a pair. Order the join result explicitly. |
-| `count()` | Count rows in the current query. The result type is `i64`. |
-| `aggregate(\|p\| p.score.avg())` | Compute an average. SQLite returns `Option<f64>` for integer or real input. No non-NULL input gives `None`. |
-| `group_by(\|p\| p.team_id)` | Group by one column on a model that has this field. Follow with `count` or `aggregate` to get one key and result per group. |
-| `compile()` | Consume a query and return a typed `Command` with SQL bytes in `text` and bound values in `params`. This step performs no database I/O. |
+[Quick lookup](#quick-lookup)
 
-Moving a filter past `take` can change the result. For example,
-`order_by(...).take(10).where(...)` filters only the first ten rows. The
-builder creates a derived table when this order requires one. Aggregation
-also respects a preceding page. The [report example](../../examples/sql_report.lang)
-joins a page to another table.
+## Build a query
 
-### Read rows
+Each builder consumes the incoming query. A callback runs once during construction on column
+descriptors. The database evaluates the resulting expressions when the command runs. `D`
+denotes the dialect and `S` the current bundle of columns.
 
-The following operations consume a query or command. They return `Result`
-with the driver's error type. Use `?` in a function with that error type.
+### `Query` struct
 
-| Operation | Success value |
-| --- | --- |
-| `fetch_all(&conn)` | An `Array<T>`. An empty query returns an empty array. |
-| `fetch_optional(&conn)` | The first row as `Option<T>`. Additional rows are discarded. |
-| `fetch(&conn)` | A cursor that yields `Result<T, E>`. After an error or end of input, `next` returns `None`. |
-| `execute(&conn)` | The affected row count for a SQLite command without result columns. |
+A composable selection with a dialect, a projection of shape `S`, and the clauses built so
+far. It can hold borrowed identifiers and owned parameters. Use [`compile`](#compile) to
+inspect the SQL or [`fetch`](#fetch) to run it.
 
-A cursor holds the statement and borrows the connection. Drop the cursor
-before closing the connection. To stop early, leave the loop and drop the
-cursor. To run local transformations after fetching, pass the cursor to
-[`/iter`](../iter/README.md) and handle each row's `Result`.
+`struct Query<D: Dialect<V = _>, S>`
+
+### `scan`
+
+Start a selection over a named table.
+
+`fn scan<D: Dialect<V = _>, S: Projection<D, T = _>>(db: D, table: &[u8], shape: S) -> Query<D, S>`
+
+**Args**
+- `db` — Copyable dialect value, such as `db::SQLite {}`.
+- `table` — Borrowed SQL table name. The dialect quotes it as one identifier.
+- `shape` — Column or bundle describing the fields to read in decoder order.
+
+**Returns** — A query with the supplied shape, no filter or ordering, zero offset and no
+limit. The source uses alias `t`.
+
+### `where`
+
+Keep rows that satisfy an additional condition.
 
 ```text
-let @rows = eligible(70).fetch(&conn)?;
+fn where<D: Dialect<V = _>, S: Projection<D, T = _>>(
+    q: Query<D, S>,
+    test: fn(S) -> Predicate<D>
+) -> Query<D, S> = .where
+```
+
+**Method** — `(move q).where(test)`.
+
+**Args**
+- `q` — Current query. A prior page becomes a subquery so filtering applies to that page.
+- `test` — Callback receiving the column bundle and returning a `Predicate<D>`. For example,
+  a score column can produce `p.score.ge(70)`.
+
+**Returns** — A query of the same shape. The first condition starts a filter. Later
+conditions combine with the current filter using `AND`. SQL keeps only true results.
+
+**Example** — `.take(10).where(test)` filters just the first ten rows.
+`.where(test).take(10)` can search the whole input for ten qualifying rows.
+The [report example](../../examples/sql_report.lang) joins a page to a second table.
+
+### `or_where`
+
+Add an alternative condition.
+
+```text
+fn or_where<D: Dialect<V = _>, S: Projection<D, T = _>>(
+    q: Query<D, S>,
+    test: fn(S) -> Predicate<D>
+) -> Query<D, S> = .or_where
+```
+
+**Method** — `(move q).or_where(test)`.
+
+**Args** — Same as [`where`](#where).
+
+**Returns** — A query using `OR` with the current filter. Without a current filter the new
+predicate stands alone. A filter inside a prior page stays inside that page.
+
+### `select`
+
+Change the output projection.
+
+```text
+fn select<D: Dialect<V = _>, S, P: Projection<D, T = _>>(
+    q: Query<D, S>,
+    @pick: fn(S) -> P
+) -> Query<D, P> = .select
+```
+
+**Method** — `(move q).select(pick)`.
+
+**Args**
+- `q` — Query whose clauses and dialect to retain.
+- `pick` — Callback mapping the current shape to another projection, such as one column, a
+  pair or a triple.
+
+**Returns** — A `Query<D, P>`. Later callbacks see the new shape. Its projection determines
+the decoded row type and field order.
+
+### `inner_join`
+
+Pair matching rows from two sources.
+
+```text
+fn inner_join<D: Dialect<V = _>, S: Projection<D, A = _>, U: Projection<D, B = _>>(
+    left: Query<D, S>,
+    right: Query<D, U>,
+    @on: fn(S, U) -> Predicate<D>
+) -> Query<D, (S, U)> = .join
+```
+
+**Method** — `(move left).join(move right, on)`.
+
+**Args**
+- `left` — First query, consumed with its filters and page.
+- `right` — Second query for the same dialect, also consumed.
+- `on` — Callback receiving the left then the right column bundles. Return a predicate for
+  the SQL `ON` clause.
+
+**Returns** — A query of pairs `(S, U)`. Only matching pairs survive. Input ordering does
+not define the final pair order. Apply a new ordering to the join.
+
+[Quick lookup](#quick-lookup)
+
+## Ordering and pages
+
+### `order_by`
+
+Start a new ascending sort.
+
+```text
+fn order_by<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>,
+    key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .order_by
+```
+
+**Method** — `(move q).order_by(key)`.
+
+**Args**
+- `q` — Query to consume. A prior page is preserved before the new sort.
+- `key` — Callback from the current bundle to one column. For example, `p.id` can provide a
+  unique order.
+
+**Returns** — A query with the previous outer sort keys replaced. SQLite places NULL last.
+Use `then_by` for a secondary key.
+
+**Example** — To sort by descending score, then ascending ID for ties, use
+`.order_by_desc(|p| p.score).then_by(|p| p.id)`. A second `order_by` would replace the score
+ordering.
+
+### `order_by_desc`
+
+Start a new descending sort.
+
+```text
+fn order_by_desc<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>,
+    key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .order_by_desc
+```
+
+**Method** — `(move q).order_by_desc(key)`.
+
+**Args** — Same as [`order_by`](#order_by).
+
+**Returns** — A query with the previous outer sort keys replaced by this descending key.
+SQLite places NULL last.
+
+### `then_by`
+
+Append an ascending tie breaker.
+
+```text
+fn then_by<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>,
+    key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .then_by
+```
+
+**Method** — `(move q).then_by(key)`.
+
+**Args** — Same as [`order_by`](#order_by).
+
+**Returns** — A query preserving earlier keys and using this column for ties. With no
+existing key this becomes the first key.
+
+### `then_by_desc`
+
+Append a descending tie breaker.
+
+```text
+fn then_by_desc<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>,
+    key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .then_by_desc
+```
+
+**Method** — `(move q).then_by_desc(key)`.
+
+**Args** — Same as [`order_by`](#order_by).
+
+**Returns** — A query preserving earlier keys and comparing tied rows by this column in
+descending order.
+
+### `take`
+
+Cap the number of rows in the current page.
+
+`fn take<D: Dialect<V = _>, S>(@q: Query<D, S>, n: usize) -> Query<D, S> = .take`
+
+**Method** — `(move q).take(n)`.
+
+**Args**
+- `q` — Query to limit. Use a deterministic order for repeatable results.
+- `n` — Maximum rows to keep, including zero.
+
+**Returns** — The same shape with the smaller of `n` and any current limit.
+`take(5).take(2)` keeps at most two rows.
+
+### `skip`
+
+Discard rows from the front of the current result.
+
+`fn skip<D: Dialect<V = _>, S: Projection<D, T = _>>(q: Query<D, S>, n: usize) -> Query<D, S> = .skip`
+
+**Method** — `(move q).skip(n)`.
+
+**Args**
+- `q` — Query to page. A previous limit or nonzero offset applies first.
+- `n` — Number of leading rows to discard. Zero preserves the existing query.
+
+**Returns** — A query for the remainder. `take(5).skip(2)` yields at most three rows.
+`skip(2).take(5)` can yield five.
+
+[Quick lookup](#quick-lookup)
+
+## Predicates
+
+### `Predicate` struct
+
+A condition for dialect `D`. It holds SQL parts and bound values. Pass it to a filter or
+join callback. SQL comparisons with NULL give an unknown result.
+
+`struct Predicate<D: Dialect<V = _>>`
+
+### `eq`
+
+Test equality.
+
+`fn eq<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .eq`
+
+**Method** — `x.eq(y)`.
+
+**Args**
+- `x` — Column on the left. Its dialect and scalar type constrain the other operand.
+- `y` — Compatible column or host value. Nullable columns accept compatible non-null
+  scalars. Use `is_null` to test NULL.
+
+**Returns** — A predicate for `x = y`. A host value becomes a bound parameter. Another
+column becomes a field reference.
+
+**Example** — With an integer score, `p.score.eq(70)` binds 70. `p.score.ge(70)` uses the
+same parameter but includes higher scores. `p.score.eq(other.score)` compares two columns.
+
+### `ne`
+
+Test inequality.
+
+`fn ne<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .ne`
+
+**Method** — `x.ne(y)`.
+
+**Args** — Same as [`eq`](#eq).
+
+**Returns** — A predicate for `x <> y`.
+
+### `lt`
+
+Test strict less-than order.
+
+`fn lt<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .lt`
+
+**Method** — `x.lt(y)`.
+
+**Args** — Same as [`eq`](#eq).
+
+**Returns** — A predicate for `x < y`.
+
+### `le`
+
+Include the upper endpoint.
+
+`fn le<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .le`
+
+**Method** — `x.le(y)`.
+
+**Args** — Same as [`eq`](#eq).
+
+**Returns** — A predicate for `x <= y`.
+
+### `gt`
+
+Test strict greater-than order.
+
+`fn gt<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .gt`
+
+**Method** — `x.gt(y)`.
+
+**Args** — Same as [`eq`](#eq).
+
+**Returns** — A predicate for `x > y`.
+
+### `ge`
+
+Include the lower endpoint.
+
+`fn ge<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .ge`
+
+**Method** — `x.ge(y)`.
+
+**Args** — Same as [`eq`](#eq).
+
+**Returns** — A predicate for `x >= y`.
+
+### `is_null`
+
+Check for missing data.
+
+`fn is_null<D: Dialect<V = _>, T>(x: Column<D, Option<T>>) -> Predicate<D> = .is_null`
+
+**Method** — `x.is_null()`.
+
+**Args**
+- `x` — Column whose decoded type is `Option<T>`.
+
+**Returns** — An `IS NULL` predicate. The test needs no bound parameter.
+
+### `is_not_null`
+
+Require a present value.
+
+`fn is_not_null<D: Dialect<V = _>, T>(x: Column<D, Option<T>>) -> Predicate<D> = .is_not_null`
+
+**Method** — `x.is_not_null()`.
+
+**Args** — Same as [`is_null`](#is_null).
+
+**Returns** — An `IS NOT NULL` predicate. The column retains its declared nullable type.
+
+### `and`
+
+Require both conditions.
+
+`fn and<D: Dialect<V = _>>(a: Predicate<D>, b: Predicate<D>) -> Predicate<D> = .and`
+
+**Method** — `(move a).and(move b)`.
+
+**Args**
+- `a` — First predicate to consume.
+- `b` — Second predicate in the same dialect. Both operands are built before the call.
+
+**Returns** — A predicate for `(a) AND (b)` preserving the grouping of each operand.
+
+Both operand expressions build SQL. Do not rely on short-circuit evaluation when constructing the predicates.
+
+### `or`
+
+Accept either condition.
+
+`fn or<D: Dialect<V = _>>(a: Predicate<D>, b: Predicate<D>) -> Predicate<D> = .or`
+
+**Method** — `(move a).or(move b)`.
+
+**Args** — Same as [`and`](#and).
+
+**Returns** — A predicate for `(a) OR (b)` preserving the grouping of each operand.
+
+### `not`
+
+Negate a condition.
+
+`fn not<D: Dialect<V = _>>(a: Predicate<D>) -> Predicate<D> = .not`
+
+**Method** — `(move a).not()`.
+
+**Args**
+- `a` — Predicate to consume and enclose in parentheses.
+
+**Returns** — A predicate for `NOT (a)`. An unknown SQL result remains unknown.
+
+[Quick lookup](#quick-lookup)
+
+## Aggregation
+
+Aggregation produces a command. It consumes any prior page and discards outer ordering.
+Apply filters, joins and pagination before this step.
+
+### `Expr` struct
+
+A SQL expression whose value decodes as `T` in dialect `D`.
+
+`struct Expr<D: Dialect<V = _>, T>`
+
+**Fields**
+- `parts: Array<Part<V>>` — Ordered SQL fragments, column references and parameters used to
+  render this expression.
+
+### `avg`
+
+Compute the mean of non-null column values.
+
+`interface<D: Dialect<V = _>, T -> R> fn avg(x: Column<D, T>) -> Expr<D, Option<R>> = .avg`
+
+**Method** — `x.avg()`.
+
+**Args**
+- `x` — Column supported by the dialect. SQLite accepts `i64`, `f64` and their nullable forms.
+
+**Returns** — An expression for `Option<R>`, with `None` for no non-null inputs. SQLite uses
+`f64` for `R`.
+
+### `count_rows`
+
+Build a row-count expression.
+
+`fn count_rows<D: Dialect<V = _>>() -> Expr<D, i64>`
+
+**Returns** — An `Expr<D, i64>` for `COUNT(*)`. Every input row counts, including rows
+containing NULL.
+
+### `aggregate`
+
+Reduce the entire selection to one expression.
+
+```text
+fn aggregate<D: Dialect<V = _>, S: Projection<D, T = _>, R>(
+    q: Query<D, S>,
+    @pick: fn(S) -> Expr<D, R>
+) -> Command<D, R> = .aggregate
+```
+
+**Method** — `(move q).aggregate(pick)`.
+
+**Args**
+- `q` — Input query including any page limit.
+- `pick` — Callback mapping its column bundle to an aggregate expression with decoded type `R`.
+
+**Returns** — A `Command<D, R>`. Executing it decodes the aggregate without a group key.
+
+### `count`
+
+Count rows in the current selection.
+
+`fn count<D: Dialect<V = _>, S: Projection<D, T = _>>(q: Query<D, S>) -> Command<D, i64> = .count`
+
+**Method** — `(move q).count()`.
+
+**Args**
+- `q` — Query to consume after any filtering and paging.
+
+**Returns** — A `Command<D, i64>` for `COUNT(*)`. An empty selection yields a count of zero.
+
+### `Grouped` struct
+
+A query paired with a grouping key of type `K`. Finish with `.aggregate` or `.count` to
+obtain a command.
+
+`struct Grouped<D: Dialect<V = _>, S, K>`
+
+### `group_by`
+
+Partition the current selection by one column.
+
+```text
+fn group_by<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>,
+    @key: fn(S) -> Column<D, K>
+) -> Grouped<D, S, K> = .group_by
+```
+
+**Method** — `(move q).group_by(key)`.
+
+**Args**
+- `q` — Query to group, including any page.
+- `key` — Callback returning one key column of type `K`.
+
+**Returns** — A `Grouped<D, S, K>` ready for reduction. The original shape `S` stays
+available to the aggregate callback.
+
+### `grouped_aggregate`
+
+Reduce each group to a key and an aggregate.
+
+```text
+fn grouped_aggregate<D: Dialect<V = _>, S, K, R>(
+    g: Grouped<D, S, K>,
+    @pick: fn(S) -> Expr<D, R>
+) -> Command<D, (K, R)> = .aggregate
+```
+
+**Method** — `(move g).aggregate(pick)`.
+
+**Args**
+- `g` — Grouping returned by `group_by`.
+- `pick` — Callback taking the input shape and returning an `Expr<D, R>`.
+
+**Returns** — A command producing `(key, result)` of type `(K, R)` for each group. No input
+rows means no groups.
+
+### `grouped_count`
+
+Count rows per key.
+
+`fn grouped_count<D: Dialect<V = _>, S, K>(g: Grouped<D, S, K>) -> Command<D, (K, i64)> = .count`
+
+**Method** — `(move g).count()`.
+
+**Args**
+- `g` — Grouping to consume.
+
+**Returns** — A command producing one `(K, i64)` per group. Each pair contains the key
+followed by the row count.
+
+[Quick lookup](#quick-lookup)
+
+## Commands and execution
+
+### `Command` struct
+
+A rendered statement for dialect `D` with expected row type `R`. The driver can accept
+`void` for a statement without result columns.
+
+`struct Command<D: Dialect<Value = _>, R>`
+
+**Fields**
+- `text: Array<u8>` — Owned SQL bytes with placeholders in the dialect's syntax.
+- `params: Array<Value>` — Owned parameter values in placeholder order. Index zero
+  corresponds to the first parameter.
+
+### `compile`
+
+Render a query without a database connection.
+
+`interface<Q -> D: Dialect<Value = _>, R> fn compile(q: Q) -> Command<D, R> = .compile`
+
+**Method** — `(move q).compile()`.
+
+**Args**
+- `q` — A query or an already rendered command to consume.
+
+**Returns** — A command with owned SQL and values in final SQL order. Compiling an existing
+command transfers it unchanged.
+
+### `execute`
+
+Run a statement that produces no columns.
+
+`interface<C, Q -> E> fn execute(q: Q, conn: &C) -> Result<i64, E> = q.execute`
+
+**Method** — `(move q).execute(conn)`.
+
+**Args**
+- `q` — Driver-supported command to consume.
+- `conn` — Live connection matching the command's dialect.
+
+**Returns** — `Ok(n)` with the driver's affected row count. SQLite returns zero when the
+statement causes no change.
+
+**Errors** — `Err(e)` for driver failures such as binding errors or unexpected result columns.
+
+### `Rows` struct
+
+A stream over cursor `I` that decodes records of type `T` and reports errors of type `E`. It
+holds the cursor's connection borrow until dropped.
+
+`struct Rows<I, T, E>`
+
+**Iteration** — `rows.next()` gives `Some(Ok(value))` per decoded row. A step, decode or
+completion error gives `Some(Err(e))` once. Exhaustion or a previous error gives `None`.
+
+### `fetch`
+
+Open a result stream.
+
+```text
+fn fetch<Q, C: open_rows<Q, T = _, E = _, I = _: Cursor<T, E>>>(
+    q: Q,
+    conn: &C
+) -> Result<Rows<I, T, E>, E> = .fetch
+```
+
+**Method** — `(move q).fetch(conn)`.
+
+**Args**
+- `q` — Query or row-producing command to consume.
+- `conn` — Borrowed driver connection. Keep it live for the call and for the lifetime of any
+  returned cursor.
+
+**Returns** — `Ok(rows)` for incremental reading. Opening the cursor can fail before the
+first row. Later failures arrive as iterator items.
+
+**Errors** — `Err(e)` if the driver cannot open the cursor.
+
+**Example** — For three rows, `fetch` lets the caller stop after any row. `fetch_all`
+decodes all three. `fetch_optional` decodes only the first, so an error in the second row
+can go unnoticed.
+
+**Read rows incrementally** — In a function returning the driver's error
+type, propagate each row error separately. End the cursor loan before
+closing the connection.
+
+```text
+let @rows = players(db::SQLite {}).fetch(&conn)?;
 for (item in &mut rows) {
     let player = (move item)?;
     @(fmt::println) { player.name };
@@ -221,37 +803,455 @@ for (item in &mut rows) {
 drop rows;
 ```
 
-SQLite decodes integers as `i64`, reals as `f64`, UTF-8 text as
-`str::String` and blobs as `Array<u8>`. A `bool` requires the integer 0 or 1.
-Use `Option<T>` for a nullable scalar. For example, `fetch_optional` on a
-nullable integer distinguishes no row (`None`) from a row with NULL
-(`Some(None)`). A storage class mismatch, invalid UTF-8 or an extra result
-column returns SQLite code 20. A missing column or an incorrect parameter
-count returns code 25.
+### `fetch_all`
 
-## Implement a dialect
+Collect every decoded result.
 
-Import `/sql/core` for the builder interfaces without the transformations.
-The [test dialect](../../tests/fixtures/sql/preview.lang) implements SQL
-generation only. The [portability test](../../tests/fixtures/sql/portable.lang)
-uses the same generic query for this dialect and SQLite.
+```text
+fn fetch_all<Q, C: open_rows<Q, T = _, E = _, I = _: Cursor<T, E>>>(
+    q: Q,
+    conn: &C
+) -> Result<Array<T>, E> = .fetch_all
+```
 
-1. Define a copyable dialect type `D`. Implement `placeholder` to associate
-   the backend's parameter type with `D`. Positions start at one.
-2. Implement `identifier`, `ordering` and `pagination`. Quote identifiers
-   and put NULL last for portable sort keys.
-3. Implement `parameter<D, T>` for each accepted input type. Return an
-   owned parameter value. The builder creates `Part::Bind` for that value.
-   Reserve `Part::Text` for trusted SQL syntax in driver code.
-4. Add optional operations on `Column<D, T>`. For example, `avg<T, R>`
-   determines its result type `R` from the dialect and the input column.
-   The SQLite adapter also defines the `glob` and `like` selectors.
-5. For execution, implement `open_rows` on the connection and `advance`,
-   `read`, `take_null` and `finish_row` on the cursor. Implement `execute`
-   for statements without result columns. See the
-   [SQLite adapter](../sqlite/driver.lang).
+**Method** — `(move q).fetch_all(conn)`.
 
-A driver can also return a `Command<D, R>` from its own native SQL parser.
-The shared query builder does not parse database-specific SQL.
+**Args** — Same as [`fetch`](#fetch).
 
-[Standard library](../README.md) · [SQLite](../sqlite/README.md)
+**Returns** — `Ok(items)` in cursor order, including an empty array for no rows. The cursor
+closes before return.
+
+**Errors** — The first open, step, decode or row completion error discards the partial array.
+
+### `fetch_optional`
+
+Read at most one row.
+
+```text
+fn fetch_optional<Q, C: open_rows<Q, T = _, E = _, I = _: Cursor<T, E>>>(
+    q: Q,
+    conn: &C
+) -> Result<Option<T>, E> = .fetch_optional
+```
+
+**Method** — `(move q).fetch_optional(conn)`.
+
+**Args** — Same as [`fetch`](#fetch).
+
+**Returns** — `Ok(None)` for no row, or `Ok(Some(value))` for the first row. For a nullable
+value, `Some(None)` means a row with NULL. Extra rows are never checked.
+
+**Errors** — The first error opening the cursor or reading the first row.
+
+[Quick lookup](#quick-lookup)
+
+## Cursor implementations
+
+### `Cursor` interface
+
+A bound for a cursor that can `advance`, `read` a `T` and `finish_row` with error type `E`.
+Implement `take_null` as well to support nullable reads.
+
+`interface Cursor<T, E> = advance<E> + read<T, E> + finish_row<E>`
+
+### `open_rows`
+
+Implement opening a driver's result cursor.
+
+`interface<C, Q -> T, E, I> fn open_rows(q: Q, conn: &C) -> Result<I, E>`
+
+**Args** — Same as [`fetch`](#fetch).
+
+**Returns** — `Ok(cursor)` before the first row or `Err(e)` on setup failure. The connection
+and query determine `T`, `E` and cursor type `I`.
+
+### `advance`
+
+Step to the next result row.
+
+`interface<I, E> fn advance(row: &mut I) -> Result<bool, E>`
+
+**Args**
+- `row` — Exclusive access to a driver cursor. Reset its column index for the new row.
+
+**Returns** — `Ok(true)` when a row is available, `Ok(false)` at exhaustion, or `Err(e)` if
+the step fails.
+
+### `read`
+
+Decode the next value in the current row.
+
+`interface<I, T, E> fn read(row: &mut I) -> Result<T, E>`
+
+**Args**
+- `row` — Cursor positioned by `advance`. Each successful scalar read moves past one column.
+
+**Returns** — `Ok(value)` of type `T` or a driver error. Tuple implementations read two or
+three components in order. `Option<T>` checks `take_null` before reading `T`.
+
+### `take_null`
+
+Test the next column and consume it only for SQL NULL.
+
+`interface<I, E> fn take_null(row: &mut I) -> Result<bool, E>`
+
+**Args**
+- `row` — Mutable cursor on an available row.
+
+**Returns** — `Ok(true)` when a NULL column was consumed. `Ok(false)` keeps a present column
+available for `read`. Invalid positions can give `Err(e)`.
+
+### `finish_row`
+
+Verify that the projection used the entire row.
+
+`interface<I, E> fn finish_row(row: &I) -> Result<void, E>`
+
+**Args**
+- `row` — Read-only cursor just after decoding a result.
+
+**Returns** — `Ok(())` for a complete row or `Err(e)` for a mismatch such as an extra result
+column.
+
+[Quick lookup](#quick-lookup)
+
+## Columns and projections
+
+### `Column` struct
+
+A typed reference to a field in dialect `D`. `T` is the field's decoded value type. Builder
+closures manipulate these descriptors before any row is available.
+
+`struct Column<D, T>`
+
+### `column`
+
+Construct a typed column descriptor.
+
+`fn column<D, T>(name: &[u8]) -> Column<D, T>`
+
+**Args**
+- `name` — Borrowed SQL name of an input field. Specify `D` and `T` through type inference
+  or explicit parameters.
+
+**Returns** — A column referencing the named field of the input relation. No database lookup
+occurs.
+
+### `field`
+
+Extract an untyped field reference.
+
+`fn field<D, T>(c: Column<D, T>) -> Field`
+
+**Args**
+- `c` — Column whose SQL location to use.
+
+**Returns** — The underlying `Field` for rendering or driver-specific operations.
+
+### `Projection` interface
+
+A copyable shape that implements `project` for dialect `D` and decoded type `T`. A column, a
+generated column bundle, a pair or a triple can supply a projection.
+
+`interface Projection<D, T> = Copy + project<D, T>`
+
+### `project`
+
+Collect fields and rebind the shape to a new source.
+
+`interface<S, D -> T> fn project(s: S, fields: &mut Array<Field>, source: Relation) -> S`
+
+**Args**
+- `s` — Current shape of type `S`.
+- `fields` — Writable list of fields. Append in the same order as the decoder reads them.
+- `source` — Relation that will expose the projected fields.
+
+**Returns** — A shape of the same type whose columns reference the new relation's numbered
+fields. Existing entries in `fields` count toward numbering.
+
+### `Relation` enum
+
+Identify the source of a projected field.
+
+**Variants**
+- `Input` — The ordinary source with alias `t`.
+- `Left` — First join input with alias `l`.
+- `Right` — Second join input with alias `r`.
+
+### `alias`
+
+Get the SQL spelling of a relation alias.
+
+`fn alias(source: Relation) -> &[u8]`
+
+**Args**
+- `source` — One of the three relations.
+
+**Returns** — The borrowed byte literal `"t"`, `"l"` or `"r"` without punctuation.
+
+### `Field` struct
+
+An SQL reference that carries a relation and either a borrowed column name or a generated
+column position.
+
+### `named_field`
+
+Refer to an input column by name.
+
+`fn named_field(name: &[u8]) -> Field`
+
+**Args**
+- `name` — Unquoted name bytes to borrow.
+
+**Returns** — An input `Field`. The dialect quotes its name when rendering.
+
+### `projected`
+
+Add one field to a projection.
+
+`fn projected(fields: &mut Array<Field>, source: Relation, f: Field) -> Field`
+
+**Args**
+- `fields` — Ordered list to extend.
+- `source` — Relation from which later clauses will read the new field.
+- `f` — Original reference to append.
+
+**Returns** — A reference to the new slot. The old length is the zero-based position, so the
+first slot is `c0`.
+
+### `write_field`
+
+Render a qualified column reference.
+
+`fn write_field<D: identifier>(db: &D, out: &mut Array<u8>, f: Field) -> void`
+
+**Args**
+- `db` — Dialect supplying identifier quoting.
+- `out` — SQL byte array to extend.
+- `f` — Field carrying a relation and label.
+
+**Effect** — Appends the alias, a dot and either a quoted name or a position such as `c0`.
+
+[Quick lookup](#quick-lookup)
+
+## Build SQL fragments
+
+### `Part` enum
+
+One element of SQL before final rendering. `V` is the dialect's parameter representation.
+
+`enum Part<V>`
+
+**Variants**
+- `Text(&[u8])` — Trusted literal SQL, copied verbatim.
+- `Name(&[u8])` — Identifier to quote with the dialect.
+- `Ref(Field)` — Qualified field to render.
+- `Alias(usize)` — Zero-based index rendered as `AS cN`.
+- `Bind(V)` — Parameter value to store separately and replace with a placeholder.
+- `Order(Field, bool)` — Sort field and a descending flag.
+- `Page(Option<usize>, usize)` — Optional row limit followed by the offset.
+
+### `predicate`
+
+Construct a condition from driver-supplied parts.
+
+`fn predicate<D: Dialect<V = _>>(parts: Array<Part<V>>) -> Predicate<D>`
+
+**Args**
+- `parts` — Owned parts in SQL order. Use `Bind` for user values and reserve `Text` for
+  trusted syntax.
+
+**Returns** — A predicate owning the parts. This operation performs no SQL parsing.
+
+### `parts`
+
+Take a predicate apart.
+
+`fn parts<D: Dialect<V = _>>(p: Predicate<D>) -> Array<Part<V>>`
+
+**Args**
+- `p` — Condition to consume.
+
+**Returns** — The original ordered array of SQL parts, including its bound values.
+
+### `extend_sql`
+
+Move a sequence of SQL parts into another.
+
+`fn extend_sql<V>(out: &mut Array<Part<V>>, items: Array<Part<V>>) -> void`
+
+**Args**
+- `out` — Destination array to extend.
+- `items` — Owned parts to transfer, in order.
+
+**Effect** — Appends each part and consumes the input array. Placeholder numbering happens
+later.
+
+### `parameter`
+
+Convert a host value for a backend.
+
+`interface<A, D: Dialect<V = _> -> T> fn parameter(a: A) -> V`
+
+**Args**
+- `a` — Input value of type `A` supported by dialect `D` for scalar `T`.
+
+**Returns** — One parameter of the dialect's type `V`. The backend chooses the
+representation and owns any required data.
+
+SQLite copies text and blob parameters into the query. Capture a borrow of
+a local string with `.where(|p| with (name = &label) p.name.eq(name))`.
+
+### `operand`
+
+Build the right side of a comparison.
+
+`interface<A, D: Dialect<V = _>, T> fn operand(a: A) -> Part<V>`
+
+**Args**
+- `a` — A compatible column or parameter value for dialect `D` and type `T`.
+
+**Returns** — `Part::Ref` for a column or `Part::Bind` for a host value. Compatible nullable
+columns can participate on either side.
+
+### `compare`
+
+Build a binary comparison with a driver-defined operator.
+
+```text
+fn compare<D: Dialect<V = _>, T, A: operand<D, T>>(
+    x: Column<D, T>,
+    op: &[u8],
+    y: A
+) -> Predicate<D>
+```
+
+**Args**
+- `x` — Column on the left.
+- `op` — Trusted operator bytes including any required spaces. These enter SQL verbatim.
+- `y` — Compatible right operand, converted with `operand`.
+
+**Returns** — A predicate consisting of the left reference, operator and right part. Use
+`eq` and its relatives for standard comparisons.
+
+[Quick lookup](#quick-lookup)
+
+## Dialect implementations
+
+### `Dialect` interface
+
+A copyable backend descriptor with operations for placeholders, identifiers, ordering and
+pagination. `V` is the parameter value type. A dialect can render SQL without a connection.
+
+`interface Dialect<V> = Copy + placeholder<V> + identifier + ordering + pagination`
+
+See the [test dialect](../../tests/fixtures/sql/preview.lang) for rendering
+without execution. The [portability example](../../tests/fixtures/sql/portable.lang)
+runs the same builder with two dialects.
+
+### `placeholder`
+
+Render the next parameter marker.
+
+`interface<D -> V> fn placeholder(db: &D, out: &mut Array<u8>, position: usize) -> void`
+
+**Args**
+- `db` — Backend defining the marker and associated parameter type.
+- `out` — Destination SQL bytes.
+- `position` — One-based parameter number in final SQL order.
+
+**Effect** — Appends the backend's marker. SQLite renders the first as `?1`, which maps to
+bind index zero.
+
+### `identifier`
+
+Quote a single identifier.
+
+`interface<D> fn identifier(db: &D, out: &mut Array<u8>, name: &[u8]) -> void`
+
+**Args**
+- `db` — Dialect defining identifier syntax.
+- `out` — Destination SQL bytes.
+- `name` — Raw identifier bytes without surrounding quotes.
+
+**Effect** — Appends the quoted name with internal delimiters escaped according to the dialect.
+
+### `pagination`
+
+Render the final paging clause.
+
+`interface<D> fn pagination(db: &D, out: &mut Array<u8>, limit: Option<usize>, offset: usize) -> void`
+
+**Args**
+- `db` — Dialect defining limit and offset syntax.
+- `out` — SQL bytes to extend.
+- `limit` — `Some(n)` for at most `n` rows or `None` for no limit.
+- `offset` — Rows to discard before taking the page.
+
+**Effect** — Appends the required clauses. SQLite uses `LIMIT -1` for a positive offset
+without an explicit limit.
+
+### `ordering`
+
+Render one sort key.
+
+`interface<D> fn ordering(db: &D, out: &mut Array<u8>, key: Field, desc: bool) -> void`
+
+**Args**
+- `db` — Dialect defining ordering syntax.
+- `out` — SQL bytes to extend.
+- `key` — Qualified field to sort by.
+- `desc` — `true` for descending, `false` for ascending.
+
+**Effect** — Appends a field with the direction and dialect-specific null placement. The
+query supplies `ORDER BY` and commas.
+
+### `standard_order`
+
+Implement the default ordering rule.
+
+`fn standard_order<D: identifier>(db: &D, out: &mut Array<u8>, key: Field, desc: bool) -> void`
+
+**Args** — Same as [`ordering`](#ordering).
+
+**Effect** — Writes the field followed by `DESC NULLS LAST` or `ASC NULLS LAST`.
+
+### `append_sql`
+
+Append verbatim SQL.
+
+`fn append_sql(out: &mut Array<u8>, bytes: &[u8]) -> void`
+
+**Args**
+- `out` — Destination array.
+- `bytes` — Trusted syntax bytes.
+
+**Effect** — Copies each byte in order without quoting, spacing or parameter binding.
+
+### `decimal`
+
+Write a nonnegative SQL number.
+
+`fn decimal(out: &mut Array<u8>, value: usize) -> void`
+
+**Args**
+- `out` — Destination array.
+- `value` — Value such as a limit or placeholder position.
+
+**Effect** — Appends base-ten digits with no padding.
+
+### `quoted`
+
+Surround an identifier with a delimiter and escape embedded delimiters.
+
+`fn quoted(out: &mut Array<u8>, name: &[u8], delimiter: u8) -> void`
+
+**Args**
+- `out` — Destination array.
+- `name` — Bytes to enclose.
+- `delimiter` — Single byte to use on both sides, such as 34 for a double quote.
+
+**Effect** — Writes the opening delimiter, duplicates each matching byte inside `name`, then
+writes the closing delimiter.
+
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [SQLite](../sqlite/README.md)

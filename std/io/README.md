@@ -1,8 +1,233 @@
 # Files and byte streams with `/io`
 
 Use `io::stdin()`, `io::stdout()` and `io::stderr()` for the standard
-streams. This example copies the input in chunks. A four-byte buffer
-is enough even when the input is longer.
+streams. Use `File` to own a descriptor and `Fd` to borrow one.
+
+## Quick lookup
+
+| Topic | Reference |
+| --- | --- |
+| [Descriptors and failures](#descriptors-and-failures) | [`Fd`](#fd-struct) · [`File`](#file-struct) · [`IoError`](#ioerror-enum) · [`stdin`](#stdin) · [`stdout`](#stdout) · [`stderr`](#stderr) |
+| [Open and close files](#open-and-close-files) | [`open_read`](#open_read) · [`create`](#create) · [`append`](#append) · [`descriptor`](#descriptor) · [`close`](#close) |
+| [Transfer a slice](#transfer-a-slice) | [`read`](#read) · [`read_exact`](#read_exact) · [`write`](#write) · [`write_all`](#write_all) |
+| [Whole streams and paths](#whole-streams-and-paths) | [`copy`](#copy) · [`read_to_end`](#read_to_end) · [`read_file`](#read_file) · [`write_file`](#write_file) |
+| [Readiness and native descriptors](#readiness-and-native-descriptors) | [`wait_readable`](#wait_readable) · [`wait_writable`](#wait_writable) · [`FdSlot`](#fdslot-type) · [`acquire`](#acquire) · [`some_fd_store`](#some_fd_store) · [`raw_fd`](#raw_fd) |
+| [Byte helpers](#byte-helpers) | [`some_async_fd_write`](#some_async_fd_write) · [`count`](#count) · [`stdout_write_all`](#stdout_write_all) · [`write_all_with`](#write_all_with) |
+
+[Copy standard input](#copy) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+
+## Descriptors and failures
+
+### `Fd` struct
+
+A copyable view used by the transfer and readiness functions. Copying it preserves the same
+underlying file position and any loan on a `File`.
+
+**Lifetime** — End every copy before moving or closing its owner. Standard descriptors do
+not borrow a local file.
+
+### `File` struct
+
+Own one operating system descriptor. Opening a path or acquiring a native descriptor creates
+this owner. Dropping it closes the descriptor and discards the close status.
+
+**See also** — Use `descriptor` for ordinary transfers and `close` to check cleanup.
+
+### `IoError` enum
+
+Classify a failed transfer or descriptor operation. The path `/io/error` exports this same type.
+
+**Variants**
+- `Os(i32)` — The positive operating system error number, such as `EINVAL`. Numeric values
+  can depend on the platform.
+- `WriteZero` — A full write still had bytes to transfer when a write reported zero progress.
+- `UnexpectedEof` — An exact read encountered a zero-byte result before filling the
+  requested slice.
+- `EmptyBuffer` — A copying or accumulation loop received a zero-length work buffer.
+
+### `stdin`
+
+Access standard input.
+
+`fn stdin() -> Fd`
+
+**Returns** — An `Fd` for descriptor 0. Read from it with `read` or `read_to_end`.
+
+### `stdout`
+
+Access standard output.
+
+`fn stdout() -> Fd`
+
+**Returns** — An `Fd` for descriptor 1, shared with `print` and `fmt::println`.
+
+### `stderr`
+
+Access the diagnostic stream.
+
+`fn stderr() -> Fd`
+
+**Returns** — An `Fd` for descriptor 2. Output can be redirected separately from `stdout`.
+
+[Quick lookup](#quick-lookup)
+
+## Open and close files
+
+The path arguments are byte slices. Supply the path without a trailing zero. An embedded
+zero gives `Os(EINVAL)`. Relative paths start at the current working directory.
+
+### `open_read`
+
+Open an existing file for reading.
+
+`fn open_read(path: &[u8]) -> Result<File, IoError>`
+
+**Args**
+- `path` — File path as bytes. Use `"input.txt"` for a relative path or `"/tmp/input.txt"`
+  for an absolute path. Omit the terminating zero.
+
+**Returns** — `Ok(file)` with a read-only owner. Opening a missing file fails.
+
+**Errors** — `Os(code)` if the operating system rejects the open.
+
+### `create`
+
+Create a missing file or truncate an existing file for writing.
+
+`fn create(path: &[u8]) -> Result<File, IoError>`
+
+**Args and errors** — Same as [`open_read`](#open_read).
+
+**Returns** — `Ok(file)` with a write-only owner. Truncation takes effect at open, even
+before the first write.
+
+### `append`
+
+Open for writing at the end of a file. Create the file if it is missing.
+
+`fn append(path: &[u8]) -> Result<File, IoError>`
+
+**Args and errors** — Same as [`open_read`](#open_read).
+
+**Returns** — `Ok(file)` with a write-only owner. Each write appends to existing data. No
+separator is inserted.
+
+### `descriptor`
+
+Obtain a borrowed transfer handle.
+
+`fn descriptor(file: &File) -> Fd`
+
+**Args**
+- `file` — Open owner to keep alive for all uses of the descriptor.
+
+**Returns** — An `Fd` for the same file. Borrowing it does not duplicate the OS descriptor.
+
+### `close`
+
+Close a file explicitly and report the result.
+
+`fn close(@file: File) -> Result<void, IoError>`
+
+**Args**
+- `file` — Owner to consume after all descriptor borrows end.
+
+**Returns** — `Ok(())` once closed. The owner cannot be reused.
+
+**Errors** — `Os(code)` on close failure. Cleanup does not retry this close.
+
+[Quick lookup](#quick-lookup)
+
+## Transfer a slice
+
+An error from a multi-step operation can follow a successful partial transfer. The result
+carries no partial count on failure.
+
+### `read`
+
+Request one transfer into caller storage.
+
+`fn read(fd: Fd, dst: &mut [u8]) -> Result<usize, IoError>`
+
+**Args**
+- `fd` — Readable file, stream or standard descriptor.
+- `dst` — Writable byte slice. Its length sets the maximum for `read` and the required total
+  for `read_exact`.
+
+**Returns** — `Ok(n)`. Only `dst[..n]` changed. A short read is valid. Zero can mean an
+empty request, EOF or a terminal timeout.
+
+**Errors** — `Os(code)` if the read fails.
+
+**Example** — If a four-byte slice receives two bytes before EOF, `read` can return `Ok(2)`.
+Starting from the same stream position, `read_exact` fills the first two bytes and returns
+`UnexpectedEof`.
+
+For records that span reads, save the incomplete suffix and prepend it to
+the next chunk. See the [line reader](../../skills/some-lang/references/07-io.md#73-chunked-reading-and-line-boundaries).
+
+### `read_exact`
+
+Fill the destination by repeating reads.
+
+`fn read_exact(fd: Fd, dst: &mut [u8]) -> Result<void, IoError>`
+
+**Args** — Same as [`read`](#read).
+
+**Returns** — `Ok(())` when full. A zero-length request succeeds without reading.
+
+**Errors** — `UnexpectedEof` on early zero progress or `Os(code)` on a failed read. Any
+prefix already read stays in `dst`.
+
+### `write`
+
+Submit bytes in a single write operation.
+
+`fn write(fd: Fd, src: &[u8]) -> Result<usize, IoError>`
+
+**Args**
+- `fd` — Writable destination descriptor.
+- `src` — Source bytes to borrow for the transfer.
+
+**Returns** — `Ok(n)` for the number written, possibly zero. The remaining bytes are `src[n..]`.
+
+**Errors** — `Os(code)` on a failed write.
+
+### `write_all`
+
+Keep writing successive suffixes until the complete input has been sent.
+
+`fn write_all(fd: Fd, src: &[u8]) -> Result<void, IoError>`
+
+**Args** — Same as [`write`](#write).
+
+**Returns** — `Ok(())` after all bytes are accepted. Empty input skips the write. A
+successful call gives no disk durability guarantee.
+
+**Errors** — `WriteZero` if a write stalls with bytes remaining, or `Os(code)` on a write
+failure.
+
+[Quick lookup](#quick-lookup)
+
+## Whole streams and paths
+
+### `copy`
+
+Stream bytes between descriptors until a zero-byte read.
+
+`fn copy(src: Fd, dst: Fd, buffer: &mut [u8]) -> Result<usize, IoError>`
+
+**Args**
+- `src` — Readable descriptor at its current position.
+- `dst` — Writable destination. Each chunk is fully written before the next read.
+- `buffer` — Nonempty mutable scratch space. Its length bounds each read.
+
+**Returns** — `Ok(total)` counting all bytes copied. An initially empty source yields zero.
+
+**Errors** — `EmptyBuffer` before I/O, or the first `read` or `write_all` error. The source
+can advance farther than the destination.
+
+**Example — copy two lines through a four-byte buffer**
 
 ```some-lang
 import /io as io;
@@ -24,45 +249,195 @@ north
 south
 ```
 
-## Choosing a transfer
+### `read_to_end`
 
-The following operations return `Result<_, io::IoError>`. A read takes
-a writable byte slice and a write takes a shared byte slice.
+Accumulate a stream into memory until a zero-byte read.
 
-| Call | Success value |
-| --- | --- |
-| `io::read(fd, dst)`, `io::write(fd, src)` | The number of bytes transferred, which may be shorter than the buffer |
-| `io::read_exact(fd, dst)`, `io::write_all(fd, src)` | `()` once the whole slice has been transferred |
-| `io::copy(src, dst, buf)` | The total byte count copied until a zero-length read |
-| `io::read_to_end(fd, buf)` | An owned `Array<u8>` containing all bytes read |
-| `io::read_file(path, buf)`, `io::write_file(path, src)` | The file contents or `()` after writing. Both helpers close the file |
+`fn read_to_end(fd: Fd, buffer: &mut [u8]) -> Result<Array<u8>, IoError>`
 
-After a short read of `n` bytes, process only `&buf[..n]`. On a regular
-file or TCP stream a zero-byte read into a nonempty buffer indicates EOF.
-A terminal timeout can also return zero. For a stream that stays open, use
-a read loop and keep any incomplete record for the next read.
+**Args**
+- `fd` — Source descriptor. A producer that stays open can keep this call waiting.
+- `buffer` — Nonempty reusable workspace. It sets the chunk size, with no limit on total output.
 
-## File ownership
+**Returns** — `Ok(data)` containing all bytes in order, possibly an empty array. The
+descriptor stays open.
 
-`io::open_read(path)`, `io::create(path)` and `io::append(path)` return
-an owned `io::File` on success. Paths are byte slices. Both `create` and
-`write_file` truncate an existing file.
+**Errors** — `EmptyBuffer` for no workspace or `Os(code)` on a read failure. The call drops
+the partial array.
 
-`io::descriptor(&file)` returns a copyable `io::Fd`. Each copy keeps the
-file borrowed, including one stored by a [formatter](../fmt/README.md).
-End those borrows before calling `io::close(move file)` to check the
-close result. A file also closes automatically at scope exit.
+### `read_file`
 
-## Errors
+Open, read and close one file.
 
-- `Os(code)` carries a positive system error number.
-- `UnexpectedEof` means `read_exact` encountered a zero-byte read before filling the destination.
-- `WriteZero` means a write made no progress while bytes remained.
-- `EmptyBuffer` means `copy`, `read_to_end` or `read_file` received an empty workspace.
+`fn read_file(path: &[u8], buffer: &mut [u8]) -> Result<Array<u8>, IoError>`
 
-An error can occur after some bytes have already reached the destination.
-For a custom transfer loop, `io::wait_readable(fd)` and
-`io::wait_writable(fd)` wait for descriptor readiness. The
-[network module](../net/README.md) uses them for socket operations.
+**Args**
+- `path` — Path to open for reading.
+- `buffer` — Nonempty writable workspace for `read_to_end`.
 
-[Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+**Returns** — `Ok(data)` with owned file contents after a successful close.
+
+**Errors** — The first open, read or close error. The open precedes the `EmptyBuffer` check.
+Cleanup still closes the file after a read failure.
+
+### `write_file`
+
+Create or truncate a file, write all bytes and close it.
+
+`fn write_file(path: &[u8], data: &[u8]) -> Result<void, IoError>`
+
+**Args**
+- `path` — Path to replace or create.
+- `data` — Complete replacement contents. An empty slice creates an empty file.
+
+**Returns** — `Ok(())` after the close succeeds.
+
+**Errors** — The first open, write or close error. Earlier contents can already be lost and
+a partial file can remain.
+
+[Quick lookup](#quick-lookup)
+
+## Readiness and native descriptors
+
+### `wait_readable`
+
+Wait until a read can be retried.
+
+`fn wait_readable(fd: Fd) -> Result<void, IoError>`
+
+**Args**
+- `fd` — Live descriptor to observe.
+
+**Returns** — `Ok(())` on readiness. EOF may also make a descriptor readable. The call
+consumes no data.
+
+**Errors** — `Os(code)` if the wait fails. Retry the operation to learn its actual result.
+
+### `wait_writable`
+
+Wait until a write or nonblocking connection attempt can proceed.
+
+`fn wait_writable(fd: Fd) -> Result<void, IoError>`
+
+**Args** — Same as [`wait_readable`](#wait_readable).
+
+**Returns** — `Ok(())` on readiness. Check the subsequent write or connection result separately.
+
+**Errors** — `Os(code)` if the wait fails.
+
+### `FdSlot` type
+
+Opaque output location passed to the `acquire` callback. Use it exactly once within the
+callback. Its lifetime ends when the callback returns.
+
+`extern "C" type FdSlot`
+
+### `acquire`
+
+Adopt a descriptor created by native code.
+
+`fn acquire(init: fn(FdSlot) -> void) -> Result<File, IoError>`
+
+**Args**
+- `init` — Synchronous callback. Store a newly owned descriptor or a negative errno with
+  `some_fd_store`. The callback and its cleanup must be unable to park.
+
+**Returns** — `Ok(file)` transferring responsibility for closing the descriptor to `File`.
+
+**Errors** — A negative code yields `Os(-code)`. An untouched slot yields `Os(EINVAL)`.
+
+### `some_fd_store`
+
+Write the outcome of native acquisition into its temporary slot.
+
+`extern "C" fn some_fd_store(slot: FdSlot, raw: i32) -> void no_park`
+
+**Args**
+- `slot` — The live `FdSlot` supplied by `acquire`.
+- `raw` — An owned nonnegative descriptor on success, or a negative system error on failure.
+
+**Returns** — Sets the callback result. Pass only a descriptor the `File` may close.
+
+**Safety** — Call inside `unsafe`. Never keep the slot or hand over a descriptor already
+owned elsewhere.
+
+### `raw_fd`
+
+Read a descriptor number for a native call.
+
+`fn raw_fd(file: &File) -> i32`
+
+**Args**
+- `file` — File to keep alive for the full native operation.
+
+**Returns** — The OS integer without an ownership transfer. The integer alone cannot keep
+the file open. Never close it independently.
+
+[Quick lookup](#quick-lookup)
+
+## Byte helpers
+
+Import `/io/bytes` to use these lower-level functions. Their error type is the same
+`IoError` that `/io` exports.
+
+### `some_async_fd_write`
+
+Issue one potentially suspending write by raw descriptor number.
+
+`fn some_async_fd_write(fd: i32, src: &[u8]) -> i64`
+
+**Args**
+- `fd` — A valid writable descriptor whose owner remains live.
+- `src` — Bytes to send during this call.
+
+**Returns** — A nonnegative byte count on success, possibly short, or negative errno on
+failure. Use `count` to convert the result.
+
+### `count`
+
+Convert a native transfer result.
+
+`fn count(code: i64) -> Result<usize, IoError>`
+
+**Args**
+- `code` — A signed byte count or negative errno, with the errno magnitude representable as
+  `i32`.
+
+**Returns** — `Ok(n)` for a nonnegative count including zero, or `Err(Os(-code))` for an error.
+
+### `stdout_write_all`
+
+Write raw bytes to standard output.
+
+`fn stdout_write_all(src: &[u8]) -> Result<void, IoError>`
+
+**Args**
+- `src` — Byte sequence without any automatic line ending.
+
+**Returns** — `Ok(())` on complete transfer. Empty input succeeds immediately.
+
+**Errors** — `WriteZero` for zero progress or `Os(code)` for a write error.
+
+### `write_all_with`
+
+Drive a custom partial writer to completion.
+
+```text
+fn write_all_with(
+    src: &[u8],
+    write_some: fn(&[u8]) -> Result<usize, IoError>
+) -> Result<void, IoError>
+```
+
+**Args**
+- `src` — Complete borrowed payload.
+- `write_some` — Callback accepting the remaining suffix. Return `Ok(n)` for the prefix
+  written or `Err(e)` to stop.
+
+**Returns** — `Ok(())` once the suffix is empty. The first callback receives the full
+nonempty input.
+
+**Errors** — Propagates callback errors. Zero progress yields `WriteZero`. Reporting more
+than the supplied length aborts.
+
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)

@@ -1,8 +1,759 @@
 # Built-in declarations
 
-The compiler reads these files together as the prelude interface.
-Applications use the declared names directly. For example, `array::<i64>()`
+These names are available in every module without an import. For example, `array::<i64>()`
 creates an empty array and `push(&mut values, 3)` appends an element.
+
+## Quick lookup
+
+| Topic | Reference |
+| --- | --- |
+| [Values and type properties](#values-and-type-properties) | [`Option`](#option-enum) · [`Result`](#result-enum) · [`Copy`](#copy-interface) · [`Send`](#send-interface) · [`Sync`](#sync-interface) |
+| [Arrays and boxes](#arrays-and-boxes) | [`Array`](#array-struct) · [`array`](#array) · [`len`](#len) · [`push`](#push) · [`remove`](#remove) · [`clear`](#clear) · [`Box`](#box-struct) · [`boxed`](#boxed) · [`unbox`](#unbox) |
+| [Exclusive slices](#exclusive-slices) | [`split_at`](#split_at) · [`recombine_slices`](#recombine_slices) |
+| [Iteration](#iteration) | [`Range`](#range-struct) · [`Frame`](#frame-struct) · [`Iterator`](#iterator-interface) · [`next`](#next) |
+| [Matrix ownership](#matrix-ownership) | [`Matrix`](#matrix-struct) · [`RowView`](#rowview-struct) · [`matrix_from_values`](#matrix_from_values) · [`matrix_rows`](#matrix_rows) · [`row_count`](#row_count) · [`column_count`](#column_count) · [`element_mut`](#element_mut) |
+| [Row partitions and layouts](#row-partitions-and-layouts) | [`split_rows`](#split_rows) · [`take_row`](#take_row) · [`append_rows`](#append_rows) · [`recombine_rows`](#recombine_rows) · [`RowLayout`](#rowlayout-struct) · [`LayoutError`](#layouterror-enum) · [`try_row_layout`](#try_row_layout) |
+| [Numbers and termination](#numbers-and-termination) | [`bit_cast`](#bit_cast) · [`ParseError`](#parseerror-enum) · [`parse_i64`](#parse_i64) · [`abort`](#abort) |
+| [Atomic cells](#atomic-cells) | [`Atomic`](#atomic-struct) · [`atomic`](#atomic) · [`atomic_load`](#atomic_load) · [`atomic_store`](#atomic_store) · [`atomic_exchange`](#atomic_exchange) · [`atomic_compare_exchange`](#atomic_compare_exchange) · [`atomic_fetch_add`](#atomic_fetch_add) · [`atomic_fetch_sub`](#atomic_fetch_sub) |
+| [Tasks and cancellation](#tasks-and-cancellation) | [`Task`](#task-struct) · [`spawn`](#spawn) · [`join`](#join) · [`request_cancel`](#request_cancel) · [`cancel_requested`](#cancel_requested) |
+| [Shared storage and claims](#shared-storage-and-claims) | [`Shared`](#shared-struct) · [`Claim`](#claim-struct) · [`shared`](#shared) · [`retain`](#retain) · [`try_claim`](#try_claim) · [`claim_mut`](#claim_mut) · [`publish`](#publish) · [`release`](#release) |
+| [Foreign handles](#foreign-handles) | [`ffi_is_null`](#ffi_is_null) · [`model_unknown`](#model_unknown) |
+
+[Source map](#source-map) · [Prelude and `/clone`](../README.md) · [Standard library](../../README.md)
+
+## Values and type properties
+
+### `Option` enum
+
+Use `Option<T>` when absence is a normal result. Inspect it with `match` or
+[`/unwrap`](../../unwrap/README.md).
+
+`enum Option<T>`
+
+**Variants**
+- `Some(T)` — A present value of type `T`, including zero, an empty container or another option.
+- `None` — No value. There is no payload to extract.
+
+### `Result` enum
+
+Represent success and failure with separate payload types. In an ordinary function, `?`
+extracts success or returns the error with the same error type.
+
+`enum Result<T, E>`
+
+**Variants**
+- `Ok(T)` — Successful output of type `T`. Use `Ok(())` for a successful operation without data.
+- `Err(E)` — Failure reason of type `E`.
+
+### `Copy` interface
+
+Mark values that ordinary reads may duplicate. Scalars and shared references can be copied.
+Copying a reference keeps the borrow live. Use [`clone`](../README.md#clone) to request a
+type's explicit duplication policy.
+
+`interface Copy`
+
+### `Send` interface
+
+Permit transfer of a value to another worker, including destruction there. An exclusive
+borrow transfers exclusive access. A user-supplied unsafe implementation must uphold this
+guarantee.
+
+`unsafe interface Send`
+
+### `Sync` interface
+
+Permit sharing a read-only reference across workers. If mutation through a shared reference
+is possible, the implementation must coordinate access. Opaque foreign handles require
+explicit evidence.
+
+`unsafe interface Sync`
+
+[Quick lookup](#quick-lookup)
+
+## Arrays and boxes
+
+### `Array` struct
+
+A growable owner of elements of type `T`. Borrow `&a[..]` to read elements or `&mut a[..]`
+to modify them. Changes to the length require access to the owner. A move transfers the
+storage.
+
+`struct Array<T>`
+
+### `array`
+
+Start an empty growable sequence.
+
+`fn array<T>() -> Array<T>`
+
+**Returns** — An `Array<T>` of length zero. Specify the element type with `array::<i64>()`
+when no later expression determines it.
+
+### `len`
+
+Measure a sequence view.
+
+`fn len<T>(view: &[T]) -> usize`
+
+**Args**
+- `view` — Shared slice of elements, for example `&a[..]`.
+
+**Returns** — Number of elements in this slice as `usize`. For `&[u8]` this counts bytes. A
+subslice has its own length.
+
+### `push`
+
+Append one element.
+
+`fn push<T>(array: &mut Array<T>, item: T) -> void`
+
+**Args**
+- `array` — Exclusive access to the array. Release element and slice borrows first.
+- `item` — Value of the element type to place at the end.
+
+**Effect** — Increases length by one. The new element's index is the old length. Storage can
+move as the array grows.
+
+### `remove`
+
+Delete one element and close the gap.
+
+`fn remove<T>(array: &mut Array<T>, index: usize) -> T`
+
+**Args**
+- `array` — Array to shorten.
+- `index` — Zero-based position strictly below the current length.
+
+**Returns** — The removed element by value. Later elements shift one position toward index
+zero. Length decreases by one.
+
+**Failure** — An out-of-bounds access fails. Moving `a[index]` directly would instead leave
+a vacant slot without shifting.
+
+### `clear`
+
+Remove all elements.
+
+`fn clear<T>(array: &mut Array<T>) -> void`
+
+**Args**
+- `array` — Growable array to empty.
+
+**Effect** — Drops each element and sets the length to zero. The owner remains usable.
+Destructors can run during this call.
+
+### `Box` struct
+
+Own one separately allocated `T`. Moving the box keeps its payload at the same address.
+Dereference it to access the value.
+
+`struct Box<T>`
+
+### `boxed`
+
+Put a value into separate storage.
+
+`fn boxed<T>(value: T) -> Box<T>`
+
+**Args**
+- `value` — The payload to transfer, including any borrows it contains.
+
+**Returns** — A `Box<T>` owning the value. Dropping the box also drops its payload.
+
+### `unbox`
+
+Extract a boxed value.
+
+`fn unbox<T>(owner: Box<T>) -> T`
+
+**Args**
+- `owner` — Box to consume after ending its borrows.
+
+**Returns** — The owned payload `T`. The box storage is released without cloning the payload.
+
+[Quick lookup](#quick-lookup)
+
+## Exclusive slices
+
+### `split_at`
+
+Partition a writable slice into two disjoint slices.
+
+`fn split_at<T>(whole: &mut [T], index: usize) -> (&mut [T], &mut [T])`
+
+**Args**
+- `whole` — Exclusive view to consume or reborrow.
+- `index` — Number of elements in the prefix. Valid values run from zero through the slice
+  length.
+
+**Returns** — A pair `(left, right)` covering the original range. `left` ends before `index`
+and `right` starts there. Either slice can be empty.
+
+**Failure** — A split beyond the end fails the bounds check.
+
+### `recombine_slices`
+
+Try to restore a contiguous writable range.
+
+`fn recombine_slices<T>(a: &mut [T], b: &mut [T]) -> Result<&mut [T], (&mut [T], &mut [T])>`
+
+**Args**
+- `a` — Exclusive view of the first range.
+- `b` — Exclusive view immediately following `a` in the same storage.
+
+**Returns** — `Ok(whole)` containing both ranges in order. If the views are incompatible,
+`Err((a, b))` gives both views back without losing access.
+
+[Quick lookup](#quick-lookup)
+
+## Iteration
+
+### `Range` struct
+
+The half-open interval `start..end` of values of type `T`. A loop starts at `start` and
+excludes `end`. Equal endpoints produce no iterations.
+
+`struct Range<T>`
+
+### `Frame` struct
+
+The suspended state of a generator `G`. The generator's yield type determines the item type.
+A frame can hold borrowed inputs and locals across suspensions.
+
+`struct Frame<G>`
+
+### `Iterator` interface
+
+A bound requiring the `next` operation for an associated `Item`. The
+[`/iter` adapters](../../iter/README.md) consume an iterator. Use a borrowed cursor to
+resume later.
+
+`interface Iterator<Item> = next<Item>`
+
+### `next`
+
+Request one item with `next(&mut it)` or `it.next()`.
+
+`interface<I -> Item> fn next(it: &mut I) -> Option<Item> = .next`
+
+**Method** — `it.next()`.
+
+**Args**
+- `it` — Exclusive access to the cursor. Release a result borrowing its state before
+  requesting another item.
+
+**Returns** — `Some(item)` on a yield or `None` to end the loop. A completed generator frame
+continues returning `None`.
+
+[Quick lookup](#quick-lookup)
+
+## Matrix ownership
+
+### `Matrix` struct
+
+Own a rectangular row-major array of `T`. Its dimensions are fixed at construction. Access
+elements through a `RowView`.
+
+`struct Matrix<T>`
+
+### `RowView` struct
+
+An exclusive loan of an ordered group of source rows. A view can hold noncontiguous rows.
+Row indices inside every view start at zero. All views retain the matrix's column count.
+
+`struct RowView<T>`
+
+### `matrix_from_values`
+
+Transfer a flat array into a matrix.
+
+`fn matrix_from_values<T>(rows: usize, columns: usize, values: Array<T>) -> Matrix<T>`
+
+**Args**
+- `rows` — Number of rows.
+- `columns` — Number of columns per row.
+- `values` — Exactly `rows * columns` values in row-major order. Source element
+  `r * columns + c` becomes cell `(r, c)`.
+
+**Returns** — A matrix owning the supplied elements.
+
+**Failure** — Dimension product overflow or a length mismatch terminates execution.
+
+### `matrix_rows`
+
+Borrow every matrix row exclusively.
+
+`fn matrix_rows<T>(source: &mut Matrix<T>) -> RowView<T>`
+
+**Args**
+- `source` — Matrix to keep borrowed while any derived view or element reference survives.
+
+**Returns** — A view covering all rows in physical order. Creating views does not copy elements.
+
+### `row_count`
+
+Measure the current row selection.
+
+`fn row_count<T>(view: &RowView<T>) -> usize`
+
+**Args**
+- `view` — Borrow the view to inspect.
+
+**Returns** — Count of rows held by the view. A successful `take_row` reduces this count by one.
+
+### `column_count`
+
+Measure row width.
+
+`fn column_count<T>(view: &RowView<T>) -> usize`
+
+**Args** — Same as [`row_count`](#row_count).
+
+**Returns** — The source matrix's number of columns, even when the view has no rows.
+
+### `element_mut`
+
+Borrow one cell for reading and writing.
+
+`fn element_mut<T>(view: &mut RowView<T>, row: usize, column: usize) -> &mut T`
+
+**Args**
+- `view` — Exclusive view holding the requested row.
+- `row` — Zero-based position in this view. It can differ from the physical row number.
+- `column` — Zero-based column within the matrix width.
+
+**Returns** — An exclusive reference to the original cell. Release it before transferring or
+recombining the view.
+
+**Failure** — Either out-of-range index fails the bounds check.
+
+[Quick lookup](#quick-lookup)
+
+## Row partitions and layouts
+
+### `split_rows`
+
+Divide one row selection by position.
+
+`fn split_rows<T>(whole: RowView<T>, at: usize) -> (RowView<T>, RowView<T>)`
+
+**Args**
+- `whole` — View to consume.
+- `at` — Prefix length, from zero through `row_count` inclusive.
+
+**Returns** — Two views in the same order as the input. The first holds `at` rows and the
+second holds the remainder.
+
+**Failure** — A split beyond the view length fails.
+
+### `take_row`
+
+Detach one row from the front.
+
+`fn take_row<T>(remaining: &mut RowView<T>) -> Option<RowView<T>>`
+
+**Args**
+- `remaining` — Exclusive access to the view to shorten.
+
+**Returns** — `Some(row)` with a one-row view, or `None` when the input is already empty.
+Other rows keep their order.
+
+### `append_rows`
+
+Extend a row selection in place.
+
+`fn append_rows<T>(target: &mut RowView<T>, rows: RowView<T>) -> void`
+
+**Args**
+- `target` — Destination view to retain.
+- `rows` — Disjoint view from the same matrix to consume.
+
+**Effect** — Transfers all rows to the end of `target` in their current order. No elements
+move between physical rows.
+
+**Requirement** — The source matrix must match. The two row sets must be disjoint.
+
+### `recombine_rows`
+
+Restore access to the full matrix in physical order.
+
+`fn recombine_rows<T>(a: RowView<T>, b: RowView<T>) -> RowView<T>`
+
+**Args**
+- `a` — First view to consume.
+- `b` — Complementary view from the same matrix. Together the views must cover each source
+  row exactly once.
+
+**Returns** — One full view in original matrix order. End all element borrows first. To
+concatenate a subset in a chosen order, use `append_rows`.
+
+**Failure** — Incompatible sources, overlap or incomplete coverage are invalid. This
+operation provides no recoverable error result.
+
+### `RowLayout` struct
+
+Describe physical row numbers with `first + i * step` for local positions `0 <= i < count`.
+
+**Fields**
+- `first: usize` — First physical row index.
+- `count: usize` — Number of physical rows described.
+- `step: usize` — Positive distance between successive row indices. Use one for contiguous rows.
+
+### `LayoutError` enum
+
+Classify a rejected row layout.
+
+**Variants**
+- `SourceMismatch` — The layout validation refers to an incompatible source.
+- `LayoutMismatch` — Invalid step, overflow, out-of-range rows or different row membership
+  or order.
+- `IncompleteCoverage` — The proposal covers too few held rows.
+
+### `try_row_layout`
+
+Check whether a stride describes the exact rows already held.
+
+```text
+fn try_row_layout<T>(
+    view: RowView<T>,
+    layout: RowLayout
+) -> Result<RowView<T>, (RowView<T>, LayoutError)>
+```
+
+**Args**
+- `view` — View to consume and recover on either outcome.
+- `layout` — Requested physical layout, in the current row order.
+
+**Returns** — `Ok(view)` if the requested layout matches. `Err((view, reason))` returns the
+original view and a `LayoutError` on failure.
+
+**Example** — Rows 0 and 2 accept `first = 0`, `count = 2`, `step = 2`. A step of one would
+select a different second row.
+
+[Quick lookup](#quick-lookup)
+
+## Numbers and termination
+
+### `bit_cast`
+
+Reinterpret a numeric bit pattern.
+
+`fn bit_cast<From, To>(value: From) -> To`
+
+**Args**
+- `value` — Value of a concrete integer or floating-point type `From`. Choose a concrete
+  numeric `To` of the same width.
+
+**Returns** — A `To` containing the identical bits, including sign bits and NaN payloads.
+Use a type annotation to select the result type.
+
+### `ParseError` enum
+
+Failure category for decimal integer parsing.
+
+**Variants**
+- `Invalid` — Invalid spelling or a value outside the signed 64-bit range.
+
+### `parse_i64`
+
+Parse a complete ASCII decimal integer.
+
+`fn parse_i64(text: &[u8]) -> Result<i64, ParseError>`
+
+**Args**
+- `text` — Optional leading `+` or `-` followed by one or more digits. Exclude whitespace,
+  separators and line endings.
+
+**Returns** — `Ok(n)` for a representable `i64`. Empty input, a lone sign, trailing bytes
+and overflow give `Err(ParseError::Invalid)`.
+
+### `abort`
+
+Stop the entire program immediately.
+
+`fn abort() -> never`
+
+**Control flow** — Never returns. The result type `never` permits use in a branch that
+cannot continue. Use `Result` when a caller needs to recover.
+
+[Quick lookup](#quick-lookup)
+
+## Atomic cells
+
+All atomic operations use sequential consistency. An individual operation is indivisible. A
+separate load followed by a store can lose another task's update.
+
+### `Atomic` struct
+
+A cell for a boolean or integer `T`. Shared references support atomic updates. Use a claim
+on `Shared<T>` to coordinate changes to multiple fields.
+
+`struct Atomic<T>`
+
+### `atomic`
+
+Construct an atomic cell.
+
+`fn atomic<T>(initial: T) -> Atomic<T>`
+
+**Args**
+- `initial` — First boolean or integer value to store.
+
+**Returns** — A new `Atomic<T>` whose initial load reads `initial` until another operation
+changes it.
+
+### `atomic_load`
+
+Read one atomic snapshot.
+
+`fn atomic_load<T>(cell: &Atomic<T>) -> T`
+
+**Args**
+- `cell` — Shared reference to the cell.
+
+**Returns** — The value observed by this load. Another task can update the cell immediately
+afterward.
+
+### `atomic_store`
+
+Set the cell unconditionally.
+
+`fn atomic_store<T>(cell: &Atomic<T>, next: T) -> void`
+
+**Args**
+- `cell` — Cell to modify through shared access.
+- `next` — Replacement value of the same type.
+
+**Effect** — Stores `next` and returns no previous value.
+
+### `atomic_exchange`
+
+Replace the value and retrieve its predecessor.
+
+`fn atomic_exchange<T>(cell: &Atomic<T>, next: T) -> T`
+
+**Args** — Same as [`atomic_store`](#atomic_store).
+
+**Returns** — The old value before the replacement. Reading and updating form one atomic
+operation.
+
+### `atomic_compare_exchange`
+
+Replace a value only when it equals the expected value.
+
+`fn atomic_compare_exchange<T>(cell: &Atomic<T>, expected: T, desired: T) -> Result<T, T>`
+
+**Args**
+- `cell` — Atomic cell to compare and possibly update.
+- `expected` — Value required for success.
+- `desired` — Value to install on success.
+
+**Returns** — `Ok(previous)` if the comparison succeeded. `Err(observed)` on mismatch,
+leaving the cell unchanged. The comparison is strong.
+
+### `atomic_fetch_add`
+
+Increment or adjust an integer atomically.
+
+`fn atomic_fetch_add<T>(cell: &Atomic<T>, delta: T) -> T`
+
+**Args**
+- `cell` — Integer cell to update.
+- `delta` — Amount of type `T` to add with `atomic_fetch_add` or subtract with
+  `atomic_fetch_sub`.
+
+**Returns** — The value before the addition. Adding 3 to a cell containing 7 returns 7 and
+stores 10.
+
+**Failure** — Arithmetic overflow aborts.
+
+### `atomic_fetch_sub`
+
+Subtract from an integer atomically.
+
+`fn atomic_fetch_sub<T>(cell: &Atomic<T>, delta: T) -> T`
+
+**Args** — Same as [`atomic_fetch_add`](#atomic_fetch_add).
+
+**Returns** — The value before subtraction. Subtracting 3 from a cell containing 7 returns 7
+and stores 4.
+
+**Failure** — An unrepresentable result aborts.
+
+[Quick lookup](#quick-lookup)
+
+## Tasks and cancellation
+
+### `Task` struct
+
+A handle representing one child and the obligation to collect its result `T`. Every normal
+return path in the spawning activation must join that child.
+
+`struct Task<T>`
+
+### `spawn`
+
+Queue work for a child task.
+
+`fn spawn<R>(work: fn() -> R) -> Task<R>`
+
+**Args**
+- `work` — Zero-argument callable to run once. Its captures and result must satisfy task
+  transfer rules. Captured loans remain active through the join.
+
+**Returns** — A `Task<R>` immediately. The worker can run later. Keep the handle even if a
+timer or event will also signal completion.
+
+### `join`
+
+Wait for a child and collect its result.
+
+`fn join<R>(task: Task<R>) -> R`
+
+**Args**
+- `task` — Owned handle to consume exactly once.
+
+**Returns** — The child's return value `R`. The caller can park until completion. If `R` is
+a `Result`, collect all other children before propagating an error.
+
+### `request_cancel`
+
+Request cooperative cancellation.
+
+`fn request_cancel<R>(task: &Task<R>) -> void`
+
+**Args**
+- `task` — Borrow the child handle so the parent can still join it.
+
+**Effect** — Sets the child's cancellation flag. The child decides when to return. A blocked
+operation can continue after the request.
+
+### `cancel_requested`
+
+Poll the current task's cancellation state.
+
+`fn cancel_requested() -> bool`
+
+**Returns** — `true` if cancellation has been requested for this task. Check between work
+units to leave time for cleanup.
+
+[Quick lookup](#quick-lookup)
+
+## Shared storage and claims
+
+### `Shared` struct
+
+An owning lifetime handle for a payload of type `T`. Several tasks can retain the same
+storage. Access to the data requires a claim.
+
+`struct Shared<T>`
+
+### `Claim` struct
+
+Exclusive access to one shared payload. Every normal path after acquisition must `publish`
+the claim. Awaiting a task that needs the same claim can deadlock.
+
+`struct Claim<T>`
+
+### `shared`
+
+Allocate shared storage.
+
+`fn shared<T>(value: T) -> Shared<T>`
+
+**Args**
+- `value` — Payload to move into stable storage.
+
+**Returns** — The first `Shared<T>` handle. Use `retain` to give another owner access to the
+same storage.
+
+### `retain`
+
+Extend the lifetime of shared storage.
+
+`fn retain<T>(handle: &Shared<T>) -> Shared<T>`
+
+**Args**
+- `handle` — Handle referring to the desired payload.
+
+**Returns** — Another owner of the same storage, equivalent to `clone(handle)`. No payload
+copy or claim is taken.
+
+### `try_claim`
+
+Attempt immediate exclusive access.
+
+`fn try_claim<T>(handle: &Shared<T>) -> Option<Claim<T>>`
+
+**Args**
+- `handle` — Shared handle for the desired storage.
+
+**Returns** — `Some(claim)` on success. `None` when another claimant holds it. A failed
+attempt does not wait.
+
+### `claim_mut`
+
+Borrow the claimed data.
+
+`fn claim_mut<T>(claim: &mut Claim<T>) -> &mut T`
+
+**Args**
+- `claim` — Exclusive reference to an acquired claim.
+
+**Returns** — An exclusive reference to the payload. Changes persist after publication. End
+the borrow before calling `publish`.
+
+### `publish`
+
+Make the payload available to the next claimant.
+
+`fn publish<T>(owner: Claim<T>) -> void`
+
+**Args**
+- `owner` — Owned active claim to consume.
+
+**Effect** — Ends exclusivity and makes completed updates visible. This discharges the
+obligation created by successful acquisition.
+
+### `release`
+
+Give up one lifetime handle.
+
+`fn release<T>(owner: Shared<T>) -> void`
+
+**Args**
+- `owner` — Owned `Shared<T>` to consume.
+
+**Effect** — Releases one reference, as dropping the handle does. Other owners keep the
+storage alive. A claim still requires `publish`.
+
+[Quick lookup](#quick-lookup)
+
+## Foreign handles
+
+### `ffi_is_null`
+
+Check an opaque C handle without dereferencing it.
+
+`fn ffi_is_null<T>(handle: T) -> bool`
+
+**Args**
+- `handle` — A value of a declared external handle type.
+
+**Returns** — `true` for a null handle. A non-null result alone gives no guarantee about
+lifetime or ownership.
+
+### `model_unknown`
+
+Represent an unconstrained result in a foreign function model.
+
+`fn model_unknown<T>() -> T`
+
+**Returns** — An independent unknown value of the requested scalar or handle type. Each call
+represents a separate choice for analysis. Use only inside an extern model.
+
+## Source map
 
 | Source | Declarations |
 | --- | --- |
@@ -12,12 +763,6 @@ creates an empty array and `push(&mut values, 3)` appends an element.
 | [scalars.lang](scalars.lang) | Bit casts, signed integer parsing and program termination |
 | [slices.lang](slices.lang) | Splitting and recombining exclusive slices |
 | [concurrency.lang](concurrency.lang) | Atomics, tasks, cancellation, shared storage and claims |
-| [ffi.lang](ffi.lang) | C handles, external models and the compiler service used by `/meta` |
+| [ffi.lang](ffi.lang) | C handles and external models |
 
-[The prelude loader](../../../src/prelude/interface.rs) embeds the files
-in declaration order and resolves them in each compilation. The
-[intrinsic registry](../../../src/prelude/definitions.rs) associates
-bodyless functions with compiler operations. When changing the interface,
-check both sides and rebuild the compiler.
-
-[Prelude and `/clone`](../README.md) · [Standard library](../../README.md)
+[Quick lookup](#quick-lookup) · [Prelude and `/clone`](../README.md) · [Standard library](../../README.md)
