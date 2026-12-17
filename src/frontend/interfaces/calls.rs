@@ -52,6 +52,7 @@ impl Elaborator {
         };
         let mut receiver = None;
         let mut field_type = None;
+        let mut selector = None;
         if let ExprKind::Field(f) = &mut base.kind {
             let actual = self.expr(&mut f.base, s, None)?;
             let lookup = actual.as_ref().map(selectors::Receiver::Known).or_else(|| {
@@ -98,16 +99,17 @@ impl Elaborator {
                         },
                     );
                     receiver = Some((sel.parameter, actual));
+                    selector = Some(f.field.span());
                     *base = expr_path(&sel.name, base.span);
                 }
             }
         }
         let path = expr_name(base).cloned();
-        let name = path
+        let (name, site) = path
             .as_ref()
             .and_then(|p| p.segments.first())
-            .map(|p| p.name.as_str())
-            .unwrap_or("");
+            .map(|p| (p.name.as_str(), p.name_span))
+            .unwrap_or(("", c.span));
         let variant = path
             .as_ref()
             .filter(|p| p.segments.len() == 2)
@@ -297,7 +299,8 @@ impl Elaborator {
             }
         }
         if self.specializations.reference(&fun, operation) {
-            *c.callee = self.resolve_callable_target(&fun, &mut env, s, c.span)?;
+            *c.callee =
+                self.resolve_callable_target(&fun, &mut env, s, c.span, selector.unwrap_or(site))?;
         } else if !explicit.is_empty() {
             *c.callee = set_callee(
                 name,

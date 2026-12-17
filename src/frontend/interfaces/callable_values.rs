@@ -38,6 +38,7 @@ impl Elaborator {
         env: &mut Bindings,
         scope: &Scope,
         span: Span,
+        site: Span,
     ) -> Outcome<Expr> {
         if self.registry.operation(&f.name).is_none() {
             return self.bound_function_target(f, env, scope, span);
@@ -70,6 +71,9 @@ impl Elaborator {
             return Ok(expr_path(frames::FRAME_NEXT, span));
         }
         let implementation = self.functions[&selected.function].clone();
+        if let Some(selections) = &mut self.selections {
+            selections.record(site, implementation.name_span);
+        }
         if !self.specializations.reference(&implementation, false) {
             let args = selected
                 .generics
@@ -169,7 +173,7 @@ impl Elaborator {
             registry::match_type(&declared, &expected, &param_names(&f), &mut env);
         }
         if self.specializations.reference(&f, operation) {
-            *expr = self.resolve_callable_target(&f, &mut env, scope, span)?;
+            *expr = self.resolve_callable_target(&f, &mut env, scope, span, segment.name_span)?;
             if expr_name(expr).is_some_and(|p| p.segments[0].name == frames::FRAME_NEXT) {
                 *expr = self.frame_next_function(&f, &env, span)?;
             }

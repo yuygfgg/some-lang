@@ -11,6 +11,7 @@ mod expressions;
 pub(crate) mod frames;
 mod iteration;
 mod layouts;
+mod navigation;
 pub(crate) mod registry;
 mod selectors;
 mod specializations;
@@ -19,6 +20,7 @@ use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::ast::*;
 use crate::frontend::token::PrimitiveType;
 use crate::ids::Span;
+pub use navigation::Navigation;
 use registry::{substitute, type_key, Bindings, Registry};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -123,6 +125,7 @@ struct Scope {
 
 struct Elaborator {
     registry: Registry,
+    selections: Option<navigation::Selections>,
     annotations: annotations::Annotations,
     layouts: layouts::Layouts,
     specializations: specializations::Specializations,
@@ -139,7 +142,9 @@ struct Elaborator {
 pub(crate) fn elaborate(
     mut file: File,
     owners: crate::package::ModuleOwners,
+    mut navigation: Option<&mut Navigation>,
 ) -> Result<(File, annotations::Annotations), Vec<Diagnostic>> {
+    let source_items = file.items.len();
     let prelude = crate::types::prelude::source_declarations();
     file.items.extend(
         prelude
@@ -153,7 +158,13 @@ pub(crate) fn elaborate(
             })
             .cloned(),
     );
-    let mut registry = Registry::collect_in(&file, owners)?;
+    let mut members = registry::AliasMembers::new();
+    let registry =
+        Registry::collect_in(&file, owners, navigation.is_some().then_some(&mut members));
+    let selections = navigation
+        .as_deref_mut()
+        .map(|links| links.collect(&file.items[..source_items], members));
+    let mut registry = registry?;
     for item in &prelude.items {
         if let ItemKind::Impl(decl) = &item.kind {
             if matches!(&decl.interface.segments[..], [op] if op.name == "next") {
@@ -162,6 +173,7 @@ pub(crate) fn elaborate(
         }
     }
     let mut this = Elaborator {
+        selections,
         functions: BTreeMap::new(),
         generators: BTreeSet::new(),
         records: BTreeMap::new(),
@@ -243,6 +255,11 @@ pub(crate) fn elaborate(
             }
         }
         this.specializations.close();
+    }
+    // The remaining passes specialize templates. Their choices depend on the
+    // caller and must not narrow queries inside the original generic body.
+    if let (Some(links), Some(selections)) = (navigation, this.selections.take()) {
+        links.selected = selections.targets;
     }
     if !errors.is_empty() {
         return Err(errors);

@@ -106,7 +106,7 @@ impl<'a> Session<'a> {
 
     /// The wrapper for a transformation has its own isolated import graph.
     /// Only target modules belong in the editor's symbol index.
-    fn target_report(&mut self) -> Option<&mut editor::Report> {
+    pub(super) fn target_report(&mut self) -> Option<&mut editor::Report> {
         if !self.active.is_empty() {
             return None;
         }

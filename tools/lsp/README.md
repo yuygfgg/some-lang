@@ -37,6 +37,12 @@ full document changes, and UTF-16 positions.
   For built-in functions and types, it opens the matching declaration under
   `DIR/prelude/builtins/`. If the SDK omits that declaration, the compiler
   still provides the signature for hover and completion.
+- Go to Implementation opens the `impl` that the compiler selects for a
+  concrete call or function reference. This also works with receiver selectors.
+  On an interface declaration, a generic call with an unresolved receiver,
+  or a dynamic call, the server lists the known implementations.
+  For an interface alias, it lists implementations of the required operations
+  and markers. It skips removed and excluded members.
 - The document outline groups fields and variants under their types.
 - Diagnostics include compiler codes, notes, and related locations.
 
@@ -46,6 +52,9 @@ Each open document is a compilation root. The server uses the nearest
 `some.toml` to resolve dependencies. Open buffers override files on disk,
 including imported modules. Forward `workspace/didChangeWatchedFiles` events
 for `*.lang` and `some.toml` to refresh dependencies edited outside the client.
+
+Go to Implementation searches all open documents and their imports.
+Open the project entry file to include implementations from sibling modules.
 
 The server checks types in library modules without requiring `main`.
 Ownership analysis starts at `main` when the root defines it. Open the

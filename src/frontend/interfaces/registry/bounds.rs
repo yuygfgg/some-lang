@@ -163,7 +163,7 @@ impl Registry {
         result
     }
 
-    pub(crate) fn view(
+    pub(super) fn required_members(
         &self,
         name: &str,
         args: &[Type],
@@ -172,9 +172,20 @@ impl Registry {
         Ok(self
             .term(name, args, span, &mut Vec::new())?
             .into_iter()
-            .filter(|t| !t.excluded && self.operations.contains_key(&t.op))
+            .filter(|t| !t.excluded)
             .map(|t| (t.op, t.args))
             .collect())
+    }
+
+    pub(crate) fn view(
+        &self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Result<Vec<(String, Vec<Type>)>, Diagnostic> {
+        let mut members = self.required_members(name, args, span)?;
+        members.retain(|(op, _)| self.operations.contains_key(op));
+        Ok(members)
     }
 
     pub(crate) fn view_contains(

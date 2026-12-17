@@ -26,6 +26,12 @@ enum State {
     Failed,
 }
 
+impl State {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Pending(_))
+    }
+}
+
 struct Document {
     uri: Url,
     version: i32,
@@ -166,31 +172,56 @@ impl Server {
             Some(snapshot) => State::Ready(Box::new(snapshot)),
             None => State::Failed,
         };
-        for request in doc.waiting.drain(..) {
-            self.connection
-                .sender
-                .send(answer(&doc.state, request).into())?;
-        }
+        self.flush_requests()?;
         self.publish()
     }
 
+    fn flush_requests(&mut self) -> Result<()> {
+        let mut ready = Vec::new();
+        for (path, doc) in &mut self.documents {
+            if !doc.state.busy() && !doc.waiting.is_empty() {
+                ready.push((path.clone(), std::mem::take(&mut doc.waiting)));
+            }
+        }
+        for (path, requests) in ready {
+            for request in requests {
+                self.dispatch(&path, request)?;
+            }
+        }
+        Ok(())
+    }
+
     fn request(&mut self, request: Request) -> Result<()> {
-        let path = document_path(&request.params);
-        let response = match path.and_then(|p| self.documents.get_mut(&p)) {
-            Some(doc) if matches!(doc.state, State::Checking | State::Pending(_)) => {
-                if let State::Pending(deadline) = &mut doc.state {
-                    *deadline = Instant::now();
-                }
-                doc.waiting.push(request);
-                return Ok(());
-            }
-            Some(doc) => answer(&doc.state, request),
-            None if request.params.get("textDocument").is_some() => {
-                Response::new_ok(request.id, Value::Null)
-            }
-            None => Response::new_err(request.id, ErrorCode::MethodNotFound as i32, request.method),
+        if let Some(path) =
+            document_path(&request.params).filter(|p| self.documents.contains_key(p))
+        {
+            return self.dispatch(&path, request);
+        }
+        let response = if request.params.get("textDocument").is_some() {
+            Response::new_ok(request.id, Value::Null)
+        } else {
+            Response::new_err(request.id, ErrorCode::MethodNotFound as i32, request.method)
         };
         self.connection.sender.send(response.into())?;
+        Ok(())
+    }
+
+    fn dispatch(&mut self, path: &Path, request: Request) -> Result<()> {
+        let state = &self.documents[path].state;
+        // An importer can supply implementations for an interface in this file.
+        let waiting_for_importers = request.method == "textDocument/implementation"
+            && self.documents.values().any(|doc| doc.state.busy());
+        if state.busy() || waiting_for_importers {
+            let doc = self.documents.get_mut(path).expect("open document");
+            if let State::Pending(deadline) = &mut doc.state {
+                *deadline = Instant::now();
+            }
+            doc.waiting.push(request);
+        } else {
+            self.connection
+                .sender
+                .send(self.answer(state, request).into())?;
+        }
         Ok(())
     }
 
@@ -307,6 +338,7 @@ impl Server {
         }
         self.invalidate(&path, deadline, event.method == "textDocument/didOpen");
         if event.method == "textDocument/didClose" {
+            self.flush_requests()?;
             self.publish()?;
         }
         Ok(())
@@ -386,36 +418,47 @@ impl Server {
         }
         Ok(())
     }
-}
 
-fn answer(state: &State, request: Request) -> Response {
-    let State::Ready(snapshot) = state else {
-        return Response::new_err(
-            request.id,
-            ErrorCode::InternalError as i32,
-            "Compiler check failed".into(),
-        );
-    };
-    let position = || serde_json::from_value::<Position>(request.params["position"].clone());
-    let result = match request.method.as_str() {
-        "textDocument/semanticTokens/full" => Ok(json!(snapshot.semantic_tokens())),
-        "textDocument/documentSymbol" => Ok(json!(snapshot.outline())),
-        "textDocument/inlayHint" => serde_json::from_value(request.params["range"].clone())
-            .map(|range| json!(snapshot.inlay_hints(range))),
-        "textDocument/completion" => position().map(|p| json!(snapshot.completions(p))),
-        "textDocument/signatureHelp" => position().map(|p| json!(snapshot.signature_help(p))),
-        "textDocument/hover" => position().map(|p| json!(snapshot.hover(p))),
-        "textDocument/definition" => position().map(|p| json!(snapshot.definition(p))),
-        _ => {
-            return Response::new_err(request.id, ErrorCode::MethodNotFound as i32, request.method)
+    fn answer(&self, state: &State, request: Request) -> Response {
+        let State::Ready(snapshot) = state else {
+            return Response::new_err(
+                request.id,
+                ErrorCode::InternalError as i32,
+                "Compiler check failed".into(),
+            );
+        };
+        let position = || serde_json::from_value::<Position>(request.params["position"].clone());
+        let result = match request.method.as_str() {
+            "textDocument/semanticTokens/full" => Ok(json!(snapshot.semantic_tokens())),
+            "textDocument/documentSymbol" => Ok(json!(snapshot.outline())),
+            "textDocument/inlayHint" => serde_json::from_value(request.params["range"].clone())
+                .map(|range| json!(snapshot.inlay_hints(range))),
+            "textDocument/completion" => position().map(|p| json!(snapshot.completions(p))),
+            "textDocument/signatureHelp" => position().map(|p| json!(snapshot.signature_help(p))),
+            "textDocument/hover" => position().map(|p| json!(snapshot.hover(p))),
+            "textDocument/definition" => position().map(|p| json!(snapshot.definition(p))),
+            "textDocument/implementation" => position().map(|p| {
+                let snapshots = self.documents.values().filter_map(|doc| match &doc.state {
+                    State::Ready(snapshot) => Some(snapshot.as_ref()),
+                    _ => None,
+                });
+                json!(snapshot.implementations(p, snapshots))
+            }),
+            _ => {
+                return Response::new_err(
+                    request.id,
+                    ErrorCode::MethodNotFound as i32,
+                    request.method,
+                )
+            }
+        };
+        match result {
+            Ok(value) => Response::new_ok(request.id, value),
+            Err(error) => Response::new_err(
+                request.id,
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            ),
         }
-    };
-    match result {
-        Ok(value) => Response::new_ok(request.id, value),
-        Err(error) => Response::new_err(
-            request.id,
-            ErrorCode::InvalidParams as i32,
-            error.to_string(),
-        ),
     }
 }

@@ -2,6 +2,7 @@
 
 mod features;
 mod highlight;
+mod implementations;
 mod index;
 mod positions;
 mod server;
@@ -66,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "inlayHintProvider": true,
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 "definitionProvider": true,
+                "implementationProvider": true,
                 "documentSymbolProvider": true,
                 "semanticTokensProvider": {"legend": highlight::legend(), "full": true}
             }

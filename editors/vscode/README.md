@@ -1,8 +1,8 @@
 # some-lang for VS Code
 
 The extension provides semantic highlighting, completion, signature help,
-inlay hints, hover information, diagnostics, Go to Definition, and the
-document outline.
+inlay hints, hover information, diagnostics, Go to Definition,
+Go to Implementation, and the document outline.
 The VSIX contains the client and a TextMate grammar. Configure the server
 executable and standard library separately.
 
@@ -51,6 +51,12 @@ Open **Output** and select **some-lang** to read startup errors.
 
 Save new files with the `.lang` extension. The server checks unsaved edits
 in open files and uses the nearest `some.toml` to resolve dependencies.
+
+### Navigate an interface
+
+Place the cursor on an interface operation or its receiver selector.
+Use **Go to Definition** to open the declaration.
+Use **Go to Implementation** to open the selected `impl` or list candidates.
 
 ### Source transformations
 

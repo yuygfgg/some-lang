@@ -23,6 +23,7 @@ use some_lang::{
 };
 
 use crate::{
+    implementations::Implementations,
     index::Index,
     positions,
     symbols::{Kind, Symbol},
@@ -35,6 +36,7 @@ pub struct Snapshot {
     pub tokens: Vec<Token>,
     pub comments: Vec<Span>,
     pub index: Index,
+    pub implementations: Implementations,
     pub diagnostics: Diagnostics,
     uris: BTreeMap<PathBuf, Url>,
 }
@@ -56,6 +58,7 @@ impl Snapshot {
             expose_copied_fragments(&mut report);
         }
         let mut snapshot = Self {
+            implementations: Implementations::new(&report),
             index: Index::new(&report),
             sources: report.sources,
             tokens: report.tokens,
@@ -110,7 +113,7 @@ impl Snapshot {
         self.sources.file(ENTRY).expect("open document")
     }
 
-    fn location(&self, span: Span) -> Option<Location> {
+    pub(crate) fn location(&self, span: Span) -> Option<Location> {
         let file = self.sources.file(span.file)?;
         let path = Path::new(file.name());
         let uri = self
@@ -121,7 +124,7 @@ impl Snapshot {
         Some(Location::new(uri, positions::range(file, span)?))
     }
 
-    fn symbol_at(&self, position: Position) -> Option<(&Symbol, Range)> {
+    pub(crate) fn symbol_at(&self, position: Position) -> Option<(&Symbol, Span)> {
         let byte = positions::offset(self.file(), position)?;
         let i = self.tokens.partition_point(|t| t.span.end <= byte);
         // Prefer a name starting at the cursor, then a name ending there.
@@ -131,7 +134,7 @@ impl Snapshot {
             };
             if token.span.start <= byte && byte <= token.span.end {
                 if let Some(symbol) = self.index.resolve(&self.tokens, index) {
-                    return Some((symbol, positions::range(self.file(), token.span)?));
+                    return Some((symbol, token.span));
                 }
             }
         }
@@ -139,7 +142,8 @@ impl Snapshot {
     }
 
     pub fn hover(&self, position: Position) -> Option<Hover> {
-        let (symbol, range) = self.symbol_at(position)?;
+        let (symbol, span) = self.symbol_at(position)?;
+        let range = positions::range(self.file(), span)?;
         let mut value = String::new();
         if let Some(source) = self.sources.file(symbol.span.file) {
             let line = source.line_col(symbol.span.start)?.line;

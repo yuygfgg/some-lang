@@ -58,6 +58,7 @@ impl Client {
         );
         assert!(init["capabilities"]["semanticTokensProvider"].is_object());
         assert_eq!(init["capabilities"]["inlayHintProvider"], true);
+        assert_eq!(init["capabilities"]["implementationProvider"], true);
         client.notify("initialized", json!({}));
         client
     }
@@ -179,6 +180,45 @@ fn external_sdk(root: &Path) -> PathBuf {
     .unwrap();
 
     sdk
+}
+
+#[test]
+fn implementation_follows_open_importers_and_their_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut client = Client::start(&root);
+    let api = Url::from_file_path(root.join("api.lang")).unwrap();
+    let main = Url::from_file_path(root.join("main.lang")).unwrap();
+    let header = "export interface<T> fn value(x: &T) -> i64;";
+    let source =
+        "import ./api as a;\nimpl a::value(x: &i64) { *x }\nfn get(x: &i64) -> i64 { a::value(x) }";
+    client.open(&api, header);
+    client.open(&main, source);
+    let call = json!({"textDocument":{"uri": main}, "position":{"line":2,"character":30}});
+    let declaration = client.request("textDocument/definition", call.clone());
+    assert_eq!(declaration["uri"], api.as_str());
+    let at = json!({"textDocument":{"uri": api}, "position":declaration["range"]["start"]});
+    let target = |line| {
+        json!([{"uri":main, "range":{
+            "start":{"line":line,"character":8}, "end":{"line":line,"character":13}
+        }}])
+    };
+    assert_eq!(
+        client.request("textDocument/implementation", call),
+        target(1)
+    );
+    assert_eq!(
+        client.request("textDocument/implementation", at.clone()),
+        target(1)
+    );
+    client.change(&main, 2, &format!("\n{source}"));
+    assert_eq!(
+        client.request("textDocument/implementation", at.clone()),
+        target(2)
+    );
+    client.close(&main);
+    assert_eq!(client.request("textDocument/implementation", at), json!([]));
+    client.shutdown();
 }
 
 #[test]

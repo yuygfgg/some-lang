@@ -5,6 +5,8 @@ const { setTimeout: delay } = require("node:timers/promises");
 const vscode = require("vscode");
 
 const source = `fn increment(x: i64) -> i64 { x + 1 }
+interface<T> fn number(x: &T) -> i64;
+impl number(x: &i64) { *x }
 fn main() -> void {
     let inferred = increment(41);
     let annotated: i64 = inferred;
@@ -68,6 +70,10 @@ exports.run = async function run() {
     assert.ok(items.items.some(item => item.label === "increment"), "Expected function completion");
     const definitions = await execute("executeDefinitionProvider", call);
     assert.ok(definitions.length, "Expected a function definition");
+    const operation = doc.positionAt(source.indexOf("number"));
+    const impls = await execute("executeImplementationProvider", operation);
+    assert.equal(impls.length, 1);
+    assert.equal(doc.offsetAt(impls[0].range.start), source.lastIndexOf("number"));
     const symbols = await execute("executeDocumentSymbolProvider");
     assert.ok(symbols.some(symbol => symbol.name === "increment"), "Expected an outline entry");
 

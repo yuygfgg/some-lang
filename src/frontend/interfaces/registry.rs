@@ -18,6 +18,8 @@ pub(crate) struct Selection {
     pub arguments: Vec<Type>,
 }
 
+pub(super) type AliasMembers = BTreeMap<String, BTreeSet<String>>;
+
 struct Implementation {
     head: Vec<Type>,
     function: FnDef,
@@ -100,12 +102,13 @@ impl Registry {
 
     #[cfg(test)]
     pub(crate) fn collect(file: &File) -> Result<Self, Vec<Diagnostic>> {
-        Self::collect_in(file, Default::default())
+        Self::collect_in(file, Default::default(), None)
     }
 
-    pub(crate) fn collect_in(
+    pub(super) fn collect_in(
         file: &File,
         owners: crate::package::ModuleOwners,
+        mut members: Option<&mut AliasMembers>,
     ) -> Result<Self, Vec<Diagnostic>> {
         let mut r = Self {
             frame_step: None,
@@ -178,8 +181,16 @@ impl Registry {
                 .iter()
                 .map(|p| named(&p.name, p.span))
                 .collect::<Vec<_>>();
-            if let Err(e) = r.view(&alias.name, &args, alias.span) {
-                diagnostics.push(e);
+            match r.required_members(&alias.name, &args, alias.span) {
+                Ok(terms) => {
+                    if let Some(members) = &mut members {
+                        members.insert(
+                            alias.name.clone(),
+                            terms.into_iter().map(|(name, _)| name).collect(),
+                        );
+                    }
+                }
+                Err(e) => diagnostics.push(e),
             }
         }
         for item in &file.items {

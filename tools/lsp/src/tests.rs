@@ -28,6 +28,208 @@ fn after(snapshot: &Snapshot, prefix: &str) -> Position {
     positions::position(snapshot.file(), offset as u32).unwrap()
 }
 
+fn implementations(snapshot: &Snapshot, prefix: &str) -> Vec<lsp_types::Location> {
+    snapshot.implementations(after(snapshot, prefix), std::iter::once(snapshot))
+}
+
+#[test]
+fn implementation_distinguishes_static_calls_from_interface_queries() {
+    let snapshot = check(
+        "interface<T> fn value(x: &T) -> i64 = .read;
+interface Measured = value;
+impl value(x: &i64) { *x }
+impl value(x: &bool) { if (*x) { 1 } else { 0 } }
+fn generic<T: Measured>(x: &T) -> i64 { x.read() }
+fn dynamic(x: &dyn Measured) -> i64 { value(x) }
+fn main() -> void {
+    let n = 7;
+    let flag = true;
+    let a = value(&n);
+    let b = flag.read();
+    let c = generic(&flag);
+    let callable: fn(&bool) -> i64 = value;
+}",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let lines = |prefix| {
+        implementations(&snapshot, prefix)
+            .into_iter()
+            .map(|location| location.range.start.line)
+            .collect::<Vec<_>>()
+    };
+    for prefix in [
+        "fn value",
+        "= .read",
+        "impl val",
+        "Measured = value",
+        "T: Meas",
+        "x.read",
+        "{ value",
+    ] {
+        assert_eq!(lines(prefix), [2, 3], "{prefix}");
+    }
+    assert_eq!(lines("a = val"), [2]);
+    assert_eq!(lines("flag.rea"), [3]);
+    assert_eq!(lines("i64 = value"), [3]);
+    assert_eq!(
+        snapshot
+            .definition(after(&snapshot, "a = val"))
+            .unwrap()
+            .range
+            .start
+            .line,
+        0
+    );
+    assert!(lines("c = gen").is_empty());
+    assert!(lines("flag").is_empty());
+}
+
+#[test]
+fn implementation_uses_the_defining_module_across_reexports_and_private_imports() {
+    let snapshot = check(
+        "import ./api as a;
+import ./other as b;
+import ./device;
+fn read(x: &i64) -> i64 { a::value(x) + b::value(x) }",
+        &[
+            ("api.lang", "export import ./actual;"),
+            ("actual.lang", "export interface<T> fn value(x: &T) -> i64;"),
+            (
+                "other.lang",
+                "export interface<T> fn value(x: &T) -> i64;\nimpl value(x: &i64) { 2 }",
+            ),
+            (
+                "device.lang",
+                "import ./actual as d;\n/* 🦀 */ impl d::value(x: &i64) { *x }",
+            ),
+        ],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let targets = implementations(&snapshot, "a::val");
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].uri.path().ends_with("/device.lang"));
+    assert_eq!(
+        targets[0].range,
+        Range::new(Position::new(1, 17), Position::new(1, 22))
+    );
+    let targets = implementations(&snapshot, "b::val");
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].uri.path().ends_with("/other.lang"));
+}
+
+#[test]
+fn implementation_expands_positive_alias_members_and_excludes_negative_markers() {
+    let snapshot = check(
+        "interface<T> fn value(x: &T) -> i64;
+interface<T> fn reset(x: &mut T) -> void;
+interface Tag;
+interface Meter = value + reset + Tag;
+interface View = Meter - reset;
+struct Gauge { n: i64; }
+struct Switch { on: bool; }
+impl Tag for Gauge;
+impl !Tag for Switch;
+impl value(x: &Gauge) { (*x).n }
+impl reset(x: &mut Gauge) { (*x).n = 0; }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let lines = |prefix| {
+        implementations(&snapshot, prefix)
+            .into_iter()
+            .map(|location| location.range.start.line)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("interface Tag"), [7]);
+    assert_eq!(lines("interface Meter"), [7, 9, 10]);
+    assert_eq!(lines("interface View"), [7, 9]);
+}
+
+#[test]
+fn implementation_keeps_headers_on_type_errors_and_ignores_shadowing() {
+    let snapshot = check(
+        "interface<T> fn value(x: &T) -> i64;
+impl value(x: &i64) { unknown() }
+fn test() -> void { let value = 3; let n = value; }",
+        &[],
+    );
+    assert!(!snapshot.diagnostics.is_empty());
+    assert_eq!(implementations(&snapshot, "fn val").len(), 1);
+    assert!(implementations(&snapshot, "n = value").is_empty());
+}
+
+#[test]
+fn implementation_maps_generated_bodies_to_the_transformation() {
+    let snapshot = check(
+        r#"import /meta as m;
+interface<T> fn value(x: &T) -> i64;
+@(|f| m::replace(m::text("impl value(x: &i64) { *x }"))) {}
+impl value(x: &bool) { 0 }
+fn read(n: &i64) -> i64 { value(n) }"#,
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let targets = implementations(&snapshot, "{ value");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].range.start, Position::new(2, 2));
+    assert_eq!(implementations(&snapshot, "fn val").len(), 2);
+}
+
+#[test]
+fn implementation_finds_prelude_operations_and_generic_impls() {
+    let snapshot = check(
+        "struct Gauge { n: i64; }
+impl next<i64>(it: &mut Gauge) { Option::None }
+fn read(it: &mut Gauge) -> Option<i64> { it.next() }
+fn copy(n: &i64) -> i64 { n.clone() }
+fn inspect<I: Iterator<i64>>(it: &mut I) -> Option<i64> { next(it) }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let targets = implementations(&snapshot, "it.next");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].range.start, Position::new(1, 5));
+    let targets = implementations(&snapshot, "n.clone");
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].uri.path().ends_with("/clone.lang"));
+    let targets = implementations(&snapshot, "I: Iterator");
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets, implementations(&snapshot, "{ next"));
+}
+
+#[test]
+fn implementation_keeps_local_headers_during_recovery() {
+    let snapshot = check(
+        "interface<T> fn value(x: &T) -> i64;
+impl value(x: &i64) { *x }
+fn unfinished(",
+        &[],
+    );
+    assert!(!snapshot.diagnostics.is_empty());
+    assert_eq!(implementations(&snapshot, "fn val").len(), 1);
+}
+
 fn hover(snapshot: &Snapshot, prefix: &str) -> String {
     let result = snapshot.hover(after(snapshot, prefix)).unwrap();
     let HoverContents::Scalar(MarkedString::LanguageString(code)) = result.contents else {

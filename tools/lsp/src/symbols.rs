@@ -45,6 +45,8 @@ pub struct Symbol {
     /// The containing type of a field, variant, or receiver selector.
     /// A selector on a type parameter has no fixed owner.
     pub owner: Option<String>,
+    /// A receiver selector can have a different name from its interface operation.
+    pub interface: Option<String>,
     pub exported: bool,
     pub ty: Option<String>,
     /// An unannotated let binding with a type confirmed by the compiler.
@@ -64,6 +66,7 @@ impl Symbol {
             detail,
             scope: None,
             owner: None,
+            interface: (kind == Kind::Interface).then(|| name.to_owned()),
             exported: false,
             ty: None,
             inferred_let: false,

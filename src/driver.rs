@@ -394,7 +394,8 @@ fn compile_loaded(
     .map_err(|failure| diagnostics.stop(failure))?;
     let file = parsed.span.file;
     let (parsed, interface_arguments) = if uses_interfaces {
-        crate::frontend::interfaces::elaborate(parsed, owners)
+        let navigation = session.target_report().map(|report| &mut report.interfaces);
+        crate::frontend::interfaces::elaborate(parsed, owners, navigation)
             .map_err(|errors| diagnostics.stop(CompileFailure::new(CompileStage::Check, errors)))?
     } else {
         (parsed, Default::default())

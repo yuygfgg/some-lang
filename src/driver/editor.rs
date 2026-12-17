@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::AnalysisLimits;
 use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode};
+pub use crate::frontend::interfaces::Navigation as InterfaceNavigation;
 use crate::frontend::{ast, lexer, parse_lexed, parser, token::Token, LexOutput};
 use crate::ids::{FileId, Span};
 use crate::package::{sdk, Packages};
@@ -50,6 +51,8 @@ pub struct Report {
     /// SDK declarations for compiler-provided builtins. These files use
     /// interface syntax and do not contribute application definitions.
     pub builtins: BTreeSet<FileId>,
+    /// Interface relationships before the compiler lowers operations to functions.
+    pub interfaces: InterfaceNavigation,
     pub diagnostics: Vec<Diagnostic>,
     /// Available after successful lowering, even if ownership checking fails.
     pub program: Option<CompiledProgram>,
@@ -102,6 +105,7 @@ pub fn check_with_meta(
         imports: BTreeMap::new(),
         prelude: Vec::new(),
         builtins: BTreeSet::new(),
+        interfaces: InterfaceNavigation::default(),
         diagnostics: Vec::new(),
         program: None,
     };
@@ -145,6 +149,13 @@ pub fn check_with_meta(
     }
     report.sources = sources;
     report.index_prelude(&sdk, interfaces, buffers);
+    if report.interfaces.implementations.is_empty() {
+        for (&module, file) in &report.parsed {
+            if !report.builtins.contains(&module) {
+                report.interfaces.recover(file);
+            }
+        }
+    }
     report
 }
 
