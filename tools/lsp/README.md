@@ -71,6 +71,44 @@ the compiler's source map for diagnostics and navigation. A generated
 declaration points to the transformation that produced it. The server
 never runs the target program's `main`.
 
+Place the cursor on `@(table)` or `@(fmt::println)`. **Go to Definition**
+and **Go to Implementation** open the function that performs the
+transformation. Hover shows its documentation and signature. After expansion,
+hover also shows a short preview. The server reads imported declarations
+before executing the transformations. Navigation to a named function still
+works if expansion fails or is disabled.
+
+### Inspect generated source
+
+In [VS Code](../../editors/vscode/README.md#source-transformations), use
+**some-lang: Show Expansion** or **some-lang: Show Expanded Document**.
+Other clients can send the `some-lang/expandMacro` request when
+`capabilities.experimental.expandMacro` is true. For example, use these
+parameters for the first character of the third line.
+
+```json
+{
+    "textDocument": { "uri": "file:///work/main.lang" },
+    "position": { "line": 2, "character": 0 }
+}
+```
+
+The response contains `name`, `range` and `expansion`. The range uses UTF-16
+positions in the original document. The server returns `null` if the
+requested expansion is unavailable.
+
+- On a header, `expansion` includes the primary output and the items added
+  through that step. A header that keeps its input retains the input text.
+- Inside the input, the request selects the last header of the innermost
+  invocation. The result can contain transformations for a later round.
+- Omit `position` for the complete source after all expansion rounds.
+
+The server uses the current open buffers, including unsaved dependencies.
+Inspecting a result does not rerun the transformation. If a later header
+fails, results from earlier successful calls remain available.
+
+### Execution policy
+
 | Server option | Behavior |
 | --- | --- |
 | `--meta interpreted` (default) | Run checked transformations in the MIR interpreter. Skip all native builds. Stop if the interpreter reaches a foreign call. |
@@ -81,7 +119,8 @@ In the default mode, an unused C binding or a foreign call in a skipped
 branch does not block expansion. A blocked transformation produces
 `I003` and stops later checks for that root. The editor retains the
 available syntax. The compiler's resource limits apply. Transformations
-in one editor check share a 10-second execution deadline.
+in one editor check share 10 seconds of execution time. This budget includes
+foreign host startup. Static analysis has separate work limits.
 
 **Use full mode only for trusted projects and dependencies.** Opening or
 editing a file can run build scripts and native code with your permissions.
@@ -99,7 +138,7 @@ cargo test --locked --no-default-features --lib driver::editor
 ```
 
 The [compiler entry point](../../src/driver/editor.rs) returns the original
-tokens, expanded syntax, resolved import edges, and diagnostics. The server
-indexes the declarations and inferred bindings for one revision. It releases
-the syntax trees and typed MIR after indexing. A background worker checks
-edits. The protocol loop discards results invalidated by later changes.
+tokens, transformation sites and results, expanded syntax, resolved import
+edges and diagnostics. A background worker sends the imported headers
+first. It then indexes the checked revision and releases the syntax trees
+and typed MIR. The protocol loop discards results invalidated by later edits.

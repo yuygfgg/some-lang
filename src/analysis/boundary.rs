@@ -31,7 +31,7 @@ use crate::types::RefMode;
 pub struct CallMapping {
     /// Reborrow roles projected onto external ancestors at a recursive entry.
     pub entry_loan_aliases: BTreeMap<LoanRoleId, LoanRoleId>,
-    /// Ancestors that remain in the suspended activation during the call.
+    /// Grants that remain in the suspended activation during the call.
     pub suspended_ancestors: BTreeSet<LoanRoleId>,
     /// Caller argument slot to callee parameter slot, in argument order.
     pub parameter_pairs: Vec<(SlotId, SlotId)>,
@@ -1198,6 +1198,46 @@ fn prune_external_value_loans(
     true
 }
 
+/// Collecting a shared loan also finds other references to the same target.
+/// In recursion those callers' holders use the same slot IDs as the callee's
+/// fresh locals. Import only the argument and reachable referents. Remember
+/// the suspended grants so dropping the callee's copy cannot release them.
+fn suspend_shared_holders(
+    component: &mut Component,
+    shape: &ContextShape,
+    argument: &ValueMap,
+    suspended: &mut BTreeSet<LoanRoleId>,
+) -> bool {
+    let mut hidden = BTreeSet::new();
+    for fact in &component.may {
+        if let MayFact::HeldBy(loan, holder, _) = fact {
+            if !argument.slots.contains_key(holder)
+                && shape.loan_mode(*loan) == Some(RefMode::Shared)
+                && shape.slot_convention(*holder)
+                    == Some(super::shape::OwnershipConvention::Reference)
+            {
+                hidden.insert(*holder);
+            }
+        }
+    }
+    if hidden.is_empty() {
+        return false;
+    }
+    for fact in &component.may {
+        if let MayFact::Targets(_, target) = fact {
+            hidden.retain(|&slot| !shape.is_in_storage_subtree(slot, *target));
+        }
+    }
+    component.may.retain(|fact| match *fact {
+        MayFact::HeldBy(loan, holder, _) if hidden.contains(&holder) => {
+            suspended.insert(loan);
+            false
+        }
+        _ => true,
+    });
+    !hidden.is_empty()
+}
+
 /// Enter a direct call and produce the callee entry state plus its inverse map.
 ///
 /// The caller state is transformed partition by partition. Every argument's
@@ -1691,6 +1731,25 @@ pub fn enter_call_with_suspended(
                         component.must.insert(MustFact::controls_package(target));
                     }
                 }
+            }
+            // A caller binding can hold either a local or the incoming
+            // reference. Follow the selected argument again after suspending
+            // that binding, so the other path cannot pin a fresh local.
+            if !roles.slots.is_disjoint(&callee_slots)
+                && suspend_shared_holders(
+                    &mut component,
+                    caller_shape,
+                    &values,
+                    &mut suspended_ancestors,
+                )
+            {
+                (component, roles) = collect_component(
+                    &BaseState::reachable(component.may, component.must),
+                    caller_shape,
+                    None,
+                    &seed_slots,
+                    &seed_loans,
+                );
             }
             shared_storage.extend(roles.storage);
             shared_loans.extend(roles.loans);
@@ -2437,22 +2496,6 @@ fn state_holds_loan(
     })
 }
 
-fn any_loan_targets(base: &BaseState, target: SlotId) -> bool {
-    let BaseState::Reachable { may, .. } = base else {
-        return false;
-    };
-    let live: BTreeSet<LoanRoleId> = may
-        .iter()
-        .filter_map(|fact| match fact {
-            MayFact::LiveLoan(loan) => Some(*loan),
-            _ => None,
-        })
-        .collect();
-    may.iter().any(|fact| {
-        matches!(fact, MayFact::Targets(loan, slot) if live.contains(loan) && *slot == target)
-    })
-}
-
 /// Apply a callee exit to one suspended caller.
 ///
 /// The pre-call destination component is replaced, not unioned. Incoming loans
@@ -3022,6 +3065,7 @@ pub fn apply_exit_labeled(
         }
     }
 
+    let mut released = BTreeSet::new();
     for (loan, targets) in ended_targets {
         let mode = caller_shape
             .loan_mode(loan)
@@ -3060,43 +3104,14 @@ pub fn apply_exit_labeled(
                     clobbers_children,
                 );
             }
-            let still_targeted = result
-                .iter()
-                .any(|(_, base)| any_loan_targets(base, target));
-            if still_targeted {
-                continue;
-            }
-            let keys: Vec<_> = result.iter().map(|(key, _)| key.clone()).collect();
-            for key in &keys {
-                if let Some(base) = result.get_mut(key) {
-                    base.insert_must(MustFact::can_read(target));
-                    if !caller_shape.is_literal_target(target) {
-                        base.insert_must(MustFact::can_write(target));
-                    }
-                }
-            }
-            // An element borrow suspends its array family at family
-            // granularity. Once the last loan targeting any member has ended,
-            // restore the family base's access as well.
-            if caller_shape.is_element_slot(target) {
-                let Some(parent) = caller_shape.field_parent(target) else {
-                    continue;
-                };
-                let family: BTreeSet<SlotId> = std::iter::once(parent)
-                    .chain(caller_shape.field_descendants(parent))
-                    .collect();
-                let family_borrowed = result
-                    .iter()
-                    .any(|(_, base)| family.iter().any(|slot| any_loan_targets(base, *slot)));
-                if !family_borrowed {
-                    for key in &keys {
-                        if let Some(base) = result.get_mut(key) {
-                            base.insert_must(MustFact::can_read(parent));
-                            base.insert_must(MustFact::can_write(parent));
-                        }
-                    }
-                }
-            }
+            released.insert(target);
+        }
+    }
+    // A temporary reference consumed by the callee releases the same
+    // permissions as a local drop, including those of full nested fields.
+    for base in result.values_mut() {
+        if let BaseState::Reachable { may, must } = base {
+            super::transfer::restore_after_ending_loans(caller_shape, may, must, &released);
         }
     }
 

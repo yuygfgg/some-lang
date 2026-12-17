@@ -76,11 +76,17 @@ export fn total_changes(db: &Connection) -> Result<i64, SqliteError> {
     Result::Ok(unsafe { c::dbshim_total_changes(db_handle(db)) })
 }
 
-export fn prepare(db: &Connection, sql: &[u8]) -> Result<Statement, SqliteError> {
+fn prepare_sql(db: &Connection, sql: &[u8], single: bool) -> Result<Statement, SqliteError> {
     let @code: [u8; 1] = [0];
-    let raw = unsafe { c::dbshim_prepare(db_handle(db), sql, &mut code[..]) };
+    let raw = unsafe { c::dbshim_prepare(db_handle(db), sql, single, &mut code[..]) };
     status(code[0] as i32)?;
     Result::Ok(Statement { handle: Option::Some(raw), owner: db })
+}
+export fn prepare(db: &Connection, sql: &[u8]) -> Result<Statement, SqliteError> {
+    prepare_sql(db, sql, false)
+}
+export fn prepare_single(db: &Connection, sql: &[u8]) -> Result<Statement, SqliteError> {
+    prepare_sql(db, sql, true)
 }
 fn finalize_statement(stmt: &mut Statement) -> i32 {
     match ((*stmt).handle) {
@@ -113,6 +119,10 @@ export fn bind_parameter_count(s: &Statement) -> Result<usize, SqliteError> {
 }
 export fn bind_parameter_index(s: &Statement, name: &[u8]) -> Result<usize, SqliteError> {
     count(unsafe { c::dbshim_parameter_index(stmt_handle(s), name) })
+}
+export fn bind_parameter_name(s: &Statement, i: usize) -> Result<Option<Array<u8>>, SqliteError> {
+    let name = owned(s, i, 3)?;
+    Result::Ok(if (len(&name[..]) == 0) { Option::None } else { Option::Some(move name) })
 }
 export fn bind_null(s: &Statement, i: usize) -> Result<void, SqliteError> {
     status(unsafe { c::dbshim_bind_null(stmt_handle(s), i) })
@@ -167,9 +177,9 @@ fn zero_bytes(size: usize) -> Array<u8> {
     move out
 }
 
-// The kind identifies a name (0), text (1), or blob (2) in the native bytes_kind enum.
+// Native bytes_kind values are column name (0), text (1), blob (2) and parameter name (3).
 fn read_bytes(s: &Statement, i: usize, kind: i32, dst: &mut [u8]) -> Result<usize, SqliteError> {
-    count(unsafe { c::dbshim_column_bytes(stmt_handle(s), i, kind, dst) })
+    count(unsafe { c::dbshim_bytes(stmt_handle(s), i, kind, dst) })
 }
 fn byte_length(s: &Statement, i: usize, kind: i32) -> Result<usize, SqliteError> {
     let @empty: [u8; 0] = [];
@@ -270,6 +280,10 @@ export fn last_error_message(db: &Connection) -> Array<u8> {
     let @bytes = zero_bytes(size);
     let _ = unsafe { c::dbshim_db_message(raw, &mut bytes[..]) };
     move bytes
+}
+export fn error_offset(db: &Connection) -> Option<usize> {
+    let offset = unsafe { c::dbshim_error_offset(db_handle(db)) };
+    if (offset < 0) { Option::None } else { Option::Some(offset as usize) }
 }
 
 export fn in_transaction(db: &Connection) -> bool { unsafe { c::dbshim_in_transaction(db_handle(db)) } }

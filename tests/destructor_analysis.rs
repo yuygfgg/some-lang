@@ -185,3 +185,67 @@ fn unknown_element_destructor_effects_cannot_keep_stale_callable_alternatives() 
         "{errors:?}"
     );
 }
+
+#[test]
+fn erasing_a_callback_does_not_give_it_unrelated_destructor_effects() {
+    checked(
+        "struct Counter { n: i64; }
+         drop(c: &mut Counter) { (*c).n = 0; }
+         fn apply(@f: fn() -> void) -> void { f(); }
+         fn count<T>(item: T, c: &mut Counter) -> void {
+             apply(|| with (value = move item, stats = move c) { (*stats).n += 1; });
+         }
+         fn main() -> void {
+             let @counter = Counter { n: 0 };
+             count(7, &mut counter);
+         }",
+    )
+    .expect("the callback owns an integer and only borrows the counter");
+}
+
+#[test]
+fn erasing_a_callback_preserves_possible_writes_by_a_generic_capture() {
+    let errors = checked(
+        "struct Guard { flag: &mut bool; }
+         drop(g: &mut Guard) { *(*g).flag = true; }
+         fn apply(@f: fn() -> void) -> void { f(); }
+         fn finish<T>(item: T) -> void { apply(|| with (guard = move item) {}); }
+         fn main() -> void {
+             let @flag = false;
+             finish(Guard { flag: &mut flag });
+             let x = boxed(2);
+             drop x;
+             if (flag) { drop x; }
+         }",
+    )
+    .expect_err("dropping the callback can change the flag");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e.code,
+            DiagnosticCode::Capability(CapabilityCode::UseAfterDrop)
+        )),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_callback_owning_a_guard_still_has_opaque_aggregate_effects() {
+    let errors = checked(
+        "struct Counter { n: i64; }
+         struct Guard { counter: &mut Counter; }
+         drop(g: &mut Guard) { (*(*g).counter).n += 1; }
+         fn apply(@f: fn() -> void) -> void { f(); }
+         fn main() -> void {
+             let @counter = Counter { n: 0 };
+             let g = Guard { counter: &mut counter };
+             apply(|| with (guard = move g) {});
+         }",
+    )
+    .expect_err("the callback owns the guard that writes to the counter");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("destructor effects")),
+        "{errors:?}"
+    );
+}

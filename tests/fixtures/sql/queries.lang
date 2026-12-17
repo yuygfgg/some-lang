@@ -1,0 +1,125 @@
+import /sql;
+import /sqlite as db;
+import /string as str;
+import /unwrap;
+
+@(table)
+struct User {
+    id: i64;
+    team: i64;
+    name: str::String;
+    score: Option<i64>;
+}
+
+fn ranked(minimum: i64, only_team_one: bool) -> Query<db::SQLite, UserColumns<db::SQLite>> {
+    let @q = @(query) {
+        users(db::SQLite {}).where(|u| u.score >= minimum && !u.name.db::glob("Z*"))
+    };
+    if (only_team_one) { q = (move q).where(|u| u.team.eq(1)); }
+    (move q).order_by_desc(|u| u.score).then_by(|u| u.id)
+}
+
+fn pages(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let d = db::SQLite {};
+    let first = users(d).order_by(|u| u.id).take(1).where(|u| u.score.gt(10)).fetch_all(conn)?;
+    if (len(&first[..]) != 0) { abort(); }
+    let second = users(d).where(|u| u.score.gt(10)).order_by(|u| u.id)
+        .take(1).take(3).select(|u| u.id).fetch_all(conn)?;
+    if (len(&second[..]) != 1 || second[0] != 2) { abort(); }
+
+    // Only the outer query sees the second predicate. It must retain the
+    // inner order even though score no longer appears in the projection.
+    let ids = ranked(1, false).select(|u| u.id).take(3).where(|id| id.ne(2)).fetch_all(conn)?;
+    if (len(&ids[..]) != 2 || ids[0] != 4 || ids[1] != 1) { abort(); }
+    let rows = ranked(1, true).skip(1).fetch_all(conn)?;
+    if (len(&rows[..]) != 1 || rows[0].id != 1) { abort(); }
+    let last = users(d).order_by(|u| u.score).then_by(|u| u.id)
+        .skip(3).select(|u| u.score).fetch_optional(conn)?;
+    match (last) { Option::Some(Option::None) => {}, _ => abort(), }
+    let zero = users(d).take(0).count().fetch_optional(conn)?.unwrap();
+    if (zero != 0) { abort(); }
+
+    let cmp = users(d).where(|u| u.id.lt(u.score).and(u.score.gt(u.id)).and(u.score.eq(u.score)));
+    if ((move cmp).count().fetch_optional(conn)?.unwrap() != 3) { abort(); }
+    let names = scan(d, "users", column::<db::SQLite, Option<str::String>>("name"));
+    let pattern = (move names).where(|n| n.db::like("A%").or(n.db::glob("B*")));
+    if ((move pattern).count().fetch_optional(conn)?.unwrap() != 2) { abort(); }
+    Result::Ok(())
+}
+
+fn names(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let d = db::SQLite {};
+    let @name = str::from("O'Reilly").unwrap();
+    let q = users(d).where(|u| with (value = &name) u.name.eq(value));
+    name.str::push_str("' OR 1=1").unwrap();
+    let result = (move q).select(|u| u.id).fetch_all(conn)?;
+    if (len(&result[..]) != 1 || result[0] != 2) { abort(); }
+
+    let unknown = @(query) {
+        from u in users(d)
+        where u.score.is_null() || u.name == "unbound' OR 1=1 --"
+        orderby u.id descending
+        select (u.id, u.name)
+    }.fetch_all(conn)?;
+    for (r in move unknown) {
+        print_i64(r.0);
+        print(str::as_bytes(&r.1));
+    }
+    Result::Ok(())
+}
+
+fn pairs(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let d = db::SQLite {};
+    let cmd = @(query) {
+        users(d).where(|a| a.id >= 1)
+            .join(users(d).where(|b| b.id < 5), |a, b| a.team == b.team && a.id < b.id)
+            .where(|pair| pair.1.id != 3)
+            .order_by(|pair| pair.0.id)
+            .select(|pair| (pair.0.id, pair.1.id, pair.1.name))
+    }.compile();
+    if (len(&cmd.params[..]) != 3) { abort(); }
+    let @rows = (move cmd).fetch(conn)?;
+    for (item in &mut rows) {
+        let row = (move item)?;
+        print_i64(row.0);
+        print_i64(row.1);
+        print(str::as_bytes(&row.2));
+    }
+    match (rows.next()) { Option::None => {}, _ => abort(), }
+    Result::Ok(())
+}
+
+fn stats(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let d = db::SQLite {};
+    let avg_score: Option<f64> = ranked(1, false).take(2).aggregate(|u| u.score.avg())
+        .fetch_optional(conn)?.unwrap();
+    if (avg_score.unwrap() != 40.0) { abort(); }
+    let avg_empty = users(d).where(|u| u.score.is_null()).aggregate(|u| u.score.avg())
+        .fetch_optional(conn)?.unwrap();
+    match (avg_empty) { Option::None => {}, _ => abort(), }
+    let averages = users(d).group_by(|u| u.team).aggregate(|u| u.score.avg()).fetch_all(conn)?;
+    if (len(&averages[..]) != 2) { abort(); }
+    for (row in move averages) {
+        let expected = if (row.0 == 1) { 22.5 } else { 40.0 };
+        if (row.1.unwrap() != expected) { abort(); }
+    }
+    let counts = users(d).group_by(|u| u.team).count().fetch_all(conn)?;
+    if (len(&counts[..]) != 2 || counts[0].1 != 2 || counts[1].1 != 2) { abort(); }
+    Result::Ok(())
+}
+
+fn run() -> Result<void, db::SqliteError> {
+    let conn = db::open_memory()?;
+    db::exec(&conn, "CREATE TABLE users(name TEXT, id INTEGER, team INTEGER, score INTEGER)")?;
+    db::exec(&conn, "INSERT INTO users VALUES ('Ana',1,1,5),('O''Reilly',2,1,40),('Lee',3,2,NULL),('Bo',4,2,40)")?;
+    pages(&conn)?;
+    names(&conn)?;
+    pairs(&conn)?;
+    stats(&conn)?;
+    db::close(move conn)
+}
+
+fn main() -> void {
+    run().unwrap();
+    print("\n");
+}

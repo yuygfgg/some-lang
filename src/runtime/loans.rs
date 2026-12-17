@@ -122,6 +122,9 @@ impl LoanInstance {
 #[derive(Debug)]
 pub struct LoanStore {
     loans: BTreeMap<LoanInstanceId, LoanInstance>,
+    /// Alternate layouts for the observation hook. A returned loan can
+    /// outlive the activation that created it.
+    pub(crate) origin_layouts: BTreeMap<LoanInstanceId, usize>,
     next: IdCounter<LoanInstanceId>,
 }
 
@@ -130,6 +133,7 @@ impl LoanStore {
     pub fn new() -> Self {
         Self {
             loans: BTreeMap::new(),
+            origin_layouts: BTreeMap::new(),
             next: IdCounter::new(),
         }
     }
@@ -586,6 +590,7 @@ impl LoanStore {
             let Some(loan) = self.loans.remove(&id) else {
                 break;
             };
+            self.origin_layouts.remove(&id);
             trace.push(super::trace::TraceEvent::BorrowEnded { loan: id });
             for obligation in &loan.restoration {
                 if self.loans.contains_key(&obligation.parent) {

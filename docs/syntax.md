@@ -64,6 +64,13 @@ forward an import. Each file has access to the fixed prelude. Executable
 statements belong inside a body. Execution starts at `fn main() -> void` in
 the entry file. See [modules and visibility](../skills/some-lang/references/12-projects.md#121-modules-and-visibility).
 
+An import path omits the `.lang` suffix. A path starting with `./` or `../`
+selects a file relative to the importing module. A leading `/` selects an
+exact SDK export. Every other path must match a package export. For example,
+`import data/model;` requires the export `data/model` even when
+`./data/model.lang` exists. Use `import ./data/model;` to select that file.
+The same rules apply to `export import` and generated imports.
+
 Braces delimit blocks. Simple statements end with `;`. Comma-separated lists
 permit trailing commas. There is no automatic semicolon insertion. Redeclaration
 in the same scope is an error; an inner scope can shadow an outer name.

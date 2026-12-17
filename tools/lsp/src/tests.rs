@@ -698,3 +698,201 @@ fn builtin_names_resolve_to_their_sdk_declarations() {
         );
     }
 }
+
+#[test]
+fn named_table_headers_and_generated_code_use_their_own_locations() {
+    let snapshot = check(
+        "import /sql;\n/* 🦀 */ @(table)\nstruct Player { id: i64; }\n\
+         @(table) struct Team { id: i64; }\nfn main() -> void {}",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let declaration = snapshot
+        .definition(after(&snapshot, "/* 🦀 */ @(ta"))
+        .unwrap();
+    assert!(declaration.uri.path().ends_with("/sql/derive.lang"));
+    let source = std::fs::read_to_string(declaration.uri.to_file_path().unwrap()).unwrap();
+    let range = declaration.range;
+    let line = source.lines().nth(range.start.line as usize).unwrap();
+    assert_eq!(
+        &line[range.start.character as usize..range.end.character as usize],
+        "table"
+    );
+    // UTF-16 positions cover the annotation delimiters as well as its name.
+    for column in 9..=17 {
+        let at = Position::new(1, column);
+        assert_eq!(snapshot.definition(at).as_ref(), Some(&declaration));
+        assert_eq!(
+            snapshot.implementations(at, std::iter::once(&snapshot)),
+            std::slice::from_ref(&declaration)
+        );
+    }
+    let info = hover(&snapshot, "/* 🦀 */ @(ta");
+    assert!(
+        info.contains("fn table(") && info.contains("struct PlayerColumns"),
+        "{info}"
+    );
+    let one = snapshot
+        .expansion(Some(after(&snapshot, "struct Pla")))
+        .unwrap();
+    assert_eq!(one.name, "table");
+    assert_eq!(one.range.start, Position::new(1, 9));
+    assert!(one.text.contains("struct Player {") && one.text.contains("fn players<"));
+    assert!(!one.text.contains("Team") && !one.text.contains("fn main"));
+    let second = snapshot
+        .expansion(Some(after(&snapshot, "@(table")))
+        .unwrap();
+    assert!(second.text.contains("TeamColumns") && !second.text.contains("Player"));
+    assert!(snapshot
+        .expansion(Some(after(&snapshot, "fn main")))
+        .is_none());
+    let all = snapshot.expansion(None).unwrap();
+    assert!(
+        all.text.contains("fn main")
+            && all.text.contains("PlayerColumns")
+            && all.text.contains("TeamColumns")
+    );
+    assert!(!all.text.contains("@(table)") && !all.text.contains("__invoke"));
+}
+
+#[test]
+fn failed_and_disabled_headers_keep_unsaved_reexports_without_running_them() {
+    use some_lang::driver::editor::{self, MetaMode};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("main.lang");
+    let facade = root.join("ops.lang");
+    let actual = root.join("actual.lang");
+    let buffers = BTreeMap::from([
+        (main.clone(), "import ./ops as o;\n@(o::make) {}\nfn main() -> void {}".into()),
+        (facade, "export import ./actual;".into()),
+        (actual.clone(), "import /meta as m;\n// Documented in an unsaved buffer.\nexport fn make(f: &m::Fragment) -> Result<m::Expansion, m::Error> { Result::Err(m::error(\"rejected\")) }".into()),
+    ]);
+    let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let syntax = editor::transformation_syntax(&main, &buffers, &sdk).unwrap();
+    assert!(syntax.diagnostics.is_empty());
+    let disabled = editor::check_with_meta(&main, &buffers, &sdk, MetaMode::Off);
+    assert_eq!(disabled.diagnostics[0].code.code(), "I003");
+    let failed = editor::check(&main, &buffers, &sdk);
+    assert!(failed.diagnostics[0].message.contains("rejected"));
+    for report in [syntax, disabled, failed] {
+        let snapshot = Snapshot::new(report, BTreeMap::new());
+        let position = after(&snapshot, "@(o::ma");
+        let target = snapshot.definition(position).unwrap();
+        assert_eq!(target.uri.to_file_path().unwrap(), actual);
+        assert_eq!(target.range.start, Position::new(2, 10));
+        assert_eq!(implementations(&snapshot, "@(o::ma"), [target]);
+        assert!(hover(&snapshot, "@(o::ma").contains("Documented in an unsaved buffer"));
+        assert!(snapshot.expansion(Some(position)).is_none());
+        assert!(snapshot.expansion(None).is_none());
+    }
+}
+
+#[test]
+fn a_macro_path_does_not_resolve_to_a_shadowing_target_binding() {
+    let snapshot = check(
+        "import ./ops; fn main() -> void { let value = true; let x = @(value) {}; let y = value; }",
+        &[("ops.lang", "import /meta as m; export fn value(f: &m::Fragment) -> Result<m::Expansion, m::Error> { m::replace(m::text(\"42\")) }")],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert!(hover(&snapshot, "@(val").contains("fn value("));
+    assert!(implementations(&snapshot, "@(val")[0]
+        .uri
+        .path()
+        .ends_with("/ops.lang"));
+    assert_eq!(hover(&snapshot, "let y = val"), "let value: bool");
+    assert!(implementations(&snapshot, "let y = val").is_empty());
+}
+
+#[test]
+fn a_stack_exposes_intermediate_output_and_keeps_the_input_of_append() {
+    let snapshot = check(
+        r#"import /meta as m;
+@(|f| m::replace(m::text("struct Row {}")))
+@(|f| m::append([m::text("fn added() -> void {}")])) { replaced }
+fn main() -> void {}"#,
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let partial = snapshot
+        .expansion(Some(after(&snapshot, "m::repl")))
+        .unwrap();
+    assert_eq!(partial.text, "struct Row {}");
+    let final_step = snapshot
+        .expansion(Some(after(&snapshot, "m::app")))
+        .unwrap();
+    assert_eq!(final_step.text, "struct Row {}\n\nfn added() -> void {}");
+    assert_eq!(
+        snapshot
+            .expansion(Some(after(&snapshot, "replaced")))
+            .unwrap()
+            .text,
+        final_step.text
+    );
+}
+
+#[test]
+fn partially_copied_fragments_navigate_only_retained_source() {
+    let snapshot = check(
+        r#"import /meta as m;
+fn take(x: i64) -> i64 { x }
+fn main() -> void {
+    let kept = 42;
+    let discarded = true;
+    let n = @(|f| m::replace(m::slice(f, 0, 10))) {take(kept) discarded};
+}"#,
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert_eq!(hover(&snapshot, "{take"), "fn take(x: i64) -> i64");
+    assert_eq!(hover(&snapshot, "take(kep"), "let kept: i64");
+    assert!(snapshot
+        .definition(after(&snapshot, "kept) disc"))
+        .is_none());
+}
+
+#[test]
+fn a_retained_nested_header_has_its_own_preview() {
+    let snapshot = check(
+        r#"import ./ops as op;
+fn main() -> void { let n = @(op::keep) { @(op::number) {} }; }"#,
+        &[(
+            "ops.lang",
+            r#"import /meta as m;
+export fn keep(f: &m::Fragment) -> Result<m::Expansion, m::Error> { m::keep() }
+export fn number(f: &m::Fragment) -> Result<m::Expansion, m::Error> { m::replace(m::text("42")) }"#,
+        )],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert!(hover(&snapshot, "op::num").contains("fn number("));
+    let inner = snapshot
+        .expansion(Some(after(&snapshot, "op::num")))
+        .unwrap();
+    assert_eq!(inner.text, "42");
+    let outer = snapshot
+        .expansion(Some(after(&snapshot, "op::kee")))
+        .unwrap();
+    assert_eq!(outer.text.trim(), "@(op::number) {}");
+    let all = snapshot.expansion(None).unwrap();
+    assert!(all.text.contains("42") && !all.text.contains("@("));
+}

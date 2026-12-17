@@ -173,6 +173,37 @@ fn import_prefix_selects_the_sdk_package_or_sibling_with_the_same_name() {
 }
 
 #[test]
+fn package_subpaths_require_exact_exports_even_with_a_matching_local_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(dir, "packages/bridge/some.toml", LIBRARY);
+    write(
+        dir,
+        "packages/bridge/api.lang",
+        "export fn value() -> i64 { 2 }",
+    );
+    write(dir, "src/bridge/api.lang", "export fn value() -> i64 { 3 }");
+    write(
+        dir,
+        "src/app.lang",
+        "import bridge/api as api; fn main() -> void { print_i64(api::value()); }",
+    );
+    let missing = cli(dir, &["check"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let diagnostic = String::from_utf8_lossy(&missing.stderr);
+    assert!(diagnostic.contains("cannot resolve import 'bridge/api'"));
+    assert!(diagnostic.contains("./bridge/api"));
+
+    write(
+        dir,
+        "packages/bridge/some.toml",
+        &LIBRARY.replace("\"bridge\" =", "\"bridge/api\" ="),
+    );
+    assert_eq!(success(cli(dir, &["run"])), b"2");
+}
+
+#[test]
 fn sdk_files_are_private_until_exported() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

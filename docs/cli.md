@@ -30,7 +30,7 @@ before running Cargo.
 
 Packages that use [CMake targets](../skills/some-lang/references/10-ffi.md#106-configuring-a-shim-in-a-project)
 require CMake 3.20 or later and a C/C++ toolchain. This includes
-[`/net`](../std/net/README.md) and [SQLite](../packages/sqlite/README.md).
+[`/net`](../std/net/README.md) and [`/sqlite`](../std/sqlite/README.md).
 Keep the `.some-build/` directory beside the executable if the executable
 loads shared libraries from the package build.
 
@@ -67,6 +67,8 @@ some-lang run --manifest-path examples/some.toml --entry destructors
 An explicit source file uses project metadata only if you also pass
 `--manifest-path`. Repeat `--package-root DIR` to add local libraries.
 Use `--std-root DIR` to select a standard library with its own `some.toml`.
+Use `import ./model;` to read a file in the importing module's directory.
+Use `import model;` for an exact package export. A missing export is an error.
 See [modules, manifests, and dependencies](../skills/some-lang/references/12-projects.md).
 
 For [C bindings](../skills/some-lang/references/10-ffi.md), all four commands

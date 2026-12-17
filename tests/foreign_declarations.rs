@@ -156,7 +156,7 @@ fn module_binding_keeps_c_symbols_unique_and_unqualified() {
     std::fs::write(dir.path().join("lib.lang"), imported).unwrap();
     std::fs::write(
         &entry,
-        "import lib as lib; fn main() -> void { let n = unsafe { lib::lookup() }; }",
+        "import ./lib as lib; fn main() -> void { let n = unsafe { lib::lookup() }; }",
     )
     .unwrap();
     let loaded = compile_file(&mut SourceMap::new(), &entry, None).unwrap();
@@ -167,7 +167,7 @@ fn module_binding_keeps_c_symbols_unique_and_unqualified() {
     std::fs::write(dir.path().join("other.lang"), imported).unwrap();
     std::fs::write(
         &entry,
-        "import lib as a; import other as b; fn main() -> void {}",
+        "import ./lib as a; import ./other as b; fn main() -> void {}",
     )
     .unwrap();
     let errors = compile_file(&mut SourceMap::new(), &entry, None).unwrap_err();

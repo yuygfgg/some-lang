@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import ./crc as crc;
 
 fn crc32(data: &[u8]) -> u32 {
@@ -12,5 +13,5 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn main() -> void {
     if (crc32("123456789") != 0xcbf43926) { abort(); }
-    print("CRC32 OK\n");
+    @(fmt::println) { "CRC32 OK" };
 }

@@ -88,11 +88,11 @@ fn receiver_selectors_follow_import_visibility_and_preserve_call_order() {
             "export fn choose(x: i64, value: i64) -> i64 = value.choose { value + x }
                       fn private(value: i64) -> i64 = .hidden { value }",
         ),
-        ("api.lang", "export import ops as ops;"),
+        ("api.lang", "export import ./ops as ops;"),
         (
             "main.lang",
             r#"
-            import api as api;
+            import ./api as api;
             fn log(x: i64) -> i64 { print_i64(x); x }
             fn main() -> void { print_i64(log(2).api::ops::choose(log(1))); }
         "#,
@@ -101,12 +101,12 @@ fn receiver_selectors_follow_import_visibility_and_preserve_call_order() {
     assert_eq!(p.success(&["run"]), b"123");
     p.write(
         "main.lang",
-        "import ops as lib; fn main() -> void { let x = 1; x.lib::hidden(); }",
+        "import ./ops as lib; fn main() -> void { let x = 1; x.lib::hidden(); }",
     );
     p.rejected_at("main.lang", "does not export selector");
     p.write(
         "main.lang",
-        "import ops as lib; fn main() -> void { let x = 1; x.choose(7); }",
+        "import ./ops as lib; fn main() -> void { let x = 1; x.choose(7); }",
     );
     assert_eq!(p.invoke(&["check"]).0.code, EXIT_SOURCE_REJECTED);
 }
@@ -122,12 +122,12 @@ fn selector_ambiguity_is_local_to_a_use_across_imports() {
             "b.lang",
             "export fn second(value: i64) -> i64 = .label { 2 }",
         ),
-        ("main.lang", "import a; import b; fn main() -> void {}"),
+        ("main.lang", "import ./a; import ./b; fn main() -> void {}"),
     ]);
     p.success(&["check"]);
     p.write(
         "main.lang",
-        "import a; import b; fn main() -> void { let x = 1; x.label(); }",
+        "import ./a; import ./b; fn main() -> void { let x = 1; x.label(); }",
     );
     p.rejected_at("main.lang", "ambiguous receiver selector");
 }
@@ -249,7 +249,7 @@ fn qualified_types_constructors_patterns_generics_and_entry_main() {
         ),
         (
             "lib/api.lang",
-            "export import model as model;
+            "export import ./model as model;
             fn helper() -> i64 { 5 }
             export fn read(n: i64) -> i64 { helper() + n }
             fn main() -> void { abort(); }",
@@ -266,7 +266,7 @@ fn qualified_types_constructors_patterns_generics_and_entry_main() {
     for mode in ["mir", "schema", "analysis"] {
         assert!(!p.success(&["dump", mode]).is_empty(), "{mode}");
     }
-    p.write("main.lang", "import lib/api; fn other() -> void {}");
+    p.write("main.lang", "import ./lib/api; fn other() -> void {}");
     p.rejected_at("main.lang", "main");
 }
 
@@ -275,15 +275,15 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
     let p = Project::new(&[
         (
             "main.lang",
-            "import left; import right; fn main() -> void { print_i64(shared_value()); }",
+            "import ./left; import ./nested/right; fn main() -> void { print_i64(shared_value()); }",
         ),
         (
             "left.lang",
-            "export import common; export fn collide() -> void {}",
+            "export import ./common; export fn collide() -> void {}",
         ),
         (
-            "right.lang",
-            "export import ./common; export fn collide() -> void {}",
+            "nested/right.lang",
+            "export import ../common; export fn collide() -> void {}",
         ),
         ("common.lang", "export fn shared_value() -> i64 { 8 }"),
     ]);
@@ -299,7 +299,7 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
     );
     p.write(
         "main.lang",
-        "import left; import right; fn main() -> void { collide(); }",
+        "import ./left; import ./nested/right; fn main() -> void { collide(); }",
     );
     p.rejected_at("main.lang", "ambiguous name `collide`");
     let (outcome, sources) = p.invoke(&["check"]);
@@ -309,7 +309,7 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
     assert!(outcome.render(&sources).contains("left.lang"));
     p.write(
         "main.lang",
-        "import left; import right; fn main() -> void {
+        "import ./left; import ./nested/right; fn main() -> void {
         let collide = |n: i64| n + 1; print_i64(collide(8)); }",
     );
     assert_eq!(p.success(&["run"]), b"9");
@@ -322,15 +322,15 @@ fn visibility_and_reserved_names_apply_to_each_module() {
             "lib.lang",
             "fn hidden() -> void {} export fn visible() -> void {}",
         ),
-        ("facade.lang", "import lib;"),
+        ("facade.lang", "import ./lib;"),
     ]);
     for (imports, call, message) in [
-        ("import lib;", "hidden()", "hidden"),
-        ("import lib;", "lib::visible()", "lib"),
-        ("import lib as m;", "visible()", "visible"),
-        ("import lib as m;", "m::hidden()", "does not export"),
-        ("import lib as m;", "m::abort()", "does not export"),
-        ("import facade;", "visible()", "visible"),
+        ("import ./lib;", "hidden()", "hidden"),
+        ("import ./lib;", "lib::visible()", "lib"),
+        ("import ./lib as m;", "visible()", "visible"),
+        ("import ./lib as m;", "m::hidden()", "does not export"),
+        ("import ./lib as m;", "m::abort()", "does not export"),
+        ("import ./facade;", "visible()", "visible"),
     ] {
         p.write(
             "main.lang",
@@ -338,19 +338,19 @@ fn visibility_and_reserved_names_apply_to_each_module() {
         );
         p.rejected_at("main.lang", message);
     }
-    p.write("main.lang", "import lib; fn main() -> void {}");
+    p.write("main.lang", "import ./lib; fn main() -> void {}");
     for source in ["fn spawn() -> void {}", "struct Atomic {}"] {
         p.write("lib.lang", source);
         p.rejected_at("lib.lang", "reserved by the prelude");
     }
-    p.write("lib.lang", "import other as Atomic;");
+    p.write("lib.lang", "import ./other as Atomic;");
     p.rejected_at("lib.lang", "reserved by the prelude");
 }
 
 #[test]
 fn private_fields_keep_their_declaring_module_through_a_reexport() {
     let p = Project::new(&[
-        ("facade.lang", "export import model;"),
+        ("facade.lang", "export import ./model;"),
         (
             "model.lang",
             "export struct Ticket { public_id: i64; private secret: i64; }
@@ -363,7 +363,7 @@ fn private_fields_keep_their_declaring_module_through_a_reexport() {
         ),
         (
             "main.lang",
-            "import facade as api;
+            "import ./facade as api;
              fn main() -> void { let t = api::ticket(); print_i64(t.public_id); print_i64(api::value(t)); }",
         ),
     ]);
@@ -376,7 +376,7 @@ fn private_fields_keep_their_declaring_module_through_a_reexport() {
     ] {
         p.write(
             "main.lang",
-            &format!("import facade as api; fn main() -> void {{ {body} }}"),
+            &format!("import ./facade as api; fn main() -> void {{ {body} }}"),
         );
         p.rejected_at("main.lang", "field");
     }
@@ -389,11 +389,11 @@ fn qualified_paths_report_both_alias_and_type_candidates() {
         ("model.lang", "export enum E { F(i64) }"),
         ("lib.lang", "export fn F(x: i64) -> i64 { 100 + x }"),
     ]);
-    for declaration in ["enum E { F(i64) }", "import model;"] {
+    for declaration in ["enum E { F(i64) }", "import ./model;"] {
         p.write(
             "main.lang",
             &format!(
-                "import lib as E; {declaration}
+                "import ./lib as E; {declaration}
             fn main() -> void {{ let x = E::F(3); }}"
             ),
         );
@@ -405,12 +405,12 @@ fn qualified_paths_report_both_alias_and_type_candidates() {
 
 #[test]
 fn import_errors_escape_controls_in_paths() {
-    let p = Project::new(&[("main.lang", "import missing;")]);
+    let p = Project::new(&[("main.lang", "import ./missing;")]);
     let dir = p.0.path().join("line\nbreak\u{1b}");
     fs::create_dir(&dir).unwrap();
     let entry = dir.join("main.lang");
     for import in ["missing", "main"] {
-        fs::write(&entry, format!("import {import};")).unwrap();
+        fs::write(&entry, format!("import ./{import};")).unwrap();
         let mut sources = SourceMap::new();
         let args = ["check".into(), entry.to_string_lossy().into_owned()];
         let outcome = SomeLangDriver::new(&mut sources, args).run();
@@ -423,7 +423,7 @@ fn import_errors_escape_controls_in_paths() {
 #[test]
 fn dependency_errors_and_aborts_keep_their_file_ids() {
     let p = Project::new(&[
-        ("main.lang", "import lib; fn main() -> void { do_it(); }"),
+        ("main.lang", "import ./lib; fn main() -> void { do_it(); }"),
         ("lib.lang", "export fn do_it() -> void {\n abort();\n}"),
     ]);
     let (outcome, sources) = p.invoke(&["run"]);
@@ -450,9 +450,9 @@ fn dependency_errors_and_aborts_keep_their_file_ids() {
         .file_name(label.span.file)
         .unwrap()
         .ends_with("main.lang")));
-    p.write("lib.lang", "import missing;");
+    p.write("lib.lang", "import ./missing;");
     p.rejected_at("lib.lang", "cannot resolve import");
-    p.write("lib.lang", "import main;");
+    p.write("lib.lang", "import ./main;");
     p.rejected_at("lib.lang", "import cycle");
 }
 
@@ -461,11 +461,11 @@ fn capability_analysis_follows_loans_across_module_boundaries() {
     let p = Project::new(&[
         (
             "main.lang",
-            "import client; fn main() -> void { client(); }",
+            "import ./client; fn main() -> void { client(); }",
         ),
         (
             "client.lang",
-            "import borrow; export fn client() -> void {
+            "import ./borrow; export fn client() -> void {
             let @x: i64 = 1; let parent = &mut x; let child = lend(&mut *parent);
             *parent = 2; *child = 3;
         }",
@@ -497,6 +497,35 @@ fn capability_analysis_follows_loans_across_module_boundaries() {
 }
 
 #[test]
+fn bare_paths_never_load_files_next_to_the_importer() {
+    let p = Project::new(&[
+        ("lib.lang", "export fn value() -> i64 { 7 }"),
+        ("nested/lib.lang", "export fn value() -> i64 { 8 }"),
+    ]);
+    for (path, expected) in [("lib", b"7"), ("nested/lib", b"8")] {
+        for prefix in ["import", "export import"] {
+            p.write(
+                "main.lang",
+                &format!(
+                    "{prefix} {path} as local; fn main() -> void {{ print_i64(local::value()); }}"
+                ),
+            );
+            p.rejected_at(
+                "main.lang",
+                &format!("no package exports this module. Use './{path}'"),
+            );
+        }
+        p.write(
+            "main.lang",
+            &format!(
+                "import ./{path} as local; fn main() -> void {{ print_i64(local::value()); }}"
+            ),
+        );
+        assert_eq!(p.success(&["run"]), expected);
+    }
+}
+
+#[test]
 fn bundled_sdk_imports_require_an_exact_export() {
     let p = Project::new(&[("main.lang", "import /fmt/fmt; fn main() -> void {}")]);
     p.rejected_at("main.lang", "cannot resolve import '/fmt/fmt'");
@@ -507,7 +536,7 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
     let p = Project::new(&[
         (
             "main.lang",
-            "import nested/lib; fn main() -> void { go(); }",
+            "import ./nested/lib; fn main() -> void { go(); }",
         ),
         (
             "nested/lib.lang",
@@ -559,18 +588,22 @@ fn splitting_the_row_pipeline_preserves_its_output() {
     let p = Project::new(&[("main.lang", original)]);
     let expected = p.success(&["run"]);
 
-    let (library, main) = original.split_once("fn main()").unwrap();
+    let (imports, body) = original.split_at(original.find("\nenum RowGroup").unwrap());
+    let (library, main) = body.split_once("fn main()").unwrap();
     let (types, processing) = library.split_once("fn expect(").unwrap();
     let types = types
         .replace("\nstruct ", "\nexport struct ")
         .replace("\nenum ", "\nexport enum ");
-    let mut processing = format!("import types;\nfn expect({processing}");
-    for name in ["expect", "expect_contents", "print_line", "run_pipeline"] {
+    let mut processing = format!("import ./types;\nfn expect({processing}");
+    for name in ["expect", "expect_contents", "run_pipeline"] {
         processing = processing.replace(&format!("fn {name}("), &format!("export fn {name}("));
     }
     p.write("types.lang", &types);
     p.write("processing.lang", &processing);
-    p.write("main.lang", &format!("import processing;\nfn main(){main}"));
+    p.write(
+        "main.lang",
+        &format!("{imports}\nimport ./processing;\nfn main(){main}"),
+    );
     assert_eq!(p.success(&["run"]), expected);
 }
 

@@ -146,17 +146,21 @@ fn record_field(record: &ObservedValue, field: FieldId) -> &ObservedValue {
     &components[index]
 }
 
+fn entry_type(compiled: &CompiledProgram, name: &str) -> TypeDefId {
+    // The compiler qualifies declarations when the example imports modules.
+    let defs = &compiled.definitions;
+    defs.type_names()
+        .find_map(|(symbol, id)| {
+            let local = defs.symbol_name(symbol)?.rsplit("::").next()?;
+            (local == name && defs.type_def(id)?.span.file == compiled.file).then_some(id)
+        })
+        .unwrap_or_else(|| panic!("missing entry type {name}"))
+}
+
 fn field_id(compiled: &CompiledProgram, type_name: &str, field_name: &str) -> FieldId {
-    let definition = compiled
+    compiled
         .definitions
-        .type_by_name(type_name)
-        .unwrap_or_else(|| panic!("missing type {type_name}"));
-    let symbol = compiled
-        .definitions
-        .symbol_id(field_name)
-        .unwrap_or_else(|| panic!("missing symbol {field_name}"));
-    definition
-        .field_by_symbol(symbol)
+        .field_by_name(entry_type(compiled, type_name), field_name)
         .unwrap_or_else(|| panic!("{type_name} has no field {field_name}"))
         .id
 }
@@ -372,10 +376,7 @@ fn full_row_pipeline_executes_with_standard_output_and_a_concrete_trace() {
     );
 
     // Audit values are read from the returned report's concrete Audit record.
-    let audit_def = compiled
-        .definitions
-        .type_def_id("Audit")
-        .expect("Audit type definition");
+    let audit_def = entry_type(compiled, "Audit");
     let audit = find_record(report_value, audit_def).expect("returned Audit record is observable");
     let routed = integer(record_field(audit, field_id(compiled, "Audit", "routed")));
     let zipped_pairs = integer(record_field(

@@ -55,6 +55,32 @@ fn unsaved_imports_keep_their_identity_and_original_syntax() {
 }
 
 #[test]
+fn an_unsaved_sibling_is_available_only_by_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let entry = root.join("main.lang");
+    let sibling = root.join("model.lang");
+    let check_import = |path: &str| {
+        let buffers = BTreeMap::from([
+            (
+                entry.clone(),
+                format!("import {path}; fn main() -> void {{ run(); }}"),
+            ),
+            (sibling.clone(), "export fn run() -> void {}".into()),
+        ]);
+        check(&entry, &buffers, std_root())
+    };
+    let missing = check_import("model");
+    assert!(missing.program.is_none());
+    assert!(missing.diagnostics[0]
+        .message
+        .contains("no package exports"));
+    let local = check_import("./model");
+    assert!(local.diagnostics.is_empty(), "{:?}", local.diagnostics);
+    assert_eq!(local.imports[&ENTRY].len(), 1);
+}
+
+#[test]
 fn a_broken_manifest_does_not_hide_entry_syntax() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("some.toml"), "invalid = ").unwrap();
@@ -342,4 +368,50 @@ fn only_a_transformation_that_calls_c_needs_full_mode() {
         assert!(full.diagnostics.is_empty(), "{:?}", full.diagnostics);
         assert!(full.program.is_some());
     }
+}
+
+#[test]
+fn consecutive_calls_share_checked_code_but_keep_independent_inputs_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let entry = root.join("main.lang");
+    let main = "import ./ops; @(derive) {struct First {}} @(derive) {invalid}";
+    let ops = r#"
+        import /meta as m;
+        export fn derive(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+            if (len(m::bytes(f)) < 8) {
+                return Result::Err(m::error_at(f, "short declaration"));
+            }
+            m::append([m::text("fn added() -> void {}")])
+        }"#;
+    let buffers = BTreeMap::from([
+        (entry.clone(), main.into()),
+        (root.join("ops.lang"), ops.into()),
+    ]);
+    let report = check(&entry, &buffers, std_root());
+    let error = &report.diagnostics[0];
+    assert!(error.message.contains("short declaration"), "{error:?}");
+    assert_eq!(report.sources.span_text(error.primary), Some("invalid"));
+    assert_eq!(report.sites.len(), 2);
+    let first = &report.sites[0];
+    let second = &report.sites[1];
+    let output = &report.expansions[&first.headers[0].expression];
+    assert_eq!(output.replacement, None);
+    assert_eq!(output.items, ["fn added() -> void {}"]);
+    assert!(!report
+        .expansions
+        .contains_key(&second.headers[0].expression));
+    assert!(error
+        .related
+        .iter()
+        .any(|label| label.span == second.headers[0].expression));
+    assert_eq!(
+        report
+            .sources
+            .iter_files()
+            .filter(|(_, file)| file.name().ends_with("<expansion-1>")
+                || file.name().ends_with("<expansion-2>"))
+            .count(),
+        1
+    );
 }

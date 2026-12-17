@@ -1,5 +1,5 @@
-//! Each expansion is a separate checked program. Only immutable expanded
-//! module snapshots are shared between roots, never binding or impl tables.
+//! Each expansion runs in a new interpreter. Consecutive calls to the same
+//! named transformation in one round can reuse its checked wrapper.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +12,7 @@ use super::{
     editor::{self, MetaMode, ENTRY},
     execute_checked_with_location, load_file,
     services::{Expansion, Fragment, Services, MAX_PACKET},
-    CompileFailure, CompileStage, Execution, Packages, Root,
+    CheckedProgram, CompileFailure, CompileStage, Execution, Packages, Root,
 };
 use crate::{
     analysis::AnalysisLimits,
@@ -22,7 +22,7 @@ use crate::{
     frontend::{
         ast,
         lexer::lex,
-        parser::{parse_fragment, parse_lexed, Category, ParseOutput, Site},
+        parser::{parse_fragment, parse_lexed, Category, Header, ParseOutput, Site},
         token::TokenKind,
     },
     ids::{FileId, Span},
@@ -191,6 +191,9 @@ impl<'a> Session<'a> {
             // Preserve the unexpanded syntax if evaluation fails. On success
             // the final syntax replaces it before name qualification begins.
             if let Some(report) = self.target_report() {
+                if original == ENTRY {
+                    report.record_sites(sources, &parsed.sites);
+                }
                 if file == original || parsed.sites.is_empty() {
                     report.parsed.remove(&original);
                     report.parsed.insert(file, parsed.file.clone());
@@ -233,7 +236,7 @@ impl<'a> Session<'a> {
                         "source transformations are disabled in the editor",
                     ));
                 }
-                if Instant::now() >= editor.deadline {
+                if editor.remaining.is_zero() {
                     return Err(limit(first.span, "editor transformation deadline exceeded"));
                 }
             }
@@ -270,6 +273,7 @@ impl<'a> Session<'a> {
         let file = module.span.file;
         let mut output = Snapshot::default();
         let mut items = Vec::new();
+        let mut previous = None;
         let mut offset = 0;
         for site in sites {
             output.copy(sources, Span::new(file, offset, site.span.start));
@@ -282,11 +286,19 @@ impl<'a> Session<'a> {
                 text: sources.span_text(input).unwrap().to_owned(),
                 origins: vec![(0..input.len() as usize, Some(input))],
             };
-            let mut responsible = site.headers[0];
+            let mut responsible = site.headers[0].expression;
             let mut headers = site.headers.into_iter().peekable();
-            while let Some(header) = headers.next() {
+            while let Some(call) = headers.next() {
+                let header = call.expression;
                 let result = self
-                    .invoke(sources, path, &module.imports, header, &primary)
+                    .invoke(
+                        sources,
+                        path,
+                        &module.imports,
+                        call,
+                        &primary,
+                        &mut previous,
+                    )
                     .map_err(|mut err| {
                         for diagnostic in &mut err.diagnostics {
                             diagnostic.related.push(RelatedSpan::new(
@@ -301,6 +313,9 @@ impl<'a> Session<'a> {
                     if part.text.len() > MAX_PACKET || self.generated > MAX_GENERATED {
                         return Err(limit(header, "generated source size limit exceeded"));
                     }
+                }
+                if let Some(editor) = &mut self.editor {
+                    editor.report.record_expansion(sources, header, &result);
                 }
                 if let Some(mut replacement) = result.primary {
                     // A later transformation may copy generated text. Its
@@ -349,9 +364,11 @@ impl<'a> Session<'a> {
         sources: &mut SourceMap,
         path: &Path,
         imports: &[ast::Import],
-        header: Span,
+        call: Header,
         input: &Fragment,
+        previous: &mut Option<(Span, CheckedProgram)>,
     ) -> Result<Expansion, CompileFailure> {
+        let header = call.expression;
         self.invocations += 1;
         if self.invocations > MAX_INVOCATIONS {
             return Err(limit(
@@ -359,6 +376,31 @@ impl<'a> Session<'a> {
                 "source transformation invocation limit exceeded",
             ));
         }
+        // Only a plain path in the original source has the same meaning at
+        // both sites. Generated names can have distinct hygiene marks and a
+        // computed header can itself invoke other transformations.
+        let reusable = call.name.is_some() && sources.origin(header).is_none();
+        let hit = previous
+            .take()
+            .filter(|(last, _)| reusable && sources.span_text(*last) == sources.span_text(header));
+        let checked = match hit {
+            Some((_, checked)) => checked,
+            None => self.check_header(sources, path, imports, header)?,
+        };
+        let result = self.execute_header(&checked, header, input);
+        if reusable {
+            *previous = Some((header, checked));
+        }
+        result
+    }
+
+    fn check_header(
+        &mut self,
+        sources: &mut SourceMap,
+        path: &Path,
+        imports: &[ast::Import],
+        header: Span,
+    ) -> Result<CheckedProgram, CompileFailure> {
         // Use a sibling path for relative imports. No declarations from the
         // unfinished target (including locals and generic parameters) enter it.
         let entry = path.with_file_name(format!("<expansion-{}>", self.invocations));
@@ -393,17 +435,28 @@ fn __invoke() -> void {
         )?;
         self.wrappers.insert(id, path.to_owned());
         let program = compile_loaded(sources, id, &entry, self)?;
-        let checked =
-            check_root(program, &AnalysisLimits::default(), Root::Expansion).map_err(failure)?;
+        check_root(program, &AnalysisLimits::default(), Root::Expansion).map_err(failure)
+    }
+
+    fn execute_header(
+        &mut self,
+        checked: &CheckedProgram,
+        header: Span,
+        input: &Fragment,
+    ) -> Result<Expansion, CompileFailure> {
         // Compiling a nested header may already have allocated fresh names.
         let mut services = Services::new(input.clone(), self.fresh, header);
-        let deadline = self.editor.as_ref().map_or_else(
-            || Instant::now() + Duration::from_secs(60),
-            |editor| editor.deadline,
-        );
+        // Static checking has its own work limits. Charge only execution,
+        // including host startup, to the shared editor execution budget.
+        let started = Instant::now();
+        let deadline = started
+            + self
+                .editor
+                .as_ref()
+                .map_or(Duration::from_secs(60), |e| e.remaining);
         let editor_mode = self.editor.as_ref().map(|e| e.meta);
         let (outcome, location) = execute_checked_with_location(
-            &checked,
+            checked,
             EXECUTION_LIMITS,
             self.link,
             Execution::Expand {
@@ -413,6 +466,9 @@ fn __invoke() -> void {
                 editor_mode,
             },
         );
+        if let Some(editor) = &mut self.editor {
+            editor.remaining = editor.remaining.saturating_sub(started.elapsed());
+        }
         match outcome {
             ExecutionOutcome::Returned { .. } => {
                 let (result, fresh) = services.finish().map_err(failure)?;

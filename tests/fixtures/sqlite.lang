@@ -1,4 +1,4 @@
-import sqlite as db;
+import /sqlite as db;
 import /unwrap;
 
 fn require(ok: bool) -> void { if (!ok) { abort(); } }

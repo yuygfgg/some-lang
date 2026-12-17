@@ -109,6 +109,8 @@ struct Native {
 pub(crate) struct CmakeTarget {
     #[serde(skip)]
     pub source: PackageSource,
+    #[serde(skip)]
+    pub package_root: PathBuf,
     pub path: PathBuf,
     pub target: String,
     #[serde(default)]
@@ -336,13 +338,16 @@ impl Packages {
     }
 
     pub fn resolve_import(&self, name: &str, directory: &Path) -> Result<PathBuf, String> {
-        match self.exports.get(name) {
-            Some(path) => Ok(path.clone()),
-            None if name.starts_with('/') => Err(format!(
-                "cannot resolve import '{name}': the selected SDK does not export this module"
-            )),
-            None => Ok(directory.join(name).with_extension("lang")),
+        if name.starts_with("./") || name.starts_with("../") {
+            return Ok(directory.join(name).with_extension("lang"));
         }
+        self.exports.get(name).cloned().ok_or_else(|| {
+            if name.starts_with('/') {
+                format!("cannot resolve import '{name}': the selected SDK does not export this module")
+            } else {
+                format!("cannot resolve import '{name}': no package exports this module. Use './{name}' for a relative import")
+            }
+        })
     }
 
     pub fn visit(&mut self, source: &Path) {
@@ -388,6 +393,7 @@ impl Packages {
     ) -> Result<(), String> {
         for target in &mut manifest.native.cmake {
             target.source = source;
+            target.package_root = manifest.package.root.clone();
         }
         if manifest.project.is_some() {
             self.active.insert(path.clone());

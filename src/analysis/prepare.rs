@@ -159,13 +159,16 @@ pub struct RoleAllocator {
 }
 
 impl RoleAllocator {
-    /// Reserve new layout roles beyond every prepared slot and its storage.
+    /// Reserve roles for later field and recursive layouts after the prepared roles.
     fn reserve_shape_fields(&mut self, shape: &ContextShape) {
         for (slot, footprint) in shape.slot_footprints() {
             self.next.slot = self.next.slot.max(slot.raw_u64() + 1);
             for storage in footprint {
                 self.next.storage = self.next.storage.max(storage.raw_u64() + 1);
             }
+        }
+        if let Some(loan) = shape.loan_modes().keys().next_back() {
+            self.next.loan = self.next.loan.max(loan.raw_u64() + 1);
         }
         for allocation in shape.storage_allocations().values() {
             self.next.allocation = self.next.allocation.max(allocation.raw_u64() + 1);
@@ -2688,6 +2691,19 @@ fn definition_substitution(
         .collect()
 }
 
+/// Resolve a captured type without allocating new types during analysis.
+/// An erased callable can carry fewer bindings than the enclosing function.
+pub(super) fn concrete_capture_type(
+    types: &TypeInterner,
+    ty: TypeId,
+    bindings: &BTreeMap<GenericParamId, TypeId>,
+) -> Option<TypeId> {
+    let ty = substitute_shape_type(types, ty, bindings)?;
+    let mut remaining = BTreeSet::new();
+    collect_type_generic_params(types, ty, &mut remaining, &mut BTreeSet::new());
+    remaining.is_empty().then_some(ty)
+}
+
 /// Apply a substitution without interning any new type.
 ///
 /// Preparation only has an immutable type table, so a substituted shape is
@@ -3849,10 +3865,14 @@ pub fn prepare_body_shape_with_constants(
     })
 }
 
+/// Additional layouts use the same template for every type substitution.
+pub(crate) type ActivationLayouts = BTreeMap<BodyId, Vec<PreparedBodyShape>>;
+
 /// Immutable prepared-shape table keyed by body, with a substitution cache.
 #[derive(Clone, Debug, Default)]
 pub struct PreparedBodyShapeTable {
-    pub(super) field_allocator: RoleAllocator,
+    pub(crate) field_allocator: RoleAllocator,
+    pub(crate) activations: ActivationLayouts,
     pub(crate) foreign_callbacks: BTreeSet<BodyId>,
     pub(crate) opaque_may_park: BTreeSet<BodyId>,
     pub(crate) destructors: BTreeMap<crate::ids::TypeDefId, (BodyId, LoanRoleId)>,
@@ -3878,6 +3898,16 @@ impl PreparedBodyShapeTable {
     /// Resolve a prepared body shape.
     pub fn get(&self, body: BodyId) -> Option<&PreparedBodyShape> {
         self.entries.get(&body)
+    }
+
+    /// Index zero is the original layout. A reentrant activation can borrow
+    /// from a suspended local in that layout and needs distinct roles.
+    pub(crate) fn activation(&self, body: BodyId, index: usize) -> Option<&PreparedBodyShape> {
+        if index == 0 {
+            self.get(body)
+        } else {
+            self.activations.get(&body)?.get(index - 1)
+        }
     }
 
     /// Iterate prepared bodies in body order.

@@ -85,6 +85,51 @@ fn indexed_array_fields_use_the_borrow_of_the_enclosing_record() {
 }
 
 #[test]
+fn moving_array_elements_initializes_their_record_and_tuple_fields() {
+    let source = r#"
+        struct Name { bytes: Array<u8>; }
+        fn main() -> void {
+            let entries = [(1, Name { bytes: [65] }), (2, Name { bytes: [66] })];
+            for (entry in move entries) {
+                let name = &entry.1;
+                print_i64(entry.0);
+                print(&(*name).bytes[..]);
+            }
+        }
+    "#;
+    assert_eq!(program::run("owned_element_fields.lang", source), b"1A2B");
+    for change in ["let bytes = move entry.1.bytes;", "let old = move entry;"] {
+        check_capability_rejection(
+            "owned_element_borrow.lang",
+            &source.replace("print_i64(entry.0);", change),
+        );
+    }
+}
+
+#[test]
+fn a_slice_through_a_record_reference_preserves_the_array_field() {
+    let source = r#"
+        struct Entry { name: Array<u8>; }
+        struct Table { entries: Array<Entry>; }
+        fn show(table: &Table) -> void {
+            for (entry in &(*table).entries[..]) {
+                let bytes = &(*entry).name;
+                print(&bytes[..]);
+            }
+        }
+        fn main() -> void {
+            let t = Table { entries: [Entry { name: [65] }, Entry { name: [66] }] };
+            show(&t);
+        }
+    "#;
+    assert_eq!(program::run("borrowed_element_fields.lang", source), b"AB");
+    check_capability_rejection(
+        "shared_element_reborrow.lang",
+        &source.replace("let bytes = &", "let bytes = &mut "),
+    );
+}
+
+#[test]
 fn indexed_repairs_resolve_the_same_family_as_the_move() {
     let program = r#"
         struct State { items: Array<i64>; }

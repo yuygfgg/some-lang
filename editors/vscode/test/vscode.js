@@ -20,6 +20,12 @@ fn main() -> void {
 }
 `;
 
+const tableExample = `import /sql;
+@(table)
+struct Player { id: i64; }
+fn main() -> void {}
+`;
+
 const matrixExample = `fn main() -> void {
     let @matrix = matrix_from_values(1, 1, [7]);
     let layout = RowLayout { first: 0, count: 1, step: 1 };
@@ -51,6 +57,55 @@ async function expectError(uri, expected) {
         await delay(50);
     }
     assert.fail(`Expected error: ${expected}. Got ${JSON.stringify(vscode.languages.getDiagnostics(uri))}`);
+}
+
+async function preview(editor, command) {
+    const before = editor.document.getText();
+    await vscode.commands.executeCommand(command);
+    const side = vscode.window.visibleTextEditors.find(e => e.document.uri.scheme === "some-lang-expansion");
+    assert.ok(side, `Expected a preview for ${command}`);
+    assert.notEqual(side.viewColumn, editor.viewColumn);
+    assert.equal(side.document.languageId, "some-lang");
+    assert.notEqual(vscode.workspace.fs.isWritableFileSystem(side.document.uri.scheme), true);
+    assert.equal(vscode.window.activeTextEditor.document, editor.document);
+    assert.equal(editor.document.getText(), before);
+    assert.ok(editor.document.isDirty, "Showing an expansion must not save the source");
+    return side;
+}
+
+async function checkExpansions(editor, execute, replace) {
+    const doc = editor.document;
+    await replace(0, doc.getText().length, tableExample);
+    const at = doc.positionAt(tableExample.indexOf("table") + 2);
+    const root = vscode.workspace.getConfiguration("some-lang.server").get("stdRoot");
+    for (const command of ["executeDefinitionProvider", "executeImplementationProvider"]) {
+        const targets = await execute(command, at);
+        assert.equal(targets.length, 1, `Expected one table target for ${command}`);
+        const [{ uri, range }] = targets;
+        assert.equal(uri.fsPath, path.join(root, "sql", "derive.lang"));
+        const target = await vscode.workspace.openTextDocument(uri);
+        assert.equal(target.getText(range), "table");
+    }
+    const hover = await execute("executeHoverProvider", at);
+    assert.match(hover[0].contents[0].value, /\btable\b/);
+
+    editor.selection = new vscode.Selection(at, at);
+    const macro = await preview(editor, "some-lang.showExpansion");
+    assert.match(macro.document.getText(), /struct Player\b/);
+    assert.match(macro.document.getText(), /struct PlayerColumns\b/);
+    assert.doesNotMatch(macro.document.getText(), /fn main\b/);
+    const whole = await preview(editor, "some-lang.showExpandedDocument");
+    assert.match(whole.document.getText(), /struct PlayerColumns\b/);
+    assert.match(whole.document.getText(), /fn main\b/);
+
+    await replace(tableExample.indexOf("Player"), "Player".length, "Member");
+    editor.selection = new vscode.Selection(at, at);
+    const updated = await preview(editor, "some-lang.showExpansion");
+    assert.match(updated.document.getText(), /struct MemberColumns\b/);
+    assert.doesNotMatch(updated.document.getText(), /PlayerColumns/);
+    await vscode.window.showTextDocument(updated.document, updated.viewColumn);
+    await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+    await vscode.window.showTextDocument(doc, editor.viewColumn);
 }
 
 exports.run = async function run() {
@@ -110,6 +165,7 @@ exports.run = async function run() {
     assert.equal(diagnostic.range.start.line, 2);
     await replace(transformed.indexOf("false"), 5, "42");
     await expectError(uri, false);
+    await checkExpansions(editor, execute, replace);
     await replace(0, doc.getText().length, matrixExample);
     await doc.save();
     const matrix = await followBuiltin(doc, "try_row_layout", "matrix.lang");

@@ -31,7 +31,6 @@ use crate::analysis::facts::{
     SharedLoanSummary,
 };
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
-use crate::analysis::query;
 use crate::analysis::shape::{BorrowRoles, ContextShape, FieldStep};
 use crate::analysis::state::{AbstractState, BaseState};
 use crate::diagnostic::CapabilityCode as Code;
@@ -645,8 +644,8 @@ pub fn transfer_intrinsic_call(
         ) {
             return CheckedEdges::bad_with_reason(reason);
         }
-        install_intrinsic_result_fields(shape, body, destination, &mut must);
         if let Some(slot) = slot_for_place(shape, body, destination) {
+            install_result_fields(shape, slot, &mut must);
             set_array_emptiness(shape, &mut must, slot, |_| call == IntrinsicCall::Array);
         }
         if call == IntrinsicCall::SharedTryClaim {
@@ -790,20 +789,10 @@ pub(super) fn finish_worker(
     Some(output)
 }
 
-/// Mark the non-variant field components of an intrinsic result as full.
-///
-/// An intrinsic such as `split_at` returns a tuple whose fields the lowering
-/// destructures later. The intrinsic transfer itself has no per-field operand
-/// list, so install the declared components explicitly.
-fn install_intrinsic_result_fields(
-    shape: &ContextShape,
-    body: &TypedBody,
-    destination: PlaceId,
-    must: &mut MustSet,
-) {
-    let Some(slot) = slot_for_place(shape, body, destination) else {
-        return;
-    };
+/// An intrinsic result or a dynamically selected array element has no
+/// field operands to transfer. Materialize the fields of its complete value
+/// so a subsequent move carries both their presence and their storage.
+fn install_result_fields(shape: &ContextShape, slot: SlotId, must: &mut MustSet) {
     // Only non-variant tuple/record components are installed explicitly. An
     // enum result may be any variant; the following `SwitchTag` selects the
     // executable arm, and the whole `Full` guarantee covers its payload through
@@ -4889,9 +4878,7 @@ pub fn transfer_terminator(
             let exits = return_exits(shape, body, input);
             for (label, state) in &exits {
                 let allow_error_vacancy = matches!(label, ExitLabel::Err);
-                if let Some(slot) =
-                    unrestored_parameter(state, shape.exit_obligations(), allow_error_vacancy)
-                {
+                if let Some(slot) = unrestored_parameter(state, shape, allow_error_vacancy) {
                     return CheckedEdges::bad_with_reason(diagnostics::restoration_failure(
                         shape,
                         body,
@@ -5189,10 +5176,10 @@ fn return_exits(
 /// slot to check here.
 fn unrestored_parameter(
     state: &AbstractState,
-    obligations: &[query::ExitObligation],
+    shape: &ContextShape,
     allow_error_vacancy: bool,
 ) -> Option<SlotId> {
-    for obligation in obligations {
+    for obligation in shape.exit_obligations() {
         let allow_vacant = allow_error_vacancy && obligation.permits_error_vacancy();
         for (_, base) in state.iter() {
             let BaseState::Reachable { may, must } = base else {
@@ -5221,10 +5208,15 @@ fn unrestored_parameter(
                     if !held.contains(loan) {
                         continue;
                     }
-                    if must.contains(&MustFact::full(*target)) {
+                    // A reference to a field keeps that field's identity across
+                    // calls. Check the same subtree as an explicit parameter drop.
+                    if reference_target_full(shape, must, *target) {
                         continue;
                     }
-                    if allow_vacant && must.contains(&MustFact::vacant(*target)) {
+                    if allow_vacant
+                        && (must.contains(&MustFact::vacant(*target))
+                            || must.contains(&MustFact::field_vacant(*target)))
+                    {
                         continue;
                     }
                     return Some(obligation.slot);
@@ -8742,6 +8734,7 @@ fn move_element(
         must.insert(MustFact::full(destination));
         must.insert(MustFact::owns(destination));
         must.insert(MustFact::can_read(destination));
+        install_result_fields(shape, destination, must);
     }
 
     // Record the consumed member and the possible family loss.
@@ -9028,10 +9021,22 @@ fn borrow(
             return None;
         }
         let holder = shape.direct_local_slot(place.base)?;
-        let array = dereference_target_slot(shape, may, must, holder).ok()?;
-        shape
-            .is_owned_array_slot(array)
-            .then_some((array, Some(holder)))
+        let target = dereference_target_slot(shape, may, must, holder).ok()?;
+        // A slice of a record field pins the entire record, so the loan's
+        // target need not itself be the array. Its origin still identifies
+        // an element borrow. Retain the original target and access grant.
+        if !shape.is_owned_array_slot(target) {
+            let loans = loans_held_by(may, holder);
+            if loans.is_empty()
+                || !loans.into_iter().all(|loan| {
+                    local_borrow_source(shape, body, loan)
+                        .is_some_and(|source| shape.is_element_place(source))
+                })
+            {
+                return None;
+            }
+        }
+        Some((target, Some(holder)))
     });
     let (Some((target, source_base)), Some((destination, _))) =
         (borrowed, place_slot(shape, body, may, must, destination))
@@ -9287,6 +9292,7 @@ fn borrow(
             must.remove(&MustFact::can_write(*capture));
         }
     }
+    let fields = shape.field_descendants(target);
     if mode == RefMode::Exclusive {
         // An exclusive reference to a containing value can mutate any
         // nested handle. A borrow of an element can change the enclosing
@@ -9295,32 +9301,16 @@ fn borrow(
         if shape.is_element_place(source) {
             set_array_emptiness(shape, must, target, |_| false);
         }
-        for child in shape.field_descendants(target) {
+        for &child in &fields {
             set_array_emptiness(shape, must, child, |_| false);
         }
     }
-    if shape.is_owned_array_slot(target) {
-        for child in shape.field_descendants(target) {
-            must.remove(&MustFact::can_write(child));
-            if mode == RefMode::Exclusive {
-                must.remove(&MustFact::can_read(child));
-            }
-        }
-    }
-    match mode {
-        RefMode::Exclusive => {
-            must.remove(&MustFact::can_read(target));
-            must.remove(&MustFact::can_write(target));
-            if let Some(parent) = element_parent {
-                must.remove(&MustFact::can_read(parent));
-                must.remove(&MustFact::can_write(parent));
-            }
-        }
-        RefMode::Shared => {
-            must.remove(&MustFact::can_write(target));
-            if let Some(parent) = element_parent {
-                must.remove(&MustFact::can_write(parent));
-            }
+    // A whole-value loan covers the prepared fields as well as the root.
+    // Access through the reference remains available through its loan.
+    for slot in std::iter::once(target).chain(fields).chain(element_parent) {
+        must.remove(&MustFact::can_write(slot));
+        if mode == RefMode::Exclusive {
+            must.remove(&MustFact::can_read(slot));
         }
     }
 
@@ -10719,25 +10709,21 @@ pub(super) fn restore_after_ending_loans(
     must: &mut MustSet,
     targeted: &BTreeSet<SlotId>,
 ) {
+    let covered = |slot| {
+        may.iter().any(|fact| {
+            matches!(fact, MayFact::Targets(loan, root)
+                if slot_is_within(shape, slot, *root) && may.contains(&MayFact::live_loan(*loan)))
+        })
+    };
     for slot in targeted {
-        let still_targeted = may.iter().any(|fact| match fact {
-            MayFact::LiveLoan(loan) => may.iter().any(|target_fact| {
-                matches!(target_fact, MayFact::Targets(candidate, target) if candidate == loan && *target == *slot)
-            }),
-            _ => false,
-        });
-        if !still_targeted {
+        if !covered(*slot) {
             must.insert(MustFact::can_read(*slot));
             if !shape.is_literal_target(*slot) {
                 must.insert(MustFact::can_write(*slot));
             }
-            if shape.is_owned_array_slot(*slot) {
-                for child in shape.field_children(*slot) {
-                    if must.contains(&MustFact::field_full(*child))
-                        && !has_live_target_loan(may, *child)
-                    {
-                        must.insert(MustFact::can_read(*child));
-                    }
+            for child in shape.field_descendants(*slot) {
+                if must.contains(&MustFact::field_full(child)) && !covered(child) {
+                    must.insert(MustFact::can_read(child));
                 }
             }
         }
@@ -10758,7 +10744,7 @@ pub(super) fn restore_after_ending_loans(
                 _ => false,
             })
         });
-        if !family_borrowed {
+        if !family_borrowed && !covered(parent) {
             must.insert(MustFact::can_read(parent));
             must.insert(MustFact::can_write(parent));
         }
@@ -11769,7 +11755,9 @@ fn refresh_ancestors_full(
                 if !shape.is_field_slot(parent) {
                     must.insert(MustFact::full(parent));
                     must.insert(MustFact::owns(parent));
-                    must.insert(MustFact::can_read(parent));
+                    if !has_live_target_loan(may, parent) {
+                        must.insert(MustFact::can_read(parent));
+                    }
                     may.retain(|fact| {
                         !matches!(
                             fact,

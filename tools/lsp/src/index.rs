@@ -119,7 +119,12 @@ impl Index {
                 if alias.starts_with('<') || (id != report.entry && !import.exported) {
                     continue;
                 }
-                if let Some(target) = report.imports.get(&id).and_then(|edges| edges.get(i)) {
+                if let Some(target) = report
+                    .imports
+                    .get(&id)
+                    .and_then(|edges| edges.get(i))
+                    .filter(|t| t.is_valid())
+                {
                     module.aliases.insert(alias.clone(), *target);
                 }
                 let mut symbol = Symbol::new(
@@ -149,6 +154,9 @@ impl Index {
             .flat_map(|file| &file.imports)
             .zip(report.imports.get(&report.entry).into_iter().flatten())
             .filter_map(|(import, &target)| {
+                if !target.is_valid() {
+                    return None;
+                }
                 let span = report.sources.original_range(import.span);
                 let token = report
                     .tokens
@@ -222,6 +230,29 @@ impl Index {
         self.candidates(&tokens[..index], token.span.start, Some(name))
             .into_iter()
             .next()
+    }
+
+    /// The transformation wrapper imports the module's dependencies. It
+    /// cannot capture declarations or local bindings in the target program.
+    pub fn transformer(&self, tokens: &[Token], name: Span) -> Option<&Symbol> {
+        let index = tokens.partition_point(|t| t.span.start < name.start);
+        let token = tokens.get(index)?;
+        let TokenKind::Ident(text) = &token.kind else {
+            return None;
+        };
+        if token.span != name {
+            return None;
+        }
+        let mut candidates = self
+            .candidates(&tokens[..index], name.start, Some(text))
+            .into_iter()
+            .filter(|s| {
+                s.module != self.entry
+                    && s.exported
+                    && matches!(s.kind, Kind::Function | Kind::Interface)
+            });
+        let symbol = candidates.next()?;
+        candidates.next().is_none().then_some(symbol)
     }
 
     fn alias(&self, root: FileId, name: &str) -> Option<FileId> {
@@ -343,7 +374,8 @@ fn visible_modules(root: FileId, report: &Report) -> Vec<FileId> {
             continue;
         };
         for (import, &target) in file.imports.iter().zip(edges) {
-            if import.alias.is_none()
+            if target.is_valid()
+                && import.alias.is_none()
                 && (id == report.entry || import.exported)
                 && seen.insert(target)
             {

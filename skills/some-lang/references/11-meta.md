@@ -22,13 +22,13 @@ Python decorators usually receive already-created function or class objects. som
 Start with the expression `2 * (base + 1)`. The following program keeps the multiplication and writes `@(...) {}` in the position of the second operand. The expression in parentheses specifies the transformation function, and the braces contain the source fragment passed to it. The closure in this example ignores its input and always generates `base + 1`.
 
 ```some-lang
+import /fmt as fmt;
 import /meta as m;
 
 fn main() -> void {
     let base = 20;
     let answer = 2 * @(|input| m::replace(m::text("base + 1"))) {};
-    print_i64(answer);
-    print("\n");
+    @(fmt::println) { answer };
 }
 ```
 
@@ -85,15 +85,13 @@ export fn square(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
 ```
 
 ```some-lang
+import /fmt as fmt;
 import ./ops as ops;
 
 fn main() -> void {
     let @calls = 0;
     let y = @(ops::square) { { calls += 1; 3 + 4 } };
-    print_i64(y);
-    print(" ");
-    print_i64(calls);
-    print("\n");
+    @(fmt::println) { "{} {}", y, calls };
 }
 ```
 
@@ -191,6 +189,7 @@ export fn fields(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
 In `main.lang`, import the transformation module and apply the transformation to the `Batch` declaration.
 
 ```some-lang
+import /fmt as fmt;
 import ./derive as d;
 
 interface<T> fn fields(x: &T) -> usize = .fields;
@@ -200,8 +199,7 @@ struct Batch { private id: i64; data: Array<i64>; }
 
 fn main() -> void {
     let b = Batch { id: 3, data: [7, 8] };
-    print_i64(b.fields() as i64);
-    print("\n");
+    @(fmt::println) { b.fields() };
 }
 ```
 

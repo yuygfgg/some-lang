@@ -104,8 +104,7 @@ impl BaseState {
     }
 
     /// Build a canonical reachable state, then normalize it.
-    pub fn reachable(may: BTreeSet<MayFact>, must: BTreeSet<MustFact>) -> Self {
-        let (mut may, mut must) = canonicalize_sets(may, must);
+    pub fn reachable(mut may: BTreeSet<MayFact>, mut must: BTreeSet<MustFact>) -> Self {
         normalize_sets(&mut may, &mut must);
         Self::Reachable { may, must }
     }
@@ -560,55 +559,32 @@ impl fmt::Display for AbstractState {
     }
 }
 
-fn canonicalize_sets(
-    may: BTreeSet<MayFact>,
-    must: BTreeSet<MustFact>,
-) -> (BTreeSet<MayFact>, BTreeSet<MustFact>) {
-    let may = may.into_iter().map(MayFact::canonicalize).collect();
-    let must = must.into_iter().map(MustFact::canonicalize).collect();
-    (may, must)
+// Most transfers already use canonical facts. Keep the tree intact until a
+// symmetric pair actually needs reordering.
+fn canonicalize<T: Copy + Ord>(facts: &mut BTreeSet<T>, canonical: impl Fn(T) -> T) {
+    if facts.iter().any(|&fact| fact != canonical(fact)) {
+        *facts = std::mem::take(facts).into_iter().map(canonical).collect();
+    }
 }
 
 fn normalize_sets(may: &mut BTreeSet<MayFact>, must: &mut BTreeSet<MustFact>) {
-    *may = std::mem::take(may)
-        .into_iter()
-        .map(MayFact::canonicalize)
-        .collect();
-    *must = std::mem::take(must)
-        .into_iter()
-        .map(MustFact::canonicalize)
-        .collect();
+    canonicalize(may, MayFact::canonicalize);
+    canonicalize(must, MustFact::canonicalize);
 
-    let full_slots = slots_with_must(must, |fact| match fact {
-        MustFact::Full(slot) => Some(*slot),
-        _ => None,
-    });
-    let vacant_slots = slots_with_must(must, |fact| match fact {
-        MustFact::Vacant(slot) => Some(*slot),
-        _ => None,
-    });
-
-    let contradicted: Vec<SlotId> = full_slots.intersection(&vacant_slots).copied().collect();
-    for slot in &contradicted {
-        must.remove(&MustFact::Full(*slot));
-        must.remove(&MustFact::Vacant(*slot));
-    }
-
-    let field_full_slots = slots_with_must(must, |fact| match fact {
-        MustFact::FieldFull(slot) => Some(*slot),
-        _ => None,
-    });
-    let field_vacant_slots = slots_with_must(must, |fact| match fact {
-        MustFact::FieldVacant(slot) => Some(*slot),
-        _ => None,
-    });
-    let contradicted: Vec<SlotId> = field_full_slots
-        .intersection(&field_vacant_slots)
-        .copied()
+    let conflicts: Vec<_> = must
+        .iter()
+        .filter_map(|&full| {
+            let vacant = match full {
+                MustFact::Full(slot) => MustFact::Vacant(slot),
+                MustFact::FieldFull(slot) => MustFact::FieldVacant(slot),
+                _ => return None,
+            };
+            must.contains(&vacant).then_some((full, vacant))
+        })
         .collect();
-    for slot in &contradicted {
-        must.remove(&MustFact::FieldFull(*slot));
-        must.remove(&MustFact::FieldVacant(*slot));
+    for (full, vacant) in conflicts {
+        must.remove(&full);
+        must.remove(&vacant);
     }
     may.retain(|fact| match *fact {
         MayFact::Initialization(slot, InitAlternative::Vacant) => {
@@ -688,6 +664,28 @@ mod tests {
         let may = state.may().unwrap();
         assert!(!may.contains(&MayFact::Initialization(slot(0), InitAlternative::Vacant)));
         assert!(may.contains(&MayFact::Initialization(slot(0), InitAlternative::Full)));
+    }
+
+    #[test]
+    fn field_conflicts_leave_whole_slot_guarantees_intact() {
+        let s = slot(0);
+        let full = MustFact::full(s);
+        let field = MayFact::field_initialization(s, InitAlternative::Vacant);
+        let state = BaseState::reachable(
+            [field, MayFact::initialization(s, InitAlternative::Vacant)].into(),
+            [full, MustFact::field_full(s), MustFact::field_vacant(s)].into(),
+        );
+        assert_eq!(state.may().unwrap(), &BTreeSet::from([field]));
+        assert_eq!(state.must().unwrap(), &BTreeSet::from([full]));
+        assert_eq!(state.clone().normalized(), state);
+    }
+
+    #[test]
+    fn normalization_merges_reversed_pairs() {
+        let pair = MustFact::SameSource(slot(0), slot(1));
+        let reversed = MustFact::SameSource(slot(1), slot(0));
+        let state = BaseState::reachable(BTreeSet::new(), [pair, reversed].into());
+        assert_eq!(state.must().unwrap(), &BTreeSet::from([pair]));
     }
 
     #[test]

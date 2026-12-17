@@ -1,0 +1,33 @@
+import /sql;
+import /sqlite as db;
+import /string as str;
+import /unwrap;
+import ./models as models;
+
+@(|f| table_named(f, "legacy \"events\"", "archive"))
+struct Entry { order: i64; }
+
+fn run() -> Result<void, db::SqliteError> {
+    let conn = db::open_memory()?;
+    let dialect = db::SQLite {};
+    db::exec(&conn, "CREATE TABLE http_events(source, fields, row, id); INSERT INTO http_events VALUES (37, NULL, 'first', 5)")?;
+    db::exec(&conn, "CREATE TABLE people(id); INSERT INTO people VALUES (7)")?;
+    db::exec(&conn, "CREATE TABLE \"legacy \"\"events\"\"\"(\"order\"); INSERT INTO \"legacy \"\"events\"\"\" VALUES (8)")?;
+
+    let q: Query<db::SQLite, models::HTTPEventColumns<db::SQLite>> = models::http_events(dialect);
+    let events: Array<models::HTTPEvent> = (move q).take(1).where(|x| x.id.eq(5)).fetch_all(&conn)?;
+    if (len(&events[..]) != 1 || events[0].id != 5 || models::source(&events[0]) != 37) { abort(); }
+    if (!str::equal(str::as_bytes(&events[0].row), "first")) { abort(); }
+    match (events[0].fields) { Option::None => {}, Option::Some(_) => abort(), }
+
+    let people: Array<i64> = models::people(dialect).select(|p| p.id).fetch_all(&conn)?;
+    if (len(&people[..]) != 1 || people[0] != 7) { abort(); }
+    let entry: Entry = archive(dialect).fetch_optional(&conn)?.unwrap();
+    if (entry.order != 8) { abort(); }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    run().unwrap();
+    print("ok\n");
+}

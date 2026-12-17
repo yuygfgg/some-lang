@@ -50,8 +50,42 @@
         "command": "some-lang.restartServer",
         "category": "some-lang",
         "title": "Restart Language Server"
+      },
+      {
+        "command": "some-lang.showExpansion",
+        "category": "some-lang",
+        "title": "Show Expansion"
+      },
+      {
+        "command": "some-lang.showExpandedDocument",
+        "category": "some-lang",
+        "title": "Show Expanded Document"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "some-lang.showExpansion",
+          "when": "editorLangId == some-lang && resourceScheme == file"
+        },
+        {
+          "command": "some-lang.showExpandedDocument",
+          "when": "editorLangId == some-lang && resourceScheme == file"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "some-lang.showExpansion",
+          "when": "editorLangId == some-lang && resourceScheme == file",
+          "group": "navigation@8"
+        },
+        {
+          "command": "some-lang.showExpandedDocument",
+          "when": "editorLangId == some-lang && resourceScheme == file",
+          "group": "navigation@9"
+        }
+      ]
+    },
     "configurationDefaults": {
       "[some-lang]": {
         "editor.semanticHighlighting.enabled": true

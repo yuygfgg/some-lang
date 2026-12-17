@@ -21,6 +21,8 @@ kind = "stdlib"
 "/regex/code" = "regex/code.lang"
 "/regex/parse" = "regex/parse.lang"
 "/regex/pattern" = "regex/pattern.lang"
+"/sql" = "sql/sql.lang"
+"/sql/core" = "sql/core.lang"
 "/string" = "string/string.lang"
 "/string/utf8" = "string/utf8.lang"
 "/unicode" = "unicode/unicode.lang"
@@ -31,3 +33,6 @@ kind = "stdlib"
 
 [dependencies.net]
 path = "net"
+
+[dependencies.sqlite]
+path = "sqlite"

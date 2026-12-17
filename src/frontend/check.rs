@@ -17,6 +17,15 @@ use super::resolve::pattern_binding_names;
 
 const MAX_SOURCE_CHECK_DEPTH: usize = 512;
 
+pub(super) fn unresolved_name(segment: &ast::PathExprSegment) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::Type(TypeCode::UnknownName),
+        format!("unresolved name `{}`", segment.name),
+        segment.name_span,
+    )
+    .with_note("no local binding or global value has this name")
+}
+
 /// Run structural source checks for a parsed file.
 ///
 /// These checks reject place errors and duplicate pattern bindings before MIR
@@ -746,14 +755,7 @@ impl SourceChecker<'_> {
             if self.scope_contains(&first.name) || self.definitions.value(&first.name).is_some() {
                 return;
             }
-            self.diagnostics.push(
-                Diagnostic::new(
-                    DiagnosticCode::Type(TypeCode::UnknownName),
-                    format!("unresolved name `{}`", first.name),
-                    first.name_span,
-                )
-                .with_note("no local binding or global value has this name"),
-            );
+            self.diagnostics.push(unresolved_name(first));
         } else if let Some(definition) = self.definitions.type_by_name(&first.name) {
             if let [_, variant] = path.segments.as_slice() {
                 if definition.variants().is_some()

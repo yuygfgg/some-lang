@@ -1,0 +1,72 @@
+import /sql;
+import /unwrap;
+import /sqlite as db;
+import /string as str;
+import ./preview as test;
+
+@(table)
+struct User { id: i64; name: str::String; score: Option<i64>; }
+
+fn page<D: Dialect<V = _>, A: parameter<D, i64> + Copy>(d: D, floor: A, ceiling: A) -> Command<D, str::String> {
+    @(query) {
+        users(d)
+            .where(|u| u.score >= floor && u.score < ceiling)
+            .order_by_desc(|u| u.score)
+            .select(|u| u.name)
+            .skip(2).take(5)
+    }.compile()
+}
+
+// The execution protocol can use its own error and cursor types. This
+// fixture supplies one canned response without opening a database.
+struct Probe { expected: &[u8]; }
+enum Failure { UnexpectedQuery, UnexpectedRead }
+struct Reply { pending: bool; consumed: bool; }
+
+impl<Q: compile<test::Preview, T = _>> open_rows<Q, T, Failure, Reply>(q: Q, conn: &Probe) {
+    let cmd = compile(move q);
+    if (!str::equal(&cmd.text[..], (*conn).expected)) { return Result::Err(Failure::UnexpectedQuery); }
+    Result::Ok(Reply { pending: true, consumed: false })
+}
+impl advance<Failure>(r: &mut Reply) {
+    let pending = (*r).pending;
+    (*r).pending = false;
+    Result::Ok(pending)
+}
+impl take_null<Failure>(r: &mut Reply) { Result::Ok(false) }
+impl read<test::Decimal, Failure>(r: &mut Reply) {
+    if ((*r).consumed) { return Result::Err(Failure::UnexpectedRead); }
+    (*r).consumed = true;
+    Result::Ok(test::Decimal {})
+}
+impl finish_row<Failure>(r: &Reply) {
+    if ((*r).consumed) { Result::Ok(()) } else { Result::Err(Failure::UnexpectedRead) }
+}
+
+fn main() -> void {
+    let a = page(db::SQLite {}, 10, 100);
+    let b = page(test::Preview {}, 10, 100);
+    print(&a.text[..]); print("\n");
+    print(&b.text[..]); print("\n");
+    if (len(&a.params[..]) != 2 || len(&b.params[..]) != 2) { abort(); }
+    for (v in move a.params) {
+        match (move v) { db::Value::Integer(i) => print_i64(i), _ => abort(), }
+    }
+    for (v in move b.params) {
+        match (v) { test::Parameter::Int(i) => print_i64(i), }
+    }
+    print("\n");
+    let avg1: Command<db::SQLite, Option<f64>> = users(db::SQLite {}).aggregate(|u| u.score.avg());
+    let avg2: Command<test::Preview, Option<test::Decimal>> = users(test::Preview {}).aggregate(|u| u.score.avg());
+    print(&avg1.text[..]); print("\n");
+    print(&avg2.text[..]); print("\n");
+
+    let probe = Probe { expected: "SELECT AVG(t.`score`) FROM `users` AS t" };
+    let row: Result<Option<Option<test::Decimal>>, Failure> = (move avg2).fetch_optional(&probe);
+    let _ = row.unwrap().unwrap().unwrap();
+    let wrong = users(test::Preview {}).take(1).aggregate(|u| u.score.avg());
+    match ((move wrong).fetch_all(&probe)) {
+        Result::Err(Failure::UnexpectedQuery) => {},
+        _ => abort(),
+    }
+}

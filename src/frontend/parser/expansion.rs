@@ -15,12 +15,22 @@ pub enum Category {
     Pattern,
 }
 
+/// Keep the delimiters distinct from the expression copied into the wrapper.
+/// A path names a transformation directly. A closure or a call can instead
+/// construct one and has no single name to navigate to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub span: Span,
+    pub expression: Span,
+    pub name: Option<Span>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
     /// Range of the whole invocation, including headers and delimiters.
     pub span: Span,
-    /// Callable expressions, excluding the surrounding parentheses.
-    pub headers: Vec<Span>,
+    /// Transformations in application order.
+    pub headers: Vec<Header>,
     /// Exact captured source. An attached declaration includes its modifiers.
     pub input: Span,
     pub category: Category,
@@ -79,10 +89,20 @@ impl Parser {
         let outer_depth = self.expression_depth;
         let mut headers = Vec::new();
         while self.at_site() {
+            let at = self.current().span.start;
             self.bump();
             self.bump();
-            headers.push(self.parse_expr().span);
+            let expression = self.parse_expr();
+            let name = match &expression.kind {
+                super::ExprKind::Path(path) => path.segments.last().map(|s| s.name_span),
+                _ => None,
+            };
             self.expect(&TokenKind::RParen, "`)` after a transformation header");
+            headers.push(Header {
+                span: self.span_from(at),
+                expression: expression.span,
+                name,
+            });
         }
         let input = if let TokenKind::Fragment(inner) = self.current().kind {
             self.bump();

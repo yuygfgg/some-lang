@@ -711,7 +711,6 @@ fn row_pipeline_declarations_collect_and_resolve_cleanly() {
     }
     for name in [
         "expect",
-        "print_line",
         "counter",
         "make_input",
         "try_update",

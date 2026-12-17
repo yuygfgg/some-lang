@@ -71,7 +71,7 @@ fn sqlite_returns_the_inserted_note_over_tcp() {
 }
 
 #[test]
-fn sqlite_package_supports_persistence_values_scopes_and_transactions() {
+fn sqlite_module_supports_persistence_values_scopes_and_transactions() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for action in ["run", "build"] {
         if action == "build" && !cfg!(feature = "native") {
@@ -82,9 +82,7 @@ fn sqlite_package_supports_persistence_values_scopes_and_transactions() {
         command
             .current_dir(dir.path())
             .arg(action)
-            .arg(root.join("tests/fixtures/sqlite.lang"))
-            .arg("--package-root")
-            .arg(root.join("packages/sqlite"));
+            .arg(root.join("tests/fixtures/sqlite.lang"));
         if action == "build" {
             let executable = dir.path().join("sqlite-tests");
             success(command.arg("-o").arg(&executable).output().unwrap());
@@ -104,7 +102,7 @@ fn live_statement_keeps_its_connection_borrowed() {
     std::fs::write(
         dir.path().join("main.lang"),
         r#"
-        import sqlite as db;
+        import /sqlite as db;
         fn invalid() -> Result<void, db::SqliteError> {
             let conn = db::open_memory()?;
             let stmt = db::prepare(&conn, "SELECT 1")?;
@@ -118,8 +116,7 @@ fn live_statement_keeps_its_connection_borrowed() {
     .unwrap();
     let result = Command::new(CLI)
         .current_dir(dir.path())
-        .args(["check", "main.lang", "--package-root"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/sqlite"))
+        .args(["check", "main.lang"])
         .output()
         .unwrap();
     assert!(!result.status.success());

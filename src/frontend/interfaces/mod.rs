@@ -116,7 +116,8 @@ fn param_names(f: &FnDef) -> BTreeSet<String> {
 }
 #[derive(Default, Clone)]
 struct Scope {
-    locals: Bindings,
+    // A binding shadows globals even before its type is inferred.
+    locals: BTreeMap<String, Option<Type>>,
     substitutions: Bindings,
     assumptions: Vec<GenericParam>,
     result: Option<Type>,
@@ -506,9 +507,10 @@ impl Elaborator {
             ..Default::default()
         };
         for p in &mut f.params {
-            scope
-                .locals
-                .insert(p.name.clone(), substitute(&p.ty, &scope.substitutions));
+            scope.locals.insert(
+                p.name.clone(),
+                Some(substitute(&p.ty, &scope.substitutions)),
+            );
             p.ty = self.lower_ty(&p.ty, &scope)?;
         }
         f.result = self.lower_ty(&f.result, &scope)?;

@@ -43,7 +43,13 @@ fn arbitrary_capture_balances_only_braces_outside_comments_and_strings() {
     );
     let (_, sites) = parse_skeleton(FILE, &text).unwrap();
     assert_eq!(sites.len(), 2);
-    assert_eq!(slice(&text, sites[0].headers[0]), "sql::configured(1)");
+    let header = sites[0].headers[0];
+    assert_eq!(
+        slice(&text, header.span),
+        "@ /* comment */ (sql::configured(1))"
+    );
+    assert_eq!(slice(&text, header.expression), "sql::configured(1)");
+    assert_eq!(header.name, None);
     assert_eq!(slice(&text, sites[0].input), braced);
     assert_eq!(slice(&text, sites[1].input), input);
 }
@@ -65,8 +71,12 @@ fn a_stack_hides_inner_sites_and_attached_imports_in_this_round() {
     assert!(sites.iter().all(|s| s.category == Category::Item));
     let headers = &sites[0].headers;
     assert_eq!(headers.len(), 2);
-    assert_eq!(slice(text, headers[0]), "first");
-    assert_eq!(slice(text, headers[1]), "{ let f = @(nested) { ) $ }; f }");
+    assert_eq!(slice(text, headers[0].expression), "first");
+    assert_eq!(slice(text, headers[0].name.unwrap()), "first");
+    assert_eq!(
+        slice(text, headers[1].expression),
+        "{ let f = @(nested) { ) $ }; f }"
+    );
     assert_eq!(
         slice(text, sites[0].input),
         "export struct User { id: @(ty) { i64 }; }"

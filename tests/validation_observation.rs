@@ -10,8 +10,8 @@ use some_lang::analysis::{
     AbstractState, BaseState, CardinalityClass, InitAlternative, MayFact, MustFact,
 };
 use some_lang::driver::build_runtime_program;
-use some_lang::ids::{BodyId, CellId, LocalId};
-use some_lang::runtime::{ExecutionLimits, Machine};
+use some_lang::ids::{BodyId, CellId, LocalId, ProgramPoint};
+use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, RuntimeValue};
 use some_lang::types::RefMode;
 use some_lang::validation::{
     check_observation, observe, observe_with, ObservationConfig, RoleInterpretation,
@@ -27,6 +27,135 @@ fn valid_cells(activation: &some_lang::runtime::Activation) -> impl Iterator<Ite
         .iter()
         .copied()
         .filter(|cell| *cell != CellId::from_u64(u64::MAX))
+}
+
+#[test]
+fn a_recursive_argument_can_select_a_local_or_an_inherited_reference() {
+    for call in [
+        "let arg = if (n % 2 == 0) { &local } else { x }; let rest = visit(arg, n - 1);",
+        "let rest = visit(if (n % 2 == 0) { &local } else { x }, n - 1);",
+    ] {
+        let source = format!(
+            r#"
+fn visit(x: &i64, n: usize) -> i64 {{
+    if (n == 0) {{ return 0; }}
+    let local = *x + 1;
+    {call}
+    *x + rest
+}}
+fn main() -> void {{ let x = 1; if (visit(&x, 4) != 8) {{ abort(); }} }}
+"#
+        );
+        let checked = checked("recursive_choice.lang", &source);
+        let report = &checked.report;
+        let visit = program::body_id(&checked.program, "visit");
+        let runtime = build_runtime_program(&checked.program);
+        let mut machine = runtime_machine(&runtime);
+        let mut holders = BTreeSet::new();
+        let entry = ProgramPoint::new(runtime.body(visit).unwrap().entry, 0);
+        let result =
+            machine.execute_with_boundary(program::body_id(&checked.program, "main"), |machine| {
+                let frame = machine.activations().last().unwrap();
+                if frame.body != visit || frame.point != entry {
+                    return;
+                }
+                let roles = RoleInterpretation::from_machine(machine, &report.bodies_prepared);
+                let arg = frame.locals[0];
+                let RuntimeValue::Reference(reference) = machine.storage().value(arg).unwrap()
+                else {
+                    panic!("expected a reference");
+                };
+                let holder = roles.cell_slot(arg).unwrap();
+                let target = roles.cell_slot(reference.target.cell).unwrap();
+                let loan = roles.loan_role(reference.loans[0]).unwrap();
+                holders.insert(holder);
+                assert!(report.analysis.contexts.iter().any(|(_, ctx)| {
+                    ctx.key().body == visit
+                        && ctx.key().entry.iter().any(|(_, base)| {
+                            base.may().is_some_and(|may| {
+                                may.contains(&MayFact::held_by(loan, holder))
+                                    && may.contains(&MayFact::targets(loan, target))
+                            })
+                        })
+                }));
+            });
+        assert!(
+            matches!(result, ExecutionOutcome::Returned { .. }),
+            "{result:?}"
+        );
+        assert_eq!(holders.len(), 2);
+    }
+}
+
+#[test]
+fn a_returned_loan_keeps_the_role_of_its_recursive_activation() {
+    let source = r#"
+fn visit(x: &mut i64, n: usize) -> &mut i64 {
+    if (n > 0) {
+        let @local = *x + 1;
+        let returned = visit(&mut local, n - 1);
+        *returned += 1;
+    }
+    &mut *x
+}
+fn main() -> void { let @x = 0; let answer = visit(&mut x, 4); }
+"#;
+    let checked = checked("recursive_loan.lang", source);
+    let report = &checked.report;
+    let visit = program::body_id(&checked.program, "visit");
+    let runtime = build_runtime_program(&checked.program);
+    let mut machine = runtime_machine(&runtime);
+    let mut returned = 0;
+    let result =
+        machine.execute_with_boundary(program::body_id(&checked.program, "main"), |machine| {
+            let frames = machine.activations();
+            let frame = frames.last().unwrap();
+            if frame.body != visit {
+                return;
+            }
+            let mut context = report.root;
+            for pair in frames.windows(2) {
+                context = report
+                    .analysis
+                    .waiters
+                    .iter()
+                    .find_map(|(_, w)| {
+                        (w.caller == context && w.call_point == pair[0].point).then_some(w.callee)
+                    })
+                    .unwrap();
+            }
+            let state = report
+                .analysis
+                .contexts
+                .get(context)
+                .unwrap()
+                .nodes
+                .get(&frame.point)
+                .unwrap();
+            let roles = RoleInterpretation::from_machine(machine, &report.bodies_prepared);
+            for &cell in &frame.locals {
+                let Ok(RuntimeValue::Reference(r)) = machine.storage().value(cell) else {
+                    continue;
+                };
+                if !frame.locals.contains(&r.target.cell) {
+                    continue;
+                }
+                // The returned reference targets this frame's local. Its creating
+                // frame has gone, so the current borrow site has a different role.
+                let holder = roles.cell_slot(cell).unwrap();
+                let target = roles.cell_slot(r.target.cell).unwrap();
+                let loan = roles.loan_role(r.loans[0]).unwrap();
+                assert!(state.iter().any(|(_, base)| base
+                    .may()
+                    .is_some_and(|may| may.contains(&MayFact::held_by(loan, holder))
+                        && may.contains(&MayFact::targets(loan, target)))));
+                if !machine.loans().get(r.loans[0]).unwrap().parents.is_empty() {
+                    returned += 1;
+                }
+            }
+        });
+    assert!(matches!(result, ExecutionOutcome::Returned { .. }));
+    assert!(returned >= 4);
 }
 
 #[test]

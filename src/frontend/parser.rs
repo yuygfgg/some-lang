@@ -20,7 +20,7 @@ use super::lexer;
 mod expansion;
 mod interfaces;
 use super::token::{IntBase, IntLiteral, Keyword, Token, TokenKind};
-pub use expansion::{parse_fragment, parse_skeleton, Category, FragmentSyntax, Site};
+pub use expansion::{parse_fragment, parse_skeleton, Category, FragmentSyntax, Header, Site};
 
 const BP_OR: u8 = 4;
 const BP_AND: u8 = 5;

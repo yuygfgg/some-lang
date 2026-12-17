@@ -1,0 +1,48 @@
+// Run with some-lang run --manifest-path examples/some.toml --entry sql-report
+import /fmt as fmt;
+import /sql;
+import /sqlite as db;
+import /string as str;
+import /unwrap;
+
+@(table)
+struct Team { id: i64; name: str::String; }
+
+@(table)
+struct Player { id: i64; team_id: i64; name: str::String; points: Option<i64>; }
+
+fn finalists(minimum: i64) -> Query<db::SQLite, PlayerColumns<db::SQLite>> {
+    @(query) {
+        players(db::SQLite {}).where(|p| p.points >= minimum)
+            .order_by_desc(|p| p.points).then_by(|p| p.id).take(2)
+    }
+}
+
+fn report(conn: &db::Connection, minimum: i64) -> Result<void, db::SqliteError> {
+    let top = @(query) {
+        finalists(minimum)
+            .join(teams(db::SQLite {}), |p, team| p.team_id == team.id)
+            .order_by_desc(|pair| pair.0.points).then_by(|pair| pair.0.id)
+            .select(|pair| (pair.0.name, pair.1.name))
+    };
+    let @rows = (move top).fetch(conn)?;
+    for (result in &mut rows) {
+        let (player, team) = (move result)?;
+        @(fmt::println) { "{} - {}", player, team };
+    }
+    Result::Ok(())
+}
+
+fn run() -> Result<void, db::SqliteError> {
+    let conn = db::open_memory()?;
+    db::exec(&conn, "CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?;
+    db::exec(&conn, "CREATE TABLE players(id INTEGER PRIMARY KEY, team_id INTEGER, name TEXT, points INTEGER)")?;
+    db::exec(&conn, "INSERT INTO teams VALUES (1, 'East'), (2, 'West')")?;
+    db::exec(&conn, "INSERT INTO players VALUES (1, 1, 'Jo', 70), (2, 2, 'Sam', NULL), (3, 2, 'Kim', 95), (4, 1, 'Alex', 82)")?;
+    report(&conn, 60)?;
+    db::close(move conn)
+}
+
+fn main() -> void {
+    run().unwrap();
+}

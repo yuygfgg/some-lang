@@ -15,11 +15,12 @@ Use the name with `--entry` to select a program.
 | [`destructors`](destructors/main.lang) | Compare explicit `drop` with scope exit for an imported [guard](destructors/guard.lang) | `1 2` |
 | [`crc`](metaprogramming/main.lang) | Generate a [CRC-32 lookup table](metaprogramming/crc.lang) at compile time | `CRC32 OK` |
 | [`row_pipeline`](row_pipeline.lang) | Partition matrix rows and update two groups in place | [Full output](row_pipeline.stdout) with checksum 798 |
-| [`sqlite-demo`](sqlite_notes.lang) | Reuse a prepared statement with [SQLite](../packages/sqlite/README.md) | Two notes in insertion order |
+| [`sql-report`](sql_report.lang) | Join a page of players to their teams with [`/sql`](../std/sql/README.md) | `Kim - West` followed by `Alex - East` |
+| [`sqlite-demo`](sqlite_notes.lang) | Reuse a prepared statement with [`/sqlite`](../std/sqlite/README.md) | Two notes in insertion order |
 | [`tcp-notes`](tcp_notes.lang) | Send a note over [TCP](../std/net/README.md) and save it in SQLite | `note 1: hello over TCP` |
 
-The last two examples use the bundled SQLite source and an in-memory
-database. Both require CMake 3.20 or later and a C/C++ toolchain.
+The SQLite examples use an in-memory database. They require CMake 3.20
+or later and a C/C++ toolchain.
 `tcp-notes` also opens a temporary listener on `127.0.0.1`.
 
 ## Run an entry
@@ -29,8 +30,7 @@ target/release/some-lang run --manifest-path examples/some.toml --entry rule90
 ```
 
 Omit `--entry` to run the default [matrix pipeline](row_pipeline.md).
-For entries that import SQLite, keep `--manifest-path` so the compiler
-can resolve the local dependency.
+To run a single file directly, use `target/release/some-lang run examples/sqlite_notes.lang`.
 
 ## Inspect generated code
 

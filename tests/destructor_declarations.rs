@@ -106,7 +106,7 @@ fn exporting_a_type_carries_its_destructor_and_prevents_foreign_registrations() 
     .unwrap();
     std::fs::write(
         &entry,
-        "import owner as api; fn main() -> void { let t = api::Token {}; }",
+        "import ./owner as api; fn main() -> void { let t = api::Token {}; }",
     )
     .unwrap();
     let program = compile_file(&mut SourceMap::new(), &entry, None).unwrap();
@@ -114,7 +114,7 @@ fn exporting_a_type_carries_its_destructor_and_prevents_foreign_registrations() 
 
     std::fs::write(
         &entry,
-        "import owner as api; drop(t: &mut api::Token) {} fn main() -> void {}",
+        "import ./owner as api; drop(t: &mut api::Token) {} fn main() -> void {}",
     )
     .unwrap();
     let errors = compile_file(&mut SourceMap::new(), &entry, None).unwrap_err();

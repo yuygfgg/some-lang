@@ -1,0 +1,55 @@
+import /sqlite as database;
+import /sql;
+import /string as str;
+import /unwrap;
+
+fn metadata(conn: &database::Connection) -> Result<void, database::SqliteError> {
+    let stmt = database::prepare_single(conn, "SELECT ?, :x, :x; /* trailing SQL comment */")?;
+    if (database::bind_parameter_count(&stmt)? != 2) { abort(); }
+    match (database::bind_parameter_name(&stmt, 0)?) {
+        Option::None => {},
+        _ => abort(),
+    }
+    let name = database::bind_parameter_name(&stmt, 1)?.unwrap();
+    if (!str::equal(&name[..], ":x")) { abort(); }
+    if (database::bind_parameter_name(&stmt, 2).unwrap_err().code != 25) { abort(); }
+    if (database::prepare_single(conn, "SELECT 1; SELECT 2").unwrap_err().code != 21) { abort(); }
+    let _ = database::prepare(conn, "SELECT 1; SELECT 2")?;
+    Result::Ok(())
+}
+
+fn run() -> Result<void, database::SqliteError> {
+    let conn = database::open_memory()?;
+    metadata(&conn)?;
+    database::exec(&conn, "CREATE TABLE notes(id INTEGER, body TEXT)")?;
+    let id = 21;
+    let body = "quotes ' and :ignored";
+    let insert = @(|f| database::query_with(f, "CREATE TABLE notes(id INTEGER, body TEXT)")) {
+        INSERT INTO notes VALUES (:id, :body)
+    };
+    if ((move insert).execute(&conn)? != 1) { abort(); }
+    let index = database::statement::<void>("CREATE INDEX by_id ON notes(id)", []);
+    if ((move index).execute(&conn)? != 0) { abort(); }
+    let row = @(|f| database::query_with(f, "CREATE TABLE notes(id INTEGER, body TEXT)")) {
+        SELECT :id + id AS "total: i64", body AS "label: String",
+               NULL AS "empty: Option<i64>", 1.5 AS "factor: f64",
+               id = :id AS "found: bool", id AS dynamic_value
+        FROM notes WHERE id = :id AND body = :body
+        /* :ignored */
+    }.fetch_optional(&conn)?.unwrap();
+    if (row.total != 42 || !row.found || row.factor != 1.5) { abort(); }
+    if (!str::equal(str::as_bytes(&row.label), body)) { abort(); }
+    match (row.empty) { Option::None => {}, _ => abort(), }
+    match (move row.dynamic_value) { database::Value::Integer(21) => {}, _ => abort(), }
+    let items = @(database::query) r#"
+        SELECT X'410042' AS "data: Array<u8>", ':ignored' AS "text: String";
+    "#.fetch_all(&conn)?;
+    if (len(&items[..]) != 1 || !str::equal(&items[0].data[..], "A\0B")) { abort(); }
+    if (!str::equal(str::as_bytes(&items[0].text), ":ignored")) { abort(); }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    run().unwrap();
+    print("ok\n");
+}

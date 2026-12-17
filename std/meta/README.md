@@ -24,13 +24,13 @@ export fn twice(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
 Import it from a sibling `main.lang`.
 
 ```some-lang
+import /fmt as fmt;
 import ./ops as ops;
 
 fn main() -> void {
     let base = 20;
     let result = @(ops::twice) { base + 1 };
-    print_i64(result);
-    print("\n");
+    @(fmt::println) { result };
 }
 ```
 

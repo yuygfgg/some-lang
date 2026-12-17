@@ -70,6 +70,89 @@ fn ordinary_record_literals_keep_contextual_type_inference() {
 }
 
 #[test]
+fn try_uses_the_expected_payload_and_enclosing_error_for_interface_selection() {
+    run(
+        r#"
+        struct Cursor {}
+        struct Row { n: i64; present: bool; }
+        interface<C, T, E> fn read(c: &C) -> Result<T, E> = .read;
+        impl read<i64, bool>(c: &Cursor) { Result::Ok(40) }
+        impl read<bool, bool>(c: &Cursor) { Result::Ok(true) }
+        impl read<i64, i64>(c: &Cursor) { Result::Ok(2) }
+        interface<T> fn checked(v: T) -> Result<T, bool>;
+        impl checked(v: u8) { Result::Ok(v) }
+        fn record(c: &Cursor) -> Result<Row, bool> {
+            let n: i64 = c.read()?;
+            let byte: u8 = checked(0)?;
+            let add: fn(&Cursor) -> Result<i64, i64> = |inner| Result::Ok(read(inner)?);
+            let extra = match (add(c)) { Result::Ok(v) => v, _ => abort(), };
+            Result::Ok(Row { n: n + extra + byte as i64, present: read(c)? })
+        }
+        fn main() -> void {
+            let cursor = Cursor {};
+            match (record(&cursor)) {
+                Result::Ok(row) => { if (row.present) { print_i64(row.n); } },
+                _ => abort(),
+            }
+        }
+        "#,
+        b"42",
+    );
+}
+
+#[test]
+fn try_keeps_the_error_constraint_when_the_payload_is_unknown_or_bottom() {
+    run(
+        r#"
+        interface<C, T, E> fn read(c: &C) -> Result<T, E>;
+        impl read<i64, bool>(c: &i64) { Result::Ok(*c) }
+        impl read<never, i64>(c: &i64) { Result::Err(*c) }
+        interface<T> fn copy_or_fail(x: &T) -> Result<T, i64>;
+        impl copy_or_fail(x: &never) { Result::Err(1) }
+        fn known_input(x: &never) -> Result<i64, i64> {
+            let value: i64 = copy_or_fail(x)?;
+            Result::Ok(value)
+        }
+        fn inferred(c: &i64) -> Result<i64, bool> {
+            let value = (if (*c > 0) { read(c) } else { abort() })?;
+            Result::Ok(value)
+        }
+        fn never_ok(c: &i64) -> Result<i64, i64> {
+            let value: i64 = { read(c) }?;
+            Result::Ok(value)
+        }
+        fn main() -> void {
+            let n = 7;
+            match (inferred(&n)) { Result::Ok(v) => print_i64(v), _ => abort(), }
+            match (never_ok(&n)) { Result::Err(e) => print_i64(e), _ => abort(), }
+            let f = || { let value: i64 = read(&n)?; Result::Ok(value) };
+            match (f()) { Result::Ok(v) => print_i64(v), _ => abort(), }
+        }
+        "#,
+        b"777",
+    );
+}
+
+#[test]
+fn try_does_not_choose_an_interface_impl_with_a_different_error() {
+    let errors = compile_source(
+        "error.lang",
+        r#"
+        interface<C, T, E> fn read(c: &C) -> Result<T, E>;
+        impl read<i64, i64>(c: &i64) { Result::Ok(*c) }
+        impl read<bool, bool>(c: &i64) { Result::Ok(true) }
+        fn invalid(c: &i64) -> Result<i64, f64> {
+            let value: i64 = read(c)?;
+            Result::Ok(value)
+        }
+        fn main() -> void {}
+        "#,
+    )
+    .unwrap_err();
+    assert!(errors[0].message.contains("no matching impl"), "{errors:?}");
+}
+
+#[test]
 fn loop_items_preserve_sequence_borrows_and_owned_values() {
     run(
         r#"

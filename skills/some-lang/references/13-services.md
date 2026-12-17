@@ -4,7 +4,7 @@ When the sensor is on another computer, the server must receive readings over th
 
 This chapter divides the process into two independently verifiable parts. The first transmits readings over TCP, with the client and server running in two tasks of the same program. The second writes readings to a SQLite database. The final combined exercise integrates the two examples into a complete service.
 
-This chapter requires CMake 3.20 or later, Clang, and a C/C++ toolchain. The first example uses only the local loopback address. SQLite is an optional local library provided by the repository; Section 13.2 explains how to include it.
+This chapter requires CMake 3.20 or later, Clang, and a C/C++ toolchain. The first example uses only the local loopback address. The standard library includes both `/net` and `/sqlite`.
 
 ## 13.1 TCP Byte Streams and Message Boundaries
 
@@ -98,14 +98,7 @@ After parsing a request, the server obtains an integer. To verify storage indepe
 
 Each call to `save` opens an in-memory database, creates an empty table, inserts one row, and returns the formatted text `north=42`. After the connection closes, the data in the in-memory database disappears. If a history of multiple requests must be retained, move the database opening and table creation outside the request loop. If records must survive a program restart, use a disk file instead.
 
-Add the following local dependency to the end of the project manifest. This assumes that the project and the compiler repository are under the same parent directory.
-
-```toml
-[dependencies.sqlite]
-path = "../some-lang/packages/sqlite"
-```
-
-Alternatively, run `some-lang run main.lang --package-root ../some-lang/packages/sqlite` directly. The dependency package already contains SQLite's C source and shim. When copying this tutorial separately, provide this library separately to run the examples.
+Save this example as `main.lang`. Run `some-lang run main.lang`. The compiler builds the SQLite engine and C shim from the SDK.
 
 ### Connections, Prepared Statements, and Query Results
 
@@ -116,7 +109,8 @@ SQL `?1` and `?2` are parameter placeholders corresponding to the station name a
 `step` plays a role similar to `next` on the iterators in Chapter 5. The first call returns `Row`, at which point the result row can be read. The second call returns `Done`, indicating that the statement has finished executing. Both calls may fail, so both use `?` to return database errors to the caller.
 
 ```some-lang
-import sqlite as db;
+import /fmt as fmt;
+import /sqlite as db;
 
 fn save(sensor: &[u8], n: i64) -> Result<Array<u8>, db::SqliteError> {
     let conn = db::open_memory()?;
@@ -140,14 +134,11 @@ fn save(sensor: &[u8], n: i64) -> Result<Array<u8>, db::SqliteError> {
 }
 
 fn main() -> void {
-    match (save("north", 42)) {
-        Result::Ok(text) => { print(&text[..]); },
-        Result::Err(e) => {
-            let message = db::error_message(&e);
-            print(&message[..]);
-        },
-    }
-    print("\n");
+    let message = match (save("north", 42)) {
+        Result::Ok(text) => move text,
+        Result::Err(e) => db::error_message(&e),
+    };
+    @(fmt::println) { &message[..] };
 }
 ```
 
@@ -170,6 +161,60 @@ This library numbers both parameter indices and result column indices from 0, so
 | Errors and cleanup | `SqliteError.code` is numeric. Querying `last_error_message(&conn)` immediately after a failure provides connection context. `with_memory`, `with_open`, and `with_statement` distinguish operation errors from cleanup errors |
 
 Database handles should remain in the task that created them. Ordinary blocking SQLite calls occupy a worker thread. When combining networking and database operations, let the service task establish its own database connection and pass only owned data between tasks.
+
+### Query the most recent valid readings
+
+Use `/sql` to build a typed query. A table declaration describes the columns
+that the program expects. The macro keeps the record and adds a table
+function. Here `Sample` provides the function `samples`.
+
+```some-lang
+import /fmt as fmt;
+import /sql;
+import /sqlite as db;
+import /unwrap;
+
+@(table)
+struct Sample { id: i64; reading: i64; }
+
+fn recent(conn: &db::Connection) -> Result<Option<f64>, db::SqliteError> {
+    let last_two = @(query) {
+        samples(db::SQLite {})
+            .where(|s| s.reading >= 0)
+            .order_by_desc(|s| s.id)
+            .take(2)
+    };
+    let average = (move last_two).aggregate(|s| s.reading.avg());
+    let row = (move average).fetch_optional(conn)?;
+    Result::Ok(row.unwrap_or(Option::None))
+}
+
+fn run() -> Result<void, db::SqliteError> {
+    let conn = db::open_memory()?;
+    db::exec(&conn, "CREATE TABLE samples(id INTEGER PRIMARY KEY, reading INTEGER)")?;
+    db::exec(&conn, "INSERT INTO samples VALUES (1,12),(2,-2),(3,7),(4,0)")?;
+    match (recent(&conn)?) {
+        Option::Some(n) => { @(fmt::println) { n }; },
+        Option::None => { @(fmt::println) { "no valid readings" }; },
+    }
+    Result::Ok(())
+}
+
+fn main() -> void { run().unwrap(); }
+```
+
+```output
+3.5
+```
+
+SQLite filters the readings before it selects two rows. The last two valid
+readings are 0 and 7. Their average is 3.5. If the filter removes every row,
+SQLite returns NULL for the average. The decoder maps NULL to `Option::None`.
+
+Use `fetch_all` to collect rows in an array. Use `fetch` to read one row
+at a time. The resulting cursor borrows the connection. Drop the cursor
+before closing the connection. See the [query guide](../../../std/sql/README.md)
+and [checked SQL](../../../std/sqlite/checked.md) for more examples.
 
 ## 13.3 Combined Exercise: Return a Confirmation After a Successful Write
 

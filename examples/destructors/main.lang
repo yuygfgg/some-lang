@@ -1,15 +1,14 @@
-import guard;
+import /fmt as fmt;
+import ./guard;
 
 fn main() -> void {
     let @count: i64 = 0;
     let first = Guard { count: &mut count };
     let owner = move first;
     drop owner;
-    print_i64(count);
-    print(" ");
+    let after_drop = count;
     {
         let second = Guard { count: &mut count };
     }
-    print_i64(count);
-    print("\n");
+    @(fmt::println) { "{} {}", after_drop, count };
 }

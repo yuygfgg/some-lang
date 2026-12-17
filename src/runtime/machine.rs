@@ -58,6 +58,8 @@ use super::value::{
 pub struct Activation {
     /// The non-reused activation identity.
     pub id: ActivationId,
+    /// Layout selected independently for concrete observations.
+    pub(crate) observed_layout: usize,
     /// The executing body.
     pub body: BodyId,
     /// Enclosing or declared parameters bound to concrete runtime types.
@@ -299,6 +301,7 @@ pub struct Machine<'a> {
     /// Incoming values held across user calls that destroy a Store destination.
     staged_stores: BTreeMap<ActivationId, RuntimeValue>,
     instructions: u64,
+    observing: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -348,6 +351,7 @@ impl<'a> Machine<'a> {
             slice_descriptors: BTreeMap::new(),
             staged_stores: BTreeMap::new(),
             instructions: 0,
+            observing: false,
         }
     }
 
@@ -375,7 +379,7 @@ impl<'a> Machine<'a> {
     /// The final activation and storage remain available for inspection until
     /// the next execution. Each execution has its own budget and trace.
     pub fn execute(&mut self, entry: BodyId) -> ExecutionOutcome {
-        self.execute_internal(entry, &mut |_| None)
+        self.execute_internal(entry, false, &mut |_| None)
     }
 
     /// Execute one body, invoking a read-only boundary hook before every step.
@@ -387,7 +391,7 @@ impl<'a> Machine<'a> {
     where
         F: FnMut(&Machine<'a>),
     {
-        self.execute_internal(entry, &mut |machine| {
+        self.execute_internal(entry, true, &mut |machine| {
             boundary(machine);
             None
         })
@@ -399,10 +403,15 @@ impl<'a> Machine<'a> {
     where
         F: FnMut(&Machine<'a>) -> Option<ActivationId>,
     {
-        self.execute_internal(entry, &mut select)
+        self.execute_internal(entry, true, &mut select)
     }
 
-    fn execute_internal<F>(&mut self, entry: BodyId, boundary: &mut F) -> ExecutionOutcome
+    fn execute_internal<F>(
+        &mut self,
+        entry: BodyId,
+        observing: bool,
+        boundary: &mut F,
+    ) -> ExecutionOutcome
     where
         F: FnMut(&Machine<'a>) -> Option<ActivationId>,
     {
@@ -418,6 +427,7 @@ impl<'a> Machine<'a> {
             next.storage.max_retained_cells = self.storage.max_retained_cells;
             *self = next;
         }
+        self.observing = observing;
         self.storage.max_cells = self.limits.max_cells.unwrap_or(u64::MAX);
         if let Some(limit) = self.limits.max_instructions {
             if limit == 0 {
@@ -532,10 +542,48 @@ impl<'a> Machine<'a> {
             .unwrap_or_else(|| ProgramPoint::new(BlockId::from_u32(0), 0))
     }
 
+    // Choose the first layout whose previous activation does not own
+    // any argument referent. Only the observation hook needs this mapping.
+    fn push_call(&mut self, mut callee: Activation) {
+        if self.observing && self.activations.iter().any(|a| a.body == callee.body) {
+            let targets: BTreeSet<_> = callee
+                .locals
+                .iter()
+                .flat_map(|&cell| self.storage.access_footprint(cell))
+                .filter_map(|cell| match self.storage.value(cell) {
+                    Ok(RuntimeValue::Reference(r)) => {
+                        Some(r.source.as_ref().map_or(r.target.cell, |s| s.slot))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let occupied: BTreeSet<_> = self
+                .activations
+                .iter()
+                .filter(|a| {
+                    a.body == callee.body
+                        && a.locals
+                            .iter()
+                            .any(|&cell| !self.storage.access_footprint(cell).is_disjoint(&targets))
+                })
+                .map(|a| a.observed_layout)
+                .collect();
+            while occupied.contains(&callee.observed_layout) {
+                callee.observed_layout += 1;
+            }
+        }
+        self.activations.push(callee);
+    }
+
     fn record_loan_site(&mut self, loan: LoanInstanceId, output: LoanOutput) {
         let activation = self.activations.last().expect("executing MIR instruction");
         self.loans
             .set_site(loan, activation.body, activation.point, output);
+        if activation.observed_layout != 0 {
+            self.loans
+                .origin_layouts
+                .insert(loan, activation.observed_layout);
+        }
     }
 
     fn body_bindings(&self, body_id: BodyId, arguments: &[TypeId]) -> ExecResult<TypeSubstitution> {
@@ -638,6 +686,7 @@ impl<'a> Machine<'a> {
 
         Ok(Activation {
             id,
+            observed_layout: 0,
             body: body_id,
             bindings,
             locals,
@@ -6951,6 +7000,7 @@ impl<'a> Machine<'a> {
             ))
         })?;
         let activation = Activation {
+            observed_layout: 0,
             id,
             body: snapshot.body,
             pending_cleanup: None,
@@ -7681,7 +7731,7 @@ impl<'a> Machine<'a> {
             caller: caller_id,
             callee: body_id,
         });
-        self.activations.push(callee);
+        self.push_call(callee);
         Ok(())
     }
 
@@ -7908,7 +7958,7 @@ impl<'a> Machine<'a> {
             caller: caller_id,
             callee: closure_body,
         });
-        self.activations.push(callee);
+        self.push_call(callee);
         Ok(())
     }
 

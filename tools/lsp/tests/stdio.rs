@@ -548,3 +548,66 @@ fn builtin_definitions_follow_the_selected_sdk_and_open_buffers() {
         .starts_with("fn try_row_layout"));
     client.shutdown();
 }
+
+#[test]
+fn expansion_requests_use_the_current_buffer_and_never_expose_wrappers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("main.lang")).unwrap();
+    let mut client = Client::start(&root);
+    let op = root.join("ops.lang");
+    fs::write(
+        &op,
+        r#"import /meta as m;
+// Preserve this input.
+export fn keep(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    m::keep()
+}"#,
+    )
+    .unwrap();
+    let text = "import ./ops as op;\n/* 🦀 */ @(op::keep) struct Initial {}\nfn main() -> void {}";
+    client.open(&uri, text);
+    let doc = json!({"textDocument":{"uri":uri}});
+    let at = json!({"textDocument":{"uri":uri},"position":{"line":1,"character":9}});
+    let declaration = client.request("textDocument/definition", at.clone());
+    assert_eq!(
+        declaration["uri"],
+        Url::from_file_path(op).unwrap().as_str()
+    );
+    assert_eq!(
+        declaration["range"]["start"],
+        json!({"line":2,"character":10})
+    );
+    assert_eq!(
+        client.request("textDocument/implementation", at.clone()),
+        json!([declaration])
+    );
+    let hover = client.request("textDocument/hover", at.clone());
+    assert!(hover["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("fn keep("));
+    let current = client.request("some-lang/expandMacro", at.clone());
+    assert_eq!(current["name"], "keep");
+    assert_eq!(current["range"]["start"], at["position"]);
+    assert_eq!(current["expansion"], "struct Initial {}");
+    let all = client.request("some-lang/expandMacro", doc.clone());
+    let expanded = all["expansion"].as_str().unwrap();
+    assert!(expanded.contains("struct Initial {}") && expanded.contains("fn main"));
+    assert!(!expanded.contains("@(") && !expanded.contains("__invoke"));
+    let outside = json!({"textDocument":{"uri":uri},"position":{"line":2,"character":4}});
+    assert_eq!(
+        client.request("some-lang/expandMacro", outside),
+        Value::Null
+    );
+
+    client.change(&uri, 2, &text.replace("Initial", "Updated"));
+    assert_eq!(
+        client.request("some-lang/expandMacro", at.clone())["expansion"],
+        "struct Updated {}"
+    );
+    client.change(&uri, 3, "fn main() -> void {}");
+    assert_eq!(client.request("some-lang/expandMacro", at), Value::Null);
+    assert_eq!(client.request("some-lang/expandMacro", doc), Value::Null);
+    client.shutdown();
+}

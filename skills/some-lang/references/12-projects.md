@@ -60,13 +60,13 @@ To add an upper limit, change the condition in `create` to `n < 0 || n > 10000`.
 
 ### Import Paths and Name Resolution
 
-The prefix of an import path determines where the compiler looks for the module. Paths beginning with `./` are resolved relative to the current source file, and paths beginning with `/` point to the standard library. If an alias is specified with `as g`, module members are accessed with the qualifier `g::`.
+The import prefix selects the module source. Use `./` for a file next to the importing file. Use `../` for its parent directory. A leading `/` selects the standard library. A bare name must match a package export, even if a local file has the same name. These rules also apply to paths with several components and to re-exports.
 
 | Import form | Resolution rule |
 | --- | --- |
 | `import /fmt as fmt;` | Imports a [standard library module](../SKILL.md#standard-library). Common operations such as `clone` and `print` are visible by default |
 | `import ./gauge;`, `import ../gauge;` | Resolved relative to the current file's directory, omitting the `.lang` suffix. Without an alias, exported names are used directly |
-| `import sqlite as db;` | First looks for a public export of the dependency package, then for a same-named file in the same directory. With an alias, write `db::open_memory()` |
+| `import gauge as g;` | Requires a package export named `gauge`. Use `g::create(7)` to call the imported function. |
 | `export import ./gauge as g;` | Re-exports the module as a namespace. Omitting the alias re-exports public names directly |
 
 Modules cannot import each other cyclically. When different modules export declarations with the same name, aliases can distinguish them. The compiler type-checks every imported declaration, while ownership analysis starts from the program entry point. Therefore, when verifying a function's ownership behavior, make sure the function is reachable from the entry point.
@@ -140,7 +140,14 @@ path = "../gauges"
 
 Three names at different levels are used here. The dependency key `gauges` must match the library's package name. A package may export multiple modules; `gauge` is the module name specified in `[some.exports]`. `g` is the local alias chosen by `main.lang`, and changing it does not affect the package or module name.
 
-To verify the import source, temporarily rename the existing `gauge.lang` in the `measure` directory, run `some-lang run` in that directory, and confirm that the program still outputs 7. Then temporarily change the reading upper limit in the library's `create` to 6; the output should become `invalid`. Restore the original limit after verifying.
+To check which module the program uses, keep both copies of `gauge.lang`.
+
+1. Change the upper limit in the library's `create` function to 6.
+2. Run `some-lang run` in `measure`. Expect `invalid`.
+3. Change the import to `import ./gauge as g;`.
+4. Run the program again. Expect 7 from the local copy.
+5. Restore the library limit.
+6. Restore `import gauge as g;`.
 
 Use `--package-root DIR` once for each additional library. For an import path that starts with `/`, the compiler requires an exact entry in `[some.exports]` of the SDK or one of its `stdlib` components. The command `some-lang --std-root DIR run main.lang` selects the SDK described by `DIR/some.toml`.
 

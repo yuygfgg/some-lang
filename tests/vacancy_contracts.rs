@@ -276,3 +276,29 @@ fn vacancy_marker_requires_a_vacancy_permitting_parameter() {
         "expected the unused vacancy marker to be rejected, got {diagnostics:?}"
     );
 }
+
+#[test]
+fn returning_a_replaced_field_restores_the_borrowed_record() {
+    let source = r#"
+        struct State { pending: bool; closed: bool; }
+        struct Cursor { state: State; }
+        fn advance(s: &mut State) -> Result<bool, bool> {
+            let pending = move (*s).pending;
+            (*s).pending = false;
+            Result::Ok(pending)
+        }
+        fn main() -> void {
+            let @c = Cursor { state: State { pending: true, closed: false } };
+            let _ = advance(&mut c.state);
+        }
+    "#;
+    for exit in ["Ok", "Err"] {
+        let code = source.replace("Result::Ok", &format!("Result::{exit}"));
+        accepted("restored_field.lang", &code);
+        for replacement in ["", "(*s).closed = false;"] {
+            let invalid = code.replace("(*s).pending = false;", replacement);
+            let errors = rejected("unrestored_field.lang", &invalid);
+            assert_eq!(errors[0].code.code(), "C010");
+        }
+    }
+}

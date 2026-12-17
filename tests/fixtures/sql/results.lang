@@ -1,0 +1,65 @@
+import /sql/core;
+import /sqlite as db;
+import /unwrap;
+import /string as str;
+
+fn storage(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let bytes: Array<u8> = [65, 0, 66];
+    let name = str::from("A\0B").unwrap();
+    let cmd = db::statement::<(Array<u8>, str::String, bool)>(
+        "SELECT ?1, ?2, ?3", [db::argument(&bytes), db::argument(&name), db::argument(true)]);
+    drop bytes;
+    drop name;
+    let row = (move cmd).fetch_optional(conn)?.unwrap();
+    if (!str::equal(&row.0[..], "A\0B") || !str::equal(str::as_bytes(&row.1), "A\0B") || !row.2) { abort(); }
+
+    let none: Option<i64> = Option::None;
+    let value = db::statement::<Option<i64>>("SELECT ?1", [db::argument(none)]).fetch_optional(conn)?;
+    match (value) { Option::Some(Option::None) => {}, _ => abort(), }
+    let empty = db::statement::<Option<i64>>("SELECT 1 WHERE 0", []).fetch_optional(conn)?;
+    match (empty) { Option::None => {}, _ => abort(), }
+    Result::Ok(())
+}
+
+fn mismatch(conn: &db::Connection) -> void {
+    if (db::statement::<i64>("SELECT NULL", []).fetch_all(conn).unwrap_err().code != 20) { abort(); }
+    if (db::statement::<bool>("SELECT 2", []).fetch_optional(conn).unwrap_err().code != 20) { abort(); }
+    if (db::statement::<str::String>("SELECT x'41'", []).fetch_all(conn).unwrap_err().code != 20) { abort(); }
+    if (db::statement::<str::String>("SELECT CAST(x'FF' AS TEXT)", []).fetch_all(conn).unwrap_err().code != 20) { abort(); }
+    if (db::statement::<i64>("SELECT 1,2", []).fetch_optional(conn).unwrap_err().code != 20) { abort(); }
+    if (db::statement::<i64>("SELECT ?1", []).fetch_all(conn).unwrap_err().code != 25) { abort(); }
+    if (db::statement::<void>("SELECT 42", []).execute(conn).unwrap_err().code != 20) { abort(); }
+}
+
+fn cursor(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let @rows = db::statement::<i64>("SELECT 1 UNION ALL SELECT '2' UNION ALL SELECT 3", []).fetch(conn)?;
+    if (rows.next().unwrap()? != 1) { abort(); }
+    if (rows.next().unwrap().unwrap_err().code != 20) { abort(); }
+    match (rows.next()) { Option::None => {}, _ => abort(), }
+    drop rows;
+    let @fail = db::statement::<i64>("SELECT abs(-9223372036854775808)", []).fetch(conn)?;
+    if (fail.next().unwrap().unwrap_err().code != 1) { abort(); }
+    match (fail.next()) { Option::None => {}, _ => abort(), }
+    Result::Ok(())
+}
+
+fn run() -> Result<void, db::SqliteError> {
+    let conn = db::open_memory()?;
+    db::exec(&conn, "CREATE TABLE data(id); INSERT INTO data VALUES (7)")?;
+    let invalid = db::statement::<i64>("DELETE FROM data", []);
+    if ((move invalid).fetch_all(&conn).unwrap_err().code != 20) { abort(); }
+    let unchanged = db::statement::<i64>("SELECT id FROM data", []).fetch_optional(&conn)?;
+    if (unchanged.unwrap() != 7) { abort(); }
+    storage(&conn)?;
+    mismatch(&conn);
+    cursor(&conn)?;
+    let @rows = db::statement::<i64>("SELECT 1 UNION ALL SELECT 2", []).fetch(&conn)?;
+    let _ = rows.next().unwrap()?;
+    drop rows;
+    db::close(move conn)
+}
+
+fn main() -> void {
+    run().unwrap();
+    print("ok\n");
+}

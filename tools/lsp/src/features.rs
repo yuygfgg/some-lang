@@ -23,6 +23,7 @@ use some_lang::{
 };
 
 use crate::{
+    expansion::Transformations,
     implementations::Implementations,
     index::Index,
     positions,
@@ -36,6 +37,7 @@ pub struct Snapshot {
     pub tokens: Vec<Token>,
     pub comments: Vec<Span>,
     pub index: Index,
+    pub transformations: Transformations,
     pub implementations: Implementations,
     pub diagnostics: Diagnostics,
     uris: BTreeMap<PathBuf, Url>,
@@ -53,13 +55,14 @@ impl Snapshot {
         Self::new(report, uris)
     }
 
-    fn new(mut report: Report, uris: BTreeMap<PathBuf, Url>) -> Self {
+    pub fn new(mut report: Report, uris: BTreeMap<PathBuf, Url>) -> Self {
         if report.entry != ENTRY {
             expose_copied_fragments(&mut report);
         }
         let mut snapshot = Self {
             implementations: Implementations::new(&report),
             index: Index::new(&report),
+            transformations: Transformations::from_report(&mut report),
             sources: report.sources,
             tokens: report.tokens,
             comments: report.comments,
@@ -126,6 +129,17 @@ impl Snapshot {
 
     pub(crate) fn symbol_at(&self, position: Position) -> Option<(&Symbol, Span)> {
         let byte = positions::offset(self.file(), position)?;
+        if let Some(header) = self.transformations.header_at(byte) {
+            if let Some(name) = header.name {
+                let symbol = self.index.transformer(&self.tokens, name)?;
+                let span = if (name.start..=name.end).contains(&byte) {
+                    name
+                } else {
+                    header.span
+                };
+                return Some((symbol, span));
+            }
+        }
         let i = self.tokens.partition_point(|t| t.span.end <= byte);
         // Prefer a name starting at the cursor, then a name ending there.
         for index in [Some(i), i.checked_sub(1)].into_iter().flatten() {
@@ -157,6 +171,13 @@ impl Snapshot {
             }
         }
         value.push_str(&symbol.detail);
+        if self
+            .transformations
+            .header_at(span.start)
+            .is_some_and(|h| h.name.is_some())
+        {
+            self.append_expansion_preview(position, &mut value);
+        }
         Some(Hover {
             contents: HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
                 language: "some-lang".into(),
@@ -309,28 +330,57 @@ impl Snapshot {
     }
 }
 
-/// Only a complete, copied braced input is known to contain source code.
-/// Keep raw strings and all other transformation inputs opaque.
+/// Recover the parts of a braced input that the transformation copied into
+/// the program. A rewrite can keep a receiver and its operands while changing
+/// the operator between them. Do not resolve discarded text or raw strings.
 fn expose_copied_fragments(report: &mut Report) {
-    let copied: BTreeSet<_> = report.sources.copied_spans(report.entry).collect();
+    let copies = report.sources.copied_spans(report.entry);
+    let headers = report
+        .sites
+        .iter()
+        .flat_map(|s| s.headers.iter().map(|h| h.span));
+    let mut ranges: Vec<_> = copies
+        .chain(headers)
+        .filter(|s| s.file == ENTRY && !s.is_empty())
+        .collect();
+    ranges.sort_unstable();
+    // Copies can overlap or occur more than once in the output.
+    let mut visible: Vec<Span> = Vec::new();
+    for range in ranges {
+        if let Some(last) = visible.last_mut().filter(|s| s.end >= range.start) {
+            last.end = last.end.max(range.end);
+        } else {
+            visible.push(range);
+        }
+    }
     for token in std::mem::take(&mut report.tokens) {
         let inner = match token.kind {
-            TokenKind::Fragment(span)
-                if span.start == token.span.start + 1 && copied.contains(&span) =>
-            {
-                span
-            }
+            TokenKind::Fragment(span) if span.start == token.span.start + 1 => span,
             _ => {
                 report.tokens.push(token);
                 continue;
             }
         };
+        let start = visible.partition_point(|s| s.end <= inner.start);
+        let end = visible.partition_point(|s| s.start < inner.end);
+        if start >= end {
+            report.tokens.push(token);
+            continue;
+        }
+        let mut ranges = visible[start..end].iter().peekable();
         let text = report.sources.span_text(inner).expect("captured source");
         let (lexed, comments) = lex_with_comments(ENTRY, text);
         let shift = |s: Span| Span::new(ENTRY, s.start + inner.start, s.end + inner.start);
         for mut token in lexed.tokens {
             if token.kind != TokenKind::Eof {
                 token.span = shift(token.span);
+                while ranges.next_if(|s| s.end <= token.span.start).is_some() {}
+                if !ranges
+                    .peek()
+                    .is_some_and(|s| s.start <= token.span.start && token.span.end <= s.end)
+                {
+                    token.kind = TokenKind::Fragment(token.span);
+                }
                 report.tokens.push(token);
             }
         }

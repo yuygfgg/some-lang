@@ -62,7 +62,41 @@ impl ProgramSolver<'_> {
         false
     }
 
-    fn opaque_payload(&self, ty: TypeId) -> bool {
+    /// A function signature erases its environment. Only the implementation
+    /// facts on this value can prove that none of its owned captures run hooks.
+    fn callable_may_contain_hook(&self, slot: SlotId, may: &BTreeSet<MayFact>) -> bool {
+        let mut known = false;
+        for fact in may {
+            let MayFact::Implementation(holder, id) = fact else {
+                continue;
+            };
+            if *holder != slot {
+                continue;
+            }
+            known = true;
+            let Some((body, _)) = self.implementations.get(id) else {
+                return true;
+            };
+            let Some(bindings) = self.implementation_bindings.get(id) else {
+                return true;
+            };
+            let Some(count) = self.definitions.closure_capture_count(*body) else {
+                return true;
+            };
+            for index in 0..count {
+                let capture = self.definitions.closure_capture_type(*body, index as u32);
+                let concrete = capture.and_then(|ty| {
+                    crate::analysis::prepare::concrete_capture_type(self.types, ty, bindings)
+                });
+                if concrete.is_none_or(|ty| self.may_contain_hook(ty)) {
+                    return true;
+                }
+            }
+        }
+        !known
+    }
+
+    fn opaque_payload(&self, ty: TypeId, slot: SlotId, may: &BTreeSet<MayFact>) -> bool {
         match self.types.get(ty) {
             Some(TypeKind::Nominal {
                 definition,
@@ -81,9 +115,9 @@ impl ProgramSolver<'_> {
                     )
                 ) && arguments.iter().any(|&ty| self.may_contain_hook(ty))
             }
+            Some(TypeKind::Function(_)) => self.callable_may_contain_hook(slot, may),
             Some(
-                TypeKind::Function(_)
-                | TypeKind::GeneratorFrame { .. }
+                TypeKind::GeneratorFrame { .. }
                 | TypeKind::Closure { .. }
                 | TypeKind::InlineArray { .. },
             ) => self.may_contain_hook(ty),
@@ -100,12 +134,12 @@ impl ProgramSolver<'_> {
         body: BodyId,
         point: ProgramPoint,
     ) -> Result<BaseState, AnalysisFailure> {
-        if !self.opaque_payload(ty) {
-            return Ok(state.clone());
-        }
         let BaseState::Reachable { may, must } = state else {
             return Ok(state.clone());
         };
+        if !self.opaque_payload(ty, slot, may) {
+            return Ok(state.clone());
+        }
         let owned: BTreeSet<_> = super::super::transfer::subtree_slots(shape, slot)
             .into_iter()
             .chain(shape.frame_storage_subtree_slots(slot))

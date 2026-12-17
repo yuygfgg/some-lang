@@ -15,6 +15,8 @@ receiver selectors such as `.take` are in scope directly.
 | [`/meta`](meta/README.md) | Inspect source fragments and generate checked code at compile time |
 | [`/net`](net/README.md) | Exchange TCP streams and UDP datagrams |
 | [`/regex`](regex/README.md) | Search, capture, split and replace text or bytes using runtime or compile-time patterns |
+| [`/sql`](sql/README.md) | Compose typed queries, join and group rows, and stream results |
+| [`/sqlite`](sqlite/README.md) | Open SQLite databases, bind parameters and read rows |
 | [`/string`](string/README.md) | Own, validate and append UTF-8 text |
 | [`/unicode`](unicode/README.md) | Look up Unicode names, character properties and case equivalents |
 | [`/unwrap`](unwrap/README.md) | Extract values from `Option` and `Result` or supply a fallback |
@@ -28,8 +30,8 @@ When a page names an auxiliary file, place it beside `main.lang`. To check
 all module examples from the repository root after a release build, run
 
 ```sh
-python3 tools/test-tutorial.py std/*/README.md
-python3 tools/test-tutorial.py --native std/*/README.md
+python3 tools/test-tutorial.py std/*/README.md std/sqlite/checked.md
+python3 tools/test-tutorial.py --native std/*/README.md std/sqlite/checked.md
 ```
 
 ## Working on the library
@@ -37,8 +39,9 @@ python3 tools/test-tutorial.py --native std/*/README.md
 Declare each absolute import path in `[some.exports]` in the
 [SDK manifest](some.toml) or a component manifest. Include paths that
 source transformations emit, such as `/json/codec`. Use relative imports
-for private modules. [The network package](net/some.toml) declares its
-own export and CMake target.
+for private modules. [Networking](net/some.toml) and [SQLite](sqlite/some.toml)
+each declare their own exports and CMake target. The compiler extracts the
+native sources for the components a program imports.
 
 Use `some-lang check main.lang --std-root std` from the repository root
 to try edits to library source before rebuilding the SDK.

@@ -63,6 +63,20 @@ fn sdk_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+// Cache by source content. Editing another SDK file must not recompress SQLite.
+fn pack_asset(out: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut digest = DefaultHasher::new();
+    bytes.hash(&mut digest);
+    let path = out.join(format!("sdk-{:016x}.deflate", digest.finish()));
+    if !path.is_file() {
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, miniz_oxide::deflate::compress_to_vec(bytes, 6))?;
+        std::fs::rename(temp, &path)?;
+    }
+    Ok(path)
+}
+
 fn bundle_std() -> std::io::Result<()> {
     use std::fmt::Write;
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -71,23 +85,36 @@ fn bundle_std() -> std::io::Result<()> {
     let mut files = Vec::new();
     sdk_files(&root, &mut files)?;
     files.sort();
-    let mut table = String::from("&[\n");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut table = format!("{{\nstatic FILES: [(&str, Asset); {}] = [\n", files.len());
     let mut fingerprint = DefaultHasher::new();
     for file in files {
         let relative = file.strip_prefix(&root).unwrap();
+        let bytes = std::fs::read(&file)?;
         relative.hash(&mut fingerprint);
-        std::fs::read(&file)?.hash(&mut fingerprint);
-        writeln!(table, "({relative:?}, include_bytes!({file:?})),").unwrap();
+        bytes.hash(&mut fingerprint);
+        // Keep large sources compact in the CLI and test binaries.
+        if bytes.len() >= 64 * 1024 {
+            let path = pack_asset(&out, &bytes)?;
+            writeln!(
+                table,
+                "({relative:?}, Asset::packed(include_bytes!({path:?}))),"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                table,
+                "({relative:?}, Asset::Plain(include_bytes!({file:?}))),"
+            )
+            .unwrap();
+        }
     }
     println!(
         "cargo:rustc-env=SOME_LANG_SDK_ID={:016x}",
         fingerprint.finish()
     );
-    table.push_str("]\n");
-    std::fs::write(
-        Path::new(&env::var_os("OUT_DIR").unwrap()).join("std_files.rs"),
-        table,
-    )
+    table.push_str("];\n&FILES\n}\n");
+    std::fs::write(out.join("std_files.rs"), table)
 }
 
 fn main() -> Result<(), String> {

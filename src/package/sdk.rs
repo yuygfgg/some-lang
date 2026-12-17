@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::PackageSource;
 
@@ -10,28 +11,48 @@ pub(crate) const CLONE: &str = "prelude/clone.lang";
 pub(crate) const OUTPUT: &str = "prelude/output.lang";
 
 #[derive(Debug)]
+pub(crate) enum Asset {
+    Plain(&'static [u8]),
+    Packed(&'static [u8], OnceLock<Vec<u8>>),
+}
+
+impl Asset {
+    const fn packed(bytes: &'static [u8]) -> Self {
+        Self::Packed(bytes, OnceLock::new())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Plain(bytes) => bytes,
+            Self::Packed(bytes, cache) => cache.get_or_init(|| {
+                miniz_oxide::inflate::decompress_to_vec(bytes).expect("invalid bundled SDK asset")
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Bundle {
     pub root: &'static str,
-    pub files: &'static [(&'static str, &'static [u8])],
+    pub files: &'static [(&'static str, Asset)],
 }
 
 impl Bundle {
-    fn contents(&self, path: &Path) -> Option<&'static [u8]> {
+    fn asset(&self, path: &Path) -> Option<&'static Asset> {
         let relative = path.strip_prefix(self.root).ok()?;
         let i = self
             .files
             .binary_search_by(|(name, _)| Path::new(name).cmp(relative))
             .ok()?;
-        Some(self.files[i].1)
+        Some(&self.files[i].1)
     }
 
     pub fn text(&self, path: &Path) -> Option<&'static str> {
-        std::str::from_utf8(self.contents(path)?).ok()
+        std::str::from_utf8(self.asset(path)?.bytes()).ok()
     }
 
-    #[cfg(feature = "native")]
     pub fn contains(&self, path: &Path) -> bool {
-        self.contents(path).is_some()
+        self.asset(path).is_some()
     }
 }
 
@@ -93,8 +114,8 @@ impl Sdk {
             if let Ok(relative) = path.strip_prefix(root) {
                 let canonical = super::member(root, relative).map_err(io::Error::other)?;
                 return bundle
-                    .contents(&canonical)
-                    .map(|_| canonical)
+                    .contains(&canonical)
+                    .then_some(canonical)
                     .ok_or_else(|| io::ErrorKind::NotFound.into());
             }
         }

@@ -15,20 +15,37 @@ use lsp_types::{
     FileChangeType, Position, PublishDiagnosticsParams, Url,
 };
 use serde_json::{json, Value};
-use some_lang::driver::editor::{normalize_path, MetaMode};
+use some_lang::driver::editor::{normalize_path, transformation_syntax, MetaMode};
 
 use crate::features::{Diagnostics, Snapshot};
 
 enum State {
     Pending(Instant),
     Checking,
+    Headers(Box<Snapshot>),
     Ready(Box<Snapshot>),
     Failed,
 }
 
 impl State {
     fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Pending(_))
+        matches!(self, Self::Checking | Self::Headers(_) | Self::Pending(_))
+    }
+
+    /// A direct reference to a transformation body needs only the headers
+    /// of imported modules. Other requests wait for the checked revision.
+    fn resolves_header(&self, request: &Request) -> bool {
+        let (Self::Headers(snapshot) | Self::Ready(snapshot)) = self else {
+            return false;
+        };
+        if !matches!(
+            request.method.as_str(),
+            "textDocument/definition" | "textDocument/implementation" | "textDocument/hover"
+        ) {
+            return false;
+        }
+        serde_json::from_value(request.params["position"].clone())
+            .is_ok_and(|position| snapshot.resolves_header(position))
     }
 }
 
@@ -76,7 +93,9 @@ pub fn run(connection: Connection, std_root: PathBuf, meta: MetaMode) -> Result<
             recv(timer) -> _ => continue,
             recv(worker.as_ref().unwrap_or(&idle)) -> result => {
                 let (path, snapshot) = result?;
-                worker = None;
+                if !snapshot.busy() {
+                    worker = None;
+                }
                 server.finish(&path, snapshot)?;
             }
             recv(server.connection.receiver) -> message => match message? {
@@ -137,7 +156,7 @@ impl Server {
             .map(|(path, when, _)| (path.clone(), when))
     }
 
-    fn start(&mut self, path: PathBuf) -> Result<Receiver<(PathBuf, Option<Snapshot>)>> {
+    fn start(&mut self, path: PathBuf) -> Result<Receiver<(PathBuf, State)>> {
         let (tx, rx) = bounded(1);
         self.documents.get_mut(&path).unwrap().state = State::Checking;
         let mut buffers = BTreeMap::new();
@@ -153,33 +172,45 @@ impl Server {
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
+                    if meta != MetaMode::Off {
+                        if let Some(syntax) = transformation_syntax(&path, &buffers, &root) {
+                            let snapshot = Snapshot::new(syntax, uris.clone());
+                            let _ = tx.send((path.clone(), State::Headers(Box::new(snapshot))));
+                        }
+                    }
                     Snapshot::check(&path, &buffers, &root, uris, meta)
                 });
-                let _ = tx.send((path, result.ok()));
+                let state = match result {
+                    Ok(snapshot) => State::Ready(Box::new(snapshot)),
+                    Err(_) => State::Failed,
+                };
+                let _ = tx.send((path, state));
             })?;
         Ok(rx)
     }
 
-    fn finish(&mut self, path: &Path, snapshot: Option<Snapshot>) -> Result<()> {
+    fn finish(&mut self, path: &Path, snapshot: State) -> Result<()> {
         // An edit, a close, or a dependency change invalidates an in-flight job.
         let Some(doc) = self.documents.get_mut(path) else {
             return Ok(());
         };
-        if !matches!(doc.state, State::Checking) {
+        if !matches!(doc.state, State::Checking | State::Headers(_)) {
             return Ok(());
         }
-        doc.state = match snapshot {
-            Some(snapshot) => State::Ready(Box::new(snapshot)),
-            None => State::Failed,
-        };
+        let complete = !snapshot.busy();
+        doc.state = snapshot;
         self.flush_requests()?;
-        self.publish()
+        if complete {
+            self.publish()?;
+        }
+        Ok(())
     }
 
     fn flush_requests(&mut self) -> Result<()> {
         let mut ready = Vec::new();
         for (path, doc) in &mut self.documents {
-            if !doc.state.busy() && !doc.waiting.is_empty() {
+            if !matches!(doc.state, State::Checking | State::Pending(_)) && !doc.waiting.is_empty()
+            {
                 ready.push((path.clone(), std::mem::take(&mut doc.waiting)));
             }
         }
@@ -211,7 +242,7 @@ impl Server {
         // An importer can supply implementations for an interface in this file.
         let waiting_for_importers = request.method == "textDocument/implementation"
             && self.documents.values().any(|doc| doc.state.busy());
-        if state.busy() || waiting_for_importers {
+        if (state.busy() || waiting_for_importers) && !state.resolves_header(&request) {
             let doc = self.documents.get_mut(path).expect("open document");
             if let State::Pending(deadline) = &mut doc.state {
                 *deadline = Instant::now();
@@ -357,7 +388,7 @@ impl Server {
                             .any(|(_, file)| Path::new(file.name()) == path)
                 }
                 // A running check has not reported its dependency graph yet.
-                State::Checking | State::Failed => true,
+                State::Checking | State::Headers(_) | State::Failed => true,
                 State::Pending(_) => false,
             };
             if key == path || manifest || depends {
@@ -420,7 +451,7 @@ impl Server {
     }
 
     fn answer(&self, state: &State, request: Request) -> Response {
-        let State::Ready(snapshot) = state else {
+        let (State::Ready(snapshot) | State::Headers(snapshot)) = state else {
             return Response::new_err(
                 request.id,
                 ErrorCode::InternalError as i32,
@@ -437,6 +468,17 @@ impl Server {
             "textDocument/signatureHelp" => position().map(|p| json!(snapshot.signature_help(p))),
             "textDocument/hover" => position().map(|p| json!(snapshot.hover(p))),
             "textDocument/definition" => position().map(|p| json!(snapshot.definition(p))),
+            "some-lang/expandMacro" => serde_json::from_value::<Option<Position>>(
+                request.params["position"].clone(),
+            )
+            .map(|position| match snapshot.expansion(position) {
+                Some(result) => json!({
+                    "name": result.name,
+                    "range": result.range,
+                    "expansion": result.text,
+                }),
+                None => Value::Null,
+            }),
             "textDocument/implementation" => position().map(|p| {
                 let snapshots = self.documents.values().filter_map(|doc| match &doc.state {
                     State::Ready(snapshot) => Some(snapshot.as_ref()),

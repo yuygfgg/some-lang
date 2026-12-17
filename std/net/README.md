@@ -8,6 +8,7 @@ This example parses a numeric address and writes its IP text and port.
 It runs without opening a connection.
 
 ```some-lang
+import /fmt as fmt;
 import /net as net;
 import /io as io;
 import /unwrap;
@@ -16,10 +17,7 @@ fn show() -> Result<void, io::IoError> {
     let addr = net::address("127.0.0.1", 8080)?;
     let @buf: [u8; 16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
     let n = net::write_ip(&addr, &mut buf[..])?;
-    print(&buf[..n]);
-    print(":");
-    print_i64(net::port(&addr) as i64);
-    print("\n");
+    @(fmt::println) { "{}:{}", &buf[..n], net::port(&addr) };
     Result::Ok(())
 }
 
@@ -53,6 +51,6 @@ A TCP read can return part of a message. `net::shutdown_write(&stream)` ends the
 
 A pending network operation suspends the current task. Other tasks can use the same worker. Each socket closes at scope exit. Call `net::close(move socket)` to check the close result. A borrowed TCP descriptor keeps its stream alive.
 
-The [TCP notes example](../../examples/tcp_notes.lang) stores one client message with the [SQLite package](../../packages/sqlite/README.md).
+The [TCP notes example](../../examples/tcp_notes.lang) stores one client message with [`/sqlite`](../sqlite/README.md).
 
 [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)

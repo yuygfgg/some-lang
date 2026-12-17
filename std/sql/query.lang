@@ -1,0 +1,267 @@
+import ./dialect;
+import ./expressions;
+
+struct Order { key: Field; descending: bool; }
+struct Select<D: Dialect<V = _>> {
+    from: Array<Part<V>>;
+    filter: Option<Predicate<D>>;
+    order: Array<Order>;
+    limit: Option<usize>;
+    offset: usize;
+}
+
+export struct Query<D: Dialect<V = _>, S> {
+    private db: D;
+    private shape: S;
+    private body: Select<D>;
+}
+
+fn source<D: Dialect<V = _>, S>(db: D, shape: S, from: Array<Part<V>>) -> Query<D, S> {
+    Query { db: db, shape: move shape, body: Select::<D> {
+        from: move from, filter: Option::None, order: [], limit: Option::None, offset: 0,
+    } }
+}
+
+export fn scan<D: Dialect<V = _>, S: Projection<D, T = _>>(db: D, table: &[u8], shape: S) -> Query<D, S> {
+    source(db, move shape, [Part::Name(table), Part::Text(" AS t")])
+}
+
+// Keep the current SELECT open until the next operation needs a derived
+// table. Rendering the final sequence assigns parameter numbers just once.
+fn assemble<D: Dialect<V = _>>(s: Select<D>, fields: &[Field], derived: bool) -> Array<Part<V>> {
+    let @out: Array<Part<V>> = [Part::Text("SELECT ")];
+    for (i in 0..len(fields)) {
+        if (i > 0) { push(&mut out, Part::Text(", ")); }
+        push(&mut out, Part::Ref(fields[i]));
+        if (derived) { push(&mut out, Part::Alias(i)); }
+    }
+    clauses(move s, move out, Option::None)
+}
+
+fn clauses<D: Dialect<V = _>>(s: Select<D>, @out: Array<Part<V>>, group: Option<Field>) -> Array<Part<V>> {
+    push(&mut out, Part::Text(" FROM "));
+    extend_sql(&mut out, move s.from);
+    match (move s.filter) {
+        Option::Some(p) => {
+            push(&mut out, Part::Text(" WHERE "));
+            extend_sql(&mut out, parts(move p));
+        },
+        Option::None => {},
+    }
+    match (group) {
+        Option::Some(key) => {
+            push(&mut out, Part::Text(" GROUP BY "));
+            push(&mut out, Part::Ref(key));
+        },
+        Option::None => {},
+    }
+    for (i in 0..len(&s.order[..])) {
+        let item = s.order[i];
+        push(&mut out, Part::Text(if (i == 0) { " ORDER BY " } else { ", " }));
+        push(&mut out, Part::Order(item.key, item.descending));
+    }
+    push(&mut out, Part::Page(s.limit, s.offset));
+    move out
+}
+
+fn render<D: Dialect<V = _>, T>(db: D, tokens: Array<Part<V>>) -> Command<D, T> {
+    let @out = array::<u8>();
+    let @params = array::<V>();
+    for (token in move tokens) {
+        match (move token) {
+            Part::Text(bytes) => append_sql(&mut out, bytes),
+            Part::Name(name) => identifier(&db, &mut out, name),
+            Part::Ref(f) => write_field(&db, &mut out, f),
+            Part::Alias(i) => { append_sql(&mut out, " AS c"); decimal(&mut out, i); },
+            Part::Bind(value) => {
+                push(&mut params, move value);
+                placeholder::<V>(&db, &mut out, len(&params[..]));
+            },
+            Part::Order(key, desc) => ordering(&db, &mut out, key, desc),
+            Part::Page(limit, offset) => pagination(&db, &mut out, limit, offset),
+        }
+    }
+    Command::<D, T> { text: move out, params: move params }
+}
+
+impl<D: Dialect<V = _>, S: Projection<D, T = _>> compile<D, T>(q: Query<D, S>) {
+    let @fields = array::<Field>();
+    let _ = project::<D, T>(q.shape, &mut fields, Relation::Input);
+    render::<D, T>(q.db, assemble(move q.body, &fields[..], false))
+}
+
+// Rebind a projection to a derived table. Carry sort keys even when a later
+// select removed them from the visible projection.
+fn nested<D: Dialect<V = _>, S: Projection<D, T = _>>(
+    q: Query<D, S>, relation: Relation, keep_order: bool
+) -> Query<D, S> {
+    let @fields = array::<Field>();
+    let shape = project::<D, T>(q.shape, &mut fields, relation);
+    let @order = array::<Order>();
+    if (keep_order) {
+        for (item in &q.body.order[..]) {
+            let key = projected(&mut fields, relation, (*item).key);
+            push(&mut order, Order { key: key, descending: (*item).descending });
+        }
+    }
+    let @from: Array<Part<V>> = [Part::Text("(")];
+    extend_sql(&mut from, assemble(move q.body, &fields[..], true));
+    push(&mut from, Part::Text(") AS "));
+    push(&mut from, Part::Text(alias(relation)));
+    let @result = source(q.db, shape, move from);
+    result.body.order = move order;
+    move result
+}
+
+fn after_page<D: Dialect<V = _>, S: Projection<D, T = _>>(q: Query<D, S>) -> Query<D, S> {
+    match (q.body.limit) {
+        Option::None => { if (q.body.offset == 0) { return move q; } },
+        Option::Some(_) => {},
+    }
+    nested(move q, Relation::Input, true)
+}
+
+fn filter<D: Dialect<V = _>, S: Projection<D, T = _>>(
+    q: Query<D, S>, @test: fn(S) -> Predicate<D>, either: bool
+) -> Query<D, S> {
+    let @page = after_page(move q);
+    let p = test(page.shape);
+    let condition = match (move page.body.filter) {
+        Option::None => move p,
+        Option::Some(old) => if (either) { or(move old, move p) } else { and(move old, move p) },
+    };
+    page.body.filter = Option::Some(move condition);
+    move page
+}
+
+export fn where<D: Dialect<V = _>, S: Projection<D, T = _>>(
+    q: Query<D, S>, test: fn(S) -> Predicate<D>
+) -> Query<D, S> = .where {
+    filter(move q, move test, false)
+}
+
+export fn or_where<D: Dialect<V = _>, S: Projection<D, T = _>>(
+    q: Query<D, S>, test: fn(S) -> Predicate<D>
+) -> Query<D, S> = .or_where {
+    filter(move q, move test, true)
+}
+
+export fn select<D: Dialect<V = _>, S, P: Projection<D, T = _>>(
+    q: Query<D, S>, @pick: fn(S) -> P
+) -> Query<D, P> = .select {
+    Query { db: q.db, shape: pick(move q.shape), body: move q.body }
+}
+
+fn sort<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>, @key: fn(S) -> Column<D, K>, descending: bool, replace: bool
+) -> Query<D, S> {
+    let @page = after_page(move q);
+    if (replace) { clear(&mut page.body.order); }
+    push(&mut page.body.order, Order { key: field(key(page.shape)), descending: descending });
+    move page
+}
+
+export fn order_by<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>, key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .order_by {
+    sort(move q, move key, false, true)
+}
+
+export fn order_by_desc<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>, key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .order_by_desc {
+    sort(move q, move key, true, true)
+}
+
+export fn then_by<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>, key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .then_by {
+    sort(move q, move key, false, false)
+}
+
+export fn then_by_desc<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>, key: fn(S) -> Column<D, K>
+) -> Query<D, S> = .then_by_desc {
+    sort(move q, move key, true, false)
+}
+
+export fn take<D: Dialect<V = _>, S>(@q: Query<D, S>, n: usize) -> Query<D, S> = .take {
+    q.body.limit = Option::Some(match (q.body.limit) {
+        Option::None => n,
+        Option::Some(prev) => if (prev < n) { prev } else { n },
+    });
+    move q
+}
+
+export fn skip<D: Dialect<V = _>, S: Projection<D, T = _>>(q: Query<D, S>, n: usize) -> Query<D, S> = .skip {
+    if (n == 0) { return move q; }
+    let @page = after_page(move q);
+    page.body.offset = n;
+    move page
+}
+
+export fn inner_join<D: Dialect<V = _>, S: Projection<D, A = _>, U: Projection<D, B = _>>(
+    left: Query<D, S>, right: Query<D, U>, @on: fn(S, U) -> Predicate<D>
+) -> Query<D, (S, U)> = .join {
+    let l = nested(move left, Relation::Left, false);
+    let r = nested(move right, Relation::Right, false);
+    let @from = move l.body.from;
+    push(&mut from, Part::Text(" JOIN "));
+    extend_sql(&mut from, move r.body.from);
+    push(&mut from, Part::Text(" ON "));
+    extend_sql(&mut from, parts(on(l.shape, r.shape)));
+    source(l.db, (l.shape, r.shape), move from)
+}
+
+// Aggregation consumes the current page. Its output has a different shape
+// and does not inherit the input order.
+fn reduce<D: Dialect<V = _>, T, R>(
+    db: D, @body: Select<D>, key: Option<Field>, expr: Expr<D, T>
+) -> Command<D, R> {
+    clear(&mut body.order);
+    let @out: Array<Part<V>> = [Part::Text("SELECT ")];
+    match (key) {
+        Option::Some(f) => {
+            push(&mut out, Part::Ref(f));
+            push(&mut out, Part::Text(", "));
+        },
+        Option::None => {},
+    }
+    extend_sql(&mut out, move expr.parts);
+    render::<D, R>(db, clauses(move body, move out, key))
+}
+
+export fn aggregate<D: Dialect<V = _>, S: Projection<D, T = _>, R>(
+    q: Query<D, S>, @pick: fn(S) -> Expr<D, R>
+) -> Command<D, R> = .aggregate {
+    let page = after_page(move q);
+    reduce(page.db, move page.body, Option::None, pick(page.shape))
+}
+
+export fn count<D: Dialect<V = _>, S: Projection<D, T = _>>(q: Query<D, S>) -> Command<D, i64> = .count {
+    aggregate(move q, |row| count_rows::<D>())
+}
+
+export struct Grouped<D: Dialect<V = _>, S, K> {
+    private query: Query<D, S>;
+    private key: Column<D, K>;
+}
+
+export fn group_by<D: Dialect<V = _>, S: Projection<D, T = _>, K>(
+    q: Query<D, S>, @key: fn(S) -> Column<D, K>
+) -> Grouped<D, S, K> = .group_by {
+    let page = after_page(move q);
+    let col = key(page.shape);
+    Grouped { query: move page, key: col }
+}
+
+export fn grouped_aggregate<D: Dialect<V = _>, S, K, R>(
+    g: Grouped<D, S, K>, @pick: fn(S) -> Expr<D, R>
+) -> Command<D, (K, R)> = .aggregate {
+    let expr = pick(move g.query.shape);
+    reduce(g.query.db, move g.query.body, Option::Some(field(g.key)), move expr)
+}
+
+export fn grouped_count<D: Dialect<V = _>, S, K>(g: Grouped<D, S, K>) -> Command<D, (K, i64)> = .count {
+    grouped_aggregate(move g, |row| count_rows::<D>())
+}

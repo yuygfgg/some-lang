@@ -148,10 +148,10 @@ Build and run with `some-lang build main.lang -o example && ./example`.
 Import paths omit `.lang`. The prefix selects the module source.
 
 - `import /fmt;` loads a standard library module. Each path that starts with `/` must match an exact key in `[some.exports]` of the SDK or one of its `stdlib` components. For example, exporting `/fmt` does not expose `/fmt/digits`. The compiler uses the bundled SDK by default. Use `--std-root DIR` to select an SDK with a `DIR/some.toml` manifest.
-- `import sqlite;` loads the declared package export named `sqlite`. If no package exports that name, the compiler looks for `sqlite.lang` next to the importing file.
+- `import math;` requires a package export named `math`. Use `import ./math;` for a local file.
 - `import ./math;` always loads `math.lang` next to the importing file. Use `../` to start in the parent directory.
 - **Aliased imports**: `import ./math as math;` exposes exports only under the qualifier `math::`.
-- **Re-exports**: `export import math;` forwards all exports of `math`; `export import math as m;` forwards the namespace `m`.
+- **Re-exports**: `export import ./math;` forwards all exports of `math`. `export import ./math as m;` forwards the namespace `m`.
 - **Ambiguity and shadowing**: Two distinct visible declarations with the same bare name are ambiguous at the point of use (disambiguate with an alias). Multiple paths to the same declaration are valid. Local bindings can shadow imported names. A qualifier like `E::F` must name a single type or module alias.
 - **Whole-program checking**: Import cycles are rejected. The compiler type-checks every declaration in the import graph and checks ownership and loans starting from the entry file's `main`. Every module shares the same built-in prelude.
 
@@ -1565,7 +1565,7 @@ Note that a blocking C call still occupies its worker thread; for asynchronous C
 
 Use a thin C shim to interact with C structs or platform-specific types. A native build passes the contiguous bytes of a slice directly to C. The interpreter sends a copy to its C host process and copies writable bytes back on return. In both cases, C code must respect the slice bounds and must not retain slice or callback pointers after returning. Callback arguments and results must be scalars or opaque handles, and callbacks may also return `void`.
 
-The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../../packages/sqlite/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
+The SQLite example inserts two notes with a prepared statement and reads them in order. The SDK builds its bundled SQLite engine and C shim. See the [SQLite guide](../../std/sqlite/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
 
 ```sh
 some-lang build --manifest-path examples/some.toml --entry sqlite-demo
@@ -1708,7 +1708,7 @@ path = "../sqlite"
 
 Use `some-lang build --entry client` to select a named entry. A project with one entry can omit `project.default`. A project with multiple entries needs either a default or an explicit selection. Entry paths, exported source files, native build files, and local dependency paths start at `package.root`. The root defaults to the manifest directory. A dependency path names a directory containing the library's `some.toml`. Its package name must match the dependency key. Use repeated `--package-root DIR` options to supply additional library packages from the command line.
 
-A library maps public import names to source files. Only the selected SDK and its `stdlib` components can export names that start with `/`. A library can use relative imports for its private modules and declare local dependencies in its manifest. The following library exports `sqlite` for use with `import sqlite as sqlite;`.
+A library maps public import names to source files. Only the selected SDK and its `stdlib` components can export names that start with `/`. A library can use relative imports for its private modules and declare local dependencies in its manifest. The following example shows a separate package for a system SQLite installation. The standard library provides [`/sqlite`](../../std/sqlite/README.md) without this dependency.
 
 ```toml
 manifest_version = 1

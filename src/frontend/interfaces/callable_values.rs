@@ -39,18 +39,26 @@ impl Elaborator {
         scope: &Scope,
         span: Span,
         site: Span,
+        result_hints: &Bindings,
     ) -> Outcome<Expr> {
         if self.registry.operation(&f.name).is_none() {
             return self.bound_function_target(f, env, scope, span);
         }
-        let args = f
-            .generics
-            .iter()
-            .map(|p| env.get(&p.name).cloned())
-            .collect::<Vec<_>>();
-        let (selection, resolved) =
-            self.registry
-                .select_in(&f.name, &args, &scope.assumptions, span)?;
+        let arguments = |bindings: &Bindings| {
+            f.generics
+                .iter()
+                .map(|p| bindings.get(&p.name).cloned())
+                .collect::<Vec<_>>()
+        };
+        let args = arguments(env);
+        let hinted = calls::with_hints(env, result_hints).as_ref().map(arguments);
+        let (selection, resolved) = self.registry.select_with_hint(
+            &f.name,
+            &args,
+            hinted.as_deref(),
+            &scope.assumptions,
+            span,
+        )?;
         env.extend(
             f.generics
                 .iter()
@@ -133,10 +141,10 @@ impl Elaborator {
             return Ok(expected.cloned());
         };
         if let Some(local) = scope.locals.get(&segment.name) {
-            return Ok(Some(local.clone()));
+            return Ok(local.clone().or_else(|| expected.cloned()));
         }
         let Some(f) = self.functions.get(&segment.name).cloned() else {
-            return Ok(expected.cloned());
+            return Err(crate::frontend::check::unresolved_name(segment));
         };
         let operation = self.registry.operation(&f.name).is_some();
         let explicit = if let ExprKind::Generic(g) = &expr.kind {
@@ -173,7 +181,14 @@ impl Elaborator {
             registry::match_type(&declared, &expected, &param_names(&f), &mut env);
         }
         if self.specializations.reference(&f, operation) {
-            *expr = self.resolve_callable_target(&f, &mut env, scope, span, segment.name_span)?;
+            *expr = self.resolve_callable_target(
+                &f,
+                &mut env,
+                scope,
+                span,
+                segment.name_span,
+                &Bindings::new(),
+            )?;
             if expr_name(expr).is_some_and(|p| p.segments[0].name == frames::FRAME_NEXT) {
                 *expr = self.frame_next_function(&f, &env, span)?;
             }

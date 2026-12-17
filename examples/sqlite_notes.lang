@@ -1,5 +1,6 @@
+import /fmt as fmt;
+import /sqlite as sqlite;
 import /unwrap;
-import sqlite as sqlite;
 
 fn add_notes(db: &sqlite::Connection) -> Result<void, sqlite::SqliteError> {
     let stmt = sqlite::prepare(db, "INSERT INTO notes(title) VALUES (:title)")?;
@@ -20,10 +21,7 @@ fn list_notes(db: &sqlite::Connection) -> Result<void, sqlite::SqliteError> {
             sqlite::Step::Row => {
                 let id = sqlite::column_i64(&stmt, 0)?;
                 let title = sqlite::column_text(&stmt, 1)?;
-                print_i64(id);
-                print(" ");
-                print(&title[..]);
-                print("\n");
+                @(fmt::println) { "{} {}", id, &title[..] };
             },
         }
     }
@@ -41,7 +39,7 @@ fn run() -> Result<void, sqlite::SqliteError> {
 fn main() -> void {
     run().unwrap_or_else(|error| {
         let message = sqlite::error_message(&error);
-        print(&message[..]);
+        @(fmt::println) { &message[..] };
         abort();
     });
 }

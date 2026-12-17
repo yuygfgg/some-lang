@@ -1,7 +1,7 @@
 // A query with one integer parameter and two integer columns. The binding
 // names in the generated expression belong to the calling module.
 import /meta as m;
-import sqlite as db;
+import /sqlite as db;
 
 export fn schema(conn: &db::Connection) -> Result<void, db::SqliteError> {
     db::exec(conn, "CREATE TABLE users(id INTEGER PRIMARY KEY, score INTEGER NOT NULL)")

@@ -334,6 +334,18 @@ impl SourceMap {
         }
     }
 
+    /// Follow a complete, byte-for-byte copy. A generated token can point at
+    /// a header for diagnostics without being a copy of the header itself.
+    pub(crate) fn copied_span(&self, mut span: Span) -> Option<Span> {
+        while let Some((origin, generated)) = self.origin(span) {
+            if generated.is_some() || origin.len() != span.len() {
+                return None;
+            }
+            span = origin;
+        }
+        Some(span)
+    }
+
     /// Original ranges copied verbatim into an expanded module. An editor can
     /// use these to distinguish preserved language input from opaque DSL text.
     pub fn copied_spans(&self, file: FileId) -> impl Iterator<Item = Span> + '_ {
@@ -341,16 +353,10 @@ impl SourceMap {
             .into_iter()
             .flat_map(|source| &source.origins)
             .filter_map(|part| {
-                let OriginKind::Copied(mut span) = part.kind else {
+                let OriginKind::Copied(span) = part.kind else {
                     return None;
                 };
-                while let Some((origin, generated)) = self.origin(span) {
-                    if generated.is_some() || origin.len() != span.len() {
-                        return None;
-                    }
-                    span = origin;
-                }
-                Some(span)
+                self.copied_span(span)
             })
     }
 

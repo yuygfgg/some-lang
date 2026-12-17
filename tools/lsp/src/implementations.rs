@@ -10,7 +10,7 @@ use some_lang::{
     ids::{FileId, Span},
 };
 
-use crate::features::Snapshot;
+use crate::{features::Snapshot, symbols::Kind};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Interface {
@@ -89,6 +89,11 @@ impl Snapshot {
         let Some((symbol, token)) = self.symbol_at(position) else {
             return vec![];
         };
+        // A named transformation is an ordinary function with its body at
+        // the declaration. It has no separate interface implementation.
+        if symbol.kind == Kind::Function && self.transformations.header_at(token.start).is_some() {
+            return self.location(symbol.name_span).into_iter().collect();
+        }
         if let Some(&target) = self.implementations.selected.get(&token) {
             return self.location(target).into_iter().collect();
         }

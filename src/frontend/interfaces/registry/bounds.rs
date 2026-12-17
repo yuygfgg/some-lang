@@ -467,7 +467,26 @@ impl Registry {
         assumptions: &[GenericParam],
         span: Span,
     ) -> Result<(Option<Selection>, Vec<Type>), Diagnostic> {
+        self.select_with_hint(op, args, None, assumptions, span)
+    }
+
+    pub(crate) fn select_with_hint(
+        &self,
+        op: &str,
+        args: &[Option<Type>],
+        hinted: Option<&[Option<Type>]>,
+        assumptions: &[GenericParam],
+        span: Span,
+    ) -> Result<(Option<Selection>, Vec<Type>), Diagnostic> {
         let ctx = &mut self.context(assumptions)?;
+        if let Some(hinted) = hinted {
+            // A unique implementation may return a coercible payload such
+            // as never. Leave value compatibility to ordinary type checking.
+            match self.solve(op, hinted, span, ctx) {
+                Err(Failure::Missing(_) | Failure::Absent(_)) => {}
+                outcome => return outcome.map_err(Failure::diagnostic),
+            }
+        }
         self.solve(op, args, span, ctx).map_err(Failure::diagnostic)
     }
 

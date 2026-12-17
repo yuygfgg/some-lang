@@ -1,0 +1,189 @@
+// SQLite resolves the SQL syntax, result names and parameter slots. The
+// expansion supplies a row decoder and binds values in SQLite's slot order.
+import ./database as db;
+import /meta as m;
+import /string as str;
+
+fn checked<T>(result: Result<T, db::SqliteError>) -> Result<T, m::Error> {
+    match (move result) {
+        Result::Ok(value) => Result::Ok(move value),
+        Result::Err(e) => {
+            let message = db::error_message(&e);
+            Result::Err(m::error(&message[..]))
+        },
+    }
+}
+
+// A multiline fragment usually starts on the line before the SQL text.
+fn sql_error(f: &m::Fragment, message: &[u8]) -> m::Error {
+    let bytes = m::bytes(f);
+    let @i: usize = 0;
+    while (i < len(bytes) && bytes[i] <= 32) { i += 1; }
+    let site = m::slice(f, i, len(bytes));
+    m::error_at(&site, message)
+}
+
+fn prepare_error(f: &m::Fragment, conn: &db::Connection, e: db::SqliteError) -> m::Error {
+    if (e.code == 21) { return sql_error(f, "expected one SQLite statement"); }
+    let message = db::last_error_message(conn);
+    match (db::error_offset(conn)) {
+        Option::Some(i) => {
+            let width = str::width(m::bytes(f), i);
+            if (width > 0) {
+                let site = m::slice(f, i, i + width);
+                return m::error_at(&site, &message[..]);
+            }
+        },
+        Option::None => {},
+    }
+    sql_error(f, &message[..])
+}
+
+// Accept a small type vocabulary. Never splice arbitrary SQL metadata into
+// generated source. SQLite cannot determine the storage class of every result.
+fn scalar(out: &mut m::Fragment, ty: &[u8], strings: &m::Fragment) -> Result<void, m::Error> {
+    if (str::equal(ty, "String")) {
+        m::emit(out, strings);
+        m::emit(out, "::String");
+    } else if (str::equal(ty, "i64") || str::equal(ty, "f64") ||
+               str::equal(ty, "bool") || str::equal(ty, "Array<u8>")) {
+        m::emit(out, ty);
+    } else {
+        return Result::Err(m::error("unsupported SQLite result type in column alias"));
+    }
+    Result::Ok(())
+}
+
+fn field_type(label: &[u8], split: usize, ns: &m::Fragment,
+              strings: &m::Fragment) -> Result<m::Fragment, m::Error> {
+    let @out = m::text("");
+    if (split == len(label)) {
+        m::emit(&mut out, ns);
+        m::emit(&mut out, "::Value");
+    } else {
+        let @start = split + 1;
+        while (start < len(label) && label[start] == 32) { start += 1; }
+        let ty = &label[start..];
+        if (str::starts_with(ty, "Option<") && str::ends_with(ty, ">")) {
+            m::emit(&mut out, "Option<");
+            scalar(&mut out, &ty[7..len(ty)-1], strings)?;
+            m::emit(&mut out, ">");
+        } else {
+            scalar(&mut out, ty, strings)?;
+        }
+    }
+    Result::Ok(move out)
+}
+
+fn row_type(items: &mut m::Fragment, ns: &m::Fragment, stmt: &db::Statement,
+            f: &m::Fragment) -> Result<m::Fragment, m::Error> {
+    let count = checked(db::result_column_count(stmt))?;
+    if (count == 0) { return Result::Ok(m::text("void")); }
+    let row = m::fresh("Row");
+    let strings = m::fresh("strings");
+    let sql = m::fresh("sql");
+    m::emit(items, "import /sql/core as ");
+    m::emit(items, &sql);
+    m::emit(items, "; import /string as ");
+    m::emit(items, &strings);
+    m::emit(items, "; struct ");
+    m::emit(items, &row);
+    m::emit(items, " { ");
+    let @fields = m::text("");
+    let @names = array::<m::Fragment>();
+    for (i in 0..count) {
+        let label = checked(db::column_name(stmt, i))?;
+        let @split: usize = 0;
+        while (split < len(&label[..]) && label[split] != 58) { split += 1; }
+        let name = &label[..split];
+        if (!m::is_identifier(name)) {
+            return Result::Err(sql_error(f, "give each SQLite result column an identifier with AS"));
+        }
+        for (previous in &names[..]) {
+            if (str::equal(name, m::bytes(previous))) {
+                return Result::Err(sql_error(f, "duplicate SQLite result field name"));
+            }
+        }
+        push(&mut names, m::text(name));
+        let ty = field_type(&label[..], split, ns, &strings)?;
+        m::emit(items, name);
+        m::emit(items, ": ");
+        m::emit(items, &ty);
+        m::emit(items, "; ");
+        m::emit(&mut fields, name);
+        m::emit(&mut fields, ": ");
+        m::emit(&mut fields, &sql);
+        m::emit(&mut fields, "::read(c)?, ");
+    }
+    m::emit(items, "} impl ");
+    m::emit(items, &sql);
+    m::emit(items, "::read<");
+    m::emit(items, &row);
+    m::emit(items, ", ");
+    m::emit(items, ns);
+    m::emit(items, "::SqliteError>(c: &mut ");
+    m::emit(items, ns);
+    m::emit(items, "::Row) { Result::Ok(");
+    m::emit(items, &row);
+    m::emit(items, " { ");
+    m::emit(items, &fields);
+    m::emit(items, " }) }");
+    Result::Ok(move row)
+}
+
+fn arguments(out: &mut m::Fragment, ns: &m::Fragment, stmt: &db::Statement,
+             f: &m::Fragment) -> Result<void, m::Error> {
+    let count = checked(db::bind_parameter_count(stmt))?;
+    for (i in 0..count) {
+        let name = match (checked(db::bind_parameter_name(stmt, i))?) {
+            Option::Some(bytes) => move bytes,
+            Option::None => { return Result::Err(sql_error(f, "expected a named SQLite parameter like :id")); },
+        };
+        if (name[0] != 58 || !m::is_identifier(&name[1..])) {
+            return Result::Err(sql_error(f, "expected a named SQLite parameter like :id"));
+        }
+        m::emit(out, ns);
+        m::emit(out, "::argument(");
+        m::emit(out, &name[1..]);
+        m::emit(out, "), ");
+    }
+    Result::Ok(())
+}
+
+// Check one SQLite statement against the supplied schema at compile time.
+// The schema runs on the build host. Use only trusted SQL.
+export fn query_with(f: &m::Fragment, schema: &[u8]) -> Result<m::Expansion, m::Error> {
+    let conn = checked(db::open_memory())?;
+    match (db::exec(&conn, schema)) {
+        Result::Err(_) => {
+            let message = db::last_error_message(&conn);
+            return Result::Err(m::error(&message[..]));
+        },
+        Result::Ok(_) => {},
+    }
+    let stmt = match (db::prepare_single(&conn, m::bytes(f))) {
+        Result::Err(e) => { return Result::Err(prepare_error(f, &conn, e)); },
+        Result::Ok(s) => move s,
+    };
+    let ns = m::fresh("sqlite");
+    let @items = m::text("import /sqlite as ");
+    m::emit(&mut items, &ns);
+    m::emit(&mut items, "; ");
+    let row = row_type(&mut items, &ns, &stmt, f)?;
+    let @out = m::text("");
+    m::emit(&mut out, &ns);
+    m::emit(&mut out, "::statement::<");
+    m::emit(&mut out, &row);
+    m::emit(&mut out, ">(");
+    m::emit_string(&mut out, m::bytes(f));
+    m::emit(&mut out, ", [");
+    arguments(&mut out, &ns, &stmt, f)?;
+    m::emit(&mut out, "])");
+    Result::Ok(m::Expansion { primary: Option::Some(move out), items: [move items] })
+}
+
+// Check one SQLite statement in an empty database and generate a typed command.
+// Use query_with for a statement that refers to application tables.
+export fn query(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    query_with(f, "")
+}

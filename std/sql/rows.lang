@@ -1,0 +1,69 @@
+// The connection and query determine the result, error and cursor types.
+// The driver keeps the connection loan in the cursor.
+export interface<C, Q -> T, E, I> fn open_rows(q: Q, conn: &C) -> Result<I, E>;
+export interface<C, Q -> E> fn execute(q: Q, conn: &C) -> Result<i64, E> = q.execute;
+
+export interface<I, E> fn advance(row: &mut I) -> Result<bool, E>;
+export interface<I, E> fn finish_row(row: &I) -> Result<void, E>;
+export interface<I, E> fn take_null(row: &mut I) -> Result<bool, E>;
+export interface<I, T, E> fn read(row: &mut I) -> Result<T, E>;
+export interface Cursor<T, E> = advance<E> + read<T, E> + finish_row<E>;
+
+impl<T, E, I: read<T, E> + take_null<E>> read<Option<T>, E>(row: &mut I) {
+    if (take_null::<E>(row)?) { return Result::Ok(Option::None); }
+    Result::Ok(Option::Some(read::<T, E>(row)?))
+}
+
+impl<A, B, E, I: read<A, E> + read<B, E>> read<(A, B), E>(row: &mut I) {
+    Result::Ok((read::<A, E>(row)?, read::<B, E>(row)?))
+}
+
+impl<A, B, C, E, I: read<A, E> + read<B, E> + read<C, E>> read<(A, B, C), E>(row: &mut I) {
+    Result::Ok((read::<A, E>(row)?, read::<B, E>(row)?, read::<C, E>(row)?))
+}
+
+export struct Rows<I, T, E> {
+    private cursor: I;
+    private done: bool;
+}
+
+fn read_next<T, E, I: Cursor<T, E>>(cursor: &mut I) -> Result<Option<T>, E> {
+    if (!advance::<E>(cursor)?) { return Result::Ok(Option::None); }
+    let item = read::<T, E>(cursor)?;
+    finish_row::<E>(&*cursor)?;
+    Result::Ok(Option::Some(move item))
+}
+
+// Report a step or decode error once. Some drivers restart a statement if
+// asked to step again after the last row.
+impl<T, E, I: Cursor<T, E>> next<Result<T, E>>(rows: &mut Rows<I, T, E>) {
+    if ((*rows).done) { return Option::None; }
+    match (read_next::<T, E, I>(&mut (*rows).cursor)) {
+        Result::Ok(Option::Some(item)) => Option::Some(Result::Ok(move item)),
+        Result::Ok(Option::None) => { (*rows).done = true; Option::None },
+        Result::Err(e) => { (*rows).done = true; Option::Some(Result::Err(move e)) },
+    }
+}
+
+export fn fetch<Q, C: open_rows<Q, T = _, E = _, I = _: Cursor<T, E>>>(
+    q: Q, conn: &C
+) -> Result<Rows<I, T, E>, E> = .fetch {
+    let cursor = open_rows::<Q, T, E, I>(move q, conn)?;
+    Result::Ok(Rows::<I, T, E> { cursor: move cursor, done: false })
+}
+
+export fn fetch_all<Q, C: open_rows<Q, T = _, E = _, I = _: Cursor<T, E>>>(
+    q: Q, conn: &C
+) -> Result<Array<T>, E> = .fetch_all {
+    let @rows = fetch(move q, conn)?;
+    let @items = array::<T>();
+    for (item in &mut rows) { push(&mut items, (move item)?); }
+    Result::Ok(move items)
+}
+
+export fn fetch_optional<Q, C: open_rows<Q, T = _, E = _, I = _: Cursor<T, E>>>(
+    q: Q, conn: &C
+) -> Result<Option<T>, E> = .fetch_optional {
+    let @cursor = open_rows::<Q, T, E, I>(move q, conn)?;
+    read_next::<T, E, I>(&mut cursor)
+}

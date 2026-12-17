@@ -1,0 +1,133 @@
+import ./dialect;
+
+export struct Column<D, T> { private field: Field; }
+
+export fn column<D, T>(name: &[u8]) -> Column<D, T> {
+    Column::<D, T> { field: named_field(name) }
+}
+
+export fn field<D, T>(c: Column<D, T>) -> Field { c.field }
+
+// Project the current fields in decoder order. Return their references in
+// the new source so later predicates never refer through a subquery boundary.
+export interface<S, D -> T> fn project(s: S, fields: &mut Array<Field>, source: Relation) -> S;
+export interface Projection<D, T> = Copy + project<D, T>;
+
+impl<D, T> project<D, T>(s: Column<D, T>, fields: &mut Array<Field>, source: Relation) {
+    Column::<D, T> { field: projected(fields, source, s.field) }
+}
+
+impl<D, A: Projection<D, X = _>, B: Projection<D, Y = _>> project<D, (X, Y)>(
+    s: (A, B), fields: &mut Array<Field>, source: Relation
+) {
+    (project::<D, X>(s.0, fields, source), project::<D, Y>(s.1, fields, source))
+}
+
+impl<D, A: Projection<D, X = _>, B: Projection<D, Y = _>, C: Projection<D, Z = _>> project<D, (X, Y, Z)>(
+    s: (A, B, C), fields: &mut Array<Field>, source: Relation
+) {
+    (project::<D, X>(s.0, fields, source), project::<D, Y>(s.1, fields, source),
+     project::<D, Z>(s.2, fields, source))
+}
+
+// Only backend code should provide SQL operator text. User values enter
+// through Bind. Parameter numbers are assigned in final SQL order.
+export enum Part<V> {
+    Text(&[u8]), Name(&[u8]), Ref(Field), Alias(usize), Bind(V),
+    Order(Field, bool), Page(Option<usize>, usize)
+}
+
+export struct Predicate<D: Dialect<V = _>> { private parts: Array<Part<V>>; }
+
+export fn predicate<D: Dialect<V = _>>(parts: Array<Part<V>>) -> Predicate<D> {
+    Predicate::<D> { parts: move parts }
+}
+
+export fn parts<D: Dialect<V = _>>(p: Predicate<D>) -> Array<Part<V>> { move p.parts }
+
+export fn extend_sql<V>(out: &mut Array<Part<V>>, items: Array<Part<V>>) -> void {
+    for (item in move items) { push(out, move item); }
+}
+
+// Each backend maps a host value to a scalar SQL type and its own wire value.
+// Comparisons lift either column to nullable without accepting NULL as a
+// bound literal. SQL provides IS NULL for that test.
+export interface<A, D: Dialect<V = _> -> T> fn parameter(a: A) -> V;
+export interface<A, D: Dialect<V = _>, T> fn operand(a: A) -> Part<V>;
+
+impl<D: Dialect<V = _>, T, A: parameter<D, T>> operand<D, T>(a: A) {
+    Part::Bind(parameter::<D, T>(move a))
+}
+impl<D: Dialect<V = _>, T, A: parameter<D, T>> operand<D, Option<T>>(a: A) {
+    Part::Bind(parameter::<D, T>(move a))
+}
+impl<D: Dialect<V = _>, T> operand<D, T>(a: Column<D, T>) { Part::Ref(a.field) }
+impl<D: Dialect<V = _>, T> operand<D, Option<T>>(a: Column<D, T>) { Part::Ref(a.field) }
+impl<D: Dialect<V = _>, T> operand<D, T>(a: Column<D, Option<T>>) { Part::Ref(a.field) }
+
+export fn compare<D: Dialect<V = _>, T, A: operand<D, T>>(
+    x: Column<D, T>, op: &[u8], y: A
+) -> Predicate<D> {
+    predicate::<D>([Part::Ref(x.field), Part::Text(op), operand::<D, T>(move y)])
+}
+
+export fn eq<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .eq {
+    compare(x, " = ", move y)
+}
+export fn ne<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .ne {
+    compare(x, " <> ", move y)
+}
+export fn lt<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .lt {
+    compare(x, " < ", move y)
+}
+export fn le<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .le {
+    compare(x, " <= ", move y)
+}
+export fn gt<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .gt {
+    compare(x, " > ", move y)
+}
+export fn ge<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> Predicate<D> = .ge {
+    compare(x, " >= ", move y)
+}
+
+export fn is_null<D: Dialect<V = _>, T>(x: Column<D, Option<T>>) -> Predicate<D> = .is_null {
+    predicate::<D>([Part::Ref(x.field), Part::Text(" IS NULL")])
+}
+export fn is_not_null<D: Dialect<V = _>, T>(x: Column<D, Option<T>>) -> Predicate<D> = .is_not_null {
+    predicate::<D>([Part::Ref(x.field), Part::Text(" IS NOT NULL")])
+}
+
+fn combine<D: Dialect<V = _>>(a: Predicate<D>, op: &[u8], b: Predicate<D>) -> Predicate<D> {
+    let @out: Array<Part<V>> = [Part::Text("(")];
+    extend_sql(&mut out, move a.parts);
+    push(&mut out, Part::Text(op));
+    extend_sql(&mut out, move b.parts);
+    push(&mut out, Part::Text(")"));
+    predicate::<D>(move out)
+}
+
+export fn and<D: Dialect<V = _>>(a: Predicate<D>, b: Predicate<D>) -> Predicate<D> = .and {
+    combine(move a, ") AND (", move b)
+}
+export fn or<D: Dialect<V = _>>(a: Predicate<D>, b: Predicate<D>) -> Predicate<D> = .or {
+    combine(move a, ") OR (", move b)
+}
+export fn not<D: Dialect<V = _>>(a: Predicate<D>) -> Predicate<D> = .not {
+    let @out: Array<Part<V>> = [Part::Text("NOT (")];
+    extend_sql(&mut out, move a.parts);
+    push(&mut out, Part::Text(")"));
+    predicate::<D>(move out)
+}
+
+// A backend chooses the output type of each supported average. Generic
+// consumers can ask for that capability independently of the base dialect.
+export struct Expr<D: Dialect<V = _>, T> { parts: Array<Part<V>>; }
+export interface<D: Dialect<V = _>, T -> R> fn avg(x: Column<D, T>) -> Expr<D, Option<R>> = .avg;
+
+impl<T, D: Dialect<V = _> + avg<T, R = _>> avg<Option<T>, R>(x: Column<D, Option<T>>) {
+    avg::<T, R>(Column::<D, T> { field: x.field })
+}
+
+export fn count_rows<D: Dialect<V = _>>() -> Expr<D, i64> {
+    Expr::<D, i64> { parts: [Part::Text("COUNT(*)")] }
+}

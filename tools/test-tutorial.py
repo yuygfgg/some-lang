@@ -58,8 +58,6 @@ def verify(compiler, native, files, stdin, expected, error):
             (cwd / name).write_text(source, encoding="utf-8")
             if name.endswith(".c"):
                 args.extend(["--c-shim", name])
-        if "import sqlite" in files["main.lang"]:
-            args.extend(["--package-root", str(ROOT / "packages/sqlite")])
         if error:
             result = run(cwd, [compiler, "check", *args], status=1)
             if f"error[{error}]".encode() not in result.stderr:

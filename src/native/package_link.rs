@@ -1,6 +1,6 @@
 //! Package and SDK inputs shared by the executable and interpreter C host.
 use crate::native::LinkInputs;
-use crate::package::{CmakeTarget, PackageSource};
+use crate::package::{sdk::Bundle, CmakeTarget, PackageSource};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -30,6 +30,20 @@ pub(super) fn write_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+// Keep stable paths and timestamps for CMake. Importing one component must
+// not unpack another component's resources, such as SQLite's C sources.
+fn extract_component(bundle: &Bundle, component: &Path, sdk_dir: &Path) -> Result<(), String> {
+    for (name, asset) in bundle.files {
+        if !Path::new(name).starts_with(component) {
+            continue;
+        }
+        let file = sdk_dir.join(name);
+        fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+        write_changed(&file, asset.bytes())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn append_packages(
     script: &mut String,
     root: &Path,
@@ -38,23 +52,16 @@ pub(crate) fn append_packages(
 ) -> Result<(), String> {
     let mut dirs = BTreeSet::new();
     let mut names = BTreeMap::new();
-    // CMake requires a real source tree. Keep the bundled SDK in this output's
-    // locked build cache so incremental builds see stable paths and timestamps.
+    let mut extracted = BTreeSet::new();
     let sdk_dir = root.join("sdk").join(env!("SOME_LANG_SDK_ID"));
-    if let Some(bundle) = targets.iter().find_map(|t| match t.source {
-        PackageSource::Bundled(bundle) => Some(bundle),
-        _ => None,
-    }) {
-        for (name, contents) in bundle.files {
-            let file = sdk_dir.join(name);
-            fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
-            write_changed(&file, contents)?;
-        }
-    }
     for target in targets {
         let path = match target.source {
             PackageSource::Local | PackageSource::LocalSdk => target.path.clone(),
             PackageSource::Bundled(bundle) => {
+                let component = target.package_root.strip_prefix(bundle.root).unwrap();
+                if extracted.insert(component) {
+                    extract_component(bundle, component, &sdk_dir)?;
+                }
                 sdk_dir.join(target.path.strip_prefix(bundle.root).unwrap())
             }
         };
@@ -116,4 +123,39 @@ pub(crate) fn append_packages(
         .unwrap();
     }
     Ok(())
+}
+
+#[test]
+fn bundled_sources_follow_the_selected_native_components() {
+    use crate::{native::NativeTarget, package::Selection};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("sdk").join(env!("SOME_LANG_SDK_ID"));
+    let packages = Selection::default()
+        .resolve(Some("main.lang".into()))
+        .unwrap()
+        .packages;
+    let extract = |module| {
+        let mut active = packages.clone();
+        active.visit(&packages.resolve_import(module, dir.path()).unwrap());
+        let inputs = active.into_build_inputs();
+        append_packages(
+            &mut String::new(),
+            dir.path(),
+            &inputs.targets(NativeTarget::LinuxX86_64),
+            &LinkInputs::default(),
+        )
+        .unwrap();
+    };
+
+    extract("/net");
+    assert!(cache.join("net/sockets.c").is_file());
+    assert!(!cache.join("sqlite").exists());
+    extract("/sqlite");
+    let source = packages.sdk.root.join("sqlite/vendor");
+    for name in ["sqlite3.c", "sqlite3.h", "LICENSE-SQLITE.txt"] {
+        let expected = fs::read(source.join(name)).unwrap();
+        let actual = fs::read(cache.join("sqlite/vendor").join(name)).unwrap();
+        assert!(actual == expected, "SDK changed the contents of {name}");
+    }
 }

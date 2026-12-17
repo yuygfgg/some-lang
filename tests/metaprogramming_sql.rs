@@ -23,9 +23,7 @@ fn sqlite_metadata_generates_a_query_and_typed_row_in_the_callers_scope() {
     let cli = |action: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_some-lang"));
         cmd.arg(action)
-            .arg(root.join("tests/fixtures/meta_sql/main.lang"))
-            .arg("--package-root")
-            .arg(root.join("packages/sqlite"));
+            .arg(root.join("tests/fixtures/meta_sql/main.lang"));
         cmd
     };
     assert_eq!(success(&mut cli("run")), b"42");

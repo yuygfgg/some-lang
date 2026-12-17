@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::analysis::AnalysisLimits;
 use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode};
@@ -33,6 +33,15 @@ pub enum MetaMode {
 /// The document passed to [`check`] is the first source in its snapshot.
 pub const ENTRY: FileId = FileId::from_u32(0);
 
+/// The result of one header, before the next header or expansion round.
+/// A missing replacement preserves the preceding input. Appended items
+/// always belong to the header that generated them.
+#[derive(Debug)]
+pub struct Expansion {
+    pub replacement: Option<String>,
+    pub items: Vec<String>,
+}
+
 /// All file IDs and spans belong to this snapshot.
 #[derive(Debug)]
 pub struct Report {
@@ -42,9 +51,14 @@ pub struct Report {
     /// Tokens and comment ranges for [`ENTRY`] before parsing.
     pub tokens: Vec<Token>,
     pub comments: Vec<Span>,
+    /// Original transformation sites, including ones that failed or were disabled.
+    pub sites: Vec<parser::Site>,
+    /// Successful transformations keyed by the original callable expression.
+    pub expansions: BTreeMap<Span, Expansion>,
     /// Module syntax before name qualification and interface elaboration.
     pub parsed: BTreeMap<FileId, ast::File>,
-    /// Resolved prefix of each module's explicit imports, in source order.
+    /// Resolved import targets in source order. A syntax-only lookup uses
+    /// FileId::INVALID for a skipped or unavailable dependency.
     pub imports: BTreeMap<FileId, Vec<FileId>>,
     /// Modules that expose public names without a written import.
     pub prelude: Vec<FileId>,
@@ -96,19 +110,7 @@ pub fn check_with_meta(
     meta: MetaMode,
 ) -> Report {
     let mut sources = SourceMap::new();
-    let mut report = Report {
-        entry: ENTRY,
-        sources: SourceMap::new(),
-        tokens: Vec::new(),
-        comments: Vec::new(),
-        parsed: BTreeMap::new(),
-        imports: BTreeMap::new(),
-        prelude: Vec::new(),
-        builtins: BTreeSet::new(),
-        interfaces: InterfaceNavigation::default(),
-        diagnostics: Vec::new(),
-        program: None,
-    };
+    let mut report = Report::empty();
     let sdk = sdk::Sdk::external(std_root);
     let interfaces: Vec<_> = crate::types::prelude::FILES
         .iter()
@@ -118,7 +120,7 @@ pub fn check_with_meta(
         buffers,
         meta,
         report: &mut report,
-        deadline: Instant::now() + Duration::from_secs(10),
+        remaining: Duration::from_secs(10),
     };
     let errors = match snapshot.compile(
         &mut sources,
@@ -148,6 +150,11 @@ pub fn check_with_meta(
         }
     }
     report.sources = sources;
+    // A disabled or rejected transformation stops compilation before the
+    // target import graph is bound. Still expose its written imports.
+    if report.entry == ENTRY && !report.sites.is_empty() {
+        report.index_header_imports(path, buffers, std_root);
+    }
     report.index_prelude(&sdk, interfaces, buffers);
     if report.interfaces.implementations.is_empty() {
         for (&module, file) in &report.parsed {
@@ -159,7 +166,139 @@ pub fn check_with_meta(
     report
 }
 
+/// A fast index for navigation during transformation checks. Do not execute
+/// the headers, build native code, or bind the unfinished target module.
+pub fn transformation_syntax(
+    path: &Path,
+    buffers: &BTreeMap<PathBuf, String>,
+    std_root: &Path,
+) -> Option<Report> {
+    let text = buffers.get(path)?;
+    if !text.contains('@') {
+        return None;
+    }
+    let mut report = Report::empty();
+    let id = load_module(&mut report.sources, path, Some(text)).ok()?;
+    let (lexed, comments) = lexer::lex_with_comments(id, text);
+    report.tokens = lexed.tokens.clone();
+    let parsed = parse_lexed(id, lexed);
+    if parsed.sites.is_empty() {
+        return None;
+    }
+    report.comments = comments;
+    report.sites = parsed.sites;
+    report.parsed.insert(id, parsed.file);
+    report.index_header_imports(path, buffers, std_root);
+    Some(report)
+}
+
 impl Report {
+    fn empty() -> Self {
+        Self {
+            entry: ENTRY,
+            sources: SourceMap::new(),
+            tokens: Vec::new(),
+            comments: Vec::new(),
+            sites: Vec::new(),
+            expansions: BTreeMap::new(),
+            parsed: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            prelude: Vec::new(),
+            builtins: BTreeSet::new(),
+            interfaces: InterfaceNavigation::default(),
+            diagnostics: Vec::new(),
+            program: None,
+        }
+    }
+
+    /// Headers see explicit imports and their public re-exports. Loading only
+    /// those edges also keeps this pass independent of failed macro execution.
+    fn index_header_imports(
+        &mut self,
+        path: &Path,
+        buffers: &BTreeMap<PathBuf, String>,
+        std_root: &Path,
+    ) {
+        let Ok(packages) = Packages::for_editor(path, std_root) else {
+            return;
+        };
+        let mut pending = vec![(ENTRY, path.to_owned())];
+        while let Some((id, importer)) = pending.pop() {
+            if self.imports.contains_key(&id) {
+                continue;
+            }
+            let imports = &self.parsed[&id].imports;
+            let mut edges = vec![FileId::INVALID; imports.len()];
+            for (i, edge) in edges.iter_mut().enumerate() {
+                let import = &self.parsed[&id].imports[i];
+                if id != ENTRY && !import.exported {
+                    continue;
+                }
+                let Ok(target) =
+                    super::modules::import_path(&packages, &importer, &import.path, Some(buffers))
+                else {
+                    continue;
+                };
+                if let Some(file) = self.index_file(&target, buffers, parser::parse_source) {
+                    *edge = file;
+                    pending.push((file, target));
+                }
+            }
+            self.imports.insert(id, edges);
+        }
+    }
+
+    pub(super) fn record_sites(&mut self, sources: &SourceMap, sites: &[parser::Site]) {
+        for site in sites {
+            if site.span.file == ENTRY {
+                self.sites.push(site.clone());
+                continue;
+            }
+            // A later round can expose a nested site retained by its parent.
+            // Keep sites written in the document, never generated lookalikes.
+            let Some(span) = sources.copied_span(site.span).filter(|s| s.file == ENTRY) else {
+                continue;
+            };
+            let to_source = |s: Span| {
+                Span::new(
+                    ENTRY,
+                    span.start + (s.start - site.span.start),
+                    span.start + (s.end - site.span.start),
+                )
+            };
+            let headers = site
+                .headers
+                .iter()
+                .map(|h| parser::Header {
+                    span: to_source(h.span),
+                    expression: to_source(h.expression),
+                    name: h.name.map(to_source),
+                })
+                .collect();
+            self.sites.push(parser::Site {
+                span,
+                headers,
+                input: to_source(site.input),
+                category: site.category,
+            });
+        }
+    }
+
+    pub(super) fn record_expansion(
+        &mut self,
+        sources: &SourceMap,
+        header: Span,
+        result: &super::services::Expansion,
+    ) {
+        let Some(header) = sources.copied_span(header).filter(|s| s.file == ENTRY) else {
+            return;
+        };
+        self.expansions.entry(header).or_insert_with(|| Expansion {
+            replacement: result.primary.as_ref().map(|f| f.text.clone()),
+            items: result.items.iter().map(|item| item.text.clone()).collect(),
+        });
+    }
+
     /// Reuse modules from this check. The compiler loads output functions on
     /// demand, but completion needs their declarations before the first call.
     fn index_prelude(
@@ -204,7 +343,7 @@ impl Report {
 pub(super) struct Snapshot<'a> {
     pub buffers: &'a BTreeMap<PathBuf, String>,
     pub meta: MetaMode,
-    pub deadline: Instant,
+    pub remaining: Duration,
     pub report: &'a mut Report,
 }
 
@@ -256,11 +395,6 @@ impl Snapshot<'_> {
         self.report.tokens = lexed.tokens.clone();
         self.report.comments = comments;
         lexed
-    }
-
-    pub fn unsaved_path(&self, path: &Path) -> Option<PathBuf> {
-        let normalized = normalize_path(path);
-        self.buffers.contains_key(&normalized).then_some(normalized)
     }
 }
 

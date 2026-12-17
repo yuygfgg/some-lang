@@ -1,6 +1,7 @@
+import /fmt as fmt;
 import /io as io;
 import /net as net;
-import sqlite as sqlite;
+import /sqlite as sqlite;
 
 fn save_note(note: &[u8]) -> Result<Array<u8>, sqlite::SqliteError> {
     let db = sqlite::open_memory()?;
@@ -30,7 +31,7 @@ fn serve(stream: net::TcpStream) -> Result<void, io::IoError> {
         Result::Ok(receipt) => io::write_all(fd, &receipt[..]),
         Result::Err(error) => {
             let message = sqlite::error_message(&error);
-            io::write_all(io::stderr(), &message[..])?;
+            @(fmt::try_eprintln) { &message[..] }?;
             abort()
         },
     }
@@ -57,17 +58,14 @@ fn run() -> Result<void, io::IoError> {
     let reply = exchange(move client);
     join(move server)?;
     let receipt = (move reply)?;
-    io::write_all(io::stdout(), &receipt[..])?;
-    io::write_all(io::stdout(), "\n")
+    @(fmt::try_println) { &receipt[..] }
 }
 
 fn main() -> void {
     match (run()) {
         Result::Ok(_) => {},
         Result::Err(io::IoError::Os(code)) => {
-            print("OS error ");
-            print_i64(code as i64);
-            print("\n");
+            @(fmt::println) { "OS error {}", code };
             abort()
         },
         Result::Err(_) => abort(),

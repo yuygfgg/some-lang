@@ -487,3 +487,26 @@ fn auto_deref_applies_to_pattern_field_tuple_and_return_references() {
         b"1",
     );
 }
+
+#[test]
+fn missing_arguments_are_diagnosed_before_interface_selection() {
+    let source = r#"
+        interface<A> fn valid(x: A) -> bool;
+        impl valid(x: i64) { x > 0 }
+        fn check<A: valid>(x: A) -> bool { valid(move x) }
+        fn main() -> void { let y = check(missing); }
+    "#;
+    for call in ["check(missing)", "valid(missing)"] {
+        let input = source.replace("check(missing)", call);
+        let errors = compile_source("argument.lang", &input).unwrap_err();
+        let error = &errors[0];
+        assert_eq!(
+            error.code,
+            DiagnosticCode::Type(some_lang::diagnostic::TypeCode::UnknownName)
+        );
+        assert_eq!(
+            &input[error.primary.start as usize..error.primary.end as usize],
+            "missing"
+        );
+    }
+}

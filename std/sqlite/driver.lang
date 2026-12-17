@@ -1,0 +1,197 @@
+// The SQLite adapter keeps SQLite storage classes and result codes out of /sql.
+import /sql/core as sql;
+import /string as str;
+import ./database as db;
+
+export struct SQLite {}
+
+impl sql::placeholder<db::Value>(db: &SQLite, out: &mut Array<u8>, position: usize) {
+    push(out, 63);
+    sql::decimal(out, position);
+}
+
+impl sql::identifier(db: &SQLite, out: &mut Array<u8>, name: &[u8]) {
+    sql::quoted(out, name, 34);
+}
+
+impl sql::ordering(db: &SQLite, out: &mut Array<u8>, key: sql::Field, desc: bool) {
+    sql::standard_order(db, out, key, desc);
+}
+
+impl sql::pagination(db: &SQLite, out: &mut Array<u8>, limit: Option<usize>, offset: usize) {
+    match (limit) {
+        Option::Some(n) => { sql::append_sql(out, " LIMIT "); sql::decimal(out, n); },
+        Option::None => { if (offset > 0) { sql::append_sql(out, " LIMIT -1"); } },
+    }
+    if (offset > 0) {
+        sql::append_sql(out, " OFFSET ");
+        sql::decimal(out, offset);
+    }
+}
+
+// Copy borrowed data when constructing a query. The caller can then move
+// the query across a function boundary or change the original buffer.
+fn copy_bytes(data: &[u8]) -> Array<u8> {
+    let @bytes = array::<u8>();
+    for (b in data) { push(&mut bytes, *b); }
+    move bytes
+}
+
+export interface<T> fn argument(x: T) -> db::Value;
+impl argument(x: db::Value) { move x }
+impl argument(x: i64) { db::Value::Integer(x) }
+impl argument(x: f64) { db::Value::Float(x) }
+impl argument(x: bool) { db::Value::Integer(if (x) { 1 } else { 0 }) }
+impl argument(x: &[u8]) { db::Value::Text(copy_bytes(x)) }
+impl argument(x: &str::String) { argument(str::as_bytes(x)) }
+impl argument(x: str::String) { db::Value::Text(str::into_bytes(move x)) }
+impl argument(x: &Array<u8>) { db::Value::Blob(clone(x)) }
+impl argument(x: Array<u8>) { db::Value::Blob(move x) }
+impl<T: argument> argument(x: Option<T>) {
+    match (move x) {
+        Option::None => db::Value::Null,
+        Option::Some(v) => argument(move v),
+    }
+}
+
+export fn statement<T>(text: &[u8], params: Array<db::Value>) -> sql::Command<SQLite, T> {
+    sql::Command::<SQLite, T> { text: copy_bytes(text), params: move params }
+}
+
+fn prepare_bound<T>(cmd: sql::Command<SQLite, T>, conn: &db::Connection) -> Result<db::Statement, db::SqliteError> {
+    let stmt = db::prepare_single(conn, &cmd.text[..])?;
+    if (db::bind_parameter_count(&stmt)? != len(&cmd.params[..])) {
+        return Result::Err(db::SqliteError { code: 25 });
+    }
+    let @index: usize = 0;
+    for (value in move cmd.params) {
+        db::bind_value(&stmt, index, move value)?;
+        index += 1;
+    }
+    Result::Ok(move stmt)
+}
+
+export struct Row {
+    private stmt: db::Statement;
+    private index: usize;
+}
+
+impl<Q: sql::compile<SQLite, T = _>> sql::open_rows<Q, T, db::SqliteError, Row>(q: Q, conn: &db::Connection) {
+    let stmt = prepare_bound(sql::compile::<SQLite, T>(move q), conn)?;
+    if (db::result_column_count(&stmt)? == 0) { return Result::Err(mismatch()); }
+    Result::Ok(Row { stmt: move stmt, index: 0 })
+}
+
+impl sql::execute<sql::Command<SQLite, void>, db::SqliteError>(q: sql::Command<SQLite, void>, conn: &db::Connection) {
+    let stmt = prepare_bound(move q, conn)?;
+    if (db::result_column_count(&stmt)? != 0) { return Result::Err(mismatch()); }
+    let before = db::total_changes(conn)?;
+    match (db::step(&stmt)?) {
+        db::Step::Done => {
+            if (db::total_changes(conn)? == before) { Result::Ok(0) } else { db::changes(conn) }
+        },
+        db::Step::Row => Result::Err(mismatch()),
+    }
+}
+
+impl sql::advance<db::SqliteError>(row: &mut Row) {
+    (*row).index = 0;
+    match (db::step(&(*row).stmt)?) {
+        db::Step::Done => Result::Ok(false),
+        db::Step::Row => Result::Ok(true),
+    }
+}
+
+impl sql::finish_row<db::SqliteError>(row: &Row) {
+    if ((*row).index != db::result_column_count(&(*row).stmt)?) { return Result::Err(mismatch()); }
+    Result::Ok(())
+}
+
+impl sql::take_null<db::SqliteError>(row: &mut Row) {
+    let is_null = db::column_is_null(&(*row).stmt, (*row).index)?;
+    if (is_null) { (*row).index += 1; }
+    Result::Ok(is_null)
+}
+
+// SQLITE_MISMATCH. Check the storage class before any SQLite conversion.
+// In particular, asking SQLite for the integer value of NULL returns zero.
+fn mismatch() -> db::SqliteError { db::SqliteError { code: 20 } }
+
+impl sql::read<db::Value, db::SqliteError>(row: &mut Row) {
+    let v = db::column_value(&(*row).stmt, (*row).index)?;
+    (*row).index += 1;
+    Result::Ok(move v)
+}
+
+impl sql::read<i64, db::SqliteError>(row: &mut Row) {
+    match (sql::read::<db::Value, db::SqliteError>(row)?) {
+        db::Value::Integer(n) => Result::Ok(n),
+        _ => Result::Err(mismatch()),
+    }
+}
+
+impl sql::read<bool, db::SqliteError>(row: &mut Row) {
+    match (sql::read::<i64, db::SqliteError>(row)?) {
+        0 => Result::Ok(false),
+        1 => Result::Ok(true),
+        _ => Result::Err(mismatch()),
+    }
+}
+
+impl sql::read<f64, db::SqliteError>(row: &mut Row) {
+    match (sql::read::<db::Value, db::SqliteError>(row)?) {
+        db::Value::Float(n) => Result::Ok(n),
+        _ => Result::Err(mismatch()),
+    }
+}
+
+impl sql::read<str::String, db::SqliteError>(row: &mut Row) {
+    match (sql::read::<db::Value, db::SqliteError>(row)?) {
+        db::Value::Text(bytes) => match (str::from_utf8(move bytes)) {
+            Result::Ok(text) => Result::Ok(move text),
+            Result::Err(_) => Result::Err(mismatch()),
+        },
+        _ => Result::Err(mismatch()),
+    }
+}
+
+impl sql::read<Array<u8>, db::SqliteError>(row: &mut Row) {
+    match (sql::read::<db::Value, db::SqliteError>(row)?) {
+        db::Value::Blob(bytes) => Result::Ok(move bytes),
+        _ => Result::Err(mismatch()),
+    }
+}
+
+impl sql::parameter<SQLite, i64>(x: i64) { argument(x) }
+impl sql::parameter<SQLite, f64>(x: f64) { argument(x) }
+impl sql::parameter<SQLite, bool>(x: bool) { argument(x) }
+impl sql::parameter<SQLite, str::String>(x: &[u8]) { argument(x) }
+impl sql::parameter<SQLite, str::String>(x: &str::String) { argument(x) }
+impl sql::parameter<SQLite, str::String>(x: str::String) { argument(move x) }
+impl sql::parameter<SQLite, Array<u8>>(x: &Array<u8>) { argument(x) }
+impl sql::parameter<SQLite, Array<u8>>(x: Array<u8>) { argument(move x) }
+
+export fn glob(x: sql::Column<SQLite, str::String>, pattern: &[u8]) -> sql::Predicate<SQLite> = .glob {
+    sql::compare(x, " GLOB ", pattern)
+}
+
+export fn like(x: sql::Column<SQLite, str::String>, pattern: &[u8]) -> sql::Predicate<SQLite> = .like {
+    sql::compare(x, " LIKE ", pattern)
+}
+
+export fn nullable_glob(x: sql::Column<SQLite, Option<str::String>>, pattern: &[u8]) -> sql::Predicate<SQLite> = .glob {
+    sql::compare(x, " GLOB ", pattern)
+}
+
+export fn nullable_like(x: sql::Column<SQLite, Option<str::String>>, pattern: &[u8]) -> sql::Predicate<SQLite> = .like {
+    sql::compare(x, " LIKE ", pattern)
+}
+
+fn mean<T>(x: sql::Column<SQLite, T>) -> sql::Expr<SQLite, Option<f64>> {
+    sql::Expr::<SQLite, Option<f64>> { parts: [
+        sql::Part::Text("AVG("), sql::Part::Ref(sql::field(x)), sql::Part::Text(")"),
+    ] }
+}
+
+impl sql::avg<i64, f64>(x: sql::Column<SQLite, i64>) { mean(x) }
+impl sql::avg<f64, f64>(x: sql::Column<SQLite, f64>) { mean(x) }

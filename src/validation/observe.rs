@@ -20,7 +20,7 @@ use crate::ids::{
     ActivationId, AllocationId, AllocationRoleId, BodyId, CellId, LoanInstanceId, LoanOriginId,
     LoanRoleId, LocalId, ProgramPoint, SlotId, StorageRoleId,
 };
-use crate::runtime::loans::{LoanStore, PermissionStore};
+use crate::runtime::loans::{Controller, LoanOutput, LoanStore, PermissionStore};
 use crate::runtime::machine::Machine;
 use crate::runtime::storage::{CellState, Storage};
 use crate::runtime::value::{RuntimeValue, ValueOccurrenceId};
@@ -165,6 +165,13 @@ impl Default for ObservationConfig {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReborrowTarget {
+    slot: SlotId,
+    storage: Vec<StorageRoleId>,
+    allocation: AllocationRoleId,
+}
+
 /// The explicit mapping from concrete identities to prepared semantic roles.
 ///
 /// The builder accepts already allocated roles and never allocates. Auto
@@ -188,6 +195,7 @@ pub struct RoleInterpretation {
     writable_slots: BTreeSet<SlotId>,
     allocation_roles: BTreeMap<AllocationId, AllocationRoleId>,
     loan_roles: BTreeMap<LoanInstanceId, LoanRoleId>,
+    reborrow_targets: BTreeMap<LoanInstanceId, ReborrowTarget>,
     loan_storage: BTreeMap<LoanRoleId, Vec<StorageRoleId>>,
     loan_allocation: BTreeMap<LoanRoleId, AllocationRoleId>,
     holder_slots: BTreeMap<ValueOccurrenceId, SlotId>,
@@ -345,7 +353,10 @@ impl RoleInterpretation {
         let mut all_frame_slots: BTreeSet<SlotId> = BTreeSet::new();
         let mut merged_field_slots: BTreeSet<SlotId> = BTreeSet::new();
 
-        for (body_id, body) in prepared.iter() {
+        for (body_id, body) in prepared
+            .iter()
+            .chain(prepared.activations.values().flatten().map(|s| (s.body, s)))
+        {
             let shape = &body.shape;
             all_frame_slots.extend(shape.generator_frame_slots().iter().copied());
             merged_field_slots.extend(shape.field_value_types().keys().copied());
@@ -416,7 +427,8 @@ impl RoleInterpretation {
         // Visit inner activations first so a prepared slot shared by recursive
         // activations resolves its representative root in the current frame.
         for activation in machine.activations().iter().rev() {
-            let Some(body) = prepared.get(activation.body) else {
+            let Some(body) = prepared.activation(activation.body, activation.observed_layout)
+            else {
                 continue;
             };
             let shape = &body.shape;
@@ -520,7 +532,7 @@ impl RoleInterpretation {
         }
 
         if let Some(activation) = machine.activations().last() {
-            if let Some(body) = prepared.get(activation.body) {
+            if let Some(body) = prepared.activation(activation.body, activation.observed_layout) {
                 let shape = &body.shape;
                 for observation in shape.variant_observations() {
                     let local_cell = activation
@@ -594,6 +606,20 @@ impl RoleInterpretation {
                 if let Some(body) = cell_bodies.get(&cell).copied() {
                     holder_bodies.entry(reference.holder).or_insert(body);
                 }
+                // A reborrow's controller identifies its parent loan. The
+                // reference still names the exact root of its access footprint.
+                if reference.elements.is_none() {
+                    for &instance in &reference.loans {
+                        if let Some(target) = interpretation.reborrow_target(
+                            machine,
+                            prepared,
+                            instance,
+                            reference.target.cell,
+                        ) {
+                            interpretation.reborrow_targets.insert(instance, target);
+                        }
+                    }
+                }
             }
         }
 
@@ -603,22 +629,31 @@ impl RoleInterpretation {
             .map(|activation| activation.body);
         for (instance, loan) in machine.loans().iter() {
             if let Some((body, point, output)) = loan.site {
-                use crate::runtime::loans::LoanOutput;
-                let role = prepared.get(body).and_then(|body| match output {
-                    LoanOutput::Borrow => body.shape.borrow_roles(point).map(|roles| roles.loan),
-                    LoanOutput::SplitPrefix => body
-                        .shape
-                        .split_at_roles(point)
-                        .map(|roles| roles.prefix_loan),
-                    LoanOutput::SplitSuffix => body
-                        .shape
-                        .split_at_roles(point)
-                        .map(|roles| roles.suffix_loan),
-                    LoanOutput::MatrixElement => body
-                        .shape
-                        .matrix_roles(point)
-                        .and_then(|roles| roles.element_loans.first().copied()),
-                });
+                let index = machine
+                    .loans()
+                    .origin_layouts
+                    .get(&instance)
+                    .copied()
+                    .unwrap_or(0);
+                let role = prepared
+                    .activation(body, index)
+                    .and_then(|body| match output {
+                        LoanOutput::Borrow => {
+                            body.shape.borrow_roles(point).map(|roles| roles.loan)
+                        }
+                        LoanOutput::SplitPrefix => body
+                            .shape
+                            .split_at_roles(point)
+                            .map(|roles| roles.prefix_loan),
+                        LoanOutput::SplitSuffix => body
+                            .shape
+                            .split_at_roles(point)
+                            .map(|roles| roles.suffix_loan),
+                        LoanOutput::MatrixElement => body
+                            .shape
+                            .matrix_roles(point)
+                            .and_then(|roles| roles.element_loans.first().copied()),
+                    });
                 if let Some(role) = role {
                     interpretation.map_loan(instance, role);
                 }
@@ -724,6 +759,47 @@ impl RoleInterpretation {
         }
 
         interpretation
+    }
+
+    fn reborrow_target(
+        &self,
+        machine: &Machine<'_>,
+        prepared: &PreparedBodyShapeTable,
+        instance: LoanInstanceId,
+        cell: CellId,
+    ) -> Option<ReborrowTarget> {
+        let Controller::Parent(parent) = machine.permissions().controller(instance)? else {
+            return None;
+        };
+        let Some((_, _, LoanOutput::Borrow)) = machine.loans().get(instance)?.site else {
+            return None;
+        };
+        let slot = self.cell_slot(cell)?;
+        let shape = prepared
+            .iter()
+            .map(|(_, body)| body)
+            .chain(prepared.activations.values().flatten())
+            .map(|body| &body.shape)
+            .find(|shape| shape.slot_footprint(slot).is_some())?;
+        // An element reached through a whole-array loan shares the array's
+        // role. A loan of the element itself keeps its own address role.
+        let lender = shape
+            .element_slot_index(slot)
+            .map_or(slot, |(array, _)| array);
+        let parent = machine.loans().get(parent)?;
+        let slot = if self
+            .slot_root(lender)
+            .is_some_and(|root| parent.target.contains(root))
+        {
+            lender
+        } else {
+            slot
+        };
+        Some(ReborrowTarget {
+            slot,
+            storage: shape.footprint(slot).to_vec(),
+            allocation: shape.storage_allocation(*shape.footprint(lender).first()?)?,
+        })
     }
 
     fn map_closure_captures(
@@ -1324,8 +1400,10 @@ pub fn observe_parts(
             source = parent;
         }
         let source_role = interpretation.loan_role(source);
+        let reborrow = interpretation.reborrow_targets.get(&source);
         let root_slot = match permissions.controller(source) {
-            Some(crate::runtime::loans::Controller::Root(cell)) => interpretation.cell_slot(cell),
+            Some(Controller::Root(cell)) => interpretation.cell_slot(cell),
+            Some(Controller::Parent(_)) => reborrow.map(|target| target.slot),
             _ => None,
         };
         let target_slots: BTreeSet<SlotId> = root_slot
@@ -1377,7 +1455,10 @@ pub fn observe_parts(
                 observation.may.insert(MayFact::parent(role, parent));
             }
         }
-        if let Some(storages) = source_role.and_then(|r| interpretation.loan_storage(r)) {
+        let storages = reborrow
+            .map(|target| target.storage.as_slice())
+            .or_else(|| source_role.and_then(|r| interpretation.loan_storage(r)));
+        if let Some(storages) = storages {
             for storage in storages {
                 observation
                     .may
@@ -1392,7 +1473,10 @@ pub fn observe_parts(
                 }
             }
         }
-        if let Some(allocation) = source_role.and_then(|r| interpretation.loan_allocation(r)) {
+        let allocation = reborrow
+            .map(|target| target.allocation)
+            .or_else(|| source_role.and_then(|r| interpretation.loan_allocation(r)));
+        if let Some(allocation) = allocation {
             observation
                 .may
                 .insert(MayFact::needs_lifetime(role, allocation));

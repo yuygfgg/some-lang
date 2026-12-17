@@ -221,6 +221,8 @@ fn expand(f: &m::Fragment, dest: Destination) -> Result<m::Expansion, m::Error> 
     Result::Ok(m::Expansion { primary: Option::Some(move code), items: [move imports] })
 }
 
+// Write a value or formatted text and a newline to standard output.
+// Use try_println to handle a write error.
 export fn println(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
     expand(f, Destination::Line("::stdout", "::finish_line"))
 }

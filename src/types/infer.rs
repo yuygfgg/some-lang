@@ -1571,14 +1571,22 @@ impl<'d> TypeInference<'d> {
                 span,
                 definition: *definition,
             })?;
-        let field_def = def
-            .field(field)
-            .filter(|field| field.visible_at(span))
-            .ok_or(InferenceError::UnknownField {
+        let field_def = def.field(field).ok_or(InferenceError::UnknownField {
+            span,
+            definition: *definition,
+            field,
+        })?;
+        if !field_def.visible_at(span) {
+            return Err(InferenceError::UnknownFieldName {
                 span,
                 definition: *definition,
-                field,
-            })?;
+                name: self
+                    .definitions
+                    .symbol_name(field_def.name)
+                    .unwrap_or("<unknown>")
+                    .to_owned(),
+            });
+        }
         let substitution = self.definition_substitution(*definition, arguments, span)?;
         let ty = TypeTerm::from_type(field_def.ty, types);
         Ok((*definition, substitute_parameters(&ty, &substitution)))

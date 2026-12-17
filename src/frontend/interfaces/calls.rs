@@ -1,5 +1,39 @@
-use super::expressions::unbound;
+use super::expressions::{result_args, unbound, Expectation};
 use super::*;
+
+// The propagated error must agree exactly. A success value can coerce
+// to the expected type, so use it only to fill missing type arguments.
+fn infer_return(
+    function: &FnDef,
+    operation: bool,
+    context: Expectation<'_>,
+    vars: &BTreeSet<String>,
+    env: &mut Bindings,
+) -> Bindings {
+    if let Some([ok, err]) = result_args(&function.result).filter(|_| operation) {
+        if let Some(error) = context.try_error {
+            registry::match_type(err, error, vars, env);
+        }
+        if let Some(hint) = context.try_ok {
+            let mut hints = Bindings::new();
+            registry::match_type(ok, hint, vars, &mut hints);
+            return hints;
+        }
+    }
+    if let Some(ret) = context.value {
+        registry::match_type(&function.result, ret, vars, env);
+    }
+    Bindings::new()
+}
+
+pub(super) fn with_hints(env: &Bindings, hints: &Bindings) -> Option<Bindings> {
+    if hints.keys().all(|name| env.contains_key(name)) {
+        return None;
+    }
+    let mut combined = hints.clone();
+    combined.extend(env.clone());
+    Some(combined)
+}
 
 impl Elaborator {
     // A variant or function call can establish the enum before all its
@@ -33,8 +67,9 @@ impl Elaborator {
         &mut self,
         expr: &mut Expr,
         s: &mut Scope,
-        expected: Option<&Type>,
+        context: Expectation<'_>,
     ) -> Outcome<Option<Type>> {
+        let expected = context.value;
         let ExprKind::Call(c) = &mut expr.kind else {
             unreachable!()
         };
@@ -157,7 +192,7 @@ impl Elaborator {
                     .map(|item| named("Option", vec![item], c.span)));
             }
             let callable = if !name.is_empty() {
-                s.locals.get(name).cloned()
+                s.locals.get(name).cloned().flatten()
             } else if matches!(base.kind, ExprKind::Field(_)) {
                 field_type
             } else {
@@ -189,11 +224,11 @@ impl Elaborator {
             .collect();
         let vars = param_names(&fun);
         let generator = self.generators.contains(&fun.name);
-        if !generator {
-            if let Some(ret) = expected {
-                registry::match_type(&fun.result, ret, &vars, &mut env);
-            }
-        }
+        let result_hints = if generator {
+            Bindings::new()
+        } else {
+            infer_return(&fun, operation, context, &vars, &mut env)
+        };
         // A callback can depend on a type supplied by any other argument.
         // Visit contextual callbacks last, without changing evaluation order in the AST.
         let (contextual, mut order): (Vec<_>, Vec<_>) = (0..c.args.len()).partition(|&i| {
@@ -226,19 +261,21 @@ impl Elaborator {
             }
             let a = &mut c.args[i];
             let p = fun.params.get(i);
+            let contextual = with_hints(&env, &result_hints);
+            let known = contextual.as_ref().unwrap_or(&env);
             let hint = p
                 .map(|p| &p.ty)
-                .filter(|p| !unbound(p, &vars, &env) ||
+                .filter(|p| !unbound(p, &vars, known) ||
                     matches!((&a.expr.kind, &p.kind), (ExprKind::Closure(_), TypeKind::Function { params, .. })
-                        if params.iter().all(|t| !unbound(t, &vars, &env))))
-                .map(|p| substitute(p, &env));
+                        if params.iter().all(|t| !unbound(t, &vars, known))))
+                .map(|p| substitute(p, known));
             let mut hint = hint;
             if let Some(Type {
                 kind: TypeKind::Function { result, .. },
                 ..
             }) = &mut hint
             {
-                if matches!(a.expr.kind, ExprKind::Closure(_)) && unbound(result, &vars, &env) {
+                if matches!(a.expr.kind, ExprKind::Closure(_)) && unbound(result, &vars, known) {
                     result.kind = TypeKind::Invalid;
                 }
             }
@@ -295,12 +332,18 @@ impl Elaborator {
         // the element type of an empty array passed to push with its first item.
         for (name, target) in unknown_locals {
             if !unbound(target, &vars, &env) {
-                s.locals.insert(name, substitute(target, &env));
+                s.locals.insert(name, Some(substitute(target, &env)));
             }
         }
         if self.specializations.reference(&fun, operation) {
-            *c.callee =
-                self.resolve_callable_target(&fun, &mut env, s, c.span, selector.unwrap_or(site))?;
+            *c.callee = self.resolve_callable_target(
+                &fun,
+                &mut env,
+                s,
+                c.span,
+                selector.unwrap_or(site),
+                &result_hints,
+            )?;
         } else if !explicit.is_empty() {
             *c.callee = set_callee(
                 name,

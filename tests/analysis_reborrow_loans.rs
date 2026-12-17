@@ -14,6 +14,86 @@ fn accepts_and_runs(name: &str, source: &str) {
 const STRUCT_S: &str = "struct S { a: i64; b: i64; }\n";
 
 #[test]
+fn recursive_calls_do_not_import_the_callers_local_shared_holders() {
+    let source = r#"
+fn visit(text: &[u8], n: usize) -> void {
+    if (n == 0) { return; }
+    let first = &text[0..1];
+    visit(text, n - 1);
+    print(first);
+}
+fn main() -> void {
+    let @data: Array<u8> = [65, 66];
+    visit(&data[..], 3);
+    data[0] = 67;
+    print(&data[..]);
+}"#;
+    for argument in ["text", "first"] {
+        let source = source.replace("visit(text, n", &format!("visit({argument}, n"));
+        assert_eq!(run("recursive_slice.lang", &source), b"AAACB");
+    }
+    rejects(
+        "recursive_slice_still_borrowed.lang",
+        &source.replace(
+            "visit(&data[..], 3);",
+            "let kept = &data[..]; visit(kept, 3);",
+        ),
+    );
+}
+
+#[test]
+fn recursive_locals_are_distinct_from_their_borrowed_ancestors() {
+    // The two incoming references can designate two different activations
+    // of the same local. Reuse the finite layouts at greater depths.
+    let fib = r#"
+fn fib(a: &i64, b: &i64, n: usize) -> i64 {
+    if (n == 0) { return *a; }
+    let next = *a + *b;
+    fib(b, &next, n - 1)
+}
+fn main() -> void { let a = 0; let b = 1; print_i64(fib(&a, &b, 10)); }
+"#;
+    assert_eq!(run("recursive_targets.lang", fib), b"55");
+
+    let visit = r#"
+fn visit(text: &[u8], n: usize) -> void {
+    if (n == 0) { return; }
+    let child: Array<u8> = [65];
+    descend(&child[..], n - 1);
+    print(text);
+}
+fn descend(text: &[u8], n: usize) -> void { visit(text, n); }
+fn main() -> void { visit("X", 4); }
+"#;
+    assert_eq!(run("recursive_array.lang", visit), b"AAAX");
+}
+
+#[test]
+fn a_recursive_call_does_not_extend_the_lifetime_of_its_argument() {
+    let source = r#"
+fn borrow(x: &i64, n: usize) -> &i64 {
+    if (n == 0) { return x; }
+    let @next = *x + 1;
+    let child = borrow(&next, n - 1);
+    print_i64(*child);
+    x
+}
+fn main() -> void { let x = 1; print_i64(*borrow(&x, 4)); }
+"#;
+    assert_eq!(run("recursive_return.lang", source), b"54321");
+    rejects(
+        "recursive_escape.lang",
+        &source.replace("\n    x\n", "\n    child\n"),
+    );
+    let invalid = source.replace("print_i64(*child);", "next = 0; print_i64(*child);");
+    let errors = rejects("recursive_overwrite.lang", &invalid);
+    assert_eq!(
+        errors[0].primary.start as usize,
+        invalid.find("next = 0").unwrap()
+    );
+}
+
+#[test]
 fn recursive_reborrow_restores_write_access_at_each_return() {
     let source = r#"
 fn step(r: &mut i64, n: i64) -> void {

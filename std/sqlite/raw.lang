@@ -16,7 +16,7 @@ export extern "C" fn dbshim_last_insert_rowid(db: Db) -> i64 no_park model { mod
 export extern "C" fn dbshim_changes(db: Db) -> i64 no_park model { model_unknown::<i64>() }
 export extern "C" fn dbshim_total_changes(db: Db) -> i64 no_park model { model_unknown::<i64>() }
 
-export extern "C" fn dbshim_prepare(db: Db, sql: &[u8], code: &mut [u8]) -> Stmt no_park model {
+export extern "C" fn dbshim_prepare(db: Db, sql: &[u8], single: bool, code: &mut [u8]) -> Stmt no_park model {
     if (len(&*code) == 1) { code[0] = model_unknown::<u8>(); }
     model_unknown::<Stmt>()
 }
@@ -40,7 +40,7 @@ export extern "C" fn dbshim_column_i64(s: Stmt, i: usize) -> i64 no_park model {
 export extern "C" fn dbshim_column_f64(s: Stmt, i: usize) -> f64 no_park model { model_unknown::<f64>() }
 
 // Byte reads can write any prefix of dst.
-export extern "C" fn dbshim_column_bytes(s: Stmt, column: usize, kind: i32, dst: &mut [u8]) -> i64 no_park model {
+export extern "C" fn dbshim_bytes(s: Stmt, index: usize, kind: i32, dst: &mut [u8]) -> i64 no_park model {
     let @i: usize = 0;
     while (i < len(&*dst)) {
         if (model_unknown::<bool>()) { break; }
@@ -81,3 +81,4 @@ export extern "C" fn dbshim_db_message(db: Db, dst: &mut [u8]) -> usize no_park 
 }
 
 export extern "C" fn dbshim_in_transaction(db: Db) -> bool no_park model { model_unknown::<bool>() }
+export extern "C" fn dbshim_error_offset(db: Db) -> i32 no_park model { model_unknown::<i32>() }

@@ -1,0 +1,42 @@
+// Test-only SQL generator. Deliberately omit all connection and execution APIs.
+import /sql/core as sql;
+
+export struct Preview {}
+export enum Parameter { Int(i64) }
+export struct Decimal {}
+
+impl sql::placeholder<Parameter>(db: &Preview, out: &mut Array<u8>, position: usize) {
+    sql::append_sql(out, "$");
+    sql::decimal(out, position);
+}
+impl sql::identifier(db: &Preview, out: &mut Array<u8>, name: &[u8]) {
+    sql::quoted(out, name, 96);
+}
+impl sql::ordering(db: &Preview, out: &mut Array<u8>, key: sql::Field, desc: bool) {
+    sql::append_sql(out, "CASE WHEN ");
+    sql::write_field(db, out, key);
+    sql::append_sql(out, " IS NULL THEN 1 ELSE 0 END, ");
+    sql::write_field(db, out, key);
+    sql::append_sql(out, if (desc) { " DESC" } else { " ASC" });
+}
+impl sql::pagination(db: &Preview, out: &mut Array<u8>, limit: Option<usize>, offset: usize) {
+    if (offset > 0) {
+        sql::append_sql(out, " OFFSET ");
+        sql::decimal(out, offset);
+        sql::append_sql(out, " ROWS");
+    }
+    match (limit) {
+        Option::Some(n) => {
+            sql::append_sql(out, " FETCH FIRST ");
+            sql::decimal(out, n);
+            sql::append_sql(out, " ROWS ONLY");
+        },
+        Option::None => {},
+    }
+}
+impl sql::parameter<Preview, i64>(n: i64) { Parameter::Int(n) }
+impl sql::avg<i64, Decimal>(c: sql::Column<Preview, i64>) {
+    sql::Expr::<Preview, Option<Decimal>> { parts: [
+        sql::Part::Text("AVG("), sql::Part::Ref(sql::field(c)), sql::Part::Text(")"),
+    ] }
+}

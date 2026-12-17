@@ -1,5 +1,6 @@
 import { commands, ExtensionContext, window, workspace } from "vscode";
 import { LanguageClient, LanguageClientOptions } from "vscode-languageclient/node";
+import { registerExpansions } from "./expansion";
 import { serverOptions } from "./server";
 
 let client: LanguageClient | undefined;
@@ -49,6 +50,10 @@ export function activate(context: ExtensionContext) {
         return pending;
     }
 
+    registerExpansions(context, async () => {
+        await pending;
+        return client;
+    });
     context.subscriptions.push(
         files,
         output,

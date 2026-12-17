@@ -1,8 +1,8 @@
 # some-lang for VS Code
 
 The extension provides semantic highlighting, completion, signature help,
-inlay hints, hover information, diagnostics, Go to Definition,
-Go to Implementation, and the document outline.
+inlay hints, hover information, diagnostics, source expansion previews,
+Go to Definition, Go to Implementation, and the document outline.
 The VSIX contains the client and a TextMate grammar. Configure the server
 executable and standard library separately.
 
@@ -60,14 +60,33 @@ Use **Go to Implementation** to open the selected `impl` or list candidates.
 
 ### Source transformations
 
+To inspect a transformation such as `@(table)` in a local `.lang` file,
+place the cursor on `table`. Hover to see the function signature and comments.
+After expansion, hover also shows a short preview.
+**Go to Definition** and **Go to Implementation** open the transformation
+function.
+
+Choose a command from the editor context menu or the Command Palette.
+
+| Command | Preview |
+| --- | --- |
+| **some-lang: Show Expansion** | The replacement at the cursor and any declarations the transformation adds. |
+| **some-lang: Show Expanded Document** | The full file after expansion. |
+
+The read-only preview opens beside the source. It uses the language server's
+analysis of the open buffer, including unsaved edits. Run the command again
+to see later changes. The commands do not save the file or start a separate
+compiler process.
+
 The server can run `@(...)` transformations as you edit. All expansions in
-one editor check share a 10-second execution deadline. Set
+one editor check share 10 seconds of execution time. Static analysis has
+separate work limits. Set
 `some-lang.server.meta` in **User Settings** to select a mode.
 
 | Mode | Behavior |
 | --- | --- |
 | `interpreted` | Run transformations in the MIR interpreter with compiler limits. Skip native builds. Stop a transformation if execution reaches a C call. |
-| `off` | Skip all transformations. Code that depends on generated declarations may lack type information. |
+| `off` | Skip all transformations. Expansion previews are unavailable. Code that depends on generated declarations may lack type information. |
 | `full` | Allow transformations to call C functions and trigger native builds from project manifests. |
 
 In `interpreted` mode, a C call in a branch that the transformation skips
@@ -85,8 +104,8 @@ and the grammar.
 
 To test the server in a separate VS Code profile, pass the desktop
 executable to `npm run test:vscode`. The test builds a debug server and
-sets both paths in a temporary profile. It opens a temporary file, checks
-editor commands and diagnostics, and restarts the server.
+sets both paths in a temporary profile. It checks navigation, expansion
+previews, unsaved edits, diagnostics and server restarts.
 
 ```sh
 npm run test:vscode -- "/Applications/Visual Studio Code.app/Contents/MacOS/Code"

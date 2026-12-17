@@ -1,0 +1,16 @@
+import /sql as sql;
+import /string as row;
+
+// The alias and member names also occur in the generated decoder.
+@(sql::table)
+export struct HTTPEvent {
+    id: i64;
+    row: row::String;
+    private source: i64;
+    fields: Option<i64>;
+}
+
+export fn source(event: &HTTPEvent) -> i64 { (*event).source }
+
+@(|f| sql::table_as(f, "people"))
+export struct Person { id: i64; }

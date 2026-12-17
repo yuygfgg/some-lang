@@ -19,7 +19,10 @@ use crate::analysis::facts::{MayFact, MustFact};
 use crate::analysis::limits::{AnalysisIncomplete, AnalysisLimits};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::point_states::{PointStates, ScalarSuccessor};
-use crate::analysis::prepare::{PrepareError, PreparedBodyShapeTable};
+use crate::analysis::prepare::{
+    prepare_body_shape_with_constants, ActivationLayouts, PrepareError, PreparedBodyShape,
+    PreparedBodyShapeTable,
+};
 use crate::analysis::shape::{ContextShape, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState};
 use crate::analysis::transfer::{
@@ -567,7 +570,31 @@ pub fn analyze_program(
     definitions: &Definitions,
     limits: &AnalysisLimits,
 ) -> Result<ProgramAnalysis, AnalysisFailure> {
-    ProgramSolver::new(bodies, prepared, types, definitions, limits).run(entry)
+    ProgramSolver::new(bodies, prepared, types, definitions, None, limits)
+        .run(entry)
+        .map(|(report, _)| report)
+}
+
+pub(crate) fn analyze_program_with_constants(
+    entry: BodyId,
+    bodies: &BTreeMap<BodyId, TypedBody>,
+    prepared: &mut PreparedBodyShapeTable,
+    types: &mut TypeInterner,
+    definitions: &Definitions,
+    constants: &crate::mir::ConstantPool,
+    limits: &AnalysisLimits,
+) -> Result<ProgramAnalysis, AnalysisFailure> {
+    let (report, activations) = ProgramSolver::new(
+        bodies,
+        prepared,
+        types,
+        definitions,
+        Some(constants),
+        limits,
+    )
+    .run(entry)?;
+    prepared.activations = activations;
+    Ok(report)
 }
 
 /// Exact size of the stored abstract states. A join can remove must-facts.
@@ -613,8 +640,10 @@ struct ProgramSolver<'a> {
     waiters: WaiterTable,
     roots: Vec<ContextId>,
     context_shapes: BTreeMap<ContextId, std::sync::Arc<ContextShape>>,
-    shape_cache: BTreeMap<(BodyId, Vec<crate::ids::TypeId>), ContextShape>,
+    shape_cache: BTreeMap<(SlotId, Vec<crate::ids::TypeId>), ContextShape>,
     field_allocator: super::prepare::RoleAllocator,
+    constants: Option<&'a crate::mir::ConstantPool>,
+    activations: ActivationLayouts,
     field_schema: std::sync::Arc<ContextShape>,
     implementations: BTreeMap<ImplementationId, (BodyId, Vec<crate::ids::TypeId>)>,
     implementation_ids: BTreeMap<(BodyId, Vec<crate::ids::TypeId>), ImplementationId>,
@@ -663,6 +692,7 @@ impl<'a> ProgramSolver<'a> {
         prepared: &'a PreparedBodyShapeTable,
         types: &'a mut TypeInterner,
         definitions: &'a Definitions,
+        constants: Option<&'a crate::mir::ConstantPool>,
         limits: &'a AnalysisLimits,
     ) -> Self {
         let mut field_schema = ContextShape::default();
@@ -686,6 +716,8 @@ impl<'a> ProgramSolver<'a> {
             context_shapes: BTreeMap::new(),
             shape_cache: BTreeMap::new(),
             field_allocator: prepared.field_allocator.clone(),
+            constants,
+            activations: BTreeMap::new(),
             field_schema: field_schema.into(),
             implementations: BTreeMap::new(),
             implementation_ids: BTreeMap::new(),
@@ -703,7 +735,10 @@ impl<'a> ProgramSolver<'a> {
         }
     }
 
-    fn run(mut self, entry: BodyId) -> Result<ProgramAnalysis, AnalysisFailure> {
+    fn run(
+        mut self,
+        entry: BodyId,
+    ) -> Result<(ProgramAnalysis, ActivationLayouts), AnalysisFailure> {
         let root_body = self
             .bodies
             .get(&entry)
@@ -787,14 +822,17 @@ impl<'a> ProgramSolver<'a> {
             self.contexts.fact_count() + self.waiters.fact_count()
         );
         self.summarize_parking();
-        Ok(ProgramAnalysis {
-            contexts: self.contexts,
-            waiters: self.waiters,
-            roots: self.roots,
-            processed_items: self.processed_items,
-            bad,
-            may_abort,
-        })
+        Ok((
+            ProgramAnalysis {
+                contexts: self.contexts,
+                waiters: self.waiters,
+                roots: self.roots,
+                processed_items: self.processed_items,
+                bad,
+                may_abort,
+            },
+            self.activations,
+        ))
     }
 
     /// Whether `holder` is an inline cell of a frame value whose root is itself
@@ -876,14 +914,27 @@ impl<'a> ProgramSolver<'a> {
         body: BodyId,
         type_args: &[crate::ids::TypeId],
     ) -> Result<ContextShape, AnalysisFailure> {
-        let key = (body, type_args.to_vec());
-        if let Some(shape) = self.shape_cache.get(&key) {
-            return Ok(shape.clone());
-        }
         let prepared = self
             .prepared
             .get(body)
             .ok_or_else(|| self.internal("body has no prepared shape", body, None))?;
+        self.shape_for_layout(prepared, type_args)
+    }
+
+    fn shape_for_layout(
+        &mut self,
+        prepared: &PreparedBodyShape,
+        type_args: &[crate::ids::TypeId],
+    ) -> Result<ContextShape, AnalysisFailure> {
+        // The return slot uniquely identifies a prepared layout, even when
+        // the same body needs several layouts for recursive calls.
+        let body = prepared.body;
+        let key = (prepared.return_slot, type_args.to_vec());
+        if let Some(shape) = self.shape_cache.get(&key) {
+            let mut shape = shape.clone();
+            shape.share_foreign_schema(self.field_schema.clone());
+            return Ok(shape);
+        }
         let shape = prepared
             .instantiate_with_fields(
                 type_args,
@@ -897,6 +948,64 @@ impl<'a> ProgramSolver<'a> {
         self.attach_frame_values(body, &mut shape);
         self.shape_cache.insert(key, shape.clone());
         Ok(shape)
+    }
+
+    /// A recursive call can receive a borrow of a suspended local. Pick the
+    /// first prepared layout whose locals are disjoint from those referents.
+    /// Each concrete reference input can occupy one layout. Reserve at most
+    /// one alternate per reference position in the fixed parameter schema,
+    /// independent of call depth. Reject a wider unresolved set of targets.
+    fn activation_layout(
+        &mut self,
+        primary: &PreparedBodyShape,
+        args: &[crate::ids::TypeId],
+        targets: &BTreeSet<SlotId>,
+    ) -> Result<Option<PreparedBodyShape>, AnalysisFailure> {
+        let body = primary.body;
+        let inputs = primary
+            .parameter_slots
+            .iter()
+            .flat_map(|&slot| super::transfer::subtree_slots(&primary.shape, slot))
+            .filter(|&slot| {
+                primary.shape.slot_convention(slot)
+                    == Some(super::shape::OwnershipConvention::Reference)
+            })
+            .count();
+        for index in 0..inputs.max(1) {
+            let layouts = self.activations.entry(body).or_default();
+            if index == layouts.len() {
+                let owner = self.bodies.get(&body).ok_or_else(|| {
+                    AnalysisFailure::Internal(AnalysisError::new(
+                        "recursive body is missing",
+                        Some(body),
+                        None,
+                    ))
+                })?;
+                let layout = prepare_body_shape_with_constants(
+                    owner,
+                    self.types,
+                    self.definitions,
+                    self.constants,
+                    &mut self.field_allocator,
+                )
+                .map_err(|error| prepare_failure(error, body))?;
+                // Helpers can receive references to this activation's locals.
+                // Cache hits refresh their foreign schema before each call.
+                let schema = std::sync::Arc::make_mut(&mut self.field_schema);
+                schema.merge_foreign_field_schema(&layout.shape);
+                schema.field_value_types.extend(&layout.local_types);
+                layouts.push(layout);
+            }
+            let mut layout = layouts[index].clone();
+            layout.shape = self.shape_for_layout(&layout, args)?;
+            if targets
+                .iter()
+                .all(|slot| !layout.shape.slot_footprints().contains_key(slot))
+            {
+                return Ok(Some(layout));
+            }
+        }
+        Ok(None)
     }
 
     /// Install frame-state observation positions and precise inline child
@@ -1869,15 +1978,15 @@ impl<'a> ProgramSolver<'a> {
                 let Some(caller) = self.bodies.get(&caller_body) else {
                     return Err(self.internal("caller body is missing", caller_body, Some(point)));
                 };
-                let callee_shape = &prepared;
-                let Some(caller_shape) = self.context_shapes.get(&context) else {
+                let Some(active) = self.context_shapes.get(&context).cloned() else {
                     return Err(self.internal(
                         "caller context has no prepared shape",
                         caller_body,
                         Some(point),
                     ));
                 };
-                match kind {
+                let caller_shape = &*active;
+                let enter = |callee_shape: &PreparedBodyShape| match kind {
                     DispatchKind::Callable(place) if task_argument.is_some() => {
                         let slot = caller_shape
                             .slot_for_place(place, &caller.places[place])
@@ -1920,9 +2029,35 @@ impl<'a> ProgramSolver<'a> {
                         &plan.canonical_args,
                     )
                     .map(|(entry, suspended, mapping)| ((entry, suspended, mapping), None)),
+                };
+
+                // Boundary projection is pure. Only a reference to a suspended
+                // instance of this body needs a second projection with fresh roles.
+                match enter(&prepared) {
+                    Ok(((_, _, mapping), _))
+                        if !mapping
+                            .shared_targets
+                            .is_disjoint(&mapping.callee_local_roles) =>
+                    {
+                        let Some(layout) = self.activation_layout(
+                            &prepared,
+                            &plan.canonical_args,
+                            &mapping.shared_targets,
+                        )?
+                        else {
+                            let reason = FailureReason::new(
+                                Code::MissingPermission,
+                                "cannot distinguish the storage borrowed by the recursive arguments",
+                            );
+                            self.mark_bad_at(context, point, reason);
+                            return Ok(());
+                        };
+                        prepared = layout;
+                        enter(&prepared)
+                    }
+                    other => other,
                 }
             };
-
             let ((callee_entry, suspended_caller, mapping), callable_slot) = match call {
                 Ok(call) => call,
                 Err(error) => {
@@ -3661,9 +3796,14 @@ impl<'a> ProgramSolver<'a> {
     fn mark_bad_at(&mut self, context: ContextId, point: ProgramPoint, mut reason: FailureReason) {
         if let Some(loan) = reason.imported_loan.take() {
             // Loan roles are program-wide, but program points are body-local.
-            reason.origin = self.prepared.iter().find_map(|(id, prepared)| {
-                diagnostics::loan_origin(&prepared.shape, self.bodies.get(&id)?, loan)
-            });
+            reason.origin = self
+                .prepared
+                .iter()
+                .map(|(_, layout)| layout)
+                .chain(self.activations.values().flatten())
+                .find_map(|layout| {
+                    diagnostics::loan_origin(&layout.shape, self.bodies.get(&layout.body)?, loan)
+                });
         }
         self.record_bad_at(context, point, Some(reason));
     }

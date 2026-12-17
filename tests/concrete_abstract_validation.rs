@@ -166,6 +166,104 @@ fn moving_an_array_element_preserves_ownership_of_the_handle() {
 }
 
 #[test]
+fn borrowing_a_whole_record_suspends_reads_of_its_fields() {
+    coverage(
+        "record_borrow.lang",
+        "struct Record { pair: (i64, i64); }
+         fn touch(x: &mut Record) -> void { let _ = (*x).pair.0; }
+         fn main() -> void {
+             let @record = Record { pair: (1, 2) };
+             let whole = &mut record;
+             (*whole).pair.1 = 4;
+             let child = &mut (*whole).pair;
+             drop child;
+             touch(&mut *whole);
+             let first = (*whole).pair.0;
+             drop whole;
+             touch(&mut record);
+             let left = &mut record.pair.0;
+             let second = record.pair.1;
+             *left = first + second;
+         }",
+    );
+}
+
+#[test]
+fn reborrows_distinguish_an_array_loan_from_a_single_element_loan() {
+    for (source, target) in [("array", "(*parent)[0]"), ("array[0]", "*parent")] {
+        coverage(
+            "array_reborrow.lang",
+            &format!(
+                "fn main() -> void {{
+                     let @array = [(1, 2), (3, 4)];
+                     let parent = &mut {source};
+                     let child = &mut {target};
+                     drop child;
+                     drop parent;
+                 }}"
+            ),
+        );
+    }
+}
+
+#[test]
+fn missing_field_reborrow_dependencies_are_reported() {
+    let checked = checked(
+        "field_reborrow.lang",
+        "struct Record { pair: (i64, i64); }
+         fn main() -> void {
+             let @record = Record { pair: (1, 2) };
+             let whole = &mut record;
+             let child = &mut (*whole).pair;
+         }",
+    );
+    let prepared = &checked.report.bodies_prepared;
+    let mut observed = false;
+    let outcome =
+        execute_checked_with_observer(&checked, ExecutionLimits::unlimited(), |machine, _| {
+            let Some((id, loan)) = machine
+                .loans()
+                .iter()
+                .find(|(_, loan)| loan.is_live() && !loan.parents.is_empty())
+            else {
+                return;
+            };
+            let observation = observe(machine, prepared);
+            let child = &observation.loans[&id];
+            let parent = &observation.loans[loan.parents.first().unwrap()];
+            let record = *parent.target_slots.first().unwrap();
+            let shape = &prepared
+                .get(machine.activations().last().unwrap().body)
+                .unwrap()
+                .shape;
+            let pair = shape.field_children(record)[0];
+            assert_eq!(child.target_slots, BTreeSet::from([pair]));
+            assert_eq!(child.targets.len(), 3);
+
+            let role = child.role.unwrap();
+            let address = shape.footprint(pair)[0];
+            let missing = [
+                MayFact::targets(role, pair),
+                MayFact::needs_address(role, address),
+                MayFact::needs_lifetime(role, shape.storage_allocation(address).unwrap()),
+            ];
+            let mut may = observation.may.as_set().clone();
+            for fact in missing {
+                assert!(may.remove(&fact));
+            }
+            let state = AbstractState::single(
+                PartitionKey::empty(),
+                BaseState::reachable(may, BTreeSet::new()),
+            );
+            let report = check_observation(&observation, &state);
+            assert_eq!(report.may_mismatch_count(), missing.len());
+            observed = true;
+        });
+    assert!(matches!(outcome, ExecutionOutcome::Returned { .. }));
+    assert!(observed);
+}
+
+#[test]
 fn replacing_through_an_exclusive_reference_preserves_its_loan() {
     coverage(
         "reference_write.lang",

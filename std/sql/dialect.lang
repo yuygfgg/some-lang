@@ -1,0 +1,77 @@
+// Backends control parameter storage and the SQL spellings that depend on it.
+// Position counts from one, even when the driver uses zero-based bind slots.
+import /fmt/digits as digits;
+
+export interface<D -> V> fn placeholder(db: &D, out: &mut Array<u8>, position: usize) -> void;
+export interface<D> fn identifier(db: &D, out: &mut Array<u8>, name: &[u8]) -> void;
+export interface<D> fn pagination(db: &D, out: &mut Array<u8>, limit: Option<usize>, offset: usize) -> void;
+export interface<D> fn ordering(db: &D, out: &mut Array<u8>, key: Field, desc: bool) -> void;
+export interface Dialect<V> = Copy + placeholder<V> + identifier + ordering + pagination;
+
+export struct Command<D: Dialect<Value = _>, R> {
+    text: Array<u8>;
+    params: Array<Value>;
+}
+
+// A command remembers its backend and result even when it has no parameters.
+export interface<Q -> D: Dialect<Value = _>, R> fn compile(q: Q) -> Command<D, R> = .compile;
+
+impl<D: Dialect<Value = _>, R> compile<D, R>(q: Command<D, R>) { move q }
+
+export fn append_sql(out: &mut Array<u8>, bytes: &[u8]) -> void {
+    for (byte in bytes) { push(out, *byte); }
+}
+
+export fn decimal(out: &mut Array<u8>, value: usize) -> void {
+    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::unsigned(value as u64, &mut buf[..]);
+    append_sql(out, &buf[start..]);
+}
+
+export fn quoted(out: &mut Array<u8>, name: &[u8], delimiter: u8) -> void {
+    push(out, delimiter);
+    for (byte in name) {
+        if (*byte == delimiter) { push(out, delimiter); }
+        push(out, *byte);
+    }
+    push(out, delimiter);
+}
+
+export enum Relation { Input, Left, Right }
+
+export fn alias(source: Relation) -> &[u8] {
+    match (source) {
+        Relation::Input => "t",
+        Relation::Left => "l",
+        Relation::Right => "r",
+    }
+}
+
+// Each source in a join exposes distinct numbered columns. A derived table
+// can therefore select the same original name more than once.
+enum Label { Name(&[u8]), Position(usize) }
+export struct Field { private source: Relation; private label: Label; }
+
+export fn named_field(name: &[u8]) -> Field {
+    Field { source: Relation::Input, label: Label::Name(name) }
+}
+
+export fn write_field<D: identifier>(db: &D, out: &mut Array<u8>, f: Field) -> void {
+    append_sql(out, alias(f.source));
+    push(out, 46);
+    match (f.label) {
+        Label::Name(name) => identifier(db, out, name),
+        Label::Position(n) => { push(out, 99); decimal(out, n); },
+    }
+}
+
+export fn projected(fields: &mut Array<Field>, source: Relation, f: Field) -> Field {
+    let i = len(&fields[..]);
+    push(fields, f);
+    Field { source: source, label: Label::Position(i) }
+}
+
+export fn standard_order<D: identifier>(db: &D, out: &mut Array<u8>, key: Field, desc: bool) -> void {
+    write_field(db, out, key);
+    append_sql(out, if (desc) { " DESC NULLS LAST" } else { " ASC NULLS LAST" });
+}

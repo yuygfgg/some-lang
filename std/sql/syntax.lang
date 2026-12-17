@@ -1,0 +1,212 @@
+// Lower only predicate operators. Keep the query and its value expressions
+// in the caller's scope for name resolution, type checking and execution.
+import /meta as m;
+import /string as str;
+import /unwrap;
+
+struct Source { text: &m::Fragment; tree: &m::Syntax; }
+
+fn copy_range(out: &mut m::Fragment, src: Source, start: usize, end: usize) -> void {
+    let part = m::slice(src.text, start, end);
+    m::emit(out, &part);
+}
+
+fn comparison(op: &m::Fragment) -> Result<&[u8], m::Error> {
+    let names = [("==", "eq"), ("!=", "ne"), ("<", "lt"), ("<=", "le"), (">", "gt"), (">=", "ge")];
+    for (pair in &names[..]) {
+        let (symbol, name) = *pair;
+        if (str::equal(m::bytes(op), symbol)) { return Result::Ok(name); }
+    }
+    Result::Err(m::error_at(op, "expected a comparison, && or || in a SQL predicate"))
+}
+
+fn predicate(out: &mut m::Fragment, src: Source, ns: &m::Fragment, n: m::Node) -> Result<void, m::Error> {
+    match (n.kind) {
+        m::Kind::Paren => predicate(out, src, ns, m::node(src.tree, n.index + 1))?,
+        m::Kind::Unary => {
+            let op = m::source(src.text, m::node(src.tree, n.index + 1));
+            if (!str::equal(m::bytes(&op), "!")) {
+                return Result::Err(m::error_at(&op, "expected ! in a SQL predicate"));
+            }
+            m::emit(out, "(");
+            predicate(out, src, ns, m::child(src.tree, n, m::Role::Operand).unwrap())?;
+            m::emit(out, ").");
+            m::emit(out, ns);
+            m::emit(out, "not()");
+        },
+        m::Kind::Binary => {
+            let lhs = m::node(src.tree, n.index + 1);
+            let op = m::source(src.text, m::node(src.tree, lhs.next));
+            let rhs = m::node(src.tree, lhs.next + 1);
+            let and = str::equal(m::bytes(&op), "&&");
+            let or = str::equal(m::bytes(&op), "||");
+            m::emit(out, "(");
+            if (and || or) {
+                predicate(out, src, ns, lhs)?;
+                m::emit(out, ").");
+                m::emit(out, ns);
+                m::emit(out, if (and) { "and(" } else { "or(" });
+                predicate(out, src, ns, rhs)?;
+            } else {
+                let name = comparison(&op)?;
+                copy_range(out, src, lhs.span.start, lhs.span.end);
+                m::emit(out, ").");
+                m::emit(out, ns);
+                m::emit(out, name);
+                m::emit(out, "(");
+                copy_range(out, src, rhs.span.start, rhs.span.end);
+            }
+            m::emit(out, ")");
+        },
+        _ => copy_range(out, src, n.span.start, n.span.end),
+    }
+    Result::Ok(())
+}
+
+// Visit the receiver chain in source order. A join has a second query as
+// its first argument. All other arguments outside the predicate stay intact.
+fn chain(out: &mut m::Fragment, src: Source, start: &mut usize, n: m::Node) -> Result<void, m::Error> {
+    match (n.kind) {
+        m::Kind::Paren => { return chain(out, src, start, m::node(src.tree, n.index + 1)); },
+        m::Kind::Try => { return chain(out, src, start, m::node(src.tree, n.index + 1)); },
+        m::Kind::Call => {},
+        _ => { return Result::Ok(()); },
+    }
+    let callee = m::node(src.tree, n.index + 1);
+    let field = match (callee.kind) {
+        m::Kind::GenericExpr => m::node(src.tree, callee.index + 1),
+        _ => callee,
+    };
+    match (field.kind) {
+        m::Kind::Field => {},
+        _ => { return Result::Ok(()); },
+    }
+    chain(out, src, start, m::node(src.tree, field.index + 1))?;
+    let name = m::child(src.tree, field, m::Role::Name).unwrap();
+    let selector = &m::bytes(src.text)[name.span.start..name.span.end];
+    let join = str::equal(selector, "join");
+    if (!join && !str::equal(selector, "where") && !str::equal(selector, "or_where")) {
+        return Result::Ok(());
+    }
+    let @arg = callee.next;
+    if (join && arg < n.next) {
+        let other = m::node(src.tree, arg);
+        chain(out, src, start, other)?;
+        arg = other.next;
+    }
+    if (arg >= n.next) { return Result::Ok(()); }
+    let closure = m::node(src.tree, arg);
+    match (closure.kind) {
+        m::Kind::Closure => {},
+        _ => { return Result::Ok(()); },
+    }
+    let body = m::child(src.tree, closure, m::Role::Body).unwrap();
+    let expr = match (body.kind) {
+        m::Kind::Block => m::child(src.tree, body, m::Role::Tail).unwrap_or(body),
+        _ => body,
+    };
+    // A qualified .db::where also needs .db::ge and .db::and.
+    let ns = match (m::child(src.tree, field, m::Role::Qualifier)) {
+        Option::Some(first) => m::slice(src.text, first.span.start, name.span.start),
+        Option::None => m::text(""),
+    };
+    copy_range(out, src, *start, expr.span.start);
+    predicate(out, src, &ns, expr)?;
+    *start = expr.span.end;
+    Result::Ok(())
+}
+
+fn lower(f: &m::Fragment, tree: &m::Syntax) -> Result<m::Fragment, m::Error> {
+    let src = Source { text: f, tree: tree };
+    let @out = m::text("");
+    let @start: usize = 0;
+    chain(&mut out, src, &mut start, m::root(tree))?;
+    copy_range(&mut out, src, start, len(m::bytes(f)));
+    Result::Ok(move out)
+}
+
+struct Words { text: &m::Fragment; tokens: &m::Tokens; count: usize; }
+
+fn word(w: Words, i: usize) -> &[u8] {
+    if (i >= w.count) { return ""; }
+    let span = m::token(w.tokens, i).span;
+    &m::bytes(w.text)[span.start..span.end]
+}
+
+fn section(w: Words, start: usize, end: usize) -> m::Fragment {
+    m::slice(w.text, m::token(w.tokens, start).span.start, m::token(w.tokens, end - 1).span.end)
+}
+
+// A clause keyword only ends a complete expression. The language parser
+// handles fields named "where", nested calls, comments and string literals.
+fn clause(w: Words, start: usize, sort: bool) -> Result<(m::Fragment, bool, usize), m::Error> {
+    for (end in start + 1..w.count + 1) {
+        let next = word(w, end);
+        if (end < w.count && !str::equal(next, "where") &&
+            !str::equal(next, "orderby") && !str::equal(next, "select")) { continue; }
+        let expr = section(w, start, end);
+        match (m::parse_expr(&expr)) {
+            Result::Ok(_) => { return Result::Ok((move expr, false, end)); },
+            Result::Err(e) => {
+                let last = word(w, end - 1);
+                let desc = str::equal(last, "descending");
+                if (sort && end > start + 1 && (desc || str::equal(last, "ascending"))) {
+                    let key = section(w, start, end - 1);
+                    match (m::parse_expr(&key)) {
+                        Result::Ok(_) => { return Result::Ok((move key, desc, end)); },
+                        Result::Err(_) => {},
+                    }
+                }
+                if (end == w.count) { return Result::Err(move e); }
+            },
+        }
+    }
+    let site = section(w, start - 1, start);
+    Result::Err(m::error_at(&site, "expected an expression after this query clause"))
+}
+
+fn comprehension(w: Words, ns: &m::Fragment) -> Result<m::Fragment, m::Error> {
+    if (w.count < 3 || !m::is_identifier(word(w, 1)) || !str::equal(word(w, 2), "in")) {
+        return Result::Err(m::error_at(w.text, "expected from <name> in <query>"));
+    }
+    let row = section(w, 1, 2);
+    let (source, _, next) = clause(w, 3, false)?;
+    let @code = m::concat([m::text("("), move source, m::text(")")]);
+    let @i = next;
+    for (kind in &["where", "orderby", "select"]) {
+        if (!str::equal(word(w, i), *kind)) { continue; }
+        let sort = str::equal(*kind, "orderby");
+        let (expr, desc, end) = clause(w, i + 1, sort)?;
+        m::emit(&mut code, ".");
+        m::emit(&mut code, ns);
+        m::emit(&mut code, "::");
+        m::emit(&mut code, if (!sort) { *kind } else if (desc) { "order_by_desc" } else { "order_by" });
+        m::emit(&mut code, "(|");
+        m::emit(&mut code, &row);
+        m::emit(&mut code, "| ");
+        m::emit(&mut code, &expr);
+        m::emit(&mut code, ")");
+        if (str::equal(*kind, "select") && end == w.count) { return Result::Ok(move code); }
+        i = end;
+    }
+    let site = if (i < w.count) { section(w, i, i + 1) } else { section(w, i - 1, i) };
+    Result::Err(m::error_at(&site, "expected a final select clause"))
+}
+
+// Convert query clauses and predicate operators to typed SQL builder calls.
+// The query binds host values when the program constructs it.
+export fn query(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    let original = match (m::parse_expr(f)) {
+        Result::Ok(tree) => { return m::replace(lower(f, &tree)?); },
+        Result::Err(e) => move e,
+    };
+    let tokens = m::lex(f)?;
+    let w = Words { text: f, tokens: &tokens, count: m::token_count(&tokens) };
+    if (!str::equal(word(w, 0), "from")) { return Result::Err(move original); }
+    let ns = m::fresh("sql");
+    let code = comprehension(w, &ns)?;
+    let tree = m::parse_expr(&code)?;
+    let output = lower(&code, &tree)?;
+    let extra = m::concat([m::text("import /sql/core as "), move ns, m::text(";")]);
+    Result::Ok(m::Expansion { primary: Option::Some(move output), items: [move extra] })
+}

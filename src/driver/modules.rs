@@ -184,6 +184,29 @@ fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new("."))
 }
 
+/// Navigation and compilation must honor the same package exports and open
+/// buffers, including files which have never existed on disk.
+pub(super) fn import_path(
+    packages: &crate::package::Packages,
+    importer: &Path,
+    name: &str,
+    buffers: Option<&BTreeMap<PathBuf, String>>,
+) -> Result<PathBuf, String> {
+    let requested = packages.resolve_import(name, parent(importer))?;
+    packages.sdk.module_path(&requested).or_else(|err| {
+        if let Some(buffers) = buffers {
+            let path = super::editor::normalize_path(&requested);
+            if buffers.contains_key(&path) {
+                return Ok(path);
+            }
+        }
+        Err(format!(
+            "cannot resolve import '{name}' at '{}': {err}",
+            display_name(&requested.to_string_lossy())
+        ))
+    })
+}
+
 pub(super) fn load(
     sources: &mut SourceMap,
     entry: FileId,
@@ -269,25 +292,13 @@ pub(super) fn load(
                     vec![name_error(import.span, message)],
                 )
             };
-            let requested = packages
-                .resolve_import(&import.path, parent(&module.path))
-                .map_err(import_error)?;
-            let path = sdk
-                .module_path(&requested)
-                .or_else(|error| {
-                    session
-                        .editor
-                        .as_ref()
-                        .and_then(|editor| editor.unsaved_path(&requested))
-                        .ok_or(error)
-                })
-                .map_err(|err| {
-                    import_error(format!(
-                        "cannot resolve import '{}' at '{}': {err}",
-                        import.path,
-                        display_name(&requested.to_string_lossy())
-                    ))
-                })?;
+            let path = import_path(
+                packages,
+                &module.path,
+                &import.path,
+                session.editor.as_ref().map(|editor| editor.buffers),
+            )
+            .map_err(import_error)?;
             if let Some(&target) = ids.get(&path) {
                 session.record_import(import.span, target);
                 needs_defaults |= target == default_id;
@@ -296,7 +307,7 @@ pub(super) fn load(
                         import.span,
                         format!(
                             "import cycle through '{}'",
-                            display_name(&requested.to_string_lossy())
+                            display_name(&path.to_string_lossy())
                         ),
                     );
                     for ancestor in stack[..stack.len() - 1]

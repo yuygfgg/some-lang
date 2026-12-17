@@ -1,4 +1,4 @@
-import sqlite as db;
+import /sqlite as db;
 import ./query as sql;
 import /unwrap;
 

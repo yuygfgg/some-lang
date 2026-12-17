@@ -1,0 +1,181 @@
+// Bind a row declaration to a table. The column bundle carries the dialect.
+// The decoder depends only on the operations of the supplied cursor.
+import /meta as m;
+import /string as str;
+
+fn upper(b: u8) -> bool { b >= 65 && b <= 90 }
+
+// Split at a change from lowercase to uppercase or at the last capital of
+// an acronym followed by lowercase text. HTTPEvent becomes http_events.
+fn default_name(name: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    for (i in 0..len(name)) {
+        let b = name[i];
+        if (upper(b)) {
+            let word = i + 1 < len(name) && name[i + 1] >= 97 && name[i + 1] <= 122;
+            if (i > 0 && name[i - 1] != 95 && (!upper(name[i - 1]) || word)) {
+                push(&mut out, 95);
+            }
+            push(&mut out, b + 32);
+        } else {
+            push(&mut out, b);
+        }
+    }
+    push(&mut out, 115);
+    move out
+}
+
+fn visibility(input: &m::Fragment) -> Result<m::Fragment, m::Error> {
+    let tokens = m::lex(input)?;
+    let first = m::span_source(input, m::token(&tokens, 0).span);
+    if (str::equal(m::bytes(&first), "export")) { Result::Ok(move first) }
+    else { Result::Ok(m::text("")) }
+}
+
+fn relation_name(name: &[u8]) -> Result<m::StringLiteral, m::Error> {
+    if (len(name) == 0) { return Result::Err(m::error("empty SQL table name")); }
+    for (b in name) {
+        if (*b == 0) { return Result::Err(m::error("NUL in SQL table name")); }
+    }
+    match (str::validate(name)) {
+        Result::Ok(_) => Result::Ok(m::string_literal(name)),
+        Result::Err(_) => Result::Err(m::error("expected a UTF-8 SQL table name")),
+    }
+}
+
+fn member(out: &mut m::Fragment, name: &m::Fragment) -> void {
+    m::emit(out, name);
+    m::emit(out, ": ");
+}
+
+fn argument(out: &mut m::Fragment, separator: &[u8], arg: &m::Fragment) -> void {
+    m::emit(out, separator);
+    m::emit(out, arg);
+}
+
+// Preserve the original type fragments in each path and each call.
+fn qualified(out: &mut m::Fragment, ns: &m::Fragment, symbol: &[u8],
+             first: &m::Fragment, second: &m::Fragment) -> void {
+    m::emit(out, ns);
+    m::emit(out, symbol);
+    argument(out, "<", first);
+    argument(out, ", ", second);
+    m::emit(out, ">");
+}
+
+fn emit_all(out: &mut m::Fragment, pieces: &[(&[u8], &m::Fragment)]) -> void {
+    for (piece in pieces) { argument(out, (*piece).0, (*piece).1); }
+}
+
+fn generate(input: &m::Fragment, decl: &m::TypeDecl,
+            table_name: &[u8], entry: &[u8]) -> Result<m::Expansion, m::Error> {
+    let record = &(*decl).name;
+    if ((*decl).is_enum) {
+        return Result::Err(m::error_at(record, "expected a struct for an SQL table"));
+    }
+    if (len(&(*decl).params[..]) > 0) {
+        return Result::Err(m::error_at(&(*decl).params[0].declaration, "SQL table structs cannot have type parameters"));
+    }
+    if (len(&(*decl).fields[..]) == 0) {
+        return Result::Err(m::error_at(record, "SQL table structs require at least one field"));
+    }
+    if (!m::is_identifier(entry)) {
+        return Result::Err(m::error_at(record, "expected a valid SQL table function name"));
+    }
+    let function = m::text(entry);
+    let relation = relation_name(table_name)?;
+    let public = visibility(input)?;
+    let @columns = m::text("");
+    m::emit(&mut columns, record);
+    m::emit(&mut columns, "Columns");
+
+    let sql = m::fresh("sql");
+    let d = m::fresh("Dialect");
+    let v = m::fresh("Value");
+    let e = m::fresh("Error");
+    let cursor = m::fresh("Cursor");
+    let db = m::fresh("db");
+    let shape = m::fresh("shape");
+    let fields = m::fresh("fields");
+    let source = m::fresh("source");
+    let row = m::fresh("row");
+
+    let @members = m::text("");
+    let @initial = m::text("");
+    let @projected = m::text("");
+    let @bounds = m::text("");
+    let @decoded = m::text("");
+    for (field in &(*decl).fields[..]) {
+        let name = &(*field).name;
+        let ty = &(*field).ty;
+        if ((*field).is_private) { m::emit(&mut members, "private "); }
+        member(&mut members, name);
+        qualified(&mut members, &sql, "::Column", &d, ty);
+        m::emit(&mut members, "; ");
+
+        member(&mut initial, name);
+        qualified(&mut initial, &sql, "::column::", &d, ty);
+        m::emit(&mut initial, "(");
+        m::emit_string(&mut initial, m::bytes(name));
+        m::emit(&mut initial, "), ");
+
+        member(&mut projected, name);
+        qualified(&mut projected, &sql, "::project::", &d, ty);
+        argument(&mut projected, "(", &shape);
+        argument(&mut projected, ".", name);
+        argument(&mut projected, ", ", &fields);
+        argument(&mut projected, ", ", &source);
+        m::emit(&mut projected, "), ");
+
+        if (len(m::bytes(&bounds)) != 0) { m::emit(&mut bounds, " + "); }
+        qualified(&mut bounds, &sql, "::read", ty, &e);
+        member(&mut decoded, name);
+        qualified(&mut decoded, &sql, "::read::", ty, &e);
+        argument(&mut decoded, "(", &row);
+        m::emit(&mut decoded, ")?, ");
+    }
+
+    // Write each declaration directly. Importing /sql alone must not run
+    // a transformation or need a compiler service.
+    let @code = m::text("import /sql/core as ");
+    m::emit(&mut code, &sql);
+    emit_all(&mut code, &[
+        (";\n", &public), (" struct ", &columns), ("<", &d), ("> { ", &members),
+        ("}\n", &public), (" fn ", &function), ("<", &d), (": ", &sql), ("::Dialect<", &v),
+        (" = _>>(", &db), (": ", &d), (") -> ", &sql), ("::Query<", &d), (", ", &columns),
+        ("<", &d), (">> {\n", &sql), ("::scan(", &db),
+    ]);
+    m::emit(&mut code, ", ");
+    m::emit(&mut code, &relation);
+    emit_all(&mut code, &[
+        (", ", &columns), ("::<", &d), ("> { ", &initial),
+        ("}) }\nimpl<", &d), ("> ", &sql), ("::project<", &d), (", ", record),
+        (">(", &shape), (": ", &columns), ("<", &d), (">, ", &fields),
+        (": &mut Array<", &sql), ("::Field>, ", &source), (": ", &sql),
+        ("::Relation) {\n", &columns), ("::<", &d), ("> { ", &projected),
+        ("} }\nimpl<", &e), (", ", &cursor), (": ", &bounds), ("> ", &sql),
+        ("::read<", record), (", ", &e), (">(", &row), (": &mut ", &cursor),
+        (") {\nResult::Ok(", record), (" { ", &decoded),
+    ]);
+    m::emit(&mut code, "}) }");
+    m::append([move code])
+}
+
+// Map a struct to a SQL table. A Player declaration generates players(db),
+// PlayerColumns<D>, a projection and a row decoder. The struct stays in scope.
+export fn table(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    let decl = m::parse_type_decl(input)?;
+    let name = default_name(m::bytes(&decl.name));
+    generate(input, &decl, &name[..], &name[..])
+}
+
+// Use name for both the SQL table and the generated query function.
+export fn table_as(input: &m::Fragment, name: &[u8]) -> Result<m::Expansion, m::Error> {
+    table_named(input, name, name)
+}
+
+// Map a struct to SQL table name and generate the query function entry.
+export fn table_named(input: &m::Fragment, name: &[u8], entry: &[u8]) -> Result<m::Expansion, m::Error> {
+    let decl = m::parse_type_decl(input)?;
+    generate(input, &decl, name, entry)
+}

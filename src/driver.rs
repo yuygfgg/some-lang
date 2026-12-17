@@ -18,7 +18,7 @@ use crate::analysis::limits::{AnalysisLimits, LimitKind};
 use crate::analysis::prepare::{
     prepare_body_shape_with_constants, PrepareError, PreparedBodyShapeTable, RoleAllocator,
 };
-use crate::analysis::solver::{analyze_program, AnalysisFailure, ProgramAnalysis};
+use crate::analysis::solver::{analyze_program_with_constants, AnalysisFailure, ProgramAnalysis};
 use crate::analysis::specialization::{
     prepare_with_destructors, PreparationError, SpecializationError, SpecializationLimits,
     SpecializationTable,
@@ -590,19 +590,20 @@ fn analyze_root(
         body_id,
         SpecializationLimits::from_analysis(limits),
     )?;
-    let prepared = prepare_program(program)?;
+    let mut prepared = prepare_program(program)?;
     let bodies: BTreeMap<BodyId, TypedBody> = program
         .bodies
         .iter()
         .map(|body| (body.id, body.clone()))
         .collect();
     let mut types = program.types.clone();
-    let analysis = match analyze_program(
+    let analysis = match analyze_program_with_constants(
         body_id,
         &bodies,
-        &prepared,
+        &mut prepared,
         &mut types,
         &program.definitions,
+        &program.constants,
         limits,
     ) {
         Ok(analysis) => analysis,
@@ -1005,6 +1006,10 @@ pub(crate) fn prepare_program(
             .destructors
             .insert(ty, (program.body_of[&definition], loan));
     }
+    // Reserve new activation layouts after the destructor grants. Keep
+    // the literal pool shared across every layout of the same body.
+    hook_roles.finish();
+    prepared.field_allocator = allocator;
     Ok(prepared)
 }
 

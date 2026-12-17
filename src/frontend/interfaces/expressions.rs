@@ -38,6 +38,32 @@ fn is_never(t: &Type) -> bool {
     matches!(t.kind, TypeKind::Primitive(PrimitiveType::Never))
 }
 
+pub(super) fn result_args(t: &Type) -> Option<&[Type; 2]> {
+    let TypeKind::Path(p) = &t.kind else {
+        return None;
+    };
+    let result = p.segments.last().filter(|s| s.name == "Result")?;
+    result.args.as_slice().try_into().ok()
+}
+
+// A try operand can have only one known payload. Keep both constraints
+// through parentheses, block tails and branch results.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Expectation<'a> {
+    pub value: Option<&'a Type>,
+    pub try_ok: Option<&'a Type>,
+    pub try_error: Option<&'a Type>,
+}
+
+impl<'a> From<Option<&'a Type>> for Expectation<'a> {
+    fn from(value: Option<&'a Type>) -> Self {
+        Self {
+            value,
+            ..Self::default()
+        }
+    }
+}
+
 fn discarded_type(value: Option<&Type>, span: Span) -> Type {
     value
         .filter(|t| is_never(t))
@@ -67,23 +93,37 @@ impl Elaborator {
             .map(|(p, t)| (p.name.clone(), t.clone()))
             .collect()
     }
+    // A selector can stand in for a missing callable field. Plain field
+    // access must instead report the missing name before checking bounds
+    // on the enclosing call.
     pub(super) fn field_type(&self, t: &Type, field: &FieldName, scope: &Scope) -> Option<Type> {
+        self.project_field(t, field, scope).ok().flatten()
+    }
+
+    fn project_field(&self, t: &Type, field: &FieldName, scope: &Scope) -> Outcome<Option<Type>> {
         match (&t.kind, field) {
             (TypeKind::Tuple(ts), FieldName::Index { index, .. }) => {
-                ts.get(*index as usize).cloned()
+                Ok(ts.get(*index as usize).cloned())
             }
-            (TypeKind::Path(p), FieldName::Named { name, .. }) => {
-                let r = self.records.get(&p.segments.last()?.name)?;
+            (TypeKind::Path(p), FieldName::Named { name, span }) => {
+                let Some(r) = p.segments.last().and_then(|s| self.records.get(&s.name)) else {
+                    return Ok(None);
+                };
+                let f = r.fields.iter().find(|f| f.name == *name).ok_or_else(|| {
+                    error(
+                        *span,
+                        format!("type `{}` has no field named `{name}`", r.name),
+                    )
+                })?;
                 let mut env = self.fields_env(t);
                 self.registry
-                    .check_bounds_in(&r.generics, &mut env, &scope.assumptions, t.span)
-                    .ok()?;
-                let f = r.fields.iter().find(|f| f.name == *name)?;
-                Some(substitute(&f.ty, &env))
+                    .check_bounds_in(&r.generics, &mut env, &scope.assumptions, t.span)?;
+                Ok(Some(substitute(&f.ty, &env)))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
+
     pub(super) fn bind_pattern(
         &mut self,
         p: &mut Pattern,
@@ -92,10 +132,7 @@ impl Elaborator {
     ) -> Outcome<()> {
         match &mut p.kind {
             PatternKind::Binding { name, .. } => {
-                scope.locals.remove(name);
-                if let Some(t) = value {
-                    scope.locals.insert(name.clone(), t);
-                }
+                scope.locals.insert(name.clone(), value);
             }
             PatternKind::Tuple(parts) => {
                 for (i, p) in parts.iter_mut().enumerate() {
@@ -174,17 +211,22 @@ impl Elaborator {
         }
         Ok(())
     }
-    pub(super) fn block(
+    pub(super) fn block<'a>(
         &mut self,
         block: &mut Block,
         parent: &mut Scope,
-        expected: Option<&Type>,
+        expected: impl Into<Expectation<'a>>,
     ) -> Outcome<Option<Type>> {
+        let expected = expected.into();
         let mut scope = parent.clone();
         let mut tail = Some(primitive(PrimitiveType::Void, block.span));
         let last = block.stmts.len().saturating_sub(1);
         for (index, stmt) in block.stmts.iter_mut().enumerate() {
-            let hint = if index == last { expected } else { None };
+            let hint = if index == last {
+                expected
+            } else {
+                Expectation::default()
+            };
             tail = match &mut stmt.kind {
                 StmtKind::Let(s) => {
                     let hint = s.ty.as_ref().map(|t| substitute(t, &scope.substitutions));
@@ -222,12 +264,11 @@ impl Elaborator {
                     Some(discarded_type(value.as_ref(), stmt.span))
                 }
                 StmtKind::Expr { expr, semicolon } => {
-                    let value =
-                        self.expr(expr, &mut scope, if *semicolon { None } else { hint })?;
                     if *semicolon {
+                        let value = self.expr(expr, &mut scope, None)?;
                         Some(discarded_type(value.as_ref(), stmt.span))
                     } else {
-                        value
+                        self.expr(expr, &mut scope, hint)?
                     }
                 }
                 StmtKind::Block(b) => self.block(b, &mut scope, hint)?,
@@ -244,7 +285,7 @@ impl Elaborator {
         &mut self,
         i: &mut IfExpr,
         s: &mut Scope,
-        expected: Option<&Type>,
+        expected: Expectation<'_>,
     ) -> Outcome<Option<Type>> {
         let condition = self.expr(&mut i.condition, s, None)?;
         let left = self.block(&mut i.then_branch, s, expected)?;
@@ -257,12 +298,14 @@ impl Elaborator {
             .filter(is_never)
             .or_else(|| merge_branch_types(left, right)))
     }
-    pub(super) fn expr(
+    pub(super) fn expr<'a>(
         &mut self,
         e: &mut Expr,
         s: &mut Scope,
-        expected: Option<&Type>,
+        context: impl Into<Expectation<'a>>,
     ) -> Outcome<Option<Type>> {
+        let context = context.into();
+        let expected = context.value;
         let span = e.span;
         let t = match &mut e.kind {
             ExprKind::Int(_) => Some(
@@ -324,7 +367,7 @@ impl Elaborator {
                     self.named_value(e, s, expected)?
                 }
             }
-            ExprKind::Paren(inner) => self.expr(inner, s, expected)?,
+            ExprKind::Paren(inner) => self.expr(inner, s, context)?,
             ExprKind::Tuple(parts) if parts.is_empty() => {
                 Some(primitive(PrimitiveType::Void, span))
             }
@@ -393,15 +436,15 @@ impl Elaborator {
                     None
                 }
             }
-            ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => self.block(b, s, expected)?,
-            ExprKind::If(i) => self.if_expr(i, s, expected)?,
+            ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => self.block(b, s, context)?,
+            ExprKind::If(i) => self.if_expr(i, s, context)?,
             ExprKind::Match(m) => {
                 let ot = self.expr(&mut m.operand, s, None)?;
                 let mut result = None;
                 for a in &mut m.arms {
                     let mut sc = s.clone();
                     self.bind_pattern(&mut a.pattern, ot.clone(), &mut sc)?;
-                    let t = self.expr(&mut a.body, &mut sc, expected)?;
+                    let t = self.expr(&mut a.body, &mut sc, context)?;
                     result = merge_branch_types(result, t);
                 }
                 ot.filter(is_never).or(result).or_else(|| expected.cloned())
@@ -430,9 +473,7 @@ impl Elaborator {
                 for cap in &mut c.captures {
                     let hint = cap.ty.as_ref().map(|t| substitute(t, &s.substitutions));
                     let actual = self.expr(&mut cap.init, s, hint.as_ref())?;
-                    if let Some(t) = hint.or(actual) {
-                        sc.locals.insert(cap.name.clone(), t);
-                    }
+                    sc.locals.insert(cap.name.clone(), hint.or(actual));
                     if let Some(t) = &mut cap.ty {
                         *t = self.lower_ty(t, s)?;
                     }
@@ -450,8 +491,8 @@ impl Elaborator {
                         p.ty.as_ref()
                             .map(|t| substitute(t, &s.substitutions))
                             .or_else(|| signature.and_then(|(ps, _)| ps.get(i).cloned()));
+                    sc.locals.insert(p.name.clone(), t.clone());
                     if let Some(t) = t {
-                        sc.locals.insert(p.name.clone(), t.clone());
                         params.push(t);
                     }
                     if let Some(t) = &mut p.ty {
@@ -528,11 +569,11 @@ impl Elaborator {
                     _ => left,
                 }
             }
-            ExprKind::Call(_) => self.call(e, s, expected)?,
-            ExprKind::Field(f) => {
-                let t = self.expr(&mut f.base, s, None)?;
-                t.as_ref().and_then(|t| self.field_type(t, &f.field, s))
-            }
+            ExprKind::Call(_) => self.call(e, s, context)?,
+            ExprKind::Field(f) => match self.expr(&mut f.base, s, None)? {
+                Some(base) => self.project_field(&base, &f.field, s)?,
+                None => None,
+            },
             ExprKind::Index(i) => {
                 let t = self.expr(&mut i.base, s, None)?;
                 self.expr(&mut i.index, s, None)?;
@@ -551,13 +592,30 @@ impl Elaborator {
                 self.expr(&mut c.expr, s, None)?;
                 c.target.map(|p| primitive(p, span))
             }
-            ExprKind::Try(inner) => self.expr(inner, s, None)?.and_then(|t| {
-                if let TypeKind::Path(p) = t.kind {
-                    p.segments[0].args.first().cloned()
-                } else {
-                    None
-                }
-            }),
+            ExprKind::Try(inner) => {
+                // The use of `?` supplies the success type. The enclosing
+                // callable supplies the error type, even inside a closure.
+                let error = s
+                    .result
+                    .as_ref()
+                    .and_then(result_args)
+                    .map(|[_, err]| err.clone());
+                let hint = expected
+                    .zip(error.as_ref())
+                    .map(|(ok, err)| named("Result", vec![ok.clone(), err.clone()], span));
+                let operand = Expectation {
+                    value: hint.as_ref(),
+                    try_ok: expected,
+                    try_error: error.as_ref(),
+                };
+                self.expr(inner, s, operand)?.and_then(|operand| {
+                    if is_never(&operand) {
+                        Some(operand)
+                    } else {
+                        result_args(&operand).map(|[ok, _]| ok.clone())
+                    }
+                })
+            }
             ExprKind::Invalid => None,
         };
         let mut t = t;

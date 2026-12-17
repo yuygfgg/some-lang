@@ -37,6 +37,7 @@ export fn getter(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
 Use the function in a sibling `main.lang`.
 
 ```some-lang
+import /fmt as fmt;
 import ./derive as d;
 
 @(d::getter)
@@ -44,8 +45,7 @@ export struct Account { private id: i64; }
 
 fn main() -> void {
     let user = Account { id: 42 };
-    print_i64(get(&user));
-    print("\n");
+    @(fmt::println) { get(&user) };
 }
 ```
 
@@ -117,8 +117,10 @@ hides the import during this round. If `first` keeps it, headers discovered
 in the next round can use `t`. A site inside a declaration runs only if the
 outer transformation leaves it in the output.
 
-Each header compiles separately. Its imports determine which interface
-implementations it can use. Put reusable generators in an imported module
+Each invocation runs in a fresh interpreter. Consecutive uses of the same
+named transformation in one round can reuse its checked code. The imports
+determine which interface implementations the header can use.
+Put reusable generators in an imported module
 so they can compile without the unfinished target's declarations or generic
 parameters. Importing the unfinished target back from the generator creates
 a cycle. A site nested inside a header expression expands in that header's
@@ -180,6 +182,10 @@ transformations remain literal. The template adds no implicit whitespace.
 The [SQLite example](../tests/fixtures/meta_sql/query.lang) uses all three
 of a fresh row name, checked column names and a quoted SQL string. Library
 authors can support another value type `T` by implementing `m::emit` for `&T`.
+
+The [SQL library](../std/sql/README.md) uses the same API to turn
+comparisons in a query into typed calls. The [SQLite transformation](../std/sqlite/checked.md)
+prepares a single SQL statement against an in-memory schema.
 
 ## Compiler services
 

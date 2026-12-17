@@ -1,5 +1,6 @@
 //! Start a local language server over standard input and output.
 
+mod expansion;
 mod features;
 mod highlight;
 mod implementations;
@@ -68,6 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 "definitionProvider": true,
                 "implementationProvider": true,
+                "experimental": {"expandMacro": true},
                 "documentSymbolProvider": true,
                 "semanticTokensProvider": {"legend": highlight::legend(), "full": true}
             }

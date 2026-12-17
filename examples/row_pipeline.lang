@@ -1,4 +1,5 @@
 // Intended positive case. The companion document defines the prelude contracts.
+import /fmt as fmt;
 
 enum RowGroup {
     A,
@@ -43,12 +44,6 @@ fn expect(condition: bool) -> void {
     if (!condition) {
         abort();
     }
-}
-
-fn print_line(label: &[u8], value: i64) -> void {
-    print(label);
-    print_i64(value);
-    print("\n");
 }
 
 gen counter(start: i64, count: usize) -> &mut i64 {
@@ -427,18 +422,18 @@ fn main() -> void {
             expect(report.audit.b.total == 344);
             expect(report.checksum == 798);
 
-            print_line("rows routed: ", report.audit.routed as i64);
-            print_line("zipped pairs: ", report.audit.zipped_pairs as i64);
-            print_line("layout fallbacks: ", report.audit.layout_fallbacks as i64);
-            print_line("writes: ", (report.audit.a.writes + report.audit.b.writes) as i64);
-            print_line("group A total: ", report.audit.a.total);
-            print_line("group B total: ", report.audit.b.total);
-            print_line("checksum: ", report.checksum);
-            print_line("mean truncated: ", report.mean as i64);
+            @(fmt::println) { "rows routed: {}", report.audit.routed };
+            @(fmt::println) { "zipped pairs: {}", report.audit.zipped_pairs };
+            @(fmt::println) { "layout fallbacks: {}", report.audit.layout_fallbacks };
+            @(fmt::println) { "writes: {}", report.audit.a.writes + report.audit.b.writes };
+            @(fmt::println) { "group A total: {}", report.audit.a.total };
+            @(fmt::println) { "group B total: {}", report.audit.b.total };
+            @(fmt::println) { "checksum: {}", report.checksum };
+            @(fmt::println) { "mean truncated: {}", report.mean as i64 };
         },
         Result::Err(error) => {
             drop error;
-            print("configuration error\n");
+            @(fmt::println) { "configuration error" };
             abort();
         },
     }

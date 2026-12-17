@@ -53,14 +53,27 @@ int64_t dbshim_last_insert_rowid(void *db) { return sqlite3_last_insert_rowid(db
 int64_t dbshim_changes(void *db) { return sqlite3_changes64(db); }
 int64_t dbshim_total_changes(void *db) { return sqlite3_total_changes64(db); }
 
-void *dbshim_prepare(void *db, const uint8_t *text, size_t size, uint8_t *code, size_t n) {
+void *dbshim_prepare(void *db, const uint8_t *text, size_t size, _Bool single, uint8_t *code, size_t n) {
     if (n != 1) return NULL;
     sqlite3_stmt *stmt = NULL;
     int rc = SQLITE_MISUSE;
     if (size > INT_MAX) rc = SQLITE_TOOBIG;
     else if (size && !memchr(text, 0, size)) {
-        rc = sqlite3_prepare_v2(db, (const char *)text, (int)size, &stmt, NULL);
+        const char *sql = (const char *)text;
+        const char *tail = NULL;
+        rc = sqlite3_prepare_v2(db, sql, (int)size, &stmt, &tail);
         if (rc == SQLITE_OK && !stmt) rc = SQLITE_MISUSE;
+        if (rc == SQLITE_OK && single && tail < sql + size) {
+            // Let SQLite distinguish trailing comments from a second statement.
+            sqlite3_stmt *extra = NULL;
+            int remaining = (int)(sql + size - tail);
+            if (sqlite3_prepare_v2(db, tail, remaining, &extra, NULL) != SQLITE_OK || extra) {
+                sqlite3_finalize(extra);
+                sqlite3_finalize(stmt);
+                stmt = NULL;
+                rc = SQLITE_MISUSE;
+            }
+        }
     }
     *code = (uint8_t)rc;
     return stmt;
@@ -103,7 +116,7 @@ int32_t dbshim_column_type(void *s, size_t i) { return sqlite3_column_type(s, (i
 int64_t dbshim_column_i64(void *s, size_t i) { return sqlite3_column_int64(s, (int)i); }
 double dbshim_column_f64(void *s, size_t i) { return sqlite3_column_double(s, (int)i); }
 
-enum bytes_kind { COLUMN_NAME, COLUMN_TEXT, COLUMN_BLOB };
+enum bytes_kind { COLUMN_NAME, COLUMN_TEXT, COLUMN_BLOB, PARAMETER_NAME };
 
 // A read copies a prefix and returns the full length. A negative result is an error.
 static int64_t copy_bytes(const void *src, size_t size, uint8_t *dst, size_t capacity) {
@@ -112,7 +125,12 @@ static int64_t copy_bytes(const void *src, size_t size, uint8_t *dst, size_t cap
     return (int64_t)size;
 }
 
-int64_t dbshim_column_bytes(void *s, size_t index, int32_t kind, uint8_t *dst, size_t capacity) {
+int64_t dbshim_bytes(void *s, size_t index, int32_t kind, uint8_t *dst, size_t capacity) {
+    if (kind == PARAMETER_NAME) {
+        if (index >= dbshim_parameter_count(s)) return -SQLITE_RANGE;
+        const char *name = sqlite3_bind_parameter_name(s, parameter(index));
+        return name ? copy_bytes(name, strlen(name), dst, capacity) : 0;
+    }
     int rc = dbshim_check_column(s, index, kind != COLUMN_NAME);
     if (rc != SQLITE_OK) return -rc;
     int i = (int)index;
@@ -139,5 +157,6 @@ size_t dbshim_db_message(void *db, uint8_t *dst, size_t n) {
     const char *msg = sqlite3_errmsg(db);
     return (size_t)copy_bytes(msg, strlen(msg), dst, n);
 }
+int32_t dbshim_error_offset(void *db) { return sqlite3_error_offset(db); }
 
 _Bool dbshim_in_transaction(void *db) { return !sqlite3_get_autocommit(db); }
