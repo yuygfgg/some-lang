@@ -11502,7 +11502,7 @@ fn whole_aggregate_full(shape: &ContextShape, must: &MustSet, slot: SlotId) -> b
 }
 
 /// Whether a whole aggregate field value is definitely full.
-fn field_aggregate_full(shape: &ContextShape, must: &MustSet, field: SlotId) -> bool {
+pub(super) fn field_aggregate_full(shape: &ContextShape, must: &MustSet, field: SlotId) -> bool {
     if !field_is_full(shape, must, field) {
         return false;
     }

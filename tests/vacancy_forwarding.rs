@@ -15,6 +15,108 @@ pub mod program;
 use program::{capability_rejection as rejected, checked as accepted};
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode};
 
+const PARTIAL_UPDATE: &str = r#"
+struct Pair { data: Box<i64>; tag: i64; }
+
+fn update(vacant p: &mut Pair) -> Result<void, i64> {
+    let old = move (*p).data;
+    if ((*p).tag < 0) { return Result::Err(1); }
+    (*p).data = move old;
+    Result::Ok(())
+}
+"#;
+
+#[test]
+fn error_exit_invalidates_the_moved_field_and_the_whole_record() {
+    use CapabilityCode::{PartialInitialization, UninitializedValue};
+    for (access, expected) in [
+        ("print_i64(*p.data);", PartialInitialization),
+        ("let taken = move p.data;", UninitializedValue),
+        ("let all = move p;", PartialInitialization),
+    ] {
+        let source = format!(
+            r#"{PARTIAL_UPDATE}
+fn main() -> void {{
+    let @p = Pair {{ data: boxed(23), tag: -1 }};
+    match (update(vacant &mut p)) {{
+        Result::Ok(()) => {{}},
+        Result::Err(_) => {{ {access} }},
+    }}
+}}"#
+        );
+        let diagnostics = rejected("partial_error.lang", &source);
+        let start = source.find(access).unwrap() as u32;
+        let span = start..start + access.len() as u32;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::Capability(expected)
+                    && span.contains(&d.primary.start)),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn error_exit_keeps_siblings_and_allows_field_repair() {
+    let source = format!(
+        r#"{PARTIAL_UPDATE}
+fn exercise(tag: i64) -> void {{
+    let @p = Pair {{ data: boxed(23), tag: tag }};
+    match (update(vacant &mut p)) {{
+        Result::Ok(()) => {{ if (*p.data != 23) {{ abort(); }} }},
+        Result::Err(_) => {{ p.data = boxed(p.tag); }},
+    }}
+    let all = move p;
+    print_i64(*all.data);
+    print("\n");
+}}
+fn main() -> void {{ exercise(1); exercise(-1); }}
+"#
+    );
+    assert_eq!(program::run("partial_repair.lang", &source), b"23\n-1\n");
+}
+
+#[test]
+fn ignoring_a_partial_update_does_not_restore_the_enclosing_tuple() {
+    let source = format!(
+        r#"{PARTIAL_UPDATE}
+fn main() -> void {{
+    let @outer = (Pair {{ data: boxed(23), tag: -1 }}, 9);
+    let _ = update(vacant &mut outer.0);
+    let taken = move outer;
+}}"#
+    );
+    let diagnostics = rejected("partial_ignored.lang", &source);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.primary.start == source.find("move outer").unwrap() as u32),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn ok_requires_restoring_every_field_of_a_nested_target() {
+    let source = r#"
+struct Pair { data: Box<i64>; tag: i64; }
+fn take(vacant p: &mut Pair) -> Result<void, i64> {
+    let old = move (*p).data;
+    Result::Ok(())
+}
+fn main() -> void {
+    let @outer = (Pair { data: boxed(23), tag: 1 }, 9);
+    let _ = take(vacant &mut outer.0);
+}"#;
+    let diagnostics = rejected("partial_ok.lang", source);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Capability(CapabilityCode::VacancyViolation)),
+        "{diagnostics:?}"
+    );
+}
+
 fn forwarding_violation<'a>(
     diagnostics: &'a [Diagnostic],
     source: &str,

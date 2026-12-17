@@ -5001,7 +5001,7 @@ fn missing_exit_target(
             };
             let is_field = caller_shape.is_field_slot(*target);
             if must.contains(&MustFact::full(*target))
-                || (is_field && must.contains(&MustFact::field_full(*target)))
+                || (is_field && super::transfer::field_aggregate_full(caller_shape, must, *target))
             {
                 continue;
             }

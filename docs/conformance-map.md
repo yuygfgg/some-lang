@@ -1,26 +1,16 @@
 # Conformance Map
 
-This inventory tracks every required source rule and matrix check. It records
-the **current** implementation, not the intended end state.
+This map links [source rules](syntax.md) and [matrix checks](../examples/row_pipeline.md)
+to [Rust tests](../tests/) and [regression programs](../tests/cases/regression/).
+The milestone and fixture IDs come from the [implementation plan](history/compiler-implementation-plan.md).
 
-Status values:
+Each status applies to the case described in its row.
 
-- **Implemented** — the positive path exists and at least one named executable
-  test exercises the stated assertion on the supported subset.
-- **Partial** — some subclauses of the assertion work, but at least one named
-  construct or rule is rejected or unmodeled. The gaps are stated in the row.
-- **Planned** — no executable path exists; no claim of conformance is made.
+- **Implemented** means the named tests exercise the stated behavior.
+- **Partial** means the row lists a gap in implementation or coverage.
+- **Planned** means the compiler has no executable path for the case.
 
-`Implemented` here means "the named test passes against the current subset". It
-is not a claim that the full source specification, all resource families, or all
-negative mutants are covered. A row is only fully conformant when its positive
-and negative cases pass for the named reason and the assertion is checked by a
-non-snapshot oracle (see the status rule at the end).
-
-Evidence names are Rust integration/unit test functions under `tests/` and the
-persisted `.lang` corpus under `tests/cases/regression/`. There are no
-per-rule `.diag`/`.mir`/`.trace` companion files; assertions are code oracles or
-the corpus manifest. Fixture IDs are retained as stable rule labels.
+See the [status rule](#status-rule) before marking a case as implemented.
 
 ## 1. Syntax-section inventory (all 13 sections)
 
@@ -143,9 +133,9 @@ Every accepted row below is also exercised through concrete execution.
 
 | Rule ID | Syntax section | Positive / negative fixture | Semantic assertion | Milestone owner | Status | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `MAT-12.4-01` | 12.1 Required checks | `MAT-12.4-01-P/N` | Routing even and odd rows in an ordinary function infers separation and coverage from the body. | Matrix/families (M7) | Implemented — static source/separation facts and fixed coverage masks follow both routing branches and loop normalization; exact row membership is validated at runtime per spec | `row_matrix_analysis::full_partition_body_with_closure_classifier_is_accepted`, `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker` |
+| `MAT-12.4-01` | 12.1 Required checks | `MAT-12.4-01-P/N` | Routing even and odd rows in an ordinary function infers separation and coverage from the body. | Matrix/families (M7) | Implemented — static source/separation facts and fixed coverage masks follow both routing branches and loop normalization; exact row membership is validated at runtime per spec | `row_matrix_analysis::full_partition_body_with_closure_classifier_is_accepted`, `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace` |
 | `MAT-12.4-02` | 12.1 Required checks | `MAT-12.4-02-P/N` | Replacing parity with a runtime lookup or stateful classifier uses the same rules, retains decisions, and uses an index table when needed. | Matrix/families (M7) | Implemented at runtime with static group-role coverage — index tables and stateful classifiers execute exactly; the static model does not attempt to predict classifier decisions, so membership remains runtime-authoritative | `matrix_runtime::failed_stride_conversion_returns_original_view_and_retains_table`, `row_matrix_analysis::full_partition_body_with_closure_classifier_is_accepted` |
-| `MAT-12.4-03` | 12.2 Required checks | `MAT-12.4-03-P/N` | Converting both parity groups to row-stride views releases both membership tables and retains source dependencies and permissions. | Matrix contracts (M7) | Implemented at runtime with static source/separation facts — successful conversion releases both membership tables and keeps live-source dependencies; exact stride layout is runtime-validated | `matrix_runtime::successful_stride_conversion_releases_the_membership_table`, `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker` |
+| `MAT-12.4-03` | 12.2 Required checks | `MAT-12.4-03-P/N` | Converting both parity groups to row-stride views releases both membership tables and retains source dependencies and permissions. | Matrix contracts (M7) | Implemented at runtime with static source/separation facts — successful conversion releases both membership tables and keeps live-source dependencies; exact stride layout is runtime-validated | `matrix_runtime::successful_stride_conversion_releases_the_membership_table`, `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace` |
 | `MAT-12.4-04` | 12.3 Required checks | `MAT-12.4-04-P/N` | Holding and modifying one element from each group is accepted, and writes reach the expected source cells. | Matrix/access (M7) | Implemented at runtime for the tested subset | `row_matrix_analysis::two_group_element_writes_are_accepted`, `matrix_full_runtime::separate_groups_may_hold_live_element_loans_simultaneously`, `matrix_full_runtime::element_mut_writes_the_exact_source_cell_after_stride_compaction` |
 | `MAT-12.4-05` | 12.3 Required checks | `MAT-12.4-05-P/N` | Accessing or destroying the source in conflict with surviving loans is rejected. | Matrix/capability (M7) | Implemented at runtime and coarse analysis | `row_matrix_analysis::drop_with_a_live_element_loan_is_rejected`, `row_matrix_analysis::recombine_with_a_live_element_loan_is_rejected`, `matrix_full_runtime::dropping_a_view_with_a_live_element_loan_is_rejected`, `matrix_full_runtime::recombination_requires_conflicting_element_loans_to_end_first` |
 | `MAT-12.4-06` | 12.1 Required checks | `MAT-12.4-06-P/N` | Transferring one row permission into both groups is rejected as a duplicate transfer. | Matrix/families (M7) | Implemented for the prepared group model — same-group exclusive element loans and duplicate group transfers are rejected; dynamic membership remains a runtime check | `row_matrix_analysis::two_same_group_exclusive_element_loans_are_rejected`, `matrix_full_runtime::live_element_loans_in_one_group_block_other_indices_until_they_end` |
@@ -159,47 +149,41 @@ alone does not pass a row.
 
 ## 5. Plan Section 15.4 matrix acceptance assertions
 
-`examples/row_pipeline.lang` now checks, runs through the interpreter, and
-matches `examples/row_pipeline.stdout` byte-for-byte. The full-runtime test also
-observes the returned matrix and audit fields, classifier count, zip
-suspensions, source-write trace, layout conversions, and the unmatched-left
-projection. `acceptance_contracts` now asserts the previously implicit
-15.4 trace details: exact matrix values and tail write, exactly five classifier
-calls with no re-invocation during indexing or writes, eight zip pairs and
-left-then-right ninth resume order, 20 calibration writes plus the two initial
-swap writes (22 total), group totals, checksum, mean, membership-table identities
-on release, exact-cell write authority, and zip-before-children-before-view
-cleanup order, and the fresh full view after recombination. Recombination
-consumes the complete groups, the matrix owner is borrowed again, all 20 source
-cells are re-read, the classifier is not rerun, and the values match. Static
-acceptance tracks fixed source/separation and coverage masks where group roles
-are known; exact layout, bounds, and membership remain runtime-authoritative per
-spec rather than being proved statically.
+The [matrix walkthrough](../examples/row_pipeline.md) explains the row
+layout, the unmatched cell on the ninth zip attempt, and the final checksum.
+The [CLI tests](../tests/cli_limits.rs) compare the program's output with
+[the expected bytes](../examples/row_pipeline.stdout).
+The [runtime tests](../tests/matrix_full_runtime.rs) inspect the matrix and
+audit fields. The [acceptance tests](../tests/acceptance_contracts.rs) check
+the classifier calls, all 22 writes, and the order of cleanup and reborrowing.
+
+The checker tracks the source, separation, and coverage of known groups.
+The runtime checks exact layout, bounds, and membership.
 
 | Rule ID | Syntax section | Positive / negative fixture | Semantic assertion | Milestone owner | Status | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `M154-01` | 12, 15.4 | `M154-01-P/N` | Compile and run the example without a special intrinsic-registry entry; stdout matches `row_pipeline.stdout` byte-for-byte. | Integration (M7/M8) | Implemented | `row_matrix_analysis::row_pipeline_checks_and_matches_expected_stdout`, `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker` |
-| `M154-02` | 12, 15.4 | `M154-02-P/N` | The matrix is exactly `15 14 19 26` / `24 38 34 28` / `19 30 43 58` / `72 62 50 36` / `27 46 67 90`. | Matrix runtime (M7) | Implemented — the plan acceptance run reads the returned matrix and the tail cell explicitly | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-03` | 12, 15.4 | `M154-03-P/N` | Exactly five classifier invocations occur. | Trace/matrix (M7) | Implemented — one closure is identified as the classifier by its five call positions | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-04` | 12, 15.4 | `M154-04-P/N` | Exactly eight zip pairs are yielded. | Generators (M7) | Implemented — two step closures are identified and each runs nine attempts | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-05` | 12, 15.4 | `M154-05-P/N` | Exactly twenty calibration source-cell writes occur; the two initial swap writes are counted separately. | Trace/matrix (M7) | Implemented — the plan acceptance trace counts 22 writes (20 calibration plus 2 swap) | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-06` | 12, 15.4 | `M154-06-P/N` | Group totals are 454 and 344. | Matrix runtime (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-07` | 12, 15.4 | `M154-07-P/N` | The checksum is 798. | Matrix runtime (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-08` | 12, 15.4 | `M154-08-P/N` | The truncated mean is 39. | Matrix runtime (M7) | Implemented via byte-identical stdout | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-09` | 12.2, 15.4 | `M154-09-P/N` | The first layout conversion returns the original view with an error and retains its representation and tokens. | Matrix layout (M7) | Implemented at runtime | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `matrix_runtime::failed_stride_conversion_returns_original_view_and_retains_table`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-10` | 12.2, 15.4 | `M154-10-P/N` | Both successful stride conversions release their membership tables; trace asserts allocation IDs, not only a live-table count. | Matrix layout (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `matrix_runtime::successful_stride_conversion_releases_the_membership_table`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-01` | 12, 15.4 | `M154-01-P/N` | Compile and run the example without a special intrinsic-registry entry; stdout matches `row_pipeline.stdout` byte-for-byte. | Integration (M7/M8) | Implemented | `cli_limits::row_pipeline_still_runs_to_completion_under_the_default_limit`, `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace` |
+| `M154-02` | 12, 15.4 | `M154-02-P/N` | The matrix is exactly `15 14 19 26` / `24 38 34 28` / `19 30 43 58` / `72 62 50 36` / `27 46 67 90`. | Matrix runtime (M7) | Implemented — the plan acceptance run reads the returned matrix and the tail cell explicitly | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-03` | 12, 15.4 | `M154-03-P/N` | Exactly five classifier invocations occur. | Trace/matrix (M7) | Implemented — one closure is identified as the classifier by its five call positions | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-04` | 12, 15.4 | `M154-04-P/N` | Exactly eight zip pairs are yielded. | Generators (M7) | Implemented — two step closures are identified and each runs nine attempts | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-05` | 12, 15.4 | `M154-05-P/N` | Exactly twenty calibration source-cell writes occur; the two initial swap writes are counted separately. | Trace/matrix (M7) | Implemented — the plan acceptance trace counts 22 writes (20 calibration plus 2 swap) | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-06` | 12, 15.4 | `M154-06-P/N` | Group totals are 454 and 344. | Matrix runtime (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-07` | 12, 15.4 | `M154-07-P/N` | The checksum is 798. | Matrix runtime (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-08` | 12, 15.4 | `M154-08-P/N` | The truncated mean is 39. | Matrix runtime (M7) | Implemented via byte-identical stdout | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-09` | 12.2, 15.4 | `M154-09-P/N` | The first layout conversion returns the original view with an error and retains its representation and tokens. | Matrix layout (M7) | Implemented at runtime | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `matrix_runtime::failed_stride_conversion_returns_original_view_and_retains_table`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-10` | 12.2, 15.4 | `M154-10-P/N` | Both successful stride conversions release their membership tables; trace asserts allocation IDs, not only a live-table count. | Matrix layout (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `matrix_runtime::successful_stride_conversion_releases_the_membership_table`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
 | `M154-11` | 12.3, 15.4 | `M154-11-P/N` | Indexing after compaction never invokes the classifier again. | Matrix runtime (M7) | Implemented — every element borrow and source write is checked against the fixed five-call classifier count | `matrix_full_runtime::element_mut_writes_the_exact_source_cell_after_stride_compaction`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-12` | 10, 15.4 | `M154-12-P/N` | The ninth zip attempt resumes both children in left-to-right order. | Generators (M7) | Implemented — step-closure call positions and the intervening left suspension establish left-to-right order | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-13` | 10, 12, 15.4 | `M154-13-P/N` | The unmatched left projection is destroyed without a calibration write. | Generators/trace (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
-| `M154-14` | 10, 15.4 | `M154-14-P/N` | The left child may remain suspended when zip completes; zip does not assert child completion. | Generators (M7) | Implemented — at zip destruction exactly one child frame is still suspended and one is completed | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_destroys_zip_before_children_and_children_before_view_reborrows` |
+| `M154-12` | 10, 15.4 | `M154-12-P/N` | The ninth zip attempt resumes both children in left-to-right order. | Generators (M7) | Implemented — step-closure call positions and the intervening left suspension establish left-to-right order | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-13` | 10, 12, 15.4 | `M154-13-P/N` | The unmatched left projection is destroyed without a calibration write. | Generators/trace (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-14` | 10, 15.4 | `M154-14-P/N` | The left child may remain suspended when zip completes; zip does not assert child completion. | Generators (M7) | Implemented — at zip destruction exactly one child frame is still suspended and one is completed | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_destroys_zip_before_children_and_children_before_view_reborrows` |
 | `M154-15` | 9, 10, 12, 15.4 | `M154-15-P/N` | Zip is destroyed before children; children are destroyed before view reborrows. | Cleanup/frames (M7) | Implemented — boundary snapshots order zip removal, both child removals, and the first tail reborrow | `generator_runtime::dropping_a_suspended_frame_cleans_active_locals_once`, `matrix_runtime::recombine_restores_source_order_and_keeps_matrix_elements`, `acceptance_contracts::row_pipeline_destroys_zip_before_children_and_children_before_view_reborrows` |
-| `M154-16` | 7, 12, 15.4 | `M154-16-P/N` | The tail revisits the unprocessed source cell and writes 27 to it. | Matrix runtime (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-16` | 7, 12, 15.4 | `M154-16-P/N` | The tail revisits the unprocessed source cell and writes 27 to it. | Matrix runtime (M7) | Implemented | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
 | `M154-17` | 12.3, 15.4 | `M154-17-P/N` | Recombination consumes the complete groups and allows a fresh full view. | Matrix contracts (M7) | Implemented — after recombination the matrix owner is borrowed again, a fresh full view reads every one of the 20 source cells, the classifier is not rerun, and the observed values match the recombined matrix | `matrix_runtime::recombine_restores_source_order_and_keeps_matrix_elements`, `row_matrix_analysis::recombine_of_different_sources_is_rejected`, `acceptance_contracts::recombined_groups_allow_a_fresh_full_view_without_rerunning_the_classifier` |
-| `M154-18` | 3, 12, 15.4 | `M154-18-P/N` | Every source-cell write uses held authority for those exact cells. | Concrete oracle (M7) | Implemented — each write is matched to a preceding exact-cell borrow with the same origin whose loan has not ended | `matrix_full_runtime::full_row_pipeline_executes_through_the_runtime_bypassing_the_checker`, `concrete_resources::moving_a_borrowed_place_is_a_violation`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
+| `M154-18` | 3, 12, 15.4 | `M154-18-P/N` | Every source-cell write uses held authority for those exact cells. | Concrete oracle (M7) | Implemented — each write is matched to a preceding exact-cell borrow with the same origin whose loan has not ended | `matrix_full_runtime::full_row_pipeline_executes_with_standard_output_and_a_concrete_trace`, `concrete_resources::moving_a_borrowed_place_is_a_violation`, `acceptance_contracts::row_pipeline_layout_classifier_zip_and_authority_trace_is_explicit` |
 | `M154-19` | 12.4, 15.4 | `M154-19-P/N` | Empty, equal-length, left-shorter, and right-shorter groups all pass the same body and contracts. | Matrix edge sizes (M7) | Implemented for the tested edge sizes | `matrix_runtime::split_at_zero_yields_empty_and_complete_groups`, `matrix_runtime::take_row_sequence_transfers_one_row_and_proves_exhaustion`, `matrix_runtime::empty_layout_allows_unused_first_but_still_requires_positive_step` |
 | `M154-20` | 12.4, 15.4 | `M154-20-P/N` | Zero rows, zero columns, one row, and odd row counts pass or reject for the documented reason. | Matrix edge sizes (M7) | Implemented for the tested shapes | `matrix_runtime::matrix_edge_shapes_and_invalid_counts`, `matrix_runtime::zero_column_rows_keep_member_identity_without_element_cells`, `matrix_full_runtime::element_mut_bounds_fail_for_empty_and_zero_column_views`, `matrix_full_runtime::element_mut_edge_shapes_write_the_last_logical_cell` |
 | `M154-21` | 12.1, 15.4 | `M154-21-P/N` | A stateful lookup classifier whose groups cannot use a stride still passes with an index table. | Matrix routing (M7) | Partial — runtime index-table fallback works; the exact stateful-classifier scenario is not separately asserted | `matrix_runtime::failed_stride_conversion_returns_original_view_and_retains_table`, `matrix_full_runtime::failed_layout_returns_an_index_table_view_that_element_mut_can_still_use` |
-| `M154-22` | 12.1, 15.4 | `M154-22-P/N` | The same body and contracts work without classifier recognition; no routing-specific intrinsic or trusted zip implementation exists. | Matrix integration (M7) | Partial — row_pipeline uses ordinary bodies and runtime intrinsics, but there is no separate negative proof that no recognition path exists | `row_matrix_analysis::row_pipeline_checks_and_matches_expected_stdout`, `row_matrix_analysis::transform_groups_with_generator_cells_and_zip_is_accepted` |
+| `M154-22` | 12.1, 15.4 | `M154-22-P/N` | The same body and contracts work without classifier recognition; no routing-specific intrinsic or trusted zip implementation exists. | Matrix integration (M7) | Partial — row_pipeline uses ordinary bodies and runtime intrinsics, but there is no separate negative proof that no recognition path exists | `cli_limits::row_pipeline_still_runs_to_completion_under_the_default_limit`, `row_matrix_analysis::transform_groups_with_generator_cells_and_zip_is_accepted` |
 
 ## Running the regression suites
 
@@ -208,7 +192,7 @@ Run `cargo test --release --locked` for the default compiler. The
 and CLI outcomes. The [native corpus tests](../tests/native_corpus.rs)
 compare runtime behavior with the interpreter at both optimization levels.
 
-## 7. Status rule
+## Status rule
 
 A row becomes **Implemented** only when its positive case passes and its
 negative case fails for the named reason, with the semantic assertion checked by

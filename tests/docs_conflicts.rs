@@ -2,7 +2,7 @@
 //!
 //! These tests pin the sound source rules that resolve the documented
 //! spec/implementation conflicts. They are executable assertions for
-//! `docs/syntax.md`, `docs/language-guide.md`, `docs/implementation-decisions.md`,
+//! `docs/syntax.md`, `docs/semantics.md`, `docs/implementation-decisions.md`,
 //! and `docs/conformance-map.md`.
 
 #[path = "support/program.rs"]

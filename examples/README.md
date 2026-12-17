@@ -1,0 +1,52 @@
+# some-lang examples
+
+[Build the compiler](../README.md#run-your-first-program) first.
+Run the commands below from the repository root.
+
+## Choose an example
+
+Each entry name comes from [some.toml](some.toml).
+Use the name with `--entry` to select a program.
+
+| Entry | What to look for | Expected result |
+| --- | --- | --- |
+| [`println`](println.lang) | Implement `fmt::format` for a point and print it with `@(fmt::println)` | `count=3, point=(10, 20)` followed by `ready` |
+| [`rule90`](rule90.lang) | Expand a seed at compile time and print one row while a generator computes the next | A 16-row triangle of `#` characters |
+| [`destructors`](destructors/main.lang) | Compare explicit `drop` with scope exit for an imported [guard](destructors/guard.lang) | `1 2` |
+| [`crc`](metaprogramming/main.lang) | Generate a [CRC-32 lookup table](metaprogramming/crc.lang) at compile time | `CRC32 OK` |
+| [`row_pipeline`](row_pipeline.lang) | Partition matrix rows and update two groups in place | [Full output](row_pipeline.stdout) with checksum 798 |
+| [`sqlite-demo`](sqlite_notes.lang) | Reuse a prepared statement with [SQLite](../packages/sqlite/README.md) | Two notes in insertion order |
+| [`tcp-notes`](tcp_notes.lang) | Send a note over [TCP](../std/net/README.md) and save it in SQLite | `note 1: hello over TCP` |
+
+The last two examples use the bundled SQLite source and an in-memory
+database. Both require CMake 3.20 or later and a C/C++ toolchain.
+`tcp-notes` also opens a temporary listener on `127.0.0.1`.
+
+## Run an entry
+
+```sh
+target/release/some-lang run --manifest-path examples/some.toml --entry rule90
+```
+
+Omit `--entry` to run the default [matrix pipeline](row_pipeline.md).
+For entries that import SQLite, keep `--manifest-path` so the compiler
+can resolve the local dependency.
+
+## Inspect generated code
+
+```sh
+target/release/some-lang dump expanded --manifest-path examples/some.toml --entry crc
+```
+
+Look for the 256 entries in `table`. The compiler replaces
+`@(crc::table) {}` with an array expression before it checks `crc32`.
+
+## Run a native executable
+
+With the [native backend](../README.md#build-a-native-executable), the
+compiler writes the executable to `examples/build/<entry>`.
+
+```sh
+target/release/some-lang build --manifest-path examples/some.toml --entry tcp-notes
+examples/build/tcp-notes
+```

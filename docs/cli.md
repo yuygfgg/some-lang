@@ -1,0 +1,115 @@
+# Command-line reference
+
+Run the [build commands](../README.md#run-your-first-program) first.
+The commands on this page use the release compiler from the repository root.
+
+```sh
+export PATH="$PWD/target/release:$PATH"
+some-lang --help
+```
+
+**Use trusted sources.** All commands that process source files can execute
+[transformations](meta.md) and their C dependencies on the build machine.
+
+## Toolchain
+
+Cargo uses the [pinned Rust toolchain](../rust-toolchain.toml).
+Both builds bundle the standard library. The interpreter-only build
+requires no LLVM installation. The interpreter needs Clang for C bindings,
+including `print` and `@(fmt::println)`.
+
+The native backend needs LLVM 23.1 development files, LLVM command-line
+tools, and Clang 23. Put `llvm-config` and Clang on `PATH`, or set
+`LLVM_SYS_231_PREFIX` to the LLVM directory that contains `bin/llvm-config`
+before running Cargo.
+
+| Host | Additional requirements | Native targets |
+| --- | --- | --- |
+| macOS on Apple silicon or Intel | macOS SDK and LLVM with both targets | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
+| x86-64 Linux with glibc | glibc development headers and a system linker | `x86_64-unknown-linux-gnu` |
+
+Packages that use [CMake targets](../skills/some-lang/references/10-ffi.md#106-configuring-a-shim-in-a-project)
+require CMake 3.20 or later and a C/C++ toolchain. This includes
+[`/net`](../std/net/README.md) and [SQLite](../packages/sqlite/README.md).
+Keep the `.some-build/` directory beside the executable if the executable
+loads shared libraries from the package build.
+
+## Commands
+
+| Command | Result |
+| --- | --- |
+| `some-lang check examples/println.lang` | Check syntax and types, then analyze ownership from `main`. Success produces no output. |
+| `some-lang run examples/println.lang` | Check the program and execute it in the interpreter. |
+| `some-lang build examples/println.lang -o app` | Check the program and write a native executable. |
+| `some-lang dump expanded examples/rule90.lang` | Show the entry module after expansion, before type checking the generated code. |
+| `some-lang dump mir examples/println.lang` | Show the lowered intermediate representation. |
+| `some-lang dump schema examples/println.lang` | Show the data structures the ownership checker uses, even if ownership analysis fails. |
+| `some-lang dump analysis examples/println.lang` | Show ownership analysis results for the entry point. |
+
+The last three dumps can span several megabytes. Redirect standard output
+to a file to inspect the results. Diagnostics go to standard error.
+
+Use `--meta-checks` to enable runtime ownership checks during expansion.
+The interpreter checks the target program by default. With `run`,
+`--no-run-checks` skips those runtime ownership checks. Static checks,
+bounds checks, arithmetic checks, and instruction limits still apply.
+
+## Files and projects
+
+With no source argument, the compiler searches the working directory and
+its parents for `some.toml`. Use `--manifest-path FILE` to select a project
+and `--entry NAME` to override its default entry.
+
+```sh
+some-lang run --manifest-path examples/some.toml --entry destructors
+```
+
+An explicit source file uses project metadata only if you also pass
+`--manifest-path`. Repeat `--package-root DIR` to add local libraries.
+Use `--std-root DIR` to select a standard library with its own `some.toml`.
+See [modules, manifests, and dependencies](../skills/some-lang/references/12-projects.md).
+
+For [C bindings](../skills/some-lang/references/10-ffi.md), all four commands
+accept `--c-shim FILE`, `-I DIR`, `-L DIR`, and `-l LIB`. The compiler
+resolves these paths from the working directory.
+
+## Native build options
+
+| Option | Effect |
+| --- | --- |
+| `-o PATH` | Set the output path. A file build removes the source extension. A project build defaults to `build/<entry>` under the package root. |
+| `--target TRIPLE` | Override `SOME_LANG_TARGET`. The default target is the host. All linked libraries must support the target. |
+| `-O0`, `-O2` | Select the optimization level. The default is `-O0`. |
+| `-g` | Emit function and line information. Linux embeds DWARF. macOS uses `dsymutil` to write a `.dSYM` bundle. |
+| `--emit-llvm` | Write LLVM IR before the backend prepares task stacks. Omit this flag to build a runnable executable. |
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `SOME_LANG_CLANG` | Choose Clang for the interpreter's C host, direct native linking, or CMake builds. |
+| `SOME_LANG_BITCODE_CLANG` | Override Clang for native FFI bitcode compilation. |
+| `SOME_WORKERS` | Set the native scheduler's worker count from 1 to 256. The default is 2. |
+| `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. |
+
+See [runtime scheduling](../skills/some-lang/references/09-tasks.md#98-runtime-scheduling)
+for a single-worker example.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | The compiler rejected the source. |
+| 2 | A command, I/O operation, resource limit, or unsupported feature prevented completion. |
+| 3 | The program called `abort()` or failed a runtime check. |
+| 4 | Internal compiler error |
+
+An abort skips destructors and preserves output already written.
+See [how to read a diagnostic](../skills/some-lang/references/12-projects.md#124-locating-errors-from-diagnostics)
+to trace a failure to its source.
+
+`R002` reports an analysis limit. The default budgets include 16 million
+stored facts and 128 million fact visits per analysis. `R004` reports an
+execution limit. The interpreter allows 500,000 instructions per run.
+[Compile-time execution](meta.md#execution-and-limits) has separate limits.

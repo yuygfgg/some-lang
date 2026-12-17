@@ -14,7 +14,7 @@ as file writes can persist after a failed build.
 Put the following generator in `derive.lang`. It reads a [type declaration](#derive-from-a-type-declaration)
 and uses the first field's name to build the getter.
 
-```rust
+```some-lang derive.lang
 import /meta as m;
 
 // The first field must have type i64.
@@ -36,7 +36,7 @@ export fn getter(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
 
 Use the function in a sibling `main.lang`.
 
-```rust
+```some-lang
 import ./derive as d;
 
 @(d::getter)
@@ -45,6 +45,7 @@ export struct Account { private id: i64; }
 fn main() -> void {
     let user = Account { id: 42 };
     print_i64(get(&user));
+    print("\n");
 }
 ```
 
@@ -52,14 +53,18 @@ Run these commands from the directory containing both files.
 
 ```sh
 some-lang dump expanded main.lang
-some-lang run main.lang   # prints 42
+some-lang run main.lang
+```
+
+```output
+42
 ```
 
 `m::append` keeps the `Account` declaration and adds the following function
 at the end of the expanded module. It can read the private field because it
 belongs to the same module as `Account`.
 
-```rust
+```text
 fn get(v: &Account) -> i64 { (*v).id }
 ```
 
@@ -81,22 +86,10 @@ imported function or supply a closure. There are two ways to pass input.
   interior text, including whitespace. Braces must balance outside some-lang
   strings and comments. Use the raw form for text with unmatched braces.
 
-The compiler groups a replacement expression as one operand. This program
-prints `42` because the multiplication becomes `2 * (base + 1)`.
-
-```rust
-import /meta as m;
-
-fn main() -> void {
-    let base = 20;
-    let answer = 2 * @(|f| m::replace(m::text("base + 1"))) {};
-    print_i64(answer);
-}
-```
-
-The closure emits the spelling `base`. The generated expression resolves
-that name in `main`. Reading the value of `base` inside the closure itself
-would fail because the target's locals are unavailable during expansion.
+The compiler groups a replacement expression as one operand. The generated
+expression can refer to local names in the target scope. The transformation
+cannot read those locals at compile time. See the
+[expression expansion example](../skills/some-lang/references/11-meta.md#111-expanding-expressions).
 
 | Library operation | Effect |
 | --- | --- |
@@ -167,23 +160,9 @@ locations follow the source through successive rounds.
 
 `@(m::quote)` is itself a [library transformation](../std/meta/quote.lang).
 It runs when the generator is compiled and expands into calls to `m::emit`.
-The resulting code builds a `Fragment` when the generator runs. For example,
-put this transformation in `ops.lang`.
-
-```rust
-import /meta as m;
-
-export fn square(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
-    let expr = m::expression(f)?;
-    let tmp = m::fresh("tmp");
-    m::replace(@(m::quote) {
-        { let $tmp = $expr; $tmp * $tmp }
-    })
-}
-```
-
-With `import ./ops as ops;`, the expression `@(ops::square) { 3 + 4 }`
-evaluates to 49. The generated block evaluates the argument once.
+The resulting code builds a `Fragment` when the generator runs. The
+[square example](../skills/some-lang/references/11-meta.md#112-expression-precedence-and-evaluation-count)
+uses `m::fresh` and `@(m::quote)` to evaluate the argument once.
 
 Use `$name` for a local variable in the generator. The name must immediately
 follow the dollar sign. Bind more complex values to locals first. Each
@@ -372,7 +351,7 @@ The C host runs on the build machine, even when the final program targets
 another architecture. A header inside a library can call a generator
 imported from `./helper` and use the library's own CMake targets. The driver also
 accepts `--c-shim`, `-I`, `-L` and `-l` during expansion. See
-[local projects and packages](language-guide.md#local-projects-and-packages)
+[project manifests](../skills/some-lang/references/12-projects.md#122-project-manifests)
 for the manifest format.
 
 | Scope | Limits |

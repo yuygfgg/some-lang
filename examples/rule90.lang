@@ -1,0 +1,51 @@
+import /meta as m;
+import /fmt as fmt;
+import /wait as w;
+
+gen rule90() -> &[u8] {
+    let @cells: Array<u8> = @(|seed| {
+        let @bits = m::text("[");
+        for (c in m::bytes(seed)) {
+            if (*c == "."[0]) { m::emit(&mut bits, "0,"); }
+            else if (*c == "#"[0]) { m::emit(&mut bits, "1,"); }
+            else { return Result::Err(m::error_at(seed, "use . or #")); }
+        }
+        m::emit(&mut bits, "]");
+        m::replace(move bits)
+    }) r#"...............#..............."#;
+
+    let n = len(&cells[..]);
+    yield &cells[..];
+    for (_ in 0..n / 2) {
+        let @left: u8 = 0;
+        for (i in 0..n) {
+            let center = cells[i];
+            let right = if (i + 1 < n) { cells[i + 1] } else { 0 };
+            cells[i] = left ^ right;
+            left = center;
+        }
+        yield &cells[..];
+    }
+}
+
+fn draw(row: &[u8], buf: &mut Array<u8>) -> &[u8] = buf.draw {
+    clear(buf);
+    for (bit in row) { push(buf, " #"[*bit as usize]); }
+    &buf[..]
+}
+
+fn main() -> void {
+    let @screen = array::<u8>();
+    let @rows = rule90();
+    let @current = rows.next();
+    while (true) {
+        let line = match (move current) {
+            Option::Some(row) => screen.draw(row),
+            Option::None => { break; },
+        };
+        let writer = spawn(|| @(fmt::println) { line });
+        current = rows.next();  // The writer borrows only screen.
+        w::sleep_ms(40);
+        join(move writer);
+    }
+}

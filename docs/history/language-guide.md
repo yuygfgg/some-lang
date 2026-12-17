@@ -1,10 +1,12 @@
 # some-lang: A Practical Guide
 
+> **Archived.** Use the [current tutorial](../../skills/some-lang/SKILL.md) and [command-line reference](../cli.md).
+
 some-lang is a systems language for programs that own data explicitly. You decide when a value moves, when it is borrowed, and when it is cleaned up. There is no garbage collector and no lifetime-parameter syntax: cleanup happens deterministically at scope exit (or on an explicit `drop`), and the compiler verifies ownership and borrowing across the entire program.
 
-This guide walks through the language from your first compiled program to generators, interfaces, matrices, structured concurrency, I/O, and C FFI. The [tutorial checks](tutorial-validation.md) run the examples in the companion tutorial.
+This guide walks through the language from your first compiled program to generators, interfaces, matrices, structured concurrency, I/O, and C FFI. The [tutorial checks](../tutorial-validation.md) run the examples in the companion tutorial.
 
-[Documentation index](README.md) · [Tutorial and agent skill](../skills/some-lang/SKILL.md) · [Source transformations](meta.md)
+[Documentation index](../README.md) · [Tutorial and agent skill](../../skills/some-lang/SKILL.md) · [Source transformations](../meta.md)
 
 ## Contents
 
@@ -88,7 +90,7 @@ Output:
 hello
 ```
 
-`print` writes the exact bytes of a byte slice and adds no newline; `print_i64` prints a signed 64-bit integer. String literals have type `&[u8]`. For owned UTF-8 text, import [`/string`](../std/string/README.md).
+`print` writes the exact bytes of a byte slice and adds no newline; `print_i64` prints a signed 64-bit integer. String literals have type `&[u8]`. For owned UTF-8 text, import [`/string`](../../std/string/README.md).
 
 **Native `build` vs. interpreter `run`:**
 - `check` parses, type-checks, and runs whole-program ownership analysis, exiting `0` silently on success.
@@ -101,7 +103,7 @@ some-lang run hello.lang
 
 ### Build a Native Executable
 
-See [native targets and build requirements](implementation-decisions.md#native-targets) for toolchain internals.
+See [native targets and build requirements](../implementation-decisions.md#native-targets) for toolchain internals.
 
 `build` defaults to the host architecture (`x86_64-unknown-linux-gnu` on x86-64 Linux, `aarch64-apple-darwin` on Apple silicon, `x86_64-apple-darwin` on Intel Macs). Select a target supplied by the host toolchain for a single build with `--target`, or set `SOME_LANG_TARGET` as a default (`--target` takes precedence):
 
@@ -173,7 +175,7 @@ For reusable functions, import the generator module and write
 `@(generator::derive)` before a declaration. The header can use exposed
 imports. Target locals, generic parameters and declarations in the module
 being expanded become available when the compiler checks the generated code.
-See [the transformation guide](meta.md) for the protocol and examples.
+See [the transformation guide](../meta.md) for the protocol and examples.
 
 **Use trusted input.** All compiler commands that load source can execute
 transformations, including their C bindings. An expansion failure can leave
@@ -364,7 +366,7 @@ Output:
 1 2
 ```
 
-See [examples/destructors/main.lang](../examples/destructors/main.lang) for a two-module version (`some-lang build examples/destructors/main.lang -o guards && ./guards`).
+See [examples/destructors/main.lang](../../examples/destructors/main.lang) for a two-module version (`some-lang build examples/destructors/main.lang -o guards && ./guards`).
 
 Destructor rules:
 - Each type may have at most one destructor, taking one `&mut T` receiver and implicitly returning `void`. Generic destructors such as `drop<T>(b: &mut Buffer<T>) { ... }` cover all instantiations of `Buffer`.
@@ -627,7 +629,7 @@ Conditions in `if`, `while`, and `for` are parenthesized: `if (cond)`, `while (c
 
 Inside a function returning `Result<_, E>`, the postfix `?` operator unwraps `Result::Ok(v)` or returns `Result::Err(e)` early after running normal local cleanup. Error types must match exactly (no implicit conversion), `?` does not apply to `Option`, and generator bodies cannot use `?`.
 
-Import [`/unwrap`](../std/unwrap/README.md) to extract a value from an `Option` or a `Result`. The method `unwrap()` aborts on `None` or `Err`. The method `unwrap_or(default)` always evaluates the default. Use `unwrap_or_else(callback)` to compute it only on failure. For a `Result`, the callback receives the error. For an `Option`, it takes no arguments. Use `unwrap_err()` to extract an error and abort on `Ok`.
+Import [`/unwrap`](../../std/unwrap/README.md) to extract a value from an `Option` or a `Result`. The method `unwrap()` aborts on `None` or `Err`. The method `unwrap_or(default)` always evaluates the default. Use `unwrap_or_else(callback)` to compute it only on failure. For a `Result`, the callback receives the error. For an `Option`, it takes no arguments. Use `unwrap_err()` to extract an error and abort on `Ok`.
 
 ```text
 import /unwrap;
@@ -1329,7 +1331,7 @@ Output:
 3 2 4
 ```
 
-For a full end-to-end example combining matrices, row partitioning, checked stride layouts, lending generators, and closures, see [examples/row_pipeline.lang](../examples/row_pipeline.lang).
+For a full end-to-end example combining matrices, row partitioning, checked stride layouts, lending generators, and closures, see [examples/row_pipeline.lang](../../examples/row_pipeline.lang).
 
 ---
 
@@ -1434,7 +1436,7 @@ fn main() -> void {
 
 ### The Prelude
 
-Every module has access to the built-in types and operations. The compiler embeds the [built-in declarations](../std/prelude/builtins/). The prelude also supplies ordinary library bodies for cloning and output.
+Every module has access to the built-in types and operations. The compiler embeds the [built-in declarations](../../std/prelude/builtins/). The prelude also supplies ordinary library bodies for cloning and output.
 
 | Area | Operations |
 | --- | --- |
@@ -1448,33 +1450,33 @@ Every module has access to the built-in types and operations. The compiler embed
 | Tasks & shared | `spawn`, `join`, `request_cancel`, `cancel_requested`, `shared`, `retain`, `try_claim`, `claim_mut`, `publish`, `release` |
 | C FFI helpers | `ffi_is_null`, `model_unknown` |
 
-Projects and standalone source files can import modules from the bundled SDK. The [standard library index](../std/README.md) links to the module guides. The [SDK manifest](../std/some.toml) and its [network component](../std/net/some.toml) list all public import paths.
+Projects and standalone source files can import modules from the bundled SDK. The [standard library index](../../std/README.md) links to the module guides. The [SDK manifest](../../std/some.toml) and its [network component](../../std/net/some.toml) list all public import paths.
 
 ### Owned strings and JSON
 
-Use `import /string;` to work with `String`. The call `data.to_string()?` validates and copies a byte slice. `from_utf8(move bytes)?` reuses an owned buffer. Append with `s.push_str(suffix)?` and borrow the contents with `s.as_bytes()`. Validation errors carry the byte offset of the invalid sequence. See the [string API](../std/string/README.md).
+Use `import /string;` to work with `String`. The call `data.to_string()?` validates and copies a byte slice. `from_utf8(move bytes)?` reuses an owned buffer. Append with `s.push_str(suffix)?` and borrow the contents with `s.as_bytes()`. Validation errors carry the byte offset of the invalid sequence. See the [string API](../../std/string/README.md).
 
-Use `import /json as json;` and place `@(json::derive)` before a struct or enum. In a function returning `Result<_, json::Error>`, decode a document with `let user = json::parse::<User>(data)?;` and encode it with `json::to_vec(&user)?` or `user.json::to_json()?`. The [JSON guide](../std/json/README.md) covers field names, optional values, enum payloads, and hand-written implementations.
+Use `import /json as json;` and place `@(json::derive)` before a struct or enum. In a function returning `Result<_, json::Error>`, decode a document with `let user = json::parse::<User>(data)?;` and encode it with `json::to_vec(&user)?` or `user.json::to_json()?`. The [JSON guide](../../std/json/README.md) covers field names, optional values, enum payloads, and hand-written implementations.
 
 ### Regular expressions and Unicode
 
-Import [`/regex`](../std/regex/README.md) with `import /regex as re;`. The expression `@(re::literal) r#"(?P<name>\w+)"#` uses a standard source transformation to compile a CPython-style pattern. For a dynamic pattern, use `let p = re::compile(data)?;` in a function returning `Result<_, re::Error>`. Both produce an owned `re::Pattern`. Search with `re::search(&p, text)?` or iterate with `let @it = re::finditer(&p, text)?;` followed by `for (m in &mut it) { print(m.re::whole()); }`.
+Import [`/regex`](../../std/regex/README.md) with `import /regex as re;`. The expression `@(re::literal) r#"(?P<name>\w+)"#` uses a standard source transformation to compile a CPython-style pattern. For a dynamic pattern, use `let p = re::compile(data)?;` in a function returning `Result<_, re::Error>`. Both produce an owned `re::Pattern`. Search with `re::search(&p, text)?` or iterate with `let @it = re::finditer(&p, text)?;` followed by `for (m in &mut it) { print(m.re::whole()); }`.
 
-Text matches count Unicode code points. Use `m.re::byte_span(0)` for byte offsets, or `re::compile_bytes` to match arbitrary bytes. The [UTF-8](../std/utf8/README.md) and [Unicode](../std/unicode/README.md) modules also expose scalar decoding, character properties and case comparisons.
+Text matches count Unicode code points. Use `m.re::byte_span(0)` for byte offsets, or `re::compile_bytes` to match arbitrary bytes. The [UTF-8](../../std/utf8/README.md) and [Unicode](../../std/unicode/README.md) modules also expose scalar decoding, character properties and case comparisons.
 
 ### Formatting (`/fmt`)
 
-Import [`/fmt`](../std/fmt/README.md) with `import /fmt as fmt;`. Use `@(fmt::println) { "n={}", n }` for standard output or `@(fmt::eprintln) { "n={}", n }` for standard error. Both append a newline. Use `@(fmt::write_fmt) { &mut out, "n={}", n }` to write to a `fmt::Formatter` without a newline.
+Import [`/fmt`](../../std/fmt/README.md) with `import /fmt as fmt;`. Use `@(fmt::println) { "n={}", n }` for standard output or `@(fmt::eprintln) { "n={}", n }` for standard error. Both append a newline. Use `@(fmt::write_fmt) { &mut out, "n={}", n }` to write to a `fmt::Formatter` without a newline.
 
 - Pass a single value directly, as in `@(fmt::println) { n }`. A leading string literal selects formatted output.
 - Each `{}` consumes one expression. Write `{{` and `}}` for literal braces. Use `@(fmt::println) { "ready" }` for fixed text.
-- The [transformation](meta.md) rejects invalid braces and mismatched argument counts at compile time. It generates direct calls to `fmt::write_bytes` and `fmt::format`. Arguments evaluate once in source order before output begins.
+- The [transformation](../meta.md) rejects invalid braces and mismatched argument counts at compile time. It generates direct calls to `fmt::write_bytes` and `fmt::format`. Arguments evaluate once in source order before output begins.
 - Built-in implementations exist for all integer types (decimal), `bool` (`true`/`false`), `void` (`()`), `&[u8]` (raw bytes), `String` from `/string`, and `f32`/`f64`.
 - **Float formatting**: Prints the fewest significant decimal digits that round-trip to the original precision (e.g., `0.1` prints as `0.1`). Exponents in `-5..=15` use fixed notation (keeping `.0` on integral values); exponents outside that range use scientific notation (`1e-6`, `1e16`). Special values print as `0.0`, `-0.0`, `inf`, `-inf`, and `NaN`.
 - `println` and `eprintln` return `void` and abort on a write failure. To handle the error, use `@(fmt::try_println) { n }` or `@(fmt::try_eprintln) { n }`. These two macros and `write_fmt` return `Result<void, io::IoError>`.
 - A `Formatter` records its first write error and skips subsequent writes. Nested formatting operations share this state.
 
-See [examples/println.lang](../examples/println.lang) (`some-lang --std-root std build examples/println.lang -o points && ./points`).
+See [examples/println.lang](../../examples/println.lang) (`some-lang --std-root std build examples/println.lang -o points && ./points`).
 
 ### Files and Standard Streams (`/io`)
 
@@ -1563,14 +1565,14 @@ Note that a blocking C call still occupies its worker thread; for asynchronous C
 
 Use a thin C shim to interact with C structs or platform-specific types. A native build passes the contiguous bytes of a slice directly to C. The interpreter sends a copy to its C host process and copies writable bytes back on return. In both cases, C code must respect the slice bounds and must not retain slice or callback pointers after returning. Callback arguments and results must be scalars or opaque handles, and callbacks may also return `void`.
 
-The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../packages/sqlite/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
+The SQLite example inserts two notes with a prepared statement and reads them in order. The local library builds its bundled SQLite engine and C shim. See the [SQLite package guide](../../packages/sqlite/README.md) for open modes, parameter binding, row access, and transactions. Run the example from the repository root.
 
 ```sh
 some-lang build --manifest-path examples/some.toml --entry sqlite-demo
 examples/build/sqlite-demo
 ```
 
-The `tcp-notes` entry uses the standard library network module and the SQLite package. It starts a TCP listener on a temporary loopback port, receives a length-prefixed note, and returns the row that SQLite inserted. Both tasks finish after one request. See the [network module guide](../std/net/README.md).
+The `tcp-notes` entry uses the standard library network module and the SQLite package. It starts a TCP listener on a temporary loopback port, receives a length-prefixed note, and returns the row that SQLite inserted. Both tasks finish after one request. See the [network module guide](../../std/net/README.md).
 
 ```sh
 some-lang build --manifest-path examples/some.toml --entry tcp-notes
@@ -1676,7 +1678,7 @@ some-lang --help
 ```
 
 All four commands accept `--meta-checks` to enable runtime ownership checks
-for [source transformations](meta.md#execution-and-limits). The target
+for [source transformations](../meta.md#execution-and-limits). The target
 program has its own setting. Run `some-lang run --no-run-checks main.lang`
 to skip its runtime ownership checks, including on interpreter-only builds.
 Both options preserve static checking, runtime bounds and arithmetic checks,
@@ -1766,7 +1768,7 @@ Diagnostics are written to stderr with stable prefixes:
 The default ownership analysis allows 16 million stored facts and 128 million
 fact visits per analysis. If either budget runs out, `R002` reports the
 observed count and the limit, and the command exits with status 2.
-The interpreter and [source transformations](meta.md#execution-and-limits)
+The interpreter and [source transformations](../meta.md#execution-and-limits)
 have separate execution budgets.
 
 ### Ownership and Borrowing Diagnostics

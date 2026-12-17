@@ -2831,7 +2831,7 @@ pub fn apply_exit_labeled(
             }
         }
     }
-    let mut retained_target_slots: BTreeSet<SlotId> = BTreeSet::new();
+    let mut returned_targets: BTreeSet<SlotId> = BTreeSet::new();
     for (_, base) in result.iter().chain(callee_exit.iter()) {
         let BaseState::Reachable { may, .. } = base else {
             continue;
@@ -2839,11 +2839,24 @@ pub fn apply_exit_labeled(
         for fact in may {
             if let MayFact::Targets(loan, target) = fact {
                 if retained_loans.contains(loan) {
-                    retained_target_slots.insert(*target);
+                    returned_targets.insert(*target);
                 }
             }
         }
     }
+
+    // An Err can leave a vacant argument partially initialized even when
+    // its loan ends. Return the whole subtree so the callee's field facts
+    // replace the caller's pre-call state.
+    let vacancy_targets = match label {
+        ExitLabel::Err => mapping
+            .vacant_targets
+            .difference(&mapping.ordinary_targets)
+            .copied()
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    returned_targets.extend(&vacancy_targets);
 
     let mut ended_targets: BTreeMap<LoanRoleId, BTreeSet<SlotId>> = BTreeMap::new();
     for (_, base) in result.iter() {
@@ -2868,7 +2881,7 @@ pub fn apply_exit_labeled(
     for (key, base) in callee_exit.iter() {
         let mut seed_slots: BTreeSet<SlotId> =
             std::iter::once(mapping.callee_return_slot).collect();
-        seed_slots.extend(retained_target_slots.iter().copied());
+        seed_slots.extend(&returned_targets);
         // A callee may store a new loan through a reference, e.g. append a
         // subslice to the caller's array. The grant used for the write ends
         // at this call, but the newly stored value still escapes.
@@ -3087,70 +3100,23 @@ pub fn apply_exit_labeled(
         }
     }
 
-    // On the error edge, an explicitly vacant argument may report its target as
-    // vacant. Ordinary argument targets stay subject to the Full contract and
-    // were already validated by the caller. Mixed partition evidence removes
-    // the stale Full guarantee without inventing a definite vacancy.
-    if matches!(label, ExitLabel::Err) {
-        let vacant_only: BTreeSet<SlotId> = mapping
-            .vacant_targets
-            .difference(&mapping.ordinary_targets)
-            .copied()
-            .collect();
-        for target in vacant_only {
-            let is_field = caller_shape.is_field_slot(target);
-            let full = if is_field {
-                exit_guarantees(callee_exit, MustFact::field_full(target))
-            } else {
-                exit_guarantees(callee_exit, MustFact::full(target))
-            };
-            let vacant = if is_field {
-                exit_guarantees(callee_exit, MustFact::field_vacant(target))
-            } else {
-                exit_guarantees(callee_exit, MustFact::vacant(target))
-            };
-            if full {
+    for target in vacancy_targets {
+        for base in result.values_mut() {
+            let BaseState::Reachable { may, must } = base else {
                 continue;
-            }
-            // Keep the per-field state of a partially moved component on return.
-            if !is_field
-                && callee_exit
-                    .iter()
-                    .all(|(_, base)| fields_have_known_presence(base, caller_shape, target))
+            };
+            // The loan ended, but a missing value grants no direct access.
+            if must.contains(&MustFact::vacant(target))
+                || must.contains(&MustFact::field_vacant(target))
             {
-                continue;
+                must.remove(&MustFact::can_read(target));
+                must.remove(&MustFact::can_write(target));
             }
-            let keys: Vec<_> = result.iter().map(|(key, _)| key.clone()).collect();
-            for key in keys {
-                if let Some(base) = result.get_mut(&key) {
-                    if is_field {
-                        base.remove_must(MustFact::field_full(target));
-                        base.remove_must(MustFact::can_read(target));
-                        base.remove_must(MustFact::can_write(target));
-                        if vacant {
-                            base.insert_must(MustFact::field_vacant(target));
-                        }
-                        // Once Ok and Err join, neither FieldFull nor
-                        // FieldVacant need survive. The old whole-object
-                        // guarantee cannot justify reading a missing field.
-                        if let BaseState::Reachable { may, must } = base {
-                            super::transfer::mark_ancestors_partial(
-                                caller_shape,
-                                may,
-                                must,
-                                target,
-                            );
-                        }
-                    } else {
-                        base.remove_must(MustFact::full(target));
-                        base.remove_must(MustFact::owns(target));
-                        base.remove_must(MustFact::can_read(target));
-                        base.remove_must(MustFact::can_write(target));
-                        if vacant {
-                            base.insert_must(MustFact::vacant(target));
-                        }
-                    }
-                }
+            // The enclosing aggregate lies outside the returned subtree.
+            if caller_shape.is_field_slot(target)
+                && !super::transfer::field_aggregate_full(caller_shape, must, target)
+            {
+                super::transfer::mark_ancestors_partial(caller_shape, may, must, target);
             }
         }
     }

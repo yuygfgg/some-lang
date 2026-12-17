@@ -3,7 +3,8 @@
 ## 1. Purpose and Authority
 
 This plan records the original scope of the sequential compiler and interpreter.
-For current commands and language features, see the [language guide](../language-guide.md).
+See the [command-line reference](../cli.md) and [tutorial](../../skills/some-lang/SKILL.md)
+for current commands and language features.
 
 Apply each document to its subject:
 
@@ -1505,7 +1506,7 @@ The integration example supplies its own routing and generator bodies.
 | Text/numeric I/O | `print`, `print_i64`, `parse_i64` | No hidden retained input loan; preserve defined parse errors and exact output bytes. |
 | Termination | `abort` | No return, no source cleanup, and no loss of earlier `Bad`. |
 | Generators | Known-frame constructor and `resume` | Build frames, dispatch states, retain yield loans, and establish only proved completion effects. |
-| Matrices | All interfaces in `row_pipeline.md` Section 2 | Validate dimensions, transfer row authority, retain membership, validate layouts, and recombine complete groups. |
+| Matrices | [Matrix operations](../../std/prelude/builtins/matrix.lang) | Validate dimensions, transfer row authority, retain membership, validate layouts, and recombine complete groups. |
 
 Freeze precise signatures for the prose-only operations before their milestone.
 For example, use `remove<T>(&mut Array<T>, usize) -> T` and

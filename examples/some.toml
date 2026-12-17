@@ -12,6 +12,7 @@ row_pipeline = "row_pipeline.lang"
 println = "println.lang"
 destructors = "destructors/main.lang"
 crc = "metaprogramming/main.lang"
+rule90 = "rule90.lang"
 sqlite-demo = "sqlite_notes.lang"
 tcp-notes = "tcp_notes.lang"
 

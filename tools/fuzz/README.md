@@ -54,16 +54,8 @@ when possible. A reader can use a separate output directory.
 
 ## Exit codes
 
-The compiler's frozen classes are the ones documented in
-`docs/implementation-decisions.md` and `docs/language-guide.md`:
-
-| Code | Meaning |
-| --- | --- |
-| `0` | success |
-| `1` | source rejected |
-| `2` | usage / I/O / resource limit / unsupported |
-| `3` | deliberate source abort (`abort()`) |
-| `4` | internal defect (invariant/resource violation or malformed MIR) |
+The harness uses the [compiler exit codes](../../docs/cli.md#exit-codes)
+to classify each run.
 
 After a successful check, a mutation can return normally, abort, or exhaust an
 execution budget. The last case produces exit `2` and diagnostic `R004`.

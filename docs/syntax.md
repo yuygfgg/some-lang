@@ -1,4 +1,4 @@
-# PoC Surface Syntax
+# Source syntax
 
 This document defines the source language. Types
 specify value shape. The compiler derives dependency, permission, initialization,
@@ -62,7 +62,7 @@ destructors, interfaces, implementations, and external C bindings.
 Declaration order does not matter. Use `export` to expose a declaration or
 forward an import. Each file has access to the fixed prelude. Executable
 statements belong inside a body. Execution starts at `fn main() -> void` in
-the entry file. See the module rules in [the language guide](language-guide.md#modules).
+the entry file. See [modules and visibility](../skills/some-lang/references/12-projects.md#121-modules-and-visibility).
 
 Braces delimit blocks. Simple statements end with `;`. Comma-separated lists
 permit trailing commas. There is no automatic semicolon insertion. Redeclaration
@@ -519,8 +519,8 @@ that parameter. A view containing an exclusive receiver operation requires
 include markers. For example, `interface Worker = get + Sync;` permits
 transfer of an `&dyn Worker` across tasks. A conversion between views can
 discard marker guarantees. Each guarantee in the destination must already
-hold in the source view. The
-[guide](language-guide.md#12-interfaces-and-receiver-calls) has runnable examples.
+hold in the source view. See the
+[dynamic dispatch examples](../skills/some-lang/references/06-interfaces.md#64-handling-heterogeneous-sequences-with-dynamic-dispatch).
 
 ### C bindings
 

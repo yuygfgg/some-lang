@@ -1,39 +1,70 @@
 # some-lang
 
-[Tutorial](skills/some-lang/SKILL.md) · [Start with Chapter 1](skills/some-lang/references/01-start.md) · [Quick reference](skills/some-lang/references/quick-reference.md) · [Documentation index](docs/README.md) · [Language guide](docs/language-guide.md)
+some-lang is an experimental systems programming language. You control when
+values move and when their storage is released. The compiler follows borrows
+through function calls, generators, and tasks without lifetime annotations.
 
-An experimental compiler with whole-program ownership and borrow checking, a MIR interpreter, and an LLVM native backend for macOS (`arm64` / `x86_64`) and x86-64 Linux (glibc).
+[Learn the language](skills/some-lang/SKILL.md) · [Quick reference](skills/some-lang/references/quick-reference.md) · [Examples](examples/README.md) · [Standard library](std/README.md) · [Compiler documentation](docs/README.md)
 
-For editor support, [install the VS Code extension](editors/vscode/README.md) or
-[connect another LSP client](tools/lsp/README.md). Configure the paths to
-`some-lang-lsp` and the [standard library](std/). The language server builds
-without LLVM.
+## Run your first program
 
-```sh
-cargo build --release                        # native + interpreter (LLVM 23.1 and Clang 23)
-cargo build --release --no-default-features  # interpreter only
-target/release/some-lang build --manifest-path examples/some.toml
-examples/build/row_pipeline
-```
+Install Rust with rustup and put Clang on your `PATH`. The repository
+[pins the Rust toolchain](rust-toolchain.toml). The interpreter uses Clang
+for C bindings, including standard output.
 
-For a first program, run `target/release/some-lang run examples/println.lang`.
-Printing uses the C bindings and requires Clang even with the interpreter-only build.
-The [tutorial](skills/some-lang/SKILL.md) also works as a self-contained agent skill.
-Copy the entire `skills/some-lang/` folder to keep all 13 chapters available.
-See [tutorial validation](docs/tutorial-validation.md) to run the examples or evaluate an agent.
-
-- [Standard library](std/README.md) — module guides and runnable examples
-- [Source transformations with `/meta`](docs/meta.md) — derive implementations and generate expressions with ordinary checked functions
-- [Syntax](docs/syntax.md) · [Semantics](docs/semantics.md) · [Implementation Decisions](docs/implementation-decisions.md) · [Conformance Map](docs/conformance-map.md)
-
-Compile trusted sources only. Source transformations may execute code and native dependencies during `check`, `dump`, `run` and `build`. To inspect the [CRC table example](examples/metaprogramming/main.lang), run `target/release/some-lang dump expanded --manifest-path examples/some.toml --entry crc`.
-
-The TCP notes example sends a note over a loopback connection. SQLite stores the note and returns its row ID and text to the client.
+Run these commands from the repository root to build the interpreter and
+run [a formatting example](examples/println.lang).
 
 ```sh
-target/release/some-lang build --manifest-path examples/some.toml --entry tcp-notes
-examples/build/tcp-notes
-# note 1: hello over TCP
+cargo build --release --locked --no-default-features
+target/release/some-lang run examples/println.lang
 ```
 
-See the [networking guide](std/net/README.md) and the [SQLite package](packages/sqlite/README.md).
+```text
+count=3, point=(10, 20)
+ready
+```
+
+**Compile only projects you trust.** Even `check` and `dump` can run
+compile-time transformations and their native dependencies.
+
+## See how the compiler tracks a borrow
+
+[Rule 90](examples/rule90.lang) starts with one live cell and prints a
+triangle. A compile-time function converts a pattern of dots and `#`
+characters into the initial array. A generator lends that array to the
+caller one row at a time.
+
+```sh
+target/release/some-lang run examples/rule90.lang
+```
+
+The main loop schedules a writer for one line, then computes the next row.
+
+```text
+let writer = spawn(|| @(fmt::println) { line });
+current = rows.next();
+w::sleep_ms(40);
+join(move writer);
+```
+
+The compiler infers from `draw` that `line` borrows only the output buffer.
+The generator can update its cells while the writer still holds `line`.
+The loop joins the writer before it reuses the buffer.
+
+## Build a native executable
+
+The default build includes the interpreter and the LLVM backend.
+Install LLVM 23.1 and Clang 23 on macOS (arm64 or x86-64) or x86-64 Linux
+with glibc. See the [toolchain requirements](docs/cli.md#toolchain) for
+host libraries and LLVM configuration.
+
+```sh
+cargo build --release --locked
+target/release/some-lang build --manifest-path examples/some.toml --entry rule90
+examples/build/rule90
+```
+
+To write your own program, start with [Chapter 1](skills/some-lang/references/01-start.md).
+For editor support, install the [VS Code extension](editors/vscode/README.md)
+or configure a [language server client](tools/lsp/README.md).
