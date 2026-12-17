@@ -268,7 +268,9 @@ Expressions have a corresponding structure. The children of `Binary` are, in ord
 
 Module-level transformations can be placed directly before a declaration or `import`; the input includes `export` and the terminator. Explicit fragments can also appear in expression, type, and pattern positions, and after expansion they must form a complete node of the corresponding kind. A declaration position may produce zero or more module items.
 
-`@(a) @(b) { ... }` processes the primary output from left to right; appended module items do not pass through subsequent transformations. Each expansion round starts from the outermost level and proceeds in source order. A transformation header can use only imports visible at the start of the round. Because the target module is not yet complete, a transformation module cannot import it back. If generated code contains new transformations, the compiler continues expanding them.
+`@(a) @(b) { ... }` passes the primary output from `a` to `b`. Appended module items bypass `b`. Use [`m::derive([a, b])`](../../../std/meta/README.md#derive) when both rules must keep the same input. Use [`m::map_items(a, b)`](../../../std/meta/README.md#map_items) to apply `b` to each fragment that `a` appends. Use [`m::then_all(a, b)`](../../../std/meta/README.md#then_all) to give `b` the primary output and all additions in one fragment.
+
+Each expansion round starts from the outermost level and proceeds in source order. A transformation header can use only imports visible at the start of the round. Because the target module is not yet complete, a transformation module cannot import it back. If generated code contains new transformations, the compiler continues expanding them.
 
 The compiler checks types and ownership before running each transformation in a fresh MIR interpreter. To enable additional runtime ownership checks during expansion, use `some-lang dump expanded --meta-checks main.lang`. This flag also works with `check`, `run`, and `build`. Bounds checks and arithmetic errors apply in either mode.
 

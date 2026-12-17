@@ -1115,7 +1115,19 @@ fn analyze_array_lengths(
         }
     }
 
-    let mut poisoned: BTreeSet<LocalId> = BTreeSet::new();
+    // A pushed record can add a new implementation to any of its
+    // callable fields. Use the same field summaries for the whole array
+    // and all subsequent moves, even if its initial prefix was known.
+    let mut poisoned = mutated_array_roots(body, definitions, |kind, root| {
+        kind == IntrinsicKind::Push
+            && body
+                .local_type(root)
+                .and_then(|&ty| array_shape(types, definitions, ty))
+                .is_some_and(|(element, _)| {
+                    callable_paths(types, definitions, element)
+                        .is_none_or(|paths| !paths.is_empty())
+                })
+    });
     loop {
         let mut changed = false;
         for (local, events) in &sources {
@@ -1561,15 +1573,20 @@ const MAX_FIELD_DEPTH: usize = 32;
 /// callable elements also needs those fields on its aggregate base so a dynamic
 /// index selection can conservatively expose every element's captures.
 fn env_bearing_value_type(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> bool {
-    let ty = environment_payload_type(types, definitions, ty);
-    let callable = |candidate: TypeId| {
-        nominal_builtin(types, definitions, candidate) == Some(BuiltinType::Task)
-            || matches!(
-                types.get(candidate),
-                Some(TypeKind::Function(_)) | Some(TypeKind::Closure { .. })
-            )
-    };
-    callable(ty) || sequence_element_type(types, definitions, ty).is_some_and(callable)
+    let ty = environment_element_type(types, definitions, ty);
+    nominal_builtin(types, definitions, ty) == Some(BuiltinType::Task)
+        || matches!(
+            types.get(ty),
+            Some(TypeKind::Function(_) | TypeKind::Closure { .. })
+        )
+}
+
+/// A captured array of callbacks needs the same environment as a local
+/// array. Use the element for layout selection and keep the original type
+/// on the capture slot.
+fn environment_element_type(types: &TypeInterner, defs: &Definitions, ty: TypeId) -> TypeId {
+    let payload = environment_payload_type(types, defs, ty);
+    sequence_element_type(types, defs, payload).unwrap_or(payload)
 }
 
 /// Boxes use the handle slot to represent the separately allocated payload.
@@ -1624,8 +1641,7 @@ impl EnvironmentLayout {
         environment: Option<BodyId>,
         fallback: usize,
     ) -> Result<Self, PrepareError> {
-        let ty = environment_payload_type(types, defs, ty);
-        let element = sequence_element_type(types, defs, ty).unwrap_or(ty);
+        let element = environment_element_type(types, defs, ty);
         let body = environment.or_else(|| match types.get(element) {
             Some(TypeKind::Closure { body, .. }) => Some(*body),
             _ => None,
@@ -1648,25 +1664,29 @@ impl EnvironmentLayout {
         )
     }
 
-    /// Concrete closures can nest once per body. An erased callback can
-    /// contain another instance of the very same wrapper. Allow repeated
-    /// layers within the usual environment budget, accounting for every
-    /// position that can itself contain a closure in the union layout.
+    /// A concrete chain has at most one layer per wrapper and one leaf.
+    /// All leaf closures share that last layer. Counting each leaf as
+    /// another level grows the union exponentially for binary wrappers.
+    /// Erased callbacks can repeat a wrapper within the environment budget.
     fn depth_limit(types: &TypeInterner, defs: &Definitions, all: &[BodyId]) -> usize {
         let mut width = 0;
         let mut nested = BTreeSet::new();
+        let mut concrete_depth = 1;
         for &body in all {
             let count = defs.closure_capture_count(body).unwrap_or(0);
             width = width.max(count);
+            let mut wraps_callable = false;
             for index in 0..count {
                 let ty = defs.closure_capture_type(body, index as u32);
                 if matches!(
-                    ty.and_then(|ty| types.get(ty)),
+                    ty.and_then(|ty| types.get(environment_element_type(types, defs, ty))),
                     Some(TypeKind::Closure { .. } | TypeKind::Function(_))
                 ) {
+                    wraps_callable = true;
                     nested.insert(index);
                 }
             }
+            concrete_depth += usize::from(wraps_callable);
         }
         let mut budget = DEFAULT_ENV_CAPACITY;
         let mut layers = 0;
@@ -1675,7 +1695,7 @@ impl EnvironmentLayout {
             layers += 1;
             width *= nested.len();
         }
-        all.len().max(layers).min(MAX_FIELD_DEPTH)
+        concrete_depth.max(layers).min(MAX_FIELD_DEPTH)
     }
 
     fn for_bodies(
@@ -1706,7 +1726,7 @@ impl EnvironmentLayout {
                     continue;
                 };
                 capture_types.insert(ty);
-                match types.get(ty) {
+                match types.get(environment_element_type(types, defs, ty)) {
                     Some(TypeKind::Closure { body, .. }) => {
                         children.insert(*body);
                     }
@@ -2000,6 +2020,60 @@ struct ArrayLayout {
     indexed_references: BTreeMap<(SlotId, Vec<FieldStep>), BTreeSet<u64>>,
 }
 
+/// Collect callable fields without crossing another allocation. Only
+/// their paths and captures must survive when an array loses its indices.
+fn callable_paths(
+    types: &TypeInterner,
+    defs: &Definitions,
+    ty: TypeId,
+) -> Option<BTreeMap<Vec<FieldStep>, TypeId>> {
+    let mut paths = BTreeMap::new();
+    let mut remaining = DEFAULT_MAX_INLINE_ARRAY_ELEMENTS;
+    collect_callable_paths(types, defs, ty, &mut Vec::new(), &mut paths, &mut remaining)?;
+    Some(paths)
+}
+
+fn collect_callable_paths(
+    types: &TypeInterner,
+    defs: &Definitions,
+    ty: TypeId,
+    path: &mut Vec<FieldStep>,
+    out: &mut BTreeMap<Vec<FieldStep>, TypeId>,
+    remaining: &mut usize,
+) -> Option<()> {
+    *remaining = remaining.checked_sub(1)?;
+    if path.len() >= MAX_FIELD_DEPTH {
+        return None;
+    }
+    match types.get(ty) {
+        Some(TypeKind::Function(_) | TypeKind::Closure { .. }) if !path.is_empty() => {
+            out.insert(path.clone(), ty);
+        }
+        Some(TypeKind::Tuple(fields)) => {
+            for (i, &child) in fields.iter().enumerate() {
+                path.push(FieldStep::Tuple(i as u32));
+                collect_callable_paths(types, defs, child, path, out, remaining)?;
+                path.pop();
+            }
+        }
+        Some(TypeKind::Nominal { definition, .. }) => {
+            if let Some(fields) = defs.type_def(*definition).and_then(|d| d.fields()) {
+                for field in fields {
+                    if let Some(child) =
+                        projected_value_type(types, defs, ty, &Projection::Field(field.id))
+                    {
+                        path.push(FieldStep::Field(field.id));
+                        collect_callable_paths(types, defs, child, path, out, remaining)?;
+                        path.pop();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
 /// Allocate the finite inline child layout of one aggregate type.
 ///
 /// Every declared record field, tuple component, enum variant payload, and
@@ -2112,6 +2186,32 @@ fn allocate_field_schema(
                                 .iter()
                                 .map(|index| (FieldStep::Element(*index), element)),
                         );
+                    }
+                } else {
+                    let paths = callable_paths(types, definitions, element)
+                        .ok_or(PrepareError::EnvironmentTooLarge)?;
+                    if !paths.is_empty() {
+                        let mut layout = EnvironmentLayout::default();
+                        // All fields share one bounded preparation budget.
+                        let mut remaining = DEFAULT_MAX_INLINE_ARRAY_ELEMENTS - paths.len();
+                        let bodies = definitions.closure_bodies();
+                        let depth = EnvironmentLayout::depth_limit(types, definitions, &bodies);
+                        for &ty in paths.values() {
+                            let mut child = EnvironmentLayout::for_bodies(
+                                types,
+                                definitions,
+                                &bodies,
+                                &bodies,
+                                depth,
+                                &mut remaining,
+                            )?;
+                            child.ty = Some(ty);
+                            layout.fields.push(child);
+                        }
+                        layout.allocate(parent, roles, &mut builder, local_types)?;
+                        let slots = builder.shape.env_field_slots(parent);
+                        let members = paths.into_keys().zip(slots.iter().copied()).collect();
+                        builder.shape.element_callables.insert(parent, members);
                     }
                 }
             } else if declaration.builtin() == Some(BuiltinType::Claim) {
@@ -2251,30 +2351,28 @@ fn capture_field_prefix_index(
     }
 }
 
-fn closure_construct_capacity(body: &TypedBody) -> BTreeMap<LocalId, usize> {
-    let mut capacity = BTreeMap::new();
+/// Lowering constructs each callable in a fresh temporary. Named functions
+/// have an erased function type but their adapters have no captures. Giving
+/// those temporaries a union layout would add vacant fields to arrays that
+/// also contain closures with live captures.
+fn closure_constructors(body: &TypedBody) -> BTreeMap<LocalId, (BodyId, usize)> {
+    let mut constructors = BTreeMap::new();
     for (_, block) in body.iter_blocks() {
         for operation in &block.operations {
             if let OperationKind::Construct {
-                kind: AggregateKind::ClosureEnvironment { .. },
+                kind: AggregateKind::ClosureEnvironment { body: closure },
                 fields,
                 destination,
                 ..
             } = &operation.kind
             {
-                let Some(place) = body.place(*destination) else {
-                    continue;
-                };
-                // The destination of a closure construction is always a
-                // direct local place, so the body-local local key is enough to
-                // drive this pre-pass. The actual slot is resolved later.
-                let entry = capacity.entry(place.base);
-                let current = entry.or_insert(0);
-                *current = (*current).max(fields.len());
+                if let Some(local) = direct_local_of_place(body, *destination) {
+                    constructors.insert(local, (*closure, fields.len()));
+                }
             }
         }
     }
-    capacity
+    constructors
 }
 
 fn capture_place_capacity(body: &TypedBody, env_local: Option<LocalId>) -> usize {
@@ -3171,7 +3269,7 @@ pub fn prepare_body_shape_with_constants(
     let env_local = body.iter_locals().find_map(|(local, declaration)| {
         matches!(declaration.role, LocalRole::Environment).then_some(local)
     });
-    let construct_capacity = closure_construct_capacity(body);
+    let constructors = closure_constructors(body);
     for (local, declaration) in body.iter_locals() {
         let slot = roles.alloc_slot()?;
         let storage = roles.alloc_storage_role()?;
@@ -3235,14 +3333,14 @@ pub fn prepare_body_shape_with_constants(
         let env_bearing = env_bearing_value_type(types, definitions, declaration.ty)
             || (body.kind == BodyKind::Closure && Some(local) == env_local);
         if env_bearing {
-            let environment = is_env_parameter.then_some(body.id);
-            let fallback = if is_env_parameter {
-                capture_place_capacity(body, env_local)
+            let (environment, fallback) = if is_env_parameter {
+                (Some(body.id), capture_place_capacity(body, env_local))
+            } else if let (LocalRole::Temporary, Some(&(closure, count))) =
+                (declaration.role, constructors.get(&local))
+            {
+                (Some(closure), count)
             } else {
-                construct_capacity
-                    .get(&local)
-                    .copied()
-                    .unwrap_or(DEFAULT_ENV_CAPACITY)
+                (None, DEFAULT_ENV_CAPACITY)
             };
             let layout = EnvironmentLayout::for_value(
                 types,

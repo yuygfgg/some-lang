@@ -1,0 +1,72 @@
+import ./syntax;
+import /unwrap;
+
+fn append_items(out: &mut Array<Fragment>, items: Array<Fragment>) -> void {
+    for (item in move items) { push(out, move item); }
+}
+
+// Each rule sees the original declaration, including when this closure runs again.
+export fn derive(@rules: Array<fn(&Fragment) -> Result<Expansion, Error>>)
+    -> fn(&Fragment) -> Result<Expansion, Error>
+{
+    // Supply an identity rule so an empty list still has a known call target.
+    if (len(&rules[..]) == 0) { push(&mut rules, |f| keep()); }
+    |f: &Fragment| with (rules = move rules) {
+        let @items = array::<Fragment>();
+        for (i in 0..len(&rules[..])) {
+            let result = rules[i](f)?;
+            match (move result.primary) {
+                Option::None => {},
+                Option::Some(_) => {
+                    return Result::Err(error_at(f, "derive requires each transformation to keep its input"));
+                },
+            }
+            append_items(&mut items, move result.items);
+        }
+        append(move items)
+    }
+}
+
+// Keep the first primary separate. Each mapped fragment precedes its own additions.
+export fn map_items(
+    first: fn(&Fragment) -> Result<Expansion, Error>,
+    transform: fn(&Fragment) -> Result<Expansion, Error>
+) -> fn(&Fragment) -> Result<Expansion, Error> {
+    |f: &Fragment| with (first = move first, transform = move transform) {
+        let result = first(f)?;
+        let @items = array::<Fragment>();
+        for (item in move result.items) {
+            let mapped = transform(&item)?;
+            match (move mapped.primary) {
+                Option::None => push(&mut items, move item),
+                Option::Some(output) => {
+                    if (len(bytes(&output)) != 0) { push(&mut items, move output); }
+                },
+            }
+            append_items(&mut items, move mapped.items);
+        }
+        Result::Ok(Expansion { primary: move result.primary, items: move items })
+    }
+}
+
+// The combined source becomes the next input, so keep() preserves the whole group.
+export fn then_all(
+    first: fn(&Fragment) -> Result<Expansion, Error>,
+    transform: fn(&Fragment) -> Result<Expansion, Error>
+) -> fn(&Fragment) -> Result<Expansion, Error> {
+    |f: &Fragment| with (first = move first, transform = move transform) {
+        let result = first(f)?;
+        let @combined = match (move result.primary) {
+            Option::Some(part) => move part,
+            Option::None => slice(f, 0, len(bytes(f))),
+        };
+        for (item in &result.items[..]) {
+            // A trailing line comment must end before the next fragment.
+            emit(&mut combined, "\n");
+            emit(&mut combined, item);
+        }
+        let mapped = transform(&combined)?;
+        let output = (move mapped.primary).unwrap_or(move combined);
+        Result::Ok(Expansion { primary: Option::Some(move output), items: move mapped.items })
+    }
+}

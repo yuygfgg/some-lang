@@ -12,7 +12,7 @@ use crate::analysis::state::AbstractState;
 use crate::analysis::transfer::{FailureReason, FrameSuspension};
 use crate::ids::{
     BlockId, BodyId, CallSiteId, ContextId, FrameStateId, IdCounter, IdOverflow, ImplementationId,
-    PlaceId, ProgramPoint, TypeId, WaiterId,
+    PlaceId, ProgramPoint, SlotId, TypeId, WaiterId,
 };
 
 /// The exit table label for a returning partition.
@@ -275,13 +275,23 @@ pub struct Waiter {
     pub continuation: BlockId,
     /// The caller destination place.
     pub destination: PlaceId,
+    /// The selected receiver. Two elements can call the same body with
+    /// the same entry state and still require different capture updates.
+    pub callable_slot: Option<SlotId>,
     /// The parameter and role mapping for this call.
     pub mapping: CallMapping,
     /// The caller state with the boundary component suspended.
     pub suspended_caller: AbstractState,
 }
 
-type WaiterIdentity = (ContextId, ProgramPoint, ContextId, BlockId, PlaceId);
+type WaiterIdentity = (
+    ContextId,
+    ProgramPoint,
+    ContextId,
+    BlockId,
+    PlaceId,
+    Option<SlotId>,
+);
 
 fn identity(waiter: &Waiter) -> WaiterIdentity {
     (
@@ -290,6 +300,7 @@ fn identity(waiter: &Waiter) -> WaiterIdentity {
         waiter.callee,
         waiter.continuation,
         waiter.destination,
+        waiter.callable_slot,
     )
 }
 
@@ -491,6 +502,7 @@ mod tests {
             callee: ContextId::from_u32(1),
             continuation: BlockId::from_u32(1),
             destination: PlaceId::from_u32(1),
+            callable_slot: None,
             mapping: mapping.clone(),
             suspended_caller: empty_state(),
         };

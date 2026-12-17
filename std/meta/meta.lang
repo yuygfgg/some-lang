@@ -1,4 +1,5 @@
 // Only the syntax layer communicates with compiler services.
 export import ./syntax;
+export import ./compose;
 export import ./derive;
 export import ./quote;

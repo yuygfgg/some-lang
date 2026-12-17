@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::analysis::context::ExitLabel;
 use crate::analysis::facts::{
-    DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, MayFact, MustFact,
+    DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, InitAlternative, MayFact, MustFact,
 };
 use crate::analysis::prepare::PreparedBodyShape;
 use crate::analysis::query::{
@@ -1948,6 +1948,33 @@ pub fn enter_callable_call_with_suspended(
     arguments: &[CallArgument],
     type_args: &[TypeId],
 ) -> Result<(AbstractState, AbstractState, CallMapping, SlotId), CallBoundaryError> {
+    enter_selected_callable(
+        caller_state,
+        caller_shape,
+        callee,
+        body,
+        point,
+        callable_place,
+        None,
+        arguments,
+        type_args,
+    )
+}
+
+/// An index can borrow the whole array while the dispatched closure lives
+/// in one of its element fields. Validate the grant before narrowing it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enter_selected_callable(
+    caller_state: &AbstractState,
+    caller_shape: &ContextShape,
+    callee: &PreparedBodyShape,
+    body: &TypedBody,
+    point: ProgramPoint,
+    callable_place: PlaceId,
+    selected: Option<SlotId>,
+    arguments: &[CallArgument],
+    type_args: &[TypeId],
+) -> Result<(AbstractState, AbstractState, CallMapping, SlotId), CallBoundaryError> {
     let span = span_at(body, point);
     if arguments.is_empty() || arguments.len() != callee.parameter_slots.len() + 1 {
         return Err(CallBoundaryError::new(
@@ -2017,13 +2044,21 @@ pub fn enter_callable_call_with_suspended(
             ))
         }
     };
+    if selected.is_some()
+        && caller_shape.element_place(callable_place).map(|e| e.base) != Some(callable_slot)
+    {
+        return Err(CallBoundaryError::new(
+            span,
+            CallBoundaryFeature::AmbiguousCallableTarget,
+        ));
+    }
     enter_environment_call(
         caller_state,
         caller_shape,
         callee,
         body,
         point,
-        callable_slot,
+        selected.unwrap_or(callable_slot),
         Some(environment_slot),
         &arguments[1..],
         type_args,
@@ -2309,6 +2344,16 @@ fn collect_field_pairs_between(
 ) {
     result.push((source, destination));
     for child in source_shape.field_children(source) {
+        if source_shape.is_element_slot(*child)
+            && destination_shape.element_callables(destination).is_some()
+        {
+            result.extend(source_shape.element_callable_pairs(
+                *child,
+                destination_shape,
+                destination,
+            ));
+            continue;
+        }
         let Some(steps) = source_shape.relative_field_steps(source, *child) else {
             continue;
         };
@@ -2403,6 +2448,17 @@ pub fn apply_callable_exit(
         let Some(target) = result.get_mut(key) else {
             continue;
         };
+        // A consumed capture leaves the enclosing record incomplete.
+        // Keep this possibility through joins with non-consuming calls.
+        for slot in callee.shape.env_field_slots(callee_environment) {
+            if !must.contains(&MustFact::full(*slot))
+                && !must.contains(&MustFact::field_full(*slot))
+            {
+                if let Some(&capture) = fields.slots.get(slot) {
+                    target.insert_may(MayFact::initialization(capture, InitAlternative::Vacant));
+                }
+            }
+        }
         let capture_loans = may
             .iter()
             .filter_map(|fact| match fact {

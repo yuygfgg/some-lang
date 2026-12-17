@@ -3648,6 +3648,10 @@ fn transfer_erased_holder_facts(
     destination: SlotId,
 ) {
     let restrictions = super::thread::summary(shape, may, must, source);
+    for (member, summary) in shape.element_callable_pairs(source, shape, destination) {
+        transfer_holder_facts(may, member, summary);
+        transfer_env_fields(shape, member, summary, may, must, true);
+    }
     for slot in std::iter::once(source).chain(shape.field_descendants(source)) {
         // Only the public value crosses this boundary. Its structural thread
         // restrictions can differ from those of its private representation.
@@ -3737,6 +3741,7 @@ fn copy_family_value_facts(
 fn copy_element_holders(
     shape: &ContextShape,
     may: &mut MaySet,
+    must: &mut MustSet,
     candidates: &[SlotId],
     steps: &[FieldStep],
     destination: SlotId,
@@ -3750,6 +3755,7 @@ fn copy_element_holders(
     }
     let mut copy_item = |from, to| {
         copy_holder_facts(may, from, to);
+        transfer_env_fields(shape, from, to, may, must, false);
         // An owned cursor may move a statically sized row into a dynamic
         // array with no element slots. Retain all of the row's possible
         // holders on its handle until a member is selected.
@@ -5567,6 +5573,27 @@ fn assignment_destination(kind: &OperationKind) -> Option<PlaceId> {
     }
 }
 
+/// A slice or a reference can name a caller-owned array. Check the
+/// backing storage instead of the descriptor that carries the grant.
+fn unresolved_callback_update(
+    shape: &ContextShape,
+    body: &TypedBody,
+    may: &MaySet,
+    must: &MustSet,
+    id: PlaceId,
+) -> bool {
+    let Some(place) = body.place(id) else {
+        return false;
+    };
+    if let Some((position, path)) = shape.indexed_field_path(id, place) {
+        return indexed_family(shape, body, may, must, place, position)
+            .is_some_and(|(array, _)| shape.contains_element_callable(array, &path));
+    }
+    matches!(place.projections.last(), Some(Projection::Dereference))
+        && resolve_place_path_slot(shape, may, must, place)
+            .is_some_and(|slot| shape.contains_element_callable(slot, &[]))
+}
+
 fn apply_operation(
     shape: &ContextShape,
     body: &TypedBody,
@@ -5578,6 +5605,28 @@ fn apply_operation(
     let BaseState::Reachable { may, must } = base else {
         return Applied::Continue(BaseState::Unreachable);
     };
+    // A strong update requires a definite field slot. A write to an
+    // unknown element cannot replace every possible receiver's captures.
+    let update = match *kind {
+        OperationKind::Borrow {
+            source,
+            mode: RefMode::Exclusive,
+            destination,
+        } if !slot_for_place(shape, body, destination)
+            .is_some_and(|s| shape.is_callable_environment_slot(s)) =>
+        {
+            Some(source)
+        }
+        _ => assignment_destination(kind),
+    };
+    if let Some(id) = update {
+        if unresolved_callback_update(shape, body, may, must, id) {
+            return Applied::BadWithReason(FailureReason::new(
+                Code::InvalidTransfer,
+                "cannot update a callback through an unresolved array element",
+            ));
+        }
+    }
     // The cursor is guarded by `i < len(xs)`. An empty array has no
     // first element, in particular no element reference to dereference.
     if let OperationKind::Borrow { source, .. } | OperationKind::Move { source, .. } = *kind {
@@ -6833,11 +6882,12 @@ fn copy(
             .as_ref()
             .map(std::slice::from_ref)
             .unwrap_or_else(|| shape.field_children(source));
-        copy_element_holders(shape, may, candidates, &[], destination);
+        copy_element_holders(shape, may, must, candidates, &[], destination);
     } else if let Some(steps) = borrowed_element_projection(shape, body, source_place, source) {
         copy_element_holders(
             shape,
             may,
+            must,
             shape.field_children(source),
             &steps,
             destination,
@@ -8722,7 +8772,20 @@ fn move_element(
     // slot itself.
     copy_holder_facts(may, source, destination);
     copy_family_value_facts(shape, may, source, destination);
-    copy_element_holders(shape, may, shape.field_children(source), &[], destination);
+    copy_element_holders(
+        shape,
+        may,
+        must,
+        shape.field_children(source),
+        &[],
+        destination,
+    );
+    // Reverse the projection used when passing the array to a callee.
+    // Other indices can still own the same kind of callback.
+    for (field, summary) in shape.element_callable_pairs(destination, shape, source) {
+        copy_holder_facts(may, summary, field);
+        transfer_env_fields(shape, summary, field, may, must, false);
+    }
     copy_family_env_fields(shape, may, must, source, destination);
 
     if destination_child {
@@ -9102,10 +9165,24 @@ fn borrow(
     // A view that flows directly into `len` observes only sequence metadata.
     // It may be formed over an array with element holes because it can never
     // read an element, but the array itself must still be present.
-    let has_holes = subtree_slots(shape, target)
-        .into_iter()
-        .any(|slot| selected_element_may_be_vacant(shape, must, may, slot, None));
+    let members = subtree_slots(shape, target);
+    let has_holes = members
+        .iter()
+        .any(|&slot| selected_element_may_be_vacant(shape, must, may, slot, None));
     let length_only = has_holes && borrow_feeds_length_only(shape, body, point, destination_place);
+    // A whole-value borrow also exposes nested callable captures. A
+    // length query only needs the array handle, and a callback call checks
+    // the selected receiver separately at the call boundary.
+    if !environment_destination
+        && members.iter().any(|&member| {
+            shape.env_field_slots(member).iter().any(|&capture| {
+                may.contains(&MayFact::initialization(capture, InitAlternative::Vacant))
+            })
+        })
+        && !borrow_feeds_length_only(shape, body, point, destination_place)
+    {
+        return false;
+    }
     let length_only_present =
         length_only && sequence_metadata_readable(shape, may, must, target, source_base);
     let target_full = if target_is_field {
@@ -10349,7 +10426,13 @@ fn drop_place(
         terminal_projection,
         Some(Projection::Index(_) | Projection::IndexCursor(_))
     );
-    if projected_element && terminal_is_index && !shape.is_element_slot(target) {
+    let dropped_member_field = !overwrite
+        && !terminal_is_dereference
+        && unresolved_callback_update(shape, body, may, must, target_place_id);
+    if projected_element
+        && (terminal_is_index || dropped_member_field)
+        && !shape.is_element_slot(target)
+    {
         // A dynamic (or unexpanded constant) index names one coarse element of
         // an array family. Dropping it must record the consumed member so a
         // later access to the same or an overlapping member is rejected. It
@@ -10357,14 +10440,16 @@ fn drop_place(
         let Some(place_data) = body.place(target_place_id) else {
             return false;
         };
-        let Some((array, view_holder)) = indexed_family(
-            shape,
-            body,
-            may,
-            must,
-            place_data,
-            place_data.projections.len() - 1,
-        ) else {
+        let Some(position) = place_data
+            .projections
+            .iter()
+            .rposition(|p| matches!(p, Projection::Index(_) | Projection::IndexCursor(_)))
+        else {
+            return false;
+        };
+        let Some((array, view_holder)) =
+            indexed_family(shape, body, may, must, place_data, position)
+        else {
             // A dynamic outer index can select several nested arrays. The
             // replacement is authorized when the complete containing family
             // is initialized and writable through this access path.

@@ -304,6 +304,111 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
 
 #[cfg(feature = "native")]
 #[test]
+fn cmake_rebuilds_one_output_across_package_and_program_changes() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(
+        dir,
+        "some.toml",
+        &format!("{PROJECT}\n[dependencies.extra]\npath = \"packages/extra\"\n"),
+    );
+    let bridge = dir.join("packages/bridge");
+    write(&bridge, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
+    write(
+        &bridge,
+        "api.lang",
+        r#"extern "C" fn sample_answer() -> i64 model { model_unknown::<i64>() }
+        export fn answer() -> i64 { unsafe { sample_answer() } }"#,
+    );
+    write(
+        &bridge,
+        "CMakeLists.txt",
+        r#"
+        some_add_c_shim(bridge bridge.c)
+        target_compile_definitions(bridge PRIVATE WITH_EXTRA=$<TARGET_EXISTS:extra>)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/products.txt"
+             CONTENT "$<TARGET_OBJECTS:bridge>\n$<TARGET_FILE:some_program>\n"
+             CONDITION "$<CONFIG:Debug>")
+        "#,
+    );
+    write(
+        &bridge,
+        "bridge.c",
+        "int64_t sample_answer(void) { return WITH_EXTRA; }",
+    );
+    let extra = dir.join("packages/extra");
+    write(
+        &extra,
+        "some.toml",
+        &format!("{LIBRARY}{NATIVE_TARGETS}").replace("bridge", "extra"),
+    );
+    write(&extra, "api.lang", "export fn extra() -> void {}");
+    write(&extra, "CMakeLists.txt", "add_library(extra INTERFACE)");
+    write(
+        dir,
+        "src/app.lang",
+        "import bridge; fn main() -> void { print_i64(answer()); }",
+    );
+    write(
+        dir,
+        "other.lang",
+        "import bridge; import extra; fn main() -> void { print_i64(answer()); }",
+    );
+
+    let build = |entry| {
+        success(cli(dir, &["build", "--entry", entry, "-o", "app"]));
+        success(Command::new(dir.join("app")).output().unwrap())
+    };
+    assert_eq!(build("app"), b"0");
+    // Force a stale timestamp decision even on hosts with subsecond Make.
+    let future = SystemTime::now() + Duration::from_secs(60);
+    let products = fs::read_to_string(bridge.join("products.txt")).unwrap();
+    let (object, executable) = products.trim_end().split_once('\n').unwrap();
+    let set_future = |path| fs::File::open(path).unwrap().set_modified(future).unwrap();
+    if Path::new(executable).is_file() {
+        set_future(executable);
+    }
+    let modified = || fs::metadata(object).unwrap().modified().unwrap();
+    let cached = modified();
+    write(
+        dir,
+        "src/app.lang",
+        "import bridge; fn main() -> void { print_i64(answer() + 2); }",
+    );
+    assert_eq!(build("app"), b"2");
+    assert_eq!(modified(), cached);
+    // Ninja can legitimately rebuild an object when its timestamp changes.
+    // Check cache reuse above before manipulating the object itself.
+    set_future(object);
+    assert_eq!(build("other"), b"1");
+    assert_eq!(build("app"), b"2");
+    set_future(object);
+    write(
+        &bridge,
+        "bridge.c",
+        "int64_t sample_answer(void) { return 3; }",
+    );
+    assert_eq!(build("app"), b"5");
+
+    // Changing only the generated ABI must recheck the C prototype.
+    write(
+        &bridge,
+        "api.lang",
+        r#"extern "C" fn sample_answer() -> i32 model { model_unknown::<i32>() }
+        export fn answer() -> i64 { unsafe { sample_answer() as i64 } }"#,
+    );
+    let mismatch = cli(dir, &["build", "-o", "app"]);
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("conflicting types"));
+    assert_eq!(
+        success(Command::new(dir.join("app")).output().unwrap()),
+        b"5"
+    );
+}
+
+#[cfg(feature = "native")]
+#[test]
 fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("native project");

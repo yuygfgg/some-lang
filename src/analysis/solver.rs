@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use crate::analysis::boundary::{
-    apply_callable_exit, enter_call_with_suspended, enter_callable_call_with_suspended,
+    apply_callable_exit, enter_call_with_suspended, enter_selected_callable,
 };
 use crate::analysis::context::{ContextKey, ContextTable, ExitLabel, Waiter, WaiterTable};
 use crate::analysis::facts::{MayFact, MustFact};
@@ -651,7 +651,6 @@ struct ProgramSolver<'a> {
         BTreeMap<ImplementationId, BTreeMap<GenericParamId, crate::ids::TypeId>>,
     implementation_counter: IdCounter<ImplementationId>,
     deferred_intrinsic: Option<UnsupportedOp>,
-    waiter_callables: BTreeMap<WaiterId, SlotId>,
     generator_contexts: BTreeMap<BodyId, BTreeSet<ContextId>>,
     generator_sites: BTreeMap<BodyId, BTreeSet<GeneratorSite>>,
     worklist: BTreeSet<(Reverse<ContextId>, usize, WorkItem)>,
@@ -724,7 +723,6 @@ impl<'a> ProgramSolver<'a> {
             implementation_bindings: BTreeMap::new(),
             implementation_counter: IdCounter::new(),
             deferred_intrinsic: None,
-            waiter_callables: BTreeMap::new(),
             generator_contexts: BTreeMap::new(),
             generator_sites: BTreeMap::new(),
             worklist: BTreeSet::new(),
@@ -1801,6 +1799,7 @@ impl<'a> ProgramSolver<'a> {
             body: BodyId,
             canonical_args: Vec<crate::ids::TypeId>,
             implementation: Option<ImplementationId>,
+            member: Option<SlotId>,
         }
 
         let callable_target = task_argument.map(CallTarget::Callable);
@@ -1816,6 +1815,7 @@ impl<'a> ProgramSolver<'a> {
                         })
                         .collect(),
                     implementation: None,
+                    member: None,
                 }],
             ),
             CallTarget::Callable(callable_place) => {
@@ -1843,8 +1843,14 @@ impl<'a> ProgramSolver<'a> {
                     );
                     return Ok(());
                 };
-                let implementations = self.implementations_on(caller_shape, &input, callable_slot);
-                if !self.callable_slot_available(caller_shape, &input, callable_slot) {
+                let members = caller_shape
+                    .indexed_callables(*callable_place, &caller.places[*callable_place]);
+                if !self.callable_slot_available(caller_shape, &input, callable_slot)
+                    || members.iter().flatten().any(|&member| {
+                        caller_shape.is_field_slot(member)
+                            && !self.callable_slot_available(caller_shape, &input, member)
+                    })
+                {
                     let reason = diagnostics::callable_failure(
                         caller_shape,
                         caller,
@@ -1855,7 +1861,20 @@ impl<'a> ProgramSolver<'a> {
                     self.mark_bad_at(context, point, reason);
                     return Ok(());
                 }
-                if implementations.is_empty() {
+                let mut plans = Vec::new();
+                let slots = members
+                    .as_deref()
+                    .unwrap_or(std::slice::from_ref(&callable_slot));
+                let mut candidates = Vec::new();
+                for &slot in slots {
+                    let ids = self.implementations_on(caller_shape, &input, slot);
+                    if ids.is_empty() {
+                        candidates.clear();
+                        break;
+                    }
+                    candidates.extend(ids.into_iter().map(|id| (slot, id)));
+                }
+                if candidates.is_empty() {
                     // No implementation fact means the callable value is
                     // genuinely unknown; this stays a structured unsupported
                     // feature rather than a capability failure.
@@ -1865,8 +1884,7 @@ impl<'a> ProgramSolver<'a> {
                         UnsupportedFeature::UnknownCallable,
                     )));
                 }
-                let mut plans = Vec::with_capacity(implementations.len());
-                for implementation in implementations {
+                for (slot, implementation) in candidates {
                     let Some((body, type_args)) =
                         self.implementations.get(&implementation).cloned()
                     else {
@@ -1947,6 +1965,7 @@ impl<'a> ProgramSolver<'a> {
                         body,
                         canonical_args: dispatch,
                         implementation: Some(implementation),
+                        member: members.as_ref().map(|_| slot),
                     });
                 }
                 (DispatchKind::Callable(*callable_place), plans)
@@ -2006,13 +2025,14 @@ impl<'a> ProgramSolver<'a> {
                             ((entry, suspended, mapping), Some(slot))
                         })
                     }
-                    DispatchKind::Callable(callable_place) => enter_callable_call_with_suspended(
+                    DispatchKind::Callable(callable_place) => enter_selected_callable(
                         &input,
                         caller_shape,
                         callee_shape,
                         caller,
                         point,
                         callable_place,
+                        plan.member,
                         arguments,
                         &plan.canonical_args,
                     )
@@ -2163,6 +2183,7 @@ impl<'a> ProgramSolver<'a> {
                 callee: callee_context,
                 continuation: *continuation,
                 destination: *destination,
+                callable_slot,
                 mapping,
                 suspended_caller,
             };
@@ -2187,9 +2208,6 @@ impl<'a> ProgramSolver<'a> {
                 previous_size,
                 &self.waiters.get(waiter_id).unwrap().suspended_caller,
             );
-            if let Some(callable_slot) = callable_slot {
-                self.waiter_callables.insert(waiter_id, callable_slot);
-            }
             if let Some(data) = self.contexts.get_mut(callee_context) {
                 data.waiters.insert(waiter_id);
             }
@@ -3426,7 +3444,7 @@ impl<'a> ProgramSolver<'a> {
             }
         }
         let continuation = ProgramPoint::new(waiter.continuation, 0);
-        let callable_slot = self.waiter_callables.get(&waiter_id).copied();
+        let callable_slot = waiter.callable_slot;
         let roots = std::iter::once((
             waiter.mapping.callee_return_slot,
             waiter.mapping.caller_destination_slot,

@@ -971,6 +971,7 @@ fn context_keys_and_waiters_are_deterministic() {
         callee: first,
         continuation: BlockId::from_u32(1),
         destination: PlaceId::from_u32(1),
+        callable_slot: None,
         mapping: mapping.clone(),
         suspended_caller: AbstractState::reachable(PartitionKey::empty()),
     };

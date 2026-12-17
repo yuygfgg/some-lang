@@ -484,6 +484,24 @@ fn main() -> void {
 }
 
 #[test]
+fn independent_leaf_closures_share_one_environment_layer() {
+    let source = r#"
+fn pair(a: fn() -> i64, b: fn() -> i64) -> fn() -> i64 {
+    || with (left = move a, right = move b) { left() + right() }
+}
+
+fn main() -> void {
+    let x = pair(pair(|| 1, || 2), pair(|| 3, || 4));
+    let y = pair(pair(|| 5, || 6), pair(|| 7, || 8));
+    let z = pair(pair(|| 9, || 10), pair(|| 11, || 12));
+    let @sum = pair(pair(move x, move y), move z);
+    print_i64(sum());
+}
+"#;
+    assert_eq!(accepts_and_runs("closure_tree.lang", source), b"78");
+}
+
+#[test]
 fn nested_and_reassigned_callable_environments() {
     assert_eq!(
         accepts_and_runs(

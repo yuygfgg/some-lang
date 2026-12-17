@@ -813,6 +813,9 @@ pub struct ContextShape {
     pub(super) thread_slots: BTreeMap<SlotId, super::thread::Contract>,
     pub(super) thread_places: BTreeMap<PlaceId, super::thread::Contract>,
     pub(super) element_places: BTreeMap<PlaceId, ElementPlace>,
+    /// Function fields of an array whose length is unknown. The array
+    /// carries one environment per field path, shared across its indices.
+    pub(super) element_callables: BTreeMap<SlotId, BTreeMap<Vec<FieldStep>, SlotId>>,
     element_slots: BTreeMap<(SlotId, u64), SlotId>,
     field_slots: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
     field_paths: BTreeMap<SlotId, FieldPath>,
@@ -971,6 +974,98 @@ impl ContextShape {
     /// The prepared element child at one constant index of an array slot.
     pub fn element_child(&self, base: SlotId, index: u64) -> Option<SlotId> {
         self.element_slots().get(&(base, index)).copied()
+    }
+
+    pub(super) fn element_callables(
+        &self,
+        array: SlotId,
+    ) -> Option<&BTreeMap<Vec<FieldStep>, SlotId>> {
+        self.element_callables
+            .get(&array)
+            .or_else(|| self.foreign_schema.as_ref()?.element_callables.get(&array))
+    }
+
+    /// Match a concrete element to the callable fields of a length-erased
+    /// array. Sibling functions can have the same type but different effects.
+    pub(super) fn element_callable_pairs(
+        &self,
+        item: SlotId,
+        destination: &Self,
+        array: SlotId,
+    ) -> Vec<(SlotId, SlotId)> {
+        destination
+            .element_callables(array)
+            .into_iter()
+            .flatten()
+            .filter_map(|(path, &target)| Some((self.field_slot_relative(item, path)?, target)))
+            .collect()
+    }
+
+    pub(super) fn indexed_field_path(
+        &self,
+        id: PlaceId,
+        place: &Place,
+    ) -> Option<(usize, Vec<FieldStep>)> {
+        let array = self.element_place(id)?.base;
+        if self.place_slot(id)? != array {
+            return None;
+        }
+        let index = place
+            .projections
+            .iter()
+            .rposition(|p| matches!(p, Projection::Index(_) | Projection::IndexCursor(_)))?;
+        let path = place.projections[index + 1..]
+            .iter()
+            .map(|step| match *step {
+                Projection::Field(id) => Some(FieldStep::Field(id)),
+                Projection::TupleField(index) => Some(FieldStep::Tuple(index)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((index, path))
+    }
+
+    /// A dynamic index erases the element number, not the field selector
+    /// following it. Keep each selected closure paired with its environment.
+    pub(super) fn indexed_callables(&self, id: PlaceId, place: &Place) -> Option<Vec<SlotId>> {
+        let (_, path) = self.indexed_field_path(id, place)?;
+        let array = self.element_place(id)?.base;
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(fields) = self.element_callables(array) {
+            return Some(vec![*fields.get(&path)?]);
+        }
+        Some(
+            self.field_children(array)
+                .iter()
+                .filter_map(|&item| self.field_slot_relative(item, &path))
+                .collect(),
+        )
+    }
+
+    /// A write to a possible member must not leave a stale implementation
+    /// or a stale capture package at a later call.
+    pub(super) fn contains_element_callable(&self, array: SlotId, path: &[FieldStep]) -> bool {
+        if let Some(fields) = self.element_callables(array) {
+            return fields.keys().any(|field| field.starts_with(path));
+        }
+        self.field_children(array).iter().any(|&item| {
+            self.is_element_slot(item)
+                && !self.field_children(item).is_empty()
+                && self.field_slot_relative(item, path).is_some_and(|slot| {
+                    std::iter::once(slot)
+                        .chain(self.field_descendants(slot))
+                        .any(|child| {
+                            (self.env_fields().contains_key(&child)
+                                || self
+                                    .foreign_schema
+                                    .as_ref()
+                                    .is_some_and(|schema| schema.env_fields().contains_key(&child)))
+                                && !self.is_owned_array_slot(child)
+                        })
+                })
+        })
     }
 
     /// All prepared constant-index element children keyed by array slot.
@@ -1221,6 +1316,8 @@ impl ContextShape {
     }
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
+        self.element_callables
+            .extend(other.element_callables.clone());
         self.thread_slots.extend(&other.thread_slots);
         self.fixed_array_lengths.extend(&other.fixed_array_lengths);
         self.boolean_slots.extend(&other.boolean_slots);

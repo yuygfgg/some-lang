@@ -126,6 +126,26 @@ parameters. Importing the unfinished target back from the generator creates
 a cycle. A site nested inside a header expression expands in that header's
 own compilation unit. Its extra items stay there.
 
+## Choose which output to transform
+
+Suppose `a` receives `X`, replaces it with `Y` and appends two fragments
+`P` and `Q`. Choose a form based on what `b` needs to see.
+
+| Header | Calls to `b` |
+| --- | --- |
+| `@(a) @(b)` | Once on `Y`, or `X` if `a` kept its input. |
+| [`@(m::map_items(a, b))`](../std/meta/README.md#map_items) | Once on `P`, then once on `Q`. Each fragment can contain several declarations. |
+| [`@(m::then_all(a, b))`](../std/meta/README.md#then_all) | Once on `Y`, `P` and `Q` joined with newlines. Keeping this input puts the whole group in the primary output. |
+
+For independent rules that keep their input, use
+[`@(m::derive([a, b]))`](../std/meta/README.md#derive). Both rules receive
+`X`. A rule that replaces `X` makes the composition fail.
+
+An outer site such as `@(b) { @(a) { X } }` sees the unexpanded call to
+`a`. To inspect the full [`Expansion`](../std/meta/README.md#expansion-struct)
+directly, write `@(|f| inspect(a(f)?))`. Here `inspect` takes an owned
+`m::Expansion` and returns `Result<m::Expansion, m::Error>`.
+
 ## Fragments and source locations
 
 A `Fragment` owns UTF-8 text and may carry source locations. Use `move` to

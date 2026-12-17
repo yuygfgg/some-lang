@@ -374,12 +374,14 @@ as described below.
   not machine-checked, and the runtime remains authoritative for body execution.
   Dynamic-index distinctness, callable dispatch ambiguity, and matrix exact
   layout/membership remain conservative or runtime-authoritative as noted above.
-- Heterogeneous callable families are implemented for prepared constant and
-  dynamic selections. A callable value with no reachable implementation, or an
-  ambiguous dispatch that cannot be resolved to the prepared alternatives, is
-  structured unsupported rather than guessed. A moved callable or a consumed
-  capture is an ordinary capability rejection on a later call, not an
-  implementation choice.
+- A dynamic call such as `rows[i].handler()` considers the `handler` field of
+  each possible row. Each candidate keeps its capture storage. When a call
+  transfers an owned array and erases its length, the checker groups candidates
+  and captures by field path. It can then reject separate uses of two indices
+  if one use consumes a capture. Replacing a callback through an unresolved
+  element requires a more precise storage location and is rejected.
+  A missing implementation still produces `I003`. A moved callable or a
+  consumed capture produces a capability diagnostic.
 - Vacancy forwarding through an ordinary reference is accepted only when the
   enclosing function explicitly repairs the component before the ordinary loan
   ends. Forwarding through `?` without repair is rejected. This is a local

@@ -13,6 +13,7 @@ in the calling module. Compile trusted projects only. Even `check` and
 | [Spans and edits](#spans-and-edits) | [`Span`](#span-struct) · [`slice`](#slice) · [`span_source`](#span_source) · [`rewrite`](#rewrite) |
 | [Quotation and identifiers](#quotation-and-identifiers) | [`quote`](#quote) · [`fresh`](#fresh) · [`is_identifier`](#is_identifier) · [`Ident`](#ident-struct) · [`ident`](#ident) · [`StringLiteral`](#stringliteral-struct) · [`string_literal`](#string_literal) · [`Expr`](#expr-struct) · [`expression`](#expression) |
 | [Expansion and diagnostics](#expansion-and-diagnostics) | [`Expansion`](#expansion-struct) · [`keep`](#keep) · [`replace`](#replace) · [`append`](#append) · [`Error`](#error-struct) · [`error`](#error) · [`error_at`](#error_at) · [`report`](#report) |
+| [Combine transformations](#combine-transformations) | [`derive`](#derive) · [`map_items`](#map_items) · [`then_all`](#then_all) |
 | [Parse syntax](#parse-syntax) | [`Syntax`](#syntax-struct) · [`parse_item`](#parse_item) · [`parse_expr`](#parse_expr) · [`parse_type`](#parse_type) · [`parse_pattern`](#parse_pattern) · [`Node`](#node-struct) · [`count`](#count) · [`root`](#root) · [`node`](#node) · [`source`](#source) · [`Children`](#children-struct) · [`children`](#children) · [`child`](#child) |
 | [Lexer](#lexer) | [`Tokens`](#tokens-struct) · [`Token`](#token-struct) · [`lex`](#lex) · [`token_count`](#token_count) · [`token`](#token) · [`TokenKind`](#tokenkind-enum) · [`token_kind_name`](#token_kind_name) · [`decode_token_kind`](#decode_token_kind) |
 | [Type declarations](#type-declarations) | [`TypeDecl`](#typedecl-struct) · [`TypeParam`](#typeparam-struct) · [`Field`](#field-struct) · [`Variant`](#variant-struct) · [`Members`](#members-enum) · [`parse_type_decl`](#parse_type_decl) · [`members`](#members) · [`emit_generics`](#emit_generics) · [`emit_generic_bounds`](#emit_generic_bounds) · [`emit_type_path`](#emit_type_path) |
@@ -396,6 +397,103 @@ Collect a diagnostic and continue checking this invocation.
 
 **Effect** — Reports the error immediately. The transformation can collect more errors, but
 any reported error prevents acceptance of its output.
+
+[Quick lookup](#quick-lookup)
+
+## Combine transformations
+
+Each function returns a transformation for use inside `@(...)`. The component
+transformations share one invocation. The first `Err` stops the composition.
+The functions preserve source locations and [fresh names](#fresh).
+
+### `derive`
+
+Run independent transformations on the same declaration.
+
+```text
+fn derive(@rules: Array<fn(&Fragment) -> Result<Expansion, Error>>)
+    -> fn(&Fragment) -> Result<Expansion, Error>
+```
+
+**Args** — `rules` can [keep](#keep) the input or [append](#append) declarations.
+
+**Returns** — A transformation that keeps the input once and emits each rule's
+additions in array order. An empty array gives the same result as `keep()`.
+
+**Errors** — Any primary replacement, including empty text, gives a diagnostic.
+Use [stacked transformations](../../docs/meta.md#stacking-and-expansion-order)
+to pass a replacement to the next rule.
+
+**Example — give a table row a JSON representation**
+
+```some-lang
+import /meta as m;
+import /sql;
+import /json as json;
+import /unwrap;
+
+@(m::derive([table, json::derive]))
+struct Note { id: i64; }
+
+fn main() -> void {
+    let note = json::parse::<Note>(r#"{"id":42}"#).unwrap();
+    print_i64(note.id);
+    print("\n");
+}
+```
+
+```output
+42
+```
+
+### `map_items`
+
+Transform each additional fragment separately.
+
+```text
+fn map_items(
+    first: fn(&Fragment) -> Result<Expansion, Error>,
+    transform: fn(&Fragment) -> Result<Expansion, Error>
+) -> fn(&Fragment) -> Result<Expansion, Error>
+```
+
+**Args**
+- `first` — Produce the primary result and zero or more additional fragments.
+- `transform` — Run once per entry in `first`'s `items` array, in order. One
+  entry can contain several declarations. An empty array skips this step.
+
+**Returns** — A transformation that preserves the primary result of `first`.
+For each entry it emits the kept or replaced fragment followed by that call's
+additions. An empty replacement deletes the entry. The additions bypass
+`transform`.
+
+For example, `@(m::map_items(generate, json::derive))` adds JSON support to
+the generated types if `generate` appends one struct or enum per fragment.
+
+### `then_all`
+
+Process the primary result and all additions together.
+
+```text
+fn then_all(
+    first: fn(&Fragment) -> Result<Expansion, Error>,
+    transform: fn(&Fragment) -> Result<Expansion, Error>
+) -> fn(&Fragment) -> Result<Expansion, Error>
+```
+
+**Args**
+- `first` — Produce the primary result and additional fragments.
+- `transform` — Run once on the replacement from `first` or the original input
+  if `first` kept it, followed by all additional fragments. A newline separates
+  adjacent fragments so a line comment cannot hide the next one.
+
+**Returns** — A transformation whose primary output is the combined source
+when `transform` keeps it, or the replacement from `transform`. Only additions
+from `transform` remain separate.
+
+Use `@(m::then_all(generate, inspect))` at module scope to let `inspect` parse
+the whole group with [`parse_item`](#parse_item). At an expression, type or
+pattern site, the final primary output must fit that site's grammar.
 
 [Quick lookup](#quick-lookup)
 

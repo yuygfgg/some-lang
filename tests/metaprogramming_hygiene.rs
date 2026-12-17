@@ -93,6 +93,30 @@ fn a_fresh_helper_and_its_use_share_identity_through_another_round() {
 }
 
 #[test]
+fn then_all_keeps_a_fresh_helper_distinct_from_the_same_spelling_in_the_input() {
+    run(
+        r#"
+        import /meta as m;
+        @(m::then_all(
+            |f| {
+                let name = m::fresh("helper");
+                let @helper = m::text("fn ");
+                m::emit(&mut helper, &name);
+                m::emit(&mut helper, "() -> i64 { 2 }");
+                let use_helper = m::concat([m::text("fn value() -> i64 { "), move name, m::text("() }")]);
+                m::append([move helper, move use_helper])
+            },
+            |group| m::keep(),
+        ))
+        fn __helper_0() -> i64 { 40 }
+        fn main() -> void { print_i64(__helper_0() + value()); }
+        "#,
+        "__helper_0",
+        b"42",
+    );
+}
+
+#[test]
 fn fresh_identifiers_cannot_refer_to_user_bindings_by_spelling() {
     let source = r#"
         import /meta as m;

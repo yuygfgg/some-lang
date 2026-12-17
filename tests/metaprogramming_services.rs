@@ -221,6 +221,38 @@ fn slice_and_concat_preserve_diagnostic_locations_across_stacked_generators() {
 }
 
 #[test]
+fn composed_transformations_preserve_the_location_of_an_appended_fragment() {
+    let src = r#"
+        import /meta as m;
+        @(m::then_all(
+            m::map_items(
+                |f| {
+                    let d = m::parse_type_decl(f)?;
+                    m::append([move d.name])
+                },
+                |name| {
+                    let @copy = m::text("struct ");
+                    m::emit(&mut copy, name);
+                    m::emit(&mut copy, " {}");
+                    m::replace(move copy)
+                },
+            ),
+            |group| {
+                let tree = m::parse_item(group)?;
+                let last = m::node(&tree, m::count(&tree) - 1);
+                let name = m::source(group, last);
+                Result::Err(m::error_at(&name, "duplicate type"))
+            },
+        ))
+        struct Record {}
+    "#;
+    let errors = rejected(src);
+    assert_eq!(errors[0].message, "duplicate type");
+    let at = errors[0].primary;
+    assert_eq!(&src[at.start as usize..at.end as usize], "Record");
+}
+
+#[test]
 fn syntax_errors_retain_the_invalid_token_and_utf8_boundaries_are_checked() {
     let src = r#"
         import /meta as m;

@@ -421,3 +421,142 @@ fn unknown_callable_is_structured_unsupported_not_bad() {
         "{failure:?}"
     );
 }
+
+#[test]
+fn erased_array_dispatch_keeps_the_field_path_and_environment() {
+    let source = r#"
+struct Commands { read: fn() -> i64; reset: fn() -> i64; add: fn(i64) -> i64; }
+struct Row { commands: Commands; }
+fn invoke(@rows: Array<Row>) -> void {
+    for (i in 0..len(&rows[..])) {
+        print_i64(rows[i].commands.read());
+        print_i64(rows[i].commands.read());
+        print_i64(rows[i].commands.add(1));
+    }
+}
+fn first() -> Row {
+    Row { commands: Commands {
+        read: || with (n = 0) { n += 1; n },
+        reset: || with (v = boxed(10)) unbox(move v),
+        add: |n| n + 2,
+    } }
+}
+fn main() -> void {
+    let second = Row { commands: Commands {
+        read: || with (n = 4) { n += 2; n },
+        reset: || with (v = boxed(11)) unbox(move v),
+        add: |n| n + 3,
+    } };
+    invoke([first(), move second]);
+}
+"#;
+    assert_eq!(program::run("nested_handlers.lang", source), b"123684");
+}
+
+#[test]
+fn dynamic_selection_uses_only_the_requested_field_of_each_element() {
+    let source = r#"
+struct Row { read: fn() -> i64; other: fn(i64) -> i64; }
+fn main() -> void {
+    let @rows = [
+        Row { read: || 1, other: |n| n+1 },
+        Row { read: || 2, other: |n| n+2 },
+    ];
+    for (i in 0..len(&rows[..])) { print_i64(rows[i].read()); }
+}
+"#;
+    assert_eq!(program::run("local_handlers.lang", source), b"12");
+}
+
+#[test]
+fn element_summaries_follow_push_without_blocking_independent_writes() {
+    let source = r#"
+struct Row { f: fn() -> i64; count: i64; }
+fn invoke(@rows: Array<Row>, i: usize) -> i64 {
+    rows[i].count = 32;
+    rows[i].count + rows[i].f()
+}
+fn direct(@fs: Array<fn() -> i64>, i: usize) -> i64 {
+    fs[i] = || 5;
+    fs[i]()
+}
+fn main() -> void {
+    let @rows = [Row { f: || 1, count: 0 }];
+    push(&mut rows, Row { f: || 10, count: 0 });
+    print_i64(invoke(move rows, 1));
+    print_i64(direct([|| 1, || 2], 0));
+}
+"#;
+    assert_eq!(program::run("pushed_handlers.lang", source), b"425");
+}
+
+#[test]
+fn moved_array_preserves_exclusive_captures() {
+    let source = r#"
+struct Row { read: fn() -> i64; }
+fn invoke(@rows: Array<Row>) -> i64 { rows[0].read() }
+fn main() -> void {
+    let @x = 10;
+    let rows = [Row { read: || with (p = &mut x) { *p += 1; *p } }];
+    print_i64(invoke(move rows));
+    print_i64(x);
+}
+"#;
+    assert_eq!(program::run("borrowed_handler.lang", source), b"1111");
+    let bad = source.replace("print_i64(invoke", "x = 2; print_i64(invoke");
+    program::capability_rejection("borrowed_handler_write.lang", &bad);
+}
+
+#[test]
+fn extracting_a_record_recovers_the_selected_fields_and_captures() {
+    let source = r#"
+struct Row { f: fn() -> i64; g: fn(i64) -> i64; }
+fn make(n: i64) -> Row {
+    Row { f: || with (x = n) { x += 1; x }, g: |k| k + 1 }
+}
+fn take(@rows: Array<Row>, i: usize) -> i64 {
+    let @row = move rows[i];
+    row.f() + row.g(0) + row.f()
+}
+fn main() -> void { print_i64(take([make(1), make(19)], 1)); }
+"#;
+    assert_eq!(program::run("moved_record.lang", source), b"42");
+    let moved = source.replace("row.g(0)", "rows[i].g(0)");
+    program::capability_rejection("moved_row_alias.lang", &moved);
+}
+
+#[test]
+fn a_partial_or_replaced_callback_cannot_reuse_its_previous_state() {
+    let template = r#"
+struct Row { f: fn() -> i64; }
+fn once(n: i64) -> Row {
+    let b = boxed(n);
+    Row { f: || with (p = move b) unbox(move p) }
+}
+fn replace(x: &mut Row) -> void { let r = once(3); (*x).f = move r.f; }
+fn replace_member(xs: &mut Array<Row>) -> void { let r = once(3); (*xs)[1].f = move r.f; }
+fn replace_view(xs: &mut [Row]) -> void { let r = once(3); xs[1].f = move r.f; }
+fn replace_array(xs: &mut Array<Row>) -> void { *xs = [once(3), once(4)]; }
+fn test(@rows: Array<Row>, i: usize) -> i64 { BODY }
+fn main() -> void { print_i64(test([once(1), once(2)], 1)); }
+"#;
+    for body in [
+        "rows[i].f() + rows[i].f()",
+        "let @row = move rows[i]; row.f() + row.f()",
+        "drop rows[i].f; rows[i].f()",
+        "let n = rows[i].f(); let p = &rows[i]; n",
+        "let n = rows[i].f(); push(&mut rows, once(3)); n + rows[i].f()",
+    ] {
+        program::capability_rejection("partial_handler.lang", &template.replace("BODY", body));
+    }
+    let reusable = template.replace("[once(1), once(2)]", "[Row { f: || 7 }, Row { f: || 8 }]");
+    for body in [
+        "rows[i].f = || with (v = boxed(1)) unbox(move v); rows[i].f() + rows[i].f()",
+        "replace(&mut rows[i]); rows[i].f() + rows[i].f()",
+        "replace_member(&mut rows); rows[i].f() + rows[i].f()",
+        "replace_view(&mut rows[..]); rows[i].f() + rows[i].f()",
+        "replace_array(&mut rows); rows[i].f() + rows[i].f()",
+    ] {
+        program::capability_rejection("replace_handler.lang", &reusable.replace("BODY", body));
+    }
+}

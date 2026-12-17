@@ -170,6 +170,165 @@ fn stacked_transforms_accept_invalid_intermediates_and_keep_ordered_helpers() {
 }
 
 #[test]
+fn derive_runs_independent_rules_in_order_for_each_input() {
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        @(m::map_items(
+            |f| m::append([m::text("struct A {}"), m::text("struct B {}")]),
+            m::derive([
+                |f| {
+                    let d = m::parse_type_decl(f)?;
+                    m::append([m::concat([m::text("struct Read"), move d.name, m::text(" {}")])])
+                },
+                |f| {
+                    let d = m::parse_type_decl(f)?;
+                    m::append([m::concat([m::text("struct Write"), move d.name, m::text(" {}")])])
+                },
+            ]),
+        ))
+        @(m::derive([]))
+        struct Original {}
+        fn main() -> void {}
+        "#,
+    );
+    let dump = p.dump();
+    let names: Vec<_> = dump
+        .split("struct ")
+        .skip(1)
+        .map(|s| s.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Original", "A", "ReadA", "WriteA", "B", "ReadB", "WriteB"]
+    );
+}
+
+#[test]
+fn derive_accepts_a_composed_rule_alongside_a_named_function() {
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        import ./rules as r;
+        @(m::then_all(
+            m::derive([
+                m::map_items(
+                    |f| m::append([m::text("struct Generated {}")]),
+                    |item| m::replace(m::text("struct Mapped {}")),
+                ),
+                r::identity,
+            ]),
+            r::identity,
+        ))
+        struct Original {}
+        fn main() -> void { let pair = (Original {}, Mapped {}); }
+        "#,
+    );
+    p.write("rules", TRANSFORMS);
+    p.invoke(&["run", "--meta-checks"], 0);
+}
+
+#[test]
+fn derive_rejects_replacements_and_stops_at_the_first_error() {
+    for (rule, reason) in [
+        (
+            r#"m::replace(m::text(""))"#,
+            "derive requires each transformation to keep its input",
+        ),
+        (r#"Result::Err(m::error("rule failed"))"#, "rule failed"),
+    ] {
+        let p = Project::new(&format!(
+            r#"
+            import /meta as m;
+            @(m::derive([|f| {rule}, |f| abort()]))
+            struct Original {{}}
+            fn main() -> void {{}}
+            "#,
+        ));
+        p.reject(reason);
+    }
+}
+
+#[test]
+fn map_items_preserves_the_primary_and_visits_only_the_original_fragments() {
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        @(m::map_items(|f| m::keep(), |f| abort()))
+        @(m::map_items(
+            |f| Result::Ok(m::Expansion {
+                primary: Option::Some(m::text("struct Primary {}")),
+                items: [
+                    m::text("struct A {} struct B {}"),
+                    m::text("struct Replace {}"),
+                    m::text("enum Delete { Removed }"),
+                ],
+            }),
+            |item| {
+                let tree = m::parse_item(item)?;
+                match (m::root(&tree).kind) {
+                    m::Kind::File => m::append([m::text("struct C {}")]),
+                    m::Kind::Struct => Result::Ok(m::Expansion {
+                        primary: Option::Some(m::text("struct D {}")),
+                        items: [m::text("struct E {}")],
+                    }),
+                    m::Kind::Enum => m::replace(m::text("")),
+                    _ => abort(),
+                }
+            },
+        ))
+        struct Original {}
+        fn main() -> void {}
+        "#,
+    );
+    let dump = p.dump().split_whitespace().collect::<Vec<_>>().join(" ");
+    let expected = concat!(
+        "struct Primary {} fn main() -> void {} ",
+        "struct A {} struct B {} struct C {} struct D {} struct E {}"
+    );
+    assert!(dump.ends_with(expected), "{dump}");
+}
+
+#[test]
+fn then_all_joins_once_and_only_emits_the_second_result() {
+    let p = Project::new(
+        r#"
+        import /meta as m;
+        @(m::then_all(
+            |f| m::append([m::text("struct A {} // comment"), m::text("struct B {}")]),
+            |f| m::append([m::text("struct Extra {}")]),
+        ))
+        @(|f| {
+            let tree = m::parse_item(f)?;
+            let @decls = m::children(&tree, m::root(&tree));
+            let @n = 0;
+            for (decl in &mut decls) { n += 1; }
+            if (n != 3) { abort(); }
+            m::keep()
+        })
+        struct Original {}
+        @(m::then_all(
+            |f| Result::Ok(m::Expansion {
+                primary: Option::Some(m::text("struct X {}")),
+                items: [m::text("struct Y {}")],
+            }),
+            |f| {
+                let tree = m::parse_item(f)?;
+                match (m::root(&tree).kind) { m::Kind::File => {}, _ => abort(), }
+                m::replace(m::text("fn main() -> void { let value = Extra {}; }"))
+            },
+        )) { invalid }
+        "#,
+    );
+    let dump = p.dump();
+    assert!(
+        !dump.contains("struct X") && !dump.contains("struct Y"),
+        "{dump}"
+    );
+    p.invoke(&["run", "--meta-checks"], 0);
+}
+
+#[test]
 fn imports_are_visible_only_next_round_and_generated_generators_are_ordinary_modules() {
     let p = Project::new(
         r#"
