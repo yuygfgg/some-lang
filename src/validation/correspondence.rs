@@ -94,7 +94,20 @@ pub fn check_observation(
     observation: &ConcreteObservation,
     state: &AbstractState,
 ) -> CorrespondenceReport {
-    check_correspondence(observation, state, &observation.labels)
+    // A uniform element tag is an optional refinement. An array without
+    // this refinement can happen to contain only one variant at runtime.
+    // Whenever the analysis distinguishes tags, require the concrete tag.
+    let mut labels = observation.labels.clone();
+    for (position, label) in labels.iter_mut().enumerate() {
+        if observation.array_positions.contains(&position)
+            && state
+                .iter()
+                .all(|(key, _)| key.label_at(position) == ObservationLabel::Inactive)
+        {
+            *label = ObservationLabel::Inactive;
+        }
+    }
+    check_correspondence(observation, state, &labels)
 }
 
 /// Check a concrete observation against one selected abstract partition.
@@ -151,11 +164,13 @@ pub fn check_correspondence(
         };
     };
 
-    for loan in observation
-        .loans
-        .values()
-        .filter(|loan| loan.live && loan.role.is_none())
-    {
+    for loan in observation.loans.values().filter(|loan| {
+        loan.live
+            && loan.role.is_none()
+            && !loan
+                .task_environment
+                .is_some_and(|owner| observation.tasks.contains_key(&owner))
+    }) {
         mismatches.push(Mismatch {
             partition: selected.clone(),
             kind: MismatchKind::UnmappedLiveLoan {
@@ -164,7 +179,7 @@ pub fn check_correspondence(
         });
     }
     for fact in observation.may.iter() {
-        if !may.contains(fact) && !may_fact_implied_by_must(fact, must) {
+        if !may.contains(fact) && !implied_observation(fact, may, must) {
             mismatches.push(Mismatch {
                 partition: selected.clone(),
                 kind: MismatchKind::MayNotCovered { fact: *fact },
@@ -188,16 +203,19 @@ pub fn check_correspondence(
     }
 }
 
-/// A possible fact is already covered when the abstract state guarantees the
-/// corresponding definite fact. The may domain only stores alternatives that
-/// are not implied by `must`, so a definite `Full`/`Vacant` also covers its
-/// initialization and cardinality alternative.
-fn may_fact_implied_by_must(
+/// Concrete holders record a loan and a slot. The static thread restrictions
+/// on an erased holder have no runtime identity. Definite initialization also
+/// implies the corresponding possible initialization and cardinality.
+fn implied_observation(
     fact: &crate::analysis::facts::MayFact,
+    may: &BTreeSet<crate::analysis::facts::MayFact>,
     must: &BTreeSet<crate::analysis::facts::MustFact>,
 ) -> bool {
     use crate::analysis::facts::{CardinalityClass, InitAlternative, MayFact, MustFact};
     match *fact {
+        MayFact::HeldBy(loan, slot, None) => may.iter().any(|candidate| {
+            matches!(*candidate, MayFact::HeldBy(id, owner, _) if id == loan && owner == slot)
+        }),
         MayFact::Initialization(slot, InitAlternative::Full) => {
             must.contains(&MustFact::Full(slot))
         }

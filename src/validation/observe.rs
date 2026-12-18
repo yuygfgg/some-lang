@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::analysis::facts::{GroupMask, MayFact, MustFact};
 use crate::analysis::partitions::ObservationLabel;
 use crate::analysis::prepare::PreparedBodyShapeTable;
-use crate::analysis::shape::FieldStep;
+use crate::analysis::shape::{ContextShape, FieldStep, MemberStep};
 use crate::ids::{
     ActivationId, AllocationId, AllocationRoleId, BodyId, CellId, LoanInstanceId, LoanOriginId,
     LoanRoleId, LocalId, ProgramPoint, SlotId, StorageRoleId,
@@ -190,16 +190,19 @@ pub struct RoleInterpretation {
     field_storage: BTreeMap<SlotId, StorageRoleId>,
     field_bases: BTreeMap<SlotId, CellId>,
     field_absent: BTreeMap<SlotId, CellId>,
-    vacant_captures: BTreeSet<SlotId>,
+    member_facts: BTreeSet<MustFact>,
+    member_holders: BTreeMap<CellId, SlotId>,
     element_children: BTreeMap<SlotId, BTreeSet<SlotId>>,
     writable_slots: BTreeSet<SlotId>,
     allocation_roles: BTreeMap<AllocationId, AllocationRoleId>,
     loan_roles: BTreeMap<LoanInstanceId, LoanRoleId>,
+    task_environments: BTreeMap<LoanInstanceId, ActivationId>,
     reborrow_targets: BTreeMap<LoanInstanceId, ReborrowTarget>,
     loan_storage: BTreeMap<LoanRoleId, Vec<StorageRoleId>>,
     loan_allocation: BTreeMap<LoanRoleId, AllocationRoleId>,
     holder_slots: BTreeMap<ValueOccurrenceId, SlotId>,
     labels: Vec<ObservationLabel>,
+    array_positions: BTreeSet<usize>,
 }
 
 impl RoleInterpretation {
@@ -246,6 +249,27 @@ impl RoleInterpretation {
         }
     }
 
+    fn map_runtime_field(
+        &mut self,
+        storage: &Storage,
+        cell: CellId,
+        slot: SlotId,
+        role: Option<StorageRoleId>,
+        base_root: CellId,
+    ) {
+        self.map_field(cell, slot, role, base_root);
+        // Unindexed backing cells belong to the nearest array field. A
+        // prepared child can still refine the mapping later in this walk.
+        if let Ok(RuntimeValue::Array(_)) = storage.value(cell) {
+            for child in storage.access_footprint(cell) {
+                self.cell_slots.insert(child, slot);
+                if let Some(role) = role {
+                    self.cell_storage.insert(child, role);
+                }
+            }
+        }
+    }
+
     /// Record that a prepared field slot's current parent has no concrete child
     /// cell. The parent root is retained so the projection can distinguish an
     /// absent aggregate from a merely unresolved path.
@@ -260,6 +284,18 @@ impl RoleInterpretation {
             self.field_storage.insert(slot, storage);
         }
         self.field_absent.insert(slot, base_root);
+    }
+
+    fn map_missing_field(
+        &mut self,
+        slot: SlotId,
+        missing: MissingField,
+        storage: Option<StorageRoleId>,
+    ) {
+        self.map_field_absent(slot, missing.parent, storage);
+        if missing.inactive {
+            self.member_facts.insert(MustFact::InactivePayload(slot));
+        }
     }
 
     /// Map one reference occurrence to the slot that holds it.
@@ -468,7 +504,13 @@ impl RoleInterpretation {
                 let storage = shape.footprint(*field_slot).first().copied();
                 match resolve_field_cell(machine.storage(), base_root, &path.steps) {
                     Ok(cell) => {
-                        interpretation.map_field(cell, *field_slot, storage, base_root);
+                        interpretation.map_runtime_field(
+                            machine.storage(),
+                            cell,
+                            *field_slot,
+                            storage,
+                            base_root,
+                        );
                         if let Some(allocation_role) =
                             storage.and_then(|role| shape.storage_allocation(role))
                         {
@@ -479,7 +521,7 @@ impl RoleInterpretation {
                             }
                         }
                     }
-                    Err(parent) => interpretation.map_field_absent(*field_slot, parent, storage),
+                    Err(missing) => interpretation.map_missing_field(*field_slot, missing, storage),
                 }
             }
 
@@ -527,8 +569,23 @@ impl RoleInterpretation {
             );
         }
 
-        for (_, body) in prepared.iter() {
-            interpretation.map_closure_captures(machine.storage(), &body.shape);
+        for (_, body) in prepared
+            .iter()
+            .chain(prepared.activations.values().flatten().map(|s| (s.body, s)))
+        {
+            interpretation.map_environment_fields(machine.storage(), &body.shape);
+            for (slot, depth) in body.shape.nested_arrays() {
+                let Some(root) = interpretation.slot_root(slot) else {
+                    continue;
+                };
+                for level in 1..depth {
+                    if arrays_empty_at(machine.storage(), root, level) {
+                        interpretation
+                            .member_facts
+                            .insert(MustFact::EmptyArraysAt(slot, level));
+                    }
+                }
+            }
         }
 
         if let Some(activation) = machine.activations().last() {
@@ -546,6 +603,16 @@ impl RoleInterpretation {
                     let label = cell
                         .and_then(|cell| machine.storage().value(cell).ok())
                         .and_then(|value| match value {
+                            RuntimeValue::Array(array) => {
+                                interpretation.array_positions.insert(observation.position);
+                                uniform_variant(machine.storage(), &array.elements)
+                            }
+                            RuntimeValue::Aggregate(aggregate)
+                                if shape.element_child(observation.slot, 0).is_some() =>
+                            {
+                                interpretation.array_positions.insert(observation.position);
+                                uniform_variant(machine.storage(), &aggregate.components)
+                            }
                             RuntimeValue::Aggregate(aggregate) => aggregate.shape.variant(),
                             _ => None,
                         })
@@ -623,11 +690,50 @@ impl RoleInterpretation {
             }
         }
 
+        // Spawn supplies its own hidden environment argument. Its exclusive
+        // access belongs to the child's root activation. There is no Borrow
+        // instruction in the parent for this runtime-created reference.
+        for (task, _, stack) in machine.tasks() {
+            let Some(root) = stack
+                .first()
+                .filter(|a| a.id == task && machine.spawn_site(task).is_some())
+            else {
+                continue;
+            };
+            let Some(body) = machine.program().body(root.body) else {
+                continue;
+            };
+            let Some((env, _)) = body
+                .iter_locals()
+                .find(|(_, local)| local.role == crate::mir::LocalRole::Environment)
+            else {
+                continue;
+            };
+            let Ok(RuntimeValue::Reference(reference)) =
+                machine.storage().value(root.locals[env.index()])
+            else {
+                continue;
+            };
+            if reference.mode == RefMode::Exclusive
+                && matches!(
+                    machine.storage().value(reference.target.cell),
+                    Ok(RuntimeValue::Closure { body, .. }) if *body == root.body
+                )
+            {
+                for &loan in &reference.loans {
+                    interpretation.task_environments.insert(loan, task);
+                }
+            }
+        }
+
         let top_body = machine
             .activations()
             .last()
             .map(|activation| activation.body);
         for (instance, loan) in machine.loans().iter() {
+            if interpretation.task_environments.contains_key(&instance) {
+                continue;
+            }
             if let Some((body, point, output)) = loan.site {
                 let index = machine
                     .loans()
@@ -730,6 +836,11 @@ impl RoleInterpretation {
             .map(|(cell, slot)| (*cell, *slot))
             .collect();
         for (cell, slot) in mapped {
+            let slot = interpretation
+                .member_holders
+                .get(&cell)
+                .copied()
+                .unwrap_or(slot);
             if let Ok(RuntimeValue::Reference(reference)) = machine.storage().value(cell) {
                 interpretation.map_holder(reference.holder, slot);
             }
@@ -802,13 +913,18 @@ impl RoleInterpretation {
         })
     }
 
-    fn map_closure_captures(
-        &mut self,
-        storage: &Storage,
-        shape: &crate::analysis::shape::ContextShape,
-    ) {
+    fn map_environment_fields(&mut self, storage: &Storage, shape: &ContextShape) {
         for (&owner, slots) in shape.env_fields() {
             let Some(root) = self.slot_root(owner) else {
+                if shape.element_summaries(owner).is_none()
+                    && self
+                        .field_absent
+                        .get(&owner)
+                        .is_some_and(|cell| storage.is_live(*cell))
+                {
+                    self.member_facts
+                        .extend(slots.iter().copied().map(MustFact::vacant));
+                }
                 continue;
             };
             if !storage.is_live(root) {
@@ -820,6 +936,29 @@ impl RoleInterpretation {
                 }
                 value => value,
             };
+            if let Some(paths) = shape.element_summaries(owner) {
+                for (path, &slot) in paths {
+                    self.member_facts.extend(
+                        shape
+                            .footprint(slot)
+                            .iter()
+                            .copied()
+                            .map(MustFact::valid_storage),
+                    );
+                    let Ok(RuntimeValue::Array(array)) = &value else {
+                        continue;
+                    };
+                    let inactive = self.map_members(storage, &array.elements, path, slot);
+                    if inactive
+                        && path
+                            .iter()
+                            .any(|s| matches!(s, MemberStep::Field(FieldStep::VariantPayload(..))))
+                    {
+                        self.member_facts.insert(MustFact::InactivePayload(slot));
+                    }
+                }
+                continue;
+            }
             let fields: &[CellId] = match value {
                 Ok(RuntimeValue::Closure { fields, .. }) => fields,
                 _ => &[],
@@ -834,8 +973,59 @@ impl RoleInterpretation {
                     }
                 }
             }
-            self.vacant_captures
-                .extend(slots.iter().skip(fields.len()).copied());
+            self.member_facts.extend(
+                slots
+                    .iter()
+                    .skip(fields.len())
+                    .copied()
+                    .map(MustFact::vacant),
+            );
+        }
+    }
+
+    /// A wildcard holder denotes all matching fields. Only a different
+    /// concrete variant can exclude a payload. A moved cell cannot do so.
+    fn map_members(
+        &mut self,
+        storage: &Storage,
+        elements: &[CellId],
+        path: &[MemberStep],
+        slot: SlotId,
+    ) -> bool {
+        let mut inactive = true;
+        for &cell in elements {
+            // Visit every holder even after the first active member.
+            inactive &= self.map_member(storage, cell, path, slot);
+        }
+        inactive
+    }
+
+    fn map_member(
+        &mut self,
+        storage: &Storage,
+        cell: CellId,
+        path: &[MemberStep],
+        slot: SlotId,
+    ) -> bool {
+        match path {
+            [] => {
+                self.member_holders.insert(cell, slot);
+                false
+            }
+            [MemberStep::Field(step), rest @ ..] => {
+                match resolve_field_cell(storage, cell, std::slice::from_ref(step)) {
+                    Ok(child) => self.map_member(storage, child, rest, slot),
+                    Err(missing) => missing.inactive,
+                }
+            }
+            [MemberStep::Each, rest @ ..] => {
+                let children = match storage.value(cell) {
+                    Ok(RuntimeValue::Array(array)) => &array.elements,
+                    Ok(RuntimeValue::Aggregate(aggregate)) => &aggregate.components,
+                    _ => return false,
+                };
+                self.map_members(storage, children, rest, slot)
+            }
         }
     }
 
@@ -876,7 +1066,7 @@ impl RoleInterpretation {
             let storage_role = shape.footprint(*field_slot).first().copied();
             match resolve_field_cell(storage, base_root, &path.steps) {
                 Ok(cell) => {
-                    self.map_field(cell, *field_slot, storage_role, base_root);
+                    self.map_runtime_field(storage, cell, *field_slot, storage_role, base_root);
                     if let Some(allocation_role) =
                         storage_role.and_then(|role| shape.storage_allocation(role))
                     {
@@ -887,7 +1077,7 @@ impl RoleInterpretation {
                         }
                     }
                 }
-                Err(parent) => self.map_field_absent(*field_slot, parent, storage_role),
+                Err(missing) => self.map_missing_field(*field_slot, missing, storage_role),
             }
         }
 
@@ -963,6 +1153,8 @@ pub struct LoanObservation {
     pub instance: LoanInstanceId,
     /// The prepared role, when the instance was mapped.
     pub role: Option<LoanRoleId>,
+    /// The owning child for an implicit task environment grant.
+    pub task_environment: Option<ActivationId>,
     /// The static creation origin.
     pub origin: LoanOriginId,
     /// Shared or exclusive authority.
@@ -1006,11 +1198,13 @@ pub struct ConcreteObservation {
     pub must: MustObs,
     /// Concrete labels used to select an abstract partition, in position order.
     pub labels: Vec<ObservationLabel>,
+    /// Positions that describe a common tag across array elements.
+    pub array_positions: BTreeSet<usize>,
     /// Observed cells keyed by concrete identity.
     pub cells: BTreeMap<CellId, CellObservation>,
     /// Observed loans keyed by concrete instance identity.
     pub loans: BTreeMap<LoanInstanceId, LoanObservation>,
-    /// Number of live concrete loans with no prepared role.
+    /// Number of live loans without a prepared role or a child environment.
     pub unmapped_loans: usize,
 }
 
@@ -1106,6 +1300,11 @@ pub fn observe_with(
         .collect();
     for (&cell, &slot) in &interpretation.cell_slots {
         use crate::analysis::facts::CompletionObligation;
+        let slot = interpretation
+            .member_holders
+            .get(&cell)
+            .copied()
+            .unwrap_or(slot);
         let obligation = match machine.storage().value(cell) {
             Ok(RuntimeValue::Claim(_)) => CompletionObligation::Publish,
             Ok(RuntimeValue::Task(task)) => {
@@ -1113,6 +1312,17 @@ pub fn observe_with(
                     continue;
                 };
                 CompletionObligation::Join(body, point)
+            }
+            Ok(RuntimeValue::TaskGroup(group)) => {
+                let Some((body, point)) = machine.task_group_site(*group) else {
+                    continue;
+                };
+                for (owner, site) in machine.enrolled_sites(*group) {
+                    observation
+                        .must
+                        .insert(MustFact::Enrolled(slot, owner, site));
+                }
+                CompletionObligation::Drain(body, point)
             }
             _ => continue,
         };
@@ -1136,6 +1346,7 @@ pub fn observe_parts(
 ) -> ConcreteObservation {
     let mut observation = ConcreteObservation {
         labels: interpretation.labels().to_vec(),
+        array_positions: interpretation.array_positions.clone(),
         ..ConcreteObservation::default()
     };
     if let Some((target, role)) = interpretation.byte_pool {
@@ -1167,8 +1378,8 @@ pub fn observe_parts(
             entry.handles.insert(cell);
         }
     }
-    for slot in &interpretation.vacant_captures {
-        observation.must.insert(MustFact::vacant(*slot));
+    for &fact in &interpretation.member_facts {
+        observation.must.insert(fact);
     }
 
     let mut cells_by_slot: BTreeMap<SlotId, Vec<CellId>> = BTreeMap::new();
@@ -1206,6 +1417,11 @@ pub fn observe_parts(
             let live = storage.is_live(root);
             if let Ok(RuntimeValue::Bool(value)) = storage.value(root) {
                 observation.must.insert(MustFact::BoolValue(*slot, *value));
+            }
+            if let Ok(RuntimeValue::Array(array)) = storage.value(root) {
+                if array.elements.is_empty() {
+                    observation.must.insert(MustFact::EmptyArray(*slot));
+                }
             }
             let present = storage
                 .cell(root)
@@ -1415,7 +1631,8 @@ pub fn observe_parts(
                     .filter_map(|cell| interpretation.cell_slot(*cell))
                     .collect()
             });
-        if role.is_none() && loan.is_live() {
+        let task_environment = interpretation.task_environments.get(&instance).copied();
+        if role.is_none() && task_environment.is_none() && loan.is_live() {
             observation.unmapped_loans = observation.unmapped_loans.saturating_add(1);
         }
         observation.loans.insert(
@@ -1423,6 +1640,7 @@ pub fn observe_parts(
             LoanObservation {
                 instance,
                 role,
+                task_environment,
                 origin: loan.origin,
                 mode: loan.mode,
                 live: loan.is_live(),
@@ -1582,18 +1800,53 @@ fn derive_slot_access(
     (can_read, can_write)
 }
 
-/// On a missing child, return the closest concrete parent.
+fn arrays_empty_at(storage: &Storage, root: CellId, depth: u32) -> bool {
+    let Ok(RuntimeValue::Array(array)) = storage.value(root) else {
+        return false;
+    };
+    if depth == 0 {
+        return array.elements.is_empty();
+    }
+    array
+        .elements
+        .iter()
+        .all(|&cell| arrays_empty_at(storage, cell, depth - 1))
+}
+
+/// A prepared element family has one tag exactly when all its members agree.
+fn uniform_variant(storage: &Storage, cells: &[CellId]) -> Option<crate::ids::VariantId> {
+    let tag = |&cell| match storage.value(cell) {
+        Ok(RuntimeValue::Aggregate(aggregate)) => aggregate.shape.variant(),
+        _ => None,
+    };
+    let (first, rest) = cells.split_first()?;
+    let first = tag(first)?;
+    rest.iter()
+        .all(|cell| tag(cell) == Some(first))
+        .then_some(first)
+}
+
+struct MissingField {
+    parent: CellId,
+    inactive: bool,
+}
+
+/// On a missing child, distinguish a mismatched tag from a vacant parent.
 fn resolve_field_cell(
     storage: &Storage,
     root: CellId,
     steps: &[FieldStep],
-) -> Result<CellId, CellId> {
+) -> Result<CellId, MissingField> {
     let mut current = root;
     for step in steps {
         while let Ok(RuntimeValue::Box(handle)) = storage.value(current) {
             current = handle.payload;
         }
-        let value = storage.value(current).map_err(|_| current)?;
+        let missing = |inactive| MissingField {
+            parent: current,
+            inactive,
+        };
+        let value = storage.value(current).map_err(|_| missing(false))?;
         let child = match step {
             FieldStep::Field(field) => match value {
                 RuntimeValue::Aggregate(aggregate) => aggregate
@@ -1608,11 +1861,11 @@ fn resolve_field_cell(
                 _ => None,
             },
             FieldStep::VariantPayload(variant, position) => match value {
-                RuntimeValue::Aggregate(aggregate)
-                    if aggregate.shape.variant() == Some(*variant) =>
-                {
-                    aggregate.components.get(*position as usize)
-                }
+                RuntimeValue::Aggregate(aggregate) => match aggregate.shape.variant() {
+                    Some(actual) if actual != *variant => return Err(missing(true)),
+                    Some(_) => aggregate.components.get(*position as usize),
+                    None => None,
+                },
                 _ => None,
             },
             FieldStep::Element(index) => match value {
@@ -1621,7 +1874,7 @@ fn resolve_field_cell(
                 _ => None,
             },
         };
-        current = *child.ok_or(current)?;
+        current = *child.ok_or_else(|| missing(false))?;
     }
     Ok(current)
 }

@@ -100,53 +100,89 @@ impl ProgramSolver<'_> {
                 output.insert_join(key.clone(), caller_state.clone());
                 continue;
             };
-            let mut pending = vec![(slot, ty)];
-            let mut current = AbstractState::single(key.clone(), caller_state.clone());
-            while let Some((slot, ty)) = pending.pop() {
-                if let Some((_, point)) = site {
-                    let mut next = AbstractState::new();
-                    for (partition, base) in current.iter() {
-                        let effects =
-                            self.apply_container_drop(shape, slot, ty, base, caller.id, point)?;
-                        next.insert_join(partition.clone(), effects);
-                    }
-                    current = next;
-                }
-                if let Some(TypeKind::Nominal {
-                    definition,
-                    arguments,
-                }) = self.types.get(ty)
-                {
-                    if let Some(&destructor) = self.prepared.destructors.get(definition) {
-                        let arguments = arguments.clone();
-                        let mut next = AbstractState::new();
-                        for (partition, base) in current.iter() {
-                            let effects = self.destructor_effects(
-                                destructor, &arguments, slot, shape, base, site,
-                            )?;
-                            // A destructor can mutate storage through an
-                            // exclusive reference held in the receiver. Its
-                            // summary contains base facts but no caller tags.
-                            let mut key = partition.clone();
-                            super::super::transfer::clear_aliased_tags(shape, base, &mut key);
-                            next.insert_join(key, effects);
-                        }
-                        current = next;
-                    }
-                }
-                if site.is_some() {
-                    for &child in shape.field_children(slot).iter().rev() {
-                        if let Some(ty) = shape.field_value_type(child) {
-                            pending.push((child, ty));
-                        }
-                    }
-                }
-            }
+            let current = self.apply_value_destructors(
+                caller.id,
+                shape,
+                vec![(slot, ty)],
+                AbstractState::single(key.clone(), caller_state.clone()),
+                site,
+            )?;
             for (key, base) in current.iter() {
                 output.insert_join(key.clone(), base.clone());
             }
         }
         Ok(output)
+    }
+
+    /// A spawned closure owns the captures that remain when its body returns.
+    pub(super) fn apply_capture_destructors(
+        &mut self,
+        context: ContextId,
+        body_id: BodyId,
+        point: ProgramPoint,
+        shape: &ContextShape,
+        state: AbstractState,
+    ) -> Result<AbstractState, AnalysisFailure> {
+        let Some(environment) = shape.env_parameter() else {
+            return Ok(state);
+        };
+        let captures = shape
+            .env_field_slots(environment)
+            .iter()
+            .rev()
+            .filter_map(|&slot| shape.field_value_type(slot).map(|ty| (slot, ty)))
+            .collect();
+        self.apply_value_destructors(body_id, shape, captures, state, Some((context, point)))
+    }
+
+    fn apply_value_destructors(
+        &mut self,
+        body_id: BodyId,
+        shape: &ContextShape,
+        mut pending: Vec<(SlotId, TypeId)>,
+        mut current: AbstractState,
+        site: Option<(ContextId, ProgramPoint)>,
+    ) -> Result<AbstractState, AnalysisFailure> {
+        while let Some((slot, ty)) = pending.pop() {
+            if let Some((_, point)) = site {
+                let mut next = AbstractState::new();
+                for (partition, base) in current.iter() {
+                    let effects =
+                        self.apply_container_drop(shape, slot, ty, base, body_id, point)?;
+                    next.insert_join(partition.clone(), effects);
+                }
+                current = next;
+            }
+            if let Some(TypeKind::Nominal {
+                definition,
+                arguments,
+            }) = self.types.get(ty)
+            {
+                if let Some(&destructor) = self.prepared.destructors.get(definition) {
+                    let arguments = arguments.clone();
+                    let mut next = AbstractState::new();
+                    for (partition, base) in current.iter() {
+                        let effects = self
+                            .destructor_effects(destructor, &arguments, slot, shape, base, site)?;
+                        // A destructor can mutate storage through an
+                        // exclusive reference held in the receiver. Its
+                        // summary contains base facts but no caller tags.
+                        let mut key = partition.clone();
+                        super::super::transfer::clear_aliased_tags(shape, base, &mut key);
+                        next.insert_join(key, effects);
+                    }
+                    current = next;
+                }
+            }
+            if site.is_some() {
+                for &child in shape.field_children(slot).iter().rev() {
+                    if let Some(ty) = shape.field_value_type(child) {
+                        pending.push((child, ty));
+                    }
+                }
+            }
+        }
+        Ok(current)
     }
 
     fn destructor_effects(
@@ -173,7 +209,8 @@ impl ProgramSolver<'_> {
         if !full && !may_be_full {
             return Ok(caller_state.clone());
         }
-        let before = crate::analysis::boundary::receiver_component(caller_state, shape, slot);
+        let mut roots = BTreeSet::from([slot]);
+        let before = crate::analysis::boundary::receiver_component(caller_state, shape, &roots);
         let callee = self.enter_destructor(hook, arguments, slot, loan, shape, &before)?;
         let Some(site) = site else {
             return Ok(caller_state.clone());
@@ -188,8 +225,15 @@ impl ProgramSolver<'_> {
         } else {
             caller_state.clone()
         };
+        // Replacing a borrowed reference disconnects its former lender from
+        // the receiver. Its restored access still belongs to the caller.
+        for fact in before.may().into_iter().flatten() {
+            if let MayFact::Targets(_, target) = *fact {
+                roots.insert(target);
+            }
+        }
         for (_, exit) in data.exits.values().flat_map(|states| states.iter()) {
-            let after = crate::analysis::boundary::receiver_component(exit, shape, slot);
+            let after = crate::analysis::boundary::receiver_component(exit, shape, &roots);
             let (Some(old_may), Some(old_must), Some(new_may), Some(new_must)) =
                 (before.may(), before.must(), after.may(), after.must())
             else {
@@ -212,6 +256,11 @@ impl ProgramSolver<'_> {
         caller_state: &BaseState,
     ) -> Result<ContextId, AnalysisFailure> {
         let mut shape = self.shape_for_body(hook, arguments)?;
+        // A generic receiver can acquire concrete inline fields after
+        // the shared program schema was prepared.
+        if shape.field_children(target) != caller.field_children(target) {
+            shape.merge_foreign_field_schema(caller);
+        }
         let parameter = self.prepared.get(hook).unwrap().parameter_slots[0];
         let BaseState::Reachable { may, must } = caller_state else {
             unreachable!("reachable receiver")

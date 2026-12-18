@@ -1,0 +1,54 @@
+import ../../examples/web_notes/web as web;
+import /http as http;
+import /string as str;
+import /unwrap;
+
+// These names coincide with the generated locals before hygiene.
+@(web::routes) {
+    @(get("/items/<item>"))
+    fn request(item: i64) -> web::Reply {
+        if (item == 42) { return web::text("found"); }
+        web::empty(404)
+    }
+
+    @(delete("/items/<id>"))
+    fn number(id: i64) -> web::Reply {
+        if (id == 42) { return web::empty(204); }
+        web::empty(404)
+    }
+
+    @(get("/items/1"))
+    fn path() -> web::Reply { web::text("literal") }
+
+    @(post("/items"))
+    fn add(json: i64) -> web::Reply {
+        web::json(201, json + 1)
+    }
+}
+
+fn check(
+    method: &[u8], target: &[u8], mime: &[u8], body: &[u8],
+    status: u16, expected: &[u8], allowed: &[u8]
+) -> void {
+    let headers = [http::header("Content-Type", mime)];
+    let wire = http::encode_request(method, target, "localhost", &headers[..], body).unwrap();
+    let req = http::parse_request(&wire[..]).unwrap();
+    let reply = dispatch(&req);
+    if (reply.status != status || !str::equal(&reply.body[..], expected)) { abort(); }
+    let methods = http::find(&reply.headers[..], "Allow").unwrap_or("");
+    if (!str::equal(methods, allowed)) { abort(); }
+}
+
+fn main() -> void {
+    check("GET", "/items/1", "", "", 200, "literal", "");
+    check("DELETE", "/items/1", "", "", 405, "", "GET, HEAD");
+    check("HEAD", "/items/42?q=3", "", "", 200, "found", "");
+    check("DELETE", "/items/42", "", "", 204, "", "");
+    check("PUT", "/items/42", "", "", 405, "", "GET, HEAD, DELETE");
+    check("GET", "/items/9223372036854775808", "", "", 404, "", "");
+    check("GET", "/items/42/extra", "", "", 404, "", "");
+    check("POST", "/items", "application/json; charset=utf-8", "9", 201, "10", "");
+    check("POST", "/items", "application/json", "bad", 400, "", "");
+    check("POST", "/items", "text/plain", "9", 415, "", "");
+    print("ok\n");
+}

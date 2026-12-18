@@ -1,0 +1,127 @@
+import ./web as web;
+import /fmt as fmt;
+import /http as http;
+import /io as io;
+import /net as net;
+import /string as str;
+import /task as task;
+
+export struct Options { limit: Option<usize>; timeout_ms: u32; }
+
+export interface<C, A> fn connection(config: &C, app: &A, tcp: net::TcpStream, timeout_ms: u32) -> void;
+export interface<S -> E> fn recv(s: &mut S, buf: &mut [u8], end: io::Deadline) -> Result<usize, E>;
+export interface<S, E> fn send(s: &mut S, data: &[u8], end: io::Deadline) -> Result<void, E>;
+
+export fn listen(port: u16) -> Result<net::TcpListener, io::IoError> {
+    let addr = net::address("127.0.0.1", port)?;
+    net::listen(&addr)
+}
+
+// The optional limit counts all accepts. Finished children release their sockets
+// immediately. The scope waits for active connections on every exit path.
+export fn serve<A: Sync + web::handle, C: Sync + connection<A>>(
+    listener: &net::TcpListener, config: &C, app: &A, options: Options
+) -> Result<void, io::IoError> {
+    task::scope(|group: &mut TaskGroup| {
+        let @left = options.limit;
+        let timeout = options.timeout_ms;
+        while (true) {
+            match (left) {
+                Option::Some(0) => { break; },
+                Option::Some(n) => { left = Option::Some(n - 1); },
+                Option::None => {},
+            }
+            let tcp = net::accept(listener)?;
+            spawn_in(group, || with (stream = move tcp) {
+                connection(config, app, move stream, timeout);
+            });
+        }
+        Result::Ok(())
+    })
+}
+
+export fn fail(message: &[u8]) -> never {
+    let _ = io::write_all(io::stderr(), message);
+    abort()
+}
+
+export fn run<A: Sync + web::handle, C: Sync + connection<A>>(
+    config: &C, app: &A, scheme: &[u8], port: u16
+) -> void {
+    let listener = match (listen(port)) {
+        Result::Ok(socket) => move socket,
+        Result::Err(_) => fail("Cannot listen on the loopback address.\n"),
+    };
+    @(fmt::println) { "Listening on {}://127.0.0.1:{}/", scheme, port };
+    let options = Options { limit: Option::None, timeout_ms: 5000 };
+    match (serve(&listener, config, app, options)) {
+        Result::Ok(()) => {},
+        Result::Err(_) => fail("Cannot accept a connection.\n"),
+    }
+}
+
+fn error_status(error: http::Error) -> u16 {
+    match (error) {
+        http::Error::InvalidMessage => 400,
+        http::Error::UnexpectedEof => 400,
+        http::Error::BodyTooLarge => 413,
+        http::Error::MetadataTooLarge => 431,
+        http::Error::Unsupported => 501,
+        http::Error::InvalidRead => 500,
+        http::Error::AllocationFailed => 500,
+    }
+}
+
+fn reject<S: recv<E = _> + send<E>>(s: &mut S, status: u16, timeout_ms: u32) -> void {
+    let headers = [http::header("Connection", "close")];
+    match (http::encode_response(status, "", &headers[..], "")) {
+        Result::Ok(wire) => { let _ = send::<E>(s, &wire[..], io::deadline_after_ms(timeout_ms)); },
+        Result::Err(_) => {},
+    }
+}
+
+fn encode(@reply: web::Reply, head: bool, close: bool) -> Result<Array<u8>, http::Error> {
+    // Only the server can decide whether to read the next request.
+    if (reply.status < 200) { return Result::Err(http::Error::InvalidMessage); }
+    match (http::find(&reply.headers[..], "Connection")) {
+        Option::Some(_) => { return Result::Err(http::Error::InvalidMessage); },
+        Option::None => {},
+    }
+    if (close) { push(&mut reply.headers, http::header("Connection", "close")); }
+    if (head) {
+        http::encode_head_response(reply.status, "", &reply.headers[..], len(&reply.body[..]))
+    } else {
+        http::encode_response(reply.status, "", &reply.headers[..], &reply.body[..])
+    }
+}
+
+export fn session<S: recv<E = _> + send<E>, A: web::handle>(
+    s: &mut S, app: &A, timeout_ms: u32
+) -> void {
+    // Keep any bytes already read from the next request on this connection.
+    let @reader = http::reader_with_limits(http::Limits { metadata: 8192, body: 65536 });
+    let requests: usize = 100;
+    for (i in 0..requests) {
+        let end = io::deadline_after_ms(timeout_ms);
+        let next = http::read_request(&mut reader, |buf: &mut [u8]| with (sock = &mut *s, until = end) {
+            recv::<E>(&mut *sock, buf, until)
+        });
+        let req = match (move next) {
+            Result::Ok(Option::Some(request)) => move request,
+            Result::Ok(Option::None) => { return; },
+            Result::Err(http::ReadError::Transport(_)) => { return; },
+            Result::Err(http::ReadError::Http(e)) => { reject(s, error_status(e), timeout_ms); return; },
+        };
+        let close = !req.keep_alive || i + 1 == requests;
+        let head = str::equal(&req.method[..], "HEAD");
+        let wire = match (encode(web::handle(app, &req), head, close)) {
+            Result::Ok(bytes) => move bytes,
+            Result::Err(_) => { reject(s, 500, timeout_ms); return; },
+        };
+        match (send::<E>(&mut *s, &wire[..], io::deadline_after_ms(timeout_ms))) {
+            Result::Ok(()) => {},
+            Result::Err(_) => { return; },
+        }
+        if (close) { return; }
+    }
+}

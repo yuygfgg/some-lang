@@ -207,6 +207,14 @@ pub struct ForeignBinding {
     /// The C symbol before module binding qualifies the source name.
     pub symbol: String,
     pub no_park: bool,
+    /// The foreign implementation needs no thread identity between calls.
+    pub no_affinity: bool,
+}
+
+impl ForeignBinding {
+    pub(crate) fn pins_task(&self) -> bool {
+        !self.runtime && !self.no_affinity
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

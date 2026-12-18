@@ -346,18 +346,44 @@ impl SourceMap {
         Some(span)
     }
 
-    /// Original ranges copied verbatim into an expanded module. An editor can
-    /// use these to distinguish preserved language input from opaque DSL text.
+    /// Original ranges copied verbatim into an expanded module, in output order.
+    /// A later round can copy a range that straddles several earlier fragments.
+    /// Follow each overlapping piece separately and skip generated text.
     pub fn copied_spans(&self, file: FileId) -> impl Iterator<Item = Span> + '_ {
-        self.file(file)
-            .into_iter()
-            .flat_map(|source| &source.origins)
-            .filter_map(|part| {
-                let OriginKind::Copied(span) = part.kind else {
-                    return None;
-                };
-                self.copied_span(span)
-            })
+        let mut pending = Vec::new();
+        if let Some(source) = self
+            .file(file)
+            .filter(|s| !s.is_empty() && !s.origins.is_empty())
+        {
+            pending.push(Span::new(file, 0, source.len() as u32));
+        }
+        std::iter::from_fn(move || {
+            while let Some(span) = pending.pop() {
+                let origins = &self.file(span.file)?.origins;
+                if origins.is_empty() {
+                    return Some(span);
+                }
+                let start = span.start as usize;
+                let end = span.end as usize;
+                let first = origins.partition_point(|part| part.range.end <= start);
+                let last = origins.partition_point(|part| part.range.start < end);
+                for part in origins[first..last].iter().rev() {
+                    let OriginKind::Copied(original) = part.kind else {
+                        continue;
+                    };
+                    let lo = start.max(part.range.start) - part.range.start;
+                    let hi = end.min(part.range.end) - part.range.start;
+                    if lo < hi && original.file < span.file {
+                        pending.push(Span::new(
+                            original.file,
+                            original.start + lo as u32,
+                            original.start + hi as u32,
+                        ));
+                    }
+                }
+            }
+            None
+        })
     }
 
     pub fn file_name(&self, id: FileId) -> Option<&str> {
@@ -469,6 +495,47 @@ mod tests {
             sources.span_text(Span::new(FileId::from_u32(99), 0, 1)),
             None
         );
+    }
+
+    #[test]
+    fn a_copy_across_earlier_origins_keeps_only_the_overlapping_source_bytes() {
+        let mut map = SourceMap::new();
+        let source = map.add_file("original", "first second").unwrap();
+        let first = map
+            .add_expanded_file(
+                "round 1".into(),
+                "second+first".into(),
+                vec![
+                    Origin {
+                        range: 0..6,
+                        kind: OriginKind::Copied(Span::new(source, 6, 12)),
+                    },
+                    Origin {
+                        range: 6..7,
+                        kind: OriginKind::Generated(Span::new(source, 5, 6)),
+                    },
+                    Origin {
+                        range: 7..12,
+                        kind: OriginKind::Copied(Span::new(source, 0, 5)),
+                    },
+                ],
+            )
+            .unwrap();
+        let second = map
+            .add_expanded_file(
+                "round 2".into(),
+                "ond+fi".into(),
+                vec![Origin {
+                    range: 0..6,
+                    kind: OriginKind::Copied(Span::new(first, 3, 9)),
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            map.copied_spans(second).collect::<Vec<_>>(),
+            [Span::new(source, 9, 12), Span::new(source, 0, 2)]
+        );
+        assert!(map.copied_span(Span::new(second, 0, 6)).is_none());
     }
 
     #[test]

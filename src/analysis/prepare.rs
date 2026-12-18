@@ -16,8 +16,8 @@ use crate::analysis::partitions::ObservationLabel;
 use crate::analysis::query::ExitObligation;
 use crate::analysis::shape::{
     BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
-    GeneratorInternalRoles, LoanOriginSite, MatrixGroupRoles, MatrixRoles, OwnershipConvention,
-    ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles, StorageOriginSite,
+    GeneratorInternalRoles, LoanOriginSite, MatrixGroupRoles, MatrixRoles, MemberStep,
+    OwnershipConvention, ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles, StorageOriginSite,
 };
 use crate::ids::{
     AllocationRoleId, BlockId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx,
@@ -526,7 +526,7 @@ fn finish_shape(
                     depth += 1;
                     item = inner;
                 }
-                builder.array_with_depth(slot, depth)
+                builder.array_with_depth(slot, depth, Some(ty))
             }
             Some(BuiltinType::Claim) => builder.claim_slot(slot),
             Some(BuiltinType::Matrix) => builder.matrix_slot(slot),
@@ -559,11 +559,31 @@ fn finish_shape(
         {
             borrowed_types.insert(ty);
         }
-        if reference_mode(types, ty).is_none() {
+        if reference_mode(types, ty).is_none()
+            && !matches!(
+                types.get(ty),
+                Some(TypeKind::Function(_) | TypeKind::Closure { .. })
+            )
+            && !matches!(
+                nominal_builtin(types, definitions, ty),
+                Some(BuiltinType::Task | BuiltinType::TaskGroup | BuiltinType::Claim)
+            )
+        {
             continue;
         }
-        let mut current = slot;
+        // A length-erased array stores projected reference fields on its
+        // member summaries. An enclosing enum still selects the array,
+        // including the case where a unit variant owns no array at all.
+        let mut current = builder.shape.summary_owner(slot).unwrap_or(slot);
         while let Some(parent) = builder.shape.field_parent(current) {
+            if builder
+                .shape
+                .field_path(current)
+                .and_then(|path| path.steps.last())
+                .is_some_and(|step| step.variant().is_some())
+            {
+                builder.shape.resource_payloads.insert(current);
+            }
             if !ancestors.insert(parent) {
                 break;
             }
@@ -637,11 +657,22 @@ fn finish_shape(
     shape
 }
 
-fn closure_generic_params(body: &TypedBody, types: &TypeInterner) -> Vec<GenericParamId> {
+fn closure_generic_params(
+    body: &TypedBody,
+    types: &TypeInterner,
+    definitions: &Definitions,
+) -> Vec<GenericParamId> {
     let mut params = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for (_, declaration) in body.iter_locals() {
         collect_type_generic_params(types, declaration.ty, &mut params, &mut seen);
+    }
+    // A capture can require a concrete destructor even when the closure
+    // body never reads the value and no local mentions its type.
+    for index in 0..definitions.closure_capture_count(body.id).unwrap_or(0) {
+        if let Some(ty) = definitions.closure_capture_type(body.id, index as u32) {
+            collect_type_generic_params(types, ty, &mut params, &mut seen);
+        }
     }
     params.into_iter().collect()
 }
@@ -1011,6 +1042,7 @@ fn analyze_array_lengths(
 ) -> BTreeMap<SlotId, u64> {
     let mut lengths_by_local: BTreeMap<LocalId, u64> = BTreeMap::new();
     let mut sources: BTreeMap<LocalId, Vec<LengthSource>> = BTreeMap::new();
+    let mut resizable = BTreeSet::new();
     for (local, declaration) in body.iter_locals() {
         let Some((_, fixed)) = array_shape(types, definitions, declaration.ty) else {
             continue;
@@ -1032,6 +1064,18 @@ fn analyze_array_lengths(
     }
     for (_, block) in body.iter_blocks() {
         for operation in &block.operations {
+            // A grant to the handle can change the length. A grant to an
+            // element or a slice can change values but cannot resize it.
+            if let OperationKind::Borrow {
+                source,
+                mode: RefMode::Exclusive,
+                ..
+            } = operation.kind
+            {
+                if let Some(local) = direct_local_of_place(body, source) {
+                    resizable.insert(local);
+                }
+            }
             match &operation.kind {
                 OperationKind::Construct {
                     kind,
@@ -1115,16 +1159,16 @@ fn analyze_array_lengths(
         }
     }
 
-    // A pushed record can add a new implementation to any of its
-    // callable fields. Use the same field summaries for the whole array
-    // and all subsequent moves, even if its initial prefix was known.
+    // A helper can push through an exclusive argument. Reserve member
+    // summaries for that case and for a push in this body, even when
+    // the initial prefix was empty.
     let mut poisoned = mutated_array_roots(body, definitions, |kind, root| {
-        kind == IntrinsicKind::Push
+        matches!(kind, None | Some(IntrinsicKind::Push))
             && body
                 .local_type(root)
                 .and_then(|&ty| array_shape(types, definitions, ty))
                 .is_some_and(|(element, _)| {
-                    callable_paths(types, definitions, element)
+                    MemberLayout::for_type(types, definitions, element)
                         .is_none_or(|paths| !paths.is_empty())
                 })
     });
@@ -1159,7 +1203,13 @@ fn analyze_array_lengths(
             for event in events {
                 let candidate = match event {
                     LengthSource::Constant(value) => Some(*value),
-                    LengthSource::Local(source) => lengths_by_local.get(source).copied(),
+                    LengthSource::Local(source) => {
+                        // A moved handle may have grown beyond its prepared prefix.
+                        if resizable.contains(source) {
+                            changed |= resizable.insert(*local);
+                        }
+                        lengths_by_local.get(source).copied()
+                    }
                     LengthSource::Other => None,
                 };
                 match candidate {
@@ -1197,8 +1247,8 @@ fn analyze_array_lengths(
     // monotone set of possible roots: a rebinding can mention several roots,
     // and the propagation must not oscillate between two sequential writes.
     let mutated = mutated_array_roots(body, definitions, |kind, root| match kind {
-        IntrinsicKind::Clear => true,
-        IntrinsicKind::Remove => {
+        Some(IntrinsicKind::Clear) => true,
+        Some(IntrinsicKind::Remove) => {
             let element = body
                 .local_type(root)
                 .and_then(|ty| array_shape(types, definitions, *ty))
@@ -1214,17 +1264,8 @@ fn analyze_array_lengths(
         lengths_by_local.remove(&local);
     }
 
-    // A single direct initializer fixes the length of an immutable binding.
-    // Such bindings cannot be borrowed exclusively. A moved-in array could
-    // already have grown beyond its prepared prefix.
     for (&local, &length) in &lengths_by_local {
-        if body.local(local).is_some_and(|decl| {
-            decl.role == LocalRole::Binding
-                && decl.binding_mutability == crate::mir::BindingMutability::Immutable
-        }) && matches!(
-            sources.get(&local).map(Vec::as_slice),
-            Some([LengthSource::Constant(_)])
-        ) {
+        if !resizable.contains(&local) {
             fixed_lengths.insert(local_slots[&local], length);
         }
     }
@@ -1318,6 +1359,7 @@ fn construct_field_steps(
 /// Each array element has its own path, so rows can have different lengths.
 fn analyze_array_path_lengths(
     body: &TypedBody,
+    types: &TypeInterner,
     definitions: &Definitions,
     local_slots: &BTreeMap<LocalId, SlotId>,
 ) -> BTreeMap<(SlotId, Vec<FieldStep>), u64> {
@@ -1393,11 +1435,13 @@ fn analyze_array_path_lengths(
         }
     }
 
-    let mutated = mutated_array_roots(body, definitions, |kind, _| {
-        matches!(
-            kind,
-            IntrinsicKind::Push | IntrinsicKind::Remove | IntrinsicKind::Clear
-        )
+    let mutated = mutated_array_roots(body, definitions, |kind, root| match kind {
+        Some(IntrinsicKind::Push | IntrinsicKind::Remove | IntrinsicKind::Clear) => true,
+        None => body.local_type(root).is_some_and(|&ty| {
+            MemberLayout::for_type(types, definitions, ty)
+                .is_none_or(|fields| fields.keys().any(|path| path.contains(&MemberStep::Each)))
+        }),
+        _ => false,
     });
     let mut maps = BTreeMap::new();
     loop {
@@ -1508,28 +1552,32 @@ fn reference_root_aliases(body: &TypedBody) -> BTreeMap<LocalId, BTreeSet<LocalI
     roots
 }
 
-/// Array roots mutated by push/remove/clear, including literals transferred
-/// into a mutated binding.
+/// Follow exclusive arguments back to their storage roots and initializers.
+/// An ordinary call has no intrinsic kind and can change the array in a helper.
 fn mutated_array_roots(
     body: &TypedBody,
     definitions: &Definitions,
-    invalidates: impl Fn(IntrinsicKind, LocalId) -> bool,
+    invalidates: impl Fn(Option<IntrinsicKind>, LocalId) -> bool,
 ) -> BTreeSet<LocalId> {
     let reference_roots = reference_root_aliases(body);
     let mut mutated: BTreeSet<LocalId> = BTreeSet::new();
     for (_, block) in body.iter_blocks() {
         let TerminatorKind::Call {
-            target: CallTarget::Intrinsic(intrinsic),
-            arguments,
-            ..
+            target, arguments, ..
         } = &block.terminator.kind
         else {
             continue;
         };
-        let Some(intrinsic) = definitions.intrinsic(*intrinsic) else {
-            continue;
+        let kind = match target {
+            CallTarget::Intrinsic(id) => definitions.intrinsic(*id).map(|i| i.intrinsic_kind),
+            _ => None,
         };
         for argument in arguments {
+            if argument.convention.reference_mode() != Some(RefMode::Exclusive)
+                && !argument.convention.is_vacant()
+            {
+                continue;
+            }
             let Some(local) = argument.operand.as_local() else {
                 continue;
             };
@@ -1538,7 +1586,7 @@ fn mutated_array_roots(
                     roots
                         .iter()
                         .copied()
-                        .filter(|root| invalidates(intrinsic.intrinsic_kind, *root)),
+                        .filter(|root| invalidates(kind, *root)),
                 );
             }
         }
@@ -1574,11 +1622,10 @@ const MAX_FIELD_DEPTH: usize = 32;
 /// index selection can conservatively expose every element's captures.
 fn env_bearing_value_type(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> bool {
     let ty = environment_element_type(types, definitions, ty);
-    nominal_builtin(types, definitions, ty) == Some(BuiltinType::Task)
-        || matches!(
-            types.get(ty),
-            Some(TypeKind::Function(_) | TypeKind::Closure { .. })
-        )
+    matches!(
+        types.get(ty),
+        Some(TypeKind::Function(_) | TypeKind::Closure { .. })
+    )
 }
 
 /// A captured array of callbacks needs the same environment as a local
@@ -1772,6 +1819,7 @@ impl EnvironmentLayout {
                 .convention(slot, OwnershipConvention::OrdinaryValue);
             if let Some(ty) = child.ty {
                 slot_types.insert(slot, ty);
+                builder.shape.field_value_types.insert(slot, ty);
             }
             if !child.fields.is_empty() {
                 child.allocate(slot, roles, builder, slot_types)?;
@@ -1844,7 +1892,12 @@ fn prepare_array_edit_lengths(
                             )
                         ) || matches!(
                             nominal_builtin(types, definitions, *element),
-                            Some(BuiltinType::Box | BuiltinType::Task | BuiltinType::Claim)
+                            Some(
+                                BuiltinType::Box
+                                    | BuiltinType::Task
+                                    | BuiltinType::Claim
+                                    | BuiltinType::TaskGroup
+                            )
                         ))
                 })
                 .map(|_| id)
@@ -1932,11 +1985,17 @@ fn prepare_array_edit_lengths(
                 | OperationKind::StorageLive(_)
                 | OperationKind::StorageDead(_) => {}
                 _ => {
+                    // A final move preserves the prefix of proven edits on
+                    // the old owner. The destination gets its own layout.
+                    let consumed = match op.kind {
+                        OperationKind::Move { source, .. } => direct_local_of_place(body, source),
+                        _ => None,
+                    };
                     let mut observe = |id: LocalId| {
                         if let Some(base) = borrowed.get(&id) {
                             escaped.insert(*base);
                         }
-                        if candidates.contains(&id) {
+                        if Some(id) != consumed && candidates.contains(&id) {
                             escaped.insert(id);
                         }
                     };
@@ -2020,58 +2079,178 @@ struct ArrayLayout {
     indexed_references: BTreeMap<(SlotId, Vec<FieldStep>), BTreeSet<u64>>,
 }
 
-/// Collect callable fields without crossing another allocation. Only
-/// their paths and captures must survive when an array loses its indices.
-fn callable_paths(
-    types: &TypeInterner,
-    defs: &Definitions,
-    ty: TypeId,
-) -> Option<BTreeMap<Vec<FieldStep>, TypeId>> {
-    let mut paths = BTreeMap::new();
-    let mut remaining = DEFAULT_MAX_INLINE_ARRAY_ELEMENTS;
-    collect_callable_paths(types, defs, ty, &mut Vec::new(), &mut paths, &mut remaining)?;
-    Some(paths)
+/// An array can lose every index while keeping its member fields distinct.
+/// A nested array adds one wildcard. Recursive allocation paths stop at the
+/// first repeated type and retain the residual state on the owner.
+struct MemberLayout<'a> {
+    types: &'a TypeInterner,
+    definitions: &'a Definitions,
+    ancestors: Vec<TypeId>,
+    path: Vec<MemberStep>,
+    fields: BTreeMap<Vec<MemberStep>, Option<TypeId>>,
+    remaining: usize,
 }
 
-fn collect_callable_paths(
-    types: &TypeInterner,
-    defs: &Definitions,
-    ty: TypeId,
-    path: &mut Vec<FieldStep>,
-    out: &mut BTreeMap<Vec<FieldStep>, TypeId>,
-    remaining: &mut usize,
-) -> Option<()> {
-    *remaining = remaining.checked_sub(1)?;
-    if path.len() >= MAX_FIELD_DEPTH {
-        return None;
+impl<'a> MemberLayout<'a> {
+    fn for_type(
+        types: &'a TypeInterner,
+        definitions: &'a Definitions,
+        ty: TypeId,
+    ) -> Option<BTreeMap<Vec<MemberStep>, Option<TypeId>>> {
+        let mut layout = Self {
+            types,
+            definitions,
+            ancestors: Vec::new(),
+            path: Vec::new(),
+            fields: BTreeMap::new(),
+            remaining: DEFAULT_MAX_INLINE_ARRAY_ELEMENTS,
+        };
+        layout.collect(ty)?;
+        Some(layout.fields)
     }
-    match types.get(ty) {
-        Some(TypeKind::Function(_) | TypeKind::Closure { .. }) if !path.is_empty() => {
-            out.insert(path.clone(), ty);
+
+    /// Allocate holders in field order. Only callables need additional
+    /// capture slots. All holders share the same preparation budget.
+    fn allocate(
+        types: &'a TypeInterner,
+        definitions: &'a Definitions,
+        element: TypeId,
+        owner: SlotId,
+        roles: &mut BodyRoleAllocator<'_>,
+        builder: &mut ContextShapeBuilder,
+        local_types: &mut BTreeMap<SlotId, TypeId>,
+    ) -> Result<(), PrepareError> {
+        let paths =
+            Self::for_type(types, definitions, element).ok_or(PrepareError::EnvironmentTooLarge)?;
+        if paths.is_empty() {
+            return Ok(());
         }
-        Some(TypeKind::Tuple(fields)) => {
-            for (i, &child) in fields.iter().enumerate() {
-                path.push(FieldStep::Tuple(i as u32));
-                collect_callable_paths(types, defs, child, path, out, remaining)?;
-                path.pop();
+        let mut remaining = DEFAULT_MAX_INLINE_ARRAY_ELEMENTS - paths.len();
+        let mut captures = None;
+        let mut layout = EnvironmentLayout::default();
+        for &ty in paths.values() {
+            let mut child = if matches!(
+                ty.and_then(|ty| types.get(ty)),
+                Some(TypeKind::Function(_) | TypeKind::Closure { .. })
+            ) {
+                let (bodies, depth) = captures.get_or_insert_with(|| {
+                    let bodies = definitions.closure_bodies();
+                    let depth = EnvironmentLayout::depth_limit(types, definitions, &bodies);
+                    (bodies, depth)
+                });
+                EnvironmentLayout::for_bodies(
+                    types,
+                    definitions,
+                    bodies,
+                    bodies,
+                    *depth,
+                    &mut remaining,
+                )?
+            } else {
+                EnvironmentLayout::default()
+            };
+            child.ty = ty;
+            layout.fields.push(child);
+        }
+        layout.allocate(owner, roles, builder, local_types)?;
+        let slots = builder.shape.env_field_slots(owner);
+        let members: BTreeMap<_, _> = paths.into_keys().zip(slots.iter().copied()).collect();
+        builder
+            .shape
+            .summary_owners
+            .extend(members.values().map(|&slot| (slot, owner)));
+        builder.shape.element_summaries.insert(owner, members);
+        Ok(())
+    }
+
+    fn descend(&mut self, step: MemberStep, ty: TypeId) -> Option<()> {
+        self.path.push(step);
+        let fields = self.fields.len();
+        self.collect(ty)?;
+        // An outer tag can be present even when its nested resource is
+        // absent. The enclosing payload needs a tag marker only.
+        if matches!(step, MemberStep::Field(FieldStep::VariantPayload(..)))
+            && fields != self.fields.len()
+        {
+            self.fields.entry(self.path.clone()).or_insert(None);
+        }
+        self.path.pop();
+        Some(())
+    }
+
+    fn collect(&mut self, ty: TypeId) -> Option<()> {
+        if self.ancestors.contains(&ty) {
+            return Some(());
+        }
+        self.remaining = self.remaining.checked_sub(1)?;
+        if self.path.len() >= MAX_FIELD_DEPTH {
+            return None;
+        }
+        self.ancestors.push(ty);
+        match self.types.get(ty) {
+            Some(TypeKind::Reference { .. })
+                if self.path.iter().any(|s| matches!(s, MemberStep::Field(_))) =>
+            {
+                self.fields.insert(self.path.clone(), Some(ty));
             }
-        }
-        Some(TypeKind::Nominal { definition, .. }) => {
-            if let Some(fields) = defs.type_def(*definition).and_then(|d| d.fields()) {
-                for field in fields {
-                    if let Some(child) =
-                        projected_value_type(types, defs, ty, &Projection::Field(field.id))
-                    {
-                        path.push(FieldStep::Field(field.id));
-                        collect_callable_paths(types, defs, child, path, out, remaining)?;
-                        path.pop();
+            Some(TypeKind::Function(_) | TypeKind::Closure { .. }) => {
+                if !self.path.is_empty() {
+                    self.fields.insert(self.path.clone(), Some(ty));
+                }
+            }
+            Some(TypeKind::Tuple(fields)) => {
+                for (i, &child) in fields.iter().enumerate() {
+                    self.descend(MemberStep::Field(FieldStep::Tuple(i as u32)), child)?;
+                }
+            }
+            Some(TypeKind::InlineArray { element, .. }) => {
+                self.descend(MemberStep::Each, *element)?;
+            }
+            Some(TypeKind::Nominal {
+                definition,
+                arguments,
+            }) => {
+                let decl = self.definitions.type_def(*definition)?;
+                match decl.builtin() {
+                    Some(BuiltinType::Task | BuiltinType::Claim | BuiltinType::TaskGroup) => {
+                        if !self.path.is_empty() {
+                            self.fields.insert(self.path.clone(), Some(ty));
+                        }
+                    }
+                    Some(BuiltinType::Array) => {
+                        self.descend(MemberStep::Each, *arguments.first()?)?
+                    }
+                    _ => {
+                        for field in decl.fields().into_iter().flatten() {
+                            let selector = Projection::Field(field.id);
+                            if let Some(child) =
+                                projected_value_type(self.types, self.definitions, ty, &selector)
+                            {
+                                self.descend(MemberStep::Field(FieldStep::Field(field.id)), child)?;
+                            }
+                        }
+                        for variant in decl.variants().into_iter().flatten() {
+                            for i in 0..variant.payload.len() as u32 {
+                                let selector = Projection::VariantPayload(variant.id, i);
+                                if let Some(child) = projected_value_type(
+                                    self.types,
+                                    self.definitions,
+                                    ty,
+                                    &selector,
+                                ) {
+                                    let step = FieldStep::VariantPayload(variant.id, i);
+                                    self.descend(MemberStep::Field(step), child)?;
+                                }
+                            }
+                        }
                     }
                 }
             }
+            _ => {}
         }
-        _ => {}
+        self.ancestors.pop();
+        Some(())
     }
-    Some(())
 }
 
 /// Allocate the finite inline child layout of one aggregate type.
@@ -2188,31 +2367,15 @@ fn allocate_field_schema(
                         );
                     }
                 } else {
-                    let paths = callable_paths(types, definitions, element)
-                        .ok_or(PrepareError::EnvironmentTooLarge)?;
-                    if !paths.is_empty() {
-                        let mut layout = EnvironmentLayout::default();
-                        // All fields share one bounded preparation budget.
-                        let mut remaining = DEFAULT_MAX_INLINE_ARRAY_ELEMENTS - paths.len();
-                        let bodies = definitions.closure_bodies();
-                        let depth = EnvironmentLayout::depth_limit(types, definitions, &bodies);
-                        for &ty in paths.values() {
-                            let mut child = EnvironmentLayout::for_bodies(
-                                types,
-                                definitions,
-                                &bodies,
-                                &bodies,
-                                depth,
-                                &mut remaining,
-                            )?;
-                            child.ty = Some(ty);
-                            layout.fields.push(child);
-                        }
-                        layout.allocate(parent, roles, &mut builder, local_types)?;
-                        let slots = builder.shape.env_field_slots(parent);
-                        let members = paths.into_keys().zip(slots.iter().copied()).collect();
-                        builder.shape.element_callables.insert(parent, members);
-                    }
+                    MemberLayout::allocate(
+                        types,
+                        definitions,
+                        element,
+                        parent,
+                        roles,
+                        &mut builder,
+                        local_types,
+                    )?;
                 }
             } else if declaration.builtin() == Some(BuiltinType::Claim) {
                 if let Some(payload) = arguments.first() {
@@ -3385,7 +3548,7 @@ pub fn prepare_body_shape_with_constants(
         &local_slots,
         &mut builder.shape.fixed_array_lengths,
     );
-    let array_path_lengths = analyze_array_path_lengths(body, definitions, &local_slots);
+    let array_path_lengths = analyze_array_path_lengths(body, types, definitions, &local_slots);
     if let Some(constants) = constants {
         builder.shape.boolean_literals = constants
             .iter()
@@ -3868,11 +4031,10 @@ pub fn prepare_body_shape_with_constants(
     // Closure signatures live in the program signature table rather than the
     // declaration table. A closure body inherits its enclosing generic scope,
     // but its signature id can collide with an unrelated declaration entry, so
-    // it must not be read through `Definitions`. The parameters actually used
-    // by the body are recoverable from its local types and are sufficient for
-    // instantiation and callable dispatch.
+    // it must not be read through `Definitions`. Recover the parameters
+    // from the local and capture types.
     let generic_params = if body.kind == BodyKind::Closure {
-        closure_generic_params(body, types)
+        closure_generic_params(body, types, definitions)
     } else {
         definitions
             .signatures()

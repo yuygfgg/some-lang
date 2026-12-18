@@ -3,6 +3,7 @@
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,14 @@ def run(cwd, args, stdin="", status=0):
     return result
 
 
-def verify(compiler, native, files, stdin, expected, error):
+def verify(compiler, native, page, files, stdin, expected, error):
     with tempfile.TemporaryDirectory(prefix="some-tutorial-") as tmp:
         cwd = Path(tmp)
+        # A reference example can import modules next to its page. Keep the
+        # run isolated and let files declared by the example take precedence.
+        for module in page.parent.glob("*.lang"):
+            if module.name not in files:
+                shutil.copyfile(module, cwd / module.name)
         args = ["main.lang"]
         for name, source in files.items():
             (cwd / name).write_text(source, encoding="utf-8")
@@ -85,7 +91,7 @@ def main():
         for where, *case in examples(page):
             count += 1
             try:
-                verify(str(options.compiler.resolve()), options.native, *case)
+                verify(str(options.compiler.resolve()), options.native, page, *case)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 print(f"FAIL {where} {exc}", file=sys.stderr)
                 failed += 1

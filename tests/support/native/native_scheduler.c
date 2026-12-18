@@ -1,7 +1,9 @@
 // Exercise wait registration and publication at points that source code cannot
 // select. The task entry below uses the same checked assembly gate as a program.
+#define _POSIX_C_SOURCE 200809L
 #include "scheduler.c"
 #include <assert.h>
+#include <fenv.h>
 #include <time.h>
 
 extern void sl_test_entry(void *, void *, void **);
@@ -32,7 +34,7 @@ static sl_task_stack *wait_on_root(script *s) {
 
 static sl_task_stack *observe_cycle(script *s) {
     assert(s->calls == 0);
-    scheduler *pool = running->owner->pool;
+    scheduler *pool = running->pool;
     pthread_mutex_lock(&pool->lock);
     assert(pool->live == 3 && pool->waiting_for_join == 2);
     pthread_mutex_unlock(&pool->lock);
@@ -60,7 +62,7 @@ static void *later_wake(void *arg) {
 }
 
 static sl_task_stack *event_races(script *s) {
-    scheduler *pool = running->owner->pool;
+    scheduler *pool = running->pool;
     sl_task_stack *ticket = NULL;
     if (s->calls == 0) {
         void *early = some_event_new();
@@ -74,7 +76,10 @@ static sl_task_stack *event_races(script *s) {
         some_event_signal(immediate);
         some_event_signal(immediate);
         some_event_release(immediate);
+        pthread_mutex_lock(&pool->lock);
         assert(ticket && pool->event_parks == 1 && pool->wakes == 1);
+        assert(running->state == RESCHEDULE && !pool->queued);
+        pthread_mutex_unlock(&pool->lock);
     } else if (s->calls == 1) {
         void *source = some_event_new();
         ticket = sl_scheduler_wait_event(source);
@@ -100,30 +105,32 @@ typedef struct {
 
 static sl_task_stack *publisher(script *s) {
     assert(s->calls == 0);
-    scheduler *pool = running->owner->pool;
+    scheduler *pool = running->pool;
     assert(!pthread_equal(pthread_self(), parent_thread));
     pthread_mutex_lock(&pool->lock);
     child_started = true;
     pthread_cond_signal(&started);
-    while (!running->joiner)
+    while (!running->done.waiter)
         checked(pthread_cond_wait(&registered, &pool->lock));
     pthread_mutex_unlock(&pool->lock);
     published = 42;
     task_result result = {7, {1, 2, 3, UINT64_MAX}};
-    assert((uintptr_t)running->stack.out % _Alignof(task_result) == 0);
-    memcpy(running->stack.out, &result, sizeof(result));
+    assert((uintptr_t)current_frame()->stack.out % _Alignof(task_result) == 0);
+    memcpy(current_frame()->stack.out, &result, sizeof(result));
     return NULL;
 }
 
 static sl_task_stack *parallel_join(script *s) {
     if (s->calls == 0) {
+        sl_scheduler_pin();
+        sl_scheduler_pin();
         parent_thread = pthread_self();
         static script child_script = { publisher };
         child = sl_scheduler_spawn(sl_test_entry, sizeof(task_result), &child_script);
-        scheduler *pool = running->owner->pool;
+        scheduler *pool = running->pool;
         pthread_mutex_lock(&pool->lock);
         while (!child_started) checked(pthread_cond_wait(&started, &pool->lock));
-        sl_task_stack *ticket = join_locked(pool, child);
+        sl_task_stack *ticket = join_locked(pool, &child->done);
         pthread_cond_signal(&registered);
         pthread_mutex_unlock(&pool->lock);
         assert(ticket);
@@ -136,6 +143,261 @@ static sl_task_stack *parallel_join(script *s) {
     assert(result.tag == 7 && result.payload[0] == 1 && result.payload[1] == 2 &&
            result.payload[2] == 3 && result.payload[3] == UINT64_MAX);
     return NULL;
+}
+
+// Force the first worker to run a different task across the wake. No timeout
+// or scheduling preference participates in the ordering.
+static pthread_mutex_t barrier = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t progress = PTHREAD_COND_INITIALIZER;
+static unsigned phase;
+static void *resume_event;
+static sl_task *relay, *blocker;
+
+static void advance(unsigned next) {
+    pthread_mutex_lock(&barrier);
+    assert(next == phase + 1);
+    phase = next;
+    checked(pthread_cond_broadcast(&progress));
+    pthread_mutex_unlock(&barrier);
+}
+
+static void await_phase(unsigned next) {
+    pthread_mutex_lock(&barrier);
+    while (phase < next) checked(pthread_cond_wait(&progress, &barrier));
+    pthread_mutex_unlock(&barrier);
+}
+
+static sl_task_stack *wake_on_second_worker(script *s) {
+    assert(!s->calls && !pthread_equal(pthread_self(), parent_thread));
+    advance(1);
+    await_phase(2);
+    if (resume_event) {
+        some_event_signal(resume_event);
+        some_event_signal(resume_event);
+    }
+    return NULL;
+}
+
+static sl_task_stack *occupy_first_worker(script *s) {
+    assert(!s->calls && pthread_equal(pthread_self(), parent_thread));
+    advance(2);
+    await_phase(3);
+    return NULL;
+}
+
+static void start_handoff(void *out, void *env, void **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    parent_thread = pthread_self();
+    static script signal = { wake_on_second_worker }, occupy = { occupy_first_worker };
+    relay = spawn_script(&signal);
+    await_phase(1);
+    blocker = spawn_script(&occupy);
+}
+
+static sl_task_stack *finish_handoff(script *s) {
+    if (s->calls == 0) {
+        assert(!pthread_equal(pthread_self(), parent_thread));
+        assert(current_frame()->stack.worker == &executor->stack);
+        sl_scheduler_take_result(relay, NULL);
+        if (resume_event) some_event_release(resume_event);
+        sl_task_stack *ticket = sl_scheduler_wait(blocker);
+        assert(ticket);
+        advance(3);
+        return ticket;
+    }
+    assert(s->calls == 1);
+    sl_scheduler_take_result(blocker, NULL);
+    return NULL;
+}
+
+static void register_handoff(void *out, void *env, void **args) {
+    resume_event = some_event_new();
+    start_handoff(NULL, env, args);
+    *(sl_task_stack **)out = sl_scheduler_wait_event(resume_event);
+}
+
+static void event_handoff(void *out, void *env, void **args) {
+    sl_task_stack *wait;
+    sl_on_worker_stack(&wait, env, args, register_handoff);
+    sl_stack_suspend(wait);
+    sl_test_entry(out, env, args);
+}
+
+// The first worker gets the blocker. The second worker must resume the
+// parent on the same stack after the budget check, without an event wake.
+static void budget_handoff(void *out, void *env, void **args) {
+    volatile uintptr_t marker = 42;
+    sl_on_worker_stack(NULL, env, args, start_handoff);
+    for (unsigned i = 0; i < SL_CALL_BUDGET; ++i) sl_poll();
+    if (marker != 42) __builtin_trap();
+    sl_test_entry(out, env, args);
+}
+
+static sl_scope *outer, *inner;
+static unsigned finished;
+static void *gate;
+
+static sl_task_stack *complete_now(script *s) {
+    assert(!s->calls);
+    assert(current_frame()->stack.out && running->result_size == 1);
+    *(unsigned char *)current_frame()->stack.out = 0;
+    some_event_signal(gate);
+    ++finished;
+    return NULL;
+}
+
+static sl_task_stack *wait_gate(script *s) {
+    if (!s->calls) return sl_scheduler_wait_event(gate);
+    assert(s->calls == 1);
+    ++finished;
+    return NULL;
+}
+
+static sl_task_stack *open_gate(script *s) {
+    assert(!s->calls);
+    some_event_signal(gate);
+    ++finished;
+    return NULL;
+}
+
+static sl_task_stack *nested_scope(script *s) {
+    if (!s->calls) {
+        inner = sl_scheduler_scope_new();
+        static script open = { open_gate };
+        sl_scheduler_scope_spawn(inner, sl_test_entry, &open, false);
+        return sl_scheduler_scope_wait(inner);
+    }
+    assert(s->calls == 1 && !inner->children.pending);
+    free(inner);
+    ++finished;
+    return NULL;
+}
+
+static sl_task_stack *group_wait(script *s) {
+    if (s->calls == 0) {
+        sl_scope *empty = sl_scheduler_scope_new();
+        assert(!sl_scheduler_scope_wait(empty));
+        free(empty);
+        gate = some_event_new();
+        outer = sl_scheduler_scope_new();
+        static script first = { complete_now };
+        sl_scheduler_scope_spawn(outer, sl_test_entry, &first, false);
+        return sl_scheduler_wait_event(gate);
+    }
+    if (s->calls == 1) {
+        // A completed child releases its storage while enrollment stays open.
+        assert(finished == 1 && !outer->children.pending);
+        assert(running->pool->live == 1);
+        some_event_release(gate);
+        gate = some_event_new();
+        static script nested = { nested_scope }, wait = { wait_gate };
+        sl_scheduler_scope_spawn(outer, sl_test_entry, &nested, false);
+        sl_scheduler_scope_spawn(outer, sl_test_entry, &wait, false);
+        return sl_scheduler_scope_wait(outer);
+    }
+    assert(s->calls == 2 && finished == 4 && !outer->children.pending);
+    free(outer);
+    some_event_release(gate);
+    return NULL;
+}
+
+static void direct_result(void *out, void *work, void **args) {
+    assert(running->direct && !executor->stack.running);
+    assert(sl_scheduler_cancel_requested() && fegetround() == FE_DOWNWARD);
+    assert(!args && out == running->result);
+    *(uint64_t *)out = *(uint64_t *)work;
+    assert(fesetround(FE_UPWARD) == 0);
+}
+
+static void direct_unit(void *out, void *work, void **args) {
+    assert(running->direct && !executor->stack.running);
+    assert(!sl_scheduler_cancel_requested() && fegetround() == FE_UPWARD);
+    assert(!args && !work && out == running->result);
+    *(unsigned char *)out = 0;
+}
+
+static sl_task_stack *run_jobs(script *s) {
+    if (!s->calls) {
+        static uint64_t value = 42;
+        assert(fesetround(FE_DOWNWARD) == 0);
+        child = sl_scheduler_spawn_sync(direct_result, sizeof(value), &value);
+        sl_scheduler_cancel(child);
+        outer = sl_scheduler_scope_new();
+        assert(fesetround(FE_UPWARD) == 0);
+        sl_scheduler_scope_spawn(outer, direct_unit, NULL, true);
+        assert(fesetround(FE_TONEAREST) == 0);
+        return sl_scheduler_wait(child);
+    }
+    assert(s->calls == 1 && running->pool->direct_jobs == 2);
+    assert(fegetround() == FE_TONEAREST);
+    uint64_t value;
+    sl_scheduler_take_result(child, &value);
+    assert(value == 42);
+    assert(!sl_scheduler_scope_wait(outer));
+    free(outer);
+    return NULL;
+}
+
+static void illegal_wait(void *out, void *work, void **args) {
+    (void)out;
+    (void)work;
+    (void)args;
+    (void)sl_scheduler_wait_event(gate);
+}
+
+static sl_task_stack *reject_park(script *s) {
+    assert(!s->calls);
+    gate = some_event_new();
+    return sl_scheduler_wait(sl_scheduler_spawn_sync(illegal_wait, 0, NULL));
+}
+
+// A poll entered from a direct job or synchronous native callback must
+// never consume the suspended stacklet's budget.
+static void synchronous_polls(void *out, void *work, void **args) {
+    (void)out;
+    (void)work;
+    (void)args;
+    for (unsigned i = 0; i < SL_CALL_BUDGET; ++i) sl_poll();
+    if (running->direct) ++finished;
+}
+
+static void prepare_budget(void *out, void *env, void **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    // The first budget expired without any other work.
+    assert(!running->pool->budget_yields && current_frame()->stack.budget == SL_CALL_BUDGET);
+    child = sl_scheduler_spawn_sync(synchronous_polls, 0, NULL);
+}
+
+static void check_budget(void *out, void *env, void **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    assert(!finished && current_frame()->stack.budget == 1);
+    synchronous_polls(NULL, NULL, NULL);
+    assert(!finished && current_frame()->stack.budget == 1);
+}
+
+static void finish_budget(void *out, void *env, void **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    assert(finished == 1 && running->pool->budget_yields == 1);
+    assert(current_frame()->stack.budget == SL_CALL_BUDGET);
+    sl_scheduler_take_result(child, NULL);
+}
+
+// This leaf has a fixed frame and only calls assembly gates.
+static void exercise_budget(void *out, void *env, void **args) {
+    for (unsigned i = 0; i < SL_CALL_BUDGET; ++i) sl_poll();
+    sl_on_worker_stack(out, env, args, prepare_budget);
+    for (unsigned i = 1; i < SL_CALL_BUDGET; ++i) sl_poll();
+    sl_on_worker_stack(out, env, args, check_budget);
+    sl_poll();
+    sl_on_worker_stack(out, env, args, finish_budget);
 }
 
 static void *set, *left, *right;
@@ -208,7 +470,7 @@ static sl_task_stack *race_two_signals(script *s) {
     }
     assert(s->calls == 1 && (selected[0] == 0 || selected[0] == 1));
     for (unsigned i = 0; i < 2; ++i) checked(pthread_join(racers[i], NULL));
-    assert(!running->event.subscriptions && !running->event.subscribed);
+    assert(!current_frame()->event.subscriptions && !current_frame()->event.subscribed);
     assert(sl_scheduler_select(set, &selected[0]) == NULL && selected[0] == 0);
     some_selector_release(set);
     return NULL;
@@ -216,10 +478,23 @@ static sl_task_stack *race_two_signals(script *s) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (strcmp(argv[1], "budget") == 0) {
+        sl_poll();
+        sl_run_root(NULL, NULL, NULL, exercise_budget);
+        return 0;
+    }
     script s = {0};
+    if (!strcmp(argv[1], "handoff") || !strcmp(argv[1], "budget-handoff")) {
+        s.step = finish_handoff;
+        sl_run_root(NULL, &s, NULL, !strcmp(argv[1], "handoff") ? event_handoff : budget_handoff);
+        return 0;
+    }
     if (strcmp(argv[1], "stalled") == 0) s.step = create_cycle;
     else if (strcmp(argv[1], "events") == 0) s.step = event_races;
     else if (strcmp(argv[1], "parallel") == 0) s.step = parallel_join;
+    else if (strcmp(argv[1], "group") == 0) s.step = group_wait;
+    else if (strcmp(argv[1], "direct") == 0) s.step = run_jobs;
+    else if (strcmp(argv[1], "bad-direct") == 0) s.step = reject_park;
     else if (strcmp(argv[1], "select") == 0) s.step = select_many;
     else if (strcmp(argv[1], "race") == 0) s.step = race_two_signals;
     else return 1;

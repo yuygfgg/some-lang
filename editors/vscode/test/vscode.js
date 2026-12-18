@@ -108,6 +108,36 @@ async function checkExpansions(editor, execute, replace) {
     await vscode.window.showTextDocument(doc, editor.viewColumn);
 }
 
+async function checkRouteInputs() {
+    const file = path.resolve(__dirname, "../../../examples/web_notes/app.lang");
+    const doc = await vscode.workspace.openTextDocument(file);
+    const text = doc.getText();
+    const at = name => doc.positionAt(text.indexOf(name));
+    const execute = (command, ...args) => vscode.commands.executeCommand("vscode." + command, doc.uri, ...args);
+    const show = at("show(id:");
+    const hover = await execute("executeHoverProvider", show);
+    assert.match(hover[0].contents[0].value, /fn show\(id: i64\)/);
+
+    const title = doc.positionAt(text.indexOf("json.title") + "json.".length);
+    const [field] = await execute("executeDefinitionProvider", title);
+    assert.equal(field.uri.fsPath, file);
+    assert.equal(doc.offsetAt(field.range.start), text.indexOf("title: String"));
+    const [reply] = await execute("executeDefinitionProvider", at('text("ok")'));
+    assert.equal(reply.uri.fsPath, path.join(path.dirname(file), "reply.lang"));
+
+    // A string token covering the whole fragment would hide TextMate's colors.
+    const { data } = await execute("provideDocumentSemanticTokens");
+    let line = 0, column = 0, found = false;
+    for (let i = 0; i < data.length; i += 5) {
+        line += data[i];
+        column = (data[i] ? 0 : column) + data[i + 1];
+        if (line === show.line && column === show.character && data[i + 2] === "show".length) {
+            found = true;
+        }
+    }
+    assert.ok(found, "Expected a separate semantic token for the route handler");
+}
+
 exports.run = async function run() {
     const file = path.join(process.env.SOME_LANG_TEST_DIR, "main.lang");
     fs.writeFileSync(file, source);
@@ -171,5 +201,6 @@ exports.run = async function run() {
     const matrix = await followBuiltin(doc, "try_row_layout", "matrix.lang");
     await expectError(uri, false);
     await followBuiltin(matrix, "RowLayout", "types.lang");
+    await checkRouteInputs();
     console.log("some-lang VS Code integration passed");
 };

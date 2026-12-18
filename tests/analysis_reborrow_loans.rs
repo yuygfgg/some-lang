@@ -14,6 +14,40 @@ fn accepts_and_runs(name: &str, source: &str) {
 const STRUCT_S: &str = "struct S { a: i64; b: i64; }\n";
 
 #[test]
+fn repeated_returns_keep_the_original_field_borrow_precise() {
+    let helpers = r#"
+        struct Word { text: Array<u8>; }
+        struct Pair { first: Word; second: Word; }
+        fn bytes(w: &Word) -> &[u8] { &(*w).text[..] }
+        fn read(w: &Word) -> u8 { let view = bytes(w); view[0] }
+    "#;
+    let valid = r#"
+        fn visit(pair: &Pair) -> void {
+            let word = &(*pair).first;
+            for (i in 0..4) {
+                if (read(word) != 12) { abort(); }
+            }
+        }
+        fn main() -> void {
+            let pair = Pair { first: Word { text: [12] }, second: Word { text: [20] } };
+            visit(&pair);
+        }
+    "#;
+    accepts_and_runs("repeated_field.lang", &format!("{helpers}{valid}"));
+    let invalid = r#"
+        fn main() -> void {
+            let @pair = Pair { first: Word { text: [12] }, second: Word { text: [20] } };
+            let word = &pair.first;
+            let view = bytes(word);
+            drop word;
+            pair.first.text[0] = 5;
+            let _ = view[0];
+        }
+    "#;
+    rejects("returned_view.lang", &format!("{helpers}{invalid}"));
+}
+
+#[test]
 fn recursive_calls_do_not_import_the_callers_local_shared_holders() {
     let source = r#"
 fn visit(text: &[u8], n: usize) -> void {

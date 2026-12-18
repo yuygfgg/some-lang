@@ -146,6 +146,68 @@ bad number
 
 The parent itself may encounter an error before waiting for its children. The principle is the same: save the `Result` values first, complete all necessary `join` calls, and only then decide which error to return. If a success value contains an array that must be moved, `(move result)?` can extract it. `abort()` terminates the entire program and cannot be used to end only a failed child task.
 
+### Collecting a batch of results
+
+Use [`/task`](../../../std/task/README.md) when the number of children
+depends on the input. In this example each child owns one reading. The
+closures can finish in any order. The result at index 2 still comes from
+reading 7.
+
+```some-lang
+import /task as task;
+
+fn main() -> void {
+    let @children = array::<Task<i64>>();
+    for (n in [12, -2, 7, 0, 9]) {
+        push(&mut children, spawn(|| with (x = n) x * x));
+    }
+    let squares = task::join_all(move children);
+    print_i64(squares[2]);
+    print("\n");
+}
+```
+
+```output
+49
+```
+
+`join_all` uses a consuming loop. Each iteration moves one handle out
+of the array and joins that child. An early `break`, `return` or `?` can
+leave unvisited handles. For fallible work, collect the entire array of
+results before propagating an error. If a result borrows a value, the
+borrow remains active while the result holds it.
+
+### Waiting for children without storing handles
+
+Use `task::scope` when the children return `void`. The scope waits for
+every child before it returns the callback result, even if the callback
+returns an error. The runtime releases each finished child immediately.
+Move the work item into the child. Keep shared data outside the callback
+so that the data outlives the wait.
+
+```some-lang
+import /task as task;
+
+fn main() -> void {
+    let total: Atomic<i64> = atomic(0);
+    task::scope(|group: &mut TaskGroup| with (counter = &total) {
+        for (n in [12, -2, 7, 0, 9]) {
+            spawn_in(group, || with (value = n, p = counter) {
+                if (value >= 0) { let _ = atomic_fetch_add(p, value); }
+            });
+        }
+    });
+    print_i64(atomic_load(&total));
+    print("\n");
+}
+```
+
+```output
+28
+```
+
+Section 9.5 explains why the children use an atomic counter.
+
 ## 9.4 Events, Timeouts, and Cancellation
 
 If a child task must receive a cancellation request when it has not completed after three milliseconds, the parent must wait for two conditions at once. Calling `join` directly makes the parent wait until the child finishes and therefore prevents it from sending the request at the timeout.
@@ -296,9 +358,26 @@ If the average is output only at the end of the program, each task can return a 
 
 ## 9.8 Runtime Scheduling
 
-The interpreter interleaves tasks between instructions. The current native runtime assigns new tasks to workers in round-robin order. Each worker takes ready tasks from its own queue in first-in, first-out order. A task resumes on the same worker after a wake. Scheduling on each worker is cooperative. A busy loop or a blocking C call occupies that worker. For example, polling an atomic flag can stall a one-worker program if the task that sets the flag is still queued.
+The interpreter can interleave tasks between instructions. Native workers
+take runnable tasks from a shared queue. A waiting task releases its worker.
+Any worker can resume that task unless an external call requires the original
+thread. The task keeps its local values and their addresses through the wait.
 
-Each native task has a **segmented stack**. A deep call can add a segment while earlier frames stay at their original addresses. When the task parks, it keeps those frames, including live references and pending cleanup. The worker needs its own stack free to run the scheduler and other tasks.
+The scheduler checks for other work at calls that can park the current
+task. A call can complete immediately, for example when a socket already
+has data. After a sequence of such calls the scheduler gives another
+ready task a turn. The program needs no explicit scheduling calls.
+
+A busy loop with no such calls can occupy the worker indefinitely. A
+blocking C call also occupies a worker. Use an [event](#94-events-timeouts-and-cancellation)
+to wait for a notification or `join` to wait for a child result. Polling
+an atomic flag in a busy loop cannot guarantee progress on one worker.
+
+A native task that can park has a **segmented stack**. A deep call can add
+a segment while earlier frames stay at their original addresses. The
+suspended task keeps those frames, including live references and pending
+cleanup. A child that can finish its body and cleanup without parking
+can run directly on a worker stack.
 
 ### How the Compiler Analyzes Parking
 

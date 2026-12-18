@@ -19,7 +19,14 @@ void sl_frame_set_state(void *frame, int32_t state);
 void sl_resume(void *out, void *generator_slot, void *item, const sl_type *out_ty);
 
 void sl_spawn(void *out, void *work, const sl_type *result_ty);
+void sl_spawn_sync(void *out, void *work, const sl_type *result_ty);
 void sl_join(void *out, void *task_slot);
+void *sl_scope_new(void);
+void sl_scope_spawn(void *scope, void *work);
+void sl_scope_spawn_sync(void *scope, void *work);
+void sl_scope_close(void *scope);
+// Internal check at a call site where the task can already suspend.
+void sl_poll(void);
 void sl_request_cancel(void *task_slot);
 int32_t sl_cancel_requested(void);
 

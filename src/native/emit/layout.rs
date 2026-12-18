@@ -214,7 +214,8 @@ impl Module<'_> {
                         BuiltinType::Atomic => Layout::handle(Kind::Atomic),
                         BuiltinType::Shared => Layout::handle(Kind::Shared),
                         BuiltinType::Claim => Layout::handle(Kind::Claim),
-                        BuiltinType::Task => Layout::handle(Kind::Task),
+                        // Both handles move once and forbid implicit destruction.
+                        BuiltinType::Task | BuiltinType::TaskGroup => Layout::handle(Kind::Task),
                         BuiltinType::Matrix => {
                             Layout::handle(Kind::Matrix).elements(arguments[0], 1)
                         }

@@ -1,0 +1,46 @@
+import ./web as web;
+import ./server as server;
+import /io as io;
+import /net as net;
+import /tls as tls;
+
+impl<A: web::handle> server::connection<A>(config: &tls::Server, app: &A, tcp: net::TcpStream, timeout_ms: u32) {
+    let @stream = match (tls::accept_until(config, move tcp, io::deadline_after_ms(timeout_ms))) {
+        Result::Ok(s) => move s,
+        Result::Err(_) => { return; },
+    };
+    server::session(&mut stream, app, timeout_ms);
+    tls::set_deadline(&mut stream, io::deadline_after_ms(timeout_ms));
+    let _ = tls::close(move stream);
+}
+
+impl server::recv<tls::TlsError>(s: &mut tls::Stream, buf: &mut [u8], end: io::Deadline) {
+    tls::set_deadline(&mut *s, end);
+    tls::read(&mut *s, buf)
+}
+
+impl server::send<tls::TlsError>(s: &mut tls::Stream, data: &[u8], end: io::Deadline) {
+    tls::set_deadline(&mut *s, end);
+    tls::write_all(&mut *s, data)
+}
+
+fn load(path: &[u8]) -> Result<Array<u8>, tls::TlsError> {
+    let @buffer = array::<u8>();
+    for (i in 0..256) { push(&mut buffer, 0); }
+    match (io::read_file(path, &mut buffer[..])) {
+        Result::Ok(bytes) => Result::Ok(move bytes),
+        Result::Err(e) => Result::Err(tls::TlsError::Io(e)),
+    }
+}
+
+export fn test_config() -> Result<tls::Server, tls::TlsError> {
+    // The repository fixtures are for local tests only.
+    let chain = load("tests/fixtures/tls/server.pem")?;
+    let key = load("tests/fixtures/tls/server.key")?;
+    let protocols = ["http/1.1"];
+    tls::server(&chain[..], &key[..], tls::Options { alpn: &protocols[..], session_cache: 0 })
+}
+
+export fn run<A: Sync + web::handle>(config: &tls::Server, app: &A, port: u16) -> void {
+    server::run(config, app, "https", port);
+}

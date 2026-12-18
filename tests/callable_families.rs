@@ -423,6 +423,69 @@ fn unknown_callable_is_structured_unsupported_not_bad() {
 }
 
 #[test]
+fn an_empty_predecessor_preserves_the_captures_of_appended_functions() {
+    let source = r#"
+fn once(n: i64) -> fn() -> i64 {
+    || with (value = boxed(n)) unbox(move value)
+}
+fn run(n: usize) -> i64 {
+    let @items = array::<fn() -> i64>();
+    for (i in 0..n) { push(&mut items, once(1)); }
+    let @total: i64 = 0;
+    for (@item in move items) { total += item(); }
+    total
+}
+fn main() -> void { if (run(0) != 0 || run(4) != 4) { abort(); } }
+"#;
+    program::run("appended_functions.lang", source);
+    program::capability_rejection(
+        "consumed_twice.lang",
+        &source.replace("item();", "item() + item();"),
+    );
+    program::capability_rejection(
+        "consumed_before_push.lang",
+        &source.replace(
+            "push(&mut items, once(1));",
+            "let @f = once(1); let _ = f(); push(&mut items, move f);",
+        ),
+    );
+}
+
+#[test]
+fn an_empty_callable_array_has_no_live_capture_beyond_its_layout() {
+    use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
+
+    let source = r#"
+fn compose(@steps: Array<fn(i64) -> i64>) -> fn(i64) -> i64 {
+    if (len(&steps[..]) == 0) { push(&mut steps, |x| x); }
+    |n: i64| with (steps = move steps) {
+        let @value = n;
+        for (i in 0..len(&steps[..])) { value = steps[i](value); }
+        value
+    }
+}
+fn main() -> void {
+    let @identity = compose([]);
+    print_i64(identity(42));
+    let @offset = 7;
+    let @add = compose([|x| with (p = &offset) x + *p]);
+    print_i64(add(35));
+}
+"#;
+    assert_eq!(program::run("compose.lang", source), b"4242");
+    let invalid = source.replace("print_i64(add", "offset = 8; print_i64(add");
+    let errors = program::capability_rejection("compose_borrow.lang", &invalid);
+    let write = invalid.find("offset = 8").unwrap();
+    assert!(
+        errors.iter().any(|d| {
+            d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+                && d.primary.start as usize == write
+        }),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn erased_array_dispatch_keeps_the_field_path_and_environment() {
     let source = r#"
 struct Commands { read: fn() -> i64; reset: fn() -> i64; add: fn(i64) -> i64; }

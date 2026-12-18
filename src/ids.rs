@@ -278,6 +278,7 @@ define_u64_id!(PermissionId);
 define_u64_id!(DomainInstanceId);
 define_u64_id!(GroupInstanceId);
 define_u64_id!(ActivationId);
+define_u64_id!(TaskGroupId);
 
 impl FileId {
     /// Reserved synthetic file used by diagnostics that have no source span.

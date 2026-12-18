@@ -44,6 +44,7 @@ use crate::types::prelude::IntrinsicKind;
 mod container_drops;
 mod destructors;
 mod parking;
+mod tasks;
 
 fn charge_fact_visits(
     total: &mut usize,
@@ -656,6 +657,8 @@ struct ProgramSolver<'a> {
     worklist: BTreeSet<(Reverse<ContextId>, usize, WorkItem)>,
     block_order: BTreeMap<BodyId, BTreeMap<BlockId, usize>>,
     destructor_sites: BTreeMap<ContextId, BTreeSet<(ContextId, ProgramPoint)>>,
+    /// A task's completion can be consumed far from its spawn site.
+    completion_sites: BTreeMap<ContextId, BTreeSet<(ContextId, ProgramPoint)>>,
     processed_items: u64,
     fact_visits: usize,
 }
@@ -728,6 +731,7 @@ impl<'a> ProgramSolver<'a> {
             worklist: BTreeSet::new(),
             block_order: BTreeMap::new(),
             destructor_sites: BTreeMap::new(),
+            completion_sites: BTreeMap::new(),
             processed_items: 0,
             fact_visits: 0,
         }
@@ -1225,6 +1229,49 @@ impl<'a> ProgramSolver<'a> {
         )
     }
 
+    /// A generic callable may pass through a signature with no layout for
+    /// its captures. The source slot keeps the path in its original layout.
+    /// Resolve it only when the selected implementation has that field.
+    fn restore_capture_fields(&self, state: &mut AbstractState, shape: &ContextShape) {
+        use super::facts::CapturedResource;
+        for base in state.values_mut() {
+            let BaseState::Reachable { may, .. } = base else {
+                continue;
+            };
+            let mut opened = BTreeSet::new();
+            let mut fields = Vec::new();
+            may.retain(|fact| {
+                let MayFact::CapturedField(holder, source, resource) = *fact else {
+                    return true;
+                };
+                let Some(path) = shape
+                    .field_path(source)
+                    .or_else(|| self.shape_cache.values().find_map(|s| s.field_path(source)))
+                else {
+                    return true;
+                };
+                let Some(field) = shape.field_slot_relative(holder, &path.steps) else {
+                    return true;
+                };
+                opened.insert((holder, resource));
+                fields.push(match resource {
+                    CapturedResource::Loan(loan) => MayFact::held_by(loan, field),
+                    CapturedResource::Completion(obligation) => {
+                        MayFact::Outstanding(field, obligation)
+                    }
+                });
+                false
+            });
+            if !opened.is_empty() {
+                may.retain(|fact| {
+                    fact.captured_resource()
+                        .is_none_or(|x| !opened.contains(&x))
+                });
+                may.extend(fields);
+            }
+        }
+    }
+
     /// Whether every reachable base state still definitely owns a full value
     /// at the callable slot. A vacant or moved callable is a resource error;
     /// an owned but implementation-less slot remains genuinely unknown.
@@ -1603,6 +1650,7 @@ impl<'a> ProgramSolver<'a> {
                     CallTarget::Callable(_)
                         | CallTarget::Direct(_)
                         | CallTarget::Spawn
+                        | CallTarget::SpawnIn
                         | CallTarget::Join
                 )
             {
@@ -1679,7 +1727,25 @@ impl<'a> ProgramSolver<'a> {
             self.add_generator_completion(context, completed)?;
         }
         if matches!(terminator.kind, TerminatorKind::Return) {
-            for (label, state) in edges.exits {
+            let owns_environment = self.contexts.get(context).unwrap().key().owns_environment;
+            for (label, mut state) in edges.exits {
+                if owns_environment {
+                    if !self.prepared.destructors.is_empty() {
+                        state =
+                            self.apply_capture_destructors(context, body_id, point, shape, state)?;
+                    }
+                    if state.is_unreachable() {
+                        continue;
+                    }
+                    if let Err(reason) = super::transfer::drop_worker_environment(
+                        shape,
+                        &self.bodies[&body_id],
+                        &mut state,
+                    ) {
+                        self.mark_bad_at(context, point, reason);
+                        return Ok(());
+                    }
+                }
                 self.add_exit(context, label, state)?;
             }
         }
@@ -1726,6 +1792,12 @@ impl<'a> ProgramSolver<'a> {
                 ),
             );
             return Ok(());
+        }
+        if *target == CallTarget::Join
+            || matches!(target, CallTarget::Intrinsic(id) if self.definitions.intrinsic(*id)
+                .is_some_and(|def| def.intrinsic_kind == IntrinsicKind::TaskGroupWait))
+        {
+            return self.process_join(context, point, input, terminator);
         }
         if let CallTarget::Intrinsic(intrinsic) = target {
             return self.process_intrinsic(
@@ -1777,8 +1849,8 @@ impl<'a> ProgramSolver<'a> {
                 *continuation,
             );
         }
-        let task_argument = if matches!(target, CallTarget::Spawn | CallTarget::Join) {
-            let local = arguments.first().and_then(|a| a.operand.as_local());
+        let task_argument = if matches!(target, CallTarget::Spawn | CallTarget::SpawnIn) {
+            let local = arguments.last().and_then(|a| a.operand.as_local());
             let place = self.bodies[&caller_body]
                 .iter_places()
                 .find(|(_, p)| p.is_direct() && Some(p.base) == local)
@@ -1933,7 +2005,11 @@ impl<'a> ProgramSolver<'a> {
                     // Incompatible alternatives are rejected structurally: a
                     // family may be heterogeneous in captures, but every member
                     // must still fit the call's argument and generic shape.
-                    if arguments.len() != prepared.parameter_slots.len() + 1 {
+                    if arguments.len()
+                        != prepared.parameter_slots.len()
+                            + 1
+                            + usize::from(*target == CallTarget::SpawnIn)
+                    {
                         return Err(AnalysisFailure::Unsupported(UnsupportedOp::new(
                             caller_body,
                             point,
@@ -2078,7 +2154,7 @@ impl<'a> ProgramSolver<'a> {
                     other => other,
                 }
             };
-            let ((callee_entry, suspended_caller, mapping), callable_slot) = match call {
+            let ((mut callee_entry, suspended_caller, mapping), callable_slot) = match call {
                 Ok(call) => call,
                 Err(error) => {
                     let reason = diagnostics::call_failure(
@@ -2092,7 +2168,21 @@ impl<'a> ProgramSolver<'a> {
                     return Ok(());
                 }
             };
-            if *target == CallTarget::Spawn
+            if callable_slot.is_some() {
+                self.restore_capture_fields(&mut callee_entry, &prepared.shape);
+            }
+            if task_argument.is_some() && tasks::imports_group(&callee_entry) {
+                self.mark_bad_at(
+                    context,
+                    point,
+                    FailureReason::new(
+                        Code::ThreadSafety,
+                        "a task group must stay in its parent task",
+                    ),
+                );
+                return Ok(());
+            }
+            if task_argument.is_some()
                 && callable_slot.is_some_and(|slot| {
                     super::thread::blocks_send(
                         &self.context_shapes[&context],
@@ -2158,6 +2248,8 @@ impl<'a> ProgramSolver<'a> {
             let mut key =
                 ContextKey::new(plan.body, plan.canonical_args.clone(), callee_entry.clone());
             key.shared_slices.clone_from(&mapping.shared_slices);
+            key.shared_modes.clone_from(&mapping.shared_loan_modes);
+            key.owns_environment = task_argument.is_some();
             if let Some(implementation) = plan.implementation {
                 key = key.with_implementations(vec![implementation]);
             }
@@ -2185,7 +2277,13 @@ impl<'a> ProgramSolver<'a> {
                 destination: *destination,
                 callable_slot,
                 mapping,
-                suspended_caller,
+                // Spawn continues immediately. Keep only the child boundary,
+                // never a snapshot of unrelated parent state.
+                suspended_caller: if task_argument.is_some() {
+                    AbstractState::new()
+                } else {
+                    suspended_caller
+                },
             };
             let previous_waiter = self
                 .waiters
@@ -2238,29 +2336,24 @@ impl<'a> ProgramSolver<'a> {
             if should_apply {
                 self.enqueue(WorkItem::ApplyExit { waiter: waiter_id });
             }
-        }
-        if matches!(target, CallTarget::Spawn) {
-            let shape = &self.context_shapes[&context];
-            let body = &self.bodies[&caller_body];
-            match super::transfer::park_worker(
-                shape,
-                body,
-                &input,
-                point,
-                task_argument.unwrap(),
-                *destination,
-            ) {
-                Some(next) => self.join_node(context, ProgramPoint::new(*continuation, 0), next)?,
-                None => self.mark_bad_at(
-                    context,
+            if let Some(work) = task_argument {
+                match super::transfer::spawn_child(
+                    &self.context_shapes[&context],
+                    &self.bodies[&caller_body],
+                    &input,
                     point,
-                    FailureReason::new(
-                        Code::InvalidTransfer,
-                        "cannot transfer this worker to a task",
-                    ),
-                ),
+                    work,
+                    *destination,
+                    (*target == CallTarget::SpawnIn).then(|| &arguments[0]),
+                    callee_context,
+                ) {
+                    Ok(next) => {
+                        self.join_node(context, ProgramPoint::new(*continuation, 0), next)?
+                    }
+                    Err(reason) => self.mark_bad_at(context, point, reason),
+                }
+                self.mark_may_abort(context, point.block);
             }
-            self.mark_may_abort(context, point.block);
         }
         self.check_limits(caller_body, point)
     }
@@ -2765,7 +2858,11 @@ impl<'a> ProgramSolver<'a> {
 
             let mut released_may = may.clone();
             let mut released_must = must.clone();
-            let component = super::boundary::receiver_component(base, &caller_shape, frame_slot);
+            let component = super::boundary::receiver_component(
+                base,
+                &caller_shape,
+                &BTreeSet::from([frame_slot]),
+            );
             let mut writes = writable_targets(&caller_shape, [&component]);
             writes.remove(&frame_slot);
             // Resuming proves the frame storage is initialized. A boxed frame
@@ -2904,12 +3001,8 @@ impl<'a> ProgramSolver<'a> {
                         }
                     }
                 }
-                // A closure capture is remapped on return from the call,
-                // so its body cells must keep their original storage roles.
                 if let Some(schema) = &frame_schema {
-                    if !caller_shape.is_env_field(frame_slot) {
-                        anchor_frame_addresses(&mut frame_may, schema, &frame_storage);
-                    }
+                    anchor_frame_addresses(&mut frame_may, schema, &caller_shape, frame_slot);
                 }
                 // Every frame value is a distinct constructor instance. The
                 // body context table joins suspensions that reach the same
@@ -3327,51 +3420,44 @@ impl<'a> ProgramSolver<'a> {
         let Some(waiter) = self.waiters.get(waiter_id).cloned() else {
             return Err(self.internal("work item names a missing waiter", None, None));
         };
-        let caller_body = self.body_of(waiter.caller);
-        let Some(callee_data) = self.contexts.get(waiter.callee).cloned() else {
-            return Err(self.internal(
-                "waiter names a missing callee context",
-                caller_body,
-                Some(waiter.call_point),
-            ));
-        };
+        for result in self.apply_summary(&waiter)? {
+            self.join_node(
+                waiter.caller,
+                ProgramPoint::new(waiter.continuation, 0),
+                result,
+            )?;
+        }
+        self.check_limits(self.body_of(waiter.caller).unwrap(), waiter.call_point)
+    }
 
-        if callee_data.bad {
-            self.record_bad_at(waiter.caller, waiter.call_point, None);
-            let Some(caller_body) = caller_body else {
-                return Err(self.internal(
-                    "waiter names a missing caller context",
-                    None,
-                    Some(waiter.call_point),
-                ));
-            };
-            self.check_limits(caller_body, waiter.call_point)?;
-            return Ok(());
-        }
-        if callee_data.may_abort {
-            self.mark_may_abort(waiter.caller, waiter.call_point.block);
-        }
-        let caller_is_bad = self
-            .contexts
-            .get(waiter.caller)
-            .map(|data| data.bad)
-            .unwrap_or(true);
-        let Some(caller_body_id) = caller_body else {
+    /// Keep each returned alternative separate until the caller has assigned
+    /// its own tags, including the implementation of a returned closure.
+    fn apply_summary(&mut self, waiter: &Waiter) -> Result<Vec<AbstractState>, AnalysisFailure> {
+        let Some(caller_body_id) = self.body_of(waiter.caller) else {
             return Err(self.internal(
                 "waiter names a missing caller context",
                 None,
                 Some(waiter.call_point),
             ));
         };
-        let task_target = self.bodies[&caller_body_id]
-            .terminator_at(waiter.call_point)
-            .and_then(|t| match &t.kind {
-                TerminatorKind::Call { target, .. } => Some(target.clone()),
-                _ => None,
-            });
-        if caller_is_bad || callee_data.exits.is_empty() {
-            self.check_limits(caller_body_id, waiter.call_point)?;
-            return Ok(());
+        let Some(callee_data) = self.contexts.get(waiter.callee) else {
+            return Err(self.internal(
+                "waiter names a missing callee context",
+                caller_body_id,
+                Some(waiter.call_point),
+            ));
+        };
+
+        if callee_data.bad {
+            self.record_bad_at(waiter.caller, waiter.call_point, None);
+            return Ok(Vec::new());
+        }
+        if callee_data.may_abort {
+            self.mark_may_abort(waiter.caller, waiter.call_point.block);
+        }
+        let callee_data = self.contexts.get(waiter.callee).unwrap();
+        if self.contexts.get(waiter.caller).unwrap().bad || callee_data.exits.is_empty() {
+            return Ok(Vec::new());
         }
 
         let mut callee_shape = self
@@ -3399,20 +3485,17 @@ impl<'a> ProgramSolver<'a> {
         // reported definitely vacant. Every other target still requires Full,
         // so an ordinary ancestor or independently shared target is never
         // weakened by a nested vacancy-permitting call.
-        let exits: Vec<(ExitLabel, AbstractState)> = callee_data
-            .exits
-            .iter()
-            .map(|(label, state)| (*label, state.clone()))
-            .collect();
-        let returned =
-            matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn)).then(|| {
-                super::thread::returned_slots(
-                    &callee_shape.shape,
-                    &callee_data.key().entry,
-                    waiter.mapping.callee_return_slot,
-                )
-            });
-        for (label, exit) in &exits {
+        // A spawn has a callable slot but no suspended caller. Joiners use
+        // the same child exits with a fresh result mapping and no receiver.
+        let spawn = callee_data.key().owns_environment && waiter.callable_slot.is_some();
+        let returned = spawn.then(|| {
+            super::thread::returned_slots(
+                &callee_shape.shape,
+                &callee_data.key().entry,
+                waiter.mapping.callee_return_slot,
+            )
+        });
+        for (label, exit) in &callee_data.exits {
             if returned
                 .as_ref()
                 .is_some_and(|roots| super::thread::blocks_send(&callee_shape.shape, exit, roots))
@@ -3422,7 +3505,7 @@ impl<'a> ProgramSolver<'a> {
                     waiter.call_point,
                     FailureReason::new(Code::ThreadSafety, "the worker would return a thread-bound value. Returning ownership requires Send and returning shared access requires Sync"),
                 );
-                return Ok(());
+                return Ok(Vec::new());
             }
             if let Some(target) = missing_exit_target(exit, &waiter.mapping, &caller_shape, *label)
             {
@@ -3440,10 +3523,15 @@ impl<'a> ProgramSolver<'a> {
                 );
                 self.mark_bad_at(waiter.caller, waiter.call_point, reason);
                 self.check_limits(caller_body_id, waiter.call_point)?;
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
-        let continuation = ProgramPoint::new(waiter.continuation, 0);
+        // A spawn checks every returned package, including in a diverging
+        // caller, but transfers no result to the caller until a join.
+        if spawn {
+            return Ok(Vec::new());
+        }
+        let mut outcomes = Vec::new();
         let callable_slot = waiter.callable_slot;
         let roots = std::iter::once((
             waiter.mapping.callee_return_slot,
@@ -3482,27 +3570,15 @@ impl<'a> ProgramSolver<'a> {
                 }
             }
         }
-        for (label, exit) in exits {
+        for (&label, exit) in &callee_data.exits {
             // The callee exit is joined into one boundary component, but it is
             // installed under each caller partition rather than collapsed to
             // the caller's entry key. In particular a suspended generator
             // frame must keep its `FrameState` label (and every other carrier
             // label) across an ordinary call so the next movement, resume, or
             // exit decision sees the real suspension state.
-            let suspended_keys: Vec<(PartitionKey, BaseState)> = waiter
-                .suspended_caller
-                .iter()
-                .map(|(key, base)| (key.clone(), base.clone()))
-                .collect();
-            let partitions = if suspended_keys.is_empty() {
-                vec![(
-                    caller_shape.entry_partition_key(),
-                    BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
-                )]
-            } else {
-                suspended_keys
-            };
-            for (mut caller_key, caller_base) in partitions {
+            for (caller_key, caller_base) in waiter.suspended_caller.iter() {
+                let mut caller_key = caller_key.clone();
                 if caller_base.is_unreachable() {
                     continue;
                 }
@@ -3512,7 +3588,7 @@ impl<'a> ProgramSolver<'a> {
                 for &position in &consumed_positions {
                     caller_key.clear_tag(position);
                 }
-                let translated = translate_partitions(&exit, &caller_key, &observations);
+                let translated = translate_partitions(exit, &caller_key, &observations);
                 for (key, base) in translated.iter() {
                     let rekeyed_exit = AbstractState::single(key.clone(), base.clone());
                     let mut suspended = caller_base.clone();
@@ -3565,36 +3641,13 @@ impl<'a> ProgramSolver<'a> {
                             ),
                         );
                         self.check_limits(caller_body_id, waiter.call_point)?;
-                        return Ok(());
+                        return Ok(Vec::new());
                     }
-                    let result =
-                        if matches!(task_target, Some(CallTarget::Join | CallTarget::Spawn)) {
-                            let Some(result) = super::transfer::finish_worker(
-                                &caller_shape,
-                                result,
-                                callable_slot.unwrap(),
-                            ) else {
-                                self.mark_bad_at(
-                                    waiter.caller,
-                                    waiter.call_point,
-                                    FailureReason::new(
-                                        Code::SurvivingDependency,
-                                        "worker cleanup would invalidate a live dependency",
-                                    ),
-                                );
-                                return Ok(());
-                            };
-                            result
-                        } else {
-                            result
-                        };
-                    if task_target != Some(CallTarget::Spawn) {
-                        self.join_node(waiter.caller, continuation, result)?;
-                    }
+                    outcomes.push(result);
                 }
             }
         }
-        self.check_limits(caller_body_id, waiter.call_point)
+        Ok(outcomes)
     }
 
     /// Recompute function labels after each transfer, so a move, replacement
@@ -3859,13 +3912,19 @@ impl<'a> ProgramSolver<'a> {
     }
 
     fn notify_waiters(&mut self, context: ContextId) {
-        if let Some(sites) = self.destructor_sites.get(&context).cloned() {
-            for (caller, point) in sites {
-                self.enqueue(WorkItem::Visit {
-                    context: caller,
-                    point,
-                });
-            }
+        let sites: Vec<_> = self
+            .destructor_sites
+            .get(&context)
+            .into_iter()
+            .chain(self.completion_sites.get(&context))
+            .flatten()
+            .copied()
+            .collect();
+        for (caller, point) in sites {
+            self.enqueue(WorkItem::Visit {
+                context: caller,
+                point,
+            });
         }
         let waiters: Vec<WaiterId> = self
             .contexts
@@ -4300,18 +4359,16 @@ fn frame_state_may(
     output
 }
 
-/// Body cells and borrow sites are shared by all instances of one generator.
-/// Anchor a saved self-borrow to the storage of this particular frame. Keep
-/// its loan for diagnostics, and the address on the persistent receiver so
-/// that cleaning up a sibling's body cells cannot unpin this frame.
+/// The body reuses its local slots on every resume. Keep the saved borrow
+/// on its frame instance, even if a sibling later clears those local slots.
+/// The address constrains inline moves. The dependency follows handles
+/// across moves and still constrains relocation of a boxed payload.
 fn anchor_frame_addresses(
     may: &mut BTreeSet<MayFact>,
     schema: &FrameValueSchema,
-    storage: &[crate::ids::StorageRoleId],
+    shape: &ContextShape,
+    frame: SlotId,
 ) {
-    if storage.is_empty() {
-        return;
-    }
     let saved: BTreeSet<_> = may
         .iter()
         .filter_map(|fact| match fact {
@@ -4325,6 +4382,18 @@ fn anchor_frame_addresses(
         })
         .collect();
     if saved.is_empty() {
+        return;
+    }
+    for &loan in &saved {
+        may.insert(MayFact::depends(
+            frame,
+            crate::analysis::facts::DependencyTarget::SavedBorrow(loan),
+        ));
+    }
+    // A closure capture is remapped on return from the call, so its body
+    // cells must keep their original storage roles.
+    let storage = shape.frame_storage_roles(frame);
+    if shape.is_env_field(frame) || storage.is_empty() {
         return;
     }
     may.retain(|fact| {
@@ -4373,9 +4442,11 @@ fn retain_external_observations(
     }
     must.retain(|fact| {
         let slot = match *fact {
-            MustFact::BoolValue(s, _) | MustFact::EmptyArray(s) | MustFact::EmptyArraysAt(s, _) => {
-                s
-            }
+            MustFact::InactivePayload(s) => shape.summary_owner(s).unwrap_or(s),
+            MustFact::BoolValue(s, _)
+            | MustFact::EmptyArray(s)
+            | MustFact::EmptyArraysAt(s, _)
+            | MustFact::Enrolled(s, _, _) => s,
             MustFact::FieldFull(s) if shape.field_variant(s).is_some() => s,
             _ => return true,
         };
@@ -4416,6 +4487,11 @@ fn frame_state_must(
                 }
                 MustFact::FieldVacant(slot) if local_slots.contains(&slot) => {
                     Some(MustFact::FieldVacant(slot))
+                }
+                MustFact::InactivePayload(slot) | MustFact::Enrolled(slot, _, _)
+                    if local_slots.contains(&slot) =>
+                {
+                    Some(*fact)
                 }
                 MustFact::FrameCompleted(slot) if local_slots.contains(&slot) => {
                     Some(MustFact::FrameCompleted(slot))
@@ -4465,6 +4541,8 @@ fn strip_frame_must(
         MustFact::Full(slot)
         | MustFact::EmptyArray(slot)
         | MustFact::EmptyArraysAt(slot, _)
+        | MustFact::InactivePayload(slot)
+        | MustFact::Enrolled(slot, _, _)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
@@ -4609,6 +4687,7 @@ fn strip_frame_state_facts(
             | MayFact::Cardinality(slot, _)
             | MayFact::Initialization(slot, _)
             | MayFact::FieldInitialization(slot, _)
+            | MayFact::CapturedField(slot, _, _)
             | MayFact::Outstanding(slot, _)
             | MayFact::Implementation(slot, _)
             | MayFact::FamilyMemberMoved(slot, _)
@@ -5039,7 +5118,8 @@ fn standard_intrinsic_kind(id: crate::ids::IntrinsicId) -> Option<IntrinsicKind>
 
 fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall> {
     match kind? {
-        IntrinsicKind::Spawn | IntrinsicKind::Join => None,
+        IntrinsicKind::Spawn | IntrinsicKind::SpawnIn | IntrinsicKind::Join => None,
+        IntrinsicKind::TaskGroupNew => Some(IntrinsicCall::TaskGroupNew),
         IntrinsicKind::AtomicNew => Some(IntrinsicCall::AtomicNew),
         IntrinsicKind::AtomicLoad => Some(IntrinsicCall::AtomicRead),
         IntrinsicKind::AtomicStore

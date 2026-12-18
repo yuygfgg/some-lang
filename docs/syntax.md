@@ -26,7 +26,7 @@ interface let match move mut return struct true unsafe vacant while with yield
 ```
 
 `private` marks a struct field when it precedes the field name.
-`no_park` marks an external function when it precedes the `model` block.
+`no_park` and `no_affinity` modify external functions before the `model` block.
 `owned` restricts who can implement an interface operation when it precedes
 `interface`. These spellings can serve as identifiers elsewhere.
 
@@ -537,6 +537,17 @@ form `extern "C" fn name(parameters) -> ResultType model { ... }`. Insert
 `no_park` before `model` to promise that the foreign implementation itself
 never parks the calling task. Otherwise the compiler assumes that it can park.
 The compiler also checks calls and cleanup in the model.
+
+An ordinary external call binds the task to the current worker for the
+rest of the task's life. Use `no_affinity` only if the implementation and
+the state it creates can tolerate a different worker after a suspension.
+For example, a function that returns a handle tied to the current thread
+must keep the default. A function that reads only the supplied bytes and
+returns a number can use `no_affinity`. The two modifiers can appear in
+either order, once each. Neither changes `Send` or `Sync` requirements.
+Keeping a worker does not give the task exclusive access to thread-local
+data. Other tasks can use that worker while the task waits.
+
 The C symbol has the spelling of the source function name before module resolution.
 An imported function has one declaration in the program. The compiler generates
 a C prototype for the shim with the following parameter and result types.
@@ -665,9 +676,14 @@ types; `a >= b` produces no items. There is no C-style or inclusive-range loop.
 | An exclusive generator or custom iterator reference | Call the prelude operation `next`, bind the payload of each `Some`, and stop at the first `None`. |
 
 Borrowed iteration keeps its source storage valid. Each item loan must end before
-the next iteration; owned items can transfer outward. Consuming array iteration
-cleans up unvisited elements on early exit. Accumulating independent exclusive
-views uses consuming partition operations rather than lending item loans.
+the next iteration. Owned items can transfer outward. Use consuming partition
+operations to accumulate independent exclusive views.
+
+On early exit, a consuming loop must be able to drop the unvisited elements.
+For example, a loop over `Array<Task<R>>` must account for each handle. A
+`break`, `return` or `?` that could leave a handle unjoined fails the check.
+To inspect errors after all children finish, call
+[`join_all`](../std/task/README.md#join_all) and iterate over the results.
 
 `break;` and `continue;` target the nearest loop. They have no labels or result
 values. Each iteration is a scope, and every exit performs required cleanup.
@@ -933,6 +949,19 @@ fn single_bytes(input: &mut [u8]) -> Array<&mut [u8]> {
 
 The checker must derive this loop's permissions and separation from the operation
 summaries and family rules. Each iteration reuses the fixed abstract roles.
+
+### Task operations
+
+Use [`spawn` and `join`](../std/prelude/builtins/README.md#tasks-and-cancellation)
+to collect one result per child. Move handles into an `Array<Task<R>>` to collect
+results in batches. Each child can own a different set of captures.
+
+Use [`task_group`](../std/prelude/builtins/README.md#task_group) for children
+that return `void`. Pass an exclusive group borrow to `spawn_in` for each child.
+Move the group to `join_group` to wait for the remaining children. The library
+function [`scope`](../std/task/README.md#scope) pairs group creation with the
+wait on every normal return path, including an error. See the
+[completion and borrowing rules](semantics.md#611-task-operations).
 
 ## 12. Programmable Matrix Views
 

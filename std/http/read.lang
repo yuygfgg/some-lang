@@ -31,13 +31,13 @@ export fn reader() -> Reader { reader_with_limits(defaults()) }
 extern "C" type Raw;
 extern "C" fn some_http_new(
     request: bool, head: bool, metadata: usize, body: usize, capacity: usize
-) -> Raw no_park model {
+) -> Raw no_park no_affinity model {
     model_unknown::<Raw>()
 }
-extern "C" fn some_http_free(p: Raw) -> void no_park model {}
+extern "C" fn some_http_free(p: Raw) -> void no_park no_affinity model {}
 extern "C" fn some_http_feed(
     p: Raw, data: &[u8], @emit: fn(i32, usize, usize) -> i32
-) -> i64 no_park model {
+) -> i64 no_park no_affinity model {
     while (model_unknown::<bool>()) {
         let _ = emit(model_unknown::<i32>(), model_unknown::<usize>(), model_unknown::<usize>());
     }

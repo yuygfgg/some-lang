@@ -132,6 +132,13 @@ impl PartitionKey {
         }
     }
 
+    /// A consumed value has no remaining enum or frame observation.
+    pub(super) fn clear_label(&mut self, position: usize) {
+        if let Some(label) = self.labels.get_mut(position) {
+            *label = ObservationLabel::Inactive;
+        }
+    }
+
     /// Return a copy with `label` installed at `position`.
     ///
     /// Short keys are padded with `Inactive`; the result is positional and is

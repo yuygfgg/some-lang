@@ -25,7 +25,7 @@ typedef struct {
 } selector;
 
 // External producers can outlive all workers. Event lists never store a
-// scheduler pointer after wake. Lock order: event lists, scheduler, worker.
+// scheduler pointer after wake. Acquire the event lock before the pool lock.
 static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void *some_event_new(void) {

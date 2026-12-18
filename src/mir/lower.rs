@@ -515,12 +515,16 @@ impl DraftBuilder {
     }
 
     fn terminate(&mut self, span: Span, kind: TerminatorKind) {
+        self.finish_block(Terminator::new(SourceRef::new(span), kind));
+    }
+
+    fn finish_block(&mut self, terminator: Terminator) {
         let block = match self.current {
             Some(block) => block,
-            None => self.new_block(span),
+            None => self.new_block(terminator.source.primary),
         };
         if let Some(block) = self.blocks.get_mut(block) {
-            block.terminator = Terminator::new(SourceRef::new(span), kind);
+            block.terminator = terminator;
         }
         self.terminated = true;
     }
@@ -5038,6 +5042,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let target = match value.intrinsic {
             Some(intrinsic) => match intrinsic_kind {
                 Some(IntrinsicKind::Spawn) => CallTarget::Spawn,
+                Some(IntrinsicKind::SpawnIn) => CallTarget::SpawnIn,
                 Some(IntrinsicKind::Join) => CallTarget::Join,
                 _ => CallTarget::Intrinsic(intrinsic),
             },
@@ -7544,18 +7549,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn usize_constant(&mut self, bits: u128, span: Span) -> Value {
-        let ty = TypeTerm::Resolved(self.types.usize());
-        let (local, destination) = self.new_temp(ty.clone(), span);
         match self.constants.int(self.types.usize(), bits) {
-            Ok(value) => {
-                self.builder
-                    .emit_concrete(span, OperationKind::Constant { value, destination });
+            Ok(value) => Value {
+                operand: Operand::Constant(value),
+                ty: TypeTerm::Resolved(self.types.usize()),
+            },
+            Err(error) => {
+                self.internal(format!("{error}"), span);
+                self.dummy(span)
             }
-            Err(error) => self.internal(format!("{error}"), span),
-        }
-        Value {
-            operand: Operand::Local(local),
-            ty,
         }
     }
 
@@ -7565,7 +7567,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         source_place: PlaceId,
         info: &ForSequenceInfo,
         span: Span,
-    ) -> Option<Value> {
+    ) -> Option<LocalId> {
         let usize_ty = TypeTerm::Resolved(self.types.usize());
         let argument_ty = match info.kind {
             ForSequenceKind::Borrowed(RefMode::Shared) => source_ty.clone(),
@@ -7620,7 +7622,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let continuation = self.builder.alloc_block(span);
         let site = CallSiteId::from_u32(self.next_call_site);
         self.next_call_site = self.next_call_site.saturating_add(1);
-        let (result_local, result_place) = self.new_temp(usize_ty.clone(), span);
+        let (result_local, result_place) = self.new_temp(usize_ty, span);
         self.builder.terminate(
             span,
             TerminatorKind::Call {
@@ -7636,10 +7638,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             },
         );
         self.builder.start_block(continuation);
-        Some(Value {
-            operand: Operand::Local(result_local),
-            ty: usize_ty,
-        })
+        self.initialized.insert(result_local);
+        Some(result_local)
     }
 
     fn lower_sequence_for(
@@ -7675,7 +7675,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .iterator(source_ty.clone(), info.item_ty.clone(), span);
 
         let usize_ty = TypeTerm::Resolved(self.types.usize());
-        let Some(length) = self.lower_sequence_length(&source_ty, source_place, &info, span) else {
+        let Some(length_local) = self.lower_sequence_length(&source_ty, source_place, &info, span)
+        else {
             self.internal("the prelude has no len intrinsic", span);
             self.emit_cleanup_frame(loop_scope_index, CleanupReason::ScopeExit, span);
             self.pop_scope_metadata();
@@ -7688,9 +7689,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.write_to_local(index_local, zero, span);
         self.register_scope_local(index_local);
 
-        let (length_local, _length_place) = self.new_temp(usize_ty.clone(), span);
         self.register_scope_local(length_local);
-        self.write_to_local(length_local, length, span);
 
         let condition_block = self.builder.alloc_block(for_expr.span);
         let body_block = self.builder.alloc_block(for_expr.body.span);
@@ -7711,14 +7710,25 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 destination: condition_place,
             },
         );
-        self.builder.terminate(
-            for_expr.span,
+        let base = match info.kind {
+            ForSequenceKind::Borrowed(_) => {
+                self.project_place(source_place, Projection::Dereference)
+            }
+            ForSequenceKind::Owned => source_place,
+        };
+        let element_place = self.project_place(base, Projection::IndexCursor(index_local));
+        let guard = Terminator::new(
+            SourceRef::new(for_expr.span),
             TerminatorKind::Branch {
                 condition: Operand::Local(condition_local),
                 then_block: body_block,
                 else_block: exit_block,
             },
         );
+        self.builder.finish_block(match info.kind {
+            ForSequenceKind::Owned => guard.with_owned_cursor(element_place),
+            ForSequenceKind::Borrowed(_) => guard,
+        });
 
         self.builder.start_block(body_block);
         self.push_scope();
@@ -7730,13 +7740,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             has_break: false,
         });
 
-        let borrowed_base = match info.kind {
-            ForSequenceKind::Borrowed(_) => {
-                self.project_place(source_place, Projection::Dereference)
-            }
-            ForSequenceKind::Owned => source_place,
-        };
-        let element_place = self.project_place(borrowed_base, Projection::IndexCursor(index_local));
         let item_source = match info.kind {
             ForSequenceKind::Borrowed(mode) => {
                 let (item_local, item_place) = self.new_temp(info.item_ty.clone(), span);

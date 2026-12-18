@@ -47,3 +47,5 @@ struct Task<T>;
 // A Shared handle keeps the payload alive. A Claim grants exclusive access.
 struct Shared<T>;
 struct Claim<T>;
+// A TaskGroup owns all child completions until join_group consumes it.
+struct TaskGroup;

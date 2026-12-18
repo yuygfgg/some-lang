@@ -55,7 +55,11 @@ unsafe fn split_entries(module: LLVMModuleRef, target: NativeTarget) -> Result<V
         let original = name(f)?;
         if matches!(
             original.as_str(),
-            "sl_on_worker_stack" | "sl_call_on_stacklet" | "sl_stack_suspend" | "sl_run_root"
+            "sl_on_worker_stack"
+                | "sl_call_on_stacklet"
+                | "sl_stack_suspend"
+                | "sl_poll"
+                | "sl_run_root"
         ) {
             continue;
         }
@@ -118,6 +122,7 @@ const RUNTIME_ENTRIES: &[&str] = &[
     "sl_on_worker_stack",
     "sl_call_on_stacklet",
     "sl_stack_suspend",
+    "sl_poll",
     "sl_run_root",
     "__stack_chk_guard",
 ];
@@ -127,6 +132,7 @@ const RUNTIME_ENTRIES: &[&str] = &[
 const MACHINE_LIBCALLS: &[&str] = &[
     "memcpy",
     "bzero",
+    "__bzero", // Darwin's optimized zero-fill libcall.
     "memset",
     "memmove",
     "memcmp",

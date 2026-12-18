@@ -11,7 +11,7 @@ use super::debug::DebugInfo;
 use crate::analysis::specialization::{summary_from_type, TypeSummary};
 use crate::analysis::{ContextData, PreparedBodyShape};
 use crate::driver::CheckedProgram;
-use crate::ids::{BodyId, CallSiteId, GenericParamId, LocalId, ProgramPoint, TypeDefId, TypeId};
+use crate::ids::{BodyId, GenericParamId, LocalId, ProgramPoint, TypeDefId, TypeId};
 use crate::mir::{BodyKind, CallTarget, TerminatorKind, TypedBody};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::TypeInterner;
@@ -51,7 +51,7 @@ struct Module<'a> {
     unverified_callbacks: BTreeMap<BodyId, String>,
     scalars: BTreeMap<BodyId, Option<Value>>,
     track_loans: bool,
-    no_park_calls: BTreeMap<BodyId, BTreeSet<CallSiteId>>,
+    task_calls: crate::driver::TaskCalls,
 }
 
 pub(super) fn emit(
@@ -159,7 +159,7 @@ pub(super) fn emit(
         unverified_callbacks,
         scalars,
         track_loans,
-        no_park_calls: checked.report.analysis.no_park_calls(),
+        task_calls: checked.task_calls(),
     };
     let main = program.entry_main().ok_or("missing main")?;
     let main_id = program.body_of[&main.def_id];

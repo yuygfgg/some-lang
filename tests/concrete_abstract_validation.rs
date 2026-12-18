@@ -126,6 +126,27 @@ fn selected_function_matches_the_runtime_after_return_move_and_replacement() {
 }
 
 #[test]
+fn tasks_keep_their_captures_and_environment_grants_in_the_right_activation() {
+    coverage(
+        "task_capture.lang",
+        "fn main() -> void {
+            let x = 42;
+            let t = spawn(|| with (p = &x) *p);
+            let v = join(move t);
+        }",
+    );
+    coverage(
+        "task_group.lang",
+        "fn main() -> void {
+            let @x = 0;
+            let @group = task_group();
+            spawn_in(&mut group, || with (p = &mut x) { *p = 42; });
+            join_group(move group);
+        }",
+    );
+}
+
+#[test]
 fn coverage_holds_for_copy_move_and_drop() {
     coverage(
         "validation_copy_move.lang",
@@ -457,6 +478,70 @@ fn coverage_holds_for_arrays() {
              drop a;\n\
          }\n",
     );
+}
+
+#[test]
+fn array_payload_exclusions_match_concrete_tags_and_loan_holders() {
+    coverage(
+        "field_array.lang",
+        r#"
+enum Part { Text(&i64), Nil }
+struct Data { items: Array<Part>; }
+fn main() -> void {
+    let n: i64 = 42;
+    let @data = Data { items: [] };
+    push(&mut data.items, Part::Nil);
+    push(&mut data.items, Part::Text(&n));
+    clear(&mut data.items);
+    push(&mut data.items, Part::Nil);
+}
+"#,
+    );
+    coverage(
+        "nested_array.lang",
+        r#"
+enum Part { Text(&i64), Nil }
+fn main() -> void {
+    let n: i64 = 42;
+    let @xs = array::<Array<Part>>();
+    push(&mut xs, []);
+    push(&mut xs, [Part::Nil]);
+    push(&mut xs, [Part::Text(&n)]);
+}
+"#,
+    );
+    coverage(
+        "projected_array.lang",
+        r#"
+enum Part<T> { Text(T), Nil }
+fn keep<T>(items: Array<T>) -> Array<T> { move items }
+fn main() -> void {
+    let n: i64 = 42;
+    let @mixed = keep([Part::Nil, Part::Text(&n)]);
+    let @uniform: Array<Part<&i64>> = keep([Part::Nil]);
+    clear(&mut mixed);
+    push(&mut uniform, Part::Text(&n));
+}
+"#,
+    );
+}
+
+#[test]
+fn an_observed_array_tag_must_match_a_tracked_partition() {
+    use some_lang::analysis::ObservationLabel::Tag;
+    use some_lang::ids::VariantId;
+    let mut observation = ConcreteObservation::default();
+    observation.labels.push(Tag(VariantId::from_u32(1)));
+    observation.array_positions.insert(0);
+    let state = AbstractState::single(
+        PartitionKey::positional(vec![Tag(VariantId::from_u32(2))]),
+        BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
+    );
+    let report = check_observation(&observation, &state);
+    assert!(matches!(
+        report.mismatches[0].kind,
+        MismatchKind::PartitionMissing { .. }
+    ));
 }
 
 #[test]

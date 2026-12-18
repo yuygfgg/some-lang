@@ -105,6 +105,7 @@ pub fn visit_terminator_places(kind: &TerminatorKind, f: &mut impl FnMut(PlaceId
                 }
                 CallTarget::Direct(_)
                 | CallTarget::Spawn
+                | CallTarget::SpawnIn
                 | CallTarget::Join
                 | CallTarget::GeneratorConstructor(_)
                 | CallTarget::Intrinsic(_) => {}

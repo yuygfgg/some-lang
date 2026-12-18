@@ -1,0 +1,13 @@
+import ./app as app;
+import ./secure as secure;
+import ./server as server;
+
+fn main() -> void {
+    let config = match (secure::test_config()) {
+        Result::Ok(c) => move c,
+        Result::Err(_) => server::fail("Cannot load the TLS fixtures from tests/fixtures/tls.\n"),
+    };
+    if (!app::initialize()) { server::fail("Cannot initialize the notes database.\n"); }
+    let routes = app::Routes {};
+    secure::run(&config, &routes, 8443);
+}

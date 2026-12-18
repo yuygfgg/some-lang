@@ -16,6 +16,7 @@ creates an empty array and `push(&mut values, 3)` appends an element.
 | [Numbers and termination](#numbers-and-termination) | [`bit_cast`](#bit_cast) · [`ParseError`](#parseerror-enum) · [`parse_i64`](#parse_i64) · [`abort`](#abort) |
 | [Atomic cells](#atomic-cells) | [`Atomic`](#atomic-struct) · [`atomic`](#atomic) · [`atomic_load`](#atomic_load) · [`atomic_store`](#atomic_store) · [`atomic_exchange`](#atomic_exchange) · [`atomic_compare_exchange`](#atomic_compare_exchange) · [`atomic_fetch_add`](#atomic_fetch_add) · [`atomic_fetch_sub`](#atomic_fetch_sub) |
 | [Tasks and cancellation](#tasks-and-cancellation) | [`Task`](#task-struct) · [`spawn`](#spawn) · [`join`](#join) · [`request_cancel`](#request_cancel) · [`cancel_requested`](#cancel_requested) |
+| [Task groups](#task-groups) | [`TaskGroup`](#taskgroup-struct) · [`task_group`](#task_group) · [`spawn_in`](#spawn_in) · [`join_group`](#join_group) · [`task::scope`](../../task/README.md#scope) |
 | [Shared storage and claims](#shared-storage-and-claims) | [`Shared`](#shared-struct) · [`Claim`](#claim-struct) · [`shared`](#shared) · [`retain`](#retain) · [`try_claim`](#try_claim) · [`claim_mut`](#claim_mut) · [`publish`](#publish) · [`release`](#release) |
 | [Foreign handles](#foreign-handles) | [`ffi_is_null`](#ffi_is_null) · [`model_unknown`](#model_unknown) |
 
@@ -587,10 +588,13 @@ and stores 4.
 
 ### `Task` struct
 
-A handle representing one child and the obligation to collect its result `T`. Every normal
-return path in the spawning activation must join that child.
+A handle to one child that produces a result of type `T`.
 
 `struct Task<T>`
+
+**Ownership** — Each handle owns one obligation to [`join`](#join). You can move the handle
+into a helper or an array. Every normal path out of the call that created the child must
+join it, even when `T` is `void`. Dropping a live handle is a check error.
 
 ### `spawn`
 
@@ -599,11 +603,14 @@ Queue work for a child task.
 `fn spawn<R>(work: fn() -> R) -> Task<R>`
 
 **Args**
-- `work` — Zero-argument callable to run once. Its captures and result must satisfy task
-  transfer rules. Captured loans remain active through the join.
+- `work` — Zero-argument callable to run once in a new task. Its captures and result must
+  satisfy the [task transfer rules](../../../skills/some-lang/references/09-tasks.md#passing-data-between-tasks).
 
-**Returns** — A `Task<R>` immediately. The worker can run later. Keep the handle even if a
-timer or event will also signal completion.
+**Returns** — A handle to the child. The parent can continue without waiting. The child
+can finish before the parent stores the handle.
+
+**Ownership** — The child takes ownership of moved captures. Borrowed captures keep their
+loans until the join. A timer or an event can notify the parent but cannot consume the handle.
 
 ### `join`
 
@@ -614,8 +621,29 @@ Wait for a child and collect its result.
 **Args**
 - `task` — Owned handle to consume exactly once.
 
-**Returns** — The child's return value `R`. The caller can park until completion. If `R` is
-a `Result`, collect all other children before propagating an error.
+**Returns** — The child's return value `R`. A reference in the result keeps its lender
+borrowed after the join.
+
+**Waiting** — A completed child supplies the result immediately. Otherwise the caller can
+park until the child finishes its work and cleanup. The worker can run a different task.
+
+**Errors** — If `R` is a `Result`, join all other children before propagating an error.
+Use [`task::join_all`](../../task/README.md#join_all) to collect a batch in order.
+
+**Example — use the result of one child**
+
+```some-lang
+fn main() -> void {
+    let child = spawn(|| 6 * 7);
+    let local = 8;
+    print_i64(local + join(move child));
+    print("\n");
+}
+```
+
+```output
+50
+```
 
 ### `request_cancel`
 
@@ -637,6 +665,110 @@ Poll the current task's cancellation state.
 
 **Returns** — `true` if cancellation has been requested for this task. Check between work
 units to leave time for cleanup.
+
+**Example — wake a waiting child after requesting cancellation**
+
+The event ends the wait. The cancellation request tells the child which result to return.
+The parent still joins the child.
+
+```some-lang
+import /wait as w;
+
+fn main() -> void {
+    let ready = w::event();
+    let child = spawn(|| with (event = &ready) {
+        w::wait(event);
+        cancel_requested()
+    });
+    request_cancel(&child);
+    w::signal(&ready);
+    if (join(move child)) { print("cancelled\n"); }
+}
+```
+
+```output
+cancelled
+```
+
+[Quick lookup](#quick-lookup)
+
+## Task groups
+
+### `TaskGroup` struct
+
+An owned group of children that each return `void`.
+
+`struct TaskGroup`
+
+**Ownership** — The creating task owns the group. Helpers on that task can borrow it to
+add work. A child cannot take the group or borrow it to add siblings. The group releases
+each child after its cleanup finishes. It stores no individual result handles.
+
+### `task_group`
+
+Create an empty group for the current task.
+
+`fn task_group() -> TaskGroup`
+
+**Returns** — A new group. Bind it to a writable local to add children.
+
+**Lifetime** — Call [`join_group`](#join_group) on every normal path out of the creating
+function. Use [`task::scope`](../../task/README.md#scope) to arrange the wait around a
+callback that can return early.
+
+### `spawn_in`
+
+Add one child to a group and queue its work.
+
+`fn spawn_in(group: &mut TaskGroup, work: fn() -> void) -> void`
+
+**Args**
+- `group` — Exclusive borrow of a group in the calling task. The borrow ends after this
+  call, so the caller can add another child.
+- `work` — Zero-argument callable to run once in the child. The capture rules are the
+  same as for [`spawn`](#spawn). Each child must return `void`.
+
+**Effect** — The group takes responsibility for the child before the child can run.
+The parent continues without waiting for a result.
+
+**Ownership** — Move resources into the child or borrow values that live through
+[`join_group`](#join_group). The parent must respect each child's loans until that wait.
+Use [`spawn`](#spawn) when the parent needs an individual result or cancellation handle.
+
+### `join_group`
+
+Close a group and wait for its remaining children.
+
+`fn join_group(group: TaskGroup) -> void`
+
+**Args**
+- `group` — Owned group to consume exactly once in the creating task.
+
+**Effect** — Waits until all children finish their work and cleanup. An empty group returns
+immediately. The parent can use the borrowed resources again after this call.
+
+**Waiting** — The parent can park. Waiting does not request cancellation. A child that
+needs the parent to signal an event can block the wait indefinitely. Signal that event
+before closing the group.
+
+**Example — lend a writable value to one child**
+
+```some-lang
+fn main() -> void {
+    let @value: i64 = 5;
+    let @group = task_group();
+    spawn_in(&mut group, || with (p = &mut value) {
+        *p += 7;
+    });
+    join_group(move group);
+    print_i64(value);
+    print("\n");
+}
+```
+
+```output
+12
+```
 
 [Quick lookup](#quick-lookup)
 

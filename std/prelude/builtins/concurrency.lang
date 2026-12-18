@@ -18,9 +18,9 @@ fn atomic_fetch_sub<T>(cell: &Atomic<T>, delta: T) -> T;
 // the spawning activation must discharge the join obligation.
 fn spawn<R>(work: fn() -> R) -> Task<R>;
 // Lower to a MIR join. Consume the handle, wait for completion and return
-// the worker's result. Captured loans remain active until the join.
+// the child's result. Captured loans remain active until the join.
 fn join<R>(task: Task<R>) -> R;
-// Set the child's cancellation flag. The worker polls it and decides when to return.
+// Set the child's cancellation flag. The child polls it and decides when to return.
 fn request_cancel<R>(task: &Task<R>) -> void;
 fn cancel_requested() -> bool;
 // Move value into stable storage. Each retained handle keeps it alive.
@@ -33,3 +33,10 @@ fn claim_mut<T>(claim: &mut Claim<T>) -> &mut T;
 fn publish<T>(owner: Claim<T>) -> void;
 // Release one lifetime handle. Dropping a handle also releases it.
 fn release<T>(owner: Shared<T>) -> void;
+
+// Create a group. The parent must consume it with join_group.
+fn task_group() -> TaskGroup;
+// Transfer work to a child. The group releases the child after cleanup.
+fn spawn_in(group: &mut TaskGroup, work: fn() -> void) -> void;
+// Close the group and wait for all remaining children.
+fn join_group(group: TaskGroup) -> void;

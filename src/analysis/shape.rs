@@ -73,6 +73,14 @@ pub enum FieldStep {
     Element(u64),
 }
 
+/// A path within a length-erased member. An inner array can be precise in
+/// the source and already erased in the destination, or the other way round.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum MemberStep {
+    Field(FieldStep),
+    Each,
+}
+
 impl FieldStep {
     /// The variant introduced by this step, when it is a payload selector.
     pub const fn variant(self) -> Option<VariantId> {
@@ -784,6 +792,12 @@ pub(super) struct DropAccess {
     pub construction_owner: Option<LocalId>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArraySlot {
+    depth: u32,
+    ty: Option<TypeId>,
+}
+
 /// Immutable prepared shape for one abstract context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextShape {
@@ -792,7 +806,7 @@ pub struct ContextShape {
     pub(super) literal_pool: Option<(SlotId, StorageRoleId, AllocationRoleId)>,
     /// Direct loans of immutable byte strings, including imported bodies.
     literal_loans: BTreeSet<LoanRoleId>,
-    /// Exact lengths of inline arrays and immutable array literals.
+    /// Exact lengths of inline arrays and handles proven to keep their length.
     pub(super) fixed_array_lengths: BTreeMap<SlotId, u64>,
     pub(super) construction_locals: BTreeSet<LocalId>,
     pub(super) drop_access: BTreeMap<PlaceId, DropAccess>,
@@ -813,9 +827,12 @@ pub struct ContextShape {
     pub(super) thread_slots: BTreeMap<SlotId, super::thread::Contract>,
     pub(super) thread_places: BTreeMap<PlaceId, super::thread::Contract>,
     pub(super) element_places: BTreeMap<PlaceId, ElementPlace>,
-    /// Function fields of an array whose length is unknown. The array
-    /// carries one environment per field path, shared across its indices.
-    pub(super) element_callables: BTreeMap<SlotId, BTreeMap<Vec<FieldStep>, SlotId>>,
+    /// State carried by fields of a length-erased array. Each field path
+    /// retains its own capture or completion summary across all indices.
+    pub(super) element_summaries: BTreeMap<SlotId, BTreeMap<Vec<MemberStep>, SlotId>>,
+    pub(super) summary_owners: BTreeMap<SlotId, SlotId>,
+    /// Variant fields that contain a projected resource.
+    pub(super) resource_payloads: BTreeSet<SlotId>,
     element_slots: BTreeMap<(SlotId, u64), SlotId>,
     field_slots: BTreeMap<(SlotId, Vec<FieldStep>), SlotId>,
     field_paths: BTreeMap<SlotId, FieldPath>,
@@ -850,8 +867,8 @@ pub struct ContextShape {
     split_at_result_slots: BTreeSet<SlotId>,
     matrix_slots: BTreeSet<SlotId>,
     row_view_slots: BTreeSet<SlotId>,
-    /// Number of consecutive Array layers at each owned array handle.
-    owned_array_slots: BTreeMap<SlotId, u32>,
+    /// An unresolved element can share its slot with the array handle.
+    owned_array_slots: BTreeMap<SlotId, ArraySlot>,
     variant_observations: Vec<VariantObservation>,
     /// Erased function values have a fixed coordinate after the enum and
     /// frame positions. A collection can hold several bodies at once and
@@ -862,7 +879,7 @@ pub struct ContextShape {
     claim_slots: BTreeSet<SlotId>,
     generator_frame_slots: BTreeSet<SlotId>,
     variant_position_by_slot: BTreeMap<SlotId, usize>,
-    /// Nested enum carriers with reference payloads, indexed by each ancestor.
+    /// Nested enum and generator state observations, indexed by each ancestor.
     pub(super) nested_tags: BTreeMap<SlotId, Vec<(SlotId, usize)>>,
     variant_position_by_local: BTreeMap<LocalId, usize>,
     pub(super) boolean_slots: BTreeSet<SlotId>,
@@ -976,29 +993,80 @@ impl ContextShape {
         self.element_slots().get(&(base, index)).copied()
     }
 
-    pub(super) fn element_callables(
+    pub(crate) fn element_summaries(
         &self,
         array: SlotId,
-    ) -> Option<&BTreeMap<Vec<FieldStep>, SlotId>> {
-        self.element_callables
+    ) -> Option<&BTreeMap<Vec<MemberStep>, SlotId>> {
+        self.element_summaries
             .get(&array)
-            .or_else(|| self.foreign_schema.as_ref()?.element_callables.get(&array))
+            .or_else(|| self.foreign_schema.as_ref()?.element_summaries.get(&array))
     }
 
-    /// Match a concrete element to the callable fields of a length-erased
-    /// array. Sibling functions can have the same type but different effects.
-    pub(super) fn element_callable_pairs(
+    /// Match concrete fields to their summaries in a length-erased array.
+    /// Sibling fields can have the same type but different effects.
+    pub(super) fn element_summary_pairs(
         &self,
         item: SlotId,
         destination: &Self,
         array: SlotId,
     ) -> Vec<(SlotId, SlotId)> {
-        destination
-            .element_callables(array)
-            .into_iter()
-            .flatten()
-            .filter_map(|(path, &target)| Some((self.field_slot_relative(item, path)?, target)))
-            .collect()
+        self.projected_summary_pairs(item, destination, array, &[])
+    }
+
+    pub(super) fn projected_summary_pairs(
+        &self,
+        item: SlotId,
+        destination: &Self,
+        array: SlotId,
+        prefix: &[MemberStep],
+    ) -> Vec<(SlotId, SlotId)> {
+        let mut result = Vec::new();
+        if let Some(fields) = destination.element_summaries(array) {
+            for (path, &target) in fields {
+                if let Some(tail) = path.strip_prefix(prefix) {
+                    self.visit_member_sources(item, tail, &mut |source| {
+                        result.push((source, target))
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn summary_owner(&self, slot: SlotId) -> Option<SlotId> {
+        self.summary_owners
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.summary_owners.get(&slot))
+            .copied()
+    }
+
+    pub(super) fn visit_member_sources(
+        &self,
+        source: SlotId,
+        path: &[MemberStep],
+        visit: &mut impl FnMut(SlotId),
+    ) {
+        match path {
+            [] => visit(source),
+            [MemberStep::Field(step), rest @ ..] => {
+                if let Some(child) = self.field_child(source, *step) {
+                    self.visit_member_sources(child, rest, visit);
+                }
+            }
+            [MemberStep::Each, rest @ ..] => {
+                if let Some(fields) = self.element_summaries(source) {
+                    if let Some(&member) = fields.get(rest) {
+                        visit(member);
+                    }
+                } else if self.field_children(source).is_empty() && rest.is_empty() {
+                    visit(source);
+                } else {
+                    for &item in self.field_children(source) {
+                        self.visit_member_sources(item, rest, visit);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn indexed_field_path(
@@ -1033,7 +1101,8 @@ impl ContextShape {
         if path.is_empty() {
             return None;
         }
-        if let Some(fields) = self.element_callables(array) {
+        if let Some(fields) = self.element_summaries(array) {
+            let path: Vec<_> = path.into_iter().map(MemberStep::Field).collect();
             return Some(vec![*fields.get(&path)?]);
         }
         Some(
@@ -1044,11 +1113,16 @@ impl ContextShape {
         )
     }
 
-    /// A write to a possible member must not leave a stale implementation
-    /// or a stale capture package at a later call.
-    pub(super) fn contains_element_callable(&self, array: SlotId, path: &[FieldStep]) -> bool {
-        if let Some(fields) = self.element_callables(array) {
-            return fields.keys().any(|field| field.starts_with(path));
+    /// A weak write cannot invalidate a capture or a completion summary.
+    pub(super) fn contains_element_summary(&self, array: SlotId, path: &[FieldStep]) -> bool {
+        if let Some(fields) = self.element_summaries(array) {
+            let path: Vec<_> = path.iter().copied().map(MemberStep::Field).collect();
+            return fields.iter().any(|(field, &holder)| {
+                field.starts_with(&path)
+                    // Untyped entries record an enclosing tag only.
+                    && self.field_value_type(holder).is_some()
+                    && self.slot_convention(holder) != Some(OwnershipConvention::Reference)
+            });
         }
         self.field_children(array).iter().any(|&item| {
             self.is_element_slot(item)
@@ -1171,6 +1245,9 @@ impl ContextShape {
     }
 
     pub(super) fn thread_contract(&self, slot: SlotId) -> super::thread::Contract {
+        // A member summary is storage inside its array. The public contract
+        // applies until selection exposes a concrete field of the item.
+        let slot = self.summary_owner(slot).unwrap_or(slot);
         self.thread_slots
             .get(&slot)
             .or_else(|| self.foreign_schema.as_ref()?.thread_slots.get(&slot))
@@ -1316,8 +1393,9 @@ impl ContextShape {
     }
 
     pub(crate) fn merge_foreign_field_schema(&mut self, other: &ContextShape) {
-        self.element_callables
-            .extend(other.element_callables.clone());
+        self.element_summaries
+            .extend(other.element_summaries.clone());
+        self.summary_owners.extend(&other.summary_owners);
         self.thread_slots.extend(&other.thread_slots);
         self.fixed_array_lengths.extend(&other.fixed_array_lengths);
         self.boolean_slots.extend(&other.boolean_slots);
@@ -1880,15 +1958,27 @@ impl ContextShape {
     /// Whether a prepared slot holds an owned `Array` handle whose backing
     /// cells are separate from the handle value.
     pub fn is_owned_array_slot(&self, slot: SlotId) -> bool {
-        self.array_depth(slot) != 0
+        self.array_slot(slot).is_some()
     }
 
-    pub(super) fn array_depth(&self, slot: SlotId) -> u32 {
+    fn array_slot(&self, slot: SlotId) -> Option<&ArraySlot> {
         self.owned_array_slots
             .get(&slot)
             .or_else(|| self.foreign_schema.as_ref()?.owned_array_slots.get(&slot))
-            .copied()
-            .unwrap_or(0)
+    }
+
+    pub(super) fn array_depth(&self, slot: SlotId) -> u32 {
+        self.array_slot(slot).map_or(0, |array| array.depth)
+    }
+
+    pub(crate) fn nested_arrays(&self) -> impl Iterator<Item = (SlotId, u32)> + '_ {
+        self.owned_array_slots
+            .iter()
+            .filter_map(|(&slot, array)| (array.depth > 1).then_some((slot, array.depth)))
+    }
+
+    pub(super) fn array_type(&self, slot: SlotId) -> Option<TypeId> {
+        self.array_slot(slot)?.ty
     }
 
     pub(super) fn fixed_array_length(&self, slot: SlotId) -> Option<u64> {
@@ -1971,16 +2061,7 @@ impl ContextShape {
         if let Some(&position) = self.variant_position_by_slot.get(&slot) {
             return position;
         }
-        let position = self.push_observation(None, slot, labels);
-        let mut current = slot;
-        while let Some(parent) = self.field_parent(current) {
-            self.nested_tags
-                .entry(parent)
-                .or_default()
-                .push((slot, position));
-            current = parent;
-        }
-        position
+        self.push_observation(None, slot, labels)
     }
 
     fn push_observation(
@@ -1997,6 +2078,14 @@ impl ContextShape {
             labels,
         ));
         self.variant_position_by_slot.insert(slot, position);
+        let mut current = slot;
+        while let Some(parent) = self.field_parent(current) {
+            self.nested_tags
+                .entry(parent)
+                .or_default()
+                .push((slot, position));
+            current = parent;
+        }
         if let Some(local) = local {
             self.variant_position_by_local.insert(local, position);
         }
@@ -2643,11 +2732,13 @@ impl ContextShapeBuilder {
 
     /// Mark a slot as an owned `Array` handle.
     pub fn owned_array_slot(self, slot: SlotId) -> Self {
-        self.array_with_depth(slot, 1)
+        self.array_with_depth(slot, 1, None)
     }
 
-    pub(super) fn array_with_depth(mut self, slot: SlotId, depth: u32) -> Self {
-        self.shape.owned_array_slots.insert(slot, depth);
+    pub(super) fn array_with_depth(mut self, slot: SlotId, depth: u32, ty: Option<TypeId>) -> Self {
+        self.shape
+            .owned_array_slots
+            .insert(slot, ArraySlot { depth, ty });
         self
     }
 

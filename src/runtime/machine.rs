@@ -1147,6 +1147,7 @@ impl<'a> Machine<'a> {
                 destination,
                 continuation,
                 type_arguments,
+                site: _site,
                 ..
             } => {
                 self.execute_call(
@@ -1159,6 +1160,20 @@ impl<'a> Machine<'a> {
                     type_arguments,
                     terminator.source.primary,
                 )?;
+                #[cfg(unix)]
+                if self
+                    .foreign
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.task_calls.may_park(body.id, *_site, target))
+                    && (self.foreign.callbacks.is_empty()
+                        || !self
+                            .activations
+                            .iter()
+                            .any(|frame| self.foreign.callbacks.contains_key(&frame.id)))
+                {
+                    self.tasks.spend_budget();
+                }
                 Ok(Step::Continue)
             }
             TerminatorKind::Return => {
@@ -3196,10 +3211,12 @@ impl<'a> Machine<'a> {
                 )
                 .into())
             }
-            RuntimeValue::Task(_) => Err(InterpreterError::Resource(ResourceError::new(
-                ResourceErrorKind::ExclusiveConflict,
-                "a task handle cannot be copied",
-            ))),
+            RuntimeValue::Task(_) | RuntimeValue::TaskGroup(_) => {
+                Err(InterpreterError::Resource(ResourceError::new(
+                    ResourceErrorKind::ExclusiveConflict,
+                    "a task handle cannot be copied",
+                )))
+            }
             RuntimeValue::Box(_) => Err(InterpreterError::Resource(ResourceError::new(
                 ResourceErrorKind::ExclusiveConflict,
                 "a Box handle is not copyable",
@@ -3438,7 +3455,7 @@ impl<'a> Machine<'a> {
                             )
                             .into())
                         }
-                        RuntimeValue::Task(_) => {
+                        RuntimeValue::Task(_) | RuntimeValue::TaskGroup(_) => {
                             return Err(InterpreterError::Resource(ResourceError::new(
                                 ResourceErrorKind::ExternalSurvivor,
                                 "a task handle must be joined before it is dropped",
@@ -3779,6 +3796,14 @@ impl<'a> Machine<'a> {
             }
             IntrinsicKind::RequestCancel | IntrinsicKind::CancelRequested => {
                 self.cancel_intrinsic(kind, caller_index, arguments, &destination, span)?;
+            }
+            IntrinsicKind::TaskGroupNew => {
+                self.create_task_group(caller_index, &destination, span)?;
+            }
+            IntrinsicKind::TaskGroupWait => {
+                if !self.join_group(caller_index, arguments, span)? {
+                    return Ok(());
+                }
             }
             _ => return Err(InterpreterError::Unsupported(UnsupportedFeature::Intrinsic)),
         }
@@ -7597,10 +7622,11 @@ impl<'a> Machine<'a> {
             );
         }
         let body_id = match target {
-            CallTarget::Spawn => {
+            CallTarget::Spawn | CallTarget::SpawnIn => {
                 return self.spawn_task(
                     caller_index,
                     caller_body,
+                    target,
                     arguments,
                     destination,
                     continuation,

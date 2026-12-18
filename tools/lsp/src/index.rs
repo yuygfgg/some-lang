@@ -307,18 +307,23 @@ impl Index {
 
     fn members(&self, root: FileId, before: &[Token], name: Option<&str>) -> Vec<&Symbol> {
         let receiver = self.receiver(before);
+        let accepts = |symbol: &Symbol| {
+            symbol.owner.as_deref().is_none_or(|owner| match receiver {
+                Some((_, ty)) => owner == ty,
+                None => !owner.starts_with('<'),
+            })
+        };
         let mut members = Vec::new();
         // A field belongs to the receiver's type, even through an import alias.
         // Selectors instead come from the namespace after the dot.
-        if root == self.entry {
+        // An unknown receiver can use general suggestions. A definition
+        // request must not jump to an unrelated field with the same name.
+        if root == self.entry && (receiver.is_some() || name.is_none()) {
             let source = receiver.map_or(self.entry, |(file, _)| file);
             members.extend(
                 self.visible(source)
                     .flat_map(|module| module.matching(name))
-                    .filter(|s| {
-                        s.kind == Kind::Property
-                            && receiver.is_none_or(|(_, ty)| s.owner.as_deref() == Some(ty))
-                    }),
+                    .filter(|s| s.kind == Kind::Property && accepts(s)),
             );
         }
         members.extend(
@@ -326,8 +331,7 @@ impl Index {
                 .flat_map(|module| module.matching(name))
                 .filter(|s| match s.kind {
                     Kind::Namespace => root == self.entry,
-                    Kind::Method => receiver
-                        .is_none_or(|(_, ty)| s.owner.as_deref().is_none_or(|owner| owner == ty)),
+                    Kind::Method => accepts(s),
                     _ => false,
                 }),
         );
@@ -336,13 +340,21 @@ impl Index {
 
     fn receiver(&self, before: &[Token]) -> Option<(FileId, &str)> {
         let token = before.last()?;
-        let TokenKind::Ident(name) = &token.kind else {
-            return None;
+        let name = match &token.kind {
+            TokenKind::Ident(name) => name,
+            TokenKind::RParen => self
+                .references
+                .receivers
+                .get(&Span::empty(token.span.file, token.span.end))?,
+            _ => return None,
         };
         let binding = self
             .candidates(&[], token.span.start, Some(name))
             .into_iter()
             .next()?;
+        if let Some((module, name)) = &binding.nominal {
+            return Some((*module, name));
+        }
         let ty = binding
             .ty
             .as_deref()?
@@ -354,10 +366,7 @@ impl Index {
             .split("::")
             .filter(|s| !s.is_empty())
             .map(str::trim);
-        let file = match self.references.nominal_files.get(&binding.name_span) {
-            Some(id) if id.is_valid() => *id,
-            _ => path.try_fold(self.entry, |root, alias| self.alias(root, alias))?,
-        };
+        let file = path.try_fold(self.entry, |root, alias| self.alias(root, alias))?;
         Some((file, name.trim()))
     }
 }

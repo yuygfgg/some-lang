@@ -53,7 +53,7 @@ sl_stack_start:
 sl_stack_suspend:
     testq %rdi, %rdi
     jz Lbad_park
-    movq SL_TASK_OWNER(%rdi), %rsi
+    movq SL_TASK_WORKER(%rdi), %rsi
     testq %rsi, %rsi
     jz Lbad_park
     cmpq %rdi, SL_WORKER_RUNNING(%rsi)
@@ -70,7 +70,18 @@ Lbad_park:
     jmp sl_stack_gate
 .size sl_stack_suspend, .-sl_stack_suspend
 
-/* r11 holds the target, r10 the LLVM frame size or -1 for a worker call.
+/* Outside a task stack, the direct gate path returns immediately. */
+.globl sl_poll
+.type sl_poll, @function
+sl_poll:
+    leaq Lpoll_done(%rip), %r11
+    movq $-2, %r10
+    jmp sl_stack_gate
+Lpoll_done:
+    ret
+.size sl_poll, .-sl_poll
+
+/* r11 holds the target, r10 the frame size, -1 for a worker call or -2 for a poll.
    xmm8..10 are volatile and carry no baseline SysV ABI arguments.
    Keep the argument registers, including the variadic vector count in al,
    intact. No stack space is consumed during lookup and the capacity check. */
@@ -109,8 +120,8 @@ Lregistered:
     cmpq SL_SEGMENT_CAPACITY(%r10), %rax
     ja Ldirect
     movq %xmm9, %r10
-    cmpq $-1, %r10
-    je Lborrow
+    cmpq $-2, %r10
+    jae Lspecial
     subq $SL_STACK_RESERVE, %rax
     jb Lgrow
     cmpq %r10, %rax
@@ -134,9 +145,42 @@ Ldirect:
     movq %rsp, %r12
     .cfi_def_cfa %r12, 32
     movq %xmm10, %r13
-    movq SL_TASK_OWNER(%r13), %rax
+    movq SL_TASK_WORKER(%r13), %rax
     movq SL_CONTEXT_SP(%rax), %rsp
 .endm
+
+.macro switch_to_task
+    movq %r12, %rsp
+    .cfi_def_cfa %rsp, 32
+    popq %r13
+    .cfi_def_cfa_offset 24
+    .cfi_restore %r13
+    popq %r12
+    .cfi_def_cfa_offset 16
+    .cfi_restore %r12
+    popq %rbp
+    .cfi_def_cfa_offset 8
+    .cfi_restore %rbp
+.endm
+
+Lspecial:
+    jne Lborrow
+    movq %xmm10, %r10
+    cmpl $0, SL_TASK_BUDGET(%r10)
+    je Lpoll_done
+    decl SL_TASK_BUDGET(%r10)
+    jnz Lpoll_done
+
+    .cfi_remember_state
+    switch_to_worker
+    movq SL_TASK_WORKER(%r13), %rax
+    call *SL_WORKER_POLL(%rax)
+    switch_to_task
+    testq %rax, %rax
+    jz Lpoll_done
+    movq %rax, %rdi
+    jmp sl_stack_suspend
+    .cfi_restore_state
 
 Lborrow:
     .cfi_remember_state
@@ -192,7 +236,7 @@ Lgrow:
     call *%r11
 
     /* Both INTEGER and SSE return registers can carry part of a result. */
-    movq SL_TASK_OWNER(%r13), %r10
+    movq SL_TASK_WORKER(%r13), %r10
     movq SL_CONTEXT_SP(%r10), %rsp
     pushq %rax
     pushq %rdx
@@ -207,17 +251,7 @@ Lgrow:
     popq %rdx
     popq %rax
 Lreturn:
-    movq %r12, %rsp
-    .cfi_def_cfa %rsp, 32
-    popq %r13
-    .cfi_def_cfa_offset 24
-    .cfi_restore %r13
-    popq %r12
-    .cfi_def_cfa_offset 16
-    .cfi_restore %r12
-    popq %rbp
-    .cfi_def_cfa_offset 8
-    .cfi_restore %rbp
+    switch_to_task
     ret
     .cfi_endproc
 .size sl_stack_gate, .-sl_stack_gate

@@ -224,6 +224,28 @@ fn moving_a_grown_array_to_an_immutable_binding_keeps_appended_variants_reachabl
 }
 
 #[test]
+fn unrelated_calls_preserve_the_length_of_a_borrowed_array() {
+    accepted(
+        "unrelated_call.lang",
+        r#"
+        fn fill(other: &mut Array<i64>) -> void { push(other, 42); }
+        fn visit(items: &mut Array<i64>, other: &mut Array<i64>) -> void {
+            let @value = 0;
+            let loan = &value;
+            fill(other);
+            for (item in &(*items)[..]) { value += *item; }
+            print_i64(*loan);
+        }
+        fn main() -> void {
+            let @items = array::<i64>();
+            let @other = array::<i64>();
+            visit(&mut items, &mut other);
+        }
+        "#,
+    );
+}
+
+#[test]
 fn writes_invalidate_an_empty_array_before_iteration() {
     for write in [
         "push(&mut a, 3);",

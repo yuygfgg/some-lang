@@ -25,7 +25,7 @@ pub fn compile(binary: &Path, optimize: bool) {
         ])
         .arg(format!("src/native/{}", target.stack_source()));
     if !target.is_darwin() {
-        command.arg("-ldl");
+        command.args(["-ldl", "-lm"]);
     }
     let output = command.arg("-o").arg(binary).output().unwrap();
     assert!(

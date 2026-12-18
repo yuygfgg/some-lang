@@ -33,7 +33,7 @@ export fn target(method: &[u8], data: &[u8]) -> bool {
     true
 }
 
-extern "C" fn some_http_ipv6(bytes: &[u8]) -> bool no_park model { model_unknown::<bool>() }
+extern "C" fn some_http_ipv6(bytes: &[u8]) -> bool no_park no_affinity model { model_unknown::<bool>() }
 
 // Accept a host and optional decimal port. Never accept a list or user info.
 export fn host(data: &[u8]) -> bool {

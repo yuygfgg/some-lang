@@ -658,6 +658,7 @@ impl Storage {
             RuntimeValue::Shared(group) => ObservedValue::Shared(group.storage.payload),
             RuntimeValue::Claim(group) => ObservedValue::Claim(group.storage.payload),
             RuntimeValue::Task(id) => ObservedValue::Task(*id),
+            RuntimeValue::TaskGroup(id) => ObservedValue::TaskGroup(*id),
             RuntimeValue::Integer(value) => ObservedValue::Integer {
                 ty: value.ty(),
                 bits: value.bits(),

@@ -32,22 +32,26 @@ CHECK_OFFSET(sl_context, r13, SL_CONTEXT_R13);
 CHECK_OFFSET(sl_context, r14, SL_CONTEXT_R14);
 CHECK_OFFSET(sl_context, r15, SL_CONTEXT_R15);
 CHECK_OFFSET(sl_context, rip, SL_CONTEXT_RIP);
-CHECK_OFFSET(sl_context, mxcsr, SL_CONTEXT_MXCSR);
-CHECK_OFFSET(sl_context, x87cw, SL_CONTEXT_X87CW);
+CHECK_OFFSET(sl_context, fp.mxcsr, SL_CONTEXT_MXCSR);
+CHECK_OFFSET(sl_context, fp.x87cw, SL_CONTEXT_X87CW);
 #else
 CHECK_OFFSET(sl_context, x, 8);
 CHECK_OFFSET(sl_context, d, 104);
+CHECK_OFFSET(sl_context, fp.fpcr, SL_CONTEXT_FPCR);
+CHECK_OFFSET(sl_context, fp.fpsr, SL_CONTEXT_FPSR);
 #endif
 _Static_assert(sizeof(sl_context) == SL_CONTEXT_BYTES, "saved context size");
 CHECK_OFFSET(sl_worker_stack, running, SL_WORKER_RUNNING);
+CHECK_OFFSET(sl_worker_stack, poll, SL_WORKER_POLL);
 CHECK_OFFSET(sl_task_stack, current, SL_TASK_CURRENT);
-CHECK_OFFSET(sl_task_stack, owner, SL_TASK_OWNER);
+CHECK_OFFSET(sl_task_stack, worker, SL_TASK_WORKER);
 CHECK_OFFSET(sl_task_stack, entry, SL_TASK_ENTRY);
 CHECK_OFFSET(sl_task_stack, out, SL_TASK_OUT);
 CHECK_OFFSET(sl_task_stack, env, SL_TASK_ENV);
 CHECK_OFFSET(sl_task_stack, args, SL_TASK_ARGS);
 CHECK_OFFSET(sl_task_stack, worker_calls, SL_TASK_WORKER_CALLS);
 CHECK_OFFSET(sl_task_stack, finished, SL_TASK_FINISHED);
+CHECK_OFFSET(sl_task_stack, budget, SL_TASK_BUDGET);
 CHECK_OFFSET(sl_stacklet, capacity, SL_SEGMENT_CAPACITY);
 CHECK_OFFSET(sl_stacklet, data, SL_SEGMENT_DATA);
 
@@ -210,17 +214,36 @@ void sl_stack_worker_leave(sl_worker_stack *worker) {
 extern void sl_stack_start(void);
 extern void sl_swap_context(sl_context *from, sl_context *to);
 
+// Both resumable tasks and direct jobs inherit the creator's FP controls.
+void sl_save_fp(sl_fp_state *fp) {
+#if defined(__x86_64__)
+    __asm__ volatile("stmxcsr %0" : "=m"(fp->mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(fp->x87cw));
+#else
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fp->fpcr));
+    __asm__ volatile("mrs %0, fpsr" : "=r"(fp->fpsr));
+#endif
+}
+
+void sl_restore_fp(const sl_fp_state *fp) {
+#if defined(__x86_64__)
+    __asm__ volatile("ldmxcsr %0" : : "m"(fp->mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(fp->x87cw));
+#else
+    __asm__ volatile("msr fpcr, %0" : : "r"(fp->fpcr));
+    __asm__ volatile("msr fpsr, %0" : : "r"(fp->fpsr));
+#endif
+}
+
 void sl_stack_init(sl_task_stack *task, sl_func entry, void *out, void *env, void **args) {
     sl_stacklet *segment = take_initial();
     *task = (sl_task_stack){ .current = segment, .entry = entry, .out = out, .env = env, .args = args };
     task->peak_capacity = segment->capacity;
     task->context.sp = segment->data + segment->capacity;
+    sl_save_fp(&task->context.fp);
 #if defined(__x86_64__)
     task->context.r12 = (uintptr_t)task;
     task->context.rip = (uintptr_t)sl_stack_start;
-    /* Read the creator's floating-point controls at each task creation. */
-    __asm__ volatile("stmxcsr %0" : "=m"(task->context.mxcsr));
-    __asm__ volatile("fnstcw %0" : "=m"(task->context.x87cw));
 #else
     task->context.x[0] = (uintptr_t)task;
     task->context.x[11] = (uintptr_t)sl_stack_start;
@@ -235,12 +258,13 @@ void sl_stack_destroy(sl_task_stack *task) {
 }
 
 void sl_stack_resume(sl_worker_stack *worker, sl_task_stack *task) {
-    if (worker->running || task->finished || (task->owner && task->owner != worker))
-        fail("invalid task resume");
-    task->owner = worker;
+    if (worker->running || task->finished || task->worker) fail("invalid task resume");
+    task->worker = worker;
+    task->budget = worker->poll ? SL_CALL_BUDGET : 0;
     worker->running = task;
     sl_swap_context(&worker->scheduler, &task->context);
     worker->running = NULL;
+    task->worker = NULL;
 }
 
 /* These two functions run on the scheduler's native stack. The gate keeps

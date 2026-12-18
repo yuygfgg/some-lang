@@ -627,12 +627,31 @@ pub struct Terminator {
     pub source: SourceRef,
     /// The terminator payload.
     pub kind: TerminatorKind,
+    /// An owned sequence guard whose false edge exhausts its private cursor.
+    /// A `break` may reach the same block without exhausting this sequence.
+    owned_cursor: Option<PlaceId>,
 }
 
 impl Terminator {
     /// Construct a source-located terminator.
     pub const fn new(source: SourceRef, kind: TerminatorKind) -> Self {
-        Self { source, kind }
+        Self {
+            source,
+            kind,
+            owned_cursor: None,
+        }
+    }
+
+    /// Mark the range check emitted by sequence lowering. The true edge
+    /// moves this element before any user code can run.
+    pub(super) fn with_owned_cursor(mut self, member: PlaceId) -> Self {
+        self.owned_cursor = Some(member);
+        self
+    }
+
+    /// The member taken on the true edge of an owned sequence guard.
+    pub fn owned_cursor(&self) -> Option<PlaceId> {
+        self.owned_cursor
     }
 }
 
@@ -697,6 +716,8 @@ pub enum CallTarget {
     Intrinsic(IntrinsicId),
     /// Start the owned zero-argument callable in a child execution.
     Spawn,
+    /// Start a void child whose completion belongs to the group.
+    SpawnIn,
     /// Consume a task and continue with its completed result.
     Join,
 }

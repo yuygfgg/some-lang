@@ -62,6 +62,104 @@ fn main() -> void {
 }
 
 #[test]
+fn repeated_accessors_keep_returned_field_borrows_on_their_own_lenders() {
+    let source = r#"
+struct Owner { value: i64; }
+struct View { p: &i64; }
+fn view(o: &Owner) -> View { View { p: &(*o).value } }
+fn main() -> void {
+    let @a = Owner { value: 1 };
+    let @b = Owner { value: 2 };
+    let x = view(&a);
+    let y = view(&b);
+    drop y;
+    b.value = 3;
+    print_i64(*x.p);
+}"#;
+    let nested = source.replace(
+        "fn view(o: &Owner) -> View { View { p: &(*o).value } }",
+        "fn wrap(p: &i64) -> View { View { p: p } }
+         fn view(o: &Owner) -> View { wrap(&(*o).value) }",
+    );
+    for case in [source, &nested] {
+        assert_eq!(program::run("return_fields.lang", case), b"1");
+        rejects(
+            "first_lender.lang",
+            &case.replace("b.value = 3;", "a.value = 3;"),
+        );
+        rejects(
+            "second_lender.lang",
+            &case.replace("drop y;", "drop x;").replace("*x.p", "*y.p"),
+        );
+    }
+}
+
+#[test]
+fn a_helper_can_append_another_variant_with_a_borrowed_payload() {
+    let source = r#"
+enum Part { Text(&[u8]), Name(&[u8]) }
+struct Query { parts: Array<Part>; }
+fn extend(query: &mut Query, items: Array<Part>) -> void {
+    for (item in move items) { push(&mut (*query).parts, item); }
+}
+fn emit(bytes: &[u8]) -> void {
+    for (b in bytes) { print_i64(*b as i64); }
+}
+fn main() -> void {
+    let @query = Query { parts: array::<Part>() };
+    push(&mut query.parts, Part::Text("a"));
+    extend(&mut query, [Part::Name("b")]);
+    for (part in move query.parts) {
+        match (part) {
+            Part::Text(bytes) => emit(bytes),
+            Part::Name(bytes) => emit(bytes),
+        }
+    }
+}"#;
+    assert_eq!(program::run("extended_variants.lang", source), b"9798");
+}
+
+#[test]
+fn an_append_helper_publishes_callback_targets_and_captures() {
+    let source = r#"
+struct Job { run: fn() -> i64; }
+fn append(jobs: &mut Array<Job>, n: &i64) -> void {
+    push(jobs, Job { run: || 20 });
+    push(jobs, Job { run: || with (value = n) *value });
+}
+fn main() -> void {
+    let @jobs = array::<Job>();
+    let @n = 22;
+    append(&mut jobs, &n);
+    let @total = 0;
+    for (@job in move jobs) { total += job.run(); }
+    print_i64(total);
+}"#;
+    assert_eq!(program::run("append_jobs.lang", source), b"42");
+    rejects(
+        "borrowed_job.lang",
+        &source.replace("let @total", "n = 1; let @total"),
+    );
+    let plain = source.replace("|| with (value = n) *value", "|| 22");
+    assert_eq!(program::run("append_without_capture.lang", &plain), b"42");
+
+    let nested = r#"
+struct Job { run: fn() -> i64; }
+struct Queue { items: Array<Job>; }
+fn append(q: &mut Queue, n: i64) -> void {
+    push(&mut (*q).items, Job { run: || with (value = n) value });
+}
+fn main() -> void {
+    let @q = Queue { items: [Job { run: || 20 }] };
+    append(&mut q, 22);
+    let @total = 0;
+    for (@job in move q.items) { total += job.run(); }
+    print_i64(total);
+}"#;
+    assert_eq!(program::run("append_to_record_field.lang", nested), b"42");
+}
+
+#[test]
 fn generic_value_transfers_preserve_callable_layouts() {
     accepts(
         "forward_callables.lang",

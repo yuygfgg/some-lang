@@ -1,6 +1,8 @@
 //! Check open documents with the compiler's module and expansion session.
 //! The default interpreter has no foreign host. Never execute the target main.
 
+mod inputs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -45,14 +47,17 @@ pub struct Expansion {
 /// All file IDs and spans belong to this snapshot.
 #[derive(Debug)]
 pub struct Report {
-    /// The entry syntax after expansion. Use ENTRY for the document text.
+    /// The latest parsed entry. Use ENTRY for the original document text.
     pub entry: FileId,
     pub sources: SourceMap,
-    /// Tokens and comment ranges for [`ENTRY`] before parsing.
+    /// Editable source tokens and comment ranges in [`ENTRY`] coordinates.
     pub tokens: Vec<Token>,
     pub comments: Vec<Span>,
     /// Original transformation sites, including ones that failed or were disabled.
     pub sites: Vec<parser::Site>,
+    /// Placeholders still present in the latest syntax, in `entry` coordinates.
+    /// A failed round never replaces the output of the preceding complete round.
+    pending: Vec<parser::Site>,
     /// Successful transformations keyed by the original callable expression.
     pub expansions: BTreeMap<Span, Expansion>,
     /// Module syntax before name qualification and interface elaboration.
@@ -112,15 +117,14 @@ pub fn check_with_meta(
     let mut sources = SourceMap::new();
     let mut report = Report::empty();
     let sdk = sdk::Sdk::external(std_root);
-    let interfaces: Vec<_> = crate::types::prelude::FILES
-        .iter()
-        .map(|name| sdk.prelude(name))
-        .collect();
+    let interfaces = builtin_paths(&sdk);
     let snapshot = Snapshot {
         buffers,
         meta,
         report: &mut report,
         remaining: Duration::from_secs(10),
+        #[cfg(unix)]
+        build: Default::default(),
     };
     let errors = match snapshot.compile(
         &mut sources,
@@ -150,20 +154,15 @@ pub fn check_with_meta(
         }
     }
     report.sources = sources;
-    // A disabled or rejected transformation stops compilation before the
-    // target import graph is bound. Still expose its written imports.
-    if report.entry == ENTRY && !report.sites.is_empty() {
-        report.index_header_imports(path, buffers, std_root);
-    }
-    report.index_prelude(&sdk, interfaces, buffers);
-    if report.interfaces.implementations.is_empty() {
-        for (&module, file) in &report.parsed {
-            if !report.builtins.contains(&module) {
-                report.interfaces.recover(file);
-            }
-        }
-    }
+    report.finish_index(path, buffers, &sdk, interfaces);
     report
+}
+
+fn builtin_paths(sdk: &sdk::Sdk) -> Vec<PathBuf> {
+    crate::types::prelude::FILES
+        .iter()
+        .map(|name| sdk.prelude(name))
+        .collect()
 }
 
 /// A fast index for navigation during transformation checks. Do not execute
@@ -186,13 +185,44 @@ pub fn transformation_syntax(
         return None;
     }
     report.comments = comments;
-    report.sites = parsed.sites;
+    report.sites = parsed.sites.clone();
+    report.pending = parsed.sites;
     report.parsed.insert(id, parsed.file);
-    report.index_header_imports(path, buffers, std_root);
+    let sdk = sdk::Sdk::external(std_root);
+    report.finish_index(path, buffers, &sdk, builtin_paths(&sdk));
     Some(report)
 }
 
 impl Report {
+    /// Complete expansion for a document preview. A partial round can
+    /// supply names for navigation without supplying the final document.
+    pub fn expanded_document(&self) -> Option<FileId> {
+        (self.entry != ENTRY && self.pending.is_empty()).then_some(self.entry)
+    }
+
+    /// Recover written declarations only on the editor's copy of the syntax.
+    /// No provisional item enters the compiler's binding or execution paths.
+    fn finish_index(
+        &mut self,
+        path: &Path,
+        buffers: &BTreeMap<PathBuf, String>,
+        sdk: &sdk::Sdk,
+        interfaces: Vec<PathBuf>,
+    ) {
+        inputs::index(self);
+        if !self.pending.is_empty() {
+            self.index_header_imports(path, buffers, &sdk.root);
+        }
+        self.index_prelude(sdk, interfaces, buffers);
+        if self.interfaces.implementations.is_empty() {
+            for (&module, file) in &self.parsed {
+                if !self.builtins.contains(&module) {
+                    self.interfaces.recover(file);
+                }
+            }
+        }
+    }
+
     fn empty() -> Self {
         Self {
             entry: ENTRY,
@@ -200,6 +230,7 @@ impl Report {
             tokens: Vec::new(),
             comments: Vec::new(),
             sites: Vec::new(),
+            pending: Vec::new(),
             expansions: BTreeMap::new(),
             parsed: BTreeMap::new(),
             imports: BTreeMap::new(),
@@ -222,7 +253,7 @@ impl Report {
         let Ok(packages) = Packages::for_editor(path, std_root) else {
             return;
         };
-        let mut pending = vec![(ENTRY, path.to_owned())];
+        let mut pending = vec![(self.entry, path.to_owned())];
         while let Some((id, importer)) = pending.pop() {
             if self.imports.contains_key(&id) {
                 continue;
@@ -231,7 +262,7 @@ impl Report {
             let mut edges = vec![FileId::INVALID; imports.len()];
             for (i, edge) in edges.iter_mut().enumerate() {
                 let import = &self.parsed[&id].imports[i];
-                if id != ENTRY && !import.exported {
+                if id != self.entry && !import.exported {
                     continue;
                 }
                 let Ok(target) =
@@ -249,6 +280,8 @@ impl Report {
     }
 
     pub(super) fn record_sites(&mut self, sources: &SourceMap, sites: &[parser::Site]) {
+        self.pending.clear();
+        self.pending.extend_from_slice(sites);
         for site in sites {
             if site.span.file == ENTRY {
                 self.sites.push(site.clone());
@@ -345,6 +378,8 @@ pub(super) struct Snapshot<'a> {
     pub meta: MetaMode,
     pub remaining: Duration,
     pub report: &'a mut Report,
+    #[cfg(unix)]
+    pub build: crate::runtime::host::Build,
 }
 
 impl Snapshot<'_> {
@@ -373,6 +408,7 @@ impl Snapshot<'_> {
             // Retain syntax and lexical diagnostics when a manifest is broken.
             let lexed = self.lex_entry(sources.text(entry).unwrap());
             let parsed = parse_lexed(entry, lexed);
+            self.report.record_sites(sources, &parsed.sites);
             self.report.parsed.insert(entry, parsed.file);
             let mut errors = parsed.diagnostics;
             errors.push(Diagnostic::new(

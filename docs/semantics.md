@@ -503,7 +503,9 @@ states and effects. This preserves the information needed to apply each summary
 to its receiver.
 
 The native backend also tracks whether a call can park the
-current task. A join can park. Spawning a child schedules separate work.
+current task. A join can park. Spawning a child schedules
+separate work. The child's parking behavior does not propagate through
+the spawn edge to the caller.
 The compiler propagates parking through direct calls, callable candidates,
 and destructor calls. A shared call instruction can borrow the worker stack
 when every candidate in every caller context proves NoPark. Thus two calls
@@ -1337,21 +1339,21 @@ between operations. A loaded scalar is an ordinary value snapshot.
 
 ### 6.11 Task Operations
 
-The first source interface uses prelude operations and the existing closure
-capture syntax. `spawn(work)` accepts a zero-argument callable returning `R`
+The [prelude](../std/prelude/builtins/README.md#tasks-and-cancellation)
+provides the task operations. `spawn(work)` accepts a zero-argument callable returning `R`
 and returns a noncopyable `Task<R>`. Evaluate and transfer the callable
 using ordinary value and capture rules. The new execution owns its callable
 environment and invokes it once. Writes before successful creation are
 visible to the child. If the runtime cannot create the task, the process
 aborts under the same resource policy as an infallible allocation.
 
-`join(move task)` consumes a task handle and returns the worker's `R`.
+`join(move task)` consumes a task handle and returns the child's `R`.
 It waits if the child is still running. Completion makes the child's writes
 visible to the joining execution. Apply the child's actual return variant
 and surviving loans. A child returning `Result<T, E>` gives the caller that
 same result. The caller chooses join order.
 
-Every task created in an activation must be joined before that activation
+Every individual handle created in an activation must be joined before that activation
 returns normally. The compiler rejects any path that would drop a live
 handle, including scope cleanup on `?`, `break`, or `return`. A handle may
 move to a local or to a helper that joins it. Returning an outstanding task
@@ -1360,10 +1362,36 @@ a task outstanding. Process abort still ends all frames immediately. These
 rules allow the checker to diagnose a missing join at the exit without
 inserting waits or inferring completion from handle destruction.
 
+The checker analyzes the callable at spawn. A join consumes the child's
+completion summary. The summary retains the lenders, result variants and
+changes to caller storage. A returned borrow stays active in the result.
+Moving a handle into a container transfers the obligation with it. A
+consuming loop transfers one member per iteration. Only exhaustion of the
+owned sequence proves that no members remain in its unvisited suffix.
+An early exit must account for any unvisited handles. Moving a handle to
+another collection preserves its obligation. The library function
+[`join_all`](../std/task/README.md#join_all) consumes the input in array order.
+
+`task_group()` creates an owned `TaskGroup`. Its creating activation must
+consume the group with `join_group` before returning. A call to
+`spawn_in(&mut group, work)` enrolls one child that returns `void`.
+The group retains dependencies of enrolled work through the group wait.
+The child can outlive a helper that enrolled it. Any borrowed storage must
+outlive the wait. A group belongs to its parent task. It cannot be sent to
+a child or used to join one member separately. The library operation
+[`scope`](../std/task/README.md#scope) waits before returning the callback
+result, including an error.
+
+The scheduler can run another ready task at a call that can park the
+current task. This also applies when the operation completes immediately.
+Scheduling alone does not complete a child, publish a claim or end a
+borrow. A task can resume on a different worker. [Foreign bindings](syntax.md#c-bindings)
+can constrain that choice.
+
 `request_cancel(&task) -> void` sets an idempotent request on that task.
 `cancel_requested() -> bool` reads the request of the current execution,
 initially false. These operations use the ordering of a sequentially
-consistent boolean. A worker chooses when to poll and what value to return.
+consistent boolean. A child chooses when to poll and what value to return.
 Requesting cancellation of a completed task leaves its stored result intact.
 The join obligation also applies after a cancellation request.
 

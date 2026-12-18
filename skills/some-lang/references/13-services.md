@@ -82,7 +82,7 @@ When designing request and response protocols, consider message length, connecti
 
 1. Fixed-length messages can be received with `read_exact` and sent with `write_all`. Variable-length messages can send the length first and then the contents. The receiver should check a length limit before allocating memory. If EOF marks the end of a request, the sender can call `net::shutdown_write(&stream)?;` after writing and can still read the response afterward.
 2. `serve` and `exchange` each own one end of the connection. If either function returns early because of an error, the file descriptor it holds is released when its scope ends. If an outer scope still retains the stream, the peer may continue waiting. `Fd` borrows the stream, so a function cannot return a descriptor obtained from a local stream.
-3. The parent saves the client's returned `Result` first and propagates the error only after the server task ends. Each connection in the example handles only one message. To serve multiple requests concurrently, the handles of all child tasks must also be retained and joined one by one.
+3. The parent saves the client's returned `Result` first and propagates the error only after the server task ends. Each connection in the example handles only one message. For several connections, move each accepted stream into a child. Collect the handles with `task::join_all` or use [`task::scope`](../../../std/task/README.md#scope) to wait for the group.
 
 `net::address(ip, port)` accepts numeric IPv4 or IPv6 addresses and a `u16` port number. Endpoint information can be inspected through `net::port(&bound)`, `net::peer_addr(&stream)?`, or `net::write_ip(&addr, dst)?`. To handle errors during close, call `net::close(move socket)` explicitly.
 
@@ -316,5 +316,22 @@ Session resumption can reduce the cost of opening another connection.
 The example needs only one handshake, so it disables session caching.
 [Set up Botan](../../../docs/cli.md#botan-for-crypto-and-tls) before
 running the example.
+
+### One Task per Connection
+
+The [notes servers](../../../examples/web_notes/README.md) accept a stream
+and move it into a child with [`spawn_in`](../../../std/prelude/builtins/README.md#spawn_in).
+The child keeps one HTTP reader for the life of the connection. A client
+can leave the connection open between requests. While the child waits for
+the next request, the worker can accept a new client or resume another child.
+The [accept loop](../../../examples/web_notes/server.lang) can also encounter
+a backlog of clients. The scheduler checks for other ready tasks at calls
+that can park, even when those calls find a connection immediately.
+
+The parent keeps the listener and TLS configuration alive through
+[`task::scope`](../../../std/task/README.md#scope). Each child releases
+its stream after its last response. If the accept loop returns an error,
+the scope waits for the remaining connections. Read and write deadlines
+bound each socket wait.
 
 [Previous chapter](12-projects.md) · [Back to contents](../SKILL.md)

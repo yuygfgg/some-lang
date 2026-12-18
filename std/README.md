@@ -23,6 +23,7 @@ result and failure conditions. For a narrower import, see
 | [`/sql`](sql/README.md) | Compose typed queries | [Tables](sql/README.md#table) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
 | [`/sqlite`](sqlite/README.md) | Store rows in a file or memory | [Connections](sqlite/README.md#connections) · [Bindings](sqlite/README.md#bind-values) · [Columns](sqlite/README.md#columns-and-storage-classes) · [Checked SQL](sqlite/checked.md) |
 | [`/string`](string/README.md) | Own UTF-8 text and edit it | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [Comparison](string/README.md#compare-byte-slices) |
+| [`/task`](task/README.md) | Collect task results or wait for a group | [Batches](task/README.md#join_all) · [Scopes](task/README.md#scope) |
 | [`/tls`](tls/README.md) | Secure a TCP stream with TLS 1.3 | [Handshake settings](tls/README.md#handshake-settings) · [Connections](tls/README.md#tls-connections) · [Deadlines](tls/README.md#deadlines) · [HTTPS example](../examples/https_digest.lang) |
 | [`/unicode`](unicode/README.md) | Inspect code points and names | [Properties](unicode/README.md#scalar-tests) · [`lookup`](unicode/README.md#lookup) · [Case](unicode/README.md#case-mapping-and-comparison) |
 | [`/unwrap`](unwrap/README.md) | Extract payloads or supply defaults | [`Option`](unwrap/README.md#option-methods) · [`Result`](unwrap/README.md#result-methods) |

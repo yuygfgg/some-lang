@@ -149,6 +149,44 @@ fn no_park_is_a_contextual_foreign_declaration_modifier() {
 }
 
 #[test]
+fn affinity_and_parking_are_independent_foreign_contracts() {
+    let program = compile_source(
+        "affinity.lang",
+        r#"
+        extern "C" fn bound() -> void no_park model {}
+        extern "C" fn portable() -> void no_affinity model {}
+        extern "C" fn both() -> void no_park no_affinity model {}
+        extern "C" fn reversed() -> void no_affinity no_park model {}
+        fn main() -> void { let no_affinity = 1; }
+        "#,
+    )
+    .unwrap();
+    for (name, expected) in [
+        ("bound", (true, false)),
+        ("portable", (false, true)),
+        ("both", (true, true)),
+        ("reversed", (true, true)),
+    ] {
+        let f = program
+            .definitions
+            .value(name)
+            .unwrap()
+            .foreign
+            .as_ref()
+            .unwrap();
+        assert_eq!((f.no_park, f.no_affinity), expected, "{name}");
+    }
+    rejected(
+        "fn f() -> void no_affinity {}",
+        "only available on an external function",
+    );
+    rejected(
+        r#"extern "C" fn f() -> void no_affinity no_affinity model {}"#,
+        "duplicate",
+    );
+}
+
+#[test]
 fn module_binding_keeps_c_symbols_unique_and_unqualified() {
     let dir = tempfile::tempdir().unwrap();
     let entry = dir.path().join("main.lang");

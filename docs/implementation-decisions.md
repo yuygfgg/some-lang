@@ -70,17 +70,85 @@ call. The interpreter has a separate transport for its host process.
 
 ## Task stacks
 
-The native compiler runs a non-scalar language entry as a root task. Each
-task starts with a 1 KiB stacklet from a shared slab. A task keeps its worker
-and its stack addresses until completion. A join suspends on its current
-stacklet. The worker dispatches another ready task. On completion, the
-child publishes its result and queues its waiter on the waiter's worker.
-Registration and publication share a mutex. Each worker sleeps on a
-condition variable when its FIFO is empty.
+### Scheduling a task
+
+The native compiler runs a non-scalar entry as a root task. The
+[scheduler](../src/native/scheduler.c) keeps a shared ready queue. A worker
+claims one execution interval. A task keeps its stack addresses across
+waits. Any worker can resume it unless a thread-affine C call has bound it
+to a particular thread. Each worker has a local queue for those tasks.
+Queue selection and idle notification use the scheduler lock.
+
+The runtime separates two rights. One worker can execute a task at a time.
+One handle or group can consume its completion. Moving the handle changes
+the consumer. Parking changes which worker can run the task. The task keeps
+the same execution record in both cases.
+
+The worker registers a wait before it saves the task context. A wake during
+registration or stack switching records a pending reschedule. Only the
+worker that saves the context can publish this task after it has returned
+to the scheduler stack. A later wake can queue an already suspended task
+directly. A scheduling budget uses the same handoff without a wait
+registration. No worker can claim a task while the old worker still uses its stack.
+
+| State | Who can advance the task | Next action |
+| --- | --- | --- |
+| `READY` | One eligible worker | Remove the task from its queue and enter `RUNNING`. |
+| `RUNNING` | The current worker | Finish, register a wait or offer the worker to other ready tasks at a scheduling point. |
+| `PARKING` | The current worker or a notifier under the scheduler lock | The worker commits the saved context to `WAITING`. An earlier wake records `RESCHEDULE`. |
+| `RESCHEDULE` | The worker saving the context | Publish the saved task to a ready queue. |
+| `WAITING` | A notifier | Queue the task once when the wait completes. |
+| `COMPLETED` | The completion owner | Collect the result or release the group child. |
+
+The [stack switch](../src/native/stacklet.c) restores the saved stack pointer,
+continuation, callee-saved registers and floating-point control state. It updates
+the worker link for this dispatch. Resumption leaves the call chain, local
+addresses and loan identities in place. A [thread-affine binding](syntax.md#c-bindings)
+records its required worker separately. The worker can run other tasks during the wait.
+
+The compiler uses existing suspension boundaries for cooperative scheduling.
+The [call-site analysis](../src/driver.rs) identifies calls that can park
+the current task. Each such call spends one unit of the task's budget.
+The native scheduler and the interpreter with a C host currently use
+64 units per dispatch. The language makes no guarantee about the size of
+this budget. When it runs out the scheduler checks for other eligible work. This
+lets another task run even if a series of accepts or reads completes
+immediately. A child submission alone spends no units. The child's own
+parking effect stays on the child side of that call.
+
+A computation with no suspension boundaries can hold a worker indefinitely.
+The shared queue lets an idle worker claim new or
+resumed work. A future scheduler with local queues could steal eligible
+`READY` entries under the same handoff rules. Preemption at compiler-selected
+points would require a saved task context at each such point. A worker-stack
+call or a synchronous C callback must finish before the task can switch.
+
+### Child completion
+
+Individual tasks and task groups use the same completion protocol.
+The scheduler counts a child before it makes the child runnable. The child
+finishes cleanup before it publishes completion. A handle retains the result
+until join. A group releases each finished child immediately and wakes its
+parent when the last child finishes.
+
+The [ownership analysis](#ownership-analysis-and-memory-use) keeps the
+child's completion effects with the handle or group through moves and calls.
+
+The [interpreter](../src/runtime/machine/tasks.rs) stores an activation vector
+for each suspended task. With a C host, the interpreter steps the active lanes
+in turn. A lane keeps its task through a synchronous C call and its callbacks.
+The host sends a park notification when an asynchronous wait releases the lane.
+An idle lane can select a task from the ready queue. A task bound to another
+lane must wait for that lane. Without a C host, the interpreter can alternate
+between runnable tasks at each MIR instruction.
+
+### Choosing a stack
 
 The compiler uses the parking summary for each ordinary call site. A
 proven synchronous call can borrow the worker stack, including a recursive
-call through a closure. A call that can suspend uses the task stack.
+call through a closure. A child whose body and final capture cleanup both
+qualify can run directly on a worker stack. Other children start with a
+1 KiB stacklet from a shared slab. A call that can suspend uses the task stack.
 Destructors, generator cleanup and indirect calls keep their own ABI.
 See [flow summaries](semantics.md#4-flow-summaries) and
 [worker configuration](cli.md#environment-variables).
@@ -124,6 +192,7 @@ must return to its C caller without parking.
 
 ```sh
 cargo test --no-default-features --test task_execution --test parallel_analysis --test parking_analysis
+cargo test --release --test task_completion --test consuming_obligations --test task_api --test task_affinity
 cargo test
 cargo test --release --test native_scheduler --test native_stacklet --test native_parking --test native_foreign_abi
 ```
@@ -140,10 +209,16 @@ check a 48-level indirect call chain, a single large frame, both callback
 effects on one higher-order function, and two successive destructor joins.
 The scheduler tests exercise early and duplicate wakes, cross-worker
 publication, and a join cycle after the last runnable task finishes.
+The [handoff tests](../tests/support/native/native_scheduler.c) keep the
+original worker busy so another worker must restore the suspended stack.
+One case resumes after an event. The other resumes after the task uses its
+scheduling budget. The [affinity test](../tests/task_affinity.rs) then checks
+that a thread-bound foreign call keeps subsequent execution on that worker.
 The large-frame fixture reached a 16 KiB segment at both `-O0` and `-O2`
 on macOS 15.7.2 arm64 with LLVM 23.1.1.
 
-The nested-join fixture creates 400 children per process. On that host,
+The nested-join fixture creates 400 children per process. The following
+measurements predate the shared ready queue. On that host,
 the median time including startup was 16.86 ms at baseline `c8625be`
 (one pthread per child). With the worker pool the medians were 6.63 ms
 for one worker, 9.77 ms for two, and 10.57 ms for four. Each measurement
@@ -157,6 +232,32 @@ This lets incoming branches contribute to a join before the solver analyzes
 its continuation. Loops and recursive calls can still revisit a point.
 Arguments with different possible lenders or callable implementations keep
 separate call mappings.
+
+At a spawn the solver enters the child once for each distinct input context.
+The context records that the child owns its closure environment. This makes
+final capture cleanup part of the child's exit. A handle carries a reference
+to that context through moves, calls and arrays. At a [join](../src/analysis/solver/tasks.rs)
+the solver maps the child result to the destination in the joining function.
+It applies each result variant with the corresponding lender updates. A new
+exit or an error in the child reschedules its consumers. The solver never
+reconstructs the original closure from a handle at a join.
+
+An array with a known layout can keep separate member slots. When the
+indices become unknown, [member summaries](../src/analysis/transfer/members.rs)
+retain the possible obligations and loans by field path. Selecting one item
+keeps the unvisited items live. The [MIR verifier](../src/mir/verify/cursor.rs)
+checks that an owned cursor visits each index once and consumes its item.
+Only the false edge of that cursor's length test can discharge the remaining
+sequence. A `break` to the same exit still owns the unvisited suffix.
+
+An empty array satisfies every condition on all its members. The checker can
+therefore keep a guarantee about initialized captures across a loop that
+appends functions. It checks possible implementations separately to determine
+which captures can actually exist. For enum elements, a payload is absent
+only if every possible member excludes it. A write through a dynamic index
+can introduce a new payload while leaving earlier loans on other elements.
+See the [callable](../tests/callable_families.rs) and
+[variant](../tests/analysis_member_variants.rs) tests.
 
 [Point histories](../src/analysis/point_states.rs) store changes within a
 block. A block entry can also share a common immutable base with other
@@ -331,6 +432,12 @@ static frame states instead of joining every suspension exit at a resume:
   own child loans from the persistent summary, and installs only the selected
   state's facts. Distinct yield states are not joined with each other; exits that
   share one state are joined within that state.
+- Two frames of the same generator can stop at different yields. Each frame
+  records the origin of its own saved borrows. Moving a box or a containing
+  record transfers the frame state along the same field path. Resuming or
+  dropping a sibling cannot end those borrows. The [frame tests](../tests/generator_mobility_precision.rs)
+  check both the operation that would move the payload and the source of
+  the conflicting borrow.
 - Movement is decided per current partition. A suspended inline frame whose live
   self-loans target its own storage or require its address cannot move. A
   suspended inline frame holding only external caller loans can move, including

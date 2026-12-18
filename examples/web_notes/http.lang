@@ -1,0 +1,9 @@
+import ./app as app;
+import ./plain as plain;
+import ./server as server;
+
+fn main() -> void {
+    if (!app::initialize()) { server::fail("Cannot initialize the notes database.\n"); }
+    let routes = app::Routes {};
+    plain::run(&routes, 8080);
+}

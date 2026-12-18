@@ -16,6 +16,9 @@ impl Function<'_, '_> {
                 return self.call_scalar(*id, arguments, destination, dst);
             }
         }
+        if self.module.task_calls.may_park(self.body.id, site, target) {
+            self.module.ir.call("sl_poll", Void, &[]);
+        }
         let args = arguments
             .iter()
             .map(|arg| self.operand(arg.operand))
@@ -101,9 +104,24 @@ impl Function<'_, '_> {
             CallTarget::Spawn => {
                 let result = self.first_type_arg(dst.ty)?;
                 let desc = self.module.descriptor(result)?;
+                let entry = if self.worker_stack(site) {
+                    "sl_spawn_sync"
+                } else {
+                    "sl_spawn"
+                };
                 self.module
                     .ir
-                    .call("sl_spawn", Void, &[dst.addr, args[0].addr, desc]);
+                    .call(entry, Void, &[dst.addr, args[0].addr, desc]);
+            }
+            CallTarget::SpawnIn => {
+                let group = self.module.ir.load(Ptr, self.referent(args[0]));
+                let entry = if self.worker_stack(site) {
+                    "sl_scope_spawn_sync"
+                } else {
+                    "sl_scope_spawn"
+                };
+                self.module.ir.call(entry, Void, &[group, args[1].addr]);
+                self.end_args(&args)?;
             }
             CallTarget::Join => {
                 self.module
@@ -119,6 +137,16 @@ impl Function<'_, '_> {
                     .intrinsic(*id)
                     .ok_or("unregistered intrinsic")?;
                 match intrinsic.intrinsic_kind {
+                    IntrinsicKind::TaskGroupNew => {
+                        let group = self.module.ir.call("sl_scope_new", Ptr, &[]);
+                        self.module.ir.store(dst.addr, group);
+                    }
+                    IntrinsicKind::TaskGroupWait => {
+                        let ir = &mut self.module.ir;
+                        let group = ir.load(Ptr, args[0].addr);
+                        ir.store(args[0].addr, ir.null());
+                        ir.call("sl_scope_close", Void, &[group]);
+                    }
                     IntrinsicKind::RequestCancel => {
                         let task = self.referent(args[0]);
                         self.module.ir.call("sl_request_cancel", Void, &[task]);
@@ -249,6 +277,10 @@ impl Function<'_, '_> {
         Ok(())
     }
 
+    fn worker_stack(&self, site: CallSiteId) -> bool {
+        self.module.task_calls.synchronous(self.body.id, site)
+    }
+
     fn invoke_callable(
         &mut self,
         site: CallSiteId,
@@ -257,12 +289,7 @@ impl Function<'_, '_> {
         env: Value,
         args: Value,
     ) {
-        let proved = self
-            .module
-            .no_park_calls
-            .get(&self.body.id)
-            .is_some_and(|sites| sites.contains(&site));
-        let gate = if proved {
+        let gate = if self.worker_stack(site) {
             "sl_on_worker_stack"
         } else {
             "sl_call_on_stacklet"

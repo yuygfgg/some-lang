@@ -128,6 +128,12 @@ The compiler supplies C prototypes to the shim, and Clang can catch many signatu
 
 The compiler treats an external call as [MayPark](09-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` before `model` promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its worker with either declaration.
 
+An external call binds the current task to the worker for the rest of the
+task's life by default. Add `no_affinity` before `model` if consecutive
+calls and cleanup can safely run on different workers. This is a separate
+promise from `no_park`. Keep the default for a handle that must stay on
+the thread that created it. See [C bindings](../../../docs/syntax.md#c-bindings).
+
 ### Correspondence Between some-lang Types and C Prototypes
 
 | some-lang type | C type or parameter sequence |

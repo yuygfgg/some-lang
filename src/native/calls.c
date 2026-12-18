@@ -150,17 +150,25 @@ void sl_handle_visit(void *slot, uint32_t kind, sl_visit visit, void *context) {
     }
 }
 
-// The work handle transfers to the child's stack. Its destructor may park,
-// so this entry must run in the checked task code before publishing completion.
+// A child owns the closure through cleanup. The direct entry requires a
+// NoPark proof for both its invocation and destruction.
 static void sl_run_child(void *out, void *work, void **args) {
     sl_call(out, &work, args);
     sl_handle_drop(&work, SL_CLOSURE);
 }
 
-void sl_spawn(void *out, void *work, const sl_type *result_ty) {
+static void *take_work(void *work) {
     void *owned = *(void **)work;
     *(void **)work = NULL;
-    *(void **)out = sl_scheduler_spawn(sl_run_child, result_ty->size, owned);
+    return owned;
+}
+
+void sl_spawn(void *out, void *work, const sl_type *result_ty) {
+    *(void **)out = sl_scheduler_spawn(sl_run_child, result_ty->size, take_work(work));
+}
+
+void sl_spawn_sync(void *out, void *work, const sl_type *result_ty) {
+    *(void **)out = sl_scheduler_spawn_sync(sl_run_child, result_ty->size, take_work(work));
 }
 
 void sl_join(void *out, void *task_slot) {
@@ -169,6 +177,22 @@ void sl_join(void *out, void *task_slot) {
     sl_task_stack *wait = sl_scheduler_wait(child);
     if (wait) sl_stack_suspend(wait);
     sl_scheduler_take_result(child, out);
+}
+
+void *sl_scope_new(void) { return sl_scheduler_scope_new(); }
+
+void sl_scope_spawn(void *scope, void *work) {
+    sl_scheduler_scope_spawn(scope, sl_run_child, take_work(work), false);
+}
+
+void sl_scope_spawn_sync(void *scope, void *work) {
+    sl_scheduler_scope_spawn(scope, sl_run_child, take_work(work), true);
+}
+
+void sl_scope_close(void *scope) {
+    sl_task_stack *wait = sl_scheduler_scope_wait(scope);
+    if (wait) sl_stack_suspend(wait);
+    free(scope);
 }
 
 void sl_request_cancel(void *task_slot) {

@@ -27,8 +27,8 @@ use std::fmt;
 use crate::analysis::cleanup::{ordered_cleanup_roots, validate_cleanup_set};
 use crate::analysis::context::ExitLabel;
 use crate::analysis::facts::{
-    CardinalityClass, FamilyMemberKey, GroupMask, GroupRoleId, InitAlternative, MayFact, MustFact,
-    SharedLoanSummary,
+    CardinalityClass, DependencyTarget, FamilyMemberKey, GroupMask, GroupRoleId, InitAlternative,
+    MayFact, MustFact, SharedLoanSummary,
 };
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::shape::{BorrowRoles, ContextShape, FieldStep};
@@ -42,9 +42,16 @@ use crate::mir::{
     AggregateKind, BinaryOp, BodyKind, CallArgument, CallTarget, CleanupReason, Operand,
     OperationKind, Projection, TerminatorKind, TypedBody, UnaryOp,
 };
-use crate::types::RefMode;
+use crate::types::{prelude::IntrinsicKind, RefMode};
 
 pub(super) mod diagnostics;
+mod members;
+use members::{
+    copy_element_holders, copy_family_env_fields, copy_family_value_facts, copy_projected_member,
+    copy_selected_member, install_array_member, member_projection, projected_append,
+    transfer_erased_holder_facts, transfer_erased_holders, write_projection,
+};
+pub(super) use members::{empty_summary, inactive_payload};
 
 type MaySet = BTreeSet<MayFact>;
 type MustSet = BTreeSet<MustFact>;
@@ -415,12 +422,11 @@ fn cleanup_obligation_failure(
     slot: SlotId,
     may: &MaySet,
 ) -> Option<FailureReason> {
-    let slots = subtree_slots(shape, slot);
     for fact in may {
         let MayFact::Outstanding(holder, obligation) = fact else {
             continue;
         };
-        if !slots.contains(holder) {
+        if !slot_is_in_subtree(shape, *holder, slot) {
             continue;
         }
         return Some(match obligation {
@@ -434,6 +440,20 @@ fn cleanup_obligation_failure(
                     .flatten()
                     .map(|t| (t.source.primary, "task spawned here")),
             },
+            super::facts::CompletionObligation::Drain(owner, point) => FailureReason {
+                code: Code::UnjoinedTask,
+                message: "join this task group before its handle is destroyed".into(),
+                note: None,
+                imported_loan: None,
+                origin: (*owner == body.id)
+                    .then(|| body.terminator_at(*point))
+                    .flatten()
+                    .map(|t| (t.source.primary, "task group created here")),
+            },
+            super::facts::CompletionObligation::Child(..) => FailureReason::new(
+                Code::UnjoinedTask,
+                "join all children before destroying their owner",
+            ),
             super::facts::CompletionObligation::Publish => FailureReason::new(
                 Code::InvalidClaim,
                 "publish this claim before its handle is destroyed",
@@ -514,6 +534,7 @@ pub enum IntrinsicCall {
     AtomicArithmetic,
     Cancel,
     CancellationState,
+    TaskGroupNew,
     SharedNew,
     SharedRetain,
     SharedTryClaim,
@@ -577,6 +598,7 @@ impl IntrinsicCall {
         matches!(
             self,
             IntrinsicCall::AtomicArithmetic
+                | IntrinsicCall::TaskGroupNew
                 | IntrinsicCall::SharedNew
                 | IntrinsicCall::Push
                 | IntrinsicCall::Remove
@@ -724,17 +746,29 @@ pub fn transfer_intrinsic_call(
     edges
 }
 
-/// Move the worker package to its unique task handle so the running parent
-/// cannot regain its captures while the child can still use them.
-pub(super) fn park_worker(
+/// A task holds the outstanding grants and refers to the worker's result
+/// summary. The closure itself has moved into the child execution.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_child(
     shape: &ContextShape,
     body: &TypedBody,
     input: &AbstractState,
     point: ProgramPoint,
     source: PlaceId,
     destination: PlaceId,
-) -> Option<AbstractState> {
-    let slot = slot_for_place(shape, body, destination)?;
+    group: Option<&CallArgument>,
+    child: crate::ids::ContextId,
+) -> Result<AbstractState, FailureReason> {
+    use super::facts::CompletionObligation::{Child, Drain, Join};
+    let invalid = || {
+        FailureReason::new(
+            Code::InvalidTransfer,
+            "cannot transfer this worker to a task",
+        )
+    };
+    let work = slot_for_place(shape, body, source).ok_or_else(invalid)?;
+    let captures: BTreeSet<_> = subtree_slots(shape, work).into_iter().collect();
+    let slot = slot_for_place(shape, body, destination).ok_or_else(invalid)?;
     let mut next = AbstractState::new();
     for (key, base) in input.iter() {
         let BaseState::Reachable { mut may, mut must } = base.clone() else {
@@ -750,32 +784,112 @@ pub(super) fn park_worker(
             &mut may,
             &mut must,
         ) {
-            return None;
+            return Err(invalid());
         }
-        may.insert(MayFact::Outstanding(
-            slot,
-            super::facts::CompletionObligation::Join(body.id, point),
-        ));
+        let owner = if let Some(arg) = group {
+            let error = || {
+                FailureReason::new(
+                    Code::MissingPermission,
+                    "spawn_in requires exclusive access to one live task group",
+                )
+            };
+            let reference = inspect_reference_argument(shape, &may, &must, arg, RefMode::Exclusive)
+                .ok_or_else(error)?;
+            let group = single_reference_target(&reference).ok_or_else(error)?;
+            if !may
+                .iter()
+                .any(|f| matches!(f, MayFact::Outstanding(s, Drain(..)) if *s == group))
+            {
+                return Err(error());
+            }
+            finish_reference_argument(shape, &mut may, &mut must, &reference, RefMode::Exclusive);
+            must.insert(MustFact::Enrolled(group, body.id, point));
+            group
+        } else {
+            may.insert(MayFact::Outstanding(slot, Join(body.id, point)));
+            slot
+        };
+        // Captures can have different layouts. Retain the exposed dependencies
+        // of the running child, without any of the closure's field identities.
+        let mut retained = Vec::new();
+        may.retain(|fact| match *fact {
+            MayFact::HeldBy(l, s, _) if captures.contains(&s) || s == slot => {
+                retained.push(MayFact::held_by(l, owner));
+                false
+            }
+            MayFact::Depends(s, d) if captures.contains(&s) || s == slot => {
+                retained.push(MayFact::depends(owner, d));
+                false
+            }
+            MayFact::Implementation(s, _) if s == slot => false,
+            _ => true,
+        });
+        for &capture in &captures {
+            if capture != work {
+                consume_slot_facts(&mut may, &mut must, capture);
+                for &storage in shape.footprint(capture) {
+                    must.remove(&MustFact::valid_storage(storage));
+                }
+            }
+        }
+        may.extend(retained);
+        may.insert(MayFact::Outstanding(owner, Child(child, body.id, point)));
         next.insert_join(key.clone(), BaseState::reachable(may, must));
     }
-    Some(next)
+    Ok(next)
 }
 
-/// Drop the now-completed worker after its result has been moved out.
-pub(super) fn finish_worker(
+/// A spawned closure is consumed on return. A surviving task or claim must
+/// already have moved to its result or another live owner at this point.
+pub(super) fn drop_worker_environment(
     shape: &ContextShape,
-    input: AbstractState,
-    worker: SlotId,
-) -> Option<AbstractState> {
-    let mut output = AbstractState::new();
-    for (key, base) in input.iter() {
-        let BaseState::Reachable { mut may, mut must } = base.clone() else {
+    body: &TypedBody,
+    state: &mut AbstractState,
+) -> Result<(), FailureReason> {
+    let Some(environment) = shape.env_parameter() else {
+        return Ok(());
+    };
+    for base in state.values_mut() {
+        let BaseState::Reachable { may, must } = base else {
             continue;
         };
-        may.retain(|fact| !matches!(fact, MayFact::Outstanding(s, super::facts::CompletionObligation::Join(..)) if *s == worker));
+        if let Some(reason) = cleanup_obligation_failure(shape, body, environment, may) {
+            return Err(reason);
+        }
+        // The hidden environment argument is a reference. Its captures
+        // belong to this worker and require the same cleanup as locals.
+        for &field in shape.env_field_slots(environment) {
+            if !drop_slot(shape, field, &BTreeSet::new(), true, true, may, must) {
+                return Err(FailureReason::new(
+                    Code::SurvivingDependency,
+                    "a borrow would outlive the worker's captures",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Finish the unique consumer after its child effects and results have been
+/// mapped back. Any loans retained by a result or another holder survive.
+pub(super) fn consume_completion(
+    shape: &ContextShape,
+    input: AbstractState,
+    owner: SlotId,
+) -> Option<AbstractState> {
+    let mut output = AbstractState::new();
+    use super::facts::CompletionObligation::{Child, Drain, Join};
+    for (key, base) in input.into_entries() {
+        let BaseState::Reachable { mut may, mut must } = base else {
+            continue;
+        };
+        may.retain(|fact| {
+            !matches!(fact,
+            MayFact::Outstanding(s, Join(..) | Drain(..) | Child(..)) if *s == owner)
+        });
         if !drop_slot(
             shape,
-            worker,
+            owner,
             &BTreeSet::new(),
             true,
             true,
@@ -784,14 +898,11 @@ pub(super) fn finish_worker(
         ) {
             return None;
         }
-        output.insert_join(key.clone(), BaseState::reachable(may, must));
+        output.insert_join(key, BaseState::reachable(may, must));
     }
     Some(output)
 }
 
-/// An intrinsic result or a dynamically selected array element has no
-/// field operands to transfer. Materialize the fields of its complete value
-/// so a subsequent move carries both their presence and their storage.
 fn install_result_fields(shape: &ContextShape, slot: SlotId, must: &mut MustSet) {
     // Only non-variant tuple/record components are installed explicitly. An
     // enum result may be any variant; the following `SwitchTag` selects the
@@ -819,6 +930,17 @@ fn apply_intrinsic(
     let failure = || call.failure();
     let accepted = match call {
         IntrinsicCall::Abort => false,
+        IntrinsicCall::TaskGroupNew => {
+            let Some(slot) = slot_for_place(shape, body, destination) else {
+                return Err(failure());
+            };
+            install_reserved_slot(must, slot, true);
+            may.insert(MayFact::Outstanding(
+                slot,
+                super::facts::CompletionObligation::Drain(body.id, point),
+            ));
+            true
+        }
         IntrinsicCall::ForeignHandle => {
             let Some(slot) = slot_for_place(shape, body, destination) else {
                 return Err(failure());
@@ -925,42 +1047,13 @@ fn apply_intrinsic(
                     .array_edit_lengths()
                     .get(&point)
                     .and_then(|index| shape.element_child(array, *index));
-                let package = element.unwrap_or(array);
-                if let Some(slot) = element {
-                    transfer_subtree_holder_facts(shape, may, must, item, slot);
-                    move_field_tree(shape, may, must, item, slot);
-                    install_field_full(must, slot);
-                    install_field_storage(shape, must, slot);
-                } else {
-                    transfer_erased_holder_facts(shape, may, must, item, array);
-                }
-                transfer_env_fields(shape, item, package, may, must, true);
-                // A frame value keeps its body cells as loan holders. Once the
-                // frame is stored in the array, those holders must be owned by
-                // the array slot so destroying the array ends its frames'
-                // internal loans.
-                if let Some(schema) = shape.frame_value(item) {
-                    for child in schema.child_slots.clone() {
-                        if child != item {
-                            move_holder_facts(may, child, array, |_| None);
-                        }
-                    }
-                }
-                retarget_self_loans(
-                    may,
-                    item,
-                    array,
-                    shape.footprint(item),
-                    shape.footprint(array),
-                );
-                consume_slot_facts(may, must, item);
+                let path = projected_append(shape, body, may, must, &reference, array);
+                install_array_member(shape, may, must, item, array, element, &path);
             }
             finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
             must.remove(&MustFact::EmptyArray(array));
             // Growth keeps existing indices and their initialization state.
-            must.remove(&MustFact::vacant(array));
-            must.insert(MustFact::full(array));
-            must.insert(MustFact::owns(array));
+            restore_array_handle(shape, must, array);
             intrinsic_result(shape, body, destination, must, false)
         }
         IntrinsicCall::Remove => {
@@ -1051,9 +1144,8 @@ fn apply_intrinsic(
                     transfer_env_fields(shape, source, target, may, must, true);
                 }
             } else {
-                copy_holder_facts(may, array, result);
-                copy_family_value_facts(shape, may, array, result);
-                copy_family_env_fields(shape, may, must, array, result);
+                copy_selected_member(shape, may, must, array, result);
+                install_result_fields(shape, result, must);
             }
             finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
             // Survivors after the removed index shift left by one; members
@@ -1082,9 +1174,7 @@ fn apply_intrinsic(
                     ));
                 }
             }
-            must.remove(&MustFact::vacant(array));
-            must.insert(MustFact::full(array));
-            must.insert(MustFact::owns(array));
+            restore_array_handle(shape, must, array);
             true
         }
         IntrinsicCall::Clear => {
@@ -1131,6 +1221,7 @@ fn apply_intrinsic(
                 | MayFact::HeldBy(_, slot, _)
                 | MayFact::Cardinality(slot, _)
                 | MayFact::Initialization(slot, _)
+                | MayFact::CapturedField(slot, _, _)
                 | MayFact::Outstanding(slot, _)
                 | MayFact::Implementation(slot, _)
                 | MayFact::FamilyMemberMoved(slot, _)
@@ -1141,9 +1232,8 @@ fn apply_intrinsic(
             // Every element is gone; precise child facts cannot survive.
             clear_field_tree(shape, may, must, array);
             clear_family_move_facts(shape, may, array);
-            must.remove(&MustFact::vacant(array));
-            must.insert(MustFact::full(array));
-            must.insert(MustFact::owns(array));
+            set_array_emptiness(shape, must, array, |_| true);
+            restore_array_handle(shape, must, array);
             intrinsic_result(shape, body, destination, must, false)
         }
         IntrinsicCall::Boxed | IntrinsicCall::Unbox => {
@@ -1243,6 +1333,64 @@ fn apply_intrinsic(
     accepted.then_some(()).ok_or_else(failure)
 }
 
+fn saved_borrows(may: &MaySet) -> impl Iterator<Item = (SlotId, LoanRoleId)> + '_ {
+    may.iter().filter_map(|fact| match *fact {
+        MayFact::Depends(frame, DependencyTarget::SavedBorrow(loan)) => Some((frame, loan)),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relocation {
+    Move,
+    Unbox,
+}
+
+/// A handle move leaves the payload at its current address. Unboxing
+/// relocates exactly one payload and leaves any nested handles intact.
+fn relocates_frame(shape: &ContextShape, root: SlotId, frame: SlotId, op: Relocation) -> bool {
+    let inline = |slot| {
+        !shape.is_owned_array_slot(slot)
+            && !shape.is_claim_slot(slot)
+            && (!shape.is_box_slot(slot) || (slot == root && op == Relocation::Unbox))
+    };
+    inline(frame) && storage_subtree(shape, root, inline).contains(&frame)
+}
+
+fn saved_inline_borrow(
+    shape: &ContextShape,
+    may: &MaySet,
+    root: SlotId,
+    op: Relocation,
+) -> Option<LoanRoleId> {
+    saved_borrows(may)
+        .find_map(|(frame, loan)| relocates_frame(shape, root, frame, op).then_some(loan))
+}
+
+/// A shared body slot can represent an independent sibling or a frame in
+/// a separate allocation. Keep the conservative answer for unknown owners.
+fn saved_in_stationary_frame(
+    shape: &ContextShape,
+    may: &MaySet,
+    root: SlotId,
+    loan: LoanRoleId,
+    target: SlotId,
+) -> bool {
+    if !saved_frame_borrow(shape, may, loan, target) {
+        return false;
+    }
+    let mut found = false;
+    for (frame, saved) in saved_borrows(may) {
+        if saved == loan {
+            if relocates_frame(shape, root, frame, Relocation::Move) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 /// Check that unboxing can relocate the payload without invalidating a live loan.
 ///
 /// The generator's reserved internal self-loan can move with the frame. Any
@@ -1256,18 +1404,25 @@ fn check_unbox_payload(
     must: &MustSet,
     source: SlotId,
 ) -> Result<(), FailureReason> {
+    if let Some(loan) = saved_inline_borrow(shape, may, source, Relocation::Unbox) {
+        return Err(FailureReason::new(
+            Code::GeneratorBorrow,
+            "finish the suspended generator before unboxing its borrowed frame",
+        )
+        .with_loan(shape, body, loan));
+    }
     let live = live_loans(may);
     let resume_loans: BTreeSet<LoanRoleId> = shape
         .resume_loans()
         .values()
         .map(|roles| roles.loan)
         .collect();
-    // The reserved generator internal self-loan is a frame-owned root. A saved
-    // self-borrow is a descendant of that root; both travel with the frame and
-    // may be relocated by unboxing. A live yielded child loan is also a
-    // descendant but names an external handle into the payload, so it still
-    // pins the address.
-    let mut roots: BTreeSet<LoanRoleId> = BTreeSet::new();
+    // A structural frame loan can have several holders, one per instance.
+    // Only outward loans still need checking after the saved-borrow check.
+    let mut roots: BTreeSet<LoanRoleId> = std::iter::once(source)
+        .chain(shape.field_descendants(source))
+        .filter_map(|slot| shape.frame_value(slot).map(|schema| schema.internal))
+        .collect();
     for loan in &live {
         let holders: BTreeSet<SlotId> = may
             .iter()
@@ -1305,14 +1460,16 @@ fn check_unbox_payload(
             break;
         }
     }
-    let has_frame_descendant = frame_owned.iter().any(|loan| !roots.contains(loan));
+    let has_frame_descendant = frame_owned
+        .iter()
+        .any(|loan| !roots.contains(loan) && !saved_borrows(may).any(|(_, saved)| saved == *loan));
     let completed_frame = std::iter::once(source)
         .chain(shape.field_descendants(source).iter().copied())
         .any(|slot| {
             shape.is_generator_frame_slot(slot) && must.contains(&MustFact::frame_completed(slot))
         });
     for loan in &live {
-        if !loan_has_holder(may, *loan) {
+        if shape.is_generator_internal_loan(*loan) || !loan_has_holder(may, *loan) {
             continue;
         }
         let targets_payload = may.iter().any(|fact| {
@@ -1947,6 +2104,7 @@ fn transfer_aggregate_domain_facts(
     for (from, to) in
         std::iter::once((source, destination)).chain(shape.field_pairs(source, destination))
     {
+        move_enrollments(must, from, to);
         transfer_domain_facts(must, from, to);
         rename_slot_group_role(shape, must, from, to);
     }
@@ -3639,33 +3797,6 @@ fn apply_recombine_rows(
     Ok(())
 }
 
-/// Move a value into a slot shared by several possible layouts or indices.
-fn transfer_erased_holder_facts(
-    shape: &ContextShape,
-    may: &mut MaySet,
-    must: &mut MustSet,
-    source: SlotId,
-    destination: SlotId,
-) {
-    let restrictions = super::thread::summary(shape, may, must, source);
-    for (member, summary) in shape.element_callable_pairs(source, shape, destination) {
-        transfer_holder_facts(may, member, summary);
-        transfer_env_fields(shape, member, summary, may, must, true);
-    }
-    for slot in std::iter::once(source).chain(shape.field_descendants(source)) {
-        // Only the public value crosses this boundary. Its structural thread
-        // restrictions can differ from those of its private representation.
-        super::thread::clear_restrictions(slot, may);
-        move_holder_facts(may, slot, destination, |prior| {
-            super::thread::retained_shared_loan(shape, source, slot, destination, prior)
-        });
-        if slot != source {
-            install_field_vacant(must, slot);
-        }
-    }
-    restrictions.introduce(destination, may);
-}
-
 /// Move each field package to its corresponding destination. Where a
 /// destination loses the layout, keep the public contract and the held loans.
 fn transfer_subtree_holder_facts(
@@ -3704,95 +3835,6 @@ fn copy_holder_facts(may: &mut MaySet, source: SlotId, destination: SlotId) {
         .filter_map(|&fact| holder_fact_at(fact, source, destination, |_| None))
         .collect();
     may.extend(copies);
-}
-
-/// Join possible dependencies and implementations below a family root onto
-/// one selected slot. Constant-index selections resolve to a prepared child and
-/// therefore expose only that child's alternatives; a dynamic index keeps the
-/// family root and conservatively exposes the union of its members.
-fn copy_family_value_facts(
-    shape: &ContextShape,
-    may: &mut MaySet,
-    root: SlotId,
-    destination: SlotId,
-) {
-    let family: BTreeSet<SlotId> = std::iter::once(root)
-        .chain(shape.field_descendants(root))
-        .collect();
-    let selected: Vec<_> = may
-        .iter()
-        .filter_map(|fact| match fact {
-            MayFact::Implementation(slot, implementation) if family.contains(slot) => {
-                Some(MayFact::implementation(destination, *implementation))
-            }
-            MayFact::Depends(slot, dependency) if family.contains(slot) => {
-                Some(MayFact::depends(destination, *dependency))
-            }
-            _ => None,
-        })
-        .collect();
-    may.extend(selected);
-}
-
-/// An indexed reference keeps the loans held by the chosen element. An
-/// indexed aggregate keeps them in the corresponding payload fields. A
-/// dynamic index must join every possible holder, without granting any
-/// definite initialization to a particular field.
-fn copy_element_holders(
-    shape: &ContextShape,
-    may: &mut MaySet,
-    must: &mut MustSet,
-    candidates: &[SlotId],
-    steps: &[FieldStep],
-    destination: SlotId,
-) {
-    let reference = shape.slot_convention(destination)
-        == Some(crate::analysis::shape::OwnershipConvention::Reference);
-    let fields = !shape.field_children(destination).is_empty();
-    let array = shape.is_owned_array_slot(destination);
-    if !reference && !fields && !array {
-        return;
-    }
-    let mut copy_item = |from, to| {
-        copy_holder_facts(may, from, to);
-        transfer_env_fields(shape, from, to, may, must, false);
-        // An owned cursor may move a statically sized row into a dynamic
-        // array with no element slots. Retain all of the row's possible
-        // holders on its handle until a member is selected.
-        if shape.is_owned_array_slot(to) && shape.field_children(to).is_empty() {
-            for child in shape.field_descendants(from) {
-                copy_holder_facts(may, child, to);
-            }
-        }
-    };
-    for &candidate in candidates {
-        let Some(item) = shape.field_slot_relative(candidate, steps) else {
-            continue;
-        };
-        if reference || array {
-            copy_item(item, destination);
-        }
-        if fields {
-            for (from, to) in shape.field_pairs(item, destination) {
-                copy_item(from, to);
-            }
-        }
-    }
-}
-
-/// Copy the environment fields of every possible family member onto a selected
-/// slot. This keeps a dynamic callable selection's capture package available to
-/// the call boundary without inventing a single implementation.
-fn copy_family_env_fields(
-    shape: &ContextShape,
-    may: &mut MaySet,
-    must: &mut MustSet,
-    root: SlotId,
-    destination: SlotId,
-) {
-    for source in std::iter::once(root).chain(shape.field_descendants(root)) {
-        transfer_env_fields(shape, source, destination, may, must, false);
-    }
 }
 
 /// An ordinary exclusive borrow must leave its target present when the loan
@@ -4182,6 +4224,9 @@ fn conflicting_loan(
                 }
                 continue;
             }
+            if saved_in_stationary_frame(shape, may, target, loan, *loan_target) {
+                continue;
+            }
             // A descendant of the accessed target is a more specific child
             // loan. Without a reference path, an ancestor loan also blocks
             // direct access to the whole subtree.
@@ -4332,11 +4377,14 @@ fn outer_element_index(shape: &ContextShape, target: SlotId, slot: SlotId) -> Op
     None
 }
 
-fn borrow_feeds_length_only(
+/// Follow copies and moves of a temporary grant. The only observation
+/// must be the first argument of the specified intrinsic.
+fn borrow_feeds_only(
     shape: &ContextShape,
     body: &TypedBody,
     point: ProgramPoint,
     destination: PlaceId,
+    expected: IntrinsicKind,
 ) -> bool {
     let Some(destination_place) = body.place(destination) else {
         return false;
@@ -4347,7 +4395,7 @@ fn borrow_feeds_length_only(
     let direct = |place| body.place(place).filter(|p| p.is_direct()).map(|p| p.base);
     let mut pending = vec![destination_place.base];
     let mut checked = BTreeSet::new();
-    let mut used_by_len = false;
+    let mut used_by_intrinsic = false;
     while let Some(local) = pending.pop() {
         if !checked.insert(local) {
             continue;
@@ -4403,11 +4451,15 @@ fn borrow_feeds_length_only(
                     if arguments.iter().any(|a| a.operand == Operand::Local(local)) =>
                 {
                     let term = ProgramPoint::new(block_id, block.operations.len() as u32);
-                    if shape.intrinsic_kind(term) != Some(crate::types::prelude::IntrinsicKind::Len)
+                    if shape.intrinsic_kind(term) != Some(expected)
+                        || arguments[0].operand != Operand::Local(local)
+                        || arguments[1..]
+                            .iter()
+                            .any(|arg| arg.operand == Operand::Local(local))
                     {
                         return false;
                     }
-                    used_by_len = true;
+                    used_by_intrinsic = true;
                 }
                 TerminatorKind::Suspend { yielded, .. } if *yielded == Operand::Local(local) => {
                     return false
@@ -4416,7 +4468,7 @@ fn borrow_feeds_length_only(
             }
         }
     }
-    used_by_len
+    used_by_intrinsic
 }
 
 /// Whether one operation reads or writes a whole local.
@@ -4597,6 +4649,7 @@ pub(super) fn consume_slot_facts(may: &mut MaySet, must: &mut MustSet, slot: Slo
         | MayFact::Cardinality(holder, _)
         | MayFact::Initialization(holder, _)
         | MayFact::FieldInitialization(holder, _)
+        | MayFact::CapturedField(holder, _, _)
         | MayFact::Outstanding(holder, _)
         | MayFact::Implementation(holder, _)
         | MayFact::FamilyMemberMoved(holder, _)
@@ -4608,6 +4661,8 @@ pub(super) fn consume_slot_facts(may: &mut MaySet, must: &mut MustSet, slot: Slo
         MustFact::Full(candidate)
         | MustFact::EmptyArray(candidate)
         | MustFact::EmptyArraysAt(candidate, _)
+        | MustFact::InactivePayload(candidate)
+        | MustFact::Enrolled(candidate, _, _)
         | MustFact::BoolValue(candidate, _)
         | MustFact::Vacant(candidate)
         | MustFact::FieldFull(candidate)
@@ -4676,6 +4731,16 @@ fn switch_tag_edges(
             if active.is_some_and(|known| known != *variant) {
                 continue;
             }
+            if active.is_none()
+                && carrier.is_some_and(|slot| {
+                    shape
+                        .variant_field_slots(slot, *variant)
+                        .into_iter()
+                        .any(|field| must.contains(&MustFact::InactivePayload(field)))
+                })
+            {
+                continue;
+            }
             let label = ObservationLabel::Tag(*variant);
             let next_key = match position {
                 Some(position) => key.with_label_at(position, label),
@@ -4685,6 +4750,16 @@ fn switch_tag_edges(
             if let Some(carrier) = carrier {
                 if shape.take_none_variant(carrier) == Some(*variant) {
                     state = refine_take_none(shape, carrier, base);
+                }
+                // A selected value can come from several array members.
+                // Its tag rules out the obligations of other payloads. Do
+                // not refine a shared family through an indexed observation.
+                if carrier_slot(shape, body, value) == Some(carrier) {
+                    for &field in shape.field_children(carrier) {
+                        if shape.field_variant(field).is_some_and(|v| v != *variant) {
+                            forget_absent_obligations(shape, field, &mut state);
+                        }
+                    }
                 }
                 if active.is_none() {
                     refine_variant_payload(shape, &mut state, carrier, *variant);
@@ -4803,6 +4878,38 @@ fn refine_take_none(shape: &ContextShape, result: SlotId, base: &BaseState) -> B
     BaseState::reachable(may, must)
 }
 
+fn forget_absent_obligations(shape: &ContextShape, root: SlotId, state: &mut BaseState) {
+    if let BaseState::Reachable { may, must } = state {
+        may.retain(|fact| {
+            !matches!(fact, MayFact::Outstanding(holder, _)
+                | MayFact::CapturedField(holder, _, super::facts::CapturedResource::Completion(_))
+                if slot_is_in_subtree(shape, *holder, root))
+        });
+        must.retain(|fact| {
+            !matches!(fact, MustFact::Enrolled(holder, _, _)
+                if slot_is_in_subtree(shape, *holder, root))
+        });
+    }
+}
+
+/// The false edge of an owned sequence guard has no unvisited members.
+/// Every taken member got its own obligations at the cursor move. Only
+/// forget the remaining family, never a selected or forwarded value.
+/// Ordinary cleanup still releases the family's possible borrow holders.
+fn exhaust_cursor(
+    shape: &ContextShape,
+    body: &TypedBody,
+    member: PlaceId,
+    state: &mut AbstractState,
+) {
+    let root = shape
+        .direct_local_slot(body.places[member].base)
+        .expect("verified cursor");
+    for base in state.values_mut() {
+        forget_absent_obligations(shape, root, base);
+    }
+}
+
 /// Transfer one terminator at `point`.
 pub fn transfer_terminator(
     shape: &ContextShape,
@@ -4828,35 +4935,40 @@ pub fn transfer_terminator(
                 Operand::Local(local) => branch_value(shape, input, *local),
                 Operand::Constant(id) => shape.boolean_literals.get(id).copied(),
             };
-            match known {
-                Some(true) => CheckedEdges::success(vec![(*then_block, input.clone())]),
-                Some(false) => CheckedEdges::success(vec![(*else_block, input.clone())]),
-                None => CheckedEdges::success(vec![
-                    (*then_block, input.clone()),
-                    (*else_block, input.clone()),
-                ]),
+            let mut edges = Vec::with_capacity(2);
+            if known != Some(false) {
+                edges.push((*then_block, input.clone()));
             }
+            if known != Some(true) {
+                let mut exhausted = input.clone();
+                if let Some(member) = terminator.owned_cursor() {
+                    exhaust_cursor(shape, body, member, &mut exhausted);
+                }
+                edges.push((*else_block, exhausted));
+            }
+            CheckedEdges::success(edges)
         }
         TerminatorKind::Return => {
-            for may in input.iter().filter_map(|(_, base)| base.may()) {
-                for fact in may {
-                    if let MayFact::Outstanding(
-                        _,
-                        super::facts::CompletionObligation::Join(owner, spawn),
-                    ) = fact
-                    {
-                        if *owner == body.id {
-                            let mut reason = FailureReason::new(
-                                Code::UnjoinedTask,
-                                "join this task before returning from its spawning function",
-                            );
-                            if let Some(span) = body.source_span(*spawn) {
-                                reason = reason.with_origin(span, "task spawned here");
-                            }
-                            return CheckedEdges::bad_with_reason(reason);
-                        }
-                    }
+            use super::facts::CompletionObligation::{Drain, Join};
+            for fact in input.iter().filter_map(|(_, base)| base.may()).flatten() {
+                let (site, message, origin) = match *fact {
+                    MayFact::Outstanding(_, Join(owner, site)) if owner == body.id => (
+                        site,
+                        "join this task before returning from its spawning function",
+                        "task spawned here",
+                    ),
+                    MayFact::Outstanding(_, Drain(owner, site)) if owner == body.id => (
+                        site,
+                        "join this task group before returning from its creating function",
+                        "task group created here",
+                    ),
+                    _ => continue,
+                };
+                let mut reason = FailureReason::new(Code::UnjoinedTask, message);
+                if let Some(span) = body.source_span(site) {
+                    reason = reason.with_origin(span, origin);
                 }
+                return CheckedEdges::bad_with_reason(reason);
             }
             if body.kind == BodyKind::Generator {
                 // A generator `return` has no payload; it is the same cleanup
@@ -5098,6 +5210,7 @@ fn strengthen_returned_loan_addresses(
         let BaseState::Reachable { may, .. } = base else {
             continue;
         };
+        super::boundary::forward_shared_returns(shape, may, result_slot);
         let returned_loans: BTreeSet<LoanRoleId> = may
             .iter()
             .filter_map(|fact| match fact {
@@ -5233,6 +5346,37 @@ fn unrestored_parameter(
     None
 }
 
+/// A definite enrollment follows the whole group. Erasing an index can
+/// keep the possible children, but cannot establish this for every member.
+fn move_enrollments(must: &mut MustSet, source: SlotId, destination: SlotId) {
+    if source == destination {
+        return;
+    }
+    let mut moved = Vec::new();
+    must.retain(|fact| {
+        if let MustFact::Enrolled(slot, body, site) = *fact {
+            if slot == source {
+                moved.push(MustFact::Enrolled(destination, body, site));
+                return false;
+            }
+        }
+        true
+    });
+    must.extend(moved);
+}
+
+/// Editing the backing allocation leaves the handle in its original place.
+/// An array field still belongs to its enclosing aggregate.
+fn restore_array_handle(shape: &ContextShape, must: &mut MustSet, array: SlotId) {
+    if shape.is_field_slot(array) {
+        install_field_full(must, array);
+    } else {
+        must.remove(&MustFact::vacant(array));
+        must.insert(MustFact::full(array));
+        must.insert(MustFact::owns(array));
+    }
+}
+
 /// A zero-length array also has no inhabited arrays at any deeper level.
 /// Keep each guarantee separately so the ordinary must-set intersection
 /// handles a join between e.g. [] and [[]] (every row is still empty).
@@ -5253,6 +5397,9 @@ fn set_array_emptiness(
     for depth in 0..shape.array_depth(slot) {
         if empty(depth) {
             must.insert(empty_at(slot, depth));
+            if depth == 0 {
+                members::empty_summary(shape, must, slot);
+            }
         } else {
             must.remove(&empty_at(slot, depth));
         }
@@ -5268,6 +5415,9 @@ fn move_array_emptiness(
     for depth in 0..shape.array_depth(destination) {
         if must.remove(&empty_at(source, depth)) {
             must.insert(empty_at(destination, depth));
+            if depth == 0 {
+                members::empty_summary(shape, must, destination);
+            }
         } else {
             must.remove(&empty_at(destination, depth));
         }
@@ -5575,7 +5725,7 @@ fn assignment_destination(kind: &OperationKind) -> Option<PlaceId> {
 
 /// A slice or a reference can name a caller-owned array. Check the
 /// backing storage instead of the descriptor that carries the grant.
-fn unresolved_callback_update(
+fn unresolved_member_update(
     shape: &ContextShape,
     body: &TypedBody,
     may: &MaySet,
@@ -5587,11 +5737,18 @@ fn unresolved_callback_update(
     };
     if let Some((position, path)) = shape.indexed_field_path(id, place) {
         return indexed_family(shape, body, may, must, place, position)
-            .is_some_and(|(array, _)| shape.contains_element_callable(array, &path));
+            .is_some_and(|(array, _)| shape.contains_element_summary(array, &path));
     }
     matches!(place.projections.last(), Some(Projection::Dereference))
-        && resolve_place_path_slot(shape, may, must, place)
-            .is_some_and(|slot| shape.contains_element_callable(slot, &[]))
+        && resolve_place_path_slot(shape, may, must, place).is_some_and(|slot| {
+            // An exclusive argument can name the whole array. A grant to
+            // one of its elements can use the same slot but selects a
+            // different type, even when the element is itself an array.
+            let whole = shape
+                .array_type(slot)
+                .is_some_and(|ty| shape.place_value_type(id) == Some(ty));
+            !whole && shape.contains_element_summary(slot, &[])
+        })
 }
 
 fn apply_operation(
@@ -5620,10 +5777,10 @@ fn apply_operation(
         _ => assignment_destination(kind),
     };
     if let Some(id) = update {
-        if unresolved_callback_update(shape, body, may, must, id) {
+        if unresolved_member_update(shape, body, may, must, id) {
             return Applied::BadWithReason(FailureReason::new(
                 Code::InvalidTransfer,
-                "cannot update a callback through an unresolved array element",
+                "cannot update a callback or completion handle through an unresolved array element",
             ));
         }
     }
@@ -5699,6 +5856,20 @@ fn apply_operation(
         if targets.len() == 1 {
             return apply(targets.first().map(|&target| (target, Some(holder))));
         }
+        // A scalar has no resource cleanup. Check each possible old value,
+        // but keep its presence until the immediately following write.
+        // Joining separate temporary vacancies would lose every target's
+        // presence even though the same grant selects both operations.
+        let paired_write = match kind {
+            OperationKind::Drop { target, reason: CleanupReason::AssignmentOverwrite } => {
+                body.block(point.block)
+                    .and_then(|block| block.operations.get(point.operation as usize + 1))
+                    .is_some_and(|op| matches!(op.kind,
+                        OperationKind::Move { destination, .. } | OperationKind::Copy { destination, .. }
+                            if destination == *target))
+            }
+            _ => false,
+        };
         // Check each possible write with all loans intact. Only effects common
         // to every choice can become guarantees about the written storage.
         let mut joined = BaseState::Unreachable;
@@ -5719,7 +5890,7 @@ fn apply_operation(
                 failure => return failure,
             }
         }
-        return Applied::Continue(joined);
+        return Applied::Continue(if paired_write { base.clone() } else { joined });
     }
     apply(destination.and_then(|id| place_slot(shape, body, may, must, id)))
 }
@@ -5966,20 +6137,27 @@ fn apply_operation_to_slot(
     };
 
     if ok {
-        if let OperationKind::Move { destination, .. } | OperationKind::Copy { destination, .. } =
-            kind
+        if let OperationKind::Move {
+            source,
+            destination,
+        }
+        | OperationKind::Copy {
+            source,
+            destination,
+        } = kind
         {
             restore_written_member(shape, body, point, *destination, &mut may, &must);
-            // A coarse assignment replaces one possible member, not the
-            // entire array. Old payload presence must no longer restrict a
-            // subsequent switch on the selected element.
             if let Some((root, _)) = write_target {
                 if coarse_array_member(shape, body, *destination, root) {
-                    for field in shape.field_descendants(root) {
-                        if shape.field_variant(field).is_some() {
-                            must.remove(&MustFact::field_full(field));
-                        }
-                    }
+                    let prefix = write_projection(shape, body, &may, *destination);
+                    members::weaken_indexed_fields(
+                        shape,
+                        slot_for_place(shape, body, *source),
+                        root,
+                        &prefix,
+                        input_must,
+                        &mut must,
+                    );
                 }
             }
         }
@@ -6103,12 +6281,22 @@ fn clear_carrier_label(
     mut key: PartitionKey,
 ) -> PartitionKey {
     if let Some(slot) = carrier_slot(shape, body, place) {
-        clear_tags(shape, slot, &mut key);
-        if let Some(position) = shape.frame_state_position(slot) {
-            key = key.with_label_at(position, ObservationLabel::Inactive);
-        }
+        clear_consumed_labels(shape, slot, &mut key);
     }
     key
+}
+
+/// Moving or destroying an owner consumes the observation of each nested
+/// frame too. A write through an alias only invalidates the enum tags.
+fn clear_consumed_labels(shape: &ContextShape, slot: SlotId, key: &mut PartitionKey) {
+    if let Some(position) = shape.variant_position_for_slot(slot) {
+        key.clear_label(position);
+    }
+    if let Some(fields) = shape.nested_tags.get(&slot) {
+        for &(_, position) in fields {
+            key.clear_label(position);
+        }
+    }
 }
 
 /// Copy observations by the same relative field paths as the payloads. An
@@ -6141,10 +6329,7 @@ fn transfer_labels(
         }
     }
     if let Some(src) = source.filter(|_| consume) {
-        clear_tags(shape, src, &mut key);
-        if let Some(position) = shape.frame_state_position(src) {
-            key = key.with_label_at(position, ObservationLabel::Inactive);
-        }
+        clear_consumed_labels(shape, src, &mut key);
     }
     key
 }
@@ -6291,7 +6476,7 @@ fn key_after_intrinsic(
                 .as_local()
                 .and_then(|local| shape.direct_local_slot(local))
             {
-                clear_tags(shape, slot, &mut key);
+                clear_consumed_labels(shape, slot, &mut key);
             }
         }
     }
@@ -6440,6 +6625,9 @@ fn key_after_operation(
                             }
                         }
                     }
+                    if shape.nested_tags.contains_key(&root) {
+                        children = shape.field_children(root).to_vec();
+                    }
                 } else if shape.nested_tags.contains_key(&root) {
                     children = shape.field_children(root).to_vec();
                 }
@@ -6451,7 +6639,7 @@ fn key_after_operation(
                     }
                     // The aggregate now owns each operand. Its former temporary
                     // must not multiply loop partitions with a stale tag.
-                    clear_tags(shape, source, &mut key);
+                    clear_consumed_labels(shape, source, &mut key);
                 }
             }
             key
@@ -6848,6 +7036,9 @@ fn copy(
             MayFact::FieldInitialization(slot, alternative) if slot == source => {
                 may.insert(MayFact::field_initialization(destination, alternative));
             }
+            MayFact::CapturedField(slot, field, resource) if slot == source => {
+                may.insert(MayFact::CapturedField(destination, field, resource));
+            }
             MayFact::Outstanding(slot, obligation) if slot == source => {
                 may.insert(MayFact::Outstanding(destination, obligation));
             }
@@ -6870,6 +7061,11 @@ fn copy(
         must.insert(MustFact::can_write(destination));
     }
     transfer_env_fields(shape, source, destination, may, must, false);
+    if shape.element_summaries(source).is_some() {
+        if let Some(path) = member_projection(shape, body, source_place) {
+            copy_projected_member(shape, may, must, source, destination, &path);
+        }
+    }
     if let Some(element) = shape
         .element_place(source_place)
         .filter(|_| source == conflict_base)
@@ -7095,7 +7291,7 @@ fn move_value(
             source_base,
             destination,
             destination_base,
-            destination_write_through,
+            destination_place_id,
             whole,
             may,
             must,
@@ -7257,10 +7453,11 @@ fn move_value(
     // An assignment such as a[i] = Some(&x) may only have a family slot
     // for the destination. The payload's fields do not correspond to array
     // indices. Move their holders to the family just as push does.
-    let erased_item = coarse_array_member(shape, body, destination_place_id, destination)
-        && !shape.field_children(source).is_empty();
+    let erased_item = coarse_array_member(shape, body, destination_place_id, destination);
     if erased_item {
-        transfer_erased_holder_facts(shape, may, must, source, destination);
+        let path = write_projection(shape, body, may, destination_place_id);
+        let pairs = shape.projected_summary_pairs(source, shape, destination, &path);
+        transfer_erased_holders(shape, may, must, source, destination, pairs);
     }
     let facts: Vec<MayFact> = may.iter().copied().collect();
     for fact in facts {
@@ -7284,6 +7481,10 @@ fn move_value(
             MayFact::Initialization(slot, alternative) if slot == source => {
                 may.remove(&fact);
                 may.insert(MayFact::initialization(destination, alternative));
+            }
+            MayFact::CapturedField(slot, field, resource) if slot == source => {
+                may.remove(&fact);
+                may.insert(MayFact::CapturedField(destination, field, resource));
             }
             MayFact::Outstanding(slot, obligation) if slot == source => {
                 may.remove(&fact);
@@ -7492,7 +7693,7 @@ fn move_field_value(
     source_base: Option<SlotId>,
     destination: SlotId,
     destination_base: Option<SlotId>,
-    destination_write_through: bool,
+    destination_place: PlaceId,
     whole: bool,
     may: &mut MaySet,
     must: &mut MustSet,
@@ -7578,6 +7779,7 @@ fn move_field_value(
     {
         return false;
     }
+    let destination_write_through = indirect_value_place(shape, body, destination_place);
     if destination_write_through
         && !shape.is_element_slot(destination)
         && !(if destination_is_field {
@@ -7587,6 +7789,24 @@ fn move_field_value(
         })
     {
         return false;
+    }
+
+    // A reborrow of a slice can resolve to an array field of a caller.
+    // Replacing one element does not drop or reinitialize that field.
+    if coarse_array_member(shape, body, destination_place, destination) {
+        if subtree_has_hole(shape, must, may, source) {
+            return false;
+        }
+        retarget_payload_loans(shape, &payload_loans, may, source, destination);
+        let path = write_projection(shape, body, may, destination_place);
+        install_array_member(shape, may, must, source, destination, None, &path);
+        if source_is_field {
+            install_field_vacant(must, source);
+            mark_ancestors_partial(shape, may, must, source);
+        } else {
+            must.insert(MustFact::vacant(source));
+        }
+        return true;
     }
 
     // Remember whole-aggregate guarantees that an overwrite cleanup may
@@ -7886,7 +8106,10 @@ fn retarget_payload_loans(
             // A generator frame payload keeps its inline body cells when the
             // owning Box handle moves. Do not retarget those cells onto the
             // handle's new storage identity.
-            if shape.frame_contains_slot(source, target) {
+            if shape
+                .frame_value_owner(target)
+                .is_some_and(|schema| schema.child_slots.contains(&target))
+            {
                 continue;
             }
             let mapped = shape
@@ -8296,6 +8519,11 @@ fn local_borrow_source(
     else {
         return None;
     };
+    // Imported loans use points in the caller's body. A coincident
+    // block and instruction number here cannot recover their projection.
+    if shape.borrow_roles(*point)?.loan != loan {
+        return None;
+    }
     match body.operation_at(*point)?.kind {
         OperationKind::Borrow { source, .. } => Some(source),
         _ => None,
@@ -8770,23 +8998,7 @@ fn move_element(
     // The element package copies possible dependencies and holder facts from
     // the aggregate representation. It does not transfer ownership of the base
     // slot itself.
-    copy_holder_facts(may, source, destination);
-    copy_family_value_facts(shape, may, source, destination);
-    copy_element_holders(
-        shape,
-        may,
-        must,
-        shape.field_children(source),
-        &[],
-        destination,
-    );
-    // Reverse the projection used when passing the array to a callee.
-    // Other indices can still own the same kind of callback.
-    for (field, summary) in shape.element_callable_pairs(destination, shape, source) {
-        copy_holder_facts(may, summary, field);
-        transfer_env_fields(shape, summary, field, may, must, false);
-    }
-    copy_family_env_fields(shape, may, must, source, destination);
+    copy_selected_member(shape, may, must, source, destination);
 
     if destination_child {
         install_field_full(must, destination);
@@ -9069,13 +9281,9 @@ fn borrow(
     let destination_place = destination;
     let guard = drop_guard(shape, body, source, may, must);
     let borrowed = place_slot(shape, body, may, must, source).or_else(|| {
-        // A shared borrow of a dynamic element's field (including an enum
-        // payload) can conservatively keep the whole array borrowed. There
-        // is no separate field slot below a dynamically selected element.
-        // Do not use this approximation for writes or further dereferences.
-        if mode != RefMode::Shared {
-            return None;
-        }
+        // A field of an unknown member has no individual storage slot.
+        // A shared read can pin the owner. An append can also use the
+        // whole grant because it only adds holders to the family.
         let place = body.place(source)?;
         let [Projection::Dereference, tail @ ..] = place.projections.as_slice() else {
             return None;
@@ -9085,6 +9293,13 @@ fn borrow(
         }
         let holder = shape.direct_local_slot(place.base)?;
         let target = dereference_target_slot(shape, may, must, holder).ok()?;
+        if mode == RefMode::Exclusive
+            && (!shape.is_owned_array_slot(target)
+                || subtree_has_hole(shape, must, may, target)
+                || !borrow_feeds_only(shape, body, point, destination, IntrinsicKind::Push))
+        {
+            return None;
+        }
         // A slice of a record field pins the entire record, so the loan's
         // target need not itself be the array. Its origin still identifies
         // an element borrow. Retain the original target and access grant.
@@ -9169,7 +9384,8 @@ fn borrow(
     let has_holes = members
         .iter()
         .any(|&slot| selected_element_may_be_vacant(shape, must, may, slot, None));
-    let length_only = has_holes && borrow_feeds_length_only(shape, body, point, destination_place);
+    let length_only =
+        has_holes && borrow_feeds_only(shape, body, point, destination_place, IntrinsicKind::Len);
     // A whole-value borrow also exposes nested callable captures. A
     // length query only needs the array handle, and a callback call checks
     // the selected receiver separately at the call boundary.
@@ -9179,7 +9395,7 @@ fn borrow(
                 may.contains(&MayFact::initialization(capture, InitAlternative::Vacant))
             })
         })
-        && !borrow_feeds_length_only(shape, body, point, destination_place)
+        && !borrow_feeds_only(shape, body, point, destination_place, IntrinsicKind::Len)
     {
         return false;
     }
@@ -9452,6 +9668,12 @@ fn construct(
     must.insert(MustFact::can_read(destination));
     must.insert(MustFact::can_write(destination));
 
+    if matches!(
+        kind,
+        AggregateKind::Array { .. } | AggregateKind::InlineArray { .. }
+    ) {
+        members::empty_summary(shape, must, destination);
+    }
     // Without per-element families, an array's elements are represented by
     // one base slot. Moving each field package into the aggregate transfers
     // its dependencies and any loans it holds to that slot.
@@ -9496,6 +9718,21 @@ fn construct_aggregate_fields(
         return false;
     }
     clear_field_tree(shape, may, must, destination);
+    // Record excluded payloads at every relevant depth. A join can lose
+    // the outer tag and still exclude the same inner variant on both paths.
+    if let AggregateKind::Variant(tag, _) = kind {
+        for &field in shape.field_children(destination) {
+            if shape.resource_payloads.contains(&field) && shape.field_variant(field) != Some(*tag)
+            {
+                must.insert(MustFact::InactivePayload(field));
+                for nested in shape.field_descendants(field) {
+                    if shape.resource_payloads.contains(&nested) {
+                        must.insert(MustFact::InactivePayload(nested));
+                    }
+                }
+            }
+        }
+    }
     must.remove(&MustFact::vacant(destination));
     for (operand, child) in fields.iter().zip(children.iter().copied()) {
         match *operand {
@@ -10007,6 +10244,9 @@ fn holder_fact_at(
         MayFact::FieldInitialization(slot, alternative) if slot == source => {
             Some(MayFact::field_initialization(destination, alternative))
         }
+        MayFact::CapturedField(slot, field, resource) if slot == source => {
+            Some(MayFact::CapturedField(destination, field, resource))
+        }
         MayFact::Outstanding(slot, obligation) if slot == source => {
             Some(MayFact::Outstanding(destination, obligation))
         }
@@ -10428,7 +10668,15 @@ fn drop_place(
     );
     let dropped_member_field = !overwrite
         && !terminal_is_dereference
-        && unresolved_callback_update(shape, body, may, must, target_place_id);
+        && unresolved_member_update(shape, body, may, must, target_place_id);
+    // An unresolved member write checks the family's access rights without
+    // dropping the array slot. It can still destroy the selected handle.
+    if (terminal_is_index || terminal_is_dereference || dropped_member_field)
+        && coarse_array_member(shape, body, target_place_id, target)
+        && cleanup_obligation_failure(shape, body, target, may).is_some()
+    {
+        return false;
+    }
     if projected_element
         && (terminal_is_index || dropped_member_field)
         && !shape.is_element_slot(target)
@@ -10598,6 +10846,13 @@ fn drop_place(
         return false;
     }
     if rebase_children && is_reference {
+        // Some return paths drop the parameter before the Return terminator.
+        // Forward the result while the incoming grant still has a holder.
+        if reason == CleanupReason::Return {
+            if let Some(result) = shape.direct_local_slot(body.return_local) {
+                super::boundary::forward_shared_returns(shape, may, result);
+            }
+        }
         rebase_returned_child_loans(shape, may, must, target);
     }
     drop_slot(
@@ -10620,14 +10875,64 @@ fn environment_fits(
     may: &MaySet,
     must: &MustSet,
 ) -> bool {
-    let destination = shape.env_field_slots(destination);
-    shape.env_field_slots(source).iter().enumerate().all(|(index, &field)| {
-        match destination.get(index) {
-            Some(&child) => environment_fits(shape, field, child, may, must),
-            None => !slot_initialized(shape, must, field)
-                && !may.iter().any(|fact| matches!(fact, MayFact::HeldBy(_, slot, _) | MayFact::Implementation(slot, _) if *slot == field)),
+    let fields = shape.env_field_slots(source);
+    let available = shape.env_field_slots(destination);
+    if fields.len() > available.len() {
+        // An empty array satisfies every member's initialization guarantee.
+        // Only an actual callable can occupy the corresponding environment.
+        let missing = &fields[available.len()..];
+        if may.iter().any(|fact| match *fact {
+            MayFact::Implementation(owner, _) if owner == source => missing
+                .iter()
+                .any(|&slot| slot_initialized(shape, must, slot)),
+            MayFact::Depends(slot, _)
+            | MayFact::HeldBy(_, slot, _)
+            | MayFact::Implementation(slot, _)
+            | MayFact::CapturedField(slot, ..)
+            | MayFact::Outstanding(slot, _) => missing.contains(&slot),
+            _ => false,
+        }) {
+            return false;
         }
-    })
+    }
+    fields
+        .iter()
+        .zip(available)
+        .all(|(&field, &child)| environment_fits(shape, field, child, may, must))
+}
+
+/// A local coercion to an erased signature can hide a capture's fields
+/// before the callable crosses a function boundary. Preserve the same
+/// resource paths as the boundary projection.
+fn transfer_erased_capture(
+    shape: &ContextShape,
+    source: SlotId,
+    destination: SlotId,
+    may: &mut MaySet,
+    must: &mut MustSet,
+    vacate_source: bool,
+) {
+    let mut projected = Vec::new();
+    for &fact in may.iter() {
+        let Some((field, resource)) = fact.captured_resource() else {
+            continue;
+        };
+        if shape.field_base(field) != Some(source) {
+            continue;
+        }
+        projected.push(MayFact::CapturedField(destination, field, resource));
+        if !vacate_source {
+            projected.extend(holder_fact_at(fact, field, destination, |prior| {
+                super::thread::retained_shared_loan(shape, source, field, destination, prior)
+            }));
+        }
+    }
+    if vacate_source {
+        transfer_erased_holder_facts(shape, may, must, source, destination);
+    } else {
+        super::thread::summary(shape, may, must, source).introduce(destination, may);
+    }
+    may.extend(projected);
 }
 
 fn transfer_env_fields(
@@ -10662,12 +10967,26 @@ fn transfer_env_fields(
             must,
             vacate_source,
         );
+        if !shape.field_children(source_field).is_empty()
+            && shape.field_children(destination_field).is_empty()
+        {
+            transfer_erased_capture(
+                shape,
+                source_field,
+                destination_field,
+                may,
+                must,
+                vacate_source,
+            );
+        }
         if vacate_source {
             move_field_tree(shape, may, must, source_field, destination_field);
             transfer_holder_facts(may, source_field, destination_field);
             transfer_must_slot(must, source_field, destination_field);
             consume_slot_facts(may, must, source_field);
-            must.insert(MustFact::vacant(source_field));
+            if shape.summary_owner(source_field).is_none() {
+                must.insert(MustFact::vacant(source_field));
+            }
         } else {
             copy_field_tree(shape, may, must, source_field, destination_field);
             copy_holder_facts(may, source_field, destination_field);
@@ -10680,6 +10999,11 @@ fn transfer_env_fields(
 }
 
 fn copy_must_slot(must: &mut MustSet, source: SlotId, destination: SlotId) {
+    if must.contains(&MustFact::InactivePayload(source)) {
+        must.insert(MustFact::InactivePayload(destination));
+    } else {
+        must.remove(&MustFact::InactivePayload(destination));
+    }
     let full = must.contains(&MustFact::full(source));
     let completed = must.contains(&MustFact::FrameCompleted(source));
     let owns = must.contains(&MustFact::owns(source));
@@ -10713,6 +11037,12 @@ fn copy_must_slot(must: &mut MustSet, source: SlotId, destination: SlotId) {
 }
 
 fn transfer_must_slot(must: &mut MustSet, source: SlotId, destination: SlotId) {
+    move_enrollments(must, source, destination);
+    if must.remove(&MustFact::InactivePayload(source)) {
+        must.insert(MustFact::InactivePayload(destination));
+    } else {
+        must.remove(&MustFact::InactivePayload(destination));
+    }
     let full = must.remove(&MustFact::full(source));
     let completed = must.remove(&MustFact::FrameCompleted(source));
     let owns = must.remove(&MustFact::owns(source));
@@ -10916,6 +11246,7 @@ fn drop_slot(
     // a generator writes through &mut. Its possible reference fields still
     // keep their lenders alive. A definitely vacant field does not.
     let holder_present = |holder| {
+        let holder = shape.summary_owner(holder).unwrap_or(holder);
         slot_initialized(shape, must, holder)
             || (shape.is_field_slot(holder) && field_is_full(shape, must, holder))
     };
@@ -10993,15 +11324,15 @@ fn drop_slot(
         if !needs_destroyed && !destroys_target {
             continue;
         }
-        let target_local = slot_belongs_to_shape(shape, target);
         let target_frame = shape.is_generator_frame_slot(target);
+        // A borrowed caller slot can retain a loan created in this activation.
+        // Its owner outlives this cleanup just like any other external holder.
         let holders: Vec<SlotId> = may
             .iter()
             .filter_map(|fact| match fact {
                 MayFact::HeldBy(candidate, holder, _)
                     if *candidate == loan
                         && holder_present(*holder)
-                        && (!target_local || slot_belongs_to_shape(shape, *holder))
                         && !(target_frame
                             && *holder != target
                             && !may.contains(&MayFact::targets(*candidate, target))
@@ -11066,6 +11397,7 @@ fn drop_slot(
             | MayFact::Cardinality(slot, _)
             | MayFact::Initialization(slot, _)
             | MayFact::FieldInitialization(slot, _)
+            | MayFact::CapturedField(slot, _, _)
             | MayFact::Outstanding(slot, _)
             | MayFact::Implementation(slot, _)
             | MayFact::FamilyMemberMoved(slot, _)
@@ -11097,6 +11429,8 @@ fn drop_slot(
                 | MustFact::FieldVacant(slot)
                 | MustFact::EmptyArray(slot)
                 | MustFact::EmptyArraysAt(slot, _)
+                | MustFact::InactivePayload(slot)
+                | MustFact::Enrolled(slot, _, _)
                 | MustFact::FrameCompleted(slot)
                 | MustFact::Owns(slot)
                 | MustFact::ControlsPackage(slot)
@@ -11114,6 +11448,8 @@ fn drop_slot(
         | MustFact::FieldVacant(slot)
         | MustFact::EmptyArray(slot)
         | MustFact::EmptyArraysAt(slot, _)
+        | MustFact::InactivePayload(slot)
+        | MustFact::Enrolled(slot, _, _)
         | MustFact::FrameCompleted(slot)
         | MustFact::Owns(slot)
         | MustFact::ControlsPackage(slot)
@@ -11128,7 +11464,11 @@ fn drop_slot(
     if target_initialized {
         prune_destroyed_loan_facts(shape, may, must, &destroyed_region, &destroyed_storage);
     }
-    must.insert(MustFact::vacant(target));
+    // An array summary has no independently occupied cell. The array
+    // handle alone records whether its storage contains a value.
+    if shape.summary_owner(target).is_none() {
+        must.insert(MustFact::vacant(target));
+    }
     true
 }
 
@@ -11216,7 +11556,8 @@ fn prune_destroyed_loan_facts(
                 crate::analysis::facts::DependencyTarget::Allocation(allocation) => {
                     !destroyed_allocations.contains(&allocation)
                 }
-                crate::analysis::facts::DependencyTarget::Input(_)
+                DependencyTarget::SavedBorrow(_)
+                | crate::analysis::facts::DependencyTarget::Input(_)
                 | crate::analysis::facts::DependencyTarget::CurrentThread
                 | crate::analysis::facts::DependencyTarget::ThreadLocalSharing => true,
             }
@@ -11687,12 +12028,14 @@ fn install_present_field_storage(shape: &ContextShape, must: &mut MustSet, root:
 }
 
 fn install_field_full(must: &mut MustSet, field: SlotId) {
+    must.remove(&MustFact::InactivePayload(field));
     must.remove(&MustFact::field_vacant(field));
     must.insert(MustFact::field_full(field));
     must.insert(MustFact::can_read(field));
 }
 
 fn install_field_vacant(must: &mut MustSet, field: SlotId) {
+    must.remove(&MustFact::InactivePayload(field));
     must.remove(&MustFact::field_full(field));
     must.remove(&MustFact::owns(field));
     must.remove(&MustFact::can_read(field));
@@ -11705,6 +12048,7 @@ fn clear_field_tree(shape: &ContextShape, may: &mut MaySet, must: &mut MustSet, 
     let descendants: BTreeSet<SlotId> = shape.field_descendants(root).into_iter().collect();
     for field in &descendants {
         set_array_emptiness(shape, must, *field, |_| false);
+        must.remove(&MustFact::InactivePayload(*field));
         must.remove(&MustFact::field_full(*field));
         must.remove(&MustFact::field_vacant(*field));
         must.remove(&MustFact::can_read(*field));
@@ -11729,6 +12073,9 @@ fn copy_field_tree(
         if source_field == destination_field {
             continue;
         }
+        if must.contains(&MustFact::InactivePayload(source_field)) {
+            must.insert(MustFact::InactivePayload(destination_field));
+        }
         copy_holder_facts(may, source_field, destination_field);
         copy_family_move_facts(may, source_field, destination_field);
         transfer_env_fields(shape, source_field, destination_field, may, must, false);
@@ -11750,9 +12097,29 @@ fn move_field_tree(
     source: SlotId,
     destination: SlotId,
 ) {
-    for (source_field, destination_field) in shape.field_pairs(source, destination) {
+    for &source_field in shape.field_children(source) {
+        let Some(step) = shape
+            .field_path(source_field)
+            .and_then(|path| path.steps.last())
+        else {
+            continue;
+        };
+        let Some(destination_field) = shape.field_child(destination, *step) else {
+            // A straight-line prefix can have precise member slots even
+            // after a loop made the final array length unknown. A move
+            // must bring that prefix along with the unindexed suffix.
+            if step.element().is_some() && shape.is_owned_array_slot(destination) {
+                transfer_erased_holder_facts(shape, may, must, source_field, destination);
+                transfer_env_fields(shape, source_field, destination, may, must, true);
+                install_field_vacant(must, source_field);
+            }
+            continue;
+        };
         if source_field == destination_field {
             continue;
+        }
+        if must.remove(&MustFact::InactivePayload(source_field)) {
+            must.insert(MustFact::InactivePayload(destination_field));
         }
         move_array_emptiness(shape, must, source_field, destination_field);
         transfer_holder_facts(may, source_field, destination_field);
@@ -11770,6 +12137,7 @@ fn move_field_tree(
         } else if must.contains(&MustFact::field_vacant(source_field)) {
             install_field_vacant(must, destination_field);
         }
+        move_field_tree(shape, may, must, source_field, destination_field);
     }
 }
 
@@ -12281,6 +12649,9 @@ fn movable_self_loans(
                                         || shape.frame_value(*target).is_some());
                                 if !structural_frame_target
                                     && !in_moved_array_payload(shape, slot, *target)
+                                    && !saved_in_stationary_frame(
+                                        shape, may, slot, candidate, *target,
+                                    )
                                 {
                                     targets_frame = true;
                                 }
@@ -12319,18 +12690,6 @@ fn movable_self_loans(
 /// closure-environment descendants.
 fn slot_is_in_subtree(shape: &ContextShape, candidate: SlotId, root: SlotId) -> bool {
     shape.is_in_storage_subtree(candidate, root)
-}
-
-/// Whether a slot belongs to this prepared body shape (a local, field,
-/// element, or closure environment field).
-fn slot_belongs_to_shape(shape: &ContextShape, slot: SlotId) -> bool {
-    shape
-        .direct_locals()
-        .values()
-        .any(|candidate| *candidate == slot)
-        || shape.is_field_slot(slot)
-        || shape.is_element_slot(slot)
-        || shape.is_env_field(slot)
 }
 
 /// Every prepared slot in a value's storage subtree.

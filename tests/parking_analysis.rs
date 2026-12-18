@@ -45,6 +45,48 @@ fn callback_effects(source: &str) -> BTreeSet<bool> {
 }
 
 #[test]
+fn a_parking_child_does_not_make_its_spawner_park() {
+    let program = checked(
+        r#"
+        fn enroll(g: &mut TaskGroup) -> void {
+            spawn_in(g, || { let t = spawn(|| {}); join(move t); });
+            spawn_in(g, || {});
+        }
+        fn main() -> void {
+            let @group = task_group();
+            enroll(&mut group);
+            join_group(move group);
+        }
+    "#,
+    );
+    let parent = body(&program, "main");
+    let helper = body(&program, "enroll");
+    let analysis = &program.report.analysis;
+    let synchronous = analysis.no_park_calls();
+    let call = direct_sites(&program, parent, helper)[0];
+    assert!(synchronous[&parent].contains(&call));
+    let children = program
+        .program
+        .bodies
+        .iter()
+        .find(|b| b.id == helper)
+        .unwrap()
+        .iter_blocks()
+        .filter_map(|(_, block)| match block.terminator.kind {
+            TerminatorKind::Call {
+                target: CallTarget::SpawnIn,
+                site,
+                ..
+            } => Some(site),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    assert!(!synchronous[&helper].contains(&children[0]));
+    assert!(synchronous[&helper].contains(&children[1]));
+}
+
+#[test]
 fn an_erased_callback_checks_only_its_own_captures() {
     let source = r#"
         extern "C" fn visit(f: fn(i64) -> i64) -> i64 no_park model { f(1) }

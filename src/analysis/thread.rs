@@ -57,6 +57,13 @@ impl Contract {
                 let Some(def) = defs.type_def(*definition) else {
                     return Self::default();
                 };
+                if def.builtin() == Some(BuiltinType::TaskGroup) {
+                    return Self {
+                        send: Some(false),
+                        sync: Some(false),
+                        ..Self::default()
+                    };
+                }
                 Self {
                     send: nominal_contract(defs, *definition, Marker::Send),
                     sync: nominal_contract(defs, *definition, Marker::Sync),

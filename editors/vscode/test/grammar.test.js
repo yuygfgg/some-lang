@@ -46,9 +46,9 @@ test("distinguishes ranges, literals and generic functions", () => {
 });
 
 test("contextual words can also name values", () => {
-    const parts = tokens("private n: i64; owned interface I; no_park model {}");
+    const parts = tokens("private n: i64; owned interface I; no_park no_affinity model {}");
     const modifiers = parts.filter(([, scope]) => scope === "storage.modifier.some-lang");
-    assert.deepEqual(modifiers.map(([text]) => text), ["private", "owned", "no_park", "model"]);
+    assert.deepEqual(modifiers.map(([text]) => text), ["private", "owned", "no_park", "no_affinity", "model"]);
     assert.ok(tokens("let model = 1;").every(([, scope]) => scope !== "storage.modifier.some-lang"));
 });
 

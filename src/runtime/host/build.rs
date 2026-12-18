@@ -5,16 +5,24 @@ use crate::{
     ids::BodyId,
     native::{
         ffi,
-        package_link::{append_packages, path_arg},
+        package_link::{append_packages, path_arg, write_changed},
         LinkInputs, NativeTarget,
     },
     types::ffi::ForeignSignature,
 };
-use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+    process::Command,
+};
 
 pub(crate) struct Binding {
     pub signature: ForeignSignature,
     pub waiting: bool,
+    pub pins_task: bool,
 }
 
 pub(crate) fn bindings(checked: &CheckedProgram) -> Result<BTreeMap<BodyId, Binding>, String> {
@@ -39,6 +47,7 @@ pub(crate) fn bindings(checked: &CheckedProgram) -> Result<BTreeMap<BodyId, Bind
                 // Clock queries use the normal lane. Only a private wait
                 // needs a separate host thread to park the logical worker.
                 waiting: binding.runtime && !binding.no_park,
+                pins_task: binding.pins_task(),
             },
         );
     }
@@ -57,7 +66,9 @@ pub(crate) fn compile(
         checked,
         |id| bindings.contains_key(&id),
         "host.h",
-        super::adapter::generate,
+        |source, adapter, binding, sig| {
+            super::adapter::generate(source, adapter, &binding.symbol, sig)
+        },
     )?
     .expect("host has foreign bindings");
     adapters
@@ -79,9 +90,7 @@ pub(crate) fn compile(
     } else {
         include_str!("../../native/io_linux.c")
     };
-    let write = |name: &str, contents: &str| {
-        fs::write(root.join(name), contents).map_err(|e| e.to_string())
-    };
+    let write = |name: &str, contents: &str| write_changed(&root.join(name), contents.as_bytes());
     for (name, contents) in [
         ("adapters.c", adapters.source.as_str()),
         ("some_lang_ffi.h", adapters.header.as_str()),
@@ -176,27 +185,41 @@ pub(crate) fn compile(
     }
     append_packages(&mut script, root, &targets, inputs)?;
     write("inputs.cmake", &script)?;
-    let build = root.join("build");
+    // A check can reach different packages, signatures or dispatch tables.
+    // Give each combination its own tree even on a coarse filesystem clock.
+    let mut key = DefaultHasher::new();
+    script.hash(&mut key);
+    adapters.header.hash(&mut key);
+    adapters.source.hash(&mut key);
+    let build = root.join("build").join(format!("{:016x}", key.finish()));
+    let output = build.join("out/Debug/some_program");
+    let manifest = build.join("package-inputs");
+    let previous = fs::read(&manifest).ok();
     let mut configure = Command::new("cmake");
     configure
         .arg("-S")
         .arg(root)
         .arg("-B")
         .arg(&build)
+        .arg(format!("-DSOME_FINAL_OUTPUT={}", output.display()))
         .arg("-DCMAKE_BUILD_TYPE=Debug")
         .env("CC", compiler);
     if target.is_darwin() {
         configure.arg(format!("-DCMAKE_OSX_ARCHITECTURES={}", target.arch()));
     }
     run_tool(&mut configure, "configure interpreter packages")?;
+    let mut compile = Command::new("cmake");
+    compile.arg("--build").arg(&build);
+    // Reconfigure on every call. A package can change its own sources
+    // during a transformation, even within the same editor check.
+    if let Some(previous) = previous {
+        if fs::read(manifest).map_err(|e| e.to_string())? != previous {
+            compile.arg("--clean-first");
+        }
+    }
     run_tool(
-        Command::new("cmake").arg("--build").arg(&build).args([
-            "--config",
-            "Debug",
-            "--target",
-            "some_program",
-        ]),
+        compile.args(["--config", "Debug", "--target", "some_program"]),
         "link interpreter packages",
     )?;
-    Ok(build.join("out/Debug/some_program"))
+    Ok(output)
 }

@@ -49,6 +49,9 @@ pub struct Symbol {
     pub interface: Option<String>,
     pub exported: bool,
     pub ty: Option<String>,
+    /// The compiler's module and type name for an inferred receiver.
+    /// A generated name and a written name can have the same display text.
+    pub nominal: Option<(FileId, String)>,
     /// An unannotated let binding with a type confirmed by the compiler.
     pub inferred_let: bool,
     /// Parameter declarations in call order. A method omits its receiver.
@@ -69,6 +72,7 @@ impl Symbol {
             interface: (kind == Kind::Interface).then(|| name.to_owned()),
             exported: false,
             ty: None,
+            nominal: None,
             inferred_let: false,
             parameters: Vec::new(),
         }
@@ -77,7 +81,7 @@ impl Symbol {
     /// Resolve locations only after collecting signatures and inferred types
     /// from the expanded module. Generated names point to the responsible call.
     pub fn in_source(mut self, sources: &SourceMap) -> Option<Self> {
-        if self.name.starts_with('<') || self.owner.as_ref().is_some_and(|s| s.starts_with('<')) {
+        if self.name.starts_with('<') {
             return None;
         }
         self.name_span = sources.original_span(self.name_span);
@@ -100,15 +104,19 @@ impl Symbol {
 pub struct References {
     pub calls: Vec<CallSite>,
     pub record_fields: BTreeMap<Span, Span>,
-    pub nominal_files: BTreeMap<Span, FileId>,
+    /// Binding at the end of a parenthesized receiver, as in `(*req).body`.
+    pub receivers: BTreeMap<Span, String>,
 }
 
 impl References {
     pub fn map_to_source(&mut self, sources: &SourceMap) {
         self.calls.retain_mut(|call| call.map_to_source(sources));
-        self.nominal_files = std::mem::take(&mut self.nominal_files)
+        self.receivers = std::mem::take(&mut self.receivers)
             .into_iter()
-            .map(|(binding, module)| (sources.original_span(binding), module))
+            .filter_map(|(end, name)| {
+                let end = sources.original_span(end);
+                end.is_empty().then_some((end, name))
+            })
             .collect();
         self.record_fields = std::mem::take(&mut self.record_fields)
             .into_iter()
@@ -130,6 +138,18 @@ pub fn collect(
 ) -> (Vec<Symbol>, References) {
     let mut collector = Collector::new(source, program);
     if let Some(program) = program {
+        // The compiler qualifies type names with their module. Match fields
+        // by declaration span, even for a generated struct and import alias.
+        for (_, id) in program.definitions.type_names() {
+            let Some(def) = program.definitions.type_def(id) else {
+                continue;
+            };
+            if def.span.file == file.span.file {
+                for field in def.fields().unwrap_or_default() {
+                    collector.resolved.insert(field.span, Some(field.ty));
+                }
+            }
+        }
         for (_, local) in program.bodies.iter().flat_map(|body| body.iter_locals()) {
             let span = local.source.primary;
             if span.file != file.span.file
@@ -139,7 +159,7 @@ pub fn collect(
             }
             // Different specializations can share the same source declaration.
             // Report a type only when all instances agree.
-            let ty = collector.inferred.entry(span).or_insert(Some(local.ty));
+            let ty = collector.resolved.entry(span).or_insert(Some(local.ty));
             if *ty != Some(local.ty) {
                 *ty = None;
             }
@@ -174,7 +194,7 @@ pub fn exports(file: &ast::File, source: &SourceFile) -> Vec<Symbol> {
 struct Collector<'a> {
     text: &'a str,
     program: Option<&'a CompiledProgram>,
-    inferred: BTreeMap<Span, Option<TypeId>>,
+    resolved: BTreeMap<Span, Option<TypeId>>,
     symbols: Vec<Symbol>,
     references: References,
 }
@@ -184,7 +204,7 @@ impl<'a> Collector<'a> {
         Self {
             text: source.text(),
             program,
-            inferred: BTreeMap::new(),
+            resolved: BTreeMap::new(),
             symbols: Vec::new(),
             references: References::default(),
         }
@@ -208,6 +228,25 @@ impl<'a> Collector<'a> {
         (!matches!(ty.kind, TypeKind::Invalid)).then(|| self.text(ty.span).to_owned())
     }
 
+    fn describe(&self, id: TypeId) -> Option<String> {
+        let program = self.program?;
+        Some(program.types.describe(id, &program.definitions, |name| {
+            let name = name.rsplit("::").next().unwrap_or(name);
+            name.strip_prefix("<fresh:")
+                .and_then(|name| name.strip_suffix('>'))
+                .unwrap_or(name)
+        }))
+    }
+
+    /// A generated struct can name a type through a module alias that
+    /// exists only in the expansion. Show the resolved field type instead.
+    fn generated_field_type(&self, owner: &str, field: Span) -> Option<String> {
+        if !owner.starts_with('<') {
+            return None;
+        }
+        self.describe(self.resolved.get(&field).copied().flatten()?)
+    }
+
     fn declaration(&mut self, item: &ast::Item) {
         let span = item.span;
         let declaration = |kind, name: &str, name_span| {
@@ -229,7 +268,12 @@ impl<'a> Collector<'a> {
                     );
                     member.exported = item.exported && !field.private;
                     member.owner = Some(s.name.clone());
-                    member.ty = self.annotation(&field.ty);
+                    if let Some(ty) = self.generated_field_type(&s.name, field.span) {
+                        member.detail = format!("{}: {ty}", field.name);
+                        member.ty = Some(ty);
+                    } else {
+                        member.ty = self.annotation(&field.ty);
+                    }
                     self.add(member);
                 }
             }

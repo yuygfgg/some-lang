@@ -590,10 +590,9 @@ fn build_call_graph(
                         definitions,
                     ));
                 }
-                CallTarget::Spawn => {
+                CallTarget::Spawn | CallTarget::SpawnIn => {
                     if let TerminatorKind::Call { arguments, .. } = &block.terminator.kind {
-                        if let Some(local) =
-                            arguments.first().and_then(|arg| arg.operand.as_local())
+                        if let Some(local) = arguments.last().and_then(|arg| arg.operand.as_local())
                         {
                             if let Some((place, _)) = body
                                 .iter_places()

@@ -32,6 +32,8 @@ use super::frames::{FrameLayout, FrameLayouts};
 use super::place::{Operand, Place, Projection};
 use super::ConstantPool;
 
+mod cursor;
+
 /// Read-only verification inputs shared by one or more bodies.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyContext<'a> {
@@ -227,6 +229,7 @@ impl<'a> VerifyContext<'a> {
             self.check_place(body, place, source, issues);
         }
 
+        cursor::verify(self, body, issues);
         for (_, block) in body.iter_blocks() {
             for operation in &block.operations {
                 self.check_operation(body, operation, bodies, issues);
@@ -826,17 +829,15 @@ impl<'a> VerifyContext<'a> {
         let (Some(defs), Some(types)) = (self.definitions, self.types) else {
             return;
         };
+        let builtin = |kind| {
+            defs.intrinsics()
+                .iter()
+                .find(|def| def.intrinsic_kind == kind)
+        };
         let definition = match target {
-            CallTarget::Spawn | CallTarget::Join => {
-                let kind = if *target == CallTarget::Spawn {
-                    IntrinsicKind::Spawn
-                } else {
-                    IntrinsicKind::Join
-                };
-                defs.intrinsics()
-                    .iter()
-                    .find(|def| def.intrinsic_kind == kind)
-            }
+            CallTarget::Spawn => builtin(IntrinsicKind::Spawn),
+            CallTarget::SpawnIn => builtin(IntrinsicKind::SpawnIn),
+            CallTarget::Join => builtin(IntrinsicKind::Join),
             CallTarget::Intrinsic(id) => defs
                 .intrinsic(*id)
                 .filter(|def| def.intrinsic_kind.is_parallel()),
@@ -846,7 +847,7 @@ impl<'a> VerifyContext<'a> {
         if matches!(target, CallTarget::Intrinsic(_))
             && matches!(
                 def.intrinsic_kind,
-                IntrinsicKind::Spawn | IntrinsicKind::Join
+                IntrinsicKind::Spawn | IntrinsicKind::SpawnIn | IntrinsicKind::Join
             )
         {
             issues.push(Issue::new(
@@ -884,11 +885,14 @@ impl<'a> VerifyContext<'a> {
             let Some(actual) = self.operand_type(body, arg.operand) else {
                 continue;
             };
-            let valid = if *target == CallTarget::Spawn {
+            let valid = if matches!(target, CallTarget::Spawn | CallTarget::SpawnIn)
+                && matches!(types.get(param.ty), Some(TypeKind::Function(_)))
+            {
+                let expected_result = type_arguments.first().copied().unwrap_or(def.result);
                 self.callable_shape(actual, bodies).is_some_and(|shape| {
                     shape.parameters.is_empty()
                         && shape.result.is_none_or(|result| {
-                            self.store_type_compatible(type_arguments[0], result, bodies)
+                            self.store_type_compatible(expected_result, result, bodies)
                         })
                 })
             } else {
@@ -967,7 +971,10 @@ impl<'a> VerifyContext<'a> {
                 self.check_place_id(body, *place, source, issues);
                 self.check_resume_frame_type(body, *place, source, issues);
             }
-            CallTarget::Spawn | CallTarget::Join | CallTarget::Intrinsic(_) => {}
+            CallTarget::Spawn
+            | CallTarget::SpawnIn
+            | CallTarget::Join
+            | CallTarget::Intrinsic(_) => {}
         }
     }
 
@@ -1058,6 +1065,7 @@ impl<'a> VerifyContext<'a> {
             }
             CallTarget::Callable(_)
             | CallTarget::Spawn
+            | CallTarget::SpawnIn
             | CallTarget::Join
             | CallTarget::GeneratorResume { .. }
             | CallTarget::Intrinsic(_) => None,

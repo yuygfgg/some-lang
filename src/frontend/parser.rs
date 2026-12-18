@@ -693,12 +693,22 @@ impl Parser {
             self.expect(&TokenKind::Arrow, "`->`");
             self.parse_type()
         };
-        let foreign_no_park =
-            matches!(&self.current().kind, TokenKind::Ident(word) if word == "no_park");
-        if foreign_no_park {
+        let mut no_park = false;
+        let mut no_affinity = false;
+        while let TokenKind::Ident(word) = &self.current().kind {
+            let flag = match word.as_str() {
+                "no_park" => &mut no_park,
+                "no_affinity" => &mut no_affinity,
+                _ => break,
+            };
             if !foreign {
-                self.unexpected("`no_park` is only available on an external function");
+                self.unexpected(format!(
+                    "`{word}` is only available on an external function"
+                ));
+            } else if *flag {
+                self.unexpected(format!("duplicate external function modifier `{word}`"));
             }
+            *flag = true;
             self.bump();
         }
         let selector = if matches!(keyword, Keyword::Fn | Keyword::Gen) && !foreign {
@@ -742,7 +752,8 @@ impl Parser {
                 foreign: foreign.then(|| super::ast::ForeignBinding {
                     runtime: false,
                     symbol: name.clone(),
-                    no_park: foreign_no_park,
+                    no_park,
+                    no_affinity,
                 }),
                 name,
                 name_span,

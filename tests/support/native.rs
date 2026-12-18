@@ -70,7 +70,7 @@ pub fn expect_with_limits(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Interpreter,
     Native,
@@ -126,6 +126,15 @@ pub fn run_binary(binary: &std::path::Path) -> Result<Output, String> {
 }
 
 pub fn run_command(command: &mut Command) -> Result<Output, String> {
+    run_command_with_cli_timeout(command, Duration::from_secs(120))
+}
+
+/// Allow an expensive fixture to set its compiler budget. Keep the time
+/// limit for the compiled program independent of compilation time.
+pub fn run_command_with_cli_timeout(
+    command: &mut Command,
+    cli_timeout: Duration,
+) -> Result<Output, String> {
     let stdout = tempfile::tempfile().map_err(|error| error.to_string())?;
     let stderr = tempfile::tempfile().map_err(|error| error.to_string())?;
     let child = command
@@ -137,7 +146,7 @@ pub fn run_command(command: &mut Command) -> Result<Output, String> {
     // CLI commands also compile and analyze the fixture before executing it.
     let timeout = if command.get_program() == std::ffi::OsStr::new(env!("CARGO_BIN_EXE_some-lang"))
     {
-        Duration::from_secs(120)
+        cli_timeout
     } else {
         Duration::from_secs(20)
     };

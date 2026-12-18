@@ -512,3 +512,55 @@ fn split_rejects_ambiguous_domain_targets() {
          fn main() -> void { pick(true); }\n",
     );
 }
+
+#[test]
+fn a_slice_write_through_reborrows_keeps_the_callers_array_field_alive() {
+    accepts_and_runs(
+        "reborrowed_field.lang",
+        r#"
+struct State { bytes: Array<u8>; }
+fn byte() -> u8 { 7 }
+fn fill(dst: &mut [u8]) -> void {
+    for (i in 0..len(&*dst)) { dst[i] = byte(); }
+}
+fn relay(dst: &mut [u8]) -> void { fill(&mut *dst); }
+fn flush(dst: &mut [u8]) -> void { relay(&mut *dst); }
+fn main() -> void {
+    let @bytes = array::<u8>();
+    for (i in 0..4) { push(&mut bytes, 0); }
+    let @s = State { bytes: move bytes };
+    flush(&mut s.bytes[..]);
+    if (s.bytes[2] != 7) { abort(); }
+}
+"#,
+    );
+}
+
+#[test]
+fn appending_to_a_borrowed_members_array_preserves_external_loans() {
+    let source = r#"
+struct Endpoint { actions: Array<&i64>; }
+fn extend(endpoints: &mut Array<Endpoint>, n: &i64) -> void {
+    for (entry in &mut (*endpoints)[..]) {
+        push(&mut (*entry).actions, n);
+    }
+}
+fn main() -> void {
+    let @xs = array::<Endpoint>();
+    let @n: i64 = 11;
+    for (i in 0..2) { push(&mut xs, Endpoint { actions: array::<&i64>() }); }
+    extend(&mut xs, &n);
+    drop xs;
+    n = 7;
+}
+"#;
+    accepts_and_runs("nested_append.lang", source);
+    rejects("nested_append_live.lang", &source.replace("drop xs;", ""));
+    rejects(
+        "nested_clear.lang",
+        &source.replace(
+            "push(&mut (*entry).actions, n);",
+            "clear(&mut (*entry).actions);",
+        ),
+    );
+}

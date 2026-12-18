@@ -7,9 +7,7 @@
 #include "stack_runtime.h"
 
 #include <assert.h>
-#if defined(__x86_64__)
 #include <fenv.h>
-#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -28,9 +26,7 @@ typedef struct {
     live *head;
     unsigned calls, returns;
     uintptr_t worker_low, worker_high;
-#if defined(__x86_64__)
     int rounding;
-#endif
 } fixture;
 
 void walk(void *, void *, void **);
@@ -115,8 +111,8 @@ static int native_recurse(fixture *f, int n) {
     return native_recurse(f, n - 1) + area[n];
 }
 
-#if defined(__x86_64__)
 static void check_rounding(int expected) {
+#if defined(__x86_64__)
     unsigned csr;
     uint16_t cw;
     __asm__ volatile("stmxcsr %0" : "=m"(csr));
@@ -124,14 +120,18 @@ static void check_rounding(int expected) {
     unsigned control = ((unsigned)expected >> 10) & 3;
     assert(((cw >> 10) & 3) == control);
     assert(((csr >> 13) & 3) == control);
+#else
+    assert(fegetround() == expected);
+#endif
 }
 
-static void check_task_rounding(void *out, void *env, void **args) {
+static void check_resumed(void *out, void *env, void **args) {
     (void)env;
     (void)args;
-    check_rounding(((fixture *)out)->rounding);
+    fixture *f = out;
+    check_rounding(f->rounding);
+    assert(native_recurse(f, 64) == 64 * 65 / 2);
 }
-#endif
 
 static void on_native(void *out, void *env, void **args) {
     fixture *f = out;
@@ -139,11 +139,9 @@ static void on_native(void *out, void *env, void **args) {
     uint64_t growths = f->stack.growths;
     assert(native_recurse(f, 64) == 64 * 65 / 2);
     assert(f->stack.growths == growths);
-#if defined(__x86_64__)
     check_rounding(f->rounding);
     f->rounding = f->rounding == FE_DOWNWARD ? FE_UPWARD : FE_DOWNWARD;
     assert(fesetround(f->rounding) == 0);
-#endif
 }
 
 /* Clang's final frame sizes for these two functions feed the assembly
@@ -190,9 +188,7 @@ void large_impl(void *out, void *env, void **args) {
     assert(delivered == 1);
     check_registers(&f->stack);
     if (abort_on_resume) sl_on_worker_stack(out, env, args, abort_from_worker);
-#if defined(__x86_64__)
-    sl_on_worker_stack(out, env, args, check_task_rounding);
-#endif
+    sl_on_worker_stack(out, env, args, check_resumed);
     for (size_t i = 0; i < sizeof(big); ++i) assert(big[i] == (unsigned char)i);
 }
 
@@ -222,6 +218,17 @@ static void worker_stack_bounds(uintptr_t *low, uintptr_t *high) {
 #endif
 }
 
+static void *resume_elsewhere(void *arg) {
+    fixture *f = arg;
+    sl_worker_stack worker;
+    sl_stack_worker_enter(&worker);
+    worker_stack_bounds(&f->worker_low, &f->worker_high);
+    sl_stack_resume(&worker, &f->stack);
+    check_rounding(FE_TONEAREST);
+    sl_stack_worker_leave(&worker);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     abort_on_resume = argc > 1 && strcmp(argv[1], "abort") == 0;
     struct sigaction action = { .sa_handler = handler, .sa_flags = SA_ONSTACK };
@@ -242,20 +249,14 @@ int main(int argc, char **argv) {
         fixture *f = &tasks[i];
         worker_stack_bounds(&f->worker_low, &f->worker_high);
         sl_func entry = argc > 1 && strcmp(argv[1], "bad-park") == 0 ? bad_park : walk;
-#if defined(__x86_64__)
         f->rounding = i == 0 ? FE_DOWNWARD : FE_UPWARD;
         assert(fesetround(f->rounding) == 0);
-#endif
         sl_stack_init(&f->stack, entry, f, f, (void **)&f->head);
-#if defined(__x86_64__)
         assert(fesetround(FE_TONEAREST) == 0);
-#endif
         assert((uintptr_t)f->stack.context.sp - (uintptr_t)f->stack.current
                == SL_SEGMENT_DATA + SL_INITIAL_CAPACITY);
         sl_stack_resume(&worker, &f->stack);
-#if defined(__x86_64__)
         check_rounding(FE_TONEAREST);
-#endif
         assert(!f->stack.finished);
         assert(f->stack.growths >= 3 && f->stack.worker_calls == 1);
         assert(((uintptr_t)f->stack.context.sp & 15) == 0);
@@ -271,7 +272,15 @@ int main(int argc, char **argv) {
 
     for (unsigned i = 0; i < 2; ++i) {
         fixture *f = &tasks[i];
-        sl_stack_resume(&worker, &f->stack);
+        if (i == 0) {
+            sl_stack_resume(&worker, &f->stack);
+        } else {
+            // The suspended stack spans several segments. Its native calls
+            // and segment returns must switch to the new worker's stack.
+            pthread_t other;
+            assert(pthread_create(&other, NULL, resume_elsewhere, f) == 0);
+            assert(pthread_join(other, NULL) == 0);
+        }
         assert(f->stack.finished && !f->head && f->returns == depth);
         sl_stack_destroy(&f->stack);
     }

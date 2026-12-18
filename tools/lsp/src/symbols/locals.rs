@@ -46,21 +46,21 @@ impl Collector<'_> {
         }
     }
 
-    fn inferred_type(&mut self, name: Span) -> Option<String> {
-        let id = self.inferred.get(&name).copied().flatten()?;
+    fn inferred_type(&self, symbol: &mut Symbol) -> Option<String> {
+        let id = self.resolved.get(&symbol.name_span).copied().flatten()?;
         let program = self.program?;
         let mut target = id;
         while let Some((_, inner)) = as_reference(&program.types, target) {
             target = inner;
         }
         if let Ok(info) = nominal_info(&program.definitions, &program.types, target) {
-            self.references
-                .nominal_files
-                .insert(name, info.definition.span.file);
+            let module = info.definition.span.file;
+            if module.is_valid() {
+                let name = program.definitions.type_name(info.definition.id)?;
+                symbol.nominal = Some((module, name.rsplit("::").next()?.into()));
+            }
         }
-        Some(program.types.describe(id, &program.definitions, |name| {
-            name.rsplit("::").next().unwrap_or(name)
-        }))
+        self.describe(id)
     }
 
     // Only use syntax that fixes the type independently of context. In
@@ -84,10 +84,11 @@ impl Collector<'_> {
     }
 
     fn local(&mut self, mut symbol: Symbol, scope: Span, init: Option<&Expr>) {
-        symbol.ty = symbol
-            .ty
-            .or_else(|| self.inferred_type(symbol.name_span))
-            .or_else(|| self.written_type(init?));
+        if symbol.ty.is_none() {
+            symbol.ty = self
+                .inferred_type(&mut symbol)
+                .or_else(|| self.written_type(init?));
+        }
         if let Some(ty) = &symbol.ty {
             symbol.detail.push_str(": ");
             symbol.detail.push_str(ty);
@@ -191,7 +192,7 @@ impl Collector<'_> {
             );
             symbol.inferred_let = unannotated
                 && self
-                    .inferred
+                    .resolved
                     .get(&binding.span)
                     .is_some_and(Option::is_some);
             symbol.ty = decl
@@ -295,12 +296,35 @@ impl Collector<'_> {
                     self.expr(bound);
                 }
             }
-            Field(f) => self.expr(&f.base),
+            Field(f) => {
+                if let Paren(inner) = &f.base.kind {
+                    if let Some(name) = receiver_name(inner) {
+                        let span = f.base.span;
+                        self.references
+                            .receivers
+                            .insert(Span::empty(span.file, span.end), name.into());
+                    }
+                }
+                self.expr(&f.base);
+            }
             Generic(g) => self.expr(&g.base),
             Cast(c) => self.expr(&c.expr),
             Unary(u) => self.expr(&u.expr),
             Try(e) | Paren(e) => self.expr(e),
             Int(_) | Float(_) | String(_) | Bool(_) | Path(_) | Invalid => {}
         }
+    }
+}
+
+/// Parentheses, moves and reference operations preserve the nominal owner.
+fn receiver_name(expr: &Expr) -> Option<&str> {
+    use ast::UnaryOp::{Deref, Move, Ref, RefMut};
+    match &expr.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 => Some(&path.segments[0].name),
+        ExprKind::Paren(inner) => receiver_name(inner),
+        ExprKind::Unary(op) if matches!(op.op, Deref | Move | Ref | RefMut) => {
+            receiver_name(&op.expr)
+        }
+        _ => None,
     }
 }

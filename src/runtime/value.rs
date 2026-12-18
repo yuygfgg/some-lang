@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use crate::ids::{
     ActivationId, AllocationId, BodyId, CellId, CleanupSetId, DomainInstanceId, FieldId,
-    FrameStateId, GroupInstanceId, Idx, LoanInstanceId, ScopeId, TypeDefId, TypeId, VariantId,
+    FrameStateId, GroupInstanceId, Idx, LoanInstanceId, ScopeId, TaskGroupId, TypeDefId, TypeId,
+    VariantId,
 };
 
 use super::matrix::{LayoutError, MatrixValue, RowLayoutValue, RowViewValue};
@@ -280,6 +281,8 @@ pub enum RuntimeValue {
     Claim(std::sync::Arc<super::sync::SharedGroup>),
     /// The unique join obligation for a child execution.
     Task(ActivationId),
+    /// The unique obligation to wait for the remaining children.
+    TaskGroup(TaskGroupId),
     /// An integer with canonical bits.
     Integer(IntegerValue),
     /// A floating value with raw IEEE bits.
@@ -379,6 +382,7 @@ pub enum ObservedValue {
     Claim(CellId),
     /// A child execution whose result can be joined.
     Task(ActivationId),
+    TaskGroup(TaskGroupId),
     /// A vacant component or cell.
     Vacant,
     /// An integer snapshot.

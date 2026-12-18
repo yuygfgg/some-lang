@@ -1,0 +1,23 @@
+import ./web as web;
+import ./server as server;
+import /io as io;
+import /net as net;
+
+export struct Plain {}
+
+impl<A: web::handle> server::connection<A>(config: &Plain, app: &A, @tcp: net::TcpStream, timeout_ms: u32) {
+    server::session(&mut tcp, app, timeout_ms);
+}
+
+impl server::recv<io::IoError>(s: &mut net::TcpStream, buf: &mut [u8], end: io::Deadline) {
+    io::read(io::with_deadline(net::descriptor(&*s), end), buf)
+}
+
+impl server::send<io::IoError>(s: &mut net::TcpStream, data: &[u8], end: io::Deadline) {
+    io::write_all(io::with_deadline(net::descriptor(&*s), end), data)
+}
+
+export fn run<A: Sync + web::handle>(app: &A, port: u16) -> void {
+    let config = Plain {};
+    server::run(&config, app, "http", port);
+}

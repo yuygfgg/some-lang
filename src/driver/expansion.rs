@@ -32,7 +32,7 @@ use crate::{
 };
 
 const MAX_DEPTH: usize = 12;
-const MAX_ROUNDS: usize = 32;
+pub(super) const MAX_ROUNDS: usize = 32;
 const MAX_INVOCATIONS: usize = 1024;
 const MAX_GENERATED: usize = 16 << 20;
 const MAX_SNAPSHOTS: usize = 64 << 20;
@@ -188,18 +188,18 @@ impl<'a> Session<'a> {
                 }
             }
             let mut parsed = parse_lexed(file, lexed);
-            // Preserve the unexpanded syntax if evaluation fails. On success
-            // the final syntax replaces it before name qualification begins.
+            // Each complete round can expose declarations before a later
+            // transformation fails. Only the target entry can change identity
+            // here. Import edges still refer to the loader's module IDs.
             if let Some(report) = self.target_report() {
                 if original == ENTRY {
                     report.record_sites(sources, &parsed.sites);
-                }
-                if file == original || parsed.sites.is_empty() {
+                    report.parsed.remove(&report.entry);
+                    report.entry = file;
+                    report.parsed.insert(file, parsed.file.clone());
+                } else if file == original || parsed.sites.is_empty() {
                     report.parsed.remove(&original);
                     report.parsed.insert(file, parsed.file.clone());
-                    if original == ENTRY {
-                        report.entry = file;
-                    }
                 }
                 // Keep the editor's syntax above. While a header is incomplete,
                 // resolve its imports for completion without binding placeholders.
@@ -455,6 +455,15 @@ fn __invoke() -> void {
                 .as_ref()
                 .map_or(Duration::from_secs(60), |e| e.remaining);
         let editor_mode = self.editor.as_ref().map(|e| e.meta);
+        #[cfg(unix)]
+        let host = {
+            use crate::runtime::host::Access;
+            match &self.editor {
+                Some(editor) if editor.meta == MetaMode::Full => Access::Detached(&editor.build),
+                Some(_) => Access::Disabled,
+                None => Access::Inherit,
+            }
+        };
         let (outcome, location) = execute_checked_with_location(
             checked,
             EXECUTION_LIMITS,
@@ -463,7 +472,8 @@ fn __invoke() -> void {
                 services: &mut services,
                 deadline,
                 checks: self.meta_checks,
-                editor_mode,
+                #[cfg(unix)]
+                host,
             },
         );
         if let Some(editor) = &mut self.editor {

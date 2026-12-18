@@ -56,6 +56,10 @@ pub struct ContextKey {
     /// Callable implementations bound by the entry. Empty for direct calls.
     pub implementations: Vec<ImplementationId>,
     pub(crate) shared_slices: BTreeMap<crate::ids::LoanRoleId, (u64, u64)>,
+    /// The imported grant controls writes and which loans a child hands back.
+    pub(crate) shared_modes: BTreeMap<crate::ids::LoanRoleId, crate::types::RefMode>,
+    /// Spawn transfers the closure to the child. An ordinary call borrows it.
+    pub(crate) owns_environment: bool,
 }
 
 impl ContextKey {
@@ -67,6 +71,8 @@ impl ContextKey {
             entry: entry.normalized(),
             implementations: Vec::new(),
             shared_slices: BTreeMap::new(),
+            shared_modes: BTreeMap::new(),
+            owns_environment: false,
         }
     }
 
@@ -111,7 +117,7 @@ pub struct ContextData {
     pub body_may_park: bool,
     /// Implicit cleanup can enter this body with state outside the tabulated entries.
     pub(crate) has_opaque_entry: bool,
-    /// Ordinary call sites whose targets are safe on a worker stack in this context.
+    /// Calls and child entries safe on a worker stack in this context.
     pub(crate) no_park_calls: BTreeSet<CallSiteId>,
     /// Reached blocks that can abort, used to select effects for one resume.
     pub(crate) abort_blocks: BTreeSet<BlockId>,

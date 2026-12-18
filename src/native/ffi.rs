@@ -2,6 +2,7 @@
 //! storage directly. The interpreter supplies its own wire-format adapters.
 
 use crate::driver::CheckedProgram;
+use crate::frontend::ast::ForeignBinding;
 use crate::ids::BodyId;
 use crate::types::ffi::{ForeignParam, ForeignSignature, ForeignValue};
 use crate::types::{FloatType, IntType, RefMode};
@@ -21,7 +22,7 @@ pub(crate) fn generate(
     checked: &CheckedProgram,
     reachable: impl Fn(BodyId) -> bool,
     private_header: &str,
-    adapter: impl Fn(&mut String, &str, &str, &ForeignSignature),
+    adapter: impl Fn(&mut String, &str, &ForeignBinding, &ForeignSignature),
 ) -> Result<Option<AdapterSource>, String> {
     let program = &checked.program;
     let mut header = String::from(
@@ -50,7 +51,7 @@ pub(crate) fn generate(
             prototype(&mut source, &binding.symbol, &sig, c_type);
         }
         if enabled {
-            adapter(&mut source, &adapter_name(body), &binding.symbol, &sig);
+            adapter(&mut source, &adapter_name(body), binding, &sig);
         }
         empty = false;
     }
@@ -193,7 +194,13 @@ fn trampoline(
 }
 
 #[cfg(feature = "native")]
-fn native_adapter(source: &mut String, adapter: &str, symbol: &str, sig: &ForeignSignature) {
+fn native_adapter(
+    source: &mut String,
+    adapter: &str,
+    binding: &ForeignBinding,
+    sig: &ForeignSignature,
+) {
+    let symbol = &binding.symbol;
     let mut arguments = Vec::new();
     let mut prepare = String::new();
     for (i, param) in sig.parameters.iter().enumerate() {
@@ -237,6 +244,9 @@ fn native_adapter(source: &mut String, adapter: &str, symbol: &str, sig: &Foreig
         "void {adapter}(void *sl_out, void *sl_env, void **sl_args) {{"
     )
     .unwrap();
+    if binding.pins_task() {
+        source.push_str("    sl_scheduler_pin();\n");
+    }
     source.push_str(&prepare);
     let call = format!("{symbol}({})", arguments.join(", "));
     if let Some(ret) = sig.result {

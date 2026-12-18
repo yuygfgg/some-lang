@@ -87,7 +87,11 @@ impl Snapshot {
                                 Some(Keyword(some_lang::frontend::token::Keyword::Interface)),
                             )
                             | ("model", Some(LBrace)) => Type::KEYWORD,
-                            ("no_park", Some(Ident(next))) if next == "model" => Type::KEYWORD,
+                            ("no_park" | "no_affinity", Some(Ident(next)))
+                                if matches!(next.as_str(), "model" | "no_affinity" | "no_park") =>
+                            {
+                                Type::KEYWORD
+                            }
                             (_, Some(LParen)) => Type::FUNCTION,
                             (_, Some(ColonColon)) => Type::NAMESPACE,
                             _ if i > 0 && self.tokens[i - 1].kind == Dot => Type::PROPERTY,
@@ -101,7 +105,11 @@ impl Snapshot {
                     Type::TYPE
                 }
                 Int(_) | Float(_) => Type::NUMBER,
-                Str(_) | Fragment(_) => Type::STRING,
+                Str(_) => Type::STRING,
+                Fragment(inner) if inner.start > token.span.start + 1 => Type::STRING,
+                // An opaque transformation input can contain a DSL or a
+                // declaration. Preserve the client's grammar in those gaps.
+                Fragment(_) => continue,
                 LParen | RParen | LBrace | RBrace | LBracket | RBracket | Comma | Semi | Colon
                 | Eof => continue,
                 _ => Type::OPERATOR,

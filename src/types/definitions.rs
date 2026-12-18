@@ -33,6 +33,7 @@ pub enum BuiltinType {
     Frame,
     Atomic,
     Task,
+    TaskGroup,
     Shared,
     Claim,
 }
@@ -48,6 +49,7 @@ impl BuiltinType {
             BuiltinType::Frame => "Frame",
             BuiltinType::Atomic => "Atomic",
             BuiltinType::Task => "Task",
+            BuiltinType::TaskGroup => "TaskGroup",
             BuiltinType::Shared => "Shared",
             BuiltinType::Claim => "Claim",
         }
@@ -62,6 +64,7 @@ impl BuiltinType {
                 | BuiltinType::Matrix
                 | BuiltinType::RowView
                 | BuiltinType::Task
+                | BuiltinType::TaskGroup
                 | BuiltinType::Shared
                 | BuiltinType::Claim
         )

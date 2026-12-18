@@ -1,37 +1,37 @@
 export extern "C" type Config;
 export extern "C" type Channel;
 
-export extern "C" fn some_tls_system_client(protocols: &[u8], capacity: usize) -> Config no_park model { model_unknown::<Config>() }
-export extern "C" fn some_tls_client(ca: &[u8], protocols: &[u8], capacity: usize) -> Config no_park model { model_unknown::<Config>() }
-export extern "C" fn some_tls_server(chain: &[u8], key: &[u8], protocols: &[u8], capacity: usize) -> Config no_park model {
+export extern "C" fn some_tls_system_client(protocols: &[u8], capacity: usize) -> Config no_park no_affinity model { model_unknown::<Config>() }
+export extern "C" fn some_tls_client(ca: &[u8], protocols: &[u8], capacity: usize) -> Config no_park no_affinity model { model_unknown::<Config>() }
+export extern "C" fn some_tls_server(chain: &[u8], key: &[u8], protocols: &[u8], capacity: usize) -> Config no_park no_affinity model {
     model_unknown::<Config>()
 }
-export extern "C" fn some_tls_release(config: Config) -> void no_park model {}
-export extern "C" fn some_tls_start(config: Config, name: &[u8], port: u16) -> Channel no_park model {
+export extern "C" fn some_tls_release(config: Config) -> void no_park no_affinity model {}
+export extern "C" fn some_tls_start(config: Config, name: &[u8], port: u16) -> Channel no_park no_affinity model {
     model_unknown::<Channel>()
 }
-export extern "C" fn some_tls_destroy(channel: Channel) -> void no_park model {}
-export extern "C" fn some_tls_resumed(channel: Channel) -> bool no_park model { model_unknown::<bool>() }
-export extern "C" fn some_tls_alpn_size(channel: Channel) -> usize no_park model { model_unknown::<usize>() }
-export extern "C" fn some_tls_alpn(channel: Channel, dst: &mut [u8]) -> void no_park model {
+export extern "C" fn some_tls_destroy(channel: Channel) -> void no_park no_affinity model {}
+export extern "C" fn some_tls_resumed(channel: Channel) -> bool no_park no_affinity model { model_unknown::<bool>() }
+export extern "C" fn some_tls_alpn_size(channel: Channel) -> usize no_park no_affinity model { model_unknown::<usize>() }
+export extern "C" fn some_tls_alpn(channel: Channel, dst: &mut [u8]) -> void no_park no_affinity model {
     for (i in 0..len(&*dst)) { dst[i] = model_unknown::<u8>(); }
 }
 
-export extern "C" fn some_tls_feed(channel: Channel, src: &[u8]) -> i32 no_park model {
+export extern "C" fn some_tls_feed(channel: Channel, src: &[u8]) -> i32 no_park no_affinity model {
     model_unknown::<i32>()
 }
-export extern "C" fn some_tls_send(channel: Channel, src: &[u8]) -> i32 no_park model {
+export extern "C" fn some_tls_send(channel: Channel, src: &[u8]) -> i32 no_park no_affinity model {
     model_unknown::<i32>()
 }
-export extern "C" fn some_tls_shutdown(channel: Channel) -> i32 no_park model { model_unknown::<i32>() }
-export extern "C" fn some_tls_outgoing(channel: Channel, dst: &mut [u8]) -> usize no_park model {
+export extern "C" fn some_tls_shutdown(channel: Channel) -> i32 no_park no_affinity model { model_unknown::<i32>() }
+export extern "C" fn some_tls_outgoing(channel: Channel, dst: &mut [u8]) -> usize no_park no_affinity model {
     for (i in 0..len(&*dst)) {
         if (model_unknown::<bool>()) { return i; }
         dst[i] = model_unknown::<u8>();
     }
     len(&*dst)
 }
-export extern "C" fn some_tls_plaintext(channel: Channel, dst: &mut [u8]) -> i64 no_park model {
+export extern "C" fn some_tls_plaintext(channel: Channel, dst: &mut [u8]) -> i64 no_park no_affinity model {
     if (model_unknown::<bool>()) { return -1; }
     for (i in 0..len(&*dst)) {
         if (model_unknown::<bool>()) { return i as i64; }

@@ -12,12 +12,13 @@ use crate::{
 pub(crate) use build::Binding;
 use process::{CommandPipe, Process};
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::Instant,
 };
 
@@ -83,17 +84,26 @@ fn read_reply(input: &mut impl Read) -> io::Result<Reply> {
 pub(crate) struct Host {
     pub bindings: BTreeMap<BodyId, Binding>,
     pub workers: usize,
+    pub task_calls: crate::driver::TaskCalls,
     child: Option<Process>,
     commands: BufWriter<CommandPipe>,
     replies: mpsc::Receiver<io::Result<Reply>>,
     stdout: Option<File>,
-    _build: tempfile::TempDir,
+    _build: Arc<tempfile::TempDir>,
 }
+
+/// One editor check owns one temporary build tree. Only build products
+/// survive an invocation. Each interpreter starts a fresh host process.
+#[derive(Default)]
+pub(crate) struct Build {
+    root: OnceCell<Result<Arc<tempfile::TempDir>, String>>,
+}
+
 /// An editor can omit the C process or detach it from protocol input.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Access {
+#[derive(Clone, Copy)]
+pub(crate) enum Access<'a> {
     Disabled,
-    Detached,
+    Detached(&'a Build),
     Inherit,
 }
 
@@ -103,11 +113,11 @@ impl Host {
         inputs: &LinkInputs,
         capture_output: bool,
         deadline: Option<Instant>,
-        access: Access,
+        access: Access<'_>,
     ) -> Result<Option<Self>, String> {
         // Without a host, the interpreter stops only if it reaches a foreign
         // call. Do not compile C adapters or start package builds in this mode.
-        if access == Access::Disabled {
+        if matches!(access, Access::Disabled) {
             return Ok(None);
         }
         let bindings = build::bindings(checked)?;
@@ -118,7 +128,11 @@ impl Host {
             .map_or(Some(2), |v| v.parse().ok())
             .filter(|v| (1..=256).contains(v))
             .ok_or("SOME_WORKERS is outside the range 1..256")?;
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let create = || tempfile::tempdir().map(Arc::new).map_err(|e| e.to_string());
+        let dir = match access {
+            Access::Detached(build) => build.root.get_or_init(create).clone()?,
+            _ => create()?,
+        };
         let exe = build::compile(checked, inputs, &bindings, dir.path(), deadline)?;
         let spawn = || -> io::Result<Self> {
             let (input, commands) = io::pipe()?;
@@ -128,7 +142,7 @@ impl Host {
                 .then(tempfile::tempfile)
                 .transpose()?;
             let mut cmd = Command::new(exe);
-            if access == Access::Detached {
+            if matches!(access, Access::Detached(_)) {
                 cmd.stdin(std::process::Stdio::null());
             }
             let fds = [input.as_raw_fd(), output.as_raw_fd()];
@@ -168,6 +182,7 @@ impl Host {
             Ok(Self {
                 bindings,
                 workers,
+                task_calls: checked.task_calls(),
                 child: Some(child),
                 commands,
                 replies: receiver,

@@ -19,33 +19,47 @@ use some_lang::driver::editor::{normalize_path, transformation_syntax, MetaMode}
 
 use crate::features::{Diagnostics, Snapshot};
 
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Index,
+    Check,
+}
+
 enum State {
     Pending(Instant),
-    Checking,
-    Headers(Box<Snapshot>),
+    Running(Job),
+    Indexed,
     Ready(Box<Snapshot>),
     Failed,
 }
 
 impl State {
     fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Headers(_) | Self::Pending(_))
+        matches!(self, Self::Running(_) | Self::Indexed | Self::Pending(_))
     }
+}
 
-    /// A direct reference to a transformation body needs only the headers
-    /// of imported modules. Other requests wait for the checked revision.
-    fn resolves_header(&self, request: &Request) -> bool {
-        let (Self::Headers(snapshot) | Self::Ready(snapshot)) = self else {
+impl Snapshot {
+    /// Only serve names that the current syntax actually resolves. A
+    /// generated name or a selected implementation needs the full check.
+    fn can_answer_early(&self, request: &Request, refresh_tokens: bool) -> bool {
+        if request.method == "textDocument/semanticTokens/full" {
+            return refresh_tokens;
+        }
+        let Ok(at) = serde_json::from_value::<Position>(request.params["position"].clone()) else {
             return false;
         };
-        if !matches!(
-            request.method.as_str(),
-            "textDocument/definition" | "textDocument/implementation" | "textDocument/hover"
-        ) {
-            return false;
+        match request.method.as_str() {
+            "textDocument/definition" | "textDocument/hover" => {
+                self.resolves_header(at) || (self.in_item_input(at) && self.symbol_at(at).is_some())
+            }
+            "textDocument/implementation" => self.resolves_header(at),
+            "textDocument/completion" | "textDocument/signatureHelp" => self.in_item_input(at),
+            _ => false,
         }
-        serde_json::from_value(request.params["position"].clone())
-            .is_ok_and(|position| snapshot.resolves_header(position))
     }
 }
 
@@ -54,35 +68,63 @@ struct Document {
     version: i32,
     text: String,
     state: State,
+    syntax: Option<Box<Snapshot>>,
+    // A dependency change can invalidate tokens without changing the
+    // document version. The client then needs an explicit refresh.
+    sent_tokens: bool,
     waiting: Vec<Request>,
+}
+
+impl Document {
+    fn snapshot(&self) -> Option<&Snapshot> {
+        match &self.state {
+            State::Ready(snapshot) => Some(snapshot),
+            _ => self.syntax.as_deref(),
+        }
+    }
 }
 
 struct Server {
     connection: Connection,
     std_root: PathBuf,
     meta: MetaMode,
+    next_refresh: Option<i32>,
     documents: BTreeMap<PathBuf, Document>,
     published: BTreeMap<Url, PublishDiagnosticsParams>,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Worker = Receiver<(PathBuf, Option<Box<Snapshot>>)>;
 
-pub fn run(connection: Connection, std_root: PathBuf, meta: MetaMode) -> Result<()> {
+pub fn run(
+    connection: Connection,
+    std_root: PathBuf,
+    meta: MetaMode,
+    refresh_tokens: bool,
+) -> Result<()> {
     let mut server = Server {
         connection,
         std_root,
         meta,
+        next_refresh: refresh_tokens.then_some(0),
         documents: BTreeMap::new(),
         published: BTreeMap::new(),
     };
     let idle = never();
-    let mut worker = None;
+    // Keep at most one executing compiler job. Syntax for a new revision
+    // can proceed while the preceding revision runs a transformation.
+    let mut index = None;
+    let mut check = None;
     loop {
-        let timer = if worker.is_some() {
-            never()
-        } else if let Some((path, deadline)) = server.next_job() {
+        let timer = if let Some((path, deadline, job)) =
+            server.next_job(index.is_none(), check.is_none())
+        {
             if deadline <= Instant::now() {
-                worker = Some(server.start(path)?);
+                let slot = match job {
+                    Job::Index => &mut index,
+                    Job::Check => &mut check,
+                };
+                *slot = Some(server.start(path, job)?);
                 continue;
             }
             after(deadline.saturating_duration_since(Instant::now()))
@@ -91,12 +133,15 @@ pub fn run(connection: Connection, std_root: PathBuf, meta: MetaMode) -> Result<
         };
         select! {
             recv(timer) -> _ => continue,
-            recv(worker.as_ref().unwrap_or(&idle)) -> result => {
+            recv(index.as_ref().unwrap_or(&idle)) -> result => {
                 let (path, snapshot) = result?;
-                if !snapshot.busy() {
-                    worker = None;
-                }
-                server.finish(&path, snapshot)?;
+                index = None;
+                server.finish(&path, Job::Index, snapshot)?;
+            }
+            recv(check.as_ref().unwrap_or(&idle)) -> result => {
+                let (path, snapshot) = result?;
+                check = None;
+                server.finish(&path, Job::Check, snapshot)?;
             }
             recv(server.connection.receiver) -> message => match message? {
                 Message::Request(request) => {
@@ -143,22 +188,34 @@ fn document_path(params: &Value) -> Option<PathBuf> {
 }
 
 impl Server {
-    fn next_job(&self) -> Option<(PathBuf, Instant)> {
+    fn next_job(&self, can_index: bool, can_check: bool) -> Option<(PathBuf, Instant, Job)> {
+        let now = Instant::now();
         self.documents
             .iter()
             .filter_map(|(path, doc)| {
-                let State::Pending(when) = doc.state else {
-                    return None;
+                let (when, job) = match doc.state {
+                    State::Pending(when)
+                        if self.meta != MetaMode::Off && doc.text.contains('@') =>
+                    {
+                        (when, Job::Index)
+                    }
+                    State::Pending(when) => (when, Job::Check),
+                    State::Indexed => (now, Job::Check),
+                    _ => return None,
                 };
-                Some((path, when, doc.waiting.is_empty()))
+                let available = match job {
+                    Job::Index => can_index,
+                    Job::Check => can_check,
+                };
+                available.then_some((path, when, job, doc.waiting.is_empty()))
             })
-            .min_by_key(|(_, when, idle)| (*idle, *when))
-            .map(|(path, when, _)| (path.clone(), when))
+            .min_by_key(|(_, when, _, idle)| (*idle, *when))
+            .map(|(path, when, job, _)| (path.clone(), when, job))
     }
 
-    fn start(&mut self, path: PathBuf) -> Result<Receiver<(PathBuf, State)>> {
+    fn start(&mut self, path: PathBuf, job: Job) -> Result<Worker> {
         let (tx, rx) = bounded(1);
-        self.documents.get_mut(&path).unwrap().state = State::Checking;
+        self.documents.get_mut(&path).unwrap().state = State::Running(job);
         let mut buffers = BTreeMap::new();
         let mut uris = BTreeMap::new();
         for (key, doc) in &self.documents {
@@ -171,37 +228,42 @@ impl Server {
             .name("some-lang checker".into())
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| {
-                    if meta != MetaMode::Off {
-                        if let Some(syntax) = transformation_syntax(&path, &buffers, &root) {
-                            let snapshot = Snapshot::new(syntax, uris.clone());
-                            let _ = tx.send((path.clone(), State::Headers(Box::new(snapshot))));
-                        }
-                    }
-                    Snapshot::check(&path, &buffers, &root, uris, meta)
+                let result = std::panic::catch_unwind(|| match job {
+                    Job::Index => transformation_syntax(&path, &buffers, &root)
+                        .map(|syntax| Snapshot::new(syntax, uris)),
+                    Job::Check => Some(Snapshot::check(&path, &buffers, &root, uris, meta)),
                 });
-                let state = match result {
-                    Ok(snapshot) => State::Ready(Box::new(snapshot)),
-                    Err(_) => State::Failed,
-                };
-                let _ = tx.send((path, state));
+                let _ = tx.send((path, result.ok().flatten().map(Box::new)));
             })?;
         Ok(rx)
     }
 
-    fn finish(&mut self, path: &Path, snapshot: State) -> Result<()> {
+    fn finish(&mut self, path: &Path, job: Job, snapshot: Option<Box<Snapshot>>) -> Result<()> {
         // An edit, a close, or a dependency change invalidates an in-flight job.
         let Some(doc) = self.documents.get_mut(path) else {
             return Ok(());
         };
-        if !matches!(doc.state, State::Checking | State::Headers(_)) {
+        if !matches!(doc.state, State::Running(active) if active == job) {
             return Ok(());
         }
-        let complete = !snapshot.busy();
-        doc.state = snapshot;
+        if job == Job::Index {
+            doc.syntax = snapshot;
+            doc.state = State::Indexed;
+            return self.flush_requests();
+        }
+        let refresh = std::mem::take(&mut doc.sent_tokens);
+        if let Some(snapshot) = snapshot {
+            doc.syntax = None;
+            doc.state = State::Ready(snapshot);
+        } else {
+            doc.state = State::Failed;
+        }
         self.flush_requests()?;
-        if complete {
-            self.publish()?;
+        self.publish()?;
+        if let Some(id) = self.next_refresh.as_mut().filter(|_| refresh) {
+            let request = Request::new((*id).into(), "workspace/semanticTokens/refresh".into(), ());
+            *id = id.wrapping_add(1);
+            self.connection.sender.send(request.into())?;
         }
         Ok(())
     }
@@ -209,8 +271,7 @@ impl Server {
     fn flush_requests(&mut self) -> Result<()> {
         let mut ready = Vec::new();
         for (path, doc) in &mut self.documents {
-            if !matches!(doc.state, State::Checking | State::Pending(_)) && !doc.waiting.is_empty()
-            {
+            if (!doc.state.busy() || doc.syntax.is_some()) && !doc.waiting.is_empty() {
                 ready.push((path.clone(), std::mem::take(&mut doc.waiting)));
             }
         }
@@ -238,20 +299,26 @@ impl Server {
     }
 
     fn dispatch(&mut self, path: &Path, request: Request) -> Result<()> {
-        let state = &self.documents[path].state;
         // An importer can supply implementations for an interface in this file.
         let waiting_for_importers = request.method == "textDocument/implementation"
             && self.documents.values().any(|doc| doc.state.busy());
-        if (state.busy() || waiting_for_importers) && !state.resolves_header(&request) {
-            let doc = self.documents.get_mut(path).expect("open document");
+        let doc = self.documents.get_mut(path).expect("open document");
+        if (doc.state.busy() || waiting_for_importers)
+            && !doc
+                .snapshot()
+                .is_some_and(|s| s.can_answer_early(&request, self.next_refresh.is_some()))
+        {
             if let State::Pending(deadline) = &mut doc.state {
                 *deadline = Instant::now();
             }
             doc.waiting.push(request);
         } else {
+            if request.method == "textDocument/semanticTokens/full" {
+                doc.sent_tokens = true;
+            }
             self.connection
                 .sender
-                .send(self.answer(state, request).into())?;
+                .send(self.answer(self.documents[path].snapshot(), request).into())?;
         }
         Ok(())
     }
@@ -322,6 +389,8 @@ impl Server {
                         version: item.version,
                         text: item.text,
                         state: State::Pending(deadline),
+                        syntax: None,
+                        sent_tokens: false,
                         waiting: Vec::new(),
                     },
                 );
@@ -343,6 +412,7 @@ impl Server {
                 }
                 doc.version = change.text_document.version;
                 doc.text = update.text;
+                doc.sent_tokens = false;
                 deadline += Duration::from_millis(100);
             }
             "textDocument/didSave" => {
@@ -388,10 +458,11 @@ impl Server {
                             .any(|(_, file)| Path::new(file.name()) == path)
                 }
                 // A running check has not reported its dependency graph yet.
-                State::Checking | State::Headers(_) | State::Failed => true,
+                State::Running(_) | State::Indexed | State::Failed => true,
                 State::Pending(_) => false,
             };
             if key == path || manifest || depends {
+                doc.syntax = None;
                 doc.state = State::Pending(if doc.waiting.is_empty() {
                     deadline
                 } else {
@@ -450,8 +521,8 @@ impl Server {
         Ok(())
     }
 
-    fn answer(&self, state: &State, request: Request) -> Response {
-        let (State::Ready(snapshot) | State::Headers(snapshot)) = state else {
+    fn answer(&self, snapshot: Option<&Snapshot>, request: Request) -> Response {
+        let Some(snapshot) = snapshot else {
             return Response::new_err(
                 request.id,
                 ErrorCode::InternalError as i32,

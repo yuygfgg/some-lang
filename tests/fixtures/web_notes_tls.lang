@@ -1,0 +1,42 @@
+import ../../examples/web_notes/app as app;
+import ../../examples/web_notes/secure as secure;
+import ../../examples/web_notes/server as server;
+import ./tls/common as fixtures;
+import /http as http;
+import /io as io;
+import /net as net;
+import /string as str;
+import /tls as tls;
+import /unwrap;
+
+fn main() -> void {
+    if (!app::initialize()) { abort(); }
+    let config = secure::test_config().unwrap();
+    let ca = fixtures::load("tests/fixtures/tls/ca.pem");
+    let protocols = tls::Options { alpn: &["http/1.1"], session_cache: 0 };
+    let client = tls::client(tls::Trust::Roots(&ca[..]), protocols).unwrap();
+    let listener = server::listen(0).unwrap();
+    let addr = net::local_addr(&listener).unwrap();
+    // The debug interpreter runs both peers and the database on one worker.
+    let options = server::Options { limit: Option::Some(1), timeout_ms: 180000 };
+    let peer = spawn(|| with (l = &listener, cfg = &config, opts = options) {
+        let routes = app::Routes {};
+        server::serve(l, cfg, &routes, opts)
+    });
+    let end = io::deadline_after_ms(300000);
+    let tcp = net::connect_until(&addr, end).unwrap();
+    let @stream = tls::connect_until(&client, move tcp, "localhost", end).unwrap();
+    tls::set_deadline(&mut stream, end);
+    let protocol = tls::alpn(&stream).unwrap();
+    if (!str::equal(&protocol[..], "http/1.1")) { abort(); }
+    tls::write_all(&mut stream, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let @reader = http::reader();
+    let reply = http::read_response(&mut reader, "GET",
+        |dst: &mut [u8]| with (s = &mut stream) tls::read(&mut *s, dst)).unwrap().unwrap();
+    if (reply.status != 200 || reply.keep_alive || !str::equal(&reply.body[..], "ok")) { abort(); }
+    // A clean TLS shutdown reports EOF. An abrupt TCP close reports Truncated.
+    let @eof: [u8; 1] = [0];
+    if (tls::read(&mut stream, &mut eof[..]).unwrap() != 0) { abort(); }
+    join(move peer).unwrap();
+    print("ok\n");
+}

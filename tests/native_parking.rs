@@ -252,6 +252,10 @@ fn synchronous_c_callback_cannot_park_with_a_live_c_frame() {
         ("no_park", "unsafe { read_one() }"),
         ("no_park", "print(\"from C\"); 1"),
         ("no_park", "let guard = Guard {}; 1"),
+        (
+            "no_affinity",
+            "let group = task_group(); join_group(move group); 1",
+        ),
     ] {
         let source = format!(
             r#"

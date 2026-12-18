@@ -1,0 +1,92 @@
+import ./web as web;
+import ./schema as schema;
+import /http as http;
+import /json as json;
+import /sql;
+import /sqlite as db;
+import /string;
+
+@(json::derive_decode)
+struct NewNote { title: String; }
+
+@(json::derive_encode)
+struct Note { id: i64; title: String; }
+
+fn database() -> Result<db::Connection, db::SqliteError> {
+    db::open("web-notes.sqlite3")
+}
+
+export fn initialize() -> bool {
+    match (database()) {
+        Result::Err(_) => false,
+        Result::Ok(conn) => match (db::exec(&conn, schema::ddl())) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        },
+    }
+}
+
+impl web::error_reply(error: db::SqliteError) {
+    // Keep a busy database from holding a worker in a retry loop.
+    if (error.code == 5 || error.code == 6) { web::empty(503) }
+    else { web::empty(500) }
+}
+
+@(web::routes) {
+    @(get("/health"))
+    fn health() -> web::Reply { web::text("ok") }
+
+    @(get("/notes"))
+    fn list() -> Result<web::Reply, db::SqliteError> {
+        let conn = database()?;
+        let query = @(|f| db::query_with(f, schema::ddl())) {
+            SELECT id AS "id: i64", title AS "title: String"
+            FROM notes ORDER BY id DESC LIMIT 100
+        };
+        let rows = (move query).fetch_all(&conn)?;
+        let @notes = array::<Note>();
+        for (row in move rows) {
+            push(&mut notes, Note { id: row.id, title: move row.title });
+        }
+        Result::Ok(web::json(200, move notes))
+    }
+
+    @(get("/notes/<id>"))
+    fn show(id: i64) -> Result<web::Reply, db::SqliteError> {
+        let conn = database()?;
+        let query = @(|f| db::query_with(f, schema::ddl())) {
+            SELECT title AS "title: String" FROM notes WHERE id = :id
+        };
+        match ((move query).fetch_optional(&conn)?) {
+            Option::Some(row) => Result::Ok(web::json(200, Note { id: id, title: move row.title })),
+            Option::None => Result::Ok(web::empty(404)),
+        }
+    }
+
+    @(post("/notes"))
+    fn create(json: NewNote) -> Result<web::Reply, db::SqliteError> {
+        let size = byte_len(&json.title);
+        if (size == 0 || size > 256) { return Result::Ok(web::empty(422)); }
+        let conn = database()?;
+        {
+            let title = &json.title;
+            let query = @(|f| db::query_with(f, schema::ddl())) {
+                INSERT INTO notes(title) VALUES (:title)
+            };
+            let _ = (move query).execute(&conn)?;
+        }
+        let id = db::last_insert_rowid(&conn)?;
+        Result::Ok(web::json(201, Note { id: id, title: move json.title }))
+    }
+
+    @(delete("/notes/<id>"))
+    fn erase(id: i64) -> Result<web::Reply, db::SqliteError> {
+        let conn = database()?;
+        let query = @(|f| db::query_with(f, schema::ddl())) {
+            DELETE FROM notes WHERE id = :id
+        };
+        let _ = (move query).execute(&conn)?;
+        let status: u16 = if (db::changes(&conn)? == 0) { 404 } else { 204 };
+        Result::Ok(web::empty(status))
+    }
+}

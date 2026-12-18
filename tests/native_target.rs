@@ -165,3 +165,25 @@ fn invalid_targets_report_the_input_and_preserve_the_output() {
         assert_eq!(fs::read(dir.join("main")).unwrap(), b"previous output");
     }
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn optimized_intel_zero_fill_uses_a_worker_stack_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let zeros = ["0"; 64].join(",");
+    fs::write(
+        dir.join("main.lang"),
+        format!(
+            "fn main() -> void {{
+                let @buf: [u8; 64] = [{zeros}];
+                let t = spawn(|| with (r = &mut buf[..]) {{ r[0] = 42; }});
+                join(move t);
+                if (buf[0] != 42) {{ abort(); }}
+            }}"
+        ),
+    )
+    .unwrap();
+    // LLVM can introduce Darwin's __bzero after IR calls have been checked.
+    success(build(dir).args(["--target", INTEL, "-O2"]));
+}

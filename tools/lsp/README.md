@@ -78,6 +78,33 @@ hover also shows a short preview. The server reads imported declarations
 before executing the transformations. Navigation to a named function still
 works if expansion fails or is disabled.
 
+### Work inside a transformation
+
+The server indexes declarations written in an item transformation before it runs
+the transformation. For example, open the [notes application](../../examples/web_notes/app.lang)
+and select `show` inside `@(web::routes)`. Hover shows the handler signature.
+Go to Definition on `json.title` in `create` opens the field in `NewNote`.
+The server can also use written parameter types and local scopes for completion
+and signature help while you edit the handler.
+
+This syntax pass runs without executing project code. It stays available in
+`--meta off` and while a previous revision is still being checked. A client
+that supports semantic token refresh can display these results immediately.
+Other clients receive semantic tokens after the check.
+
+Each complete expansion round supplies a new syntax tree. A later failure
+leaves the last complete round available for navigation. For example, an
+SQLite transformation that requires a C call can stop the check in interpreted
+mode. The outer route handlers remain available. Inferred local types still
+require successful lowering. After the compiler resolves the generated row
+type, hover on `row.title` shows the field type. Go to Definition opens the
+transformation that generated that field.
+
+After expansion, the server follows the original positions of copied source.
+It leaves discarded text and opaque inputs such as SQL to the client's syntax
+grammar. A raw string remains a string. A whole-document preview requires all
+rounds to finish.
+
 ### Inspect generated source
 
 In [VS Code](../../editors/vscode/README.md#source-transformations), use
@@ -122,6 +149,11 @@ available syntax. The compiler's resource limits apply. Transformations
 in one editor check share 10 seconds of execution time. This budget includes
 foreign host startup. Static analysis has separate work limits.
 
+In full mode, the server reuses a temporary CMake build tree for matching
+native dependencies and C adapters during one check. Each transformation
+starts a fresh C process when it needs one. The server discards the build
+tree at the end of the check.
+
 **Use full mode only for trusted projects and dependencies.** Opening or
 editing a file can run build scripts and native code with your permissions.
 Foreign calls run in a separate process with standard input disconnected
@@ -139,6 +171,6 @@ cargo test --locked --no-default-features --lib driver::editor
 
 The [compiler entry point](../../src/driver/editor.rs) returns the original
 tokens, transformation sites and results, expanded syntax, resolved import
-edges and diagnostics. A background worker sends the imported headers
-first. It then indexes the checked revision and releases the syntax trees
-and typed MIR. The protocol loop discards results invalidated by later edits.
+edges and diagnostics. One worker indexes syntax while another runs compiler
+checks in sequence. Both release the syntax trees and typed MIR after
+indexing. The protocol loop discards results invalidated by later edits.

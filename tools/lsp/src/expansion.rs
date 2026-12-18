@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::BTreeMap, path::Path};
 use lsp_types::{Position, Range};
 use some_lang::{
     driver::editor::{Expansion, Report, ENTRY},
-    frontend::parser::{Header, Site},
+    frontend::parser::{Category, Header, Site},
     ids::{FileId, Span},
 };
 
@@ -15,7 +15,7 @@ use crate::{features::Snapshot, positions, symbols::Kind};
 pub struct Transformations {
     sites: Vec<Site>,
     results: BTreeMap<Span, Expansion>,
-    document: FileId,
+    document: Option<FileId>,
 }
 
 pub struct Preview<'a> {
@@ -29,7 +29,7 @@ impl Transformations {
         Self {
             sites: std::mem::take(&mut report.sites),
             results: std::mem::take(&mut report.expansions),
-            document: report.entry,
+            document: report.expanded_document(),
         }
     }
 
@@ -50,6 +50,15 @@ impl Transformations {
 }
 
 impl Snapshot {
+    pub fn in_item_input(&self, position: Position) -> bool {
+        positions::offset(self.file(), position).is_some_and(|byte| {
+            self.transformations.sites.iter().any(|site| {
+                site.category == Category::Item
+                    && (site.input.start..=site.input.end).contains(&byte)
+            })
+        })
+    }
+
     pub fn resolves_header(&self, position: Position) -> bool {
         positions::offset(self.file(), position)
             .and_then(|byte| self.transformations.header_at(byte))
@@ -63,13 +72,10 @@ impl Snapshot {
         let transforms = &self.transformations;
         let Some(position) = position else {
             // Only the compiler's final snapshot represents the complete file.
-            if transforms.document == ENTRY {
-                return None;
-            }
             let file = self.file();
             return Some(Preview {
                 name: Path::new(file.name()).file_name()?.to_str()?,
-                text: Cow::Borrowed(self.sources.text(transforms.document)?),
+                text: Cow::Borrowed(self.sources.text(transforms.document?)?),
                 range: positions::range(file, Span::new(ENTRY, 0, file.len() as u32))?,
             });
         };

@@ -23,7 +23,7 @@ pub(crate) fn path_arg(path: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("CMake requires a UTF-8 path: {}", path.display()))
 }
 
-pub(super) fn write_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
     }

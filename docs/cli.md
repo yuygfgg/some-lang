@@ -124,8 +124,8 @@ resolves these paths from the working directory.
 | `SOME_LANG_CLANG` | Choose Clang for the interpreter's C host, direct native linking, or CMake builds. |
 | `SOME_LANG_BITCODE_CLANG` | Override Clang for native FFI bitcode compilation. |
 | `CMAKE_PREFIX_PATH` | Search these installation prefixes for native packages such as Botan. Separate paths with a colon. |
-| `SOME_WORKERS` | Set the native scheduler's worker count from 1 to 256. The default is 2. |
-| `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. |
+| `SOME_WORKERS` | Set the number of native workers or interpreter C host lanes from 1 to 256. The default is 2. Each worker can serve many tasks. |
+| `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. `budget_yields` counts handoffs after a task spent its scheduling budget. `direct_jobs` counts children that ran without a private stack. |
 
 See [runtime scheduling](../skills/some-lang/references/09-tasks.md#98-runtime-scheduling)
 for a single-worker example.

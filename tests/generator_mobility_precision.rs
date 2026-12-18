@@ -171,9 +171,160 @@ fn saved_borrows_belong_to_individual_frames() {
     );
     assert_conflict("completed_sibling.lang", &finish_other, "move g");
     let drop_other = source.replace("let h = move other;", "drop other; let h = move g;");
-    reject("dropped_sibling.lang", &drop_other);
+    assert_conflict("dropped_sibling.lang", &drop_other, "move g");
     let replace = source.replace("let h = move other;", "g = phases(); let h = move g;");
     run("replaced_frame.lang", &replace);
+}
+
+fn assert_saved_borrow(source: &str, operation: &str, code: CapabilityCode, origin: &str) {
+    let program = compile("saved_borrow.lang", source);
+    let errors = analyze_main(&program, &AnalysisLimits::default()).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(error.code, DiagnosticCode::Capability(code), "{errors:?}");
+    assert_eq!(program.sources.span_text(error.primary), Some(operation));
+    assert_eq!(
+        program.sources.span_text(error.related[0].span),
+        Some(origin)
+    );
+}
+
+#[test]
+fn a_sibling_resume_cannot_replace_the_saved_borrow_origin() {
+    let source = r#"
+        gen pending() -> i64 {
+            let @x = 1;
+            let first = &mut x;
+            yield *first;
+            drop first;
+            let @y = 2;
+            let second = &mut y;
+            yield *second;
+        }
+        fn main() -> void {
+            let @g = pending();
+            let @other = pending();
+            CURRENT
+            SIBLING
+            let moved = move g;
+        }
+    "#;
+    for (current, sibling, origin) in [
+        (1, 2, "&mut x"),
+        (2, 1, "&mut y"),
+        (1, 3, "&mut x"),
+        (2, 3, "&mut y"),
+    ] {
+        let source = source
+            .replace("CURRENT", &"let _ = g.next();".repeat(current))
+            .replace("SIBLING", &"let _ = other.next();".repeat(sibling));
+        assert_saved_borrow(&source, "move g", CapabilityCode::ConflictingBorrow, origin);
+    }
+}
+
+#[test]
+fn unboxing_checks_only_the_selected_frames_saved_borrows() {
+    for sibling in [
+        "drop other;",
+        "step(&mut other);",
+        "step(&mut other); step(&mut other); step(&mut other);",
+    ] {
+        let source = format!(
+            r#"{PHASES}
+            fn main() -> void {{
+                let @g = boxed(phases());
+                let @other = phases();
+                step(&mut *g);
+                step(&mut *g);
+                {sibling}
+                let @h = move g;
+                let moved = unbox(move h);
+            }}
+        "#
+        );
+        assert_saved_borrow(
+            &source,
+            "unbox(move h)",
+            CapabilityCode::GeneratorBorrow,
+            "&mut n",
+        );
+        run(
+            "completed_box.lang",
+            &source.replace("let moved", "step(&mut *h); let moved"),
+        );
+    }
+    let unrelated = format!(
+        r#"{PHASES}
+        fn main() -> void {{
+            let @g = phases();
+            step(&mut g);
+            step(&mut g);
+            let @other = boxed(phases());
+            step(&mut *other);
+            let moved = unbox(move other);
+            let value = boxed(42);
+            print_i64(unbox(move value));
+        }}
+    "#
+    );
+    assert_eq!(run("unrelated_box.lang", &unrelated), b"42");
+}
+
+#[test]
+fn moving_a_record_keeps_the_state_of_its_boxed_frame() {
+    let source = format!(
+        r#"{PHASES}
+        struct Record {{ frame: Box<Frame<phases>>; }}
+        fn main() -> void {{
+            let @record = Record {{ frame: boxed(phases()) }};
+            step(&mut *record.frame);
+            step(&mut *record.frame);
+            let moved = move record;
+            let @h = move moved.frame;
+            let result = unbox(move h);
+        }}
+    "#
+    );
+    assert_saved_borrow(
+        &source,
+        "unbox(move h)",
+        CapabilityCode::GeneratorBorrow,
+        "&mut n",
+    );
+    run(
+        "nested_box.lang",
+        &source.replace("let result", "step(&mut *h); let result"),
+    );
+}
+
+#[test]
+fn array_elements_keep_independent_frame_states() {
+    for ty in ["Array<Frame<phases>>", "[Frame<phases>; 2]"] {
+        for count in 0..=3 {
+            let resumes = "step(&mut frames[0]);".repeat(count);
+            let source = format!(
+                r#"{PHASES}
+                fn main() -> void {{
+                    let @frames: {ty} = [phases(), phases()];
+                    {resumes}
+                    step(&mut frames[1]);
+                    step(&mut frames[1]);
+                    let moved = move frames[0];
+                }}
+            "#
+            );
+            if count == 2 {
+                assert_saved_borrow(
+                    &source,
+                    "move frames[0]",
+                    CapabilityCode::ConflictingBorrow,
+                    "&mut n",
+                );
+            } else {
+                run("sibling_in_array.lang", &source);
+            }
+        }
+    }
 }
 
 #[test]

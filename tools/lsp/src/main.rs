@@ -55,7 +55,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     validate_std_root(&std_root).map_err(|e| format!("--std-root: {e}"))?;
 
     let (connection, threads) = Connection::stdio();
-    let (id, _) = connection.initialize_start()?;
+    let (id, params) = connection.initialize_start()?;
+    let refresh_tokens = params["capabilities"]["workspace"]["semanticTokens"]["refreshSupport"]
+        .as_bool()
+        .unwrap_or(false);
     connection.initialize_finish(
         id,
         json!({
@@ -75,7 +78,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }),
     )?;
-    server::run(connection, std_root, meta.unwrap_or_default())?;
+    server::run(
+        connection,
+        std_root,
+        meta.unwrap_or_default(),
+        refresh_tokens,
+    )?;
     threads.join()?;
     Ok(())
 }

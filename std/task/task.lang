@@ -1,0 +1,32 @@
+// Join all children and keep their results in input order.
+//
+// Args
+//   tasks — Owned handles with a common result type. Each loop iteration
+//     consumes one handle. The children can finish in any order.
+//
+// Returns
+//   One result per input handle. An empty batch gives an empty array.
+//   Each Result retains its own error. A returned reference keeps its loan.
+export fn join_all<R>(tasks: Array<Task<R>>) -> Array<R> {
+    let @results = array::<R>();
+    for (child in move tasks) {
+        push(&mut results, join(move child));
+    }
+    move results
+}
+
+// Wait for all children added by a callback.
+//
+// Args
+//   body — Callback to run once on the parent task. Pass the borrowed group
+//     to spawn_in. Borrowed captures must live through the group wait.
+//
+// Returns
+//   The callback result after all children finish cleanup. An early Err
+//   from the callback still waits for all children without cancelling them.
+export fn scope<R>(@body: fn(&mut TaskGroup) -> R) -> R {
+    let @group = task_group();
+    let result = body(&mut group);
+    join_group(move group);
+    move result
+}

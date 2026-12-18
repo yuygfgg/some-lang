@@ -430,6 +430,11 @@ impl Explanation<'_> {
                 return Some(self.unavailable(id, access, slot, element));
             }
         }
+        if access == Access::Move {
+            if let Some(loan) = saved_inline_borrow(shape, may, slot, Relocation::Move) {
+                return Some(borrow_conflict(shape, body, loan, access));
+            }
+        }
         if let Some(loan) = conflicting_loan(shape, may, slot, holder, access.writing()) {
             return Some(borrow_conflict(shape, body, loan, access));
         }
@@ -674,6 +679,7 @@ impl IntrinsicCall {
             RecombineRows => FailureReason::new(Code::InvalidRowView, "`recombine_rows` requires two disjoint views covering the same matrix"),
             SplitAt => FailureReason::new(Code::MissingPermission, "`split_at` requires an exclusive slice with one known source and an initialized index"),
             RecombineSlices => FailureReason::new(Code::InvalidTransfer, "`recombine_slices` needs two independently owned slice views with no outstanding borrows"),
+            TaskGroupNew => FailureReason::new(Code::InvalidTransfer, "cannot create a task group here"),
             SharedNew => FailureReason::new(Code::InvalidTransfer, "sharing requires an initialized value that can be moved into the group"),
             SharedRetain | SharedTryClaim => FailureReason::new(Code::MissingPermission, "this operation requires a readable shared handle"),
             ClaimMut => FailureReason::new(Code::InvalidClaim, "`claim_mut` requires exclusive access to a single live claim"),

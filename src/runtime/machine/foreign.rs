@@ -47,6 +47,7 @@ fn unpack(bits: u64, ty: Option<ForeignValue>) -> RuntimeValue {
 }
 impl Machine<'_> {
     pub(crate) fn attach_host(&mut self, host: Host) {
+        self.tasks.attach_host(host.workers);
         self.foreign.host = Some(host);
     }
     pub(crate) fn finish_host(&mut self, normal: bool) -> std::io::Result<Option<Vec<u8>>> {
@@ -86,7 +87,6 @@ impl Machine<'_> {
     }
 
     pub(super) fn schedule_foreign(&mut self) -> ExecResult<()> {
-        let workers = self.foreign.host.as_ref().unwrap().workers;
         let mut block = false;
         loop {
             if let Some(reply) = self
@@ -108,7 +108,7 @@ impl Machine<'_> {
                     .get_mut(&call)
                     .ok_or_else(|| invalid("C reply does not belong to a live call"))?;
                 if matches!(reply, Reply::Parked(_)) {
-                    self.tasks.release_worker(flight.task, workers);
+                    self.tasks.release_worker(flight.task);
                 } else {
                     if flight.reply.replace(reply).is_some() {
                         return Err(invalid("duplicate C reply"));
@@ -116,10 +116,7 @@ impl Machine<'_> {
                     self.tasks.wake_foreign(flight.task);
                 }
             }
-            if self
-                .tasks
-                .schedule_available(&mut self.activations, workers)
-            {
+            if self.tasks.schedule_available(&mut self.activations) {
                 return Ok(());
             }
             if self.foreign.calls.is_empty() {
@@ -159,7 +156,10 @@ impl Machine<'_> {
         let waiting = binding.waiting;
         let sig = binding.signature.clone();
         let task = self.current_task();
-        let worker = self.tasks.worker(task, host.workers);
+        if binding.pins_task {
+            self.tasks.pin(task);
+        }
+        let worker = self.tasks.worker(task);
         if let Some(flight) = self.foreign.calls.get_mut(&id) {
             match flight
                 .reply
@@ -307,7 +307,7 @@ impl Machine<'_> {
         self.release_activation(frame)?;
         let task = self.current_task();
         let host = self.foreign.host.as_mut().unwrap();
-        host.resume(self.tasks.worker(task, host.workers), bits)
+        host.resume(self.tasks.worker(task), bits)
             .map_err(|e| self.host_error(e))?;
         self.tasks.wait_foreign();
         Ok(Step::Continue)

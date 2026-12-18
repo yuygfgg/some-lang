@@ -7,6 +7,8 @@ use lsp_types::{
 };
 use std::collections::BTreeMap;
 
+mod inputs;
+
 fn check(source: &str, modules: &[(&str, &str)]) -> Snapshot {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -423,27 +425,34 @@ fn signature_help_uses_the_innermost_call_and_omits_the_receiver() {
     );
 }
 
+fn token_kinds(snapshot: &Snapshot) -> Vec<(String, String, u32)> {
+    let legend = highlight::legend();
+    let mut start = Position::default();
+    let mut previous = start;
+    let mut tokens = Vec::new();
+    for token in snapshot.semantic_tokens().data {
+        if token.delta_line != 0 {
+            start.character = 0;
+            start.line += token.delta_line;
+        }
+        start.character += token.delta_start;
+        assert!(start >= previous && token.length > 0, "{token:?}");
+        previous = Position::new(start.line, start.character + token.length);
+        let first = positions::offset(snapshot.file(), start).unwrap();
+        let last = positions::offset(snapshot.file(), previous).unwrap();
+        let text = &snapshot.file().text()[first as usize..last as usize];
+        assert_eq!(text.encode_utf16().count(), token.length as usize);
+        let kind = legend.token_types[token.token_type as usize].as_str();
+        tokens.push((text.into(), kind.into(), token.token_modifiers_bitset));
+    }
+    tokens
+}
+
 #[test]
 fn tokens_cover_utf16_line_fragments_and_distinguish_declarations() {
     let snapshot = check("/* 🦀\r\ncomment */ fn read(x: i64) -> i64 {\r\n    let s = r#\"λ\ntext\"#; // x\r\n    x\r\n}", &[]);
-    let legend = highlight::legend();
-    let mut start = Position::default();
-    let mut tokens = Vec::new();
-    for t in snapshot.semantic_tokens().data {
-        if t.delta_line > 0 {
-            start.character = 0;
-            start.line += t.delta_line;
-        }
-        start.character += t.delta_start;
-        let end = Position::new(start.line, start.character + t.length);
-        let lo = positions::offset(snapshot.file(), start).unwrap();
-        let hi = positions::offset(snapshot.file(), end).unwrap();
-        let text = &snapshot.file().text()[lo as usize..hi as usize];
-        assert_eq!(text.encode_utf16().count(), t.length as usize);
-        let ty = legend.token_types[t.token_type as usize].as_str();
-        tokens.push((text, ty, t.token_modifiers_bitset));
-    }
-    for token in [
+    let tokens = token_kinds(&snapshot);
+    for (text, kind, flags) in [
         ("/* 🦀", "comment", 0),
         ("comment */", "comment", 0),
         ("read", "function", 1),
@@ -453,7 +462,10 @@ fn tokens_cover_utf16_line_fragments_and_distinguish_declarations() {
         ("text\"#", "string", 0),
         ("x", "parameter", 0),
     ] {
-        assert!(tokens.contains(&token), "{tokens:?}");
+        assert!(
+            tokens.contains(&(text.into(), kind.into(), flags)),
+            "{tokens:?}"
+        );
     }
     assert!(labels(&snapshot, "comment").is_empty());
     assert!(labels(&snapshot, "text").is_empty());

@@ -20,7 +20,23 @@ use crate::ids::{
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum CompletionObligation {
     Join(crate::ids::BodyId, crate::ids::ProgramPoint),
+    /// A task group must be drained before its creating activation returns.
+    Drain(crate::ids::BodyId, crate::ids::ProgramPoint),
+    /// A child context supplies a delayed outcome. One handle selects one
+    /// outcome. A group combines the outcomes of its enrolled members.
+    Child(
+        crate::ids::ContextId,
+        crate::ids::BodyId,
+        crate::ids::ProgramPoint,
+    ),
     Publish,
+}
+
+/// Resource whose exact field is hidden by an erased callable signature.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum CapturedResource {
+    Loan(LoanRoleId),
+    Completion(CompletionObligation),
 }
 
 /// The target of a value-to-storage, value-to-loan, or value-to-input dependency.
@@ -32,6 +48,9 @@ pub enum DependencyTarget {
     Allocation(AllocationRoleId),
     /// A loan or borrowed capability.
     Loan(LoanRoleId),
+    /// This frame saves a reference to its own storage. The role names the
+    /// borrow site. Its body-local holder can be reused by another frame.
+    SavedBorrow(LoanRoleId),
     /// A formal input-capability port.
     Input(BoundaryPortId),
     /// Ownership of this value cannot cross a thread boundary.
@@ -46,6 +65,7 @@ impl fmt::Display for DependencyTarget {
             DependencyTarget::Cell(role) => write!(f, "Cell({role})"),
             DependencyTarget::Allocation(role) => write!(f, "Allocation({role})"),
             DependencyTarget::Loan(role) => write!(f, "Loan({role})"),
+            DependencyTarget::SavedBorrow(role) => write!(f, "SavedBorrow({role})"),
             DependencyTarget::Input(port) => write!(f, "Input({port})"),
             DependencyTarget::CurrentThread => f.write_str("CurrentThread"),
             DependencyTarget::ThreadLocalSharing => f.write_str("ThreadLocalSharing"),
@@ -456,6 +476,9 @@ pub enum MayFact {
     Implementation(SlotId, ImplementationId),
     /// Destroying an outstanding task or claim would lose its protocol obligation.
     Outstanding(SlotId, CompletionObligation),
+    /// The capture slot temporarily holds a resource from an inline field.
+    /// The source slot identifies the field path, not live storage.
+    CapturedField(SlotId, SlotId, CapturedResource),
     /// One dynamic member of a prepared element family was moved.
     ///
     /// `SlotId` is the aggregate family base and [`FamilyMemberKey`] identifies
@@ -471,6 +494,16 @@ pub enum MayFact {
 }
 
 impl MayFact {
+    pub(super) fn captured_resource(self) -> Option<(SlotId, CapturedResource)> {
+        match self {
+            Self::HeldBy(loan, slot, _) => Some((slot, CapturedResource::Loan(loan))),
+            Self::Outstanding(slot, obligation) => {
+                Some((slot, CapturedResource::Completion(obligation)))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn ends_with_loans(&self, ending: &BTreeSet<LoanRoleId>) -> bool {
         match self {
             Self::LiveLoan(loan)
@@ -482,11 +515,13 @@ impl MayFact {
             | Self::DropGuard(loan, _)
             | Self::RestoreOnEnd(loan, _) => ending.contains(loan),
             Self::Parent(child, parent) => ending.contains(child) || ending.contains(parent),
+            Self::CapturedField(_, _, CapturedResource::Loan(loan)) => ending.contains(loan),
             Self::Depends(_, _)
             | Self::Cardinality(_, _)
             | Self::Initialization(_, _)
             | Self::FieldInitialization(_, _)
             | Self::MayAlias(_, _)
+            | Self::CapturedField(_, _, CapturedResource::Completion(_))
             | Self::Outstanding(_, _)
             | Self::Implementation(_, _)
             | Self::FamilyMemberMoved(_, _)
@@ -612,6 +647,9 @@ impl fmt::Display for MayFact {
             MayFact::Implementation(slot, implementation) => {
                 write!(f, "Implementation({slot}, {implementation})")
             }
+            MayFact::CapturedField(slot, field, resource) => {
+                write!(f, "CapturedField({slot}, {field}, {resource:?})")
+            }
             MayFact::Outstanding(slot, obligation) => {
                 write!(f, "Outstanding({slot}, {obligation:?})")
             }
@@ -637,6 +675,12 @@ pub enum MustFact {
     /// Every subarray reached by exactly this many indices is empty.
     /// Depth is positive and bounded by the declared array nesting.
     EmptyArraysAt(SlotId, u32),
+    /// Every path enrolled a child at this site in the given task group.
+    /// Different implementations of the same site remain alternatives.
+    Enrolled(SlotId, crate::ids::BodyId, crate::ids::ProgramPoint),
+    /// No possible member selects the variant that owns this payload.
+    /// A selected value can retain this proof after it leaves its array.
+    InactivePayload(SlotId),
     /// The current Boolean value in this slot.
     BoolValue(SlotId, bool),
     /// A slot is definitely vacant.
@@ -760,6 +804,10 @@ impl fmt::Display for MustFact {
             MustFact::Full(slot) => write!(f, "Full({slot})"),
             MustFact::EmptyArray(slot) => write!(f, "EmptyArray({slot})"),
             MustFact::EmptyArraysAt(slot, depth) => write!(f, "EmptyArraysAt({slot}, {depth})"),
+            MustFact::InactivePayload(slot) => write!(f, "InactivePayload({slot})"),
+            MustFact::Enrolled(slot, body, point) => {
+                write!(f, "Enrolled({slot}, {body}, {point:?})")
+            }
             MustFact::BoolValue(slot, value) => write!(f, "BoolValue({slot}, {value})"),
             MustFact::Vacant(slot) => write!(f, "Vacant({slot})"),
             MustFact::FieldFull(slot) => write!(f, "FieldFull({slot})"),

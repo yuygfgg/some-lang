@@ -1,0 +1,207 @@
+import /meta as m;
+import /string as str;
+import /unwrap;
+
+// Group handlers by path. Each group generates one path test and one Allow header.
+struct Pattern { prefix: m::Fragment; name: m::Fragment; }
+struct Action { verb: &[u8]; call: m::Fragment; }
+struct Endpoint { prefix: m::Fragment; dynamic: bool; actions: Array<Action>; }
+struct Names { request: m::Fragment; path: m::Fragment; number: m::Fragment; }
+
+fn verb(token: &m::Fragment) -> Result<&[u8], m::Error> {
+    let name = m::bytes(token);
+    if (str::equal(name, "get")) { return Result::Ok("GET"); }
+    if (str::equal(name, "post")) { return Result::Ok("POST"); }
+    if (str::equal(name, "put")) { return Result::Ok("PUT"); }
+    if (str::equal(name, "delete")) { return Result::Ok("DELETE"); }
+    Result::Err(m::error_at(token, "expected get, post, put or delete"))
+}
+
+fn pattern(literal: &m::Fragment) -> Result<Pattern, m::Error> {
+    let raw = m::bytes(literal);
+    if (len(raw) < 3 || raw[0] != 34 || raw[1] != 47 || raw[len(raw) - 1] != 34) {
+        return Result::Err(m::error_at(literal, "use a quoted path that starts with /"));
+    }
+    let end = len(raw) - 1;
+    for (i in 1..end) {
+        let b = raw[i];
+        if (b == 60) {
+            if (raw[i - 1] != 47 || raw[end - 1] != 62 || i + 2 >= end) {
+                return Result::Err(m::error_at(literal, "put /<name> at the end of the path"));
+            }
+            let name = m::slice(literal, i + 1, end - 1);
+            if (!m::is_identifier(m::bytes(&name)) || str::equal(m::bytes(&name), "json")) {
+                return Result::Err(m::error_at(&name, "expected a path parameter name other than json"));
+            }
+            return Result::Ok(Pattern { prefix: m::slice(literal, 1, i), name: move name });
+        }
+        if (b <= 32 || b >= 127 || b == 35 || b == 62 || b == 63 || b == 92) {
+            return Result::Err(m::error_at(literal, "use a literal ASCII path without escapes, query or fragment"));
+        }
+    }
+    Result::Ok(Pattern { prefix: m::slice(literal, 1, end), name: m::text("") })
+}
+
+fn handler(
+    func: &m::Fragment, capture: &m::Fragment, names: &Names
+) -> Result<m::Fragment, m::Error> {
+    let tree = m::parse_item(func)?;
+    let root = m::root(&tree);
+    match (root.kind) {
+        m::Kind::Fn => {},
+        _ => { return Result::Err(m::error_at(func, "a route must annotate a function")); },
+    }
+    let name = m::source(func, m::child(&tree, root, m::Role::Name).unwrap());
+    let @args = m::text("");
+    let @found = false;
+    let @params = m::children(&tree, root);
+    for (param in &mut params) {
+        match (param.role) {
+            m::Role::GenericParam => { return Result::Err(m::error_at(&name, "use a concrete route handler")); },
+            m::Role::Parameter => {},
+            _ => { continue; },
+        }
+        let arg = m::source(func, m::child(&tree, param, m::Role::Name).unwrap());
+        let ty = m::source(func, m::child(&tree, param, m::Role::Type).unwrap());
+        if (str::equal(m::bytes(&arg), "json")) {
+            let req = &(*names).request;
+            let decoded = @(m::quote) {
+                match (web::decode::<$ty>($req)) {
+                    Result::Ok(body) => move body,
+                    Result::Err(reply) => { return move reply; },
+                },
+            };
+            m::emit(&mut args, &decoded);
+        } else if (str::equal(m::bytes(&arg), m::bytes(capture))) {
+            if (!str::equal(m::bytes(&ty), "i64")) {
+                return Result::Err(m::error_at(&ty, "a path parameter must have type i64"));
+            }
+            m::emit(&mut args, &(*names).number);
+            m::emit(&mut args, ", ");
+            found = true;
+        } else {
+            return Result::Err(m::error_at(&arg, "unbound route parameter"));
+        }
+    }
+    if (!found && len(m::bytes(capture)) != 0) {
+        return Result::Err(m::error_at(capture, "the handler must take this path parameter"));
+    }
+    Result::Ok(@(m::quote) { web::respond($name($args)) })
+}
+
+fn register(
+    site: &m::Fragment, names: &Names, endpoints: &mut Array<Endpoint>, out: &mut m::Fragment
+) -> Result<void, m::Error> {
+    let tokens = m::lex(site)?;
+    // The outer parser keeps each annotated item opaque. Check its complete
+    // annotation before passing the function and nested macros to parse_item.
+    let @i: usize = 0;
+    for (expected in &["@", "(", "", "(", "", ")", ")", "fn"][..]) {
+        if (i >= m::token_count(&tokens)) {
+            return Result::Err(m::error_at(site, "expected an annotated route function"));
+        }
+        let token = m::span_source(site, m::token(&tokens, i).span);
+        if (len(*expected) != 0 && !str::equal(m::bytes(&token), *expected)) {
+            return Result::Err(m::error_at(&token, "expected @(method(path)) followed by fn"));
+        }
+        i += 1;
+    }
+    let tag = m::span_source(site, m::token(&tokens, 2).span);
+    let method = verb(&tag)?;
+    let literal = m::span_source(site, m::token(&tokens, 4).span);
+    let route = pattern(&literal)?;
+    let func = m::slice(site, m::token(&tokens, 7).span.start, len(m::bytes(site)));
+    let call = handler(&func, &route.name, names)?;
+    m::emit(out, &func);
+    m::emit(out, "\n");
+    let dynamic = len(m::bytes(&route.name)) != 0;
+    let action = Action { verb: method, call: move call };
+    for (entry in &mut (*endpoints)[..]) {
+        if ((*entry).dynamic != dynamic ||
+            !str::equal(m::bytes(&(*entry).prefix), m::bytes(&route.prefix))) { continue; }
+        for (other in &(*entry).actions[..]) {
+            if (str::equal((*other).verb, method)) {
+                return Result::Err(m::error_at(&literal, "duplicate route for this method and path"));
+            }
+        }
+        push(&mut (*entry).actions, move action);
+        return Result::Ok(());
+    }
+    push(endpoints, Endpoint { prefix: move route.prefix, dynamic: dynamic, actions: [move action] });
+    Result::Ok(())
+}
+
+fn emit_endpoint(entry: &Endpoint, names: &Names) -> m::Fragment {
+    let req = &(*names).request;
+    let path = &(*names).path;
+    let number = &(*names).number;
+    let prefix = m::string_literal(m::bytes(&(*entry).prefix));
+    let @allowed = m::text("");
+    let @actions = m::text("");
+    for (action in &(*entry).actions[..]) {
+        if (len(m::bytes(&allowed)) != 0) { m::emit(&mut allowed, ", "); }
+        m::emit(&mut allowed, (*action).verb);
+        if (str::equal((*action).verb, "GET")) { m::emit(&mut allowed, ", HEAD"); }
+        let method = m::string_literal((*action).verb);
+        let call = &(*action).call;
+        let branch = @(m::quote) {
+            if (web::method($req, $method)) { return $call; }
+        };
+        m::emit(&mut actions, &branch);
+    }
+    let allow = m::string_literal(m::bytes(&allowed));
+    let body = @(m::quote) { $actions return web::method_not_allowed($allow); };
+    if ((*entry).dynamic) {
+        @(m::quote) {
+            match (web::suffix($path, $prefix)) {
+                Option::None => {},
+                Option::Some($number) => { $body },
+            }
+        }
+    } else {
+        @(m::quote) { if (web::exact($path, $prefix)) { $body } }
+    }
+}
+
+export fn routes(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    let tree = m::parse_item(f)?;
+    let root = m::root(&tree);
+    let names = Names {
+        request: m::fresh("request"), path: m::fresh("path"), number: m::fresh("number"),
+    };
+    let @out = m::text("");
+    let @endpoints = array::<Endpoint>();
+    match (root.kind) {
+        m::Kind::File => {
+            let @items = m::children(&tree, root);
+            for (item in &mut items) {
+                let site = m::source(f, item);
+                register(&site, &names, &mut endpoints, &mut out)?;
+            }
+        },
+        _ => { register(f, &names, &mut endpoints, &mut out)?; },
+    }
+    let @branches = m::text("");
+    // An exact path takes precedence even if a pattern was declared first.
+    for (dynamic in [false, true]) {
+        for (entry in &endpoints[..]) {
+            if ((*entry).dynamic == dynamic) {
+                let branch = emit_endpoint(entry, &names);
+                m::emit(&mut branches, &branch);
+            }
+        }
+    }
+    let req = &names.request;
+    let path = &names.path;
+    let dispatch = @(m::quote) {
+        export struct Routes {}
+        impl web::handle(app: &Routes, $req: &http::Request) { dispatch($req) }
+        export fn dispatch($req: &http::Request) -> web::Reply {
+            let $path = web::path($req);
+            $branches
+            web::empty(404)
+        }
+    };
+    m::emit(&mut out, &dispatch);
+    m::replace(move out)
+}

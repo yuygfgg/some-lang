@@ -51,6 +51,8 @@ void sl_handle_drop(void *slot, uint32_t kind);
 void sl_handle_copy(void *dst, void *src, uint32_t kind);
 void sl_handle_visit(void *slot, uint32_t kind, sl_visit visit, void *context);
 void sl_call(void *out, void *closure_slot, void **args);
+// Foreign adapters call this before the first thread-affine operation.
+void sl_scheduler_pin(void);
 
 // Move and copy initialize vacant storage. Drop vacates the value in place.
 void rt_drop(void *addr, const sl_type *type);

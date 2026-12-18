@@ -24,7 +24,8 @@ pub enum Projection {
     Index(LocalId),
     /// Index using the private cursor local of a sequence `for` loop.
     ///
-    /// Runtime and verification treat this exactly like [`Projection::Index`].
+    /// Runtime uses the same address as [`Projection::Index`]. Verification
+    /// checks the counting loop before a cursor can move a member.
     /// Preparation and analysis use the distinct spelling to recognize the
     /// single advancing cursor role of an owned or borrowed sequence loop, so
     /// moving one element per iteration across a backedge does not look like an

@@ -484,3 +484,124 @@ fn source_type_is_recorded_on_every_loop_operation() {
         );
     }
 }
+
+#[test]
+fn cursor_exhaustion_requires_the_original_counted_loop() {
+    use some_lang::mir::{BinaryOp, Operand, Terminator, VerifyContext};
+
+    let program = compiled(
+        r#"
+fn main() -> void {
+    let items = [1, 2];
+    for (item in move items) {
+        if (item == 1) { continue; }
+        break;
+    }
+}
+"#,
+    );
+    let body = typed_body(&program, "main");
+    let verify = VerifyContext::new(&program.signatures)
+        .with_types(&program.types)
+        .with_definitions(&program.definitions)
+        .with_constants(&program.constants);
+    assert!(verify.verify_body(body).is_empty());
+    let (header, guard) = body
+        .iter_blocks()
+        .find(|(_, block)| block.terminator.owned_cursor().is_some())
+        .unwrap();
+    let TerminatorKind::Branch {
+        then_block,
+        else_block,
+        ..
+    } = guard.terminator.kind
+    else {
+        panic!("cursor guard")
+    };
+    let step = body
+        .iter_blocks()
+        .find(|(_, block)| {
+            block.operations.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OperationKind::Binary {
+                        op: BinaryOp::Add,
+                        ..
+                    }
+                )
+            })
+        })
+        .unwrap()
+        .0;
+    let init = body
+        .iter_blocks()
+        .find(|(id, block)| *id != step && block.terminator.kind == TerminatorKind::Goto(header))
+        .unwrap()
+        .0;
+    let forged = |body: &TypedBody| {
+        let issues = verify.verify_body(body);
+        assert!(
+            issues.iter().any(|issue| issue.message.contains("cursor")),
+            "{issues:?}"
+        );
+    };
+
+    // Raw IndexCursor moves cannot be attached to an ordinary branch.
+    let mut raw = body.clone();
+    let term = &mut raw.blocks[header].terminator;
+    *term = Terminator::new(term.source, term.kind.clone());
+    forged(&raw);
+
+    let mut reversed = body.clone();
+    if let TerminatorKind::Branch {
+        then_block,
+        else_block,
+        ..
+    } = &mut reversed.blocks[header].terminator.kind
+    {
+        std::mem::swap(then_block, else_block);
+    }
+    forged(&reversed);
+
+    let mut skip = body.clone();
+    skip.blocks[init].terminator.kind = TerminatorKind::Goto(step);
+    forged(&skip);
+
+    let mut bypass = body.clone();
+    bypass.blocks[then_block].terminator.kind = TerminatorKind::Goto(header);
+    forged(&bypass);
+
+    let mut wrong_step = body.clone();
+    let zero = match body.blocks[init].operations[0].kind {
+        OperationKind::Store {
+            incoming: Operand::Constant(id),
+            ..
+        } => id,
+        _ => panic!("initial cursor"),
+    };
+    for op in &mut wrong_step.blocks[step].operations {
+        if let OperationKind::Binary { right, .. } = &mut op.kind {
+            *right = Operand::Constant(zero);
+        }
+    }
+    forged(&wrong_step);
+
+    // Reusing the index as the bound would make the first guard false.
+    let mut empty = body.clone();
+    for op in &mut empty.blocks[header].operations {
+        if let OperationKind::Binary { left, right, .. } = &mut op.kind {
+            *right = *left;
+        }
+    }
+    forged(&empty);
+
+    let mut tamper = body.clone();
+    tamper.blocks[then_block]
+        .operations
+        .push(body.blocks[init].operations[0].clone());
+    forged(&tamper);
+
+    let mut from_break = body.clone();
+    from_break.blocks[else_block].terminator.kind = TerminatorKind::Goto(step);
+    forged(&from_break);
+}

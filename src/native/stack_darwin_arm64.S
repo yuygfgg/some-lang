@@ -20,6 +20,9 @@ _sl_swap_context:
     stp d10, d11, [x0, #120]
     stp d12, d13, [x0, #136]
     stp d14, d15, [x0, #152]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    stp x9, x10, [x0, #SL_CONTEXT_FPCR]
     ldp x19, x20, [x1, #8]
     ldp x21, x22, [x1, #24]
     ldp x23, x24, [x1, #40]
@@ -30,6 +33,9 @@ _sl_swap_context:
     ldp d10, d11, [x1, #120]
     ldp d12, d13, [x1, #136]
     ldp d14, d15, [x1, #152]
+    ldp x9, x10, [x1, #SL_CONTEXT_FPCR]
+    msr fpcr, x9
+    msr fpsr, x10
     ldr x9, [x1]
     mov sp, x9
     ret
@@ -51,7 +57,7 @@ _sl_stack_start:
 .globl _sl_stack_suspend
 _sl_stack_suspend:
     cbz x0, Lbad_park
-    ldr x1, [x0, #SL_TASK_OWNER]
+    ldr x1, [x0, #SL_TASK_WORKER]
     cbz x1, Lbad_park
     ldr x9, [x1, #SL_WORKER_RUNNING]
     cmp x9, x0
@@ -68,8 +74,18 @@ Lbad_park:
     mov x17, #-1
     b _sl_stack_gate
 
+/* The poll has no arguments. A call from outside a task stack returns
+   immediately through the ordinary gate's direct path. */
+.globl _sl_poll
+_sl_poll:
+    adr x16, Lpoll_done
+    mov x17, #-2
+    b _sl_stack_gate
+Lpoll_done:
+    ret
+
 /* Compiler entry veneers branch here with the real code address in x16.
-   x17 is the final machine frame size or -1 for a native-stack call.
+   x17 is the frame size, -1 for a native-stack call or -2 for a poll.
    The compiler checks that arguments fit the Darwin argument registers. */
 .globl _sl_stack_gate
 _sl_stack_gate:
@@ -100,8 +116,8 @@ Lregistered:
     sub x12, sp, x11
     cmp x12, x13
     b.hi Ldirect
-    cmn x17, #1
-    b.eq Lborrow
+    cmn x17, #2
+    b.hs Lspecial
     subs x12, x12, #SL_STACK_RESERVE
     b.lo Lgrow
     cmp x12, x17
@@ -153,6 +169,35 @@ Ldirect:
     mov sp, x11
 .endm
 
+.macro switch_to_task
+    mov sp, x19
+    .cfi_def_cfa sp, 32
+    ldp x19, x20, [sp, #16]
+    .cfi_restore x19
+    .cfi_restore x20
+    ldp x29, x30, [sp], #32
+    .cfi_def_cfa sp, 0
+    .cfi_restore x29
+    .cfi_restore x30
+.endm
+
+Lspecial:
+    b.ne Lborrow
+    ldr w11, [x10, #SL_TASK_BUDGET]
+    cbz w11, Lpoll_done
+    subs w11, w11, #1
+    str w11, [x10, #SL_TASK_BUDGET]
+    b.ne Lpoll_done
+
+    .cfi_remember_state
+    ldr x16, [x9, #SL_WORKER_POLL]
+    switch_to_worker
+    blr x16
+    switch_to_task
+    cbz x0, Lpoll_done
+    b _sl_stack_suspend
+    .cfi_restore_state
+
 Lborrow:
     .cfi_remember_state
     ldr x11, [x10, #SL_TASK_WORKER_CALLS]
@@ -177,7 +222,7 @@ Lgrow:
     mov x29, sp
     blr x16
     mov x29, x19
-    ldr x9, [x20, #SL_TASK_OWNER]
+    ldr x9, [x20, #SL_TASK_WORKER]
     ldr x11, [x9, #SL_CONTEXT_SP]
     mov sp, x11
     save_arguments
@@ -185,15 +230,7 @@ Lgrow:
     bl _sl_stack_shrink
     restore_arguments
 Lreturn:
-    mov sp, x19
-    .cfi_def_cfa sp, 32
-    ldp x19, x20, [sp, #16]
-    .cfi_restore x19
-    .cfi_restore x20
-    ldp x29, x30, [sp], #32
-    .cfi_def_cfa sp, 0
-    .cfi_restore x29
-    .cfi_restore x30
+    switch_to_task
     ret
     .cfi_endproc
 

@@ -66,6 +66,14 @@ After expansion, hover also shows a short preview.
 **Go to Definition** and **Go to Implementation** open the transformation
 function.
 
+Inside an item transformation such as [`@(web::routes)`](../../examples/web_notes/app.lang),
+you can hover over a handler, follow a parameter to its declaration and
+complete field names before expansion finishes. This also works when
+`some-lang.server.meta` is `off`. VS Code keeps its grammar highlighting for
+opaque input such as SQL. The server refreshes semantic highlighting after
+the check. See [working inside a transformation](../../tools/lsp/README.md#work-inside-a-transformation)
+for the limits on generated names and inferred types.
+
 Choose a command from the editor context menu or the Command Palette.
 
 | Command | Preview |

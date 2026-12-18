@@ -1,4 +1,4 @@
-//! Exercise package selection through the installed CLI entry points.
+//! Exercise package selection through the CLI and the editor.
 
 use std::fs;
 use std::path::Path;
@@ -147,6 +147,67 @@ fn expansion_in_a_library_links_its_private_helpers_native_target() {
     write(&lib, "api.lang", "export import ./private;");
     write(&lib, "private.lang", module);
     assert_eq!(success(cli(dir, &["run"])), b"42");
+}
+
+#[cfg(unix)]
+#[test]
+fn editor_expansions_share_build_products_but_have_separate_c_state() {
+    use some_lang::driver::editor::{check_with_meta, MetaMode};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    write(&root, "some.toml", PROJECT);
+    write(
+        &root,
+        "src/app.lang",
+        r#"import bridge as b;
+        fn main() -> void {
+            let a = @(b::generate){};
+            let b = @(b::generate){};
+        }"#,
+    );
+    let lib = root.join("packages/bridge");
+    write(&lib, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
+    write(
+        &lib,
+        "api.lang",
+        r#"import /meta as m;
+        extern "C" fn next_value() -> i32 no_park model { model_unknown::<i32>() }
+        export fn generate(f: &m::Fragment) -> Result<m::Expansion, m::Error> {
+            if (unsafe { next_value() } != 1) { abort(); }
+            m::replace(m::text("1"))
+        }"#,
+    );
+    write(
+        &lib,
+        "bridge.c",
+        "int32_t next_value(void) { static int32_t n; return ++n; }",
+    );
+    write(
+        &lib,
+        "CMakeLists.txt",
+        r#"some_add_c_shim(bridge bridge.c)
+        add_custom_command(TARGET bridge POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/built.cmake" VERBATIM)"#,
+    );
+    write(
+        &lib,
+        "built.cmake",
+        r#"file(APPEND "${CMAKE_CURRENT_LIST_DIR}/builds" "+")"#,
+    );
+    let entry = root.join("src/app.lang");
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+    let run = |mode| check_with_meta(&entry, &Default::default(), &sdk, mode);
+    assert_eq!(
+        run(MetaMode::Interpreted).diagnostics[0].code.code(),
+        "I003"
+    );
+    assert!(!lib.join("builds").exists());
+    for expected in ["+", "++"] {
+        let report = run(MetaMode::Full);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(report.expansions.len(), 2);
+        assert_eq!(fs::read_to_string(lib.join("builds")).unwrap(), expected);
+    }
 }
 
 #[test]

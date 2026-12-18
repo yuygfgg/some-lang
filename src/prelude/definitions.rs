@@ -23,6 +23,7 @@ pub struct PreludeTypeIds {
     pub range: TypeDefId,
     pub atomic: TypeDefId,
     pub task: TypeDefId,
+    pub task_group: TypeDefId,
     pub shared: TypeDefId,
     pub claim: TypeDefId,
 }
@@ -134,6 +135,9 @@ pub enum IntrinsicKind {
     AtomicFetchAdd,
     AtomicFetchSub,
     Spawn,
+    TaskGroupNew,
+    SpawnIn,
+    TaskGroupWait,
     Join,
     RequestCancel,
     CancelRequested,
@@ -188,6 +192,9 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("atomic_fetch_add", IntrinsicKind::AtomicFetchAdd),
     ("atomic_fetch_sub", IntrinsicKind::AtomicFetchSub),
     ("spawn", IntrinsicKind::Spawn),
+    ("task_group", IntrinsicKind::TaskGroupNew),
+    ("spawn_in", IntrinsicKind::SpawnIn),
+    ("join_group", IntrinsicKind::TaskGroupWait),
     ("join", IntrinsicKind::Join),
     ("request_cancel", IntrinsicKind::RequestCancel),
     ("cancel_requested", IntrinsicKind::CancelRequested),
@@ -224,6 +231,9 @@ impl IntrinsicKind {
             || matches!(
                 self,
                 Self::Spawn
+                    | Self::TaskGroupNew
+                    | Self::SpawnIn
+                    | Self::TaskGroupWait
                     | Self::Join
                     | Self::RequestCancel
                     | Self::CancelRequested

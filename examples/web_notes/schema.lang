@@ -1,0 +1,4 @@
+// The query checker and the running application use the same schema.
+export fn ddl() -> &[u8] {
+    "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, title TEXT NOT NULL)"
+}

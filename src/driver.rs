@@ -28,11 +28,13 @@ use crate::diagnostic::{
 };
 use crate::dump::DumpMode;
 pub use crate::dump::{dump_analysis, dump_analysis_named, dump_program, dump_schema, DumpError};
-use crate::ids::{BodyId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, Span, TypeId};
+use crate::ids::{
+    BodyId, CallSiteId, ContextId, DefId, FileId, IntrinsicId, ProgramPoint, Span, TypeId,
+};
 use crate::mir::finalize::{DiagnosticOrigin, FinalizeOutput, RecoveryReport, VerificationStatus};
 use crate::mir::{
-    build_cleanup_sets, finalize_program, lower_program, BodyKind, CleanupSetTable, ConstantPool,
-    FrameLayouts, SignatureTable, TypedBody,
+    build_cleanup_sets, finalize_program, lower_program, BodyKind, CallTarget, CleanupSetTable,
+    ConstantPool, FrameLayouts, SignatureTable, TypedBody,
 };
 use crate::runtime::{
     ExecutionLimits, ExecutionOutcome, FieldLayout, Machine, OptionLayout, ParseI64Layout,
@@ -263,7 +265,45 @@ pub struct CheckedProgram {
     pub report: AnalysisReport,
 }
 
+/// The interpreter and native emitter use the same suspension boundaries.
+/// At a spawn site the stack proof describes the child. Spawning itself
+/// never suspends the caller.
+pub(crate) struct TaskCalls {
+    synchronous: BTreeMap<BodyId, BTreeSet<CallSiteId>>,
+    group_wait: Option<IntrinsicId>,
+}
+
+impl TaskCalls {
+    pub(crate) fn synchronous(&self, body: BodyId, site: CallSiteId) -> bool {
+        self.synchronous
+            .get(&body)
+            .is_some_and(|sites| sites.contains(&site))
+    }
+
+    pub(crate) fn may_park(&self, body: BodyId, site: CallSiteId, target: &CallTarget) -> bool {
+        match target {
+            CallTarget::Direct(_) | CallTarget::Callable(_) => !self.synchronous(body, site),
+            CallTarget::Join | CallTarget::GeneratorResume { .. } => true,
+            CallTarget::Intrinsic(id) => self.group_wait == Some(*id),
+            CallTarget::Spawn | CallTarget::SpawnIn | CallTarget::GeneratorConstructor(_) => false,
+        }
+    }
+}
+
 impl CheckedProgram {
+    pub(crate) fn task_calls(&self) -> TaskCalls {
+        TaskCalls {
+            synchronous: self.report.analysis.no_park_calls(),
+            group_wait: self
+                .program
+                .definitions
+                .intrinsics()
+                .iter()
+                .find(|def| def.intrinsic_kind == IntrinsicKind::TaskGroupWait)
+                .map(|def| def.id),
+        }
+    }
+
     /// A synchronous C callback must return into the live C frame in every
     /// reachable calling context, including calls made by implicit cleanup.
     pub(crate) fn check_callback(
@@ -1157,7 +1197,8 @@ enum Execution<'a> {
         services: &'a mut dyn crate::runtime::HostServices,
         deadline: std::time::Instant,
         checks: bool,
-        editor_mode: Option<editor::MetaMode>,
+        #[cfg(unix)]
+        host: crate::runtime::host::Access<'a>,
     },
     Observe(&'a mut ExecutionObserver<'a>),
 }
@@ -1193,14 +1234,7 @@ fn execute_checked_with_location(
     let mut capture_output = true;
     #[cfg(unix)]
     let host_access = match &execution {
-        Execution::Expand {
-            editor_mode: Some(editor::MetaMode::Full),
-            ..
-        } => crate::runtime::host::Access::Detached,
-        Execution::Expand {
-            editor_mode: Some(_),
-            ..
-        } => crate::runtime::host::Access::Disabled,
+        Execution::Expand { host, .. } => *host,
         _ => crate::runtime::host::Access::Inherit,
     };
     let mut machine = match execution {

@@ -1,0 +1,107 @@
+import /http as http;
+import /json/codec as codec;
+import /string as str;
+
+export struct Reply {
+    status: u16;
+    headers: Array<http::Header>;
+    body: Array<u8>;
+}
+
+export fn empty(status: u16) -> Reply {
+    Reply { status: status, headers: array::<http::Header>(), body: array::<u8>() }
+}
+
+export fn text(message: &[u8]) -> Reply {
+    let @bytes = array::<u8>();
+    for (b in message) { push(&mut bytes, *b); }
+    Reply {
+        status: 200,
+        headers: [http::header("Content-Type", "text/plain; charset=utf-8")],
+        body: move bytes,
+    }
+}
+
+export fn json<T: codec::encode>(status: u16, value: T) -> Reply {
+    match (codec::to_vec(&value)) {
+        Result::Ok(bytes) => Reply {
+            status: status,
+            headers: [http::header("Content-Type", "application/json")],
+            body: move bytes,
+        },
+        Result::Err(_) => empty(500),
+    }
+}
+
+export fn method_not_allowed(allowed: &[u8]) -> Reply {
+    Reply {
+        status: 405,
+        headers: [http::header("Allow", allowed)],
+        body: array::<u8>(),
+    }
+}
+
+export interface<A> fn handle(app: &A, req: &http::Request) -> Reply;
+export interface<T> fn respond(v: T) -> Reply;
+export interface<E> fn error_reply(error: E) -> Reply;
+
+impl respond(v: Reply) { move v }
+impl<E: error_reply> respond(v: Result<Reply, E>) {
+    match (move v) {
+        Result::Ok(reply) => move reply,
+        Result::Err(error) => error_reply(move error),
+    }
+}
+
+fn json_type(value: &[u8]) -> bool {
+    let @end = len(value);
+    for (i in 0..len(value)) {
+        if (value[i] == 59) { end = i; break; }
+    }
+    while (end > 0 && (value[end - 1] == 32 || value[end - 1] == 9)) {
+        end -= 1;
+    }
+    http::equal_ascii(&value[..end], "application/json")
+}
+
+export fn decode<T: codec::decode>(req: &http::Request) -> Result<T, Reply> {
+    let @found = false;
+    for (h in &(*req).headers[..]) {
+        if (http::equal_ascii(&(*h).name[..], "Content-Type")) {
+            if (found || !json_type(&(*h).value[..])) { return Result::Err(empty(415)); }
+            found = true;
+        }
+    }
+    if (!found) { return Result::Err(empty(415)); }
+    match (codec::parse::<T>(&(*req).body[..])) {
+        Result::Ok(v) => Result::Ok(move v),
+        Result::Err(_) => Result::Err(empty(400)),
+    }
+}
+
+export fn path(req: &http::Request) -> &[u8] {
+    let target = &(*req).target[..];
+    for (i in 0..len(target)) {
+        if (target[i] == 63) { return &target[..i]; }
+    }
+    target
+}
+
+export fn method(req: &http::Request, verb: &[u8]) -> bool {
+    let actual = &(*req).method[..];
+    str::equal(actual, verb) || (str::equal(actual, "HEAD") && str::equal(verb, "GET"))
+}
+
+export fn exact(path: &[u8], pattern: &[u8]) -> bool { str::equal(path, pattern) }
+
+export fn suffix(path: &[u8], prefix: &[u8]) -> Option<i64> {
+    if (!str::starts_with(path, prefix)) { return Option::None; }
+    let digits = &path[len(prefix)..];
+    for (d in digits) {
+        if (*d < 48 || *d > 57) { return Option::None; }
+    }
+    match (parse_i64(digits)) {
+        Result::Ok(n) => Option::Some(n),
+        Result::Err(_) => Option::None,
+    }
+}

@@ -387,6 +387,7 @@ fn erased_array_elements_retain_private_loans_under_the_public_send_contract() {
         struct Owner {{ private value: &Local; }}
         unsafe impl Send for Owner;
         enum Choice {{ Local(Local), Remote(Owner) }}
+        fn pass(values: Array<Choice>) -> Array<Choice> {{ move values }}
         fn main() -> void {{
             let @local = Local {{ n: 42 }};
             let values = [{element}];
@@ -400,6 +401,7 @@ fn erased_array_elements_retain_private_loans_under_the_public_send_contract() {
     let send = "let t = spawn(|| with (p = move carrier) { drop p; }); join(move t);";
     for storage in [
         "move values",
+        "pass(move values)",
         "boxed(move values)",
         "matrix_from_values(1, 1, move values)",
     ] {

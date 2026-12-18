@@ -8,7 +8,8 @@ use crate::ids::{CallSiteId, TypeId};
 use crate::types::{BuiltinType, InternalType, TypeDefKind, TypeKind};
 
 impl ProgramAnalysis {
-    /// Ordinary call sites proved NoPark in every tabulated caller context.
+    /// Calls whose targets can use a worker stack in every caller context.
+    /// For spawn sites the proof covers the child and its final cleanup.
     pub fn no_park_calls(&self) -> BTreeMap<BodyId, BTreeSet<CallSiteId>> {
         let mut result = BTreeMap::<BodyId, BTreeSet<CallSiteId>>::new();
         for (_, context) in self.contexts.iter() {
@@ -53,7 +54,7 @@ impl ProgramSolver<'_> {
                 || unverified_callbacks.contains(&body.id)
                 || (!parking_hooks.is_empty()
                     && self
-                        .cleanup_hooks(body, shape, Some(&data.nodes))
+                        .cleanup_hooks(body, shape, Some(&data.nodes), data.key().owns_environment)
                         .is_none_or(|hooks| !hooks.is_disjoint(&parking_hooks)))
             {
                 parking.insert(context);
@@ -116,20 +117,25 @@ impl ProgramSolver<'_> {
                 continue;
             }
             for (block_id, block) in self.bodies[&data.key().body].iter_blocks() {
-                if let TerminatorKind::Call {
-                    target: CallTarget::Direct(_) | CallTarget::Callable(_),
-                    site,
-                    ..
-                } = &block.terminator.kind
+                let TerminatorKind::Call { target, site, .. } = &block.terminator.kind else {
+                    continue;
+                };
+                if !matches!(
+                    target,
+                    CallTarget::Direct(_)
+                        | CallTarget::Callable(_)
+                        | CallTarget::Spawn
+                        | CallTarget::SpawnIn
+                ) {
+                    continue;
+                }
+                let point = ProgramPoint::terminator(block_id, block.operations.len() as u32);
+                if !data.nodes.contains_key(&point)
+                    || targets
+                        .get(&(id, *site))
+                        .is_some_and(|callees| callees.is_disjoint(&parking))
                 {
-                    let point = ProgramPoint::terminator(block_id, block.operations.len() as u32);
-                    if !data.nodes.contains_key(&point)
-                        || targets
-                            .get(&(id, *site))
-                            .is_some_and(|callees| callees.is_disjoint(&parking))
-                    {
-                        data.no_park_calls.insert(*site);
-                    }
+                    data.no_park_calls.insert(*site);
                 }
             }
         }
@@ -143,6 +149,7 @@ impl ProgramSolver<'_> {
         body: &TypedBody,
         shape: &ContextShape,
         states: Option<&PointStates>,
+        owns_environment: bool,
     ) -> Option<BTreeSet<BodyId>> {
         let candidates = std::cell::OnceCell::new();
         let mut pending: Vec<_> = shape
@@ -160,7 +167,9 @@ impl ProgramSolver<'_> {
             body.iter_locals()
                 .map(|(id, local)| (local.ty, shape.direct_local_slot(id))),
         );
-        if states.is_none() && self.definitions.closure_capture_count(body.id).is_some() {
+        // A child destroys the captures that its body never accessed. A
+        // borrowed call leaves the same environment with its caller.
+        if owns_environment && self.definitions.closure_capture_count(body.id).is_some() {
             self.capture_types(body.id, shape, shape.env_parameter(), &mut pending)?;
         }
         let mut seen = BTreeSet::new();
@@ -280,6 +289,7 @@ impl ProgramSolver<'_> {
             CallTarget::Direct(_)
             | CallTarget::Callable(_)
             | CallTarget::Spawn
+            | CallTarget::SpawnIn
             | CallTarget::GeneratorConstructor(_) => false,
         }
     }
@@ -346,7 +356,7 @@ impl ProgramSolver<'_> {
                 parking.insert(id);
             }
             for hook in self
-                .cleanup_hooks(body, &prepared.shape, None)
+                .cleanup_hooks(body, &prepared.shape, None, true)
                 .unwrap_or_else(|| hooks.clone())
             {
                 callers.entry(hook).or_default().insert(id);
@@ -375,9 +385,9 @@ impl ProgramSolver<'_> {
                     CallTarget::Callable(place) => {
                         self.callable_bodies(prepared.shape.place_value_type(*place))
                     }
-                    CallTarget::Spawn => {
+                    CallTarget::Spawn | CallTarget::SpawnIn => {
                         let ty = arguments
-                            .first()
+                            .last()
                             .and_then(|a| a.operand.as_local())
                             .and_then(|l| body.local_type(l))
                             .copied();
@@ -395,7 +405,9 @@ impl ProgramSolver<'_> {
                     pending.push(callee);
                     if !matches!(
                         target,
-                        CallTarget::Spawn | CallTarget::GeneratorConstructor(_)
+                        CallTarget::Spawn
+                            | CallTarget::SpawnIn
+                            | CallTarget::GeneratorConstructor(_)
                     ) {
                         callers.entry(callee).or_default().insert(id);
                     }
@@ -468,6 +480,7 @@ fn intrinsic_no_park(kind: IntrinsicKind) -> bool {
             | AtomicFetchSub
             | RequestCancel
             | CancelRequested
+            | TaskGroupNew
             | SharedNew
             | SharedRetain
             | SharedTryClaim
