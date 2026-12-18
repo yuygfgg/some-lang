@@ -1,0 +1,81 @@
+import /crypto as crypto;
+import /fmt as fmt;
+import /http as http;
+import /io as io;
+import /net as net;
+import /string as str;
+import /tls as tls;
+import /unwrap;
+
+fn load(path: &[u8]) -> Array<u8> {
+    let @buffer = array::<u8>();
+    for (i in 0..256) { push(&mut buffer, 0); }
+    io::read_file(path, &mut buffer[..]).unwrap()
+}
+
+fn serve(config: &tls::Server, tcp: net::TcpStream, deadline: io::Deadline) -> void {
+    let @stream = tls::accept_until(config, move tcp, deadline).unwrap();
+    tls::set_deadline(&mut stream, deadline);
+    let @reader = http::reader();
+    while (true) {
+        let next = http::read_request(&mut reader,
+            |dst: &mut [u8]| with (s = &mut stream) { tls::read(&mut *s, dst) }).unwrap();
+        let request = match (move next) {
+            Option::None => { break; },
+            Option::Some(message) => move message,
+        };
+        if (!str::equal(&request.method[..], "POST") ||
+            !str::equal(&request.target[..], "/sha256")) { abort(); }
+        let hash = crypto::hash(crypto::Hash::Sha256, &request.body[..]).unwrap();
+        let reply = http::encode_response(200, "OK",
+            &[http::header("Content-Type", "application/octet-stream")], &hash[..]).unwrap();
+        tls::write_all(&mut stream, &reply[..]).unwrap();
+        if (!request.keep_alive) { break; }
+    }
+    tls::close(move stream).unwrap();
+}
+
+fn exchange(config: &tls::Client, tcp: net::TcpStream, deadline: io::Deadline) -> void {
+    let @stream = tls::connect_until(config, move tcp, "localhost", deadline).unwrap();
+    let negotiated = tls::alpn(&stream).unwrap();
+    if (!str::equal(&negotiated[..], "http/1.1")) { abort(); }
+    tls::set_deadline(&mut stream, deadline);
+    let @reader = http::reader();
+    let messages = ["first message", "second message"];
+    for (body in &messages[..]) {
+        let request = http::encode_request("POST", "/sha256", "localhost", &[], *body).unwrap();
+        tls::write_all(&mut stream, &request[..]).unwrap();
+        let response = http::read_response(&mut reader, "POST",
+            |dst: &mut [u8]| with (s = &mut stream) { tls::read(&mut *s, dst) }).unwrap().unwrap();
+        let expected = crypto::hash(crypto::Hash::Sha256, *body).unwrap();
+        if (response.status != 200 || !str::equal(&response.body[..], &expected[..])) { abort(); }
+    }
+    tls::shutdown_write(&mut stream).unwrap();
+    let @last: [u8; 1] = [0];
+    if (tls::read(&mut stream, &mut last[..]).unwrap() != 0) { abort(); }
+    tls::close(move stream).unwrap();
+}
+
+fn main() -> void {
+    // These public test credentials are valid only for the local example.
+    let ca = load("tests/fixtures/tls/ca.pem");
+    let cert = load("tests/fixtures/tls/server.pem");
+    let key = load("tests/fixtures/tls/server.key");
+    let protocols = ["http/1.1"];
+    let options = tls::Options { alpn: &protocols[..], session_cache: 0 };
+    let server = tls::server(&cert[..], &key[..], options).unwrap();
+    let client = tls::client(tls::Trust::Roots(&ca[..]), options).unwrap();
+    let local = net::address("127.0.0.1", 0).unwrap();
+    let listener = net::listen(&local).unwrap();
+    let address = net::local_addr(&listener).unwrap();
+    // One time budget covers TCP setup, the handshake and both requests.
+    let deadline = io::deadline_after_ms(120000);
+    let outgoing = net::connect_until(&address, deadline).unwrap();
+    let incoming = net::accept_until(&listener, deadline).unwrap();
+    let peer = spawn(|| with (config = &server, tcp = move incoming, end = deadline) {
+        serve(config, move tcp, end)
+    });
+    exchange(&client, move outgoing, deadline);
+    join(move peer);
+    @(fmt::println) { "Verified two SHA-256 responses on one HTTPS connection." };
+}

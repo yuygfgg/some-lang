@@ -4,12 +4,17 @@ Use `import /net as net;` for IPv4 and IPv6 on macOS and x86-64 Linux.
 A native build compiles the socket shim with CMake. Pending operations
 can park the current task. Socket failures use [`io::IoError`](../io/README.md#ioerror-enum).
 
+Use [`/tls`](../tls/README.md) to secure a connected TCP stream.
+Use [`/http`](../http/README.md) to exchange HTTP/1.1 messages over
+TCP or TLS. The [HTTPS example](../../examples/https_digest.lang)
+shows both endpoints on a single loopback connection.
+
 ## Quick lookup
 
 | Topic | Reference |
 | --- | --- |
 | [IP addresses](#ip-addresses) | [`SocketAddr`](#socketaddr-struct) · [`address`](#address) · [`port`](#port) · [`write_ip`](#write_ip) · [`local_addr`](#local_addr) · [`peer_addr`](#peer_addr) |
-| [TCP streams](#tcp-streams) | [`TcpListener`](#tcplistener-struct) · [`TcpStream`](#tcpstream-struct) · [`listen`](#listen) · [`connect`](#connect) · [`accept`](#accept) · [`descriptor`](#descriptor) · [`shutdown_write`](#shutdown_write) |
+| [TCP streams](#tcp-streams) | [`TcpListener`](#tcplistener-struct) · [`TcpStream`](#tcpstream-struct) · [`listen`](#listen) · [`connect`](#connect) · [`connect_until`](#connect_until) · [`accept`](#accept) · [`accept_until`](#accept_until) · [`descriptor`](#descriptor) · [`shutdown_write`](#shutdown_write) |
 | [UDP datagrams](#udp-datagrams) | [`UdpSocket`](#udpsocket-struct) · [`Datagram`](#datagram-struct) · [`udp_bind`](#udp_bind) · [`send_to`](#send_to) · [`recv_from`](#recv_from) |
 | [Socket cleanup](#socket-cleanup) | [`close`](#close) |
 
@@ -129,6 +134,12 @@ A server calls [`listen`](#listen) once and [`accept`](#accept) per client.
 A client calls [`connect`](#connect). Both sides can pass [`descriptor`](#descriptor)
 to [`/io`](../io/README.md#transfer-a-slice).
 
+By default, these operations wait without a local time limit.
+Pass an [`io::Deadline`](../io/README.md#deadline-struct) to
+[`connect_until`](#connect_until) or [`accept_until`](#accept_until)
+to limit connection setup. Use [`io::with_deadline`](../io/README.md#with_deadline)
+to apply the same deadline or a new one to transfers.
+
 ### `TcpListener` struct
 
 Own a listening socket. Each successful `accept` creates a separate stream. Dropping the
@@ -167,6 +178,24 @@ writability and checks the completion status.
 
 **Errors** — `Os(code)` for creation, readiness or connection failure, including refusal.
 
+### `connect_until`
+
+Open a TCP connection with a time limit on the wait for completion.
+
+`fn connect_until(addr: &SocketAddr, deadline: io::Deadline) -> Result<TcpStream, io::IoError>`
+
+**Args**
+- `addr` — Remote numeric endpoint.
+- `deadline` — Time limit from [`io::deadline_after_ms`](../io/README.md#deadline_after_ms).
+  Pass `io::no_deadline()` for the behavior of [`connect`](#connect).
+
+**Returns** — `Ok(stream)` after connection establishment. The stream has
+no deadline for subsequent reads and writes.
+
+**Errors** — `TimedOut` for an expired deadline or a wait that reaches the
+deadline. `Os(code)` for a socket, wait or connection error. The call
+releases the local socket on failure.
+
 ### `accept`
 
 Wait for one incoming TCP connection.
@@ -181,6 +210,61 @@ retries after temporary unavailability.
 
 **Errors** — `Os(code)` for a failed wait or accept.
 
+### `accept_until`
+
+Wait for one client up to a specified deadline.
+
+`fn accept_until(listener: &TcpListener, deadline: io::Deadline) -> Result<TcpStream, io::IoError>`
+
+**Args**
+- `listener` — The open listener. The caller retains ownership.
+- `deadline` — Time limit shared by all retries. Pass
+  [`io::no_deadline()`](../io/README.md#no_deadline) for the behavior
+  of [`accept`](#accept).
+
+**Returns** — `Ok(stream)` for one incoming connection. The accepted
+stream has no deadline for subsequent transfers.
+
+**Errors** — `TimedOut` if the deadline has passed or expires while
+waiting. An expired call leaves queued connections available.
+`Os(code)` reports a failed wait or accept. The listener stays open.
+
+**Example — share one deadline across connection setup and transfers**
+
+This program opens a temporary listener on the local loopback interface.
+The client sends two bytes. Both endpoints use the same five-second limit.
+
+```some-lang
+import /fmt as fmt;
+import /io as io;
+import /net as net;
+import /unwrap;
+
+fn exchange() -> Result<void, io::IoError> {
+    let local = net::address("127.0.0.1", 0)?;
+    let listener = net::listen(&local)?;
+    let addr = net::local_addr(&listener)?;
+    let deadline = io::deadline_after_ms(5000);
+    let client = net::connect_until(&addr, deadline)?;
+    let server = net::accept_until(&listener, deadline)?;
+    let writer = io::with_deadline(net::descriptor(&client), deadline);
+    let reader = io::with_deadline(net::descriptor(&server), deadline);
+    io::write_all(writer, "OK")?;
+    let @buf: [u8; 2] = [0, 0];
+    io::read_exact(reader, &mut buf[..])?;
+    @(fmt::println) { &buf[..] };
+    Result::Ok(())
+}
+
+fn main() -> void {
+    exchange().unwrap();
+}
+```
+
+```output
+OK
+```
+
 ### `descriptor`
 
 Borrow a stream for [`/io`](../io/README.md) transfers.
@@ -190,8 +274,10 @@ Borrow a stream for [`/io`](../io/README.md) transfers.
 **Args**
 - `stream` — The connected stream to read or write.
 
-**Returns** — A copyable `io::Fd`. Every copy keeps the stream borrowed. Use
-`io::read_exact` only when the required byte count is known.
+**Returns** — A copyable `io::Fd` without a deadline. Every copy keeps
+the stream borrowed. Use [`io::with_deadline`](../io/README.md#with_deadline)
+to limit transfers. Use `io::read_exact` only when the required byte count
+is known.
 
 ### `shutdown_write`
 

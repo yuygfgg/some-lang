@@ -1,0 +1,18 @@
+import /fmt as fmt;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn main() -> void {
+    let options = tls::Options { alpn: &[], session_cache: 0 };
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let other = load("other.pem");
+    let client = tls::client(tls::Trust::Roots(&ca[..]), options).unwrap();
+    let server = tls::server(&chain[..], &key[..], options).unwrap();
+    let untrusted = tls::client(tls::Trust::Roots(&other[..]), options).unwrap();
+    reject(&client, &server, "wrong.invalid");
+    reject(&untrusted, &server, "localhost");
+    @(fmt::println) { "ok" };
+}

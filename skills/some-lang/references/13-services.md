@@ -255,4 +255,66 @@ The service task can hold a database connection that stays open across requests.
 
 Test the same station with the five readings from Chapter 1 in sequence. To satisfy the two-byte-per-request convention, send `"12"`, `"-2"`, `"07"`, `"00"`, and `"09"` in order. Negative numbers can still be stored in the database, but only non-negative readings are selected when computing the average. On receiving 7, the two most recent valid readings are 12 and 7, with an average of 9.5. After receiving 0, the two most recent valid readings become 7 and 0, with an average of 3.5.
 
+## 13.4 Reuse a connection with HTTP
+
+Closing the connection after each response forces the next request to
+open a new connection. HTTP/1.1 can mark a message boundary with a byte
+count. The next request can then use the same stream. The
+[`/http` module](../../../std/http/README.md) computes this count from
+the body when it encodes a POST request.
+
+```some-lang
+import /fmt as fmt;
+import /http as http;
+import /unwrap;
+
+fn main() -> void {
+    let wire = http::encode_request("POST", "/readings", "localhost", &[], "42").unwrap();
+    let request = http::parse_request(&wire[..]).unwrap();
+    @(fmt::println) { "{} received {}", &request.target[..], &request.body[..] };
+}
+```
+
+```output
+/readings received 42
+```
+
+For a live connection, create one `http::reader()` per incoming stream.
+Keep the reader across calls. It retains bytes from the next message if a
+read crosses a message boundary. The callback supplies bytes and can wait
+for the socket. Set one [deadline](../../../std/io/README.md#io-deadlines)
+before reading each request. Every short read uses the same time budget.
+
+```text
+let fd = io::with_deadline(net::descriptor(&stream), io::deadline_after_ms(5000));
+let next = http::read_request(&mut reader, |dst: &mut [u8]| io::read(fd, dst));
+```
+
+With TLS, pass the connected TCP stream to `tls::accept` on the server
+or `tls::connect` on the client. The client supplies the expected DNS
+name even when it connected to a numeric address. Read and write through
+the TLS stream from then on. Set a new deadline before the next transfer
+or pass `io::no_deadline()` to clear the limit.
+
+```text
+tls::set_deadline(&mut stream, io::deadline_after_ms(5000));
+let next = http::read_request(&mut reader,
+    |dst: &mut [u8]| with (s = &mut stream) { tls::read(&mut *s, dst) });
+```
+
+The result separates HTTP errors from transport errors. `Ok(Some(request))`
+contains a complete request. Check `request.keep_alive` before reading
+another one. `Ok(None)` ends the loop. After a read error, discard the
+reader and the connection.
+
+The [HTTPS example](../../../examples/https_digest.lang) uses both ends
+of a loopback connection. The server calculates a SHA-256 digest with
+[`/crypto`](../../../std/crypto/README.md) and sends the 32 bytes in
+the response. The client checks the negotiated protocol before it sends
+the first request. It checks two responses on the same connection.
+Session resumption can reduce the cost of opening another connection.
+The example needs only one handshake, so it disables session caching.
+[Set up Botan](../../../docs/cli.md#botan-for-crypto-and-tls) before
+running the example.
+
 [Previous chapter](12-projects.md) · [Back to contents](../SKILL.md)

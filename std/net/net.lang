@@ -51,22 +51,29 @@ export fn listen(addr: &SocketAddr) -> Result<TcpListener, io::IoError> {
     Result::Ok(TcpListener { fd: acquired(unsafe { c::some_net_bind(&(*addr).storage[..], false) })? })
 }
 export fn connect(addr: &SocketAddr) -> Result<TcpStream, io::IoError> {
+    connect_until(addr, io::no_deadline())
+}
+export fn connect_until(addr: &SocketAddr, deadline: io::Deadline) -> Result<TcpStream, io::IoError> {
+    if (io::expired(deadline)) { return Result::Err(io::IoError::TimedOut); }
     let address = &(*addr).storage[..];
     let file = acquired(unsafe { c::some_net_stream_socket(address) })?;
     {
-        let fd = io::descriptor(&file);
         let raw = io::raw_fd(&file);
         let code = unsafe { c::some_net_connect(raw, address) };
         if (code == 1) {
-            io::wait_writable(fd)?;
+            io::wait_writable(io::with_deadline(io::descriptor(&file), deadline))?;
             status(unsafe { c::some_net_finish_connect(raw) })?;
         } else { status(code)?; }
     }
     Result::Ok(TcpStream { fd: move file })
 }
 export fn accept(listener: &TcpListener) -> Result<TcpStream, io::IoError> {
-    let fd = io::descriptor(&(*listener).fd);
+    accept_until(listener, io::no_deadline())
+}
+export fn accept_until(listener: &TcpListener, deadline: io::Deadline) -> Result<TcpStream, io::IoError> {
+    let fd = io::with_deadline(io::descriptor(&(*listener).fd), deadline);
     while (true) {
+        if (io::expired(deadline)) { return Result::Err(io::IoError::TimedOut); }
         let client = unsafe { c::some_net_accept(io::raw_fd(&(*listener).fd)) };
         if (!unsafe { c::some_net_would_block(client as i64) }) {
             return Result::Ok(TcpStream { fd: acquired(client)? });

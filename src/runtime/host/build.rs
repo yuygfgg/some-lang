@@ -36,7 +36,9 @@ pub(crate) fn bindings(checked: &CheckedProgram) -> Result<BTreeMap<BodyId, Bind
                     &checked.program.definitions,
                     def,
                 )?,
-                waiting: binding.runtime,
+                // Clock queries use the normal lane. Only a private wait
+                // needs a separate host thread to park the logical worker.
+                waiting: binding.runtime && !binding.no_park,
             },
         );
     }

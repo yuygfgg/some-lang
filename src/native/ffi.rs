@@ -5,6 +5,7 @@ use crate::driver::CheckedProgram;
 use crate::ids::BodyId;
 use crate::types::ffi::{ForeignParam, ForeignSignature, ForeignValue};
 use crate::types::{FloatType, IntType, RefMode};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 pub(crate) struct AdapterSource {
@@ -23,27 +24,44 @@ pub(crate) fn generate(
     adapter: impl Fn(&mut String, &str, &str, &ForeignSignature),
 ) -> Result<Option<AdapterSource>, String> {
     let program = &checked.program;
-    let mut header = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n");
+    let mut header = String::from(
+        "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\
+         #ifndef __cplusplus\n",
+    );
+    let mut cpp = BTreeMap::<usize, String>::new();
     let mut source = format!("#include \"some_lang_ffi.h\"\n#include \"{private_header}\"\n");
     let mut empty = true;
     for (body, binding, def) in program.foreign_functions() {
         let sig = ForeignSignature::from_value(&program.types, &program.definitions, def)?;
         let enabled = reachable(body);
-        // Shims are checked against every declared public prototype, even
-        // when the executable does not need an adapter for that binding.
-        if !binding.runtime || enabled {
-            let prototypes = if binding.runtime {
-                &mut source
-            } else {
-                &mut header
-            };
-            prototype(prototypes, &binding.symbol, &sig);
+        if !binding.runtime {
+            // Check unreachable bindings too. C adapters need all public
+            // declarations. Other packages can use C names reserved by C++.
+            prototype(&mut header, &binding.symbol, &sig, c_type);
+            if let Some(&package) = program.package_inputs.ffi_packages.get(&def.span.file) {
+                prototype(
+                    cpp.entry(package).or_default(),
+                    &binding.symbol,
+                    &sig,
+                    cpp_type,
+                );
+            }
+        } else if enabled {
+            prototype(&mut source, &binding.symbol, &sig, c_type);
         }
         if enabled {
             adapter(&mut source, &adapter_name(body), &binding.symbol, &sig);
         }
         empty = false;
     }
+    header.push_str("#else\nextern \"C\" {\n");
+    for (package, declarations) in cpp {
+        writeln!(header, "#ifdef SOME_LANG_FFI_PACKAGE_{package}").unwrap();
+        writeln!(header, "#undef SOME_LANG_FFI_PACKAGE_{package}").unwrap();
+        header.push_str(&declarations);
+        header.push_str("#endif\n");
+    }
+    header.push_str("}\n#endif\n");
     Ok((!empty).then_some(AdapterSource { header, source }))
 }
 
@@ -68,11 +86,23 @@ pub(crate) fn c_type(value: Option<ForeignValue>) -> &'static str {
     }
 }
 
-fn prototype(out: &mut String, symbol: &str, sig: &ForeignSignature) {
+fn cpp_type(value: Option<ForeignValue>) -> &'static str {
+    match value {
+        Some(ForeignValue::Bool) => "bool",
+        _ => c_type(value),
+    }
+}
+
+fn prototype(
+    out: &mut String,
+    symbol: &str,
+    sig: &ForeignSignature,
+    type_name: fn(Option<ForeignValue>) -> &'static str,
+) {
     let mut declarations = Vec::new();
     for param in &sig.parameters {
         match param {
-            ForeignParam::Value(t) => declarations.push(c_type(Some(*t)).to_string()),
+            ForeignParam::Value(t) => declarations.push(type_name(Some(*t)).to_string()),
             ForeignParam::Bytes(mode) => {
                 let pointer = if *mode == RefMode::Exclusive {
                     "uint8_t *"
@@ -83,8 +113,8 @@ fn prototype(out: &mut String, symbol: &str, sig: &ForeignSignature) {
             }
             ForeignParam::Callback { parameters, result } => {
                 let mut params = vec!["void *"];
-                params.extend(parameters.iter().map(|&t| c_type(Some(t))));
-                declarations.push(format!("{} (*)({})", c_type(*result), params.join(", ")));
+                params.extend(parameters.iter().map(|&t| type_name(Some(t))));
+                declarations.push(format!("{} (*)({})", type_name(*result), params.join(", ")));
                 declarations.push("void *".into());
             }
         }
@@ -95,7 +125,7 @@ fn prototype(out: &mut String, symbol: &str, sig: &ForeignSignature) {
     writeln!(
         out,
         "{} {symbol}({});",
-        c_type(sig.result),
+        type_name(sig.result),
         declarations.join(", ")
     )
     .unwrap();

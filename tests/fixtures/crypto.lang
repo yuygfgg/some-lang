@@ -1,0 +1,136 @@
+import /crypto;
+import /unwrap;
+
+fn check_hex(bytes: &[u8], expected: &[u8]) -> void {
+    let hex = "0123456789abcdef";
+    if (len(bytes) * 2 != len(expected)) { abort(); }
+    for (i in 0..len(bytes)) {
+        if (hex[(bytes[i] / 16) as usize] != expected[2 * i]) { abort(); }
+        if (hex[(bytes[i] % 16) as usize] != expected[2 * i + 1]) { abort(); }
+    }
+}
+
+fn vectors(algorithm: Hash, digest_hex: &[u8], tag_hex: &[u8]) -> void {
+    let digest = hash(algorithm, "abc").unwrap();
+    if (len(&digest[..]) != algorithm.digest_size()) { abort(); }
+    check_hex(&digest[..], digest_hex);
+    let @hasher = new_hash(algorithm).unwrap();
+    hasher.update("a").unwrap();
+    hasher.update("").unwrap();
+    hasher.update("bc").unwrap();
+    let split = (move hasher).finish().unwrap();
+    check_hex(&split[..], digest_hex);
+
+    // RFC 4231, test case 2.
+    let key = "Jefe";
+    let data = "what do ya want for nothing?";
+    let @tag = hmac(algorithm, key, data).unwrap();
+    check_hex(&tag[..], tag_hex);
+    if (!verify_hmac(algorithm, key, data, &tag[..]).unwrap()) { abort(); }
+    if (verify_hmac(algorithm, "other", data, &tag[..]).unwrap()) { abort(); }
+    if (verify_hmac(algorithm, key, "different", &tag[..]).unwrap()) { abort(); }
+    if (verify_hmac(algorithm, key, data, &tag[..16]).unwrap()) { abort(); }
+    if (verify_hmac(algorithm, key, data, "").unwrap()) { abort(); }
+    let @mac = new_hmac(algorithm, key).unwrap();
+    mac.update(&data[..4]).unwrap();
+    mac.update(&data[4..]).unwrap();
+    if (!(move mac).verify(&tag[..]).unwrap()) { abort(); }
+    push(&mut tag, 0);
+    if (verify_hmac(algorithm, key, data, &tag[..]).unwrap()) { abort(); }
+    tag[0] = 0;
+    if (verify_hmac(algorithm, key, data, &tag[..algorithm.digest_size()]).unwrap()) { abort(); }
+}
+
+fn bytes(n: usize, value: u8) -> Array<u8> {
+    let @out = array::<u8>();
+    for (i in 0..n) { push(&mut out, value); }
+    move out
+}
+
+fn messages() -> void {
+    let sha = Hash::Sha256;
+    let empty = hash(sha, "").unwrap();
+    check_hex(&empty[..], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let tag = new_hmac(sha, "key").unwrap().finish().unwrap();
+    check_hex(&tag[..], "5d5d139563c95b5967b9bd9a8c9b233a9dedb45072794cd232dc1b74832607d0");
+    let @mac = new_hmac(sha, &[0,255]).unwrap();
+    mac.update(&[97,0]).unwrap();
+    mac.update(&[255,98]).unwrap();
+    let binary = (move mac).finish().unwrap();
+    check_hex(&binary[..], "f7af67f7ec25abc1857be3ee4a5ca277953c2a53000f16df3d56f0769f21f54f");
+    // RFC 4231, test case 6.
+    let long_key = bytes(131, 170);
+    let long_tag = hmac(sha, &long_key[..], "Test Using Larger Than Block-Size Key - Hash Key First").unwrap();
+    check_hex(&long_tag[..], "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+fn derivation() -> void {
+    // RFC 5869, test cases 1 and 3.
+    let secret = bytes(22, 11);
+    let salt: [u8; 13] = [0,1,2,3,4,5,6,7,8,9,10,11,12];
+    let info: [u8; 10] = [240,241,242,243,244,245,246,247,248,249];
+    let key = hkdf(Hash::Sha256, &secret[..], &salt[..], &info[..], 42).unwrap();
+    check_hex(&key[..], "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    let plain = hkdf(Hash::Sha256, &secret[..], "", "", 42).unwrap();
+    check_hex(&plain[..], "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    let key384 = hkdf(Hash::Sha384, &secret[..], &salt[..], &info[..], 42).unwrap();
+    check_hex(&key384[..], "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5");
+    let key512 = hkdf(Hash::Sha512, &secret[..], &salt[..], &info[..], 42).unwrap();
+    check_hex(&key512[..], "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb");
+}
+
+fn limits() -> void {
+    let sha = Hash::Sha256;
+    let long = bytes(8193, 42);
+    let _ = new_hmac(sha, &long[..8192]).unwrap();
+    match (new_hmac(sha, "")) {
+        Result::Err(Error::InvalidKeyLength) => {}, _ => abort(),
+    }
+    match (new_hmac(sha, &long[..])) {
+        Result::Err(Error::InvalidKeyLength) => {}, _ => abort(),
+    }
+    match (hkdf(sha, "secret", &long[..], "", 32)) {
+        Result::Err(Error::InvalidKeyLength) => {}, _ => abort(),
+    }
+    let empty = hkdf(sha, "secret", "", "", 0).unwrap();
+    if (len(&empty[..]) != 0) { abort(); }
+    let max_key = hkdf(sha, "secret", "", "", 8160).unwrap();
+    if (len(&max_key[..]) != 8160) { abort(); }
+    match (hkdf(sha, "secret", "", "", 8161)) {
+        Result::Err(Error::InvalidOutputLength) => {}, _ => abort(),
+    }
+}
+
+fn random() -> void {
+    let empty = random_bytes(0).unwrap();
+    if (len(&empty[..]) != 0) { abort(); }
+    let first = random_bytes(32).unwrap();
+    if (len(&first[..]) != 32) { abort(); }
+    let @dst = bytes(34, 7);
+    fill_random(&mut dst[1..33]).unwrap();
+    if (dst[0] != 7 || dst[33] != 7) { abort(); }
+    let @changed = false;
+    let @different = false;
+    for (i in 0..32) {
+        if (dst[1 + i] != 7) { changed = true; }
+        if (dst[1 + i] != first[i]) { different = true; }
+    }
+    if (!changed || !different) { abort(); }
+}
+
+fn main() -> void {
+    vectors(Hash::Sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    vectors(Hash::Sha384,
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649");
+    vectors(Hash::Sha512,
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737");
+    messages();
+    derivation();
+    limits();
+    random();
+    print("ok\n");
+}

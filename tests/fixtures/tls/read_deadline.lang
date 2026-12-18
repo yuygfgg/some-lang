@@ -1,0 +1,39 @@
+import /fmt as fmt;
+import /http as http;
+import /io as io;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn main() -> void {
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let options = tls::Options { alpn: &[], session_cache: 0 };
+    let client = tls::client(tls::Trust::Roots(&ca[..]), options).unwrap();
+    let server = tls::server(&chain[..], &key[..], options).unwrap();
+    let (a, b) = pair();
+    let peer = spawn(|| with (config = &server, tcp = move b) tls::accept(config, move tcp));
+    let @outgoing = tls::connect(&client, move a, "localhost").unwrap();
+    let @incoming = join(move peer).unwrap();
+
+    // Removing a deadline must cancel its effect on subsequent operations.
+    tls::set_deadline(&mut incoming, io::deadline_after_ms(0));
+    tls::set_deadline(&mut incoming, io::no_deadline());
+    tls::write_all(&mut incoming, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi").unwrap();
+    let @reader = http::reader();
+    tls::set_deadline(&mut outgoing, io::deadline_after_ms(100));
+    let result = http::read_response(&mut reader, "GET",
+        |dst: &mut [u8]| with (s = &mut outgoing) { tls::read(&mut *s, dst) });
+    match (move result) {
+        Result::Err(http::ReadError::Transport(tls::TlsError::Io(io::IoError::TimedOut))) => {},
+        _ => abort(),
+    }
+    tls::set_deadline(&mut outgoing, io::no_deadline());
+    match (tls::write_all(&mut outgoing, "late")) {
+        Result::Err(tls::TlsError::Closed) => {},
+        _ => abort(),
+    }
+    drop incoming;
+    @(fmt::println) { "ok" };
+}

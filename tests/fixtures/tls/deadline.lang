@@ -1,0 +1,31 @@
+import /fmt as fmt;
+import /io as io;
+import /net as net;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn expect_timeout(result: Result<tls::Stream, tls::TlsError>) -> void {
+    match (move result) {
+        Result::Err(tls::TlsError::Io(io::IoError::TimedOut)) => {},
+        _ => abort(),
+    }
+}
+
+fn main() -> void {
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let options = tls::Options { alpn: &[], session_cache: 0 };
+    let client = tls::client(tls::Trust::Roots(&ca[..]), options).unwrap();
+    let server = tls::server(&chain[..], &key[..], options).unwrap();
+
+    // Each peer keeps TCP open but never replies to the handshake.
+    let (a, b) = pair();
+    expect_timeout(tls::connect_until(&client, move a, "localhost", io::deadline_after_ms(100)));
+    net::close(move b).unwrap();
+    let (c, d) = pair();
+    expect_timeout(tls::accept_until(&server, move d, io::deadline_after_ms(100)));
+    net::close(move c).unwrap();
+    @(fmt::println) { "ok" };
+}

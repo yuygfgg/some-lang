@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+name = "crypto"
+kind = "stdlib"
+
+[some.exports]
+"/crypto" = "crypto.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_crypto"

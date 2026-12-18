@@ -49,7 +49,9 @@ If the device sends data continuously through a pipe, the scope of the statistic
 | Module | Purpose |
 | --- | --- |
 | `/clone` | Cloning values and owned containers |
+| `/crypto` | Hashing byte sequences, authenticating messages and generating random bytes |
 | `/fmt` | Formatted output |
+| `/http` | Reading and encoding HTTP/1.1 requests and responses |
 | `/io` | Files and byte streams |
 | `/iter` | Iterator adapters |
 | `/json` | Typed JSON encoding and decoding |
@@ -59,6 +61,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 | `/sql` | Typed queries, joins, aggregates and result cursors |
 | `/sqlite` | SQLite connections, prepared statements and transactions |
 | `/string` | Owned UTF-8 text |
+| `/tls` | Establishing authenticated TLS 1.3 connections over TCP |
 | `/unicode` | Character properties, case comparisons and character names |
 | `/unwrap` | Extracting values from `Option` and `Result` or choosing defaults |
 | `/utf8` | UTF-8 validation, decoding and encoding |

@@ -3,16 +3,18 @@ import ./error;
 import ../runtime/task_abi as task;
 
 export fn some_async_fd_write(fd: i32, src: &[u8]) -> i64 {
-    unsafe { task::sl_std_fd_write(fd, src) }
+    unsafe { task::sl_std_fd_write(fd, src, 0) }
 }
 
 export fn count(code: i64) -> Result<usize, IoError> {
+    // The runtime reserves INT32_MIN for an expired local deadline.
+    if (code == -2147483648) { return Result::Err(IoError::TimedOut); }
     if (code < 0) { return Result::Err(IoError::Os((-code) as i32)); }
     Result::Ok(code as usize)
 }
 
 fn stdout_write(src: &[u8]) -> Result<usize, IoError> {
-    count(unsafe { task::sl_std_fd_write(1, src) })
+    count(some_async_fd_write(1, src))
 }
 
 export fn stdout_write_all(src: &[u8]) -> Result<void, IoError> {

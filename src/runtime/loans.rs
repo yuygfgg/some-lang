@@ -330,11 +330,7 @@ impl LoanStore {
     pub fn loans_blocking_relocation(&self, relocation: &BTreeSet<CellId>) -> Vec<LoanInstanceId> {
         self.loans
             .values()
-            .filter(|loan| {
-                loan.address_requirements
-                    .iter()
-                    .any(|cell| relocation.contains(cell))
-            })
+            .filter(|loan| !loan.address_requirements.is_disjoint(relocation))
             .map(|loan| loan.id)
             .collect()
     }
@@ -528,10 +524,7 @@ impl LoanStore {
                 )
             })?;
             if loan.target.intersects(target_cells)
-                || loan
-                    .address_requirements
-                    .iter()
-                    .any(|cell| target_cells.contains(cell))
+                || !loan.address_requirements.is_disjoint(target_cells)
             {
                 return Err(ResourceError::new(
                     ResourceErrorKind::ExternalSurvivor,

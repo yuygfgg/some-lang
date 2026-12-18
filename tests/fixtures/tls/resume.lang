@@ -1,0 +1,18 @@
+import /fmt as fmt;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn main() -> void {
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let client = tls::client(tls::Trust::Roots(&ca[..]),
+        tls::Options { alpn: &["h2", "http/1.1"], session_cache: 1 }).unwrap();
+    let server = tls::server(&chain[..], &key[..],
+        tls::Options { alpn: &["http/1.1", "h2"], session_cache: 1 }).unwrap();
+    let local = listener();
+    check_session(&local, &client, &server, false);
+    check_session(&local, &client, &server, true);
+    @(fmt::println) { "ok" };
+}

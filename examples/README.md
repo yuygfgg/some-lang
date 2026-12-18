@@ -18,10 +18,24 @@ Use the name with `--entry` to select a program.
 | [`sql-report`](sql_report.lang) | Join a page of players to their teams with [`/sql`](../std/sql/README.md) | `Kim - West` followed by `Alex - East` |
 | [`sqlite-demo`](sqlite_notes.lang) | Reuse a prepared statement with [`/sqlite`](../std/sqlite/README.md) | Two notes in insertion order |
 | [`tcp-notes`](tcp_notes.lang) | Send a note over [TCP](../std/net/README.md) and save it in SQLite | `note 1: hello over TCP` |
+| [`https-digest`](https_digest.lang) | Send two POST requests over one TLS connection and check the binary response bodies | `Verified two SHA-256 responses on one HTTPS connection.` |
 
 The SQLite examples use an in-memory database. They require CMake 3.20
 or later and a C/C++ toolchain.
 `tcp-notes` also opens a temporary listener on `127.0.0.1`.
+
+For `https-digest`, [set up Botan](../docs/cli.md#botan-for-crypto-and-tls).
+Run the example from the repository root to load the [test credentials](../tests/fixtures/tls).
+The client trusts only the test CA and verifies the name `localhost`.
+Both endpoints negotiate `http/1.1` with ALPN. One absolute deadline
+limits socket waits across the handshake and both requests. The example
+uses one connection, so it sets the session cache size to zero.
+The server listens on a temporary loopback port. Anyone can read the test
+private key. Never deploy that key or add the test CA to a system trust store.
+
+```sh
+target/release/some-lang run --manifest-path examples/some.toml --entry https-digest
+```
 
 ## Run an entry
 

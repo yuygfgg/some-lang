@@ -188,6 +188,9 @@ Stop selection through every handle.
 `None`. Registered events retain their state. Child tasks still require `join`.
 
 To request that a child stop, use [`request_cancel`](../prelude/builtins/README.md#request_cancel).
+The request cannot interrupt a pending socket read or write. To bound
+that wait, set an [I/O deadline](../io/README.md#io-deadlines) before
+the transfer starts.
 
 ## C interoperability
 

@@ -88,6 +88,7 @@ pub(crate) fn append_packages(
             ));
         }
         if dirs.insert(dir.to_owned()) {
+            writeln!(script, "set(SOME_FFI_PACKAGE {})", target.ffi_package).unwrap();
             writeln!(
                 script,
                 "add_subdirectory({} pkg-{} EXCLUDE_FROM_ALL)",
@@ -138,7 +139,7 @@ fn bundled_sources_follow_the_selected_native_components() {
     let extract = |module| {
         let mut active = packages.clone();
         active.visit(&packages.resolve_import(module, dir.path()).unwrap());
-        let inputs = active.into_build_inputs();
+        let inputs = active.into_build_inputs(&Default::default());
         append_packages(
             &mut String::new(),
             dir.path(),

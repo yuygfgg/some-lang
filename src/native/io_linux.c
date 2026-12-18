@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,15 +69,94 @@ typedef struct {
     void *timer;
     int fd;
     bool socket;
+    size_t heap_index;
 } watcher;
+
+// Only the reactor touches this min-heap. A ready watch can leave before
+// its deadline, so keep its index up to date on every move.
+static struct {
+    watcher **items;
+    size_t count, capacity;
+} deadlines;
+
+static watcher *earliest(void) {
+    return deadlines.count ? deadlines.items[0] : NULL;
+}
+
+static bool earlier(const watcher *a, const watcher *b) {
+    return a->request->deadline < b->request->deadline;
+}
+
+static void place(size_t index, watcher *w) {
+    deadlines.items[index] = w;
+    w->heap_index = index;
+}
+
+static void sift_up(size_t index, watcher *w) {
+    while (index) {
+        size_t parent = (index - 1) / 2;
+        watcher *above = deadlines.items[parent];
+        if (!earlier(w, above)) break;
+        place(index, above);
+        index = parent;
+    }
+    place(index, w);
+}
+
+static bool schedule(watcher *w) {
+    if (deadlines.count == deadlines.capacity) {
+        if (deadlines.capacity > SIZE_MAX / sizeof(watcher *) / 2) return false;
+        size_t capacity = deadlines.capacity ? deadlines.capacity * 2 : 32;
+        watcher **items = realloc(deadlines.items, capacity * sizeof(*items));
+        if (!items) return false;
+        deadlines.items = items;
+        deadlines.capacity = capacity;
+    }
+    sift_up(deadlines.count++, w);
+    return true;
+}
+
+static void unschedule(watcher *w) {
+    size_t index = w->heap_index;
+    watcher *last = deadlines.items[--deadlines.count];
+    if (last == w) return;
+    if (earlier(last, w)) {
+        sift_up(index, last);
+        return;
+    }
+    while (index < deadlines.count / 2) {
+        size_t child = 2 * index + 1;
+        if (child + 1 < deadlines.count && earlier(deadlines.items[child + 1], deadlines.items[child]))
+            ++child;
+        watcher *below = deadlines.items[child];
+        if (!earlier(below, last)) break;
+        place(index, below);
+        index = child;
+    }
+    place(index, last);
+}
+
+static int timeout_ms(void) {
+    watcher *first = earliest();
+    if (!first) return -1;
+    uint64_t ns = sl_io_remaining_ns(first->request->deadline);
+    uint64_t ms = (ns + 999999) / 1000000;
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
 
 static int add_watch(int fd, uint32_t events, sl_io_request *r, bool socket, void *timer) {
     watcher *w = malloc(sizeof(*w));
     if (!w) return ENOMEM;
     *w = (watcher){ .fd = fd, .request = r, .socket = socket, .timer = timer };
+    bool timed = r && r->deadline;
+    if (timed && !schedule(w)) {
+        free(w);
+        return ENOMEM;
+    }
     struct epoll_event event = { .events = events, .data.ptr = w };
     if (epoll_ctl(reactor, EPOLL_CTL_ADD, fd, &event) == 0) return 0;
     int error = errno;
+    if (timed) unschedule(w);
     free(w);
     return error;
 }
@@ -95,7 +175,7 @@ static void watch_stream(sl_io_request *r, bool socket) {
         close(fd);
         // epoll refuses some descriptors, including regular files. poll(2)
         // implements readiness on them and can block for some device drivers.
-        if (error == EPERM && (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE))
+        if (error == EPERM && !r->deadline && (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE))
             start_peer(r);
         else
             sl_io_complete(r, -error);
@@ -131,20 +211,15 @@ static void submit_incoming(void) {
     }
 }
 
-static void ready(watcher *w) {
+static void finish(watcher *w, int64_t result) {
     sl_io_request *r = w->request;
-    int64_t result = 0;
-    if (r && (r->kind == SL_IO_READ || r->kind == SL_IO_WRITE)) {
-        bool retry = false;
-        result = sl_io_try_stream(r, w->socket, &retry);
-        if (retry) return;
-    }
     // Closing the duplicate alone keeps epoll's registration alive while
     // the caller owns the original fd. Remove it before releasing the waiter.
     if (epoll_ctl(reactor, EPOLL_CTL_DEL, w->fd, NULL) < 0)
         fail("remove epoll watch", errno);
     close(w->fd);
     if (r) {
+        if (r->deadline) unschedule(w);
         sl_io_complete(r, result);
     } else {
         some_event_signal(w->timer);
@@ -153,16 +228,27 @@ static void ready(watcher *w) {
     free(w);
 }
 
+static void ready(watcher *w) {
+    bool retry = false;
+    int64_t result = w->request ? sl_io_try_stream(w->request, w->socket, &retry) : 0;
+    if (!retry) finish(w, result);
+}
+
 static void *reactor_loop(void *unused) {
     (void)unused;
     for (;;) {
         struct epoll_event events[64];
-        int n = epoll_wait(reactor, events, 64, -1);
+        int n = epoll_wait(reactor, events, 64, timeout_ms());
         if (n < 0 && errno != EINTR) fail("epoll_wait", errno);
         for (int i = 0; i < n; ++i) {
             if (events[i].data.ptr) ready(events[i].data.ptr);
             else submit_incoming();
         }
+        // Expire only after draining the batch. No pending event can still
+        // carry a pointer to the watcher we are about to release.
+        watcher *w;
+        while ((w = earliest()) && sl_std_deadline_expired(w->request->deadline))
+            finish(w, SL_IO_TIMED_OUT);
     }
     return NULL;
 }

@@ -1,0 +1,64 @@
+import /string as str;
+
+fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+export fn token(data: &[u8]) -> bool {
+    if (len(data) == 0) { return false; }
+    for (byte in data) {
+        let b = *byte;
+        if (letter(b) || digit(b)) { continue; }
+        let @allowed = false;
+        for (special in "!#$%&'*+-.^_`|~") {
+            if (b == *special) { allowed = true; break; }
+        }
+        if (!allowed) { return false; }
+    }
+    true
+}
+
+export fn field_value(data: &[u8]) -> bool {
+    for (b in data) {
+        if ((*b < 32 && *b != 9) || *b == 127) { return false; }
+    }
+    true
+}
+
+export fn target(method: &[u8], data: &[u8]) -> bool {
+    if (str::equal(data, "*")) { return str::equal(method, "OPTIONS"); }
+    if (!str::starts_with(data, "/")) { return false; }
+    for (b in data) {
+        if (*b <= 32 || *b >= 127 || *b == 35) { return false; }
+    }
+    true
+}
+
+extern "C" fn some_http_ipv6(bytes: &[u8]) -> bool no_park model { model_unknown::<bool>() }
+
+// Accept a host and optional decimal port. Never accept a list or user info.
+export fn host(data: &[u8]) -> bool {
+    if (len(data) == 0) { return false; }
+    let @i: usize = 0;
+    if (data[0] == 91) {
+        i = 1;
+        while (i < len(data) && data[i] != 93) { i += 1; }
+        if (i == len(data) || !unsafe { some_http_ipv6(&data[1..i]) }) { return false; }
+        i += 1;
+    } else {
+        while (i < len(data) && data[i] != 58) {
+            let b = data[i];
+            if (!letter(b) && !digit(b) && b != 45 && b != 46 && b != 95) { return false; }
+            i += 1;
+        }
+        if (i == 0) { return false; }
+    }
+    if (i == len(data)) { return true; }
+    if (data[i] != 58 || i + 1 == len(data)) { return false; }
+    let @port: u32 = 0;
+    for (j in i+1..len(data)) {
+        if (!digit(data[j])) { return false; }
+        port = port * 10 + ((data[j] - 48) as u32);
+        if (port > 65535) { return false; }
+    }
+    true
+}

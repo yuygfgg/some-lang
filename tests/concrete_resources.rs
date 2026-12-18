@@ -55,6 +55,41 @@ fn integer_i64(value: &ObservedValue, expected: u64) -> bool {
 }
 
 #[test]
+fn a_slice_loan_preserves_vacant_addresses_across_cleanup_and_relocation() {
+    use some_lang::ids::LoanOriginId;
+    use some_lang::runtime::{ConcreteFootprint, LoanStore, TraceSink, ValueOccurrenceId};
+    use std::collections::BTreeSet;
+
+    let mut loans = LoanStore::new();
+    let loan = loans
+        .create(
+            LoanOriginId::from_u32(0),
+            RefMode::Exclusive,
+            ConcreteFootprint::from_cells([CellId::from_u64(0)]),
+            BTreeSet::new(),
+            ValueOccurrenceId::from_u64(1),
+            vec![],
+        )
+        .unwrap();
+    // Only the first cell is occupied. The slice still needs every even address.
+    loans.set_address_requirements(loan, (0..8192).step_by(2).map(CellId::from_u64).collect());
+    let unrelated = BTreeSet::from([CellId::from_u64(4095)]);
+    let vacant = BTreeSet::from([CellId::from_u64(4096)]);
+    assert!(loans.loans_blocking_relocation(&unrelated).is_empty());
+    assert_eq!(loans.loans_blocking_relocation(&vacant), [loan]);
+
+    let mut trace = TraceSink::new();
+    let mut cleanup = |cells| {
+        loans.end_internal_loans_allowing(cells, &BTreeSet::new(), &BTreeSet::new(), &mut trace)
+    };
+    assert!(cleanup(&unrelated).unwrap().is_empty());
+    assert_eq!(
+        cleanup(&vacant).unwrap_err().kind,
+        ResourceErrorKind::ExternalSurvivor
+    );
+}
+
+#[test]
 fn integer_replacement_cleans_the_old_value() {
     let mut builder = ProgramBuilder::new();
     let i64_ty = builder.integer_type(IntType::I64);

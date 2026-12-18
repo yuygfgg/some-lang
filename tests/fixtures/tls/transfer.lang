@@ -1,0 +1,73 @@
+import /fmt as fmt;
+import /io as io;
+import /net as net;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn serve(config: &tls::Server, tcp: net::TcpStream) -> Result<void, tls::TlsError> {
+    let @stream = tls::accept(config, move tcp)?;
+    let @buf: [u8; 4] = [0,0,0,0];
+    tls::read_exact(&mut stream, &mut buf[..])?;
+    if (buf[0] != 97 || buf[1] != 0 || buf[2] != 255 || buf[3] != 98) { abort(); }
+    if (tls::read(&mut stream, &mut buf[..])? != 0) { abort(); }
+    tls::write_all(&mut stream, &buf[..])?;
+    tls::close(move stream)
+}
+
+fn exchange(config: &tls::Client, tcp: net::TcpStream) -> Result<void, tls::TlsError> {
+    let @stream = tls::connect(config, move tcp, "localhost")?;
+    tls::write_all(&mut stream, "a")?;
+    tls::write_all(&mut stream, &[0,255,98])?;
+    tls::shutdown_write(&mut stream)?;
+    tls::shutdown_write(&mut stream)?;
+    match (tls::write_all(&mut stream, "too late")) {
+        Result::Err(tls::TlsError::Closed) => {}, _ => abort(),
+    }
+    let @buf: [u8; 3] = [1,2,3];
+    if (tls::read(&mut stream, &mut buf[..1])? != 1 || buf[0] != 97) { abort(); }
+    tls::read_exact(&mut stream, &mut buf[..])?;
+    if (buf[0] != 0 || buf[1] != 255 || buf[2] != 98) { abort(); }
+    match (tls::read_exact(&mut stream, &mut buf[..])) {
+        Result::Err(tls::TlsError::Io(io::IoError::UnexpectedEof)) => {}, _ => abort(),
+    }
+    tls::close(move stream)
+}
+
+fn echo(client: &tls::Client, server: &tls::Server) -> void {
+    let (a,b) = pair();
+    let peer = spawn(|| with (config = server, tcp = move b) serve(config, move tcp));
+    let reply = exchange(client, move a);
+    join(move peer).unwrap();
+    reply.unwrap();
+}
+
+fn truncated(client: &tls::Client, server: &tls::Server) -> void {
+    let (a,b) = pair();
+    let peer = spawn(|| with (config = server, tcp = move b) {
+        let stream = tls::accept(config, move tcp).unwrap();
+        // Drop without sending close_notify.
+    });
+    let result = tls::connect(client, move a, "localhost");
+    join(move peer);
+    let @stream = (move result).unwrap();
+    let @dst: [u8; 1] = [0];
+    match (tls::read(&mut stream, &mut dst[..])) {
+        Result::Err(tls::TlsError::Truncated) => {}, _ => abort(),
+    }
+    match (tls::read(&mut stream, &mut dst[..])) {
+        Result::Err(tls::TlsError::Closed) => {}, _ => abort(),
+    }
+}
+
+fn main() -> void {
+    let options = tls::Options { alpn: &[], session_cache: 0 };
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let client = tls::client(tls::Trust::Roots(&ca[..]), options).unwrap();
+    let server = tls::server(&chain[..], &key[..], options).unwrap();
+    truncated(&client, &server);
+    echo(&client, &server);
+    @(fmt::println) { "ok" };
+}

@@ -1,0 +1,78 @@
+import /fmt as fmt;
+import /io as io;
+import /net as net;
+import /unwrap;
+import /wait as wait;
+
+fn timed_out<T>(result: Result<T, io::IoError>) -> void {
+    match (&result) {
+        Result::Err(io::IoError::TimedOut) => {},
+        _ => abort(),
+    }
+}
+
+fn pair() -> (net::TcpStream, net::TcpStream) {
+    let local = net::address("127.0.0.1", 0).unwrap();
+    let listener = net::listen(&local).unwrap();
+    let addr = net::local_addr(&listener).unwrap();
+    timed_out(net::connect_until(&addr, io::deadline_after_ms(0)));
+    timed_out(net::accept_until(&listener, io::deadline_after_ms(20)));
+    let end = io::deadline_after_ms(5000);
+    let client = net::connect_until(&addr, end).unwrap();
+    // An expired accept must leave a queued connection available.
+    timed_out(net::accept_until(&listener, io::deadline_after_ms(0)));
+    let server = net::accept_until(&listener, end).unwrap();
+    (move client, move server)
+}
+
+fn inactive_views(reader: io::Fd, writer: io::Fd) -> void {
+    let immediate = io::deadline_after_ms(0);
+    if (!io::expired(immediate) || io::expired(io::no_deadline())) { abort(); }
+    let stale = io::with_deadline(writer, immediate);
+    timed_out(io::wait_writable(stale));
+    timed_out(io::write(stale, "x"));
+    timed_out(io::write_all(stale, "y"));
+    let @dst: [u8; 1] = [99];
+    timed_out(io::read(io::with_deadline(reader, io::deadline_after_ms(20)), &mut dst[..]));
+    if (dst[0] != 99) { abort(); }
+    let end = io::deadline_after_ms(5000);
+    io::wait_writable(io::with_deadline(writer, end)).unwrap();
+    io::write_all(io::with_deadline(stale, io::no_deadline()), "A").unwrap();
+    io::wait_readable(io::with_deadline(reader, end)).unwrap();
+    timed_out(io::read(io::with_deadline(reader, immediate), &mut dst[..]));
+    io::read_exact(reader, &mut dst[..]).unwrap();
+    if (dst[0] != 65) { abort(); }
+}
+
+fn send_chunks(fd: io::Fd, end: io::Deadline) -> void {
+    wait::sleep_ms(200);
+    io::write_all(fd, "B").unwrap();
+    // Queue the last byte after the original deadline, but before a fresh
+    // timeout measured from the first byte would expire.
+    while (!io::expired(end)) { wait::sleep_ms(10); }
+    wait::sleep_ms(20);
+    io::write_all(fd, "C").unwrap();
+}
+
+fn partial_read(reader: io::Fd, writer: io::Fd) -> void {
+    let @dst: [u8; 2] = [0,0];
+    let end = io::deadline_after_ms(700);
+    let fd = io::with_deadline(reader, end);
+    let peer = spawn(|| send_chunks(writer, end));
+    let result = io::read_exact(fd, &mut dst[..]);
+    join(move peer);
+    timed_out(result);
+    if (dst[0] != 66 || dst[1] != 0) { abort(); }
+    timed_out(io::wait_readable(fd));
+    io::read_exact(io::with_deadline(fd, io::deadline_after_ms(5000)), &mut dst[1..]).unwrap();
+    if (dst[1] != 67) { abort(); }
+}
+
+fn main() -> void {
+    let (client, server) = pair();
+    let reader = net::descriptor(&server);
+    let writer = net::descriptor(&client);
+    inactive_views(reader, writer);
+    partial_read(reader, writer);
+    @(fmt::println) { "ok" };
+}

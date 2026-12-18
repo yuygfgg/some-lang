@@ -1,0 +1,13 @@
+manifest_version = 1
+
+[package]
+name = "tls"
+kind = "stdlib"
+
+[some.exports]
+"/tls" = "tls.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_tls"
+when = { os = ["darwin", "linux"] }

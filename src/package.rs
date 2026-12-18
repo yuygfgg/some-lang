@@ -111,6 +111,8 @@ pub(crate) struct CmakeTarget {
     pub source: PackageSource,
     #[serde(skip)]
     pub package_root: PathBuf,
+    #[serde(skip)]
+    pub ffi_package: usize,
     pub path: PathBuf,
     pub target: String,
     #[serde(default)]
@@ -374,13 +376,26 @@ impl Packages {
         }
     }
 
-    pub fn into_build_inputs(self) -> PackageInputs {
+    pub fn into_build_inputs(self, owners: &ModuleOwners) -> PackageInputs {
         let mut inputs = PackageInputs::default();
-        for (path, package) in self.manifests {
-            if self.active.contains(&path) {
+        let mut packages = BTreeMap::new();
+        for (path, mut package) in self.manifests {
+            if self.active.contains(&path) && !package.native.cmake.is_empty() {
+                // All targets of a package check the same declarations, including
+                // those in private modules that have no entry in some.exports.
+                let next_id = packages.len();
+                let id = *packages.entry(package.package.root).or_insert(next_id);
+                for target in &mut package.native.cmake {
+                    target.ffi_package = id;
+                }
                 inputs.native.extend(package.native.cmake);
             }
             inputs.manifests.insert(path);
+        }
+        for (&file, root) in &owners.0 {
+            if let Some(&id) = packages.get(root) {
+                inputs.ffi_packages.insert(file, id);
+            }
         }
         inputs
     }
@@ -425,6 +440,7 @@ impl Packages {
 pub(crate) struct PackageInputs {
     manifests: BTreeSet<PathBuf>,
     native: Vec<CmakeTarget>,
+    pub ffi_packages: BTreeMap<FileId, usize>,
 }
 
 impl PackageInputs {

@@ -1,0 +1,55 @@
+import /fmt/decimal as decimal;
+
+export struct Header { name: Array<u8>; value: Array<u8>; }
+
+export struct Request {
+    method: Array<u8>;
+    target: Array<u8>;
+    headers: Array<Header>;
+    body: Array<u8>;
+    trailers: Array<Header>;
+    keep_alive: bool;
+}
+
+export struct Response {
+    status: u16;
+    reason: Array<u8>;
+    headers: Array<Header>;
+    body: Array<u8>;
+    trailers: Array<Header>;
+    keep_alive: bool;
+}
+
+export enum Error {
+    InvalidMessage, Unsupported, MetadataTooLarge, BodyTooLarge,
+    UnexpectedEof, InvalidRead, AllocationFailed,
+}
+
+fn copy_bytes(bytes: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    decimal::bytes(&mut out, bytes);
+    move out
+}
+
+export fn header(name: &[u8], value: &[u8]) -> Header {
+    Header { name: copy_bytes(name), value: copy_bytes(value) }
+}
+
+fn lower(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+export fn equal_ascii(a: &[u8], b: &[u8]) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for (i in 0..len(a)) {
+        if (lower(a[i]) != lower(b[i])) { return false; }
+    }
+    true
+}
+
+export fn find(headers: &[Header], name: &[u8]) -> Option<&[u8]> {
+    for (h in headers) {
+        if (equal_ascii(&(*h).name[..], name)) { return Option::Some(&(*h).value[..]); }
+    }
+    Option::None
+}

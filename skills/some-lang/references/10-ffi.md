@@ -329,7 +329,17 @@ Place `CMakeLists.txt` in the same directory. External libraries that must be li
 some_add_c_shim(mark_binding mark.c)
 ```
 
-Run `some-lang run` or `some-lang build` in the project directory; the shim no longer needs to be specified. The interpreter compiles a C host for the local machine, while a native build uses the target platform. Dynamically linked packages may depend at run time on `.some-build/` next to the executable.
+Run `some-lang run` or `some-lang build` in the project directory. The interpreter compiles a C host for the local machine. A native build uses the target platform. Dynamically linked packages may depend at run time on `.some-build/` next to the executable.
+
+For a C++ library, pass the `.cpp` source to `some_add_c_shim`. CMake
+selects the compiler from the file extension. Declare the bindings in
+the package that owns the C++ shim. The generated header gives C linkage
+to the bindings in that package, including those in private modules.
+Use `bool` in C++ and `_Bool` in C11 for Boolean arguments and results.
+Catch exceptions inside the shim and return an error to some-lang.
+See the [crypto shim](../../../std/crypto/shim.cpp) and its
+[CMake target](../../../std/crypto/CMakeLists.txt). The command-line
+option `--c-shim` still compiles its input as C.
 
 **Exercise** Change `mark` to overwrite the last byte, keeping the empty-slice test. Modify both the C implementation and the model so that, after confirming the length is non-zero, both write to index `n - 1`. Use `[66, 66]` as the initial data; the expected output is `BA`.
 

@@ -71,6 +71,47 @@ when = { os = ["linux"], arch = ["aarch64"] }
 "#;
 
 #[test]
+fn cpp_shims_check_private_bindings_without_importing_unrelated_c_symbols() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(
+        dir,
+        "src/app.lang",
+        r#"import bridge;
+        extern "C" fn new() -> i32 model { 42 }
+        fn main() -> void {
+            if (answer()) { print_i64(unsafe { new() } as i64); }
+        }"#,
+    );
+    write(dir, "app.c", "int32_t new(void) { return 42; }");
+    let lib = dir.join("packages/bridge");
+    write(&lib, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
+    write(&lib, "api.lang", "export import ./private;");
+    write(
+        &lib,
+        "private.lang",
+        r#"extern "C" fn check_flag(flag: bool, f: fn(bool) -> bool) -> bool model { f(flag) }
+        export fn answer() -> bool { unsafe { check_flag(false, |flag| !flag) } }"#,
+    );
+    write(&lib, "CMakeLists.txt", "some_add_c_shim(bridge bridge.cpp)");
+    // The prototype supplies C linkage as well as the callback signature.
+    write(
+        &lib,
+        "bridge.cpp",
+        "bool check_flag(bool b, bool (*f)(void *, bool), void *ctx) { return f(ctx, b); }",
+    );
+    assert_eq!(success(cli(dir, &["run", "--c-shim", "app.c"])), b"42");
+    if cfg!(feature = "native") {
+        success(cli(dir, &["build", "--c-shim", "app.c", "-o", "app"]));
+        assert_eq!(
+            success(Command::new(dir.join("app")).output().unwrap()),
+            b"42"
+        );
+    }
+}
+
+#[test]
 fn expansion_in_a_library_links_its_private_helpers_native_target() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -405,6 +446,63 @@ fn cmake_rebuilds_one_output_across_package_and_program_changes() {
         success(Command::new(dir.join("app")).output().unwrap()),
         b"5"
     );
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn cmake_switches_package_prefix_for_the_same_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(
+        dir,
+        "src/app.lang",
+        "import bridge; fn main() -> void { print_i64(answer()); }",
+    );
+    let bridge = dir.join("packages/bridge");
+    write(&bridge, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
+    write(
+        &bridge,
+        "api.lang",
+        r#"extern "C" fn sample_answer() -> i64 model { model_unknown::<i64>() }
+        export fn answer() -> i64 { unsafe { sample_answer() } }"#,
+    );
+    write(
+        &bridge,
+        "CMakeLists.txt",
+        r#"
+        find_package(SomeFixture CONFIG REQUIRED)
+        some_add_c_shim(bridge bridge.c)
+        target_compile_definitions(bridge PRIVATE ANSWER=${SomeFixture_VALUE})
+        "#,
+    );
+    write(
+        &bridge,
+        "bridge.c",
+        "int64_t sample_answer(void) { return ANSWER; }",
+    );
+    for value in ["1", "2"] {
+        write(
+            &dir.join(value),
+            "SomeFixtureConfig.cmake",
+            &format!("set(SomeFixture_VALUE {value})"),
+        );
+    }
+    for value in ["1", "2", "1"] {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_some-lang"))
+                .current_dir(dir)
+                .env_remove("SOME_LANG_TARGET")
+                .env("CMAKE_PREFIX_PATH", dir.join(value))
+                .args(["build", "-o", "app"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            success(Command::new(dir.join("app")).output().unwrap()),
+            value.as_bytes()
+        );
+    }
 }
 
 #[cfg(feature = "native")]

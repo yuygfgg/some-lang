@@ -8,9 +8,36 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t uptime_ns(void) {
+#ifdef __APPLE__
+    // Use the same clock as dispatch_time(DISPATCH_TIME_NOW, ...).
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+#endif
+}
+
+uint64_t sl_std_deadline_after_ms(uint32_t delay) {
+    uint64_t deadline = uptime_ns() + (uint64_t)delay * 1000000;
+    return deadline ? deadline : 1;
+}
+
+uint64_t sl_io_remaining_ns(uint64_t deadline) {
+    uint64_t now = uptime_ns();
+    return deadline > now ? deadline - now : 0;
+}
+
+bool sl_std_deadline_expired(uint64_t deadline) {
+    return deadline && sl_io_remaining_ns(deadline) == 0;
+}
 
 void sl_io_complete(sl_io_request *request, int64_t result) {
     void *done = request->done;
@@ -41,12 +68,21 @@ void sl_io_file_operation(void *context) {
     sl_io_complete(r, result);
 }
 
-// Socket options are per operation. Pipe flags belong to the open file
-// description. Both reactors serialize probes and restore the original
-// flags before publishing the result.
+// XNU's sosendcheck uses MSG_DONTWAIT for the send lock and MSG_NBIO
+// for buffer space. The latter is in bsd/sys/socket_private.h only.
+// Set both per call so a concurrent user of a dup keeps its blocking mode.
+#ifdef __APPLE__
+#define SL_MSG_NBIO 0x20000
+#else
+#define SL_MSG_NBIO 0
+#endif
+
 int64_t sl_io_try_stream(sl_io_request *r, bool socket, bool *would_wait) {
+    if (sl_std_deadline_expired(r->deadline)) return SL_IO_TIMED_OUT;
+    if (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE) return 0;
     int flags = fcntl(r->fd, F_GETFL);
     if (flags < 0) return -errno;
+    bool blocking = !(flags & O_NONBLOCK);
     int64_t result;
     if (socket) {
         size_t size = r->size > SSIZE_MAX ? SSIZE_MAX : r->size;
@@ -54,26 +90,24 @@ int64_t sl_io_try_stream(sl_io_request *r, bool socket, bool *would_wait) {
         do {
             n = r->kind == SL_IO_READ
                 ? recv(r->fd, r->bytes, size, MSG_DONTWAIT)
-                : send(r->fd, r->bytes, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+                : send(r->fd, r->bytes, size, MSG_DONTWAIT | SL_MSG_NBIO | MSG_NOSIGNAL);
         } while (n < 0 && errno == EINTR);
         result = n < 0 ? -errno : n;
     } else {
-        if (!(flags & O_NONBLOCK) && fcntl(r->fd, F_SETFL, flags | O_NONBLOCK) < 0)
-            return -errno;
+        // Only pipes need a temporary change to the file status flags.
+        if (blocking && fcntl(r->fd, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
         result = r->kind == SL_IO_READ
             ? some_fd_read(r->fd, r->bytes, r->size)
             : some_fd_write(r->fd, r->bytes, r->size);
-        if (!(flags & O_NONBLOCK) && fcntl(r->fd, F_SETFL, flags) < 0)
-            return -errno;
+        if (blocking && fcntl(r->fd, F_SETFL, flags) < 0) return -errno;
     }
-    *would_wait = !(flags & O_NONBLOCK) && result == -EAGAIN;
+    *would_wait = blocking && result == -EAGAIN;
     return result;
 }
 
 enum sl_io_dispatch sl_io_begin(sl_io_request *r, bool *socket) {
-    if (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE) {
-        if (fcntl(r->fd, F_GETFD) >= 0) return SL_IO_WATCH;
-        sl_io_complete(r, -errno);
+    if (sl_std_deadline_expired(r->deadline)) {
+        sl_io_complete(r, SL_IO_TIMED_OUT);
         return SL_IO_DONE;
     }
     // A blocking open may need a FIFO peer still in the submission queue.
@@ -85,6 +119,13 @@ enum sl_io_dispatch sl_io_begin(sl_io_request *r, bool *socket) {
         return SL_IO_DONE;
     }
     *socket = S_ISSOCK(st.st_mode);
+    // Blocking file operations cannot give the caller its buffer back safely
+    // until the kernel returns. Only offer deadlines for reactor-managed I/O.
+    if (r->deadline && !*socket && !S_ISFIFO(st.st_mode)) {
+        sl_io_complete(r, -ENOTSUP);
+        return SL_IO_DONE;
+    }
+    if (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE) return SL_IO_WATCH;
     if (*socket || S_ISFIFO(st.st_mode)) {
         bool retry = false;
         int64_t result = sl_io_try_stream(r, *socket, &retry);

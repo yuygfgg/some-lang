@@ -30,9 +30,41 @@ before running Cargo.
 
 Packages that use [CMake targets](../skills/some-lang/references/10-ffi.md#106-configuring-a-shim-in-a-project)
 require CMake 3.20 or later and a C/C++ toolchain. This includes
-[`/net`](../std/net/README.md) and [`/sqlite`](../std/sqlite/README.md).
+[`/net`](../std/net/README.md), [`/sqlite`](../std/sqlite/README.md),
+[`/http`](../std/http/README.md), [`/crypto`](../std/crypto/README.md)
+and [`/tls`](../std/tls/README.md).
 Keep the `.some-build/` directory beside the executable if the executable
 loads shared libraries from the package build.
+
+### Botan for crypto and TLS
+
+Both `run` and `build` use the same C++20 bindings. CMake locates Botan
+through its installed package configuration. Use one Botan installation
+for both modules. The SDK includes [llhttp](../std/http/vendor/README.vendor.md)
+for HTTP. Programs that only import `/http` or `/net` do not need Botan.
+
+For a small static build, install Ninja and Python 3. Run these commands
+from the repository root with `clang++` on your path.
+
+```sh
+python3 tools/build-botan.py
+export CMAKE_PREFIX_PATH="$PWD/target/botan${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+```
+
+The [build script](../tools/build-botan.py) downloads the Botan 3.14.1
+source archive and checks its SHA-256 digest before extraction. For an
+offline build, pass `--archive /path/to/Botan-3.14.1.tar.xz`. The script
+builds for the host CPU and installs in `target/botan`. It enables TLS 1.3,
+the system certificate store, SHA-2, HMAC, HKDF and hardware acceleration.
+On Linux, configure the system CA bundle before building Botan.
+
+You can also use Botan 3.13 or later in the 3.x series with development
+headers and its CMake configuration. See the required modules for
+[`/crypto`](../std/crypto/README.md) and [`/tls`](../std/tls/README.md).
+The bindings prefer the shared library when the package provides
+both forms. Use a current, patched release. The Botan library must
+match the target architecture. A shared installation
+must also be available when the program runs.
 
 ## Commands
 
@@ -91,6 +123,7 @@ resolves these paths from the working directory.
 | --- | --- |
 | `SOME_LANG_CLANG` | Choose Clang for the interpreter's C host, direct native linking, or CMake builds. |
 | `SOME_LANG_BITCODE_CLANG` | Override Clang for native FFI bitcode compilation. |
+| `CMAKE_PREFIX_PATH` | Search these installation prefixes for native packages such as Botan. Separate paths with a colon. |
 | `SOME_WORKERS` | Set the native scheduler's worker count from 1 to 256. The default is 2. |
 | `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. |
 

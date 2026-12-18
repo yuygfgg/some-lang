@@ -8,6 +8,7 @@ streams. Use `File` to own a descriptor and `Fd` to borrow one.
 | Topic | Reference |
 | --- | --- |
 | [Descriptors and failures](#descriptors-and-failures) | [`Fd`](#fd-struct) · [`File`](#file-struct) · [`IoError`](#ioerror-enum) · [`stdin`](#stdin) · [`stdout`](#stdout) · [`stderr`](#stderr) |
+| [I/O deadlines](#io-deadlines) | [`Deadline`](#deadline-struct) · [`deadline_after_ms`](#deadline_after_ms) · [`no_deadline`](#no_deadline) · [`expired`](#expired) · [`with_deadline`](#with_deadline) |
 | [Open and close files](#open-and-close-files) | [`open_read`](#open_read) · [`create`](#create) · [`append`](#append) · [`descriptor`](#descriptor) · [`close`](#close) |
 | [Transfer a slice](#transfer-a-slice) | [`read`](#read) · [`read_exact`](#read_exact) · [`write`](#write) · [`write_all`](#write_all) |
 | [Whole streams and paths](#whole-streams-and-paths) | [`copy`](#copy) · [`read_to_end`](#read_to_end) · [`read_file`](#read_file) · [`write_file`](#write_file) |
@@ -20,8 +21,9 @@ streams. Use `File` to own a descriptor and `Fd` to borrow one.
 
 ### `Fd` struct
 
-A copyable view used by the transfer and readiness functions. Copying it preserves the same
-underlying file position and any loan on a `File`.
+A copyable view used by the transfer and readiness functions. Copies share the
+underlying file position and preserve the deadline and any loan on a `File`.
+New descriptors have [no deadline](#no_deadline).
 
 **Lifetime** — End every copy before moving or closing its owner. Standard descriptors do
 not borrow a local file.
@@ -44,6 +46,8 @@ Classify a failed transfer or descriptor operation. The path `/io/error` exports
 - `UnexpectedEof` — An exact read encountered a zero-byte result before filling the
   requested slice.
 - `EmptyBuffer` — A copying or accumulation loop received a zero-length work buffer.
+- `TimedOut` — The local [deadline](#deadline-struct) expired. An operating
+  system timeout still reports `Os(code)`.
 
 ### `stdin`
 
@@ -68,6 +72,83 @@ Access the diagnostic stream.
 `fn stderr() -> Fd`
 
 **Returns** — An `Fd` for descriptor 2. Output can be redirected separately from `stdout`.
+
+[Quick lookup](#quick-lookup)
+
+## I/O deadlines
+
+### `Deadline` struct
+
+A copyable point on the monotonic clock, or [no time limit](#no_deadline).
+The field is private. Each copy refers to the same instant. Reuse one
+value across connection setup, short reads and retries to limit their
+combined wait. Create a new value to start a new interval.
+
+### `deadline_after_ms`
+
+Set a time limit relative to the current monotonic clock reading.
+
+`fn deadline_after_ms(delay: u32) -> Deadline`
+
+**Args**
+- `delay` — Milliseconds from this call. Zero gives an expired deadline.
+
+**Returns** — A [`Deadline`](#deadline-struct) for [`with_deadline`](#with_deadline),
+[`net::connect_until`](../net/README.md#connect_until) or
+[`net::accept_until`](../net/README.md#accept_until). The interval starts
+when you call `deadline_after_ms`, even if you perform I/O later.
+
+### `no_deadline`
+
+Allow an operation to wait without a local time limit.
+
+`fn no_deadline() -> Deadline`
+
+**Returns** — A deadline that never expires. Pass it to
+[`with_deadline`](#with_deadline) to clear a deadline in the returned view.
+
+### `expired`
+
+Check a deadline without waiting.
+
+`fn expired(deadline: Deadline) -> bool`
+
+**Args**
+- `deadline` — The time limit to check.
+
+**Returns** — `true` when the clock has reached or passed the deadline.
+Returns `false` for `no_deadline()`. A future deadline can expire after
+this check. Handle `IoError::TimedOut` at the I/O call.
+
+### `with_deadline`
+
+Use a deadline for transfers and readiness waits through one descriptor view.
+
+`fn with_deadline(@fd: Fd, deadline: Deadline) -> Fd`
+
+**Args**
+- `fd` — A view of a socket or pipe. For TCP, get the view from
+  [`net::descriptor`](../net/README.md#descriptor).
+- `deadline` — The absolute time limit to apply, or `no_deadline()`.
+
+**Returns** — A copy of `fd` with the specified deadline. It keeps the same
+owner borrowed. Other copies and the OS descriptor keep their settings.
+
+**Errors** — Creating the view performs no I/O. A transfer or readiness
+wait through the view returns `TimedOut` if the deadline has already
+expired or expires while waiting. An active deadline on an unsupported
+descriptor such as a regular file or terminal gives `Os(ENOTSUP)`.
+If native code enabled `O_NONBLOCK`, a transfer can still return
+`Os(EAGAIN)`. Use [`wait_readable`](#wait_readable) or
+[`wait_writable`](#wait_writable) on the same view before retrying.
+
+**After a timeout** — The waiting operation has released the buffer.
+You can retry through the original view or set a fresh deadline.
+Completed reads and writes still count. A multi-step transfer can fail
+after moving part of the data. Check the message boundary before retrying.
+
+See the [TCP example](../net/README.md#accept_until) for a single deadline
+shared by multiple operations.
 
 [Quick lookup](#quick-lookup)
 
@@ -157,7 +238,8 @@ Request one transfer into caller storage.
 **Returns** — `Ok(n)`. Only `dst[..n]` changed. A short read is valid. Zero can mean an
 empty request, EOF or a terminal timeout.
 
-**Errors** — `Os(code)` if the read fails.
+**Errors** — `TimedOut` if the [deadline](#with_deadline) expires, or
+`Os(code)` if the read fails.
 
 **Example** — If a four-byte slice receives two bytes before EOF, `read` can return `Ok(2)`.
 Starting from the same stream position, `read_exact` fills the first two bytes and returns
@@ -176,8 +258,9 @@ Fill the destination by repeating reads.
 
 **Returns** — `Ok(())` when full. A zero-length request succeeds without reading.
 
-**Errors** — `UnexpectedEof` on early zero progress or `Os(code)` on a failed read. Any
-prefix already read stays in `dst`.
+**Errors** — `UnexpectedEof` on early zero progress, `TimedOut` on deadline
+expiry or `Os(code)` on a failed read. Short reads share the original
+deadline. Any prefix already read stays in `dst`.
 
 ### `write`
 
@@ -191,7 +274,8 @@ Submit bytes in a single write operation.
 
 **Returns** — `Ok(n)` for the number written, possibly zero. The remaining bytes are `src[n..]`.
 
-**Errors** — `Os(code)` on a failed write.
+**Errors** — `TimedOut` if the [deadline](#with_deadline) expires, or
+`Os(code)` on a failed write.
 
 ### `write_all`
 
@@ -204,8 +288,9 @@ Keep writing successive suffixes until the complete input has been sent.
 **Returns** — `Ok(())` after all bytes are accepted. Empty input skips the write. A
 successful call gives no disk durability guarantee.
 
-**Errors** — `WriteZero` if a write stalls with bytes remaining, or `Os(code)` on a write
-failure.
+**Errors** — `WriteZero` if a write stalls with bytes remaining, `TimedOut`
+on deadline expiry or `Os(code)` on a write failure. All writes share the
+original deadline. The peer can already have received a prefix.
 
 [Quick lookup](#quick-lookup)
 
@@ -262,8 +347,8 @@ Accumulate a stream into memory until a zero-byte read.
 **Returns** — `Ok(data)` containing all bytes in order, possibly an empty array. The
 descriptor stays open.
 
-**Errors** — `EmptyBuffer` for no workspace or `Os(code)` on a read failure. The call drops
-the partial array.
+**Errors** — `EmptyBuffer` for no workspace, `TimedOut` on deadline expiry or
+`Os(code)` on a read failure. The call drops the partial array.
 
 ### `read_file`
 
@@ -311,7 +396,8 @@ Wait until a read can be retried.
 **Returns** — `Ok(())` on readiness. EOF may also make a descriptor readable. The call
 consumes no data.
 
-**Errors** — `Os(code)` if the wait fails. Retry the operation to learn its actual result.
+**Errors** — `TimedOut` on [deadline](#with_deadline) expiry or `Os(code)` if
+the wait fails. Retry the operation after readiness to learn its actual result.
 
 ### `wait_writable`
 
@@ -323,7 +409,8 @@ Wait until a write or nonblocking connection attempt can proceed.
 
 **Returns** — `Ok(())` on readiness. Check the subsequent write or connection result separately.
 
-**Errors** — `Os(code)` if the wait fails.
+**Errors** — `TimedOut` on [deadline](#with_deadline) expiry or `Os(code)` if
+the wait fails.
 
 ### `FdSlot` type
 
@@ -400,10 +487,13 @@ Convert a native transfer result.
 `fn count(code: i64) -> Result<usize, IoError>`
 
 **Args**
-- `code` — A signed byte count or negative errno, with the errno magnitude representable as
-  `i32`.
+- `code` — A signed byte count, a negative errno whose magnitude fits
+  in `i32`, or the runtime timeout code `-2147483648`.
 
-**Returns** — `Ok(n)` for a nonnegative count including zero, or `Err(Os(-code))` for an error.
+**Returns** — `Ok(n)` for a nonnegative count including zero.
+
+**Errors** — `TimedOut` for the runtime timeout code or `Os(-code)` for
+a negative errno.
 
 ### `stdout_write_all`
 

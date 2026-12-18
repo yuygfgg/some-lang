@@ -1,0 +1,154 @@
+import /fmt/decimal as decimal;
+import /http as http;
+import /string as str;
+import /unwrap;
+
+fn equal(a: &[u8], b: &[u8]) -> void {
+    if (!str::equal(a, b)) { abort(); }
+}
+
+fn messages() -> void {
+    let get = http::encode_request("GET", "/notes?q=two", "[::1]:8080", &[], "").unwrap();
+    equal(&get[..], "GET /notes?q=two HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n");
+    let _ = http::parse_request(&get[..]).unwrap();
+    let body: [u8; 4] = [0, 13, 10, 255];
+    let post = http::encode_request("POST", "/notes", "localhost",
+        &[http::header("X-Note", "one"), http::header("x-note", "two")], &body[..]).unwrap();
+    let req = http::parse_request(&post[..]).unwrap();
+    equal(&req.method[..], "POST");
+    equal(&req.target[..], "/notes");
+    equal(&req.body[..], &body[..]);
+    equal(http::find(&req.headers[..], "X-NOTE").unwrap(), "one");
+    equal(&req.headers[2].value[..], "two");
+    equal(http::find(&req.headers[..], "content-length").unwrap(), "4");
+    if (!req.keep_alive || len(&req.trailers[..]) != 0) { abort(); }
+
+    let ok = http::encode_response(200, "OK", &[http::header("Connection", "close")], "hi").unwrap();
+    equal(&ok[..], "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi");
+    let res = http::parse_response("GET", &ok[..]).unwrap();
+    equal(&res.body[..], "hi");
+    equal(&res.reason[..], "OK");
+    if (res.keep_alive || res.status != 200) { abort(); }
+
+    let head = http::encode_head_response(200, "OK", &[], 123).unwrap();
+    equal(&head[..], "HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n");
+    let info = http::parse_response("HEAD", &head[..]).unwrap();
+    if (!info.keep_alive || len(&info.body[..]) != 0) { abort(); }
+    let empty = http::encode_response(204, "No Content", &[], "").unwrap();
+    equal(&empty[..], "HTTP/1.1 204 No Content\r\n\r\n");
+    let stored = http::parse_response("GET", "HTTP/1.1 304 Not Modified\r\nContent-Length: 987654321\r\n\r\n").unwrap();
+    if (!stored.keep_alive || len(&stored.body[..]) != 0) { abort(); }
+    let eof = http::parse_response("GET", "HTTP/1.1 200 OK\r\n\r\nbye").unwrap();
+    equal(&eof.body[..], "bye");
+    if (eof.keep_alive) { abort(); }
+}
+
+fn chunks() -> void {
+    // Force a read boundary within every field, extension, CRLF and body.
+    let data = "POST /x HTTP/1.1\r\nHost: test\r\nX-A: a \t\r\nX-B:\r\nTransfer-Encoding: chunked\r\n\r\n2;tag=abc\r\nhi\r\n1\r\n!\r\n0\r\nX-End: yes\r\n\r\n";
+    let @r = http::reader_with_limits(http::Limits { metadata: len(data) - 3, body: 3 });
+    let msg = http::read_request::<i32>(&mut r, |dst| with (i = 0 as usize, bytes = data) {
+        if (i == len(bytes)) { return Result::Ok(0); }
+        dst[0] = bytes[i];
+        i += 1;
+        Result::Ok(1)
+    }).unwrap().unwrap();
+    equal(&msg.target[..], "/x");
+    equal(http::find(&msg.headers[..], "x-a").unwrap(), "a");
+    equal(http::find(&msg.headers[..], "x-b").unwrap(), "");
+    equal(&msg.body[..], "hi!");
+    equal(http::find(&msg.trailers[..], "x-end").unwrap(), "yes");
+    if (len(&msg.headers[..]) != 4 || len(&msg.trailers[..]) != 1) { abort(); }
+
+    let @wire = http::encode_chunked_response(200, "OK", &[]).unwrap();
+    let chunk = http::encode_chunk("0123456789abcdefg").unwrap();
+    equal(&chunk[..], "11\r\n0123456789abcdefg\r\n");
+    decimal::bytes(&mut wire, &chunk[..]);
+    decimal::bytes(&mut wire, http::end_chunks());
+    let res = http::parse_response("GET", &wire[..]).unwrap();
+    equal(&res.body[..], "0123456789abcdefg");
+    let @post = http::encode_chunked_request("POST", "/", "x", &[]).unwrap();
+    decimal::bytes(&mut post, http::end_chunks());
+    let empty = http::parse_request(&post[..]).unwrap();
+    if (len(&empty.body[..]) != 0) { abort(); }
+}
+
+fn supply(dst: &mut [u8], src: &[u8]) -> Result<usize, i32> {
+    for (i in 0..len(src)) { dst[i] = src[i]; }
+    Result::Ok(len(src))
+}
+
+fn unexpected_read(dst: &mut [u8]) -> Result<usize, i32> { abort() }
+
+fn boundaries() -> void {
+    let @r = http::reader();
+    let wire = "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: y\r\nConnection: close\r\n\r\n";
+    let first = http::read_request(&mut r, |dst| supply(dst, wire)).unwrap().unwrap();
+    let second = http::read_request(&mut r, unexpected_read).unwrap().unwrap();
+    equal(&first.target[..], "/1");
+    equal(&second.target[..], "/2");
+    if (!first.keep_alive || second.keep_alive) { abort(); }
+    match (http::read_request(&mut r, unexpected_read).unwrap()) {
+        Option::None => {},
+        Option::Some(_) => abort(),
+    }
+    let _ = http::parse_request(wire).unwrap_err();
+
+    let @client = http::reader();
+    let bytes = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
+    let hints = http::read_response(&mut client, "HEAD", |dst| supply(dst, bytes)).unwrap().unwrap();
+    let head = http::read_response(&mut client, "HEAD", unexpected_read).unwrap().unwrap();
+    let last = http::read_response(&mut client, "GET", unexpected_read).unwrap().unwrap();
+    if (hints.status != 103 || head.status != 200 || last.status != 204) { abort(); }
+    let close = "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let hint = http::read_response(&mut client, "GET", |dst| supply(dst, close)).unwrap().unwrap();
+    let more = http::read_response(&mut client, "GET", unexpected_read).unwrap().unwrap();
+    let final = http::read_response(&mut client, "GET", unexpected_read).unwrap().unwrap();
+    if (hint.status != 103 || more.status != 103 || final.status != 200 || final.keep_alive) { abort(); }
+    equal(&final.body[..], "ok");
+    match (http::read_response(&mut client, "GET", unexpected_read).unwrap()) {
+        Option::None => {},
+        Option::Some(_) => abort(),
+    }
+}
+
+fn invalid() -> void {
+    let bad = [
+        "", "GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nHOST: y\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: bad host\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: [1]\r\n\r\n",
+        "TRACE / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na",
+        "GET / HTTP/1.0\r\nHost: x\r\n\r\n", "GET / HTTP/1.1\nHost: x\n\n",
+        "GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n b\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\na",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: y\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab",
+        "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\na",
+        "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n",
+    ];
+    for (data in &bad[..]) { let _ = http::parse_request(*data).unwrap_err(); }
+    let _ = http::parse_response("GET", "HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n").unwrap_err();
+    let _ = http::parse_response("GET", "HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap_err();
+    let _ = http::parse_response("GET", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na").unwrap_err();
+    let _ = http::encode_request("GET", "/\r\n", "x", &[], "").unwrap_err();
+    let _ = http::encode_request("GET", "/", "x\r\n", &[], "").unwrap_err();
+    let _ = http::encode_request("GET ", "/", "x", &[], "").unwrap_err();
+    let _ = http::encode_response(200, "OK\n", &[], "").unwrap_err();
+    let _ = http::encode_response(204, "No Content", &[], "x").unwrap_err();
+    let _ = http::encode_response(200, "OK", &[http::header("X", "a\r\nb")], "").unwrap_err();
+    for (name in &["Host", "content-Length", "TRANSFER-encoding", "a:b", "", "a b"]) {
+        let _ = http::encode_request("GET", "/", "x", &[http::header(*name, "z")], "").unwrap_err();
+    }
+    let _ = http::encode_chunk("").unwrap_err();
+    let _ = http::encode_chunked_response(304, "Not Modified", &[]).unwrap_err();
+}
+
+fn main() -> void {
+    print("messages\n"); messages();
+    print("chunks\n"); chunks();
+    print("boundaries\n"); boundaries();
+    print("invalid input\n"); invalid();
+    print("ok\n");
+}

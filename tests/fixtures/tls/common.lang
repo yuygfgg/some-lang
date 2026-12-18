@@ -1,0 +1,69 @@
+import /string as str;
+import /io as io;
+import /net as net;
+import /tls as tls;
+import /unwrap;
+
+export fn load(path: &[u8]) -> Array<u8> {
+    let @buf = array::<u8>();
+    for (i in 0..256) { push(&mut buf, 0); }
+    io::read_file(path, &mut buf[..]).unwrap()
+}
+
+export fn listener() -> net::TcpListener {
+    let ip = net::address("127.0.0.1", 0).unwrap();
+    net::listen(&ip).unwrap()
+}
+
+export fn pair() -> (net::TcpStream, net::TcpStream) {
+    let local = listener();
+    pair_on(&local)
+}
+
+export fn pair_on(local: &net::TcpListener) -> (net::TcpStream, net::TcpStream) {
+    let addr = net::local_addr(local).unwrap();
+    let client = net::connect(&addr).unwrap();
+    let server = net::accept(local).unwrap();
+    (move client, move server)
+}
+
+export fn reject(client: &tls::Client, server: &tls::Server, name: &[u8]) -> void {
+    let local = listener();
+    reject_on(&local, client, server, name);
+}
+
+export fn reject_on(local: &net::TcpListener, client: &tls::Client, server: &tls::Server, name: &[u8]) -> void {
+    let (a, b) = pair_on(local);
+    let peer = spawn(|| with (config = server, tcp = move b) tls::accept(config, move tcp));
+    let result = tls::connect(client, move a, name);
+    match (join(move peer)) { Result::Err(_) => {}, _ => abort(), }
+    match (move result) {
+        Result::Err(tls::TlsError::Certificate) => {}, _ => abort(),
+    }
+}
+
+fn inspect(stream: &tls::Stream, resumed: bool) -> void {
+    if (tls::resumed(stream) != resumed) { abort(); }
+    let protocol = tls::alpn(stream).unwrap();
+    if (!str::equal(&protocol[..], "http/1.1")) { abort(); }
+}
+
+export fn check_session(
+    listener: &net::TcpListener, client: &tls::Client, server: &tls::Server, resumed: bool
+) -> void {
+    let (a, b) = pair_on(listener);
+    let peer = spawn(|| with (config = server, tcp = move b) tls::accept(config, move tcp));
+    let @outgoing = tls::connect(client, move a, "localhost").unwrap();
+    let @incoming = join(move peer).unwrap();
+    inspect(&incoming, resumed);
+    inspect(&outgoing, resumed);
+    // The client must read the post-handshake ticket before reconnecting.
+    tls::write_all(&mut incoming, "A").unwrap();
+    let @reply: [u8; 1] = [0];
+    tls::read_exact(&mut outgoing, &mut reply[..]).unwrap();
+    if (reply[0] != 65) { abort(); }
+    tls::shutdown_write(&mut incoming).unwrap();
+    if (tls::read(&mut outgoing, &mut reply[..]).unwrap() != 0) { abort(); }
+    tls::close(move outgoing).unwrap();
+    tls::close(move incoming).unwrap();
+}

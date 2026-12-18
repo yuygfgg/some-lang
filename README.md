@@ -59,6 +59,10 @@ Install LLVM 23.1 and Clang 23 on macOS (arm64 or x86-64) or x86-64 Linux
 with glibc. See the [toolchain requirements](docs/cli.md#toolchain) for
 host libraries and LLVM configuration.
 
+The [HTTP module](std/http/README.md) includes its parser. For crypto,
+TLS and the [HTTPS example](examples/https_digest.lang), follow the
+[Botan setup instructions](docs/cli.md#botan-for-crypto-and-tls).
+
 ```sh
 cargo build --release --locked
 target/release/some-lang build --manifest-path examples/some.toml --entry rule90

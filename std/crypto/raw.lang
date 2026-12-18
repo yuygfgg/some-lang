@@ -1,0 +1,27 @@
+export extern "C" type Computation;
+
+export extern "C" fn some_crypto_hash(bits: u32) -> Computation no_park model {
+    model_unknown::<Computation>()
+}
+export extern "C" fn some_crypto_hmac(bits: u32, key: &[u8]) -> Computation no_park model {
+    model_unknown::<Computation>()
+}
+export extern "C" fn some_crypto_free(state: Computation) -> void no_park model {}
+export extern "C" fn some_crypto_update(state: Computation, data: &[u8]) -> bool no_park model {
+    model_unknown::<bool>()
+}
+export extern "C" fn some_crypto_finish(state: Computation, dst: &mut [u8]) -> bool no_park model {
+    for (i in 0..len(&*dst)) { dst[i] = model_unknown::<u8>(); }
+    model_unknown::<bool>()
+}
+export extern "C" fn some_crypto_verify(state: Computation, tag: &[u8]) -> i32 no_park model {
+    model_unknown::<i32>()
+}
+export extern "C" fn some_crypto_hkdf(bits: u32, secret: &[u8], salt: &[u8], info: &[u8], dst: &mut [u8]) -> bool no_park model {
+    for (i in 0..len(&*dst)) { dst[i] = model_unknown::<u8>(); }
+    model_unknown::<bool>()
+}
+export extern "C" fn some_crypto_random(dst: &mut [u8]) -> bool no_park model {
+    for (i in 0..len(&*dst)) { dst[i] = model_unknown::<u8>(); }
+    model_unknown::<bool>()
+}

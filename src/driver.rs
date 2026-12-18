@@ -392,6 +392,7 @@ fn compile_loaded(
         &mut diagnostics,
     )
     .map_err(|failure| diagnostics.stop(failure))?;
+    let package_inputs = packages.into_build_inputs(&owners);
     let file = parsed.span.file;
     let (parsed, interface_arguments) = if uses_interfaces {
         let navigation = session.target_report().map(|report| &mut report.interfaces);
@@ -494,7 +495,7 @@ fn compile_loaded(
         .collect();
 
     Ok(CompiledProgram {
-        package_inputs: packages.into_build_inputs(),
+        package_inputs,
         sources: sources.clone(),
         definitions,
         types,

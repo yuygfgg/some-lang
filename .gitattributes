@@ -1,3 +1,1 @@
-std/sqlite/vendor/sqlite3.c linguist-vendored
-std/sqlite/vendor/sqlite3.h linguist-vendored
-std/sqlite/vendor/sqlite3ext.h linguist-vendored
+std/*/vendor/** linguist-vendored

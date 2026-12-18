@@ -12,6 +12,8 @@ function(some_add_c_shim target)
     add_library(${target} STATIC ${ARGN})
     target_compile_features(${target} PRIVATE c_std_11)
     target_include_directories(${target} PRIVATE "${SOME_FFI_INCLUDE_DIR}")
+    target_compile_definitions(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:SOME_LANG_FFI_PACKAGE_${SOME_FFI_PACKAGE}>")
     target_compile_options(${target} PRIVATE -include "${SOME_FFI_INCLUDE_DIR}/some_lang_ffi.h")
 endfunction()
 

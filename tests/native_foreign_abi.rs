@@ -53,6 +53,49 @@ fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_le
 }
 
 #[test]
+fn http_callbacks_do_not_capture_user_c_symbols() {
+    expect_binding(
+        r#"
+        import /http as http;
+        extern "C" fn value() -> i32 model { 20 }
+        extern "C" fn method() -> i32 model { 21 }
+        extern "C" fn TARGET() -> i32 model { 1 }
+        fn main() -> void {
+            print_i64(unsafe { value() + method() + TARGET() } as i64);
+        }
+        "#,
+        r#"
+        int32_t value(void) { return 20; }
+        int32_t method(void) { return 21; }
+        int32_t TARGET(void) { return 1; }
+        "#,
+        0,
+        b"42",
+    );
+}
+
+#[test]
+fn c_shims_can_define_their_own_boolean_names() {
+    expect_binding(
+        r#"
+        extern "C" fn invert(b: bool) -> bool model { !b }
+        fn main() -> void {
+            if (unsafe { invert(false) }) { print("ok"); }
+        }
+        "#,
+        r#"
+        typedef enum { false, true } bool;
+        _Bool invert(_Bool b) {
+            bool result = b ? false : true;
+            return result;
+        }
+        "#,
+        0,
+        b"ok",
+    );
+}
+
+#[test]
 fn binding_symbols_can_match_header_guard_names() {
     expect_binding(
         r#"

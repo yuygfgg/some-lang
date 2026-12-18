@@ -1,0 +1,62 @@
+import /http as http;
+import /unwrap;
+
+fn supply(dst: &mut [u8], src: &[u8]) -> Result<usize, i32> {
+    for (i in 0..len(src)) { dst[i] = src[i]; }
+    Result::Ok(len(src))
+}
+
+fn unexpected_read(dst: &mut [u8]) -> Result<usize, i32> { abort() }
+
+fn rejected(data: &[u8], limit: http::Limits) -> http::ReadError<i32> {
+    let @r = http::reader_with_limits(limit);
+    let error = http::read_request(&mut r, |dst| with (src = data, sent = false) {
+        if (sent) { return Result::Ok(0); }
+        sent = true;
+        supply(dst, src)
+    }).unwrap_err();
+    match (http::read_request(&mut r, unexpected_read).unwrap()) {
+        Option::None => {},
+        Option::Some(_) => abort(),
+    }
+    error
+}
+
+fn main() -> void {
+    let limit = http::Limits { metadata: 100, body: 3 };
+    match (rejected("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n", limit)) {
+        http::ReadError::Http(http::Error::BodyTooLarge) => {},
+        _ => abort(),
+    }
+    match (rejected("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\n", limit)) {
+        http::ReadError::Http(http::Error::BodyTooLarge) => {},
+        _ => abort(),
+    }
+    let data = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    match (rejected(data, http::Limits { metadata: len(data) - 1, body: 0 })) {
+        http::ReadError::Http(http::Error::MetadataTooLarge) => {},
+        _ => abort(),
+    }
+    match (rejected("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na", limit)) {
+        http::ReadError::Http(http::Error::UnexpectedEof) => {},
+        _ => abort(),
+    }
+    let @r = http::reader();
+    match (http::read_request::<i32>(&mut r, |dst| Result::Err(79)).unwrap_err()) {
+        http::ReadError::Transport(e) => { if (e != 79) { abort(); } },
+        _ => abort(),
+    }
+    let @other = http::reader();
+    match (http::read_request::<i32>(&mut other, |dst| Result::Ok(len(&*dst) + 1)).unwrap_err()) {
+        http::ReadError::Http(http::Error::InvalidRead) => {},
+        _ => abort(),
+    }
+    let @client = http::reader();
+    let interim = "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n";
+    let _ = http::read_response(&mut client, "GET", |dst| supply(dst, interim)).unwrap().unwrap();
+    match (http::read_response::<i32>(&mut client, "GET", |dst| Result::Ok(0)).unwrap_err()) {
+        http::ReadError::Http(http::Error::UnexpectedEof) => {},
+        _ => abort(),
+    }
+    print("ok\n");
+}

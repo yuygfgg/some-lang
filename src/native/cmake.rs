@@ -144,6 +144,8 @@ pub(super) fn link(
         arg.hash(&mut key);
     }
     std::env::var_os("CMAKE_GENERATOR").hash(&mut key);
+    // find_package caches the selected <Package>_DIR in the build tree.
+    std::env::var_os("CMAKE_PREFIX_PATH").hash(&mut key);
     let build = root.join("build").join(format!("{:016x}", key.finish()));
     configure.arg("-B").arg(&build);
     run_tool(&mut configure, "configure CMake packages")?;

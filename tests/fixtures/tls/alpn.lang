@@ -1,0 +1,47 @@
+import /fmt as fmt;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn invalid(name: &[u8]) -> void {
+    let options = tls::Options { alpn: &[name], session_cache: 0 };
+    match (tls::client(tls::Trust::System, options)) {
+        Result::Err(tls::TlsError::InvalidConfig) => {}, _ => abort(),
+    }
+}
+
+fn main() -> void {
+    invalid("");
+    let @long = array::<u8>();
+    for (i in 0..256) { push(&mut long, 65); }
+    invalid(&long[..]);
+
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let client = tls::client(tls::Trust::Roots(&ca[..]),
+        tls::Options { alpn: &["h2"], session_cache: 0 }).unwrap();
+    let server = tls::server(&chain[..], &key[..],
+        tls::Options { alpn: &["http/1.1"], session_cache: 0 }).unwrap();
+    let (a,b) = pair();
+    let peer = spawn(|| with (config = &server, tcp = move b) tls::accept(config, move tcp));
+    let result = tls::connect(&client, move a, "localhost");
+    match (join(move peer)) {
+        Result::Err(tls::TlsError::Protocol) => {}, _ => abort(),
+    }
+    match (move result) {
+        Result::Err(tls::TlsError::Protocol) => {}, _ => abort(),
+    }
+
+    let plain = tls::server(&chain[..], &key[..],
+        tls::Options { alpn: &[], session_cache: 0 }).unwrap();
+    let (c,d) = pair();
+    let accepted = spawn(|| with (config = &plain, tcp = move d) tls::accept(config, move tcp));
+    let outgoing = tls::connect(&client, move c, "localhost").unwrap();
+    let incoming = join(move accepted).unwrap();
+    match (tls::alpn(&outgoing)) { Option::None => {}, _ => abort(), }
+    match (tls::alpn(&incoming)) { Option::None => {}, _ => abort(), }
+    tls::close(move outgoing).unwrap();
+    tls::close(move incoming).unwrap();
+    @(fmt::println) { "ok" };
+}

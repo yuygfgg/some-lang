@@ -1,1 +1,1 @@
-export enum IoError { Os(i32), WriteZero, UnexpectedEof, EmptyBuffer }
+export enum IoError { Os(i32), WriteZero, UnexpectedEof, EmptyBuffer, TimedOut }

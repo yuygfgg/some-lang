@@ -1,0 +1,36 @@
+import /fmt as fmt;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn main() -> void {
+    let ca = load("ca.pem");
+    let other = load("other.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let settings = tls::Options { alpn: &["http/1.1"], session_cache: 1 };
+    let client = tls::client(tls::Trust::Roots(&ca[..]), settings).unwrap();
+    let server = tls::server(&chain[..], &key[..], settings).unwrap();
+    let first = listener();
+    let second = listener();
+
+    // The client and server share their respective configurations across ports.
+    check_session(&first, &client, &server, false);
+    reject_on(&first, &client, &server, "wrong.invalid");
+    let untrusted = tls::client(tls::Trust::Roots(&other[..]), settings).unwrap();
+    reject_on(&first, &untrusted, &server, "localhost");
+    check_session(&first, &client, &server, true);
+    check_session(&second, &client, &server, false);
+    // Capacity one evicts the ticket for the first listener.
+    check_session(&first, &client, &server, false);
+    check_session(&first, &client, &server, true);
+
+    // A fresh configuration isolates the same roots and protocol.
+    let fresh = tls::client(tls::Trust::Roots(&ca[..]), settings).unwrap();
+    check_session(&first, &fresh, &server, false);
+    let disabled = tls::server(&chain[..], &key[..],
+        tls::Options { alpn: &["http/1.1"], session_cache: 0 }).unwrap();
+    check_session(&first, &fresh, &disabled, false);
+    check_session(&first, &fresh, &disabled, false);
+    @(fmt::println) { "ok" };
+}

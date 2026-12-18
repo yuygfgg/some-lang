@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +84,71 @@ static void streams(int *fds) {
     assert(await_io(&writer) == 0);
     close(alias);
     close(fds[0]);
+}
+
+typedef struct {
+    int alias;
+    atomic_bool done;
+} mode_check;
+
+static void *check_blocking_mode(void *context) {
+    mode_check *check = context;
+    do {
+        int flags = fcntl(check->alias, F_GETFL);
+        assert(flags >= 0 && !(flags & O_NONBLOCK));
+    } while (!atomic_load(&check->done));
+    return NULL;
+}
+
+static void socket_probes(void) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    mode_check check = { .alias = dup(fds[0]) };
+    assert(check.alias >= 0);
+    pthread_t observer;
+    assert(pthread_create(&observer, NULL, check_blocking_mode, &check) == 0);
+    char byte = 'x';
+    sl_io_request probe = { .fd = fds[0], .bytes = &byte, .size = 1 };
+    for (int i = 0; i < 4096; ++i) {
+        bool retry = false;
+        probe.deadline = i % 2 ? sl_std_deadline_after_ms(5000) : 0;
+        probe.kind = SL_IO_READ;
+        assert(sl_io_try_stream(&probe, true, &retry) == -EAGAIN && retry);
+        probe.kind = SL_IO_WRITE;
+        assert(sl_io_try_stream(&probe, true, &retry) == 1 && !retry);
+        assert(read(fds[1], &byte, 1) == 1);
+    }
+    atomic_store(&check.done, true);
+    assert(pthread_join(observer, NULL) == 0);
+    close(check.alias);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static void mixed_deadlines(void) {
+    enum { COUNT = 96 };
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    operation watches[COUNT], writer;
+    uint64_t soon = sl_std_deadline_after_ms(100);
+    uint64_t later = sl_std_deadline_after_ms(5000);
+    for (int i = 0; i < COUNT; ++i) {
+        // Mix equal and descending deadlines. Readiness removes watches
+        // from the middle of the queue before the remaining waits expire.
+        operation *op = &watches[i];
+        *op = (operation){ .request = {
+            .done = op, .kind = SL_IO_READABLE, .fd = fds[i % 2],
+            .deadline = i % 2 ? soon : later - i
+        } };
+        sl_io_submit(&op->request);
+    }
+    submit(&writer, SL_IO_WRITE, fds[1], (void *)"x", 1);
+    assert(await_io(&writer) == 1);
+    for (int i = 0; i < COUNT; ++i)
+        assert(await_io(&watches[i]) == (i % 2 ? SL_IO_TIMED_OUT : 0));
+    assert(sl_std_deadline_expired(soon));
+    close(fds[0]);
+    close(fds[1]);
 }
 
 static void pipe_backpressure(void) {
@@ -177,6 +243,8 @@ int main(void) {
     streams(fds);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     streams(fds);
+    socket_probes();
+    mixed_deadlines();
     pipe_backpressure();
     terminal_read();
     fifo_open(0, 2);

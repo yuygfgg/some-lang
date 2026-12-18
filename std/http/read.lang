@@ -1,0 +1,267 @@
+import /fmt/decimal as decimal;
+import /string as str;
+import ./syntax as syntax;
+import ./message;
+
+export enum ReadError<E> { Http(Error), Transport(E) }
+
+export struct Limits { metadata: usize; body: usize; }
+
+// An informational response can forbid reuse after the final response.
+enum State { Ready, AwaitingFinal(bool), Closed }
+
+export struct Reader {
+    private buffer: Array<u8>;
+    private begin: usize;
+    private end: usize;
+    private limits: Limits;
+    private state: State;
+}
+
+export fn reader_with_limits(limits: Limits) -> Reader {
+    let @buffer = array::<u8>();
+    for (i in 0..2048) { push(&mut buffer, 0); }
+    Reader { buffer: move buffer, begin: 0, end: 0, limits: limits, state: State::Ready }
+}
+
+fn defaults() -> Limits { Limits { metadata: 32768, body: 8388608 } }
+
+export fn reader() -> Reader { reader_with_limits(defaults()) }
+
+extern "C" type Raw;
+extern "C" fn some_http_new(
+    request: bool, head: bool, metadata: usize, body: usize, capacity: usize
+) -> Raw no_park model {
+    model_unknown::<Raw>()
+}
+extern "C" fn some_http_free(p: Raw) -> void no_park model {}
+extern "C" fn some_http_feed(
+    p: Raw, data: &[u8], @emit: fn(i32, usize, usize) -> i32
+) -> i64 no_park model {
+    while (model_unknown::<bool>()) {
+        let _ = emit(model_unknown::<i32>(), model_unknown::<usize>(), model_unknown::<usize>());
+    }
+    model_unknown::<i64>()
+}
+
+struct Parser { raw: Raw; }
+drop(p: &mut Parser) { unsafe { some_http_free((*p).raw); } }
+
+struct Message {
+    method: Array<u8>;
+    target: Array<u8>;
+    status: u16;
+    reason: Array<u8>;
+    field: Header;
+    headers: Array<Header>;
+    trailers: Array<Header>;
+    body: Array<u8>;
+    keep_alive: bool;
+}
+
+fn message() -> Message {
+    Message {
+        method: array::<u8>(), target: array::<u8>(), status: 0, reason: array::<u8>(),
+        field: header("", ""), headers: array::<Header>(), trailers: array::<Header>(),
+        body: array::<u8>(), keep_alive: false,
+    }
+}
+
+fn finish_field(m: &mut Message, trailer: bool) -> i32 {
+    let @h = move (*m).field;
+    (*m).field = header("", "");
+    // llhttp removes leading optional whitespace. Trim the trailing bytes here.
+    let @n = len(&h.value[..]);
+    while (n > 0 && (h.value[n-1] == 32 || h.value[n-1] == 9)) {
+        n -= 1;
+        let _ = remove(&mut h.value, n);
+    }
+    if (trailer) {
+        let name = &h.name[..];
+        if (equal_ascii(name, "Transfer-Encoding") || equal_ascii(name, "Content-Length") ||
+            equal_ascii(name, "Host") || equal_ascii(name, "Connection") ||
+            equal_ascii(name, "Trailer") || equal_ascii(name, "Upgrade")) { return -1; }
+        drop name;
+        push(&mut (*m).trailers, move h);
+    } else {
+        push(&mut (*m).headers, move h);
+    }
+    0
+}
+
+fn check_headers(m: &Message) -> i32 {
+    let request = len(&(*m).method[..]) > 0;
+    if (request && !syntax::target(&(*m).method[..], &(*m).target[..])) { return -2; }
+    let @host = false;
+    let @chunked = false;
+    for (h in &(*m).headers[..]) {
+        let name = &(*h).name[..];
+        let value = &(*h).value[..];
+        if (request && equal_ascii(name, "Host")) {
+            if (host || !syntax::host(value)) { return -1; }
+            host = true;
+        }
+        if (request && equal_ascii(name, "Expect")) { return -2; }
+        if (equal_ascii(name, "Transfer-Encoding")) {
+            if (chunked || !equal_ascii(value, "chunked")) { return -2; }
+            chunked = true;
+        }
+    }
+    if (request && !host) { return -1; }
+    0
+}
+
+// The shim reports offsets in this feed, including when a token spans reads.
+fn event(m: &mut Message, bytes: &[u8], kind: i32, start: usize, n: usize) -> i32 {
+    if (kind == 6 || kind == 7) { return finish_field(m, kind == 7); }
+    if (kind == 8) { return check_headers(&*m); }
+    if (kind == 10) {
+        (*m).status = start as u16;
+        (*m).keep_alive = n != 0;
+        return 0;
+    }
+    let part = &bytes[start..start+n];
+    if (kind == 1) { decimal::bytes(&mut (*m).method, part); }
+    else if (kind == 2) { decimal::bytes(&mut (*m).target, part); }
+    else if (kind == 3) { decimal::bytes(&mut (*m).reason, part); }
+    else if (kind == 4) { decimal::bytes(&mut (*m).field.name, part); }
+    else if (kind == 5) { decimal::bytes(&mut (*m).field.value, part); }
+    else if (kind == 9) { decimal::bytes(&mut (*m).body, part); }
+    else { return -1; }
+    0
+}
+
+fn feed(p: &Parser, m: &mut Message, data: &[u8]) -> Result<Option<usize>, Error> {
+    let code = unsafe {
+        some_http_feed((*p).raw, data, |kind, start, n| with (out = &mut *m, bytes = data) {
+            event(&mut *out, bytes, kind, start, n)
+        })
+    };
+    if (code > 0) { return Result::Ok(Option::Some((code - 1) as usize)); }
+    if (code == 0) { return Result::Ok(Option::None); }
+    if (code == -2) { return Result::Err(Error::Unsupported); }
+    if (code == -3) { return Result::Err(Error::MetadataTooLarge); }
+    if (code == -4) { return Result::Err(Error::BodyTooLarge); }
+    if (code == -5) { return Result::Err(Error::UnexpectedEof); }
+    Result::Err(Error::InvalidMessage)
+}
+
+fn parser(request: bool, method: &[u8], limits: Limits, capacity: usize) -> Result<Parser, Error> {
+    if (!request && !syntax::token(method)) { return Result::Err(Error::InvalidMessage); }
+    if (str::equal(method, "CONNECT")) { return Result::Err(Error::Unsupported); }
+    let raw = unsafe {
+        some_http_new(request, str::equal(method, "HEAD"), limits.metadata, limits.body, capacity)
+    };
+    if (ffi_is_null(raw)) { return Result::Err(Error::AllocationFailed); }
+    Result::Ok(Parser { raw: raw })
+}
+
+fn request(m: Message) -> Request {
+    Request {
+        method: move m.method, target: move m.target, headers: move m.headers,
+        trailers: move m.trailers, body: move m.body, keep_alive: m.keep_alive,
+    }
+}
+
+fn response(m: Message) -> Response {
+    Response {
+        status: m.status, reason: move m.reason, headers: move m.headers,
+        trailers: move m.trailers, body: move m.body, keep_alive: m.keep_alive,
+    }
+}
+
+// Bound the work before each metadata limit check just as in a stream read.
+fn parse(data: &[u8], request: bool, method: &[u8]) -> Result<Message, Error> {
+    let capacity = if (len(data) > 4096) { 4096 } else { len(data) };
+    let p = parser(request, method, defaults(), capacity)?;
+    let @m = message();
+    let @start: usize = 0;
+    while (true) {
+        let end = if (len(data) - start > capacity) { start + capacity } else { len(data) };
+        match (feed(&p, &mut m, &data[start..end])?) {
+            Option::None => { start = end; },
+            Option::Some(used) => {
+                if (start + used != len(data)) { return Result::Err(Error::InvalidMessage); }
+                return Result::Ok(move m);
+            },
+        }
+    }
+    abort()
+}
+
+export fn parse_request(data: &[u8]) -> Result<Request, Error> {
+    Result::Ok(request(parse(data, true, "")?))
+}
+
+export fn parse_response(method: &[u8], data: &[u8]) -> Result<Response, Error> {
+    Result::Ok(response(parse(data, false, method)?))
+}
+
+fn read_message<E>(
+    r: &mut Reader, request: bool, method: &[u8], @read: fn(&mut [u8]) -> Result<usize, E>
+) -> Result<Option<Message>, ReadError<E>> {
+    // A failed partial message must never be the start of the next message.
+    let previous = (*r).state;
+    (*r).state = State::Closed;
+    let @started = false;
+    let reusable = match (previous) {
+        State::Ready => true,
+        State::AwaitingFinal(keep_alive) => {
+            if (request) { return Result::Err(ReadError::Http(Error::InvalidMessage)); }
+            started = true;
+            keep_alive
+        },
+        State::Closed => { return Result::Ok(Option::None); },
+    };
+    let parser = match (parser(request, method, (*r).limits, len(&(*r).buffer[..]))) {
+        Result::Ok(p) => move p,
+        Result::Err(e) => { return Result::Err(ReadError::Http(e)); },
+    };
+    let @m = message();
+    while (true) {
+        if ((*r).begin == (*r).end) {
+            let n = match (read(&mut (*r).buffer[..])) {
+                Result::Ok(n) => n,
+                Result::Err(e) => { return Result::Err(ReadError::Transport(move e)); },
+            };
+            if (n > len(&(*r).buffer[..])) { return Result::Err(ReadError::Http(Error::InvalidRead)); }
+            if (n == 0 && !started) { return Result::Ok(Option::None); }
+            (*r).begin = 0;
+            (*r).end = n;
+        }
+        started = true;
+        match (feed(&parser, &mut m, &(*r).buffer[(*r).begin..(*r).end])) {
+            Result::Ok(Option::Some(used)) => {
+                (*r).begin += used;
+                m.keep_alive = reusable && m.keep_alive;
+                if (!request && m.status < 200) {
+                    (*r).state = State::AwaitingFinal(m.keep_alive);
+                } else if (m.keep_alive) {
+                    (*r).state = State::Ready;
+                }
+                return Result::Ok(Option::Some(move m));
+            },
+            Result::Ok(Option::None) => { (*r).begin = (*r).end; },
+            Result::Err(e) => { return Result::Err(ReadError::Http(e)); },
+        }
+    }
+    abort()
+}
+
+export fn read_request<E>(
+    r: &mut Reader, read: fn(&mut [u8]) -> Result<usize, E>
+) -> Result<Option<Request>, ReadError<E>> {
+    match (read_message(r, true, "", move read)?) {
+        Option::Some(m) => Result::Ok(Option::Some(request(move m))),
+        Option::None => Result::Ok(Option::None),
+    }
+}
+
+export fn read_response<E>(
+    r: &mut Reader, method: &[u8], read: fn(&mut [u8]) -> Result<usize, E>
+) -> Result<Option<Response>, ReadError<E>> {
+    match (read_message(r, false, method, move read)?) {
+        Option::Some(m) => Result::Ok(Option::Some(response(move m))),
+        Option::None => Result::Ok(Option::None),
+    }
+}

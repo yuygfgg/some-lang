@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+name = "http"
+kind = "stdlib"
+
+[some.exports]
+"/http" = "http.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_http"

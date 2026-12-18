@@ -7,12 +7,20 @@
 
 enum sl_io_kind { SL_IO_READ, SL_IO_WRITE, SL_IO_OPEN, SL_IO_CLOSE, SL_IO_READABLE, SL_IO_WRITABLE };
 
+// Distinct from a negative OS errno, including ETIMEDOUT from the peer.
+#define SL_IO_TIMED_OUT INT32_MIN
+
+uint64_t sl_std_deadline_after_ms(uint32_t delay);
+bool sl_std_deadline_expired(uint64_t deadline);
+uint64_t sl_io_remaining_ns(uint64_t deadline);
+
 typedef struct sl_io_request {
     void *done;
     enum sl_io_kind kind;
     int fd;
     void *bytes;
     size_t size;
+    uint64_t deadline; /* Absolute monotonic nanoseconds, zero for no deadline. */
     int64_t result;
 #ifdef __linux__
     struct sl_io_request *next; /* Linux file worker queue. */

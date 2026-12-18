@@ -1,0 +1,143 @@
+import /fmt/decimal as decimal;
+import /string as str;
+import ./syntax as syntax;
+import ./message;
+
+fn write_field(out: &mut Array<u8>, name: &[u8], value: &[u8]) -> void {
+    decimal::bytes(out, name);
+    decimal::bytes(out, ": ");
+    decimal::bytes(out, value);
+    decimal::bytes(out, "\r\n");
+}
+
+enum Framing { Empty, Fixed(usize), Chunked }
+
+fn finish_head(out: &mut Array<u8>, headers: &[Header], framing: Framing) -> Result<void, Error> {
+    for (h in headers) {
+        let name = &(*h).name[..];
+        let value = &(*h).value[..];
+        if (!syntax::token(name) || !syntax::field_value(value) ||
+            equal_ascii(name, "Content-Length") || equal_ascii(name, "Transfer-Encoding") ||
+            equal_ascii(name, "Host")) { return Result::Err(Error::InvalidMessage); }
+        if (equal_ascii(name, "Trailer") || equal_ascii(name, "Upgrade") ||
+            equal_ascii(name, "Expect")) { return Result::Err(Error::Unsupported); }
+        write_field(out, name, value);
+    }
+    match (framing) {
+        Framing::Empty => {},
+        Framing::Fixed(n) => {
+            decimal::bytes(out, "Content-Length: ");
+            decimal::write_unsigned(out, n as u64);
+            decimal::bytes(out, "\r\n");
+        },
+        Framing::Chunked => write_field(out, "Transfer-Encoding", "chunked"),
+    }
+    decimal::bytes(out, "\r\n");
+    Result::Ok(())
+}
+
+fn request_head(
+    method: &[u8], target: &[u8], host: &[u8], headers: &[Header], framing: Framing
+) -> Result<Array<u8>, Error> {
+    if (!syntax::token(method) || !syntax::host(host) || !syntax::target(method, target)) {
+        return Result::Err(Error::InvalidMessage);
+    }
+    if (str::equal(method, "CONNECT")) { return Result::Err(Error::Unsupported); }
+    if (str::equal(method, "TRACE")) {
+        match (framing) {
+            Framing::Empty => {},
+            _ => { return Result::Err(Error::InvalidMessage); },
+        }
+    }
+    let @out = array::<u8>();
+    decimal::bytes(&mut out, method);
+    push(&mut out, 32);
+    decimal::bytes(&mut out, target);
+    decimal::bytes(&mut out, " HTTP/1.1\r\n");
+    write_field(&mut out, "Host", host);
+    finish_head(&mut out, headers, framing)?;
+    Result::Ok(move out)
+}
+
+export fn encode_request(
+    method: &[u8], target: &[u8], host: &[u8], headers: &[Header], body: &[u8]
+) -> Result<Array<u8>, Error> {
+    let framed = len(body) > 0 || str::equal(method, "POST") ||
+        str::equal(method, "PUT") || str::equal(method, "PATCH");
+    let framing = if (framed) { Framing::Fixed(len(body)) } else { Framing::Empty };
+    let @out = request_head(method, target, host, headers, framing)?;
+    decimal::bytes(&mut out, body);
+    Result::Ok(move out)
+}
+
+fn response_head(
+    status: u16, reason: &[u8], headers: &[Header], framing: Framing
+) -> Result<Array<u8>, Error> {
+    if (status < 100 || status > 599 || !syntax::field_value(reason)) {
+        return Result::Err(Error::InvalidMessage);
+    }
+    if (status == 101) { return Result::Err(Error::Unsupported); }
+    let @out = array::<u8>();
+    decimal::bytes(&mut out, "HTTP/1.1 ");
+    decimal::write_unsigned(&mut out, status as u64);
+    push(&mut out, 32);
+    decimal::bytes(&mut out, reason);
+    decimal::bytes(&mut out, "\r\n");
+    finish_head(&mut out, headers, framing)?;
+    Result::Ok(move out)
+}
+
+fn forbids_body(status: u16) -> bool {
+    status < 200 || status == 204 || status == 205 || status == 304
+}
+
+export fn encode_head_response(
+    status: u16, reason: &[u8], headers: &[Header], length: usize
+) -> Result<Array<u8>, Error> {
+    if (forbids_body(status) && length != 0) { return Result::Err(Error::InvalidMessage); }
+    let framing = if (forbids_body(status) && status != 205) {
+        Framing::Empty
+    } else {
+        Framing::Fixed(length)
+    };
+    response_head(status, reason, headers, framing)
+}
+
+export fn encode_response(
+    status: u16, reason: &[u8], headers: &[Header], body: &[u8]
+) -> Result<Array<u8>, Error> {
+    let @out = encode_head_response(status, reason, headers, len(body))?;
+    decimal::bytes(&mut out, body);
+    Result::Ok(move out)
+}
+
+export fn encode_chunked_request(
+    method: &[u8], target: &[u8], host: &[u8], headers: &[Header]
+) -> Result<Array<u8>, Error> {
+    request_head(method, target, host, headers, Framing::Chunked)
+}
+
+export fn encode_chunked_response(
+    status: u16, reason: &[u8], headers: &[Header]
+) -> Result<Array<u8>, Error> {
+    if (forbids_body(status)) { return Result::Err(Error::InvalidMessage); }
+    response_head(status, reason, headers, Framing::Chunked)
+}
+
+export fn encode_chunk(data: &[u8]) -> Result<Array<u8>, Error> {
+    if (len(data) == 0) { return Result::Err(Error::InvalidMessage); }
+    let @out = array::<u8>();
+    let digits = "0123456789abcdef";
+    let @place: usize = 1;
+    while (place <= len(data) / 16) { place *= 16; }
+    while (place != 0) {
+        push(&mut out, digits[(len(data) / place) % 16]);
+        place /= 16;
+    }
+    decimal::bytes(&mut out, "\r\n");
+    decimal::bytes(&mut out, data);
+    decimal::bytes(&mut out, "\r\n");
+    Result::Ok(move out)
+}
+
+export fn end_chunks() -> &[u8] { "0\r\n\r\n" }

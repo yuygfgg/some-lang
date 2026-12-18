@@ -31,8 +31,17 @@ kind = "stdlib"
 "/utf8/encoding" = "utf8/encoding.lang"
 "/wait" = "wait/wait.lang"
 
+[dependencies.crypto]
+path = "crypto"
+
+[dependencies.http]
+path = "http"
+
 [dependencies.net]
 path = "net"
 
 [dependencies.sqlite]
 path = "sqlite"
+
+[dependencies.tls]
+path = "tls"

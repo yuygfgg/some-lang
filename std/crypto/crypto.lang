@@ -1,0 +1,116 @@
+import ./raw as c;
+
+export enum Hash { Sha256, Sha384, Sha512 }
+export enum Error { InvalidKeyLength, InvalidOutputLength, Backend }
+
+fn bits(algorithm: Hash) -> u32 {
+    match (algorithm) {
+        Hash::Sha256 => 256,
+        Hash::Sha384 => 384,
+        Hash::Sha512 => 512,
+    }
+}
+
+export fn digest_size(algorithm: Hash) -> usize = .digest_size {
+    (bits(algorithm) / 8) as usize
+}
+
+fn buffer(size: usize) -> Array<u8> {
+    let @out = array::<u8>();
+    for (i in 0..size) { push(&mut out, 0); }
+    move out
+}
+
+export struct Hasher {
+    private raw: c::Computation;
+    private size: usize;
+    private failed: bool;
+}
+export struct Hmac { private state: Hasher; }
+
+drop(state: &mut Hasher) { unsafe { c::some_crypto_free((*state).raw); } }
+
+fn start(algorithm: Hash, raw: c::Computation) -> Result<Hasher, Error> {
+    if (ffi_is_null(raw)) { return Result::Err(Error::Backend); }
+    Result::Ok(Hasher { raw: raw, size: digest_size(algorithm), failed: false })
+}
+
+export fn new_hash(algorithm: Hash) -> Result<Hasher, Error> {
+    start(algorithm, unsafe { c::some_crypto_hash(bits(algorithm)) })
+}
+
+export fn new_hmac(algorithm: Hash, key: &[u8]) -> Result<Hmac, Error> {
+    if (len(key) == 0 || len(key) > 8192) { return Result::Err(Error::InvalidKeyLength); }
+    let raw = unsafe { c::some_crypto_hmac(bits(algorithm), key) };
+    Result::Ok(Hmac { state: start(algorithm, raw)? })
+}
+
+export interface<T> fn update(state: &mut T, data: &[u8]) -> Result<void, Error> = .update;
+impl update(state: &mut Hasher, data: &[u8]) -> Result<void, Error> {
+    if ((*state).failed) { return Result::Err(Error::Backend); }
+    if (!unsafe { c::some_crypto_update((*state).raw, data) }) {
+        (*state).failed = true;
+        return Result::Err(Error::Backend);
+    }
+    Result::Ok(())
+}
+impl update(state: &mut Hmac, data: &[u8]) -> Result<void, Error> {
+    update(&mut (*state).state, data)
+}
+
+export interface<T> fn finish(state: T) -> Result<Array<u8>, Error> = .finish;
+impl finish(state: Hasher) -> Result<Array<u8>, Error> {
+    if (state.failed) { return Result::Err(Error::Backend); }
+    let @out = buffer(state.size);
+    if (!unsafe { c::some_crypto_finish(state.raw, &mut out[..]) }) {
+        return Result::Err(Error::Backend);
+    }
+    Result::Ok(move out)
+}
+impl finish(state: Hmac) -> Result<Array<u8>, Error> { finish(move state.state) }
+
+export fn verify(state: Hmac, tag: &[u8]) -> Result<bool, Error> = .verify {
+    if (state.state.failed) { return Result::Err(Error::Backend); }
+    let code = unsafe { c::some_crypto_verify(state.state.raw, tag) };
+    if (code < 0) { return Result::Err(Error::Backend); }
+    Result::Ok(code == 1)
+}
+
+export fn hash(algorithm: Hash, data: &[u8]) -> Result<Array<u8>, Error> {
+    let @state = new_hash(algorithm)?;
+    update(&mut state, data)?;
+    finish(move state)
+}
+
+export fn hmac(algorithm: Hash, key: &[u8], data: &[u8]) -> Result<Array<u8>, Error> {
+    let @state = new_hmac(algorithm, key)?;
+    update(&mut state, data)?;
+    finish(move state)
+}
+
+export fn verify_hmac(algorithm: Hash, key: &[u8], data: &[u8], tag: &[u8]) -> Result<bool, Error> {
+    let @state = new_hmac(algorithm, key)?;
+    update(&mut state, data)?;
+    verify(move state, tag)
+}
+
+export fn hkdf(algorithm: Hash, secret: &[u8], salt: &[u8], info: &[u8], size: usize) -> Result<Array<u8>, Error> {
+    if (len(salt) > 8192) { return Result::Err(Error::InvalidKeyLength); }
+    if (size > 255 * digest_size(algorithm)) { return Result::Err(Error::InvalidOutputLength); }
+    let @out = buffer(size);
+    if (!unsafe { c::some_crypto_hkdf(bits(algorithm), secret, salt, info, &mut out[..]) }) {
+        return Result::Err(Error::Backend);
+    }
+    Result::Ok(move out)
+}
+
+export fn fill_random(dst: &mut [u8]) -> Result<void, Error> {
+    if (!unsafe { c::some_crypto_random(&mut *dst) }) { return Result::Err(Error::Backend); }
+    Result::Ok(())
+}
+
+export fn random_bytes(size: usize) -> Result<Array<u8>, Error> {
+    let @out = buffer(size);
+    fill_random(&mut out[..])?;
+    Result::Ok(move out)
+}

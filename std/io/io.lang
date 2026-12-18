@@ -2,13 +2,30 @@ import ../runtime/task_abi as task;
 import ./bytes as bytes;
 export import ./error;
 
+export struct Deadline { private when: u64; }
+
 // The reference keeps the file borrowed until the last copy of its Fd expires.
-export struct Fd { private raw: i32; private owner: Option<&File>; }
+export struct Fd { private raw: i32; private owner: Option<&File>; private deadline: Deadline; }
 export struct File { private raw: i32; }
 
-export fn stdin() -> Fd { Fd { raw: 0, owner: Option::None } }
-export fn stdout() -> Fd { Fd { raw: 1, owner: Option::None } }
-export fn stderr() -> Fd { Fd { raw: 2, owner: Option::None } }
+export fn no_deadline() -> Deadline { Deadline { when: 0 } }
+export fn deadline_after_ms(delay: u32) -> Deadline {
+    Deadline { when: unsafe { task::sl_std_deadline_after_ms(delay) } }
+}
+export fn expired(deadline: Deadline) -> bool {
+    deadline.when != 0 && unsafe { task::sl_std_deadline_expired(deadline.when) }
+}
+export fn with_deadline(@fd: Fd, deadline: Deadline) -> Fd {
+    fd.deadline = deadline;
+    fd
+}
+
+fn standard(raw: i32) -> Fd {
+    Fd { raw: raw, owner: Option::None, deadline: no_deadline() }
+}
+export fn stdin() -> Fd { standard(0) }
+export fn stdout() -> Fd { standard(1) }
+export fn stderr() -> Fd { standard(2) }
 
 fn file_result(raw: i32) -> Result<File, IoError> {
     if (raw < 0) { return Result::Err(IoError::Os(-raw)); }
@@ -33,8 +50,8 @@ export fn acquire(init: fn(FdSlot) -> void) -> Result<File, IoError> {
 export fn raw_fd(file: &File) -> i32 { (*file).raw }
 
 fn wait_fd(fd: Fd, writable: bool) -> Result<void, IoError> {
-    let code = unsafe { task::sl_std_fd_wait(fd.raw, writable) };
-    if (code < 0) { return Result::Err(IoError::Os(-code)); }
+    let code = unsafe { task::sl_std_fd_wait(fd.raw, writable, fd.deadline.when) };
+    let _ = bytes::count(code as i64)?;
     Result::Ok(())
 }
 export fn wait_readable(fd: Fd) -> Result<void, IoError> { wait_fd(fd, false) }
@@ -44,7 +61,9 @@ export fn open_read(path: &[u8]) -> Result<File, IoError> { open_mode(path, 0) }
 export fn create(path: &[u8]) -> Result<File, IoError> { open_mode(path, 1) }
 export fn append(path: &[u8]) -> Result<File, IoError> { open_mode(path, 2) }
 
-export fn descriptor(file: &File) -> Fd { Fd { raw: (*file).raw, owner: Option::Some(file) } }
+export fn descriptor(file: &File) -> Fd {
+    Fd { raw: (*file).raw, owner: Option::Some(file), deadline: no_deadline() }
+}
 
 fn close_file(file: &mut File) -> i32 {
     let fd = (*file).raw;
@@ -63,19 +82,21 @@ export fn close(@file: File) -> Result<void, IoError> {
 
 // A short read leaves the rest of dst intact. A terminal timeout can return zero.
 export fn read(fd: Fd, dst: &mut [u8]) -> Result<usize, IoError> {
-    bytes::count(unsafe { task::sl_std_fd_read(fd.raw, dst) })
+    bytes::count(unsafe { task::sl_std_fd_read(fd.raw, dst, fd.deadline.when) })
 }
 
-fn write_raw(raw: i32, src: &[u8]) -> Result<usize, IoError> {
-    bytes::count(unsafe { task::sl_std_fd_write(raw, src) })
+fn write_raw(raw: i32, src: &[u8], deadline: Deadline) -> Result<usize, IoError> {
+    bytes::count(unsafe { task::sl_std_fd_write(raw, src, deadline.when) })
 }
 
 export fn write(fd: Fd, src: &[u8]) -> Result<usize, IoError> {
-    write_raw(fd.raw, src)
+    write_raw(fd.raw, src, fd.deadline)
 }
 
 export fn write_all(fd: Fd, src: &[u8]) -> Result<void, IoError> {
-    bytes::write_all_with(src, |part: &[u8]| with (raw = fd.raw) { write_raw(raw, part) })
+    bytes::write_all_with(src, |part: &[u8]| with (raw = fd.raw, end = fd.deadline) {
+        write_raw(raw, part, end)
+    })
 }
 
 export fn read_exact(fd: Fd, dst: &mut [u8]) -> Result<void, IoError> {

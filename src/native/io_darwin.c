@@ -22,34 +22,62 @@ static void initialize(void) {
 typedef struct {
     sl_io_request *request;
     dispatch_source_t source;
+    dispatch_source_t timer;
+    unsigned pending;
     bool socket;
 } watcher;
 
 static void cancelled(void *context) {
     watcher *w = context;
-    // Cancellation is the first point at which the caller can close and
-    // reuse the descriptor monitored by this dispatch source.
+    // Both sources use the serial reactor. Drain both cancellation handlers
+    // before releasing the caller's buffer or letting it reuse the fd.
+    if (--w->pending != 0) return;
     sl_io_request *r = w->request;
     dispatch_release(w->source);
+    if (w->timer) dispatch_release(w->timer);
     free(w);
     sl_io_complete(r, r->result);
+}
+
+static void finish(watcher *w, int64_t result) {
+    w->request->result = result;
+    dispatch_source_cancel(w->source);
+    if (w->timer) dispatch_source_cancel(w->timer);
 }
 
 static void ready(void *context) {
     watcher *w = context;
     if (dispatch_source_testcancel(w->source)) return;
-    sl_io_request *r = w->request;
     bool retry = false;
-    r->result = (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE)
-        ? 0 : sl_io_try_stream(r, w->socket, &retry);
-    if (retry) return;
-    dispatch_source_cancel(w->source);
+    int64_t result = sl_io_try_stream(w->request, w->socket, &retry);
+    if (!retry) finish(w, result);
+}
+
+static void check_deadline(void *context) {
+    watcher *w = context;
+    if (dispatch_source_testcancel(w->source)) return;
+    uint64_t remaining = sl_io_remaining_ns(w->request->deadline);
+    if (remaining == 0) {
+        finish(w, SL_IO_TIMED_OUT);
+        return;
+    }
+    // Dispatch may deliver a timer early. Always recheck the absolute time.
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)remaining);
+    dispatch_source_set_timer(w->timer, when, DISPATCH_TIME_FOREVER, 0);
+}
+
+static void activate(watcher *w, dispatch_source_t source, dispatch_function_t handler) {
+    ++w->pending;
+    dispatch_set_context(source, w);
+    dispatch_source_set_event_handler_f(source, handler);
+    dispatch_source_set_cancel_handler_f(source, cancelled);
+    dispatch_resume(source);
 }
 
 static void watch(sl_io_request *r, bool socket) {
     dispatch_source_type_t type = r->kind == SL_IO_READ || r->kind == SL_IO_READABLE
         ? DISPATCH_SOURCE_TYPE_READ : DISPATCH_SOURCE_TYPE_WRITE;
-    watcher *w = malloc(sizeof(*w));
+    watcher *w = calloc(1, sizeof(*w));
     if (!w) {
         sl_io_complete(r, -ENOMEM);
         return;
@@ -62,10 +90,15 @@ static void watch(sl_io_request *r, bool socket) {
     }
     w->request = r;
     w->socket = socket;
-    dispatch_set_context(w->source, w);
-    dispatch_source_set_event_handler_f(w->source, ready);
-    dispatch_source_set_cancel_handler_f(w->source, cancelled);
-    dispatch_resume(w->source);
+    activate(w, w->source, ready);
+    if (!r->deadline) return;
+    w->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, reactor);
+    if (!w->timer) {
+        finish(w, -ENOMEM);
+        return;
+    }
+    activate(w, w->timer, check_deadline);
+    check_deadline(w);
 }
 
 static void *blocking_operation(void *context) {

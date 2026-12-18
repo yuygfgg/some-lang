@@ -11,8 +11,10 @@ result and failure conditions. For a narrower import, see
 | --- | --- | --- |
 | [Built-ins](prelude/builtins/README.md) | Manage values, collections, matrices and tasks without an import | [Arrays](prelude/builtins/README.md#arrays-and-boxes) · [Slices](prelude/builtins/README.md#exclusive-slices) · [Rows](prelude/builtins/README.md#matrix-ownership) · [Tasks](prelude/builtins/README.md#tasks-and-cancellation) · [Atomics](prelude/builtins/README.md#atomic-cells) |
 | [Prelude and `/clone`](prelude/README.md) | Copy values and write simple output | [`clone`](prelude/README.md#clone) · [`print`](prelude/README.md#print) · [`print_i64`](prelude/README.md#print_i64) |
+| [`/crypto`](crypto/README.md) | Hash bytes and authenticate messages | [`hash`](crypto/README.md#hash) · [`verify_hmac`](crypto/README.md#verify_hmac) · [`hkdf`](crypto/README.md#hkdf) · [`random_bytes`](crypto/README.md#random_bytes) |
 | [`/fmt`](fmt/README.md) | Format values or implement a formatter | [Input forms](fmt/README.md#println) · [`write_fmt`](fmt/README.md#write_fmt) · [`Format`](fmt/README.md#format-interface) |
-| [`/io`](io/README.md) | Open files and transfer bytes | [Open modes](io/README.md#open-and-close-files) · [Transfers](io/README.md#transfer-a-slice) · [Errors](io/README.md#ioerror-enum) |
+| [`/http`](http/README.md) | Read and encode HTTP/1.1 messages | [Parsing](http/README.md#parse-one-message) · [Reading](http/README.md#read-from-a-connection) · [Encoding](http/README.md#encode-a-complete-message) · [Chunks](http/README.md#send-data-in-chunks) |
+| [`/io`](io/README.md) | Open files and transfer bytes | [Open modes](io/README.md#open-and-close-files) · [Transfers](io/README.md#transfer-a-slice) · [Deadlines](io/README.md#io-deadlines) · [Errors](io/README.md#ioerror-enum) |
 | [`/iter`](iter/README.md) | Adapt an iterator or consume it | [`map`](iter/README.md#map) · [`take`](iter/README.md#take) · [`fold`](iter/README.md#fold) |
 | [`/json`](json/README.md) | Exchange typed JSON | [`parse`](json/README.md#parse) · [`to_string`](json/README.md#to_string) · [`derive`](json/README.md#derive) · [Wire types](json/README.md#wire-representation) |
 | [`/meta`](meta/README.md) | Inspect and transform source at compile time | [Quotation](meta/README.md#quote) · [Syntax](meta/README.md#parse-syntax) · [Declarations](meta/README.md#type-declarations) |
@@ -21,6 +23,7 @@ result and failure conditions. For a narrower import, see
 | [`/sql`](sql/README.md) | Compose typed queries | [Tables](sql/README.md#table) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
 | [`/sqlite`](sqlite/README.md) | Store rows in a file or memory | [Connections](sqlite/README.md#connections) · [Bindings](sqlite/README.md#bind-values) · [Columns](sqlite/README.md#columns-and-storage-classes) · [Checked SQL](sqlite/checked.md) |
 | [`/string`](string/README.md) | Own UTF-8 text and edit it | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [Comparison](string/README.md#compare-byte-slices) |
+| [`/tls`](tls/README.md) | Secure a TCP stream with TLS 1.3 | [Handshake settings](tls/README.md#handshake-settings) · [Connections](tls/README.md#tls-connections) · [Deadlines](tls/README.md#deadlines) · [HTTPS example](../examples/https_digest.lang) |
 | [`/unicode`](unicode/README.md) | Inspect code points and names | [Properties](unicode/README.md#scalar-tests) · [`lookup`](unicode/README.md#lookup) · [Case](unicode/README.md#case-mapping-and-comparison) |
 | [`/unwrap`](unwrap/README.md) | Extract payloads or supply defaults | [`Option`](unwrap/README.md#option-methods) · [`Result`](unwrap/README.md#result-methods) |
 | [`/utf8`](utf8/README.md) | Decode, validate or encode scalars | [`decode`](utf8/README.md#decode) · [`validate`](utf8/README.md#validate) · [`append_scalar`](utf8/README.md#append_scalar) |
@@ -82,7 +85,8 @@ Follow the links for the full signatures and the meaning of each parameter.
 
 Save a complete example as `main.lang` and run `some-lang run main.lang`.
 When a page names an auxiliary file, place it beside `main.lang`. To check
-all module examples from the repository root after a release build, run
+all module examples from the repository root, build the release compiler
+and [set up Botan](../docs/cli.md#botan-for-crypto-and-tls). Then run
 
 ```sh
 python3 tools/test-tutorial.py std/*/README.md std/sqlite/checked.md

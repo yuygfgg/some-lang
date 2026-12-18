@@ -1,0 +1,31 @@
+import /fmt as fmt;
+import /net as net;
+import /tls as tls;
+import /unwrap;
+import ./common;
+
+fn main() -> void {
+    let options = tls::Options { alpn: &[], session_cache: 0 };
+    let ca = load("ca.pem");
+    let chain = load("server.pem");
+    let key = load("server.key");
+    let expired = load("expired.pem");
+    match (tls::client(tls::Trust::Roots(""), options)) {
+        Result::Err(tls::TlsError::InvalidConfig) => {}, _ => abort(),
+    }
+    match (tls::server(&chain[..], "no private key", options)) {
+        Result::Err(tls::TlsError::InvalidConfig) => {}, _ => abort(),
+    }
+    match (tls::server(&ca[..], &key[..], options)) {
+        Result::Err(tls::TlsError::InvalidConfig) => {}, _ => abort(),
+    }
+    let client = tls::client(tls::Trust::Roots(&ca[..]), options).unwrap();
+    let stale = tls::server(&expired[..], &key[..], options).unwrap();
+    let (a,b) = pair();
+    match (tls::connect(&client, move a, "")) {
+        Result::Err(tls::TlsError::InvalidConfig) => {}, _ => abort(),
+    }
+    net::close(move b).unwrap();
+    reject(&client, &stale, "localhost");
+    @(fmt::println) { "ok" };
+}
