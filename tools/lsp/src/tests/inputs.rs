@@ -52,15 +52,20 @@ fn route_handlers_are_usable_before_execution_and_with_execution_disabled() {
         );
         for (name, file) in [
             ("web::Rep", "reply.lang"),
-            ("db::query_wi", "checked.lang"),
-            ("schema::dd", "schema.lang"),
+            ("@(tabl", "derive.lang"),
+            ("order_by_des", "query.lang"),
+            ("@(quer", "syntax.lang"),
+            ("db::tabl", "driver.lang"),
+            ("db::last_insert_ro", "database.lang"),
+            (".inser", "table.lang"),
+            (".delete_whe", "query.lang"),
             ("conn = datab", "app.lang"),
         ] {
             let location = s.definition(after(&s, name)).unwrap();
             assert!(location.uri.path().ends_with(file), "{name}: {location:?}");
         }
         assert_eq!(
-            s.definition(after(&s, "db::changes(&con"))
+            s.definition(after(&s, ".execute(&con"))
                 .unwrap()
                 .range
                 .start,
@@ -70,13 +75,48 @@ fn route_handlers_are_usable_before_execution_and_with_execution_disabled() {
             )
             .unwrap()
         );
-        assert!(s.definition(after(&s, "FROM not")).is_none());
-        assert!(labels(&s, "SELECT id").is_empty());
-        assert!(!tokens.iter().any(|(text, ..)| text.contains("SELECT")));
+        assert!(s.definition(after(&s, "from note in not")).is_none());
+        assert!(labels(&s, "where note.id").is_empty());
+        assert!(!tokens.iter().any(|(text, ..)| text.contains("where note")));
         assert!(tokens
             .iter()
             .any(|(text, ty, _)| text == "\"ok\"" && ty == "string"));
     }
+}
+
+#[test]
+fn query_predicates_keep_the_range_variable_inside_generated_parentheses() {
+    let s = check(
+        r#"import /sql;
+import /sqlite as db;
+@(table)
+struct Item { id: i64; }
+fn main() -> void {
+    let wanted = 1;
+    let q = @(query) {
+        from item in items(db::SQLite {})
+        where item.id == wanted
+        select item
+    };
+}"#,
+        &[],
+    );
+    assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+    for use_site in ["where ite", "select ite"] {
+        assert_eq!(
+            s.definition(after(&s, use_site)).unwrap().range.start,
+            after(&s, "from ")
+        );
+    }
+    assert_eq!(
+        s.definition(after(&s, "where item.i")).unwrap().range.start,
+        after(&s, "struct Item { ")
+    );
+    assert_eq!(
+        s.definition(after(&s, "== want")).unwrap().range.start,
+        Position::new(5, 8)
+    );
+    assert!(!labels(&s, "};").contains(&"item".into()));
 }
 
 #[test]
@@ -236,14 +276,14 @@ fn incomplete_handlers_keep_their_scopes_and_leave_opaque_text_alone() {
         "@(group) {\r\n",
         "    @(method(\"/one\")) fn one(id: i64) -> i64 { id }\r\n",
         "    @(method(\"/two\")) fn two(id: bool) -> void {\r\n",
-        "        let value = @(query) { data() };\r\n",
+        "        let value = @(opaque) { data() };\r\n",
         "        if (/* note */ id) { data(); }\r\n",
         "        let unfinished = ",
     ));
     assert_eq!(hover(&s, "{ id"), "id: i64");
     assert_eq!(hover(&s, "note */ id"), "id: bool");
     assert_eq!(hover(&s, "id) { dat"), "fn data() -> i64");
-    assert!(s.definition(after(&s, "query) { dat")).is_none());
+    assert!(s.definition(after(&s, "opaque) { dat")).is_none());
     assert!(!s.outline().iter().any(|d| d.name == "hidden"));
     assert!(labels(&s, "let unfinished = ").contains(&"value".to_owned()));
     assert!(!labels(&s, "note").contains(&"value".to_owned()));

@@ -20,7 +20,7 @@ result and failure conditions. For a narrower import, see
 | [`/meta`](meta/README.md) | Inspect and transform source at compile time | [Quotation](meta/README.md#quote) · [Syntax](meta/README.md#parse-syntax) · [Declarations](meta/README.md#type-declarations) |
 | [`/net`](net/README.md) | Address hosts and exchange data | [Addresses](net/README.md#ip-addresses) · [TCP](net/README.md#tcp-streams) · [UDP](net/README.md#udp-datagrams) |
 | [`/regex`](regex/README.md) | Search, capture, split and replace | [`literal`](regex/README.md#literal) · [`compile`](regex/README.md#compile) · [Search](regex/README.md#search) · [Captures](regex/README.md#capture-contents) · [Replacement](regex/README.md#replacement) |
-| [`/sql`](sql/README.md) | Compose typed queries | [Tables](sql/README.md#table) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
+| [`/sql`](sql/README.md) | Create tables, query rows and write data | [Tables](sql/README.md#table) · [Table commands](sql/README.md#table-commands) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
 | [`/sqlite`](sqlite/README.md) | Store rows in a file or memory | [Connections](sqlite/README.md#connections) · [Bindings](sqlite/README.md#bind-values) · [Columns](sqlite/README.md#columns-and-storage-classes) · [Checked SQL](sqlite/checked.md) |
 | [`/string`](string/README.md) | Own UTF-8 text and edit it | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [Comparison](string/README.md#compare-byte-slices) |
 | [`/task`](task/README.md) | Collect task results or wait for a group | [Batches](task/README.md#join_all) · [Scopes](task/README.md#scope) |
@@ -60,7 +60,7 @@ A newly created iterator can take `.take(2)` directly.
 | Limit a stream of items or a query | [`iter::take`](iter/README.md#take) limits requests to a cursor. [`sql::take`](sql/README.md#take) limits a result page. |
 | Wait for a child or combine rows | [`join`](prelude/builtins/README.md#join) collects a task result. [`(move left).join(move right, on)`](sql/README.md#inner_join) builds an SQL join. |
 | Find a position in UTF-8 text | [`span`](regex/README.md#span) counts Unicode scalars in text mode. [`byte_span`](regex/README.md#byte_span) returns byte indices for slicing. |
-| Build a query from source | [`sql::query`](sql/README.md#query) transforms builder syntax. [`sqlite::query`](sqlite/README.md#query) checks a SQLite statement. |
+| Build a query from source | [`sql::query`](sql/README.md#query) translates `from … select` clauses. [`sqlite::query`](sqlite/README.md#query) checks a SQLite statement. |
 | Wait for several events or project columns | [`wait::select`](wait/README.md#select) returns a ready index. [`sql::select`](sql/README.md#select) selects the output fields. |
 
 ## Additional import paths

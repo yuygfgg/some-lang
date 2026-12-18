@@ -36,6 +36,20 @@ fn sqlite_composes_filters_joins_pages_and_aggregates() {
 }
 
 #[test]
+fn table_commands_share_the_row_mapping_and_preserve_parameter_order() {
+    fixture(
+        "writes.lang",
+        br#"CREATE TABLE IF NOT EXISTS "archived ""items""" ("id" INTEGER NOT NULL, "order" TEXT NOT NULL, "rating" INTEGER, PRIMARY KEY ("id"))
+INSERT INTO "archived ""items""" ("order") VALUES (?1)
+DELETE FROM "archived ""items""" AS t WHERE (t."id" <= ?1) AND (t."order" <> ?2)
+CREATE TABLE IF NOT EXISTS "samples" ("group_id" INTEGER NOT NULL, "active" INTEGER NOT NULL, "amount" REAL NOT NULL, "data" BLOB, PRIMARY KEY ("group_id", "active"))
+INSERT INTO `samples` (`group_id`) VALUES ($1)
+DELETE FROM `samples` AS t WHERE t.`group_id` = $1
+"#,
+    );
+}
+
+#[test]
 fn sqlite_distinguishes_null_types_errors_and_exhaustion() {
     fixture("results.lang", b"ok\n");
 }
@@ -60,6 +74,11 @@ fn mismatched_columns_dialects_and_live_cursor_loans_are_rejected() {
         fn names() -> Query<p::Preview, Column<p::Preview, str::String>> {
             scan(p::Preview {}, "users", column::<p::Preview, str::String>("name"))
         }
+        fn target() -> Table<db::SQLite, i64, Column<db::SQLite, i64>> {
+            Table::<db::SQLite, i64, Column<db::SQLite, i64>> {
+                db: db::SQLite {}, name: "users", columns: column::<db::SQLite, i64>("score"),
+            }
+        }
         fn run() -> Result<void, db::SqliteError> {
             let conn = db::open_memory()?;
     "#;
@@ -68,6 +87,20 @@ fn mismatched_columns_dialects_and_live_cursor_loans_are_rejected() {
         ("let _ = scores().where(|s| s.is_null());", "is_null"),
         ("let _ = scores().where(|s| true);", "Predicate"),
         ("let _ = scores().select(|s| 3);", "project"),
+        (r#"let _ = target().insert(|s| s, "high");"#, "bind_insert"),
+        (
+            "let _ = target().insert(|s| s, Option::Some(7));",
+            "bind_insert",
+        ),
+        (
+            "let _ = target().insert(|s| (s, s), (1, true));",
+            "bind_insert",
+        ),
+        ("let _ = target().delete_where(|s| true);", "Predicate"),
+        (
+            "let _ = scores().take(1).delete_where(|s| s.eq(1));",
+            "delete_where",
+        ),
         (r#"let _ = names().where(|s| s.db::glob("*"));"#, "glob"),
         (
             r#"let _ = scores().where(|s| s.eq(column::<p::Preview, i64>("id")));"#,

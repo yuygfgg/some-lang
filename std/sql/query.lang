@@ -1,5 +1,6 @@
 import ./dialect;
 import ./expressions;
+import ./table;
 
 struct Order { key: Field; descending: bool; }
 struct Select<D: Dialect<V = _>> {
@@ -24,6 +25,10 @@ fn source<D: Dialect<V = _>, S>(db: D, shape: S, from: Array<Part<V>>) -> Query<
 
 export fn scan<D: Dialect<V = _>, S: Projection<D, T = _>>(db: D, table: &[u8], shape: S) -> Query<D, S> {
     source(db, move shape, [Part::Name(table), Part::Text(" AS t")])
+}
+
+export fn table_query<D: Dialect<V = _>, R, S: Projection<D, R>>(table: Table<D, R, S>) -> Query<D, S> = .query {
+    scan(table.db, table.name, table.columns)
 }
 
 // Keep the current SELECT open until the next operation needs a derived
@@ -88,6 +93,14 @@ impl<D: Dialect<V = _>, S: Projection<D, T = _>> compile<D, T>(q: Query<D, S>) {
     let @fields = array::<Field>();
     let _ = project::<D, T>(q.shape, &mut fields, Relation::Input);
     render::<D, T>(q.db, assemble(move q.body, &fields[..], false))
+}
+
+export fn delete_where<D: Dialect<V = _>, R, S>(
+    table: Table<D, R, S>, @test: fn(S) -> Predicate<D>
+) -> Command<D, void> = .delete_where {
+    let @out: Array<Part<V>> = [Part::Text("DELETE FROM "), Part::Name(table.name), Part::Text(" AS t WHERE ")];
+    extend_sql(&mut out, parts(test(move table.columns)));
+    render::<D, void>(table.db, move out)
 }
 
 // Rebind a projection to a derived table. Carry sort keys even when a later

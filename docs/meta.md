@@ -203,9 +203,11 @@ The [SQLite example](../tests/fixtures/meta_sql/query.lang) uses all three
 of a fresh row name, checked column names and a quoted SQL string. Library
 authors can support another value type `T` by implementing `m::emit` for `&T`.
 
-The [SQL library](../std/sql/README.md) uses the same API to turn
-comparisons in a query into typed calls. The [SQLite transformation](../std/sqlite/checked.md)
-prepares a single SQL statement against an in-memory schema.
+The [SQL transformation](../std/sql/README.md#query) uses the same API to
+translate `from … select` clauses. It converts operators in the `where`
+predicate to typed calls. Ordinary method chains keep their usual semantics.
+The [SQLite transformation](../std/sqlite/checked.md) prepares a single SQL
+statement against an in-memory schema.
 
 ## Compiler services
 

@@ -1,0 +1,117 @@
+// Only a base table can be a write target. A Query may already contain a
+// join, a projection or a page that cannot be carried over to a write.
+import ./dialect;
+import ./expressions;
+
+export struct Table<D, R, S> { db: D; name: &[u8]; columns: S; }
+
+export interface<R, D -> S> fn table_mapping(db: D) -> Table<D, R, S>;
+
+export fn table_of<R: table_mapping<D, S = _>, D>(db: D) -> Table<D, R, S> {
+    table_mapping::<D, S>(move db)
+}
+
+// Only a dialect supplies the SQL type spelling. The table transformation
+// resolves this operation for each field when the caller requests DDL.
+export struct StorageType { name: &[u8]; nullable: bool; }
+export interface<D, T> fn storage_type(db: &D) -> StorageType;
+
+impl<T, D: storage_type<T>> storage_type<Option<T>>(db: &D) {
+    let base = storage_type::<T>(db);
+    StorageType { name: base.name, nullable: true }
+}
+
+export struct ColumnDef { field: Field; storage: StorageType; }
+export interface<S, D> fn column_defs(shape: S, db: &D) -> Array<ColumnDef>;
+
+export fn column_def<D: storage_type<T>, T>(db: &D, col: Column<D, T>) -> ColumnDef {
+    ColumnDef { field: field(col), storage: storage_type::<T>(db) }
+}
+
+fn write_names<D: identifier>(db: &D, out: &mut Array<u8>, fields: &[Field]) -> void {
+    push(out, 40);
+    for (i in 0..len(fields)) {
+        if (i > 0) { append_sql(out, ", "); }
+        write_label(db, out, fields[i]);
+    }
+    push(out, 41);
+}
+
+export fn create_if_not_exists<
+    D: Dialect<V = _>, R, S: Copy + column_defs<D>, K: Projection<D, T = _>
+>(table: Table<D, R, S>, @key: fn(S) -> K) -> Command<D, void> = .create_if_not_exists {
+    let defs = column_defs(table.columns, &table.db);
+    let @keys = array::<Field>();
+    let _ = project::<D, T>(key(table.columns), &mut keys, Relation::Input);
+    let @out = array::<u8>();
+    append_sql(&mut out, "CREATE TABLE IF NOT EXISTS ");
+    identifier(&table.db, &mut out, table.name);
+    append_sql(&mut out, " (");
+    for (def in move defs) {
+        write_label(&table.db, &mut out, def.field);
+        push(&mut out, 32);
+        append_sql(&mut out, def.storage.name);
+        if (!def.storage.nullable) { append_sql(&mut out, " NOT NULL"); }
+        append_sql(&mut out, ", ");
+    }
+    append_sql(&mut out, "PRIMARY KEY ");
+    write_names(&table.db, &mut out, &keys[..]);
+    push(&mut out, 41);
+    Command::<D, void> { text: move out, params: [] }
+}
+
+// Pair each column with its value before erasing the scalar type. Tuples
+// preserve the caller's order even when it differs from declaration order.
+export interface<P, D: Dialect<V = _>, A> fn bind_insert(
+    columns: P, values: A, fields: &mut Array<Field>, params: &mut Array<V>
+) -> void;
+
+impl<D: Dialect<V = _>, T, A: parameter<D, T>> bind_insert<D, A>(
+    columns: Column<D, T>, values: A, fields: &mut Array<Field>, params: &mut Array<V>
+) {
+    push(fields, field(columns));
+    push(params, parameter::<D, T>(move values));
+}
+
+impl<D: Dialect<V = _>, T, A: parameter<D, T>> bind_insert<D, A>(
+    columns: Column<D, Option<T>>, values: A, fields: &mut Array<Field>, params: &mut Array<V>
+) {
+    push(fields, field(columns));
+    push(params, parameter::<D, T>(move values));
+}
+
+impl<D: Dialect<V = _>, A, B, X: bind_insert<D, A>, Y: bind_insert<D, B>> bind_insert<D, (A, B)>(
+    columns: (X, Y), values: (A, B), fields: &mut Array<Field>, params: &mut Array<V>
+) {
+    bind_insert::<D, A>(move columns.0, move values.0, fields, params);
+    bind_insert::<D, B>(move columns.1, move values.1, fields, params);
+}
+
+impl<D: Dialect<V = _>, A, B, C, X: bind_insert<D, A>, Y: bind_insert<D, B>, Z: bind_insert<D, C>>
+    bind_insert<D, (A, B, C)>(
+        columns: (X, Y, Z), values: (A, B, C), fields: &mut Array<Field>, params: &mut Array<V>
+    ) {
+    bind_insert::<D, A>(move columns.0, move values.0, fields, params);
+    bind_insert::<D, B>(move columns.1, move values.1, fields, params);
+    bind_insert::<D, C>(move columns.2, move values.2, fields, params);
+}
+
+export fn insert<D: Dialect<V = _>, R, S, A, P: bind_insert<D, A>>(
+    table: Table<D, R, S>, @pick: fn(S) -> P, values: A
+) -> Command<D, void> = .insert {
+    let @fields = array::<Field>();
+    let @params = array::<V>();
+    bind_insert::<D, A>(pick(move table.columns), move values, &mut fields, &mut params);
+    let @out = array::<u8>();
+    append_sql(&mut out, "INSERT INTO ");
+    identifier(&table.db, &mut out, table.name);
+    push(&mut out, 32);
+    write_names(&table.db, &mut out, &fields[..]);
+    append_sql(&mut out, " VALUES (");
+    for (i in 0..len(&params[..])) {
+        if (i > 0) { append_sql(&mut out, ", "); }
+        placeholder::<V>(&table.db, &mut out, i + 1);
+    }
+    push(&mut out, 41);
+    Command::<D, void> { text: move out, params: move params }
+}

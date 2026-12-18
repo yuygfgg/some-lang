@@ -12,9 +12,8 @@ struct User {
 }
 
 fn ranked(minimum: i64, only_team_one: bool) -> Query<db::SQLite, UserColumns<db::SQLite>> {
-    let @q = @(query) {
-        users(db::SQLite {}).where(|u| u.score >= minimum && !u.name.db::glob("Z*"))
-    };
+    let @q = users(db::SQLite {})
+        .where(|u| u.score.ge(minimum).and(u.name.db::glob("Z*").not()));
     if (only_team_one) { q = (move q).where(|u| u.team.eq(1)); }
     (move q).order_by_desc(|u| u.score).then_by(|u| u.id)
 }
@@ -70,13 +69,12 @@ fn names(conn: &db::Connection) -> Result<void, db::SqliteError> {
 
 fn pairs(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let d = db::SQLite {};
-    let cmd = @(query) {
-        users(d).where(|a| a.id >= 1)
-            .join(users(d).where(|b| b.id < 5), |a, b| a.team == b.team && a.id < b.id)
-            .where(|pair| pair.1.id != 3)
-            .order_by(|pair| pair.0.id)
-            .select(|pair| (pair.0.id, pair.1.id, pair.1.name))
-    }.compile();
+    let cmd = users(d).where(|a| a.id.ge(1))
+        .join(users(d).where(|b| b.id.lt(5)), |a, b| a.team.eq(b.team).and(a.id.lt(b.id)))
+        .where(|pair| pair.1.id.ne(3))
+        .order_by(|pair| pair.0.id)
+        .select(|pair| (pair.0.id, pair.1.id, pair.1.name))
+        .compile();
     if (len(&cmd.params[..]) != 3) { abort(); }
     let @rows = (move cmd).fetch(conn)?;
     for (item in &mut rows) {

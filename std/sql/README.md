@@ -1,14 +1,19 @@
 # Typed queries with `/sql`
 
-Use `import /sql;` for query builders and selectors. A dialect determines how
+Use `import /sql;` for typed tables, queries and write commands. A dialect determines how
 to render SQL. A connection executes the command. The SDK supplies the
 [SQLite driver](../sqlite/README.md).
+
+Write [method chains](#build-a-query) directly. Use [`@(query)`](#query)
+only for `from … select` clauses. Both forms produce a typed `Query`.
 
 ## Quick lookup
 
 | Topic | Reference |
 | --- | --- |
 | [Table and query transformations](#table-and-query-transformations) | [`table`](#table) · [`table_as`](#table_as) · [`table_named`](#table_named) · [`query`](#query) |
+| [Table commands](#table-commands) | [`Table`](#table-struct) · [`table_of`](#table_of) · [`table_query` (`.query`)](#table_query) · [`create_if_not_exists`](#create_if_not_exists) · [`insert`](#insert) · [`delete_where`](#delete_where) |
+| [Table mappings](#table-mappings) | [`table_mapping`](#table_mapping) · [`StorageType`](#storagetype-struct) · [`storage_type`](#storage_type) · [`ColumnDef`](#columndef-struct) · [`column_defs`](#column_defs) · [`column_def`](#column_def) · [`bind_insert`](#bind_insert) · [`write_label`](#write_label) |
 | [Build a query](#build-a-query) | [`Query`](#query-struct) · [`scan`](#scan) · [`where`](#where) · [`or_where`](#or_where) · [`select`](#select) · [`inner_join` (`.join`)](#inner_join) |
 | [Ordering and pages](#ordering-and-pages) | [`order_by`](#order_by) · [`order_by_desc`](#order_by_desc) · [`then_by`](#then_by) · [`then_by_desc`](#then_by_desc) · [`take`](#take) · [`skip`](#skip) |
 | [Predicates](#predicates) | [`Predicate`](#predicate-struct) · [`eq`](#eq) · [`ne`](#ne) · [`lt`](#lt) · [`le`](#le) · [`gt`](#gt) · [`ge`](#ge) · [`is_null`](#is_null) · [`is_not_null`](#is_not_null) · [`and`](#and) · [`or`](#or) · [`not`](#not) |
@@ -19,7 +24,7 @@ to render SQL. A connection executes the command. The SDK supplies the
 | [Build SQL fragments](#build-sql-fragments) | [`Part`](#part-enum) · [`predicate`](#predicate) · [`parts`](#parts) · [`extend_sql`](#extend_sql) · [`parameter`](#parameter) · [`operand`](#operand) · [`compare`](#compare) |
 | [Dialect implementations](#dialect-implementations) | [`Dialect`](#dialect-interface) · [`placeholder`](#placeholder) · [`identifier`](#identifier) · [`pagination`](#pagination) · [`ordering`](#ordering) · [`standard_order`](#standard_order) · [`append_sql`](#append_sql) · [`decimal`](#decimal) · [`quoted`](#quoted) |
 
-[Top scores](#query) · [Join example](../../examples/sql_report.lang) · [Checked SQL](../sqlite/checked.md) · [Standard library](../README.md) · [SQLite](../sqlite/README.md)
+[Top scores](#query) · [Join example](../../examples/sql_report.lang) · [HTTP notes service](../../examples/web_notes/README.md#storage) · [Checked SQL](../sqlite/checked.md) · [Standard library](../README.md) · [SQLite](../sqlite/README.md)
 
 ## Table and query transformations
 
@@ -37,8 +42,9 @@ Map a row type to a table and generate a query entry point.
   SQL name and expected decoder type.
 
 **Returns** — `Ok(expansion)` keeping the struct and adding a column bundle, query function,
-projection and decoder. `HTTPEvent` generates `HTTPEventColumns<D>` and `http_events(d)` for
-table `http_events`.
+projection, decoder and [table mapping](#table_mapping). `HTTPEvent` generates
+`HTTPEventColumns<D>` and `http_events(d)` for table `http_events`. Use
+[`table_of`](#table_of) to create the table or write rows.
 
 **Errors** — `Err(m::Error)` for invalid declarations or generated names. This
 transformation neither connects to the database nor creates the table.
@@ -87,19 +93,21 @@ exports the function and column bundle.
 
 ### `query`
 
-Transform query notation into ordinary builder calls.
+Translate a `from … select` expression into typed builder calls.
 
 `fn query(f: &m::Fragment) -> Result<m::Expansion, m::Error>`
 
 **Args**
-- `f` — A method chain or the clause form below. In comparisons, put a
-  column on the left. Use one range variable in the clause form.
+- `f` — A `from name in source` clause, an optional `where`, an optional
+  `orderby` and a final `select`, in that order. Use one range variable.
+  The sort key accepts `ascending` (the default) or `descending`.
 
 **Returns** — `Ok(expansion)` containing the rewritten expression. At run time it constructs
 the same typed query as the corresponding method calls.
 
-**Errors** — Malformed syntax yields a compile-time diagnostic. The compiler then checks the
-generated operations and operand types.
+**Errors** — The transformation rejects a method chain, a missing `select`,
+or clauses in the wrong order. The compiler checks the generated operations
+and operand types.
 
 **See also** — [`sqlite::query`](../sqlite/README.md#query) checks SQLite statement text.
 
@@ -120,13 +128,11 @@ fn run(minimum: i64) -> Result<void, db::SqliteError> {
     db::exec(&conn, "CREATE TABLE players(id INTEGER, name TEXT, score INTEGER)")?;
     db::exec(&conn, "INSERT INTO players VALUES (1,'Kim',90),(2,'Jo',NULL),(3,'Sam',75)")?;
     let q = @(query) {
-        players(db::SQLite {})
-            .where(|p| p.score >= minimum)
-            .order_by_desc(|p| p.score)
-            .then_by(|p| p.id)
-            .select(|p| (p.id, p.name))
-            .take(2)
-    };
+        from p in players(db::SQLite {})
+        where p.score >= minimum
+        orderby p.score descending
+        select (p.id, p.name)
+    }.then_by(|row| row.0).take(2);
     let rows: Array<(i64, str::String)> = (move q).fetch_all(&conn)?;
     db::close(move conn)?;
     for (row in move rows) {
@@ -143,9 +149,10 @@ fn main() -> void { run(70).unwrap(); }
 3 Sam
 ```
 
-The table function takes a dialect value. Building `q` saves the query and
-its bound values. Only `fetch_all` needs the connection. The result owns its
-strings, so the program can close the connection before it prints the rows.
+The closing brace ends the clause syntax. The ordinary methods `then_by`
+and `take` use the projected pair to break ties by ID and limit the page.
+Only `fetch_all` needs the connection. The result owns its strings, so the
+program can close the connection before it prints the rows.
 
 The SQLite driver prepares this SQL and binds 70 at parameter `?1`.
 
@@ -157,12 +164,13 @@ ORDER BY t."score" DESC NULLS LAST, t."id" ASC NULLS LAST
 LIMIT 2
 ```
 
-**Equivalent predicate syntax**
+**Predicate operators**
 
-Inside `@(query)`, use operators in `where`, `or_where` and `join`.
-Outside the transformation, use the corresponding methods.
+Only the `where` clause translates operators to SQL predicates. Put a column
+on the left of a comparison. The source after `in`, the sort key and the
+projection use ordinary some-lang expressions.
 
-| Predicate syntax | Calls after expansion |
+| In a `where` clause | In a method call |
 | --- | --- |
 | `p.id == n`, `p.id != n` | `p.id.eq(n)`, `p.id.ne(n)` |
 | `p.id < n`, `p.id <= n` | `p.id.lt(n)`, `p.id.le(n)` |
@@ -171,21 +179,219 @@ Outside the transformation, use the corresponding methods.
 | `p.score.is_null()`, `p.score.is_not_null()` | Test a nullable column directly |
 | `p.name.db::glob("A*")`, `p.name.db::like("A%")` | Use the SQLite pattern operators |
 
-**Clause form**
+**Migrating a method chain**
 
-In the same scope as the example above, the clause form uses one range
-variable, an optional `where`, an optional
-`orderby` and a final `select`. Ordering defaults to ascending. Use the
-method form for joins and multiple sort keys.
+Remove the `@(query)` wrapper around the chain. Use predicate methods in
+callbacks to `.where`, `.or_where`, `.join` and `.delete_where`. For example,
+write `.where(|p| p.score.ge(minimum))`. The same rule applies to a method
+chain used as the source after `in`. See the [join example](../../examples/sql_report.lang).
+
+[Quick lookup](#quick-lookup)
+
+## Table commands
+
+Use a [`Table`](#table-struct) for schema creation, insertion and deletion.
+Use a [`Query`](#query-struct) for reading rows. A filtered query, a join
+or a page cannot become a write target. Each write produces a
+[`Command<D, void>`](#command-struct). Call [`execute`](#execute) on the
+command to send it to a connection.
+
+**Example — create, write, read and delete a note**
+
+```some-lang
+import /sql;
+import /sqlite as db;
+import /string as str;
+import /unwrap;
+
+@(table)
+struct Note { id: i64; title: str::String; }
+
+fn run() -> Result<void, db::SqliteError> {
+    let conn = db::open_memory()?;
+    let target = db::table::<Note>();
+    let _ = target.create_if_not_exists(|n| n.id).execute(&conn)?;
+    let _ = target.insert(|n| n.title, "Mia's list").execute(&conn)?;
+    let id = db::last_insert_rowid(&conn)?;
+
+    let result = @(query) {
+        from n in notes(db::SQLite {})
+        where n.id == id
+        select n
+    }.fetch_optional(&conn)?;
+    let note = (move result).unwrap();
+    print(str::as_bytes(&note.title));
+    print("\n");
+
+    let removed = target.delete_where(|n| n.id.eq(id)).execute(&conn)?;
+    print_i64(removed);
+    print("\n");
+    db::close(move conn)
+}
+
+fn main() -> void { run().unwrap(); }
+```
+
+```output
+Mia's list
+1
+```
+
+SQLite assigns the omitted integer primary key. The title goes into a bound
+parameter. The apostrophe in the title is part of the value.
+
+### `Table` struct
+
+Identify one base table for row type `R` and dialect `D`.
+
+`struct Table<D, R, S> { db: D; name: &[u8]; columns: S; }`
+
+**Fields**
+- `db` — Dialect value. It supplies identifier quoting and parameter syntax.
+- `name` — Borrowed SQL table name. The dialect quotes the whole name as one identifier.
+- `columns` — Column bundle of type `S`. For `Note` above this is `NoteColumns<D>`.
+
+The mapping generated by [`table`](#table) contains no connection. You can
+reuse this copyable descriptor across commands.
+
+### `table_of`
+
+Get a table descriptor for a mapped row type and a dialect.
+
+`fn table_of<R: table_mapping<D, S = _>, D>(db: D) -> Table<D, R, S>`
+
+**Args**
+- `db` — Dialect value to store in the descriptor.
+
+**Returns** — The descriptor supplied by [`table_mapping`](#table_mapping).
+For SQLite, [`db::table::<Note>()`](../sqlite/README.md#table) is shorthand
+for `table_of::<Note, db::SQLite>(db::SQLite {})`.
+
+**Errors** — The compiler rejects a row type without a mapping for `D`.
+
+### `table_query`
+
+Start a query that selects every mapped field in declaration order.
 
 ```text
-@(query) {
-    from p in players(db::SQLite {})
-    where p.score >= minimum
-    orderby p.score descending
-    select p.name
+fn table_query<D: Dialect<V = _>, R, S: Projection<D, R>>(
+    table: Table<D, R, S>
+) -> Query<D, S> = .query
+```
+
+**Method** — `target.query()`.
+
+**Args**
+- `table` — Base table to scan.
+
+**Returns** — An unfiltered [`Query`](#query-struct) that decodes each row as
+`R`. For the example above, `target.query()` and `notes(db::SQLite {})`
+start the same query.
+
+### `create_if_not_exists`
+
+Build a table creation command with an explicit primary key.
+
+```text
+fn create_if_not_exists<
+    D: Dialect<V = _>, R, S: Copy + column_defs<D>, K: Projection<D, T = _>
+>(table: Table<D, R, S>, @key: fn(S) -> K) -> Command<D, void> = .create_if_not_exists
+```
+
+**Args**
+- `table` — Mapping that supplies all columns, including private fields.
+- `key` — Callback that selects one column or a tuple of columns from the bundle.
+  For a compound key, the tuple determines the key order.
+
+**Returns** — A `CREATE TABLE IF NOT EXISTS` command with no parameters.
+The dialect supplies a [storage type](#storage_type) for each field.
+The builder adds `NOT NULL` to required fields. An `Option<T>` field permits
+NULL. Choose non-nullable fields for the primary key.
+
+**Errors** — A missing storage type or an unknown field fails compilation.
+The driver reports database errors when you execute the command.
+An existing table keeps its data and definition. This operation does not
+compare schemas or migrate an existing table.
+
+### `insert`
+
+Build a single-row insert with typed values in the selected column order.
+
+```text
+fn insert<D: Dialect<V = _>, R, S, A, P: bind_insert<D, A>>(
+    table: Table<D, R, S>, @pick: fn(S) -> P, values: A
+) -> Command<D, void> = .insert
+```
+
+**Args**
+- `table` — Base table that receives the row.
+- `pick` — Callback that selects one column, a pair or a triple. Nest tuples
+  for larger sets of columns. Select each destination once.
+- `values` — One value or a tuple with the same shape as the selection.
+  Each value must match the corresponding column and dialect. SQLite copies
+  borrowed text and blobs into the command.
+
+**Returns** — An `INSERT` command with one bound parameter per selected
+column. The database supplies defaults for omitted columns.
+
+**Errors** — The compiler checks column names, value types and tuple shape.
+The database checks constraints at execution, including required columns
+that have no default.
+
+**Example — select the insertion order and bind a nullable value**
+
+```some-lang
+import /sql;
+import /sqlite as db;
+import /unwrap;
+
+@(table)
+struct Score { team: i64; player: i64; points: Option<i64>; }
+
+fn main() -> void {
+    let conn = db::open_memory().unwrap();
+    let scores = db::table::<Score>();
+    let _ = scores.create_if_not_exists(|s| (s.team, s.player)).execute(&conn).unwrap();
+    let missing: Option<i64> = Option::None;
+    let add = scores.insert(|s| (s.player, s.team, s.points), (7, 2, missing));
+    let _ = (move add).execute(&conn).unwrap();
+    let row = scores.query().where(|s| s.points.is_null()).fetch_optional(&conn).unwrap().unwrap();
+    print_i64(row.team);
+    print(" ");
+    print_i64(row.player);
+    print("\n");
+    db::close(move conn).unwrap();
 }
 ```
+
+```output
+2 7
+```
+
+### `delete_where`
+
+Build a deletion command for rows that satisfy a predicate.
+
+```text
+fn delete_where<D: Dialect<V = _>, R, S>(
+    table: Table<D, R, S>, @test: fn(S) -> Predicate<D>
+) -> Command<D, void> = .delete_where
+```
+
+**Args**
+- `table` — Base table from which to remove rows.
+- `test` — Required callback that builds a [predicate](#predicates) from
+  the columns. The callback runs once. The database evaluates the predicate
+  for each row.
+
+**Returns** — A `DELETE FROM … AS t WHERE …` command. With SQLite,
+`execute` returns the number of deleted rows. Zero means no row matched.
+
+**Errors** — A missing predicate or a callback that returns a plain `bool`
+fails compilation. The driver reports execution errors.
+
+Use `target.delete_where(|n| n.id.eq(id))` to delete by ID. Combine conditions
+with [`and`](#and) or [`or`](#or).
 
 [Quick lookup](#quick-lookup)
 
@@ -1031,6 +1237,122 @@ Render a qualified column reference.
 - `f` — Field carrying a relation and label.
 
 **Effect** — Appends the alias, a dot and either a quoted name or a position such as `c0`.
+
+[Quick lookup](#quick-lookup)
+
+## Table mappings
+
+[`@(table)`](#table) implements `table_mapping` and `column_defs`.
+The query and write operations use the same names and types. A dialect
+can support queries and writes without providing storage types for DDL.
+
+### `table_mapping`
+
+Map a row type and a dialect to one column bundle.
+
+`interface<R, D -> S> fn table_mapping(db: D) -> Table<D, R, S>`
+
+**Args**
+- `db` — Dialect value to store with the mapping.
+
+**Returns** — A [`Table`](#table-struct) for row type `R`. The generated
+implementation uses the table name from the transformation and the field
+names from the row declaration.
+
+### `StorageType` struct
+
+Describe one column's SQL type and whether it permits NULL.
+
+`struct StorageType { name: &[u8]; nullable: bool; }`
+
+**Fields**
+- `name` — Trusted SQL type spelling supplied by the dialect. The builder
+  inserts these bytes directly into the column definition.
+- `nullable` — `true` to allow NULL. For `false` the builder adds `NOT NULL`.
+
+### `storage_type`
+
+Choose the storage type for a field of type `T` in dialect `D`.
+
+`interface<D, T> fn storage_type(db: &D) -> StorageType`
+
+**Args**
+- `db` — Borrowed dialect that supplies the SQL type spelling.
+
+**Returns** — A [`StorageType`](#storagetype-struct). The implementation
+for `Option<T>` reuses the name for `T` and sets `nullable` to `true`.
+See the [SQLite mapping](../sqlite/README.md#table).
+
+### `ColumnDef` struct
+
+Pair a mapped field with its storage type for table creation.
+
+`struct ColumnDef { field: Field; storage: StorageType; }`
+
+**Fields**
+- `field` — A field with the column's SQL name.
+- `storage` — SQL type spelling and nullability.
+
+### `column_defs`
+
+Collect the column definitions of a mapped row.
+
+`interface<S, D> fn column_defs(shape: S, db: &D) -> Array<ColumnDef>`
+
+**Args**
+- `shape` — The table's column bundle.
+- `db` — Borrowed dialect to use for every field.
+
+**Returns** — One [`ColumnDef`](#columndef-struct) per field in declaration order.
+The generated implementation calls [`column_def`](#column_def) for each column.
+
+### `column_def`
+
+Resolve a typed column to its name and storage type.
+
+`fn column_def<D: storage_type<T>, T>(db: &D, col: Column<D, T>) -> ColumnDef`
+
+**Args**
+- `db` — Dialect that maps `T` to a storage type.
+- `col` — Named column in the table.
+
+**Returns** — A [`ColumnDef`](#columndef-struct) for `col`.
+
+### `bind_insert`
+
+Append the selected fields and their bound values in the same order.
+
+```text
+interface<P, D: Dialect<V = _>, A> fn bind_insert(
+    columns: P, values: A, fields: &mut Array<Field>, params: &mut Array<V>
+) -> void
+```
+
+**Args**
+- `columns` — Selected column or tuple of columns.
+- `values` — Values to consume in the same shape as `columns`.
+- `fields` — Destination for the selected field names.
+- `params` — Destination for the dialect's owned parameter values.
+
+**Effect** — Each scalar binding appends one field and one parameter.
+Pairs and triples visit their members from left to right. The scalar
+implementations use [`parameter`](#parameter) to check the value type.
+A nullable column accepts a value of its underlying type. SQLite also
+accepts `Option` values for nullable columns.
+
+### `write_label`
+
+Render a column label without a relation alias.
+
+`fn write_label<D: identifier>(db: &D, out: &mut Array<u8>, f: Field) -> void`
+
+**Args**
+- `db` — Dialect supplying identifier quoting.
+- `out` — SQL byte array to extend.
+- `f` — Field whose label to render.
+
+**Effect** — Appends a quoted name or a projected label such as `c0`.
+Use [`write_field`](#write_field) when a predicate needs the relation alias.
 
 [Quick lookup](#quick-lookup)
 

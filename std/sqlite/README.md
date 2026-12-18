@@ -16,7 +16,7 @@ or later and a C/C++ toolchain. You do not need a system SQLite installation.
 | [Columns and storage classes](#columns-and-storage-classes) | [`ColumnType`](#columntype-enum) · [`Value`](#value-enum) · [`result_column_count` (`.column_count`)](#result_column_count) · [`column_name`](#column_name) · [`column_name_len`](#column_name_len) · [`column_name_copy_to`](#column_name_copy_to) · [`column_type`](#column_type) · [`column_is_null`](#column_is_null) · [`column_value`](#column_value) · [`column_i64`](#column_i64) · [`column_f64`](#column_f64) |
 | [Text and blob buffers](#text-and-blob-buffers) | [`column_text`](#column_text) · [`column_blob`](#column_blob) · [`column_text_len`](#column_text_len) · [`column_blob_len`](#column_blob_len) · [`column_text_copy_to`](#column_text_copy_to) · [`column_blob_copy_to`](#column_blob_copy_to) · [`column_text_slice`](#column_text_slice) · [`column_blob_slice`](#column_blob_slice) · [`query_blob`](#query_blob) |
 | [Scoped callbacks](#scoped-callbacks) | [`SqliteWithError`](#sqlitewitherror-enum) · [`with_memory`](#with_memory) · [`with_open`](#with_open) · [`with_statement`](#with_statement) · [`SqliteTransactionError`](#sqlitetransactionerror-enum) · [`with_transaction`](#with_transaction) |
-| [Typed SQLite commands](#typed-sqlite-commands) | [`SQLite`](#sqlite-struct) · [`Row`](#row-struct) · [`argument`](#argument) · [`statement`](#statement) · [`query`](#query) · [`query_with`](#query_with) |
+| [Typed SQLite commands](#typed-sqlite-commands) | [`SQLite`](#sqlite-struct) · [`table`](#table) · [`Row`](#row-struct) · [`argument`](#argument) · [`statement`](#statement) · [`query`](#query) · [`query_with`](#query_with) |
 | [SQLite pattern predicates](#sqlite-pattern-predicates) | [`glob`](#glob) · [`like`](#like) · [`nullable_glob` (`.glob`)](#nullable_glob) · [`nullable_like` (`.like`)](#nullable_like) |
 | [Diagnostics](#diagnostics) | [`SqliteError`](#sqliteerror-struct) · [`error_message`](#error_message) · [`last_error_message`](#last_error_message) · [`error_offset`](#error_offset) · [`version`](#version) |
 
@@ -860,6 +860,36 @@ selectors.
 Copyable SQL dialect marker constructed with `SQLite {}`. It selects numbered placeholders,
 quoted identifiers, NULL-last sorting and SQLite pagination. Use a `Connection` for actual
 execution.
+
+### `table`
+
+Get the SQLite table descriptor for a row type declared with [`@(table)`](../sql/README.md#table).
+
+`fn table<R: sql::table_mapping<SQLite, S = _>>() -> sql::Table<SQLite, R, S>`
+
+**Returns** — A copyable table descriptor for row type `R`. Constructing
+the descriptor requires no connection. Build a query with `.query()` or a
+[table command](../sql/README.md#table-commands) with `.create_if_not_exists`,
+`.insert` or `.delete_where`.
+
+**Errors** — The compiler rejects an unmapped row type. Schema creation
+also requires a storage type for every field.
+
+| Field type | SQLite declaration |
+| --- | --- |
+| `i64`, `bool` | `INTEGER NOT NULL` |
+| `f64` | `REAL NOT NULL` |
+| `str::String` | `TEXT NOT NULL` |
+| `Array<u8>` | `BLOB NOT NULL` |
+| `Option<T>` | The storage type of `T` without `NOT NULL` |
+
+For a single `i64` primary key, omit the column from `insert` to let
+SQLite assign a row ID. Read it with [`last_insert_rowid`](#last_insert_rowid)
+on the same connection. For a nullable column, `Option::None` binds NULL.
+Omitting a column lets the database choose its default.
+
+**Example — store and retrieve a note** — See the [complete program](../sql/README.md#table-commands)
+and the [HTTP handlers](../../examples/web_notes/app.lang).
 
 ### `Row` struct
 

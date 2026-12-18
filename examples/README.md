@@ -19,7 +19,7 @@ Use the name with `--entry` to select a program.
 | [`sqlite-demo`](sqlite_notes.lang) | Reuse a prepared statement with [`/sqlite`](../std/sqlite/README.md) | Two notes in insertion order |
 | [`tcp-notes`](tcp_notes.lang) | Send a note over [TCP](../std/net/README.md) and save it in SQLite | `note 1: hello over TCP` |
 | [`https-digest`](https_digest.lang) | Send two POST requests over one TLS connection and check the binary response bodies | `Verified two SHA-256 responses on one HTTPS connection.` |
-| [`http-notes`](web_notes/README.md) | Generate routes and serve JSON notes with one task per connection | A loopback HTTP server on port 8080 |
+| [`http-notes`](web_notes/README.md) | Serve JSON notes with generated routes, [typed SQL](web_notes/README.md#storage) and one task per connection | A loopback HTTP server on port 8080 |
 | [`https-notes`](web_notes/README.md) | Serve the same application through TLS | A loopback HTTPS server on port 8443 |
 
 The SQLite examples require CMake 3.20 or later and a C/C++ toolchain.

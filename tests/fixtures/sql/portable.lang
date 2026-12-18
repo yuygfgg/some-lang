@@ -8,13 +8,12 @@ import ./preview as test;
 struct User { id: i64; name: str::String; score: Option<i64>; }
 
 fn page<D: Dialect<V = _>, A: parameter<D, i64> + Copy>(d: D, floor: A, ceiling: A) -> Command<D, str::String> {
-    @(query) {
-        users(d)
-            .where(|u| u.score >= floor && u.score < ceiling)
-            .order_by_desc(|u| u.score)
-            .select(|u| u.name)
-            .skip(2).take(5)
-    }.compile()
+    users(d)
+        .where(|u| u.score.ge(floor).and(u.score.lt(ceiling)))
+        .order_by_desc(|u| u.score)
+        .select(|u| u.name)
+        .skip(2).take(5)
+        .compile()
 }
 
 // The execution protocol can use its own error and cursor types. This

@@ -17,8 +17,13 @@ Write documentation and code comments in English. Match the structure, terminolo
 formatting of the adjacent documentation. Use short, direct sentences. Give each step one
 action. Name the value or task that owns a resource or performs an action.
 
-Use the detail and organization of Google-style Python docstrings for public API references.
-Follow the Markdown conventions in [the wait module](std/wait/README.md).
+For applications and examples, write a short usage guide. Explain how to run the program,
+what to expect, and where to find the main implementation. Omit per-function and per-type
+references, including for helpers exported between application modules.
+
+Apply the following API reference format only to libraries. Use the detail and organization
+of Google-style Python docstrings. Follow the Markdown conventions in
+[the wait module](std/wait/README.md).
 
 - Start a module reference with its purpose, import statement, and a linked **Quick lookup**
   table. Group entries by topic. Link to the relevant tutorials and related APIs.

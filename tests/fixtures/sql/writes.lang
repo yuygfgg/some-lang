@@ -1,0 +1,74 @@
+import /sql;
+import /sqlite as db;
+import /string as str;
+import /unwrap;
+import ./preview as preview;
+
+@(|f| table_named(f, "archived \"items\"", "items"))
+struct Item { id: i64; order: str::String; rating: Option<i64>; }
+
+@(table)
+struct Sample { group_id: i64; active: bool; amount: f64; data: Option<Array<u8>>; }
+
+fn items_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let table = db::table::<Item>();
+    let create = table.create_if_not_exists(|i| i.id);
+    print(&create.text[..]); print("\n");
+    let _ = (move create).execute(conn)?;
+
+    let @name = str::from("Kim's").unwrap();
+    let first = table.insert(|i| i.order, &name);
+    name.str::push_str(" later").unwrap();
+    print(&first.text[..]); print("\n");
+    if ((move first).execute(conn)? != 1 || db::last_insert_rowid(conn)? != 1) { abort(); }
+
+    let missing: Option<i64> = Option::None;
+    let _ = table.insert(|i| (i.rating, i.order), (missing, "two")).execute(conn)?;
+    let _ = table.insert(|i| (i.order, i.rating), ("three", Option::Some(3))).execute(conn)?;
+    let _ = table.insert(|i| (i.rating, i.id, i.order), (7, 4, "four")).execute(conn)?;
+    let _ = table.create_if_not_exists(|i| i.id).execute(conn)?;
+    let rows = table.query().order_by(|i| i.id).fetch_all(conn)?;
+    if (len(&rows[..]) != 4 || !str::equal(str::as_bytes(&rows[0].order), "Kim's")) { abort(); }
+    match (rows[0].rating) { Option::None => {}, _ => abort(), }
+    match (rows[1].rating) { Option::None => {}, _ => abort(), }
+    if (rows[2].rating.unwrap() != 3 || rows[3].rating.unwrap() != 7) { abort(); }
+
+    let limit = 2;
+    let remove = table.delete_where(|i| i.id.le(limit).and(i.order.ne("Kim's")));
+    print(&remove.text[..]); print("\n");
+    if ((move remove).execute(conn)? != 1) { abort(); }
+    if (table.delete_where(|i| i.id.eq(2)).execute(conn)? != 0) { abort(); }
+    let remaining = items(db::SQLite {}).count().fetch_optional(conn)?.unwrap();
+    if (remaining != 3) { abort(); }
+    Result::Ok(())
+}
+
+fn schema_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
+    let table = db::table::<Sample>();
+    let create = table.create_if_not_exists(|s| (s.group_id, s.active));
+    print(&create.text[..]); print("\n");
+    let _ = (move create).execute(conn)?;
+    let _ = table.insert(|s| (s.group_id, s.active, s.amount), (1, true, 2.5)).execute(conn)?;
+    let duplicate = table.insert(|s| (s.group_id, s.active, s.amount), (1, true, 7.0));
+    if ((move duplicate).execute(conn).unwrap_err().code != 19) { abort(); }
+    let incomplete = table.insert(|s| (s.group_id, s.active), (2, false));
+    if ((move incomplete).execute(conn).unwrap_err().code != 19) { abort(); }
+    let row = table.query().fetch_optional(conn)?.unwrap();
+    if (!row.active || row.amount != 2.5) { abort(); }
+    match (move row.data) { Option::None => {}, _ => abort(), }
+    Result::Ok(())
+}
+
+fn main() -> void {
+    let conn = db::open_memory().unwrap();
+    items_test(&conn).unwrap();
+    schema_test(&conn).unwrap();
+    db::close(move conn).unwrap();
+
+    // A dialect can render writes without implementing schema generation.
+    let target = table_of::<Sample, preview::Preview>(preview::Preview {});
+    let add = target.insert(|s| s.group_id, 4);
+    let remove = target.delete_where(|s| s.group_id.eq(5));
+    print(&add.text[..]); print("\n");
+    print(&remove.text[..]); print("\n");
+}

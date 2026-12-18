@@ -1,0 +1,39 @@
+import ../../examples/web_notes/app as app;
+import /http as http;
+import /string as str;
+
+fn bytes(data: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    for (b in data) { push(&mut out, *b); }
+    move out
+}
+
+fn check(method: &[u8], path: &[u8], body: &[u8], status: u16, expected: &[u8]) -> void {
+    let request = http::Request {
+        method: bytes(method), target: bytes(path), body: bytes(body),
+        headers: [http::header("Content-Type", "application/json")],
+        trailers: [], keep_alive: false,
+    };
+    let reply = app::dispatch(&request);
+    if (reply.status != status || !str::equal(&reply.body[..], expected)) { abort(); }
+}
+
+fn main() -> void {
+    if (!app::initialize()) { abort(); }
+    let first = r#"{"id":1,"title":"one"}"#;
+    let second = r#"{"id":2,"title":"Ada's note"}"#;
+    check("GET", "/notes", "", 200, "[]");
+    check("POST", "/notes", r#"{"title":"one"}"#, 201, first);
+    check("POST", "/notes", r#"{"title":"Ada's note"}"#, 201, second);
+
+    // Restarting the server must keep both rows and their keys.
+    if (!app::initialize()) { abort(); }
+    let newest_first = r#"[{"id":2,"title":"Ada's note"},{"id":1,"title":"one"}]"#;
+    check("GET", "/notes", "", 200, newest_first);
+    check("GET", "/notes/2", "", 200, second);
+    check("DELETE", "/notes/2", "", 204, "");
+    check("DELETE", "/notes/2", "", 404, "");
+    check("GET", "/notes/2", "", 404, "");
+    check("GET", "/notes/1", "", 200, first);
+    print("ok\n");
+}

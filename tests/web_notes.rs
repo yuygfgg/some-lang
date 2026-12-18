@@ -52,6 +52,11 @@ fn exercise(entry: &str) {
 }
 
 #[test]
+fn notes_survive_initialization_and_use_typed_queries_and_writes() {
+    exercise("web_notes_storage.lang");
+}
+
+#[test]
 fn idle_keep_alive_connection_allows_another_client_to_create_a_note() {
     exercise("web_notes.lang");
 }

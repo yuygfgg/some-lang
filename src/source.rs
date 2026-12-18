@@ -334,6 +334,20 @@ impl SourceMap {
         }
     }
 
+    /// A transformation can wrap a closure body in generated operators.
+    /// Keep the binding visible over the written operands, even when both
+    /// delimiters point to the transformation header.
+    pub fn original_scope(&self, span: Span) -> Span {
+        if let Some(original) = self.copied_span(span) {
+            return original;
+        }
+        let fallback = self.original_range(span);
+        self.copied_in(span)
+            .filter(|piece| piece.file == fallback.file)
+            .reduce(|a, b| Span::new(a.file, a.start.min(b.start), a.end.max(b.end)))
+            .unwrap_or(fallback)
+    }
+
     /// Follow a complete, byte-for-byte copy. A generated token can point at
     /// a header for diagnostics without being a copy of the header itself.
     pub(crate) fn copied_span(&self, mut span: Span) -> Option<Span> {
@@ -350,12 +364,14 @@ impl SourceMap {
     /// A later round can copy a range that straddles several earlier fragments.
     /// Follow each overlapping piece separately and skip generated text.
     pub fn copied_spans(&self, file: FileId) -> impl Iterator<Item = Span> + '_ {
+        let end = self.file(file).map_or(0, |source| source.len() as u32);
+        self.copied_in(Span::new(file, 0, end))
+    }
+
+    fn copied_in(&self, range: Span) -> impl Iterator<Item = Span> + '_ {
         let mut pending = Vec::new();
-        if let Some(source) = self
-            .file(file)
-            .filter(|s| !s.is_empty() && !s.origins.is_empty())
-        {
-            pending.push(Span::new(file, 0, source.len() as u32));
+        if !range.is_empty() && self.file(range.file).is_some_and(|s| !s.origins.is_empty()) {
+            pending.push(range);
         }
         std::iter::from_fn(move || {
             while let Some(span) = pending.pop() {

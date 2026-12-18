@@ -166,7 +166,9 @@ Database handles should remain in the task that created them. Ordinary blocking 
 
 Use `/sql` to build a typed query. A table declaration describes the columns
 that the program expects. The macro keeps the record and adds a table
-function. Here `Sample` provides the function `samples`.
+function. Here `Sample` provides the function `samples`. In a method chain,
+`s.reading.ge(0)` builds a SQL predicate. Use [`@(query)`](../../../std/sql/README.md#query)
+only for `from … select` clauses.
 
 ```some-lang
 import /fmt as fmt;
@@ -178,12 +180,10 @@ import /unwrap;
 struct Sample { id: i64; reading: i64; }
 
 fn recent(conn: &db::Connection) -> Result<Option<f64>, db::SqliteError> {
-    let last_two = @(query) {
-        samples(db::SQLite {})
-            .where(|s| s.reading >= 0)
-            .order_by_desc(|s| s.id)
-            .take(2)
-    };
+    let last_two = samples(db::SQLite {})
+        .where(|s| s.reading.ge(0))
+        .order_by_desc(|s| s.id)
+        .take(2);
     let average = (move last_two).aggregate(|s| s.reading.avg());
     let row = (move average).fetch_optional(conn)?;
     Result::Ok(row.unwrap_or(Option::None))

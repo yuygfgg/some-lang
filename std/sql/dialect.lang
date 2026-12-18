@@ -59,6 +59,11 @@ export fn named_field(name: &[u8]) -> Field {
 export fn write_field<D: identifier>(db: &D, out: &mut Array<u8>, f: Field) -> void {
     append_sql(out, alias(f.source));
     push(out, 46);
+    write_label(db, out, f);
+}
+
+// INSERT and CREATE TABLE use column names without a relation alias.
+export fn write_label<D: identifier>(db: &D, out: &mut Array<u8>, f: Field) -> void {
     match (f.label) {
         Label::Name(name) => identifier(db, out, name),
         Label::Position(n) => { push(out, 99); decimal(out, n); },

@@ -90,7 +90,7 @@ impl Symbol {
         // input. The outline range must include the name's selection range.
         self.span.start = self.span.start.min(self.name_span.start);
         self.span.end = self.span.end.max(self.name_span.end);
-        self.scope = self.scope.map(|scope| sources.original_range(scope));
+        self.scope = self.scope.map(|scope| sources.original_scope(scope));
         // A local entirely inside generated code has no source scope.
         if self.scope == Some(self.name_span) && self.module != self.name_span.file {
             return None;

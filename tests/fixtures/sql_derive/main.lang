@@ -11,7 +11,8 @@ fn run() -> Result<void, db::SqliteError> {
     let conn = db::open_memory()?;
     let dialect = db::SQLite {};
     db::exec(&conn, "CREATE TABLE http_events(source, fields, row, id); INSERT INTO http_events VALUES (37, NULL, 'first', 5)")?;
-    db::exec(&conn, "CREATE TABLE people(id); INSERT INTO people VALUES (7)")?;
+    db::exec(&conn, "CREATE TABLE people(id)")?;
+    let _ = db::table::<models::Person>().insert(|p| p.id, 7).execute(&conn)?;
     db::exec(&conn, "CREATE TABLE \"legacy \"\"events\"\"\"(\"order\"); INSERT INTO \"legacy \"\"events\"\"\" VALUES (8)")?;
 
     let q: Query<db::SQLite, models::HTTPEventColumns<db::SQLite>> = models::http_events(dialect);

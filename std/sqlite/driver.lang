@@ -5,6 +5,21 @@ import ./database as db;
 
 export struct SQLite {}
 
+// Use the same table mapping for SQLite commands and typed queries.
+export fn table<R: sql::table_mapping<SQLite, S = _>>() -> sql::Table<SQLite, R, S> {
+    sql::table_of::<R, SQLite>(SQLite {})
+}
+
+fn required(name: &[u8]) -> sql::StorageType {
+    sql::StorageType { name: name, nullable: false }
+}
+
+impl sql::storage_type<i64>(db: &SQLite) { required("INTEGER") }
+impl sql::storage_type<bool>(db: &SQLite) { required("INTEGER") }
+impl sql::storage_type<f64>(db: &SQLite) { required("REAL") }
+impl sql::storage_type<str::String>(db: &SQLite) { required("TEXT") }
+impl sql::storage_type<Array<u8>>(db: &SQLite) { required("BLOB") }
+
 impl sql::placeholder<db::Value>(db: &SQLite, out: &mut Array<u8>, position: usize) {
     push(out, 63);
     sql::decimal(out, position);
@@ -170,6 +185,19 @@ impl sql::parameter<SQLite, str::String>(x: &str::String) { argument(x) }
 impl sql::parameter<SQLite, str::String>(x: str::String) { argument(move x) }
 impl sql::parameter<SQLite, Array<u8>>(x: &Array<u8>) { argument(x) }
 impl sql::parameter<SQLite, Array<u8>>(x: Array<u8>) { argument(move x) }
+
+// Accept an optional input only for a nullable destination. Comparisons
+// still require is_null or is_not_null to test for SQL NULL.
+impl<T, A: sql::parameter<SQLite, T>> sql::bind_insert<SQLite, Option<A>>(
+    columns: sql::Column<SQLite, Option<T>>, values: Option<A>,
+    fields: &mut Array<sql::Field>, params: &mut Array<db::Value>
+) {
+    push(fields, sql::field(columns));
+    push(params, match (move values) {
+        Option::Some(v) => sql::parameter::<SQLite, T>(move v),
+        Option::None => db::Value::Null,
+    });
+}
 
 export fn glob(x: sql::Column<SQLite, str::String>, pattern: &[u8]) -> sql::Predicate<SQLite> = .glob {
     sql::compare(x, " GLOB ", pattern)

@@ -93,12 +93,15 @@ that supports semantic token refresh can display these results immediately.
 Other clients receive semantic tokens after the check.
 
 Each complete expansion round supplies a new syntax tree. A later failure
-leaves the last complete round available for navigation. For example, an
-SQLite transformation that requires a C call can stop the check in interpreted
-mode. The outer route handlers remain available. Inferred local types still
-require successful lowering. After the compiler resolves the generated row
-type, hover on `row.title` shows the field type. Go to Definition opens the
-transformation that generated that field.
+leaves the last complete round available for navigation. Inferred local types
+require successful lowering. The notes application uses [typed table commands](../../std/sql/README.md#table-commands).
+Its transformations run in interpreted mode. After the check, hover on
+`recent` in `list` shows `Array<Note>`. Go to Definition on `note.id` in
+the `where` clause of `show` opens the field in `Note`.
+
+[Checked SQLite statements](../../std/sqlite/checked.md) can
+require a C call during expansion. If that call stops the check in
+interpreted mode, the outer declarations remain available.
 
 After expansion, the server follows the original positions of copied source.
 It leaves discarded text and opaque inputs such as SQL to the client's syntax

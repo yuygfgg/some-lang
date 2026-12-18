@@ -103,6 +103,8 @@ fn generate(input: &m::Fragment, decl: &m::TypeDecl,
     let @members = m::text("");
     let @initial = m::text("");
     let @projected = m::text("");
+    let @storage = m::text("");
+    let @definitions = m::text("");
     let @bounds = m::text("");
     let @decoded = m::text("");
     for (field in &(*decl).fields[..]) {
@@ -118,6 +120,12 @@ fn generate(input: &m::Fragment, decl: &m::TypeDecl,
         m::emit(&mut initial, "(");
         m::emit_string(&mut initial, m::bytes(name));
         m::emit(&mut initial, "), ");
+
+        if (len(m::bytes(&storage)) != 0) { m::emit(&mut storage, " + "); }
+        emit_all(&mut storage, &[("", &sql), ("::storage_type<", ty)]);
+        m::emit(&mut storage, ">");
+        emit_all(&mut definitions, &[("", &sql), ("::column_def(", &db), (", ", &shape), (".", name)]);
+        m::emit(&mut definitions, "), ");
 
         member(&mut projected, name);
         qualified(&mut projected, &sql, "::project::", &d, ty);
@@ -143,13 +151,19 @@ fn generate(input: &m::Fragment, decl: &m::TypeDecl,
         (";\n", &public), (" struct ", &columns), ("<", &d), ("> { ", &members),
         ("}\n", &public), (" fn ", &function), ("<", &d), (": ", &sql), ("::Dialect<", &v),
         (" = _>>(", &db), (": ", &d), (") -> ", &sql), ("::Query<", &d), (", ", &columns),
-        ("<", &d), (">> {\n", &sql), ("::scan(", &db),
+        ("<", &d), (">> {\n", &sql), ("::table_query(", &sql), ("::table_of::<", record),
+        (", ", &d), (">(", &db), (")) }\nimpl<", &d), ("> ", &sql), ("::table_mapping<", &d),
+        (", ", &columns), ("<", &d), (">>(", &db), (": ", &d), (") -> ", &sql),
+        ("::Table<", &d), (", ", record), (", ", &columns), ("<", &d), (">> {\n", &sql),
+        ("::Table::<", &d), (", ", record), (", ", &columns), ("<", &d), (">> { db: move ", &db),
     ]);
-    m::emit(&mut code, ", ");
+    m::emit(&mut code, ", name: ");
     m::emit(&mut code, &relation);
     emit_all(&mut code, &[
-        (", ", &columns), ("::<", &d), ("> { ", &initial),
-        ("}) }\nimpl<", &d), ("> ", &sql), ("::project<", &d), (", ", record),
+        (", columns: ", &columns), ("::<", &d), ("> { ", &initial),
+        ("} } }\nimpl<", &d), (": ", &storage), ("> ", &sql), ("::column_defs<", &d),
+        (">(", &shape), (": ", &columns), ("<", &d), (">, ", &db), (": &", &d),
+        (") {\n[", &definitions), ("] }\nimpl<", &d), ("> ", &sql), ("::project<", &d), (", ", record),
         (">(", &shape), (": ", &columns), ("<", &d), (">, ", &fields),
         (": &mut Array<", &sql), ("::Field>, ", &source), (": ", &sql),
         ("::Relation) {\n", &columns), ("::<", &d), ("> { ", &projected),
