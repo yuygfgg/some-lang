@@ -1,4 +1,4 @@
-# 09 Asynchronous Waiting and Concurrency
+# 10 Asynchronous Waiting and Concurrency
 
 Two sensors send data through two pipes. The first will not emit its next reading for another minute, while the second already has data available. If the program reads them one at a time in a fixed order, it must wait a minute before processing the second sensor's data.
 
@@ -6,7 +6,7 @@ By scheduling the two reads in different tasks, the program can process the seco
 
 If both devices have already finished transmitting data, the next job is to calibrate one million readings each. There is now almost no waiting time to exploit. To shorten the computation time, both processors can perform calibration simultaneously. Executing multiple pieces of work at the same instant is called **parallelism**. some-lang uses the same task interface to organize both kinds of work.
 
-## 9.1 Creating Tasks and Waiting for Results
+## 10.1 Creating Tasks and Waiting for Results
 
 The following program schedules two computations in a parent task and a child task. After starting the child, the parent continues computing until it needs the sum, at which point it waits for the child's result.
 
@@ -64,9 +64,9 @@ How can the parent wait for the child if both run on one thread? A **task** owns
 
 With two workers the child might finish before the parent reaches `join`. Then the parent takes the result immediately. In both cases the type of `join(move pending)` is `i64`.
 
-An ordinary function call stays in the current task. If a helper calls `join`, waits for an event, or reads from a pipe, the whole task can park inside that helper. You write an ordinary `fn` and call it directly, without `async`, `await`, or an explicit event loop. [Section 9.8](#98-runtime-scheduling) shows how the compiler follows these calls.
+An ordinary function call stays in the current task. If a helper calls `join`, waits for an event, or reads from a pipe, the whole task can park inside that helper. You write an ordinary `fn` and call it directly, without `async`, `await`, or an explicit event loop. [Section 10.8](#108-runtime-scheduling) shows how the compiler follows these calls.
 
-## 9.2 Concurrently Modifying Different Ranges of an Array
+## 10.2 Concurrently Modifying Different Ranges of an Array
 
 Suppose the first half of an array of readings must be increased by 10 and the second half decreased by 1. The two calibrations modify non-overlapping ranges, so the `split_at` function from Chapter 3 can divide the array into two writable slices, each handled by a separate task.
 
@@ -113,7 +113,7 @@ If the read of `data[2]` is moved before both `join` calls, the parent accesses 
 - `join` may be completed in a helper function. Data borrowed by the child task must remain alive at least until `join` returns. If the return value itself contains a borrow, that borrow's lifetime requirements must also be satisfied.
 - `Send` means that ownership of a value can be transferred across threads, including destruction on the target thread. `Sync` means that a read-only reference can be shared across threads. Transferring `&mut T` also transfers exclusive access. These properties are usually inferred from member types, and the checker also considers the values a closure actually captures and the enum's current variant. External handles are thread-restricted by default.
 
-## 9.3 Error Propagation and Task Reclamation
+## 10.3 Error Propagation and Task Reclamation
 
 Now have two tasks each parse a piece of text, with each task returning a `Result`. Following Chapter 4's error-handling approach, one might try to apply `?` directly to each parse result.
 
@@ -209,9 +209,9 @@ fn main() -> void {
 28
 ```
 
-Section 9.5 explains why the children use an atomic counter.
+Section 10.5 explains why the children use an atomic counter.
 
-## 9.4 Events, Timeouts, and Cancellation
+## 10.4 Events, Timeouts, and Cancellation
 
 If a child task must receive a cancellation request when it has not completed after three milliseconds, the parent must wait for two conditions at once. Calling `join` directly makes the parent wait until the child finishes and therefore prevents it from sending the request at the timeout.
 
@@ -277,7 +277,7 @@ The event created by `w::event()` is initially not ready. `w::signal(&e)` makes 
 
 **Exercise** Change the delay in `after_ms(3)` to 0 and then to 100. Verify that the program terminates normally in both settings. Then replace `let count = join(move child);` with `let count = 0;` and run `check`. Why does waiting for `done` still leave an outstanding task handle?
 
-## 9.5 Atomic Counters
+## 10.5 Atomic Counters
 
 If the program must display the amount of completed work while running, multiple tasks may need to update the same counter. Suppose the counter starts at 0, the parent must add 3, and the child must add 2. Splitting each update into a read, an addition, and a write-back can produce the following execution order.
 
@@ -307,7 +307,7 @@ fn main() -> void {
 
 `Atomic<T>` for integer and boolean types supports sequentially consistent `atomic_load(&a)`, `atomic_store(&a, v)`, and `atomic_exchange(&a, v)`, where `exchange` returns the old value. `atomic_compare_exchange(&a, expected, desired)` returns `Ok(old)` on success and `Err(actual)` on failure. Integers also support `atomic_fetch_add` and `atomic_fetch_sub`, both returning the old value; overflow terminates the program.
 
-## 9.6 Keeping Multiple Fields Consistent
+## 10.6 Keeping Multiple Fields Consistent
 
 Computing an average requires reading a count and a total together. Suppose the initial state is one measurement with a total of 12. After adding reading 7, the new average should be 9.5. If the two fields are stored in separate atomic integers, a writer might have just updated the count to 2 when a reader reads the not-yet-updated total of 12 and computes an average of 6. Although each read is individually valid, the combined data does not belong to the same set of measurements.
 
@@ -449,11 +449,11 @@ claim and any reborrows of the integer before publication. The parent
 can use `count` directly after the last handle and claim leave scope.
 Acquiring a claim on an unrelated slot grants no access to `count`.
 
-## 9.7 Dividing Work in the Statistics Program
+## 10.7 Dividing Work in the Statistics Program
 
 If the average is output only at the end of the program, each task can return a `(count, total)` pair. The parent accumulates the counts and totals separately and performs one division. Two batches may have different numbers of valid readings, so taking the arithmetic mean of two averages is usually incorrect. If progress must be displayed while running, a single counter value can be updated atomically, while multiple fields that must remain consistent can be managed together with `Shared<Stats>`.
 
-## 9.8 Runtime Scheduling
+## 10.8 Runtime Scheduling
 
 The interpreter can interleave tasks between instructions. Native workers
 take runnable tasks from a shared queue. A waiting task releases its worker.
@@ -466,7 +466,7 @@ has data. After a sequence of such calls the scheduler gives another
 ready task a turn. The program needs no explicit scheduling calls.
 
 A busy loop with no such calls can occupy the worker indefinitely. A
-blocking C call also occupies a worker. Use an [event](#94-events-timeouts-and-cancellation)
+blocking C call also occupies a worker. Use an [event](#104-events-timeouts-and-cancellation)
 to wait for a notification or `join` to wait for a child result. Polling
 an atomic flag in a busy loop cannot guarantee progress on one worker.
 
@@ -478,7 +478,7 @@ can run directly on a worker stack.
 
 ### How the Compiler Analyzes Parking
 
-At each ordinary call site, the compiler asks whether the call can park the current task. If it can rule out parking (**NoPark**), the call can borrow the worker stack. Otherwise the compiler keeps the call on the task stack (**MayPark**). A MayPark call can still return immediately, as `w::wait(&done)` does after `join` in [Section 9.4](#94-events-timeouts-and-cancellation).
+At each ordinary call site, the compiler asks whether the call can park the current task. If it can rule out parking (**NoPark**), the call can borrow the worker stack. Otherwise the compiler keeps the call on the task stack (**MayPark**). A MayPark call can still return immediately, as `w::wait(&done)` does after `join` in [Section 10.4](#104-events-timeouts-and-cancellation).
 
 ```some-lang
 import /fmt as fmt;
@@ -507,7 +507,7 @@ Both callbacks have type `fn(i64) -> i64` and both return 21. The compiler follo
 | Second `apply` in `main` | `spawn` queues separate work. The callback's `join` can park the caller | MayPark, task stack |
 | `f(n)` inside `apply` | One compiled body serves both calls. This instruction can invoke either callback | MayPark, so the instruction must allow for suspension |
 
-A call site qualifies as NoPark only if the compiler can rule out parking for every possible target in every reachable calling context. This includes implicit cleanup. For example, `clear(&mut guards)` can run a destructor that calls `join`. The compiler conservatively treats unknown targets and [generator resumes](05-iteration.md#51-generator-execution-order) as MayPark. [Synchronous C callbacks](10-ffi.md#103-calling-a-closure-from-c) require a NoPark proof even for cleanup.
+A call site qualifies as NoPark only if the compiler can rule out parking for every possible target in every reachable calling context. This includes implicit cleanup. For example, `clear(&mut guards)` can run a destructor that calls `join`. The compiler conservatively treats unknown targets and [generator resumes](05-iteration.md#51-generator-execution-order) as MayPark. [Synchronous C callbacks](11-ffi.md#113-calling-a-closure-from-c) require a NoPark proof even for cleanup.
 
 ### Observing a Park
 
@@ -521,4 +521,4 @@ SOME_WORKERS=2 SOME_SCHEDULER_STATS=1 ./app
 
 Look for `join_parks=1` on standard error with one worker. With two workers the count can be 0 or 1, depending on whether the child finishes before the parent calls `join`. Both runs use the same compiled code. The counters measure actual suspensions. Printing can also wait for I/O, so `parks = join_parks + event_parks`.
 
-[Previous chapter](08-matrix.md) · [Next chapter · C Interoperability](10-ffi.md) · [Contents](../SKILL.md)
+[Previous chapter](09-matrix.md) · [Next chapter · C Interoperability](11-ffi.md) · [Contents](../SKILL.md)

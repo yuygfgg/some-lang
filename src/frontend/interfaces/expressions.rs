@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) fn deref_type(ty: Type) -> Option<Type> {
+    match ty.kind {
+        TypeKind::Reference { target, .. } => Some(*target),
+        TypeKind::Path(path) if path.segments[0].name == "Box" => {
+            path.segments[0].args.first().cloned()
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn element_type(value: &Type) -> Option<Type> {
     match &value.kind {
         TypeKind::Reference { target, .. } => element_type(target),
@@ -143,7 +153,7 @@ impl Elaborator {
     ) -> Outcome<()> {
         match &mut p.kind {
             PatternKind::Binding { name, .. } => {
-                scope.locals.insert(name.clone(), value);
+                scope.locals.insert(name.clone(), Local::new(value));
             }
             PatternKind::Tuple(parts) => {
                 for (i, p) in parts.iter_mut().enumerate() {
@@ -242,20 +252,35 @@ impl Elaborator {
                 StmtKind::Let(s) => {
                     let hint = s.ty.as_ref().map(|t| substitute(t, &scope.substitutions));
                     let value = if let Some(e) = &mut s.init {
+                        if let Some(ty) = &hint {
+                            scope.constrain_literal(e, ty);
+                        }
                         self.expr(e, &mut scope, hint.as_ref())?
                     } else {
                         None
                     };
                     let effect = discarded_type(value.as_ref(), stmt.span);
-                    self.bind_pattern(&mut s.pattern, hint.or(value), &mut scope)?;
+                    if let (None, PatternKind::Binding { name, .. }) = (&s.ty, &s.pattern.kind) {
+                        let literal = s.init.as_ref().and_then(|e| scope.literal(e));
+                        scope
+                            .locals
+                            .insert(name.clone(), Local { ty: value, literal });
+                    } else {
+                        self.bind_pattern(&mut s.pattern, hint.or(value), &mut scope)?;
+                    }
                     if let Some(t) = &mut s.ty {
                         *t = self.lower_ty(t, &scope)?;
                     }
                     Some(effect)
                 }
                 StmtKind::Assign(s) => {
-                    let t = self.expr(&mut s.target, &mut scope, None)?;
-                    let value = self.expr(&mut s.value, &mut scope, t.as_ref())?;
+                    let (value, call) = self.assignment(s, &mut scope)?;
+                    if let Some(expr) = call {
+                        stmt.kind = StmtKind::Expr {
+                            expr,
+                            semicolon: true,
+                        };
+                    }
                     Some(discarded_type(value.as_ref(), stmt.span))
                 }
                 StmtKind::Return(value) => {
@@ -324,7 +349,7 @@ impl Elaborator {
         let t = match &mut e.kind {
             ExprKind::Int(_) => Ok(Some(
                 expected
-                    .filter(|t| matches!(t.kind, TypeKind::Primitive(p) if p.is_numeric()))
+                    .filter(|t| matches!(t.kind, TypeKind::Primitive(p) if literals::Literal::Integer.accepts(p)))
                     .cloned()
                     .unwrap_or_else(|| primitive(PrimitiveType::I64, span)),
             )),
@@ -367,8 +392,10 @@ impl Elaborator {
                 Ok(Some(primitive(PrimitiveType::Void, span)))
             }
             ExprKind::Closure(c) => self.closure_expr(c, s, expected, span),
+            ExprKind::Unary(u) if matches!(u.op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot) =>
+                self.unary_operator(e, s, expected),
             ExprKind::Unary(u) => self.unary_expr(u, s, expected, span),
-            ExprKind::Binary(b) => self.binary_expr(b, s, span),
+            ExprKind::Binary(_) => self.binary_operator(e, s, expected),
             ExprKind::Call(_) => self.call(e, s, context),
             ExprKind::Field(f) => self.field_expr(f, s),
             ExprKind::Index(i) => self.index_expr(i, s),
@@ -558,7 +585,8 @@ impl Elaborator {
         for cap in &mut c.captures {
             let hint = cap.ty.as_ref().map(|t| substitute(t, &s.substitutions));
             let actual = self.expr(&mut cap.init, s, hint.as_ref())?;
-            sc.locals.insert(cap.name.clone(), hint.or(actual));
+            sc.locals
+                .insert(cap.name.clone(), Local::new(hint.or(actual)));
             if let Some(t) = &mut cap.ty {
                 *t = self.lower_ty(t, s)?;
             }
@@ -576,7 +604,7 @@ impl Elaborator {
                 p.ty.as_ref()
                     .map(|t| substitute(t, &s.substitutions))
                     .or_else(|| signature.and_then(|(ps, _)| ps.get(i).cloned()));
-            sc.locals.insert(p.name.clone(), t.clone());
+            sc.locals.insert(p.name.clone(), Local::new(t.clone()));
             if let Some(t) = t {
                 params.push(t);
             }
@@ -619,7 +647,6 @@ impl Elaborator {
                 }
                 _ => None,
             }),
-            UnaryOp::Neg | UnaryOp::Pos => expected,
             _ => None,
         };
         let inner = self.expr(&mut u.expr, s, hint)?;
@@ -629,37 +656,8 @@ impl Elaborator {
                 .and_then(element_type)
                 .map(|t| reference(false, ty(TypeKind::Slice(Box::new(t)), span))),
             UnaryOp::Ref | UnaryOp::RefMut => inner.map(|t| reference(u.op == UnaryOp::RefMut, t)),
-            UnaryOp::Deref => inner.and_then(|t| match t.kind {
-                TypeKind::Reference { target, .. } => Some(*target),
-                TypeKind::Path(p) if p.segments[0].name == "Box" => {
-                    p.segments[0].args.first().cloned()
-                }
-                _ => None,
-            }),
-            UnaryOp::Not => Some(primitive(PrimitiveType::Bool, span)),
+            UnaryOp::Deref => inner.and_then(deref_type),
             _ => inner,
-        })
-    }
-
-    fn binary_expr(
-        &mut self,
-        b: &mut BinaryExpr,
-        s: &mut Scope,
-        span: Span,
-    ) -> Outcome<Option<Type>> {
-        let left = self.expr(&mut b.lhs, s, None)?;
-        self.expr(&mut b.rhs, s, left.as_ref())?;
-        Ok(match b.op {
-            BinOp::Eq
-            | BinOp::Ne
-            | BinOp::Lt
-            | BinOp::Le
-            | BinOp::Gt
-            | BinOp::Ge
-            | BinOp::And
-            | BinOp::Or => Some(primitive(PrimitiveType::Bool, span)),
-            BinOp::Range => left.map(|t| named("Range", vec![t], span)),
-            _ => left,
         })
     }
 

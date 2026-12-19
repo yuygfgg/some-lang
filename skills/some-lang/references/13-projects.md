@@ -1,10 +1,10 @@
-# 12 Modules, Projects, and Compiler Diagnostics
+# 13 Modules, Projects, and Compiler Diagnostics
 
 Both command-line tools and network services must validate meter readings. Initially only non-negative readings were accepted, and later an upper limit of 10000 was added. If the two entry points implement validation separately, changing only one place causes the two programs to make different judgments about the same reading.
 
 Readings can be defined as a `Gauge` type, with validation placed in the function that creates a `Gauge`. As long as other modules cannot bypass that function to construct an instance themselves, any code that receives a `Gauge` can use the already-validated reading directly.
 
-## 12.1 Modules and Visibility
+## 13.1 Modules and Visibility
 
 Each `.lang` file forms a module. Create the following two files in an empty directory.
 
@@ -71,7 +71,7 @@ The import prefix selects the module source. Use `./` for a file next to the imp
 
 Modules cannot import each other cyclically. When different modules export declarations with the same name, aliases can distinguish them. The compiler type-checks every imported declaration, while ownership analysis starts from the program entry point. Therefore, when verifying a function's ownership behavior, make sure the function is reachable from the entry point.
 
-## 12.2 Project Manifests
+## 13.2 Project Manifests
 
 The earlier programs had only one entry, so specifying `main.lang` at run time was sufficient. If one project provides a demonstration program, a batch-processing tool, and a network service at the same time, each entry's source file and the libraries the project depends on must be recorded separately. `some.toml` stores this configuration.
 
@@ -104,7 +104,7 @@ When no source file is specified, the compiler searches upward from the working 
 
 Project paths are resolved relative to `package.root`, which defaults to the manifest's directory. Project builds are written to `build/<entry-name>` by default. When compiling a file directly, the default output is named after the source file without its extension. Both forms accept `-o` to specify the output location.
 
-## 12.3 Sharing a Local Library Across Projects
+## 13.3 Sharing a Local Library Across Projects
 
 If multiple projects need `Gauge`, `gauge.lang` can be packaged separately as a local library. The following example places the library in a `gauges` directory and the program that uses it in a `measure` directory.
 
@@ -151,9 +151,9 @@ To check which module the program uses, keep both copies of `gauge.lang`.
 
 Use `--package-root DIR` once for each additional library. For an import path that starts with `/`, the compiler requires an exact entry in `[some.exports]` of the SDK or one of its `stdlib` components. The command `some-lang --std-root DIR run main.lang` selects the SDK described by `DIR/some.toml`.
 
-Configure native targets in `[[native.cmake]]`, as described in [Chapter 10](10-ffi.md). The condition `when = { os = ["linux", "macos"], arch = ["x86_64"] }` requires a match for both the operating system and the architecture.
+Configure native targets in `[[native.cmake]]`, as described in [Chapter 11](11-ffi.md). The condition `when = { os = ["linux", "macos"], arch = ["x86_64"] }` requires a match for both the operating system and the architecture.
 
-## 12.4 Locating Errors from Diagnostics
+## 13.4 Locating Errors from Diagnostics
 
 Save the following program as `main.lang` in another empty directory. This example is expected to fail checking.
 
@@ -246,13 +246,13 @@ to `report(false)` to see C004 with `ready = false`.
 | C014 to C017 | Whether every path joins or publishes, whether cross-thread guarantees hold, and whether fields of a destructor-bearing object were moved out |
 | R, I | Check resource limits, commands, files, toolchains, unsupported features, or internal errors. Keep a minimal reproduction and the full diagnostic |
 
-`run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Static ownership checking, bounds checks, arithmetic errors and the 500,000-instruction limit still apply. When encountering `R004`, first reduce the input size and look for an infinite loop. [Compile-time transformations](11-meta.md#114-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.
+`run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Static ownership checking, bounds checks, arithmetic errors and the 500,000-instruction limit still apply. When encountering `R004`, first reduce the input size and look for an infinite loop. [Compile-time transformations](12-meta.md#124-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.
 
 Exit code 0 means success, 1 means the source failed checking, 2 means a problem with command usage, I/O, resources, or feature support, 3 means the program terminated, and 4 means an internal compiler error. When a program terminates at run time, check indices, overflow, type conversions, and explicit `abort` calls. Output already written before termination may remain.
 
-## 12.5 Inspecting Intermediate Results During Compilation
+## 13.5 Inspecting Intermediate Results During Compilation
 
-The transformation functions in Chapter 11 generate code at compile time. If the generated code is missing a `move`, the diagnostic may point to the entire transformation call. In that case, first inspect the expanded source, find the expression missing `move`, and then return to the transformation function to modify the corresponding generation logic.
+The transformation functions in Chapter 12 generate code at compile time. If the generated code is missing a `move`, the diagnostic may point to the entire transformation call. In that case, first inspect the expanded source, find the expression missing `move`, and then return to the transformation function to modify the corresponding generation logic.
 
 The compiler lowers nested `match` expressions, function calls, and cleanup at scope exit into smaller steps, forming an intermediate representation (MIR). Most errors can be located from the source and diagnostics. To confirm whether a specific early-return path performs a particular cleanup operation, inspect the control flow in the MIR.
 
@@ -269,4 +269,4 @@ When selecting a target platform, `--target` takes precedence over `SOME_LANG_TA
 
 **Exercise** Add an entry `negative = "negative.lang"` to the project and have it call `g::create(-1)`. Run that entry separately and verify that the output is `invalid`. Then try to construct `g::Gauge` directly in the entry and inspect the compiler's diagnostic for the private field.
 
-[Previous chapter](11-meta.md) · [Next chapter · Networking and Databases](13-services.md) · [Contents](../SKILL.md)
+[Previous chapter](12-meta.md) · [Next chapter · Networking and Databases](14-services.md) · [Contents](../SKILL.md)

@@ -73,7 +73,7 @@ into disjoint groups. Recombination requires complete coverage of the same
 matrix. The program releases all cell borrows before recombination and
 drops the final view before returning the matrix.
 
-See [matrix views](../skills/some-lang/references/08-matrix.md) and
+See [matrix views](../skills/some-lang/references/09-matrix.md) and
 [lending generators](../skills/some-lang/references/05-iteration.md#57-zipping-two-lending-generators)
 for smaller examples. The [runtime tests](../tests/matrix_full_runtime.rs)
 check the output and matrix contents. The [acceptance tests](../tests/acceptance_contracts.rs)

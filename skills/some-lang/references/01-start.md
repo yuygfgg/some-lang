@@ -109,7 +109,7 @@ In some-lang, if the final expression of a block has no semicolon, its value is 
 
 Change `{ x }` to `{ x; }` and run `some-lang check main.lang`. The compiler rejects `x;` because the statement leaves an integer unused. An expression statement must produce `void` or diverge. To discard a value deliberately, write `let _ = x;`. That block now produces `void`, so the other branch must also produce `void` or diverge.
 
-Here `@(fmt::println)` writes the sum in decimal. A write error terminates the program. [Chapter 7](07-io.md) explains how to handle write errors.
+Here `@(fmt::println)` writes the sum in decimal. A write error terminates the program. [Chapter 8](08-io.md) explains how to handle write errors.
 
 ## 1.4 Iterating over an Array and Accumulating
 
@@ -287,7 +287,7 @@ The table below lists common numeric types and their conversion rules.
 
 Integer addition, subtraction, multiplication, and division check for overflow; integer division truncates toward zero, and division by zero or an out-of-range shift amount terminates the program. Right-shifting a signed value preserves the sign. Floating-point operations follow the corresponding precision and include infinities and NaN. The boolean values `true` and `false` do not participate in numeric conversions.
 
-Precedence from highest to lowest is postfix, prefix, `as`, multiplicative, additive, shift, `&`, `^`, `|`, range, comparison, `&&`, `||`. Bitwise negation uses `~`, and logical negation uses `!`. Comparisons cannot be chained; write range checks as `0 <= x && x < 10`. Logical and/or short-circuit; other operands are evaluated from left to right.
+Precedence from highest to lowest is postfix, prefix, `as`, multiplicative, additive, shift, `&`, `^`, `|`, range, [named infix call](07-operators.md), comparison, `&&`, `||`. Bitwise negation uses `~`, and logical negation uses `!`. Comparisons cannot be chained; write range checks as `0 <= x && x < 10`. Boolean `&&` and `||` short-circuit. Other operators evaluate their operands from left to right.
 
 ## 1.9 Receiver Selectors on Ordinary Functions
 
@@ -332,7 +332,7 @@ fn main() -> void {
 
 The selector belongs to the function declaration. An ordinary `fn` can offer dot syntax even for a built-in type such as `i64`. To pass the function itself as a value, use its declared name, such as `adjust`. The same selector syntax works on [generators](05-iteration.md) and [interface operations](06-interfaces.md). [Chapter 2](02-ownership.md#23-how-borrowing-restricts-access) shows how a dot call can borrow its receiver.
 
-Selector lookup uses the receiver type. The other arguments and the expected result cannot disambiguate two matching selectors. If a selector comes from a module imported under an alias, put the qualifier after the dot, as in [`item.g::read()`](12-projects.md#121-modules-and-visibility).
+Selector lookup uses the receiver type. The other arguments and the expected result cannot disambiguate two matching selectors. If a selector comes from a module imported under an alias, put the qualifier after the dot, as in [`item.g::read()`](13-projects.md#131-modules-and-visibility).
 
 ## 1.10 Exercise: Change the Valid Range of Readings
 

@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use super::PackageSource;
 
 pub(crate) const CLONE: &str = "prelude/clone.lang";
+pub(crate) const OPS: &str = "prelude/ops.lang";
 
 #[derive(Debug)]
 pub(crate) enum Asset {
@@ -62,6 +63,13 @@ pub(crate) struct Sdk {
 }
 
 impl Sdk {
+    /// Older and partial SDKs can supply the clone prelude alone.
+    pub fn defaults(&self) -> impl Iterator<Item = (&'static str, PathBuf)> {
+        let clone = ("<default-prelude>", self.prelude(CLONE));
+        let ops = self.module_path(&self.prelude(OPS)).ok();
+        std::iter::once(clone).chain(ops.map(|path| ("/ops", path)))
+    }
+
     pub fn external(root: &Path) -> Self {
         Self {
             root: root.canonicalize().unwrap_or_else(|_| root.to_owned()),

@@ -13,7 +13,7 @@ struct Player { id: i64; team_id: i64; name: str::String; points: Option<i64>; }
 
 fn finalists(minimum: i64) -> Query<db::SQLite, PlayerColumns<db::SQLite>> {
     players(db::SQLite {})
-        .where(|p| p.points.ge(minimum))
+        .where(|p| p.points >= minimum)
         .order_by_desc(|p| p.points)
         .then_by(|p| p.id)
         .take(2)
@@ -21,7 +21,7 @@ fn finalists(minimum: i64) -> Query<db::SQLite, PlayerColumns<db::SQLite>> {
 
 fn report(conn: &db::Connection, minimum: i64) -> Result<void, db::SqliteError> {
     let top = finalists(minimum)
-        .join(teams(db::SQLite {}), |p, team| p.team_id.eq(team.id))
+        .join(teams(db::SQLite {}), |p, team| p.team_id == team.id)
         .order_by_desc(|pair| pair.0.points)
         .then_by(|pair| pair.0.id)
         .select(|pair| (pair.0.name, pair.1.name));

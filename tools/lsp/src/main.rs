@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "completionProvider": {"triggerCharacters": [".", ":"]},
                 "hoverProvider": true,
                 "inlayHintProvider": true,
-                "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
+                "signatureHelpProvider": {"triggerCharacters": ["(", ",", "`"]},
                 "definitionProvider": true,
                 "implementationProvider": true,
                 "experimental": {"expandMacro": true},

@@ -141,7 +141,12 @@ impl Elaborator {
             return Ok(expected.cloned());
         };
         if let Some(local) = scope.locals.get(&segment.name) {
-            return Ok(local.clone().or_else(|| expected.cloned()));
+            if let (Some(literal), Some(t)) = (local.literal, expected) {
+                if matches!(t.kind, TypeKind::Primitive(p) if literal.accepts(p)) {
+                    return Ok(Some(t.clone()));
+                }
+            }
+            return Ok(local.ty.clone().or_else(|| expected.cloned()));
         }
         let Some(f) = self.functions.get(&segment.name).cloned() else {
             return Err(crate::frontend::check::unresolved_name(segment));
@@ -189,7 +194,9 @@ impl Elaborator {
                 segment.name_span,
                 &Bindings::new(),
             )?;
-            if expr_name(expr).is_some_and(|p| p.segments[0].name == frames::FRAME_NEXT) {
+            if let Some(name) = operators::builtin_callee(expr) {
+                self.witnesses.insert(name.to_owned());
+            } else if expr_name(expr).is_some_and(|p| p.segments[0].name == frames::FRAME_NEXT) {
                 *expr = self.frame_next_function(&f, &env, span)?;
             }
         } else {

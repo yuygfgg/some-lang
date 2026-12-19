@@ -54,7 +54,8 @@ pub(super) fn resolve<'a>(
         let Some(selector) = &function.selector else {
             continue;
         };
-        if selector.name != *name
+        if selector.operator.is_some()
+            || selector.name != *name
             || field
                 .candidates
                 .as_ref()
@@ -129,7 +130,7 @@ pub(super) fn validate<'a>(
     let mut by_name: BTreeMap<_, Vec<(&FnDef, &Type)>> = BTreeMap::new();
     let mut diagnostics = Vec::new();
     for function in functions {
-        let Some(selector) = &function.selector else {
+        let Some(selector) = function.selector.as_ref().filter(|s| s.operator.is_none()) else {
             continue;
         };
         let parameter = &function.params[selector.parameter].ty;

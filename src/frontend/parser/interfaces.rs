@@ -1,7 +1,7 @@
 use super::*;
 use crate::frontend::ast::{
     ConstraintArg, ConstraintKind, ConstraintTerm, ImplDef, InterfaceAlias, InterfaceDef,
-    MarkerDef, MarkerImpl, ReceiverSelector,
+    MarkerDef, MarkerImpl, Operator, ReceiverSelector,
 };
 
 impl Parser {
@@ -122,11 +122,15 @@ impl Parser {
     pub(super) fn parse_receiver_selector(
         &mut self,
         params: &[Parameter],
+        interface: bool,
     ) -> Option<ReceiverSelector> {
-        if !self.eat(&TokenKind::Eq) {
+        if !self.eat_delimiter(TokenKind::Eq) {
             return None;
         }
         let start = self.tokens[self.pos - 1].span;
+        if !self.at(&TokenKind::Dot) && !self.current().kind.is_ident() {
+            return self.parse_operator_selector(start, params.len(), interface);
+        }
         let parameter = if self.at(&TokenKind::Dot) {
             if params.is_empty() {
                 self.unexpected_at(start, "a receiver selector needs a receiver parameter");
@@ -146,9 +150,60 @@ impl Parser {
         let (name, end) = self.expect_ident("a selector name");
         Some(ReceiverSelector {
             parameter,
+            operator: None,
             name,
             name_span: end,
             span: Span::new(self.file, start.start, end.end),
+        })
+    }
+
+    fn parse_operator_selector(
+        &mut self,
+        start: Span,
+        arity: usize,
+        interface: bool,
+    ) -> Option<ReceiverSelector> {
+        let quoted = self.eat(&TokenKind::Backtick);
+        let name_span = self.current().span;
+        let op = match (&self.current().kind, arity) {
+            (TokenKind::Minus, 1) => Some(Operator::Unary(UnaryOp::Neg)),
+            (TokenKind::Plus, 1) => Some(Operator::Unary(UnaryOp::Pos)),
+            (TokenKind::Bang, 1) => Some(Operator::Unary(UnaryOp::Not)),
+            (TokenKind::Tilde, 1) => Some(Operator::Unary(UnaryOp::BitNot)),
+            (kind, 2) => match infix_op(kind) {
+                Some(Infix::Binary(op, _)) if op != BinOp::Range => Some(Operator::Binary(op)),
+                _ => compound_op(kind).map(Operator::Compound),
+            },
+            _ => None,
+        };
+        if !interface {
+            self.unexpected("only interface operations can declare an operator selector");
+        } else if op.is_none() {
+            match arity {
+                1 => self.expected("a unary operator selector"),
+                2 => self.expected("a binary or compound assignment operator selector"),
+                _ => self.unexpected("an operator selector requires one or two parameters"),
+            }
+        }
+        if !matches!(
+            self.current().kind,
+            TokenKind::Semi | TokenKind::LBrace | TokenKind::Backtick
+        ) && !self.at_brace_boundary()
+        {
+            self.bump();
+        }
+        if quoted {
+            self.expect(
+                &TokenKind::Backtick,
+                "a closing backtick after the operator",
+            );
+        }
+        op.map(|operator| ReceiverSelector {
+            parameter: 0,
+            operator: Some(operator),
+            name: operator.spelling().to_owned(),
+            name_span,
+            span: self.span_from(start.start),
         })
     }
 
@@ -236,7 +291,7 @@ impl Parser {
                 let params = self.parse_parameters();
                 self.expect(&TokenKind::Arrow, "`->`");
                 let result = self.parse_type();
-                let selector = self.parse_receiver_selector(&params);
+                let selector = self.parse_receiver_selector(&params, true);
                 let end = self.current().span;
                 self.expect(&TokenKind::Semi, "`;` after the interface signature");
                 let span = self.span_from(start.start);

@@ -2,8 +2,9 @@
 
 Every module can use `Option`, `Result`, `Array`, `Box`, `next` and the other
 [built-in declarations](builtins/README.md). The standard library also
-provides `copy`, `clone` and `Clone` without an import. Use `import /clone as copying;`
-when a local declaration hides a prelude name.
+provides `copy`, `clone`, `Clone` and the [operator interfaces](ops.md) without
+an import. Use `import /clone as copying;` or `import /ops as ops;` when a
+local declaration hides a prelude name.
 
 ## Quick lookup
 
@@ -11,6 +12,7 @@ when a local declaration hides a prelude name.
 | --- | --- |
 | [Built-ins](builtins/README.md) | [Collections](builtins/README.md#arrays-and-boxes) · [Iterators](builtins/README.md#iteration) · [Matrices](builtins/README.md#matrix-ownership) · [Tasks](builtins/README.md#tasks-and-cancellation) |
 | [Copy and clone](#copy-and-clone) | [`copy`](#copy) · [`Clone`](#clone-interface) · [`clone`](#clone) |
+| [Operators](ops.md) | [Arithmetic](ops.md#arithmetic) · [Comparison](ops.md#comparison) · [Ordering](ops.md#ordering-and-equality) |
 
 [Clone an array](#clone) · [Standard library](../README.md) · [Ownership and borrowing](../../skills/some-lang/references/02-ownership.md)
 

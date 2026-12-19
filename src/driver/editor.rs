@@ -339,8 +339,10 @@ impl Report {
         interfaces: Vec<PathBuf>,
         buffers: &BTreeMap<PathBuf, String>,
     ) {
-        if let Some(id) = self.index_file(&sdk.prelude(sdk::CLONE), buffers, parser::parse_source) {
-            self.prelude.push(id);
+        for (_, path) in sdk.defaults() {
+            if let Some(id) = self.index_file(&path, buffers, parser::parse_source) {
+                self.prelude.push(id);
+            }
         }
         for path in interfaces {
             if let Some(id) = self.index_file(&path, buffers, parser::parse_prelude) {

@@ -1,8 +1,9 @@
-# Floating-point mathematics with `/math`
+# Bounds and floating-point mathematics with `/math`
 
-Use `import /math as m;` for scalar calculations. The functions accept
-`f32` and `f64`. All operands of a call must have the same type `T`.
-Numeric interface operations return that type. Constants return `f64`.
+Use `import /math as m;` for scalar calculations. [`clamp`](#clamp) accepts
+integers, floating-point values and types that implement [`PartialOrd`](../prelude/ops.md#partialord).
+The floating-point functions accept `f32` and `f64`. Use the same type for
+all operands of a call. Constants return `f64`.
 
 ## Quick lookup
 
@@ -17,7 +18,7 @@ Numeric interface operations return that type. Constants return `f64`.
 
 [Standard library](../README.md) · [Interfaces](../../skills/some-lang/references/06-interfaces.md) · [Number conversion](../num/README.md) · [Floating-point output](../fmt/README.md#floating-point-output)
 
-The system math library supplies the numerical functions. Results can
+The system math library supplies the floating-point functions. Results can
 differ in the last few bits across platforms. Check [`is_finite`](#is_finite)
 before converting an untrusted result to an integer. Check that the value
 fits the integer type as well.
@@ -63,16 +64,59 @@ Choose the larger operand.
 
 Restrict a value to an inclusive interval.
 
-`interface<T> fn clamp(x: T, low: T, high: T) -> T;`
+`fn clamp<T: PartialOrd>(x: T, low: T, high: T) -> T`
 
 **Args**
 - `x` — Value to restrict.
 - `low` — Inclusive lower bound.
 - `high` — Inclusive upper bound.
 
-**Returns** — The nearest bound for a value outside the interval. Otherwise returns `x`, including NaN.
+**Returns** — `low` if `x` is strictly below it, or `high` if `x` is strictly
+above it. Otherwise returns `x`. This preserves NaN and the sign of zero.
+The function takes ownership of all three values and drops the two it does
+not return.
 
-**Failure** — Aborts if either bound is NaN or `low > high`.
+**Failure** — Aborts if `low <= high` is false. The bounds must be in order.
+Neither bound can be NaN.
+
+**Example — limit a percentage**
+
+```some-lang
+import /fmt as fmt;
+import /math as m;
+
+fn main() -> void {
+    @(fmt::println) { m::clamp(120, 0, 100) };
+}
+```
+
+```output
+100
+```
+
+**Example — compare temperatures for `clamp`**
+
+```some-lang
+import /fmt as fmt;
+import /math as m;
+
+struct Temperature { celsius: i64; }
+impl cmp(a: &Temperature, b: &Temperature) {
+    cmp(&(*a).celsius, &(*b).celsius)
+}
+
+fn main() -> void {
+    let room = Temperature { celsius: 14 };
+    let low = Temperature { celsius: 18 };
+    let high = Temperature { celsius: 24 };
+    let target = m::clamp(room, low, high);
+    @(fmt::println) { target.celsius };
+}
+```
+
+```output
+18
+```
 
 ### `sqrt`
 

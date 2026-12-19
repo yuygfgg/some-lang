@@ -1,3 +1,4 @@
+import /ops as ops;
 import ./dialect;
 
 export struct Column<D, T> { private field: Field; }
@@ -90,6 +91,27 @@ export fn ge<D: Dialect<V = _>, T, A: operand<D, T>>(x: Column<D, T>, y: A) -> P
     compare(x, " >= ", move y)
 }
 
+// Comparisons borrow both inputs. Clone the right operand for the consuming
+// method so that the caller can keep the original value.
+impl<D: Dialect<V = _>, T, A: Clone + operand<D, T>> ops::eq(x: &Column<D, T>, y: &A) -> Predicate<D> {
+    eq(*x, clone(y))
+}
+impl<D: Dialect<V = _>, T, A: Clone + operand<D, T>> ops::ne(x: &Column<D, T>, y: &A) -> Predicate<D> {
+    ne(*x, clone(y))
+}
+impl<D: Dialect<V = _>, T, A: Clone + operand<D, T>> ops::lt(x: &Column<D, T>, y: &A) -> Predicate<D> {
+    lt(*x, clone(y))
+}
+impl<D: Dialect<V = _>, T, A: Clone + operand<D, T>> ops::le(x: &Column<D, T>, y: &A) -> Predicate<D> {
+    le(*x, clone(y))
+}
+impl<D: Dialect<V = _>, T, A: Clone + operand<D, T>> ops::gt(x: &Column<D, T>, y: &A) -> Predicate<D> {
+    gt(*x, clone(y))
+}
+impl<D: Dialect<V = _>, T, A: Clone + operand<D, T>> ops::ge(x: &Column<D, T>, y: &A) -> Predicate<D> {
+    ge(*x, clone(y))
+}
+
 export fn is_null<D: Dialect<V = _>, T>(x: Column<D, Option<T>>) -> Predicate<D> = .is_null {
     predicate::<D>([Part::Ref(x.field), Part::Text(" IS NULL")])
 }
@@ -118,6 +140,14 @@ export fn not<D: Dialect<V = _>>(a: Predicate<D>) -> Predicate<D> = .not {
     push(&mut out, Part::Text(")"));
     predicate::<D>(move out)
 }
+
+impl<D: Dialect<V = _>> ops::logical_and(a: Predicate<D>, b: Predicate<D>) -> Predicate<D> {
+    and(move a, move b)
+}
+impl<D: Dialect<V = _>> ops::logical_or(a: Predicate<D>, b: Predicate<D>) -> Predicate<D> {
+    or(move a, move b)
+}
+impl<D: Dialect<V = _>> ops::not(a: Predicate<D>) -> Predicate<D> { not(move a) }
 
 // A backend chooses the output type of each supported average. Generic
 // consumers can ask for that capability independently of the base dialect.

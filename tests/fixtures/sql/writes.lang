@@ -35,7 +35,7 @@ fn items_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
     if (rows[2].rating.unwrap() != 3 || rows[3].rating.unwrap() != 7) { abort(); }
 
     let limit = 2;
-    let remove = table.delete_where(|i| i.id.le(limit).and(i.order.ne("Kim's")));
+    let remove = table.delete_where(|i| i.id <= limit && i.order != "Kim's");
     @(fmt::println) { &remove.text[..] };
     if ((move remove).execute(conn)? != 1) { abort(); }
     if (table.delete_where(|i| i.id.eq(2)).execute(conn)? != 0) { abort(); }
@@ -57,6 +57,14 @@ fn schema_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let row = table.query().fetch_optional(conn)?.unwrap();
     if (!row.active || row.amount != 2.5) { abort(); }
     match (move row.data) { Option::None => {}, _ => abort(), }
+
+    let data: Array<u8> = [65, 0, 66];
+    let _ = table.insert(|s| ((s.group_id, s.active), (s.amount, s.data)),
+        ((2, false), (1.0, &data))).execute(conn)?;
+    let by_payload = table.query().where(|s| with (bytes = &data) s.data == *bytes);
+    drop data;
+    if ((move by_payload).count().fetch_optional(conn)?.unwrap() != 1) { abort(); }
+
     Result::Ok(())
 }
 

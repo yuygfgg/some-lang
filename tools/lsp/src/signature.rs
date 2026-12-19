@@ -88,6 +88,8 @@ impl Snapshot {
         // fragment after that range. Only an outer comma starts a new slot.
         let started = call.arguments.partition_point(|arg| arg.start < byte);
         let active = match call.arguments[..started].last() {
+            // The left operand of an infix call precedes its callee.
+            Some(arg) if arg.end <= call.callee.start => 1,
             Some(arg) if previous.kind == TokenKind::Comma && arg.end <= previous.span.start => {
                 started
             }

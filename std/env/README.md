@@ -11,7 +11,7 @@ variable or the working directory. Each call returns owned bytes. Use
 | Program input | [`args`](#args) · [`var`](#var) |
 | File locations | [`current_dir`](#current_dir) · [Path operations](../path/README.md) |
 
-[Command line](../../docs/cli.md#program-arguments) · [Input and output](../../skills/some-lang/references/07-io.md) · [Process information](../os/README.md) · [Standard library](../README.md)
+[Command line](../../docs/cli.md#program-arguments) · [Input and output](../../skills/some-lang/references/08-io.md) · [Process information](../os/README.md) · [Standard library](../README.md)
 
 ### `args`
 

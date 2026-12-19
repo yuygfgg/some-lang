@@ -9,7 +9,7 @@ a task should wait its turn and release access on scope exit.
 
 | Goal | Use in some-lang |
 | --- | --- |
-| Give one task the value | [Move the value into the task](../../skills/some-lang/references/09-tasks.md#passing-data-between-tasks). |
+| Give one task the value | [Move the value into the task](../../skills/some-lang/references/10-tasks.md#passing-data-between-tasks). |
 | Let several tasks read the same data | Lend `&T` to each task. Keep the owner alive until all tasks finish. Sharing the reference between workers requires `T: Sync`. |
 | Update a single integer or flag | Use an [atomic cell](../prelude/builtins/README.md#atomic-cells). |
 | Update several fields together | Clone a [mutex handle](README.md#clone-a-mutex) or lend `&Mutex<T>`. |

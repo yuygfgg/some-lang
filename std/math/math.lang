@@ -108,18 +108,11 @@ export interface<T> fn signbit(x: T) -> bool;
 impl signbit(x: f32) { unsafe { c::some_math_signbitf(x) } }
 impl signbit(x: f64) { unsafe { c::some_math_signbit(x) } }
 
-export interface<T> fn clamp(x: T, low: T, high: T) -> T;
-impl clamp(x: f32, low: f32, high: f32) {
+export fn clamp<T: PartialOrd>(x: T, low: T, high: T) -> T {
     if (!(low <= high)) { abort(); }
-    if (x < low) { return low; }
-    if (x > high) { return high; }
-    x
-}
-impl clamp(x: f64, low: f64, high: f64) {
-    if (!(low <= high)) { abort(); }
-    if (x < low) { return low; }
-    if (x > high) { return high; }
-    x
+    if (x < low) { return move low; }
+    if (x > high) { return move high; }
+    move x
 }
 
 export fn pi() -> f64 { 3.141592653589793 }

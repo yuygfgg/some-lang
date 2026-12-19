@@ -94,6 +94,7 @@ impl View {
         let restore = StmtKind::Assign(AssignStmt {
             target: unary(UnaryOp::Deref, var(&f.params[0].name, span)),
             op: None,
+            op_span: span,
             value: self.construct(id, unary(UnaryOp::Move, var("<receiver>", span))),
             span,
         });
@@ -208,7 +209,7 @@ fn var(name: &str, span: Span) -> Expr {
     }
 }
 
-fn view_syntax(ty: &Type) -> Option<(bool, &PathType)> {
+pub(super) fn view_syntax(ty: &Type) -> Option<(bool, &PathType)> {
     let TypeKind::Reference { mutable, target } = &ty.kind else {
         return None;
     };
@@ -585,49 +586,27 @@ impl DynamicViews {
         Ok(Some(f))
     }
 
-    pub(crate) fn adapt_dispatch_receiver(&self, receiver: &Type, call: &mut Expr) {
-        if !self.index(receiver).is_some_and(|i| self.views[i].mutable) {
-            return;
+    pub(super) fn receiver_argument(
+        &self,
+        receiver: &Type,
+        value: Expr,
+        temps: &mut super::build::Temporaries,
+    ) -> Expr {
+        if self.index(receiver).is_some_and(|i| self.views[i].mutable) {
+            unary(UnaryOp::ReborrowView, temps.place("<view>", value))
+        } else {
+            value
         }
+    }
+
+    pub(crate) fn adapt_dispatch_receiver(&self, receiver: &Type, call: &mut Expr) {
         let ExprKind::Call(c) = &mut call.kind else {
             unreachable!()
         };
-        let expr = &mut c.args[0].expr;
-        let span = expr.span;
-        let value = std::mem::replace(expr, var("<view>", span));
-        if crate::frontend::check::is_place_expr(&value) {
-            *expr = unary(UnaryOp::ReborrowView, value);
-            return;
-        }
-        *expr = unary(UnaryOp::ReborrowView, var("<view>", span));
-        let init = StmtKind::Let(LetStmt {
-            pattern: binding("<view>", span),
-            ty: None,
-            init: Some(value),
-            span,
-        });
-        let call_span = call.span;
-        let dispatch = std::mem::replace(
-            call,
-            Expr {
-                kind: ExprKind::Invalid,
-                span: call_span,
-            },
-        );
-        call.kind = ExprKind::Block(Block {
-            stmts: vec![
-                Stmt { kind: init, span },
-                Stmt {
-                    kind: StmtKind::Expr {
-                        expr: dispatch,
-                        semicolon: false,
-                    },
-                    span: call_span,
-                },
-            ],
-            span: call_span,
-            invalid: false,
-        });
+        let mut temps = super::build::Temporaries::default();
+        let arg = &mut c.args[0].expr;
+        *arg = self.receiver_argument(receiver, super::build::take(arg), &mut temps);
+        *call = temps.finish(super::build::take(call));
     }
 
     pub(crate) fn finish(&mut self, reg: &Registry) -> Result<Vec<Item>, Diagnostic> {

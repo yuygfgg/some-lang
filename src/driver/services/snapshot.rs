@@ -197,6 +197,9 @@ impl Tree {
         self.generics(&f.generics);
         self.params(&f.params);
         self.ty(Role::ReturnType, &f.result);
+        if let Some(selector) = f.selector.as_ref().filter(|s| s.operator.is_some()) {
+            self.leaf(Role::Operator, Kind::Operator, selector.name_span);
+        }
     }
 
     fn params(&mut self, list: &[Parameter]) {
@@ -344,6 +347,7 @@ impl Tree {
                     }),
                     Assign(a) => t.branch(Role::Statement, Kind::Assign, s.span, |t| {
                         t.expr(Role::Left, &a.target);
+                        t.leaf(Role::Operator, Kind::Operator, a.op_span);
                         t.expr(Role::Right, &a.value);
                     }),
                     Drop(e) => t.branch(Role::Statement, Kind::Drop, s.span, |t| {
@@ -551,6 +555,33 @@ mod tests {
                 &[("f(x)", Role::Base), ("n", role)],
             );
         }
+    }
+
+    #[test]
+    fn operator_and_infix_call_nodes_keep_their_spelling_and_call_order() {
+        assert_children(
+            "interface<T> fn add(x:T,y:T)->T=`+`;",
+            Category::Item,
+            Kind::Interface,
+            &[
+                ("add", Role::Name),
+                ("T", Role::GenericParam),
+                ("x:T", Role::Parameter),
+                ("y:T", Role::Parameter),
+                ("T", Role::ReturnType),
+                ("+", Role::Operator),
+            ],
+        );
+        assert_children(
+            "a`m::dot`b*c",
+            Category::Expr,
+            Kind::Call,
+            &[
+                ("m::dot", Role::Callee),
+                ("a", Role::Argument),
+                ("b*c", Role::Argument),
+            ],
+        );
     }
 
     #[test]

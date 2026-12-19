@@ -192,7 +192,7 @@ impl Elaborator {
                     .map(|item| named("Option", vec![item], c.span)));
             }
             let callable = if !name.is_empty() {
-                s.locals.get(name).cloned().flatten()
+                s.locals.get(name).and_then(|local| local.ty.clone())
             } else if matches!(base.kind, ExprKind::Field(_)) {
                 field_type
             } else {
@@ -231,7 +231,7 @@ impl Elaborator {
         };
         // A callback can depend on a type supplied by any other argument.
         // Visit contextual callbacks last, without changing evaluation order in the AST.
-        let (contextual, mut order): (Vec<_>, Vec<_>) = (0..c.args.len()).partition(|&i| {
+        let (contextual, order): (Vec<_>, Vec<_>) = (0..c.args.len()).partition(|&i| {
             if operation && i == 0 {
                 return false;
             }
@@ -248,10 +248,37 @@ impl Elaborator {
                     .get(i)
                     .is_some_and(|p| unbound(&p.ty, &vars, &env))
         });
+        let mut widths = BTreeMap::new();
+        let (literals, mut order): (Vec<_>, Vec<_>) = order.into_iter().partition(|&i| {
+            let Some(param) = fun.params.get(i) else {
+                return false;
+            };
+            let (mut actual, mut formal) = (&c.args[i].expr, &param.ty);
+            if let (ExprKind::Unary(u), TypeKind::Reference { target, .. }) =
+                (&actual.kind, &formal.kind)
+            {
+                if matches!(u.op, UnaryOp::Ref | UnaryOp::RefMut) {
+                    (actual, formal) = (&u.expr, target);
+                }
+            }
+            let (Some(kind), Some(var)) = (s.literal(actual), registry::bare_name(formal)) else {
+                return false;
+            };
+            if !vars.contains(var) || env.contains_key(var) {
+                return false;
+            }
+            widths.insert(var.to_owned(), kind);
+            true
+        });
+        let first_literal = order.len();
+        order.extend_from_slice(&literals);
         let first_callback = order.len();
         let mut unknown_locals = Vec::new();
         order.extend(contextual);
         for (position, i) in order.into_iter().enumerate() {
+            if position == first_literal && !literals.is_empty() {
+                self.infer_literal_inputs(&fun, &widths, &mut env, s, c.span)?;
+            }
             if position == first_callback {
                 // Known determinants can supply the input types of a callback.
                 // Obligations still missing arguments are checked after inference.
@@ -278,6 +305,9 @@ impl Elaborator {
                 if matches!(a.expr.kind, ExprKind::Closure(_)) && unbound(result, &vars, known) {
                     result.kind = TypeKind::Invalid;
                 }
+            }
+            if let Some(p) = p {
+                s.constrain_literal(&a.expr, &p.ty);
             }
             let actual = if let Some((_, t)) = receiver.as_ref().filter(|(j, _)| *j == i) {
                 t.clone()
@@ -332,7 +362,8 @@ impl Elaborator {
         // the element type of an empty array passed to push with its first item.
         for (name, target) in unknown_locals {
             if !unbound(target, &vars, &env) {
-                s.locals.insert(name, Some(substitute(target, &env)));
+                s.locals
+                    .insert(name, Local::new(Some(substitute(target, &env))));
             }
         }
         if self.specializations.reference(&fun, operation) {
@@ -362,6 +393,13 @@ impl Elaborator {
                 frames::frame_kind(&fun, &path.segments[0].name, &env, c.span)
                     .map(|k| ty(k, c.span)),
             );
+        }
+        if let Some(name) = operators::builtin_callee(&c.callee).map(str::to_owned) {
+            if let Some(raw) = operators::inline_call(&fun, c, &env, !explicit.is_empty()) {
+                *expr = raw;
+            } else {
+                self.witnesses.insert(name);
+            }
         }
         Ok((!unbound(&fun.result, &vars, &env)).then(|| substitute(&fun.result, &env)))
     }

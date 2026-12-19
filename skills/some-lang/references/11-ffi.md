@@ -1,4 +1,4 @@
-# 10 C Interoperability
+# 11 C Interoperability
 
 Suppose a sensor vendor provides a C library that reads device data, while the program that processes the readings is written in some-lang. To let the statistics program use the readings directly, device initialization, reading, and shutdown can be wrapped in a module. Only that module needs to know the details of the vendor interface.
 
@@ -6,7 +6,7 @@ When one language calls functions provided by another, the two sides must agree 
 
 This chapter uses several standalone C functions to simulate a device interface. It starts with functions that pass only numeric values, then discusses buffers, callbacks, and the lifetimes of external resources.
 
-## 10.1 Passing Numeric Values
+## 11.1 Passing Numeric Values
 
 Suppose the program represents the sampling interval in seconds, while the device uses milliseconds. The vendor's header provides a conversion macro `DEVICE_MILLIS`. Macros expand during C preprocessing, so the linker cannot find a function with that name to call externally. A C function `interval_ms` must therefore be defined and use the macro in its body.
 
@@ -53,7 +53,7 @@ The 3000 output by the program comes from the multiplication in `interval.c`. To
 
 `unsafe` marks a call whose correctness the wrapper author must verify. Check the widths of the parameters and the return value on both sides. Check the range of each computation too. The C macro widens the seconds to 64 bits before it multiplies by 1000. Even the largest `u32` input gives a result that fits in `u64`. The formatter displays that result directly. If you change the input type to `u64`, check the multiplication for overflow.
 
-## 10.2 Passing Buffers
+## 11.2 Passing Buffers
 
 The following function changes the first byte of a destination buffer to the encoding of the character A. If the buffer is empty, the function should report failure. On the some-lang side, the signature can be as follows.
 
@@ -128,7 +128,7 @@ The compiler supplies C prototypes to the shim, and Clang can catch many signatu
 
 `mark_first` confines `unsafe` to the line that calls the C function. The caller only needs to check the boolean result. If this operation must be passed to the higher-order functions from Chapter 5, pass `mark_first` as well. An external symbol itself cannot be used directly as a some-lang function value.
 
-The compiler treats an external call as [MayPark](09-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` before `model` promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its worker with either declaration.
+The compiler treats an external call as [MayPark](10-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` before `model` promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its worker with either declaration.
 
 An external call binds the current task to the worker for the rest of the
 task's life by default. Add `no_affinity` before `model` if consecutive
@@ -195,7 +195,7 @@ fn main() -> void {
 
 Run `some-lang run main.lang --c-shim prefix.c`. The loop condition compares the index with the length first and then reads the byte. For an empty slice, the first test is immediately false, and short-circuit evaluation makes the program skip the indexed access. Swapping the order of the two tests would break this guarantee.
 
-## 10.3 Calling a Closure from C
+## 11.3 Calling a Closure from C
 
 Some device interfaces call a user-provided function once for each reading. To accumulate readings in some-lang, pass a closure that borrows `sum`. As explained in Chapter 5, a closure consists of code and a captured environment. An ordinary C function pointer can specify only the code to run; it cannot indicate which `sum` this invocation should update.
 
@@ -246,7 +246,7 @@ The model in this example calls `f(a)` and `f(b)` in the actual order. If the C 
 
 Describing the call count affects ownership checking. For example, if a closure moves a captured value out on its first execution, the checker rejects calling it repeatedly in a loop. A model may conservatively cover more possibilities, but it must not omit actual effects. An empty model can be used for operations with no return value, no visible buffer writes, and no callback release.
 
-## 10.4 Managing External Resources with Ownership
+## 11.4 Managing External Resources with Ownership
 
 A device library usually provides a set of operations. `meter_open` creates a meter, `meter_read` reads the current value, and `meter_close` releases the meter. C code identifies the meter through a pointer, and the caller need not know its internal structure. A value used to identify a resource in this way is called a **handle**.
 
@@ -311,7 +311,7 @@ Raw handles can be copied, but closing the resource through any copy invalidates
 
 External handles are thread-restricted by default. These restrictions remain in effect even when a handle is placed in `Shared`. Only after confirming that the underlying library permits the corresponding cross-thread access and destruction should `unsafe impl Send` or `Sync` be considered.
 
-## 10.5 Completion Notification for Asynchronous Operations
+## 11.5 Completion Notification for Asynchronous Operations
 
 Some C functions return before an operation completes. The wait strategy depends on the interface the external library provides. If the library returns a file descriptor, the program can wait until the descriptor is readable and then read. If the library performs the operation in the background itself, a notification object that remains valid after the function returns is required.
 
@@ -322,9 +322,9 @@ Taking a background operation as an example, the some-lang side first creates an
 - `io::acquire(init)` takes over a native descriptor. The initialization callback receives an `io::FdSlot`; inside the callback, call `unsafe { io::some_fd_store(slot, raw); }` once to store the newly owned descriptor or a negative errno value. After the callback returns, `slot` is invalid, and on success `acquire` returns an `io::File`. When borrowing the descriptor with `io::raw_fd(&file)`, the file must remain alive. If a non-blocking system call reports that reading or writing is temporarily unavailable, call `io::wait_readable(fd)` or `io::wait_writable(fd)`, wait, and retry.
 - `w::with_event_handle(&done, callback)` lets the callback temporarily borrow a `w::Handle`. The generated `some_event.h` provides the event operation interface. Before the callback returns, call `some_event_retain`; after the background task finishes writing the result, call `some_event_signal`; finally call `some_event_release`. If startup fails, also release the acquired reference and notify the waiter to exit. Temporary slices and synchronous callback pointers cannot be passed to a background thread.
 
-## 10.6 Configuring a Shim in a Project
+## 11.6 Configuring a Shim in a Project
 
-When compiling a single file, `-I include -L lib -l name` can be appended to the command line; paths are resolved relative to the current directory. For the `mark` example in Section 10.2, the following configuration can also be added to the project's `some.toml`. See [Chapter 12](12-projects.md) for the basic project configuration.
+When compiling a single file, `-I include -L lib -l name` can be appended to the command line; paths are resolved relative to the current directory. For the `mark` example in Section 11.2, the following configuration can also be added to the project's `some.toml`. See [Chapter 13](13-projects.md) for the basic project configuration.
 
 ```toml
 [[native.cmake]]
@@ -352,4 +352,4 @@ option `--c-shim` still compiles its input as C.
 
 **Exercise** Change `mark` to overwrite the last byte, keeping the empty-slice test. Modify both the C implementation and the model so that, after confirming the length is non-zero, both write to index `n - 1`. Use `[66, 66]` as the initial data; the expected output is `BA`.
 
-[Previous chapter](09-tasks.md) · [Next chapter · Metaprogramming](11-meta.md) · [Contents](../SKILL.md)
+[Previous chapter](10-tasks.md) · [Next chapter · Metaprogramming](12-meta.md) · [Contents](../SKILL.md)

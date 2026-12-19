@@ -1,0 +1,122 @@
+// The input types determine the output. Arithmetic takes its operands by value.
+export interface<L, R -> O> fn add(a: L, b: R) -> O = +;
+export interface<L, R -> O> fn sub(a: L, b: R) -> O = -;
+export interface<L, R -> O> fn mul(a: L, b: R) -> O = *;
+export interface<L, R -> O> fn div(a: L, b: R) -> O = /;
+export interface<L, R -> O> fn rem(a: L, b: R) -> O = %;
+export interface<L, R -> O> fn bit_and(a: L, b: R) -> O = &;
+export interface<L, R -> O> fn bit_or(a: L, b: R) -> O = |;
+export interface<L, R -> O> fn bit_xor(a: L, b: R) -> O = ^;
+export interface<L, R -> O> fn shl(a: L, b: R) -> O = <<;
+export interface<L, R -> O> fn shr(a: L, b: R) -> O = >>;
+
+export interface<T -> O> fn pos(a: T) -> O = +;
+export interface<T -> O> fn neg(a: T) -> O = -;
+export interface<T -> O> fn bit_not(a: T) -> O = ~;
+export interface<T -> O> fn not(a: T) -> O = !;
+
+// Boolean expressions short-circuit. User implementations receive two values.
+export interface<L, R -> O> fn logical_and(a: L, b: R) -> O = &&;
+export interface<L, R -> O> fn logical_or(a: L, b: R) -> O = ||;
+
+// A compound assignment borrows its destination once.
+export interface<L, R> fn add_assign(a: &mut L, b: R) -> void = +=;
+export interface<L, R> fn sub_assign(a: &mut L, b: R) -> void = -=;
+export interface<L, R> fn mul_assign(a: &mut L, b: R) -> void = *=;
+export interface<L, R> fn div_assign(a: &mut L, b: R) -> void = /=;
+export interface<L, R> fn rem_assign(a: &mut L, b: R) -> void = %=;
+export interface<L, R> fn bit_and_assign(a: &mut L, b: R) -> void = &=;
+export interface<L, R> fn bit_or_assign(a: &mut L, b: R) -> void = |=;
+export interface<L, R> fn bit_xor_assign(a: &mut L, b: R) -> void = ^=;
+export interface<L, R> fn shl_assign(a: &mut L, b: R) -> void = <<=;
+export interface<L, R> fn shr_assign(a: &mut L, b: R) -> void = >>=;
+
+// Comparisons borrow both operands. A query builder can return a predicate.
+export interface<L, R -> O> fn eq(a: &L, b: &R) -> O = ==;
+export interface<L, R -> O> fn ne(a: &L, b: &R) -> O = !=;
+export interface<L, R -> O> fn lt(a: &L, b: &R) -> O = <;
+export interface<L, R -> O> fn le(a: &L, b: &R) -> O = <=;
+export interface<L, R -> O> fn gt(a: &L, b: &R) -> O = >;
+export interface<L, R -> O> fn ge(a: &L, b: &R) -> O = >=;
+
+export enum Ordering { Less, Equal, Greater }
+
+export interface<T> fn partial_eq(a: &T, b: &T) -> bool;
+export interface<T> fn equal(a: &T, b: &T) -> bool;
+export interface<T> fn partial_cmp(a: &T, b: &T) -> Option<Ordering>;
+export interface<T> fn cmp(a: &T, b: &T) -> Ordering;
+
+export interface PartialEq = partial_eq;
+export interface Eq = equal + PartialEq;
+export interface PartialOrd = partial_cmp;
+export interface Ord = cmp;
+
+impl<T: cmp> partial_cmp(a: &T, b: &T) { Option::Some(cmp(a, b)) }
+impl<T: cmp> equal(a: &T, b: &T) {
+    match (cmp(a, b)) { Ordering::Equal => true, _ => false, }
+}
+impl<T: equal + !partial_cmp> partial_eq(a: &T, b: &T) { equal(a, b) }
+impl<T: partial_cmp> partial_eq(a: &T, b: &T) {
+    match (partial_cmp(a, b)) { Option::Some(Ordering::Equal) => true, _ => false, }
+}
+
+impl<T: partial_eq> eq(a: &T, b: &T) -> bool { partial_eq(a, b) }
+impl<T: partial_eq> ne(a: &T, b: &T) -> bool { !partial_eq(a, b) }
+impl<T: partial_cmp> lt(a: &T, b: &T) -> bool {
+    match (partial_cmp(a, b)) { Option::Some(Ordering::Less) => true, _ => false, }
+}
+impl<T: partial_cmp> gt(a: &T, b: &T) -> bool {
+    match (partial_cmp(a, b)) { Option::Some(Ordering::Greater) => true, _ => false, }
+}
+impl<T: partial_cmp> le(a: &T, b: &T) -> bool {
+    match (partial_cmp(a, b)) {
+        Option::Some(Ordering::Less) => true,
+        Option::Some(Ordering::Equal) => true,
+        _ => false,
+    }
+}
+impl<T: partial_cmp> ge(a: &T, b: &T) -> bool {
+    match (partial_cmp(a, b)) {
+        Option::Some(Ordering::Greater) => true,
+        Option::Some(Ordering::Equal) => true,
+        _ => false,
+    }
+}
+
+fn ordering(less: bool, same: bool) -> Ordering {
+    if (less) { Ordering::Less } else if (same) { Ordering::Equal } else { Ordering::Greater }
+}
+
+fn rank(value: Ordering) -> i8 {
+    match (value) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+impl cmp(a: &Ordering, b: &Ordering) {
+    let left = rank(*a);
+    let right = rank(*b);
+    cmp(&left, &right)
+}
+
+impl equal(a: &bool, b: &bool) { *a == *b }
+impl cmp(a: &i8, b: &i8) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &i16, b: &i16) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &i32, b: &i32) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &i64, b: &i64) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &u8, b: &u8) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &u16, b: &u16) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &u32, b: &u32) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &u64, b: &u64) { ordering(*a < *b, *a == *b) }
+impl cmp(a: &usize, b: &usize) { ordering(*a < *b, *a == *b) }
+
+impl partial_cmp(a: &f32, b: &f32) {
+    if (*a != *a || *b != *b) { return Option::None; }
+    Option::Some(ordering(*a < *b, *a == *b))
+}
+impl partial_cmp(a: &f64, b: &f64) {
+    if (*a != *a || *b != *b) { return Option::None; }
+    Option::Some(ordering(*a < *b, *a == *b))
+}

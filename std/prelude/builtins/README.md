@@ -604,7 +604,7 @@ Queue work for a child task.
 
 **Args**
 - `work` — Zero-argument callable to run once in a new task. Its captures and result must
-  satisfy the [task transfer rules](../../../skills/some-lang/references/09-tasks.md#passing-data-between-tasks).
+  satisfy the [task transfer rules](../../../skills/some-lang/references/10-tasks.md#passing-data-between-tasks).
 
 **Returns** — A handle to the child. The parent can continue without waiting. The child
 can finish before the parent stores the handle.

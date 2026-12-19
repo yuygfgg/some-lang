@@ -1,4 +1,4 @@
-# 11 Metaprogramming
+# 12 Metaprogramming
 
 Suppose an import program must display the number of fields in each kind of record. For `Batch`, which has only two fields, a `fields` method that returns a constant can be defined directly.
 
@@ -17,7 +17,7 @@ Python decorators usually receive already-created function or class objects. som
 
 **Compile trusted projects only.** `check`, `dump`, `run`, and `build` may all execute transformation functions and their native dependencies. Even if expansion fails, prior side effects such as file writes may remain.
 
-## 11.1 Expanding Expressions
+## 12.1 Expanding Expressions
 
 Start with the expression `2 * (base + 1)`. The following program keeps the multiplication and writes `@(...) {}` in the position of the second operand. The expression in parentheses specifies the transformation function, and the braces contain the source fragment passed to it. The closure in this example ignores its input and always generates `base + 1`.
 
@@ -50,7 +50,7 @@ The expanded expression still contains the variable name `base`. This point is e
 - At compile time, the expression in `@(...)` produces a callable value. The compiler calls this closure and obtains a replacement fragment containing `base + 1`. At this point the closure cannot read the local variable `base` in the target function.
 - After expansion, the replacement fragment participates in parsing as a single operand, and the whole expression is equivalent to `2 * (base + 1)`. The compiler resolves variable names in the target scope, and the value of `base`, 20, is read only when the program runs. Even if `base` were read from a file instead, the expression-generation process would not need to change.
 
-## 11.2 Expression Precedence and Evaluation Count
+## 12.2 Expression Precedence and Evaluation Count
 
 Consider generating a square expression. For input `3 + 4`, the expected generated code is equivalent to `(3 + 4) * (3 + 4)`. If the two input copies were joined directly with a multiplication sign, the result would be `3 + 4 * 3 + 4`. Because multiplication has higher precedence than addition, that expression evaluates to 19. Adding parentheses around each input produces the expected 49.
 
@@ -111,7 +111,7 @@ After expansion, the temporary variable name appears three times and the input e
 
 `m::fresh` gives the temporary an identity distinct from any hand-written name, even one spelled `__tmp_2`. The prefix may contain ASCII letters, digits, and underscores. Call `fresh` once and reuse the returned fragment for the definition and every use. Quoting the fragment, passing it by reference to `m::emit`, or copying the complete name with `m::slice` preserves the identity. Copying only the bytes loses that identity and the locations needed for diagnostics.
 
-## 11.3 Generating a Method from a Struct Declaration
+## 12.3 Generating a Method from a Struct Declaration
 
 When generating the `fields` method, the original `Batch` declaration must be preserved, so an `impl` should be appended to the module. Generating this implementation requires two pieces of information: the struct's name and the number of fields it directly declares.
 
@@ -217,7 +217,7 @@ For a transformation that only needs the declaration, `let decl = m::parse_type_
 
 For `struct Batch<T: Copy> { data: Array<T>; }`, `m::emit_generics(&mut code, &decl, "")` writes `<T: Copy>` after `impl`, and `m::emit_type_path(&mut code, &decl)` writes `Batch<T>` in the parameter type. Passing an extra bound such as `"Send"` to `emit_generics` writes `<T: Copy + Send>`.
 
-## 11.4 Debugging Transformation Functions
+## 12.4 Debugging Transformation Functions
 
 When debugging, first write the expected generated code by hand in the target module and use `check` to verify types and borrow relationships. Then replace that code with a transformation call and use `dump expanded` to inspect the generated source. If expansion fails, inspect the input fragment and the error reported by the transformation function. If expansion succeeds but `check` fails, compare the names, types, and borrows in the generated code against the hand-written version.
 
@@ -231,7 +231,7 @@ for (i in 0..m::count(&tree)) {
 }
 ```
 
-This code labels each node's kind at the corresponding source location and can be used to verify the tree diagram in Section 11.3. Calling `report` makes the current compilation fail; remove this debugging code after checking.
+This code labels each node's kind at the corresponding source location and can be used to verify the tree diagram in Section 12.3. Calling `report` makes the current compilation fail; remove this debugging code after checking.
 
 ### Syntax Tree Interface
 
@@ -280,4 +280,4 @@ Each module expands at most 32 rounds, and an entire build invokes at most 1024 
 
 **Exercise** Add a field `tags: Array<Array<i64>>` to `Batch` and assign it at construction, then verify that the field count becomes 3. Next, make the struct generic and observe the error reported by the transformation at the `Generic` node. Finally, restore the non-generic declaration and change only the generated method's return type to `bool`; compare the results of running `dump expanded` and `check` in the two cases.
 
-[Previous chapter](10-ffi.md) · [Next chapter · Modules, Projects, and Compiler Diagnostics](12-projects.md) · [Contents](../SKILL.md)
+[Previous chapter](11-ffi.md) · [Next chapter · Modules, Projects, and Compiler Diagnostics](13-projects.md) · [Contents](../SKILL.md)

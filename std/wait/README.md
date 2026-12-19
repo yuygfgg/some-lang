@@ -12,7 +12,7 @@ completions, or `sleep_ms` for a delay. Import with `import /wait as w;`.
 | [Select among events](#select-among-events) | [`Selector`](#selector-struct) · [`selector`](#selector) · [`retain_selector`](#retain_selector) · [`add`](#add) · [`select`](#select) · [`cancel`](#cancel) |
 | [C interoperability](#c-interoperability) | [`Handle`](#handle-type) · [`with_event_handle`](#with_event_handle) |
 
-[Signal from a child](#wait) · [Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/09-tasks.md)
+[Signal from a child](#wait) · [Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/10-tasks.md)
 
 ## Event lifetime
 
@@ -217,4 +217,4 @@ caller.
 **Lifetime** — For deferred notification, retain a native reference during the callback.
 Signal it after writing the result. Release it on completion or startup failure.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/09-tasks.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/10-tasks.md)

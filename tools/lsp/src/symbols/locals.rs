@@ -15,6 +15,14 @@ impl Collector<'_> {
             | ItemKind::Destructor(f)
             | ItemKind::Interface(ast::InterfaceDef { function: f, .. })
             | ItemKind::Impl(ast::ImplDef { function: f, .. }) => {
+                if let Some(ast::ReceiverSelector {
+                    operator: Some(op),
+                    name_span,
+                    ..
+                }) = &f.selector
+                {
+                    self.references.operators.insert(*name_span, *op);
+                }
                 self.generics(&f.generics, span);
                 self.parameters(&f.params, &f.body);
             }
@@ -162,6 +170,11 @@ impl Collector<'_> {
                     );
                 }
                 StmtKind::Assign(a) => {
+                    if let Some(op) = a.op {
+                        self.references
+                            .operators
+                            .insert(a.op_span, ast::Operator::Compound(op));
+                    }
                     self.expr(&a.target);
                     self.expr(&a.value);
                 }
@@ -283,6 +296,9 @@ impl Collector<'_> {
                 }
             }
             Binary(b) => {
+                self.references
+                    .operators
+                    .insert(b.op_span, ast::Operator::Binary(b.op));
                 self.expr(&b.lhs);
                 self.expr(&b.rhs);
             }
@@ -309,7 +325,12 @@ impl Collector<'_> {
             }
             Generic(g) => self.expr(&g.base),
             Cast(c) => self.expr(&c.expr),
-            Unary(u) => self.expr(&u.expr),
+            Unary(u) => {
+                self.references
+                    .operators
+                    .insert(u.op_span, ast::Operator::Unary(u.op));
+                self.expr(&u.expr);
+            }
             Try(e) | Paren(e) => self.expr(e),
             Int(_) | Float(_) | String(_) | Bool(_) | Path(_) | Invalid => {}
         }

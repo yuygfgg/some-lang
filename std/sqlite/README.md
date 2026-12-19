@@ -20,7 +20,7 @@ or later and a C/C++ toolchain. You do not need a system SQLite installation.
 | [SQLite pattern predicates](#sqlite-pattern-predicates) | [`glob`](#glob) · [`like`](#like) · [`nullable_glob` (`.glob`)](#nullable_glob) · [`nullable_like` (`.like`)](#nullable_like) |
 | [Diagnostics](#diagnostics) | [`SqliteError`](#sqliteerror-struct) · [`error_message`](#error_message) · [`last_error_message`](#last_error_message) · [`error_offset`](#error_offset) · [`version`](#version) |
 
-[Bind and read a value](#step) · [Checked SQL](checked.md) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[Bind and read a value](#step) · [Checked SQL](checked.md) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)
 
 ## Connections
 
@@ -1106,4 +1106,4 @@ Identify the SQLite library in use.
 
 **Returns** — Owned bytes of the linked engine's version string, without a terminating zero.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)

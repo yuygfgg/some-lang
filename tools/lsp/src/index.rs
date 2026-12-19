@@ -8,7 +8,10 @@ use std::{
 
 use some_lang::{
     driver::editor::{Report, ENTRY},
-    frontend::token::{Keyword, Token, TokenKind},
+    frontend::{
+        ast::{ItemKind, Operator},
+        token::{Keyword, Token, TokenKind},
+    },
     ids::{FileId, Span},
     source::SourceMap,
     types::prelude,
@@ -88,6 +91,8 @@ pub struct Index {
     entry: FileId,
     modules: BTreeMap<FileId, Module>,
     builtins: Module,
+    /// Symbols remain bound to their prelude interfaces even if a local name shadows one.
+    operators: BTreeMap<Operator, (FileId, String)>,
     pub references: References,
     imports: Vec<(Span, FileId)>,
 }
@@ -96,6 +101,17 @@ impl Index {
     pub fn new(report: &Report) -> Self {
         let mut modules = BTreeMap::new();
         let mut references = References::default();
+        let mut operators = BTreeMap::new();
+        for &id in &report.prelude {
+            for item in &report.parsed[&id].items {
+                if let ItemKind::Interface(op) = &item.kind {
+                    let f = &op.function;
+                    if let Some(key) = f.selector.as_ref().and_then(|s| s.operator) {
+                        operators.insert(key, (id, f.name.clone()));
+                    }
+                }
+            }
+        }
         for (&id, file) in &report.parsed {
             if id != report.entry && report.builtins.contains(&id) {
                 continue;
@@ -171,6 +187,7 @@ impl Index {
         Self {
             entry: report.entry,
             builtins: builtins(report),
+            operators,
             modules,
             references,
             imports,
@@ -197,6 +214,23 @@ impl Index {
             .flat_map(|m| &m.visible)
             .filter_map(|id| self.modules.get(id))
             .chain((root == self.entry || !root.is_valid()).then_some(&self.builtins))
+    }
+
+    /// The parser owns the final span. For example, the equality in
+    /// `None::<T>==x` straddles the lexer's `>=` and `=` tokens.
+    pub fn operator_at(&self, byte: u32) -> Option<(&Symbol, Span)> {
+        let upper = Span::new(ENTRY, byte, u32::MAX);
+        let (&span, op) = self.references.operators.range(..=upper).next_back()?;
+        if byte > span.end {
+            return None;
+        }
+        let (module, name) = self.operators.get(op)?;
+        let symbol = self
+            .modules
+            .get(module)?
+            .matching(Some(name))
+            .find(|s| s.kind == Kind::Interface)?;
+        Some((symbol, span))
     }
 
     pub fn resolve(&self, tokens: &[Token], index: usize) -> Option<&Symbol> {

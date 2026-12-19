@@ -142,6 +142,8 @@ pub struct ImplDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceiverSelector {
     pub parameter: usize,
+    /// An operator uses its first operand as receiver. Dot selectors use their name.
+    pub operator: Option<Operator>,
     pub name: String,
     pub name_span: Span,
     pub span: Span,
@@ -336,7 +338,7 @@ pub struct LetStmt {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CompoundOp {
     Add,
     Sub,
@@ -354,6 +356,7 @@ pub enum CompoundOp {
 pub struct AssignStmt {
     pub target: Expr,
     pub op: Option<CompoundOp>,
+    pub op_span: Span,
     pub value: Expr,
     pub span: Span,
 }
@@ -501,7 +504,7 @@ pub struct ClosureExpr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnaryOp {
     Move,
     Ref,
@@ -522,7 +525,7 @@ pub struct UnaryExpr {
     pub expr: Box<Expr>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BinOp {
     Mul,
     Div,
@@ -543,6 +546,55 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+}
+
+/// The syntactic role distinguishes operations that share a spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Operator {
+    Unary(UnaryOp),
+    Binary(BinOp),
+    Compound(CompoundOp),
+}
+
+impl Operator {
+    pub const fn spelling(self) -> &'static str {
+        use Operator::*;
+        match self {
+            Unary(UnaryOp::Move) => "move",
+            Unary(UnaryOp::RefMut | UnaryOp::ReborrowView) => "&mut",
+            Unary(UnaryOp::Ref) | Binary(BinOp::BitAnd) => "&",
+            Unary(UnaryOp::Deref) | Binary(BinOp::Mul) => "*",
+            Unary(UnaryOp::Not) => "!",
+            Unary(UnaryOp::BitNot) => "~",
+            Unary(UnaryOp::Neg) | Binary(BinOp::Sub) => "-",
+            Unary(UnaryOp::Pos) | Binary(BinOp::Add) => "+",
+            Binary(BinOp::Div) => "/",
+            Binary(BinOp::Rem) => "%",
+            Binary(BinOp::Shl) => "<<",
+            Binary(BinOp::Shr) => ">>",
+            Binary(BinOp::BitXor) => "^",
+            Binary(BinOp::BitOr) => "|",
+            Binary(BinOp::Range) => "..",
+            Binary(BinOp::Eq) => "==",
+            Binary(BinOp::Ne) => "!=",
+            Binary(BinOp::Lt) => "<",
+            Binary(BinOp::Le) => "<=",
+            Binary(BinOp::Gt) => ">",
+            Binary(BinOp::Ge) => ">=",
+            Binary(BinOp::And) => "&&",
+            Binary(BinOp::Or) => "||",
+            Compound(CompoundOp::Add) => "+=",
+            Compound(CompoundOp::Sub) => "-=",
+            Compound(CompoundOp::Mul) => "*=",
+            Compound(CompoundOp::Div) => "/=",
+            Compound(CompoundOp::Rem) => "%=",
+            Compound(CompoundOp::BitAnd) => "&=",
+            Compound(CompoundOp::BitOr) => "|=",
+            Compound(CompoundOp::BitXor) => "^=",
+            Compound(CompoundOp::Shl) => "<<=",
+            Compound(CompoundOp::Shr) => ">>=",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

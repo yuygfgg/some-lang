@@ -134,6 +134,10 @@ impl Snapshot {
                 return Some((symbol, span));
             }
         }
+        let operator = self.index.operator_at(byte);
+        if operator.is_some_and(|(_, span)| byte < span.end) {
+            return operator;
+        }
         let i = self.tokens.partition_point(|t| t.span.end <= byte);
         // Prefer a name starting at the cursor, then a name ending there.
         for index in [Some(i), i.checked_sub(1)].into_iter().flatten() {
@@ -146,7 +150,7 @@ impl Snapshot {
                 }
             }
         }
-        None
+        operator
     }
 
     pub fn hover(&self, position: Position) -> Option<Hover> {

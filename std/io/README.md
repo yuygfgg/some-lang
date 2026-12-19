@@ -19,7 +19,7 @@ streams. Use `File` to own a descriptor and `Fd` to borrow one.
 | [Readiness and native descriptors](#readiness-and-native-descriptors) | [`wait_readable`](#wait_readable) · [`wait_writable`](#wait_writable) · [`FdSlot`](#fdslot-type) · [`acquire`](#acquire) · [`some_fd_store`](#some_fd_store) · [`raw_fd`](#raw_fd) |
 | [Byte helpers](#byte-helpers) | [`some_async_fd_write`](#some_async_fd_write) · [`count`](#count) · [`stdout_write_all`](#stdout_write_all) · [`write_all_with`](#write_all_with) |
 
-[Copy standard input](#copy) · [Files and directories](../fs/README.md) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+[Copy standard input](#copy) · [Files and directories](../fs/README.md) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/08-io.md)
 
 ## Descriptors and failures
 
@@ -541,7 +541,7 @@ Starting from the same stream position, `read_exact` fills the first two bytes a
 `UnexpectedEof`.
 
 For records that span reads, save the incomplete suffix and prepend it to
-the next chunk. See the [line reader](../../skills/some-lang/references/07-io.md#73-chunked-reading-and-line-boundaries).
+the next chunk. See the [line reader](../../skills/some-lang/references/08-io.md#83-chunked-reading-and-line-boundaries).
 
 ### `read_exact`
 
@@ -825,4 +825,4 @@ nonempty input.
 **Errors** — Propagates callback errors. Zero progress yields `WriteZero`. Reporting more
 than the supplied length aborts.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/08-io.md)

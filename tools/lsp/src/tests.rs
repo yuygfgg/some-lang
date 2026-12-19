@@ -221,6 +221,91 @@ fn inspect<I: Iterator<i64>>(it: &mut I) -> Option<i64> { next(it) }",
 }
 
 #[test]
+fn infix_calls_resolve_the_original_callable_and_second_argument() {
+    let snapshot = check(
+        "import ./geom as g; fn f(x:i64,y:i64) -> i64 { x`g::dot::<i64>`y }",
+        &[("geom.lang", "export fn dot<T>(a:T,b:T) -> T { move a }")],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let declaration = snapshot.definition(after(&snapshot, "g::dot")).unwrap();
+    assert!(declaration.uri.path().ends_with("/geom.lang"));
+    let hint = snapshot.signature_help(after(&snapshot, "i64>`")).unwrap();
+    assert_eq!(hint.active_parameter, Some(1));
+}
+
+#[test]
+fn operator_navigation_uses_syntax_and_ignores_shadowing() {
+    let snapshot = check(
+        "fn add(n: i64) -> i64 { n }
+         fn f(@x: i64) -> i64 { x += 2; x + + x }
+         fn g(p: &i64) -> i64 { *p }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    for (prefix, name) in [("x +=", "add_assign"), ("x +", "add"), ("x + +", "pos")] {
+        let declaration = snapshot.definition(after(&snapshot, prefix)).unwrap();
+        assert!(declaration.uri.path().ends_with("/prelude/ops.lang"));
+        assert!(hover(&snapshot, prefix).contains(&format!("fn {name}(")));
+    }
+    assert!(snapshot.definition(after(&snapshot, "{ ")).is_none());
+}
+
+#[test]
+fn operator_implementation_uses_both_operand_types() {
+    let snapshot = check(
+        "struct Step { n: i64; }
+impl add(s: Step, n: i64) -> Step { Step { n: s.n + n } }
+impl add(n: i64, s: Step) -> i64 { n + s.n }
+fn first(s: Step) -> Step { s + 1 }
+fn second(s: Step) -> i64 { 2 + s }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    for (prefix, line) in [("s +", 1), ("2 +", 2)] {
+        let targets = implementations(&snapshot, prefix);
+        assert_eq!(targets.len(), 1, "{prefix}: {targets:?}");
+        assert_eq!(targets[0].range.start, Position::new(line, 5));
+    }
+    // The primitive addition inside the first impl keeps its built-in target.
+    let native = snapshot.definition(after(&snapshot, "s.n +")).unwrap();
+    assert_eq!(implementations(&snapshot, "s.n +"), [native]);
+}
+
+#[test]
+fn operator_spans_next_to_explicit_type_arguments_follow_the_parser() {
+    let snapshot = check(
+        "enum Side<T>{A}
+impl<T> eq(a:&Side<T>,b:&Side<T>)->bool { true }
+fn f()->bool { Side::A::<i64>==Side::A::<i64> }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    let at = after(&snapshot, "i64>=");
+    let range = snapshot.hover(at).unwrap().range.unwrap();
+    assert_eq!(range.start.character + 1, at.character);
+    assert_eq!(range.end.character, at.character + 1);
+    let targets = implementations(&snapshot, "i64>=");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].range.start, Position::new(1, 8));
+}
+
+#[test]
 fn implementation_keeps_local_headers_during_recovery() {
     let snapshot = check(
         "interface<T> fn value(x: &T) -> i64;
@@ -368,6 +453,7 @@ fn dot_completion_filters_unrelated_types_and_keeps_generic_selectors() {
         assert!(names.iter().any(|s| s == label), "{names:?}");
     }
     assert!(!names.iter().any(|s| s == "width" || s == "resize"));
+    assert!(!names.iter().any(|s| s == "+" || s == "==" || s == "+="));
 }
 
 #[test]

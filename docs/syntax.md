@@ -39,9 +39,10 @@ u8 u16 u32 u64 usize
 f32 f64
 ```
 
-The lexer takes the longest operator token. The type parser can split `>>` into
-two closing generic brackets while parsing a type list. This does not require
-name resolution. In expressions, explicit type arguments start with `::<`.
+The lexer takes the longest operator token. The parser separates a closing
+type bracket or a selector's `=` from adjacent punctuation. For example,
+`Box<Box<T>>=x` ends two type lists before the assignment. In expressions,
+explicit type arguments start with `::<`.
 
 Integer literals use decimal, `0x` hexadecimal, or `0b` binary notation.
 Underscores can separate digits. Decimal floating literals have a fraction or
@@ -62,7 +63,7 @@ destructors, interfaces, implementations, and external C bindings.
 Declaration order does not matter. Use `export` to expose a declaration or
 forward an import. Each file has access to the fixed prelude. Executable
 statements belong inside a body. Execution starts at `fn main() -> void` in
-the entry file. See [modules and visibility](../skills/some-lang/references/12-projects.md#121-modules-and-visibility).
+the entry file. See [modules and visibility](../skills/some-lang/references/13-projects.md#131-modules-and-visibility).
 
 An import path omits the `.lang` suffix. A path starting with `./` or `../`
 selects a file relative to the importing module. A leading `/` selects an
@@ -290,14 +291,29 @@ Precedence runs from tightest to loosest:
 | Shift | `<<`, `>>` |
 | Bitwise | `&`, then `^`, then `\|` |
 | Range | `..` |
+| Named infix call | A function path in backticks |
 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
 | Conjunction | `&&` |
 | Disjunction | `\|\|` |
 
-Arithmetic, bitwise, and conversion operators associate to the left; prefix
-operators associate to the right. Comparisons and ranges cannot chain.
-Parenthesize a comparison used inside a bitwise expression. Conditions require
-`bool`. `&&` and `||` short-circuit. Other operands evaluate left to right.
+Arithmetic, bitwise and conversion operators associate to the left. Named
+infix calls also associate to the left. Prefix operators associate to the
+right. Comparisons and ranges cannot chain. Parenthesize a comparison
+used inside a bitwise expression.
+Conditions require `bool`. Boolean `&&` and `||` short-circuit. Overloaded
+logical operators evaluate both operands from left to right.
+
+Enclose a function path in backticks to call it with two operands. The path
+can include module qualifiers and explicit type arguments. The usual call
+rules for name resolution, moves and borrows apply. The call evaluates
+each operand once, left to right. Spaces around the backticks are optional.
+
+```text
+x`combine`y                       // combine(x, y)
+x `util::choose::<i64>` y         // util::choose::<i64>(x, y)
+a `dot` b * scale > threshold     // dot(a, b * scale) > threshold
+a `merge` b `merge` c             // merge(merge(a, b), c)
+```
 
 An explicit conversion has the form `expression as NumericType`. In the PoC,
 `NumericType` is one concrete primitive integer or floating type name, including
@@ -341,12 +357,12 @@ let unsigned: u32 = bit_cast(n);              // 4294967295
 let negative_zero = bit_cast::<u32, f32>(0x80000000);
 ```
 
-Numeric binary operations require matching operand types after literal inference.
-`%` and bitwise operations require integers. Shift counts must be nonnegative and
-less than the operand width; invalid counts abort. Unsigned right shift is logical;
-signed right shift is arithmetic. Equality supports matching scalar numeric or
-Boolean types. Other equality operations are library calls. No operator overloading
-is part of the PoC.
+Built-in numeric binary operations require matching operand types after
+literal inference. `%` and bitwise operations require integers. Shift counts
+must be nonnegative and less than the operand width. Invalid counts abort.
+Unsigned right shift is logical. Signed right shift is arithmetic. Built-in
+equality supports matching scalar numeric or Boolean types. See
+[operator selectors](#operator-selectors) for other operand types.
 
 A block contains statements and an optional final expression. A final expression
 without `;` supplies the block's value; otherwise the block produces `()`.
@@ -504,6 +520,16 @@ the same `Output`. A positive bound can bind a determined type with
 is available throughout the declaration. It adds no argument to the
 caller-visible generic parameter list.
 
+The compiler checks functional dependencies after collecting all implementations.
+It first unifies the input patterns of each pair of implementations. If the
+outputs differ, it checks both sets of bounds under that same substitution.
+The pair is valid if no reachable combination can give different outputs.
+For example, a Boolean comparison for `T: partial_cmp` and a query comparison
+for `Column<D, T>` can coexist while no applicable column type implements
+`partial_cmp`. Adding such an implementation can introduce a conflict.
+An incomplete proof cannot establish that the bounds are disjoint. Even
+when the outputs agree, each call still needs a unique implementation.
+
 `interface Name<A> = ...;` assigns a name to an expression of interface
 constraints. Use `A + B` to require both, `A - B` to remove the requirements
 of `B` from `A`, and `A + !B` to require `A` and exclude `B`. The
@@ -538,6 +564,48 @@ transfer of an `&dyn Worker` across tasks. A conversion between views can
 discard marker guarantees. Each guarantee in the destination must already
 hold in the source view. See the
 [dynamic dispatch examples](../skills/some-lang/references/06-interfaces.md#64-handling-heterogeneous-sequences-with-dynamic-dispatch).
+
+### Operator selectors
+
+The [operator prelude](../std/prelude/ops.lang) assigns each symbol and
+arity to one interface operation. The operator follows `=` in the prelude
+declaration. Backticks around the symbol are optional in the declaration.
+
+```text
+interface<L, R -> O> fn add(a: L, b: R) -> O = +;
+interface<T -> O> fn pos(a: T) -> O = +;
+interface<L, R -> O> fn lt(a: &L, b: &R) -> O = <;
+interface<L, R> fn add_assign(a: &mut L, b: R) -> void = +=;
+```
+
+Use `impl` to supply an operation for a combination of operand types. The
+operator interfaces are open to implementations from any package. Each
+symbol keeps its precedence from Section 4. A local function named `add`
+does not change the meaning of `+`. Use `import /ops as ops;` to refer to
+the prelude operation by its qualified name `ops::add`.
+
+```text
+struct Point { x: i64; }
+struct Shift { distance: i64; }
+impl add(a: Point, b: Shift) -> Point { Point { x: a.x + b.distance } }
+fn offset(p: Point, d: Shift) -> Point { p + d }
+```
+
+This implementation handles `Point + Shift`. To support `Shift + Point`,
+supply a separate implementation for that pair.
+
+Arithmetic, bitwise and overloaded logical operators take values. Use
+`move` to pass an existing noncopyable owner. Comparisons borrow both
+operands. The compiler can store a computed operand in a temporary for
+the duration of the comparison. The result must respect the lifetime of
+that temporary. A comparison can produce a library value such as a SQL
+predicate. Use a bound such as `L: lt<R, bool>` when the caller needs a
+Boolean result.
+
+A compound assignment such as `xs[index()] += y` evaluates the destination
+once. Its overload receives an exclusive borrow of that place. The
+assignment operation returns `void`. Plain assignment, borrowing, moves,
+dereferencing, casts, ranges and `?` retain their language-defined behavior.
 
 ### C bindings
 
@@ -1112,7 +1180,7 @@ Declaration keywords identify items and bindings. Types occur after `:`, after
 `->`, or inside explicitly delimited type arguments. Record expressions start
 with a type path and `{`; control-flow inputs have parentheses. Closure parameter
 pipes contain no initializer expressions; `with (...)` contains the capture
-expressions. Prefix `||` starts an empty closure, while infix `||` is Boolean or.
+expressions. Prefix `||` starts an empty closure. Infix `||` denotes logical or.
 These choices separate parsing from type and capability checking. Parsing accepts
 a trailing comma in closure parameter lists and a semicolon after a block or
 control-flow statement. Parsing uses a bounded recursion depth; exceeding it
@@ -1126,10 +1194,10 @@ frames. It also includes the matrix-routing acceptance case in Section 12. Every
 function body is type-checked; the executable capability analysis is rooted at
 `main`, so bodies unreachable from `main` do not receive capability summaries.
 The implementation excludes inheritance, automatic interface derivation, raw
-pointers, operator overloading, token splicing, async syntax, default arguments,
-variadics, and comprehensions. Receiver calls use the explicit selector rules
-in Section 5. Callable annotations retain the known body alternatives and
-their associated states in the checker.
+pointers, user-defined operator punctuation, token splicing, async syntax,
+default arguments, variadics, and comprehensions. Receiver calls use the
+explicit selector rules in Section 5. Callable annotations retain the known
+body alternatives and their associated states in the checker.
 
 Matrix support is limited to row routing, contiguous columns, index-table views,
 and positive row-stride views. Arbitrary multidimensional layouts, automatic

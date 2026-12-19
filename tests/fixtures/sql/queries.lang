@@ -14,7 +14,7 @@ struct User {
 
 fn ranked(minimum: i64, only_team_one: bool) -> Query<db::SQLite, UserColumns<db::SQLite>> {
     let @q = users(db::SQLite {})
-        .where(|u| u.score.ge(minimum).and(u.name.db::glob("Z*").not()));
+        .where(|u| u.score >= minimum && !(u.name `db::glob` "Z*"));
     if (only_team_one) { q = (move q).where(|u| u.team.eq(1)); }
     (move q).order_by_desc(|u| u.score).then_by(|u| u.id)
 }
@@ -39,7 +39,7 @@ fn pages(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let zero = users(d).take(0).count().fetch_optional(conn)?.unwrap();
     if (zero != 0) { abort(); }
 
-    let cmp = users(d).where(|u| u.id.lt(u.score).and(u.score.gt(u.id)).and(u.score.eq(u.score)));
+    let cmp = users(d).where(|u| u.id < u.score && u.score > u.id && u.score == u.score);
     if ((move cmp).count().fetch_optional(conn)?.unwrap() != 3) { abort(); }
     let names = scan(d, "users", column::<db::SQLite, Option<str::String>>("name"));
     let pattern = (move names).where(|n| n.db::like("A%").or(n.db::glob("B*")));
@@ -50,10 +50,17 @@ fn pages(conn: &db::Connection) -> Result<void, db::SqliteError> {
 fn names(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let d = db::SQLite {};
     let @name = str::from("O'Reilly").unwrap();
-    let q = users(d).where(|u| with (value = &name) u.name.eq(value));
+    let q = users(d).where(|u| with (value = &name) u.name == value);
     name.str::push_str("' OR 1=1").unwrap();
     let result = (move q).select(|u| u.id).fetch_all(conn)?;
     if (len(&result[..]) != 1 || result[0] != 2) { abort(); }
+
+    // The comparison borrows the string. The method can then consume it.
+    let label = str::from("Ana").unwrap();
+    let by_name = users(d).where(|u| with (value = &label) u.name == *value);
+    let by_move = users(d).where(|u| with (value = move label) u.name.eq(move value));
+    if ((move by_name).count().fetch_optional(conn)?.unwrap() != 1) { abort(); }
+    if ((move by_move).count().fetch_optional(conn)?.unwrap() != 1) { abort(); }
 
     let unknown = @(query) {
         from u in users(d)
@@ -71,7 +78,7 @@ fn names(conn: &db::Connection) -> Result<void, db::SqliteError> {
 fn pairs(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let d = db::SQLite {};
     let cmd = users(d).where(|a| a.id.ge(1))
-        .join(users(d).where(|b| b.id.lt(5)), |a, b| a.team.eq(b.team).and(a.id.lt(b.id)))
+        .join(users(d).where(|b| b.id.lt(5)), |a, b| a.team == b.team && a.id < b.id)
         .where(|pair| pair.1.id.ne(3))
         .order_by(|pair| pair.0.id)
         .select(|pair| (pair.0.id, pair.1.id, pair.1.name))

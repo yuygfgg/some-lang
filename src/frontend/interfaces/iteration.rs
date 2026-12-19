@@ -31,7 +31,9 @@ impl Elaborator {
         let item = "<for:item>";
         let mut scope = outer.clone();
         scope.locals.remove("next");
-        scope.locals.insert(temp.into(), Some(source.clone()));
+        scope
+            .locals
+            .insert(temp.into(), Local::new(Some(source.clone())));
         let dynamic = matches!(&source.kind, TypeKind::Reference {target, ..} if matches!(target.kind, TypeKind::Dyn(_)));
         let mut receiver = expr_path(temp, span);
         if !dynamic {

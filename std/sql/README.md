@@ -5,7 +5,8 @@ to render SQL. A connection executes the command. The SDK supplies the
 [SQLite driver](../sqlite/README.md).
 
 Write [method chains](#build-a-query) directly. Use [`@(query)`](#query)
-only for `from … select` clauses. Both forms produce a typed `Query`.
+only for `from … select` clauses. Both forms support the same
+[predicate operators](#predicate-operators) and produce a typed `Query`.
 
 ## Quick lookup
 
@@ -16,7 +17,7 @@ only for `from … select` clauses. Both forms produce a typed `Query`.
 | [Table mappings](#table-mappings) | [`table_mapping`](#table_mapping) · [`StorageType`](#storagetype-struct) · [`storage_type`](#storage_type) · [`ColumnDef`](#columndef-struct) · [`column_defs`](#column_defs) · [`column_def`](#column_def) · [`bind_insert`](#bind_insert) · [`write_label`](#write_label) |
 | [Build a query](#build-a-query) | [`Query`](#query-struct) · [`scan`](#scan) · [`where`](#where) · [`or_where`](#or_where) · [`select`](#select) · [`inner_join` (`.join`)](#inner_join) |
 | [Ordering and pages](#ordering-and-pages) | [`order_by`](#order_by) · [`order_by_desc`](#order_by_desc) · [`then_by`](#then_by) · [`then_by_desc`](#then_by_desc) · [`take`](#take) · [`skip`](#skip) |
-| [Predicates](#predicates) | [`Predicate`](#predicate-struct) · [`eq`](#eq) · [`ne`](#ne) · [`lt`](#lt) · [`le`](#le) · [`gt`](#gt) · [`ge`](#ge) · [`is_null`](#is_null) · [`is_not_null`](#is_not_null) · [`and`](#and) · [`or`](#or) · [`not`](#not) |
+| [Predicates](#predicates) | [`Predicate`](#predicate-struct) · [Operators](#predicate-operators) · [`eq`](#eq) · [`ne`](#ne) · [`lt`](#lt) · [`le`](#le) · [`gt`](#gt) · [`ge`](#ge) · [`is_null`](#is_null) · [`is_not_null`](#is_not_null) · [`and`](#and) · [`or`](#or) · [`not`](#not) |
 | [Aggregation](#aggregation) | [`Expr`](#expr-struct) · [`avg`](#avg) · [`count_rows`](#count_rows) · [`aggregate`](#aggregate) · [`count`](#count) · [`Grouped`](#grouped-struct) · [`group_by`](#group_by) · [`grouped_aggregate` (`.aggregate`)](#grouped_aggregate) · [`grouped_count` (`.count`)](#grouped_count) |
 | [Commands and execution](#commands-and-execution) | [`Command`](#command-struct) · [`compile`](#compile) · [`execute`](#execute) · [`Rows`](#rows-struct) · [`fetch`](#fetch) · [`fetch_all`](#fetch_all) · [`fetch_optional`](#fetch_optional) |
 | [Cursor implementations](#cursor-implementations) | [`Cursor`](#cursor-interface) · [`open_rows`](#open_rows) · [`advance`](#advance) · [`read`](#read) · [`take_null`](#take_null) · [`finish_row`](#finish_row) |
@@ -164,27 +165,9 @@ ORDER BY t."score" DESC NULLS LAST, t."id" ASC NULLS LAST
 LIMIT 2
 ```
 
-**Predicate operators**
-
-Only the `where` clause translates operators to SQL predicates. Put a column
-on the left of a comparison. The source after `in`, the sort key and the
-projection use ordinary some-lang expressions.
-
-| In a `where` clause | In a method call |
-| --- | --- |
-| `p.id == n`, `p.id != n` | `p.id.eq(n)`, `p.id.ne(n)` |
-| `p.id < n`, `p.id <= n` | `p.id.lt(n)`, `p.id.le(n)` |
-| `p.id > n`, `p.id >= n` | `p.id.gt(n)`, `p.id.ge(n)` |
-| `a && b`, `a \|\| b`, `!a` | `a.and(b)`, `a.or(b)`, `a.not()` |
-| `p.score.is_null()`, `p.score.is_not_null()` | Test a nullable column directly |
-| `p.name.db::glob("A*")`, `p.name.db::like("A%")` | Use the SQLite pattern operators |
-
-**Migrating a method chain**
-
-Remove the `@(query)` wrapper around the chain. Use predicate methods in
-callbacks to `.where`, `.or_where`, `.join` and `.delete_where`. For example,
-write `.where(|p| p.score.ge(minimum))`. The same rule applies to a method
-chain used as the source after `in`. See the [join example](../../examples/sql_report.lang).
+The transformation keeps each clause expression intact. For example,
+`where p.score >= minimum` becomes a call to `.where(|p| p.score >= minimum)`.
+The comparison of a column with a host value builds a [predicate](#predicate-operators).
 
 [Quick lookup](#quick-lookup)
 
@@ -223,7 +206,7 @@ fn run() -> Result<void, db::SqliteError> {
     let note = (move result).unwrap();
     @(fmt::println) { note.title };
 
-    let removed = target.delete_where(|n| n.id.eq(id)).execute(&conn)?;
+    let removed = target.delete_where(|n| n.id == id).execute(&conn)?;
     @(fmt::println) { removed };
     db::close(move conn)
 }
@@ -387,8 +370,8 @@ fn delete_where<D: Dialect<V = _>, R, S>(
 **Errors** — A missing predicate or a callback that returns a plain `bool`
 fails compilation. The driver reports execution errors.
 
-Use `target.delete_where(|n| n.id.eq(id))` to delete by ID. Combine conditions
-with [`and`](#and) or [`or`](#or).
+Use `target.delete_where(|n| n.id == id)` to delete by ID. Combine conditions
+with [`&&`](#and) or [`||`](#or).
 
 [Quick lookup](#quick-lookup)
 
@@ -436,7 +419,7 @@ fn where<D: Dialect<V = _>, S: Projection<D, T = _>>(
 **Args**
 - `q` — Current query. A prior page becomes a subquery so filtering applies to that page.
 - `test` — Callback receiving the column bundle and returning a `Predicate<D>`. For example,
-  a score column can produce `p.score.ge(70)`.
+  a score column can produce `p.score >= 70`.
 
 **Returns** — A query of the same shape. The first condition starts a filter. Later
 conditions combine with the current filter using `AND`. SQL keeps only true results.
@@ -502,7 +485,7 @@ fn inner_join<D: Dialect<V = _>, S: Projection<D, A = _>, U: Projection<D, B = _
 - `left` — First query, consumed with its filters and page.
 - `right` — Second query for the same dialect, also consumed.
 - `on` — Callback receiving the left then the right column bundles. Return a predicate for
-  the SQL `ON` clause.
+  the SQL `ON` clause, such as `|p, team| p.team_id == team.id`.
 
 **Returns** — A query of pairs `(S, U)`. Only matching pairs survive. Input ordering does
 not define the final pair order. Apply a new ordering to the join.
@@ -630,6 +613,58 @@ A condition for dialect `D`. It holds SQL parts and bound values. Pass it to a f
 join callback. SQL comparisons with NULL give an unknown result.
 
 `struct Predicate<D: Dialect<V = _>>`
+
+### Predicate operators
+
+Put a [column](#column-struct) on the left of a comparison. The result is a
+`Predicate<D>`. Use it in `where`, `or_where`, `join` or `delete_where`.
+The same operators work in a [`where` clause](#query).
+
+| Expression | Equivalent method |
+| --- | --- |
+| `p.id == n`, `p.id != n` | `p.id.eq(n)`, `p.id.ne(n)` |
+| `p.id < n`, `p.id <= n` | `p.id.lt(n)`, `p.id.le(n)` |
+| `p.id > n`, `p.id >= n` | `p.id.gt(n)`, `p.id.ge(n)` |
+| `move a && move b` | `(move a).and(move b)` |
+| `move a \|\| move b` | `(move a).or(move b)` |
+| `!(move a)` | `(move a).not()` |
+
+Comparison operators borrow both operands. The right operand must support
+[`Clone`](../prelude/README.md#clone-interface) and [`operand<D, T>`](#operand).
+The operator clones that value for the method. To transfer an owned value
+directly, call the method with `move`, as in `p.name.eq(move name)`.
+
+The logical operators consume their predicates. Both sides of `&&` and `||`
+run once, from left to right, when you build the query. Boolean expressions
+in the same callback still short-circuit. Use [`is_null`](#is_null) and
+[`is_not_null`](#is_not_null) to test nullable columns.
+
+**Example — inspect a filter with two bound parameters**
+
+The named infix call below applies [SQLite `like`](../sqlite/README.md#like)
+to a text column. The driver binds both the score and the pattern.
+
+```some-lang
+import /fmt as fmt;
+import /sql;
+import /sqlite as db;
+import /string as str;
+
+@(table)
+struct Player { id: i64; name: str::String; score: Option<i64>; }
+
+fn main() -> void {
+    let cmd = players(db::SQLite {})
+        .where(|p| p.score >= 70 && p.name `db::like` "S%")
+        .select(|p| p.id)
+        .compile();
+    @(fmt::println) { &cmd.text[..] };
+}
+```
+
+```output
+SELECT t."id" FROM "players" AS t WHERE (t."score" >= ?1) AND (t."name" LIKE ?2)
+```
 
 ### `eq`
 
@@ -1418,8 +1453,8 @@ Convert a host value for a backend.
 **Returns** — One parameter of the dialect's type `V`. The backend chooses the
 representation and owns any required data.
 
-SQLite copies text and blob parameters into the query. Capture a borrow of
-a local string with `.where(|p| with (name = &label) p.name.eq(name))`.
+SQLite copies borrowed text and blob data into the query. Capture a borrow of
+a local string with `.where(|p| with (name = &label) p.name == name)`.
 
 ### `operand`
 

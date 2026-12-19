@@ -56,6 +56,17 @@
       "match": "\\b(?:private(?=\\s+\\w+\\s*:)|owned(?=\\s+interface\\b)|(?:no_park|no_affinity)(?=\\s+(?:no_park|no_affinity|model)\\b)|model(?=\\s*\\{))"
     },
     {
+      "begin": "`",
+      "end": "`|$",
+      "beginCaptures": { "0": { "name": "keyword.operator.some-lang" } },
+      "endCaptures": { "0": { "name": "keyword.operator.some-lang" } },
+      "patterns": [
+        { "name": "entity.name.namespace.some-lang", "match": "[A-Za-z_][A-Za-z_0-9]*(?=\\s*::\\s*[A-Za-z_])" },
+        { "name": "entity.name.function.some-lang", "match": "[A-Za-z_][A-Za-z_0-9]*(?=\\s*(?:`|::\\s*<))" },
+        { "include": "$self" }
+      ]
+    },
+    {
       "name": "entity.name.function.some-lang",
       "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*(?:\\(|::<))"
     },

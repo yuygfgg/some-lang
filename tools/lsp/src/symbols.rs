@@ -103,6 +103,7 @@ impl Symbol {
 #[derive(Default)]
 pub struct References {
     pub calls: Vec<CallSite>,
+    pub operators: BTreeMap<Span, ast::Operator>,
     pub record_fields: BTreeMap<Span, Span>,
     /// Binding at the end of a parenthesized receiver, as in `(*req).body`.
     pub receivers: BTreeMap<Span, String>,
@@ -111,6 +112,13 @@ pub struct References {
 impl References {
     pub fn map_to_source(&mut self, sources: &SourceMap) {
         self.calls.retain_mut(|call| call.map_to_source(sources));
+        self.operators = std::mem::take(&mut self.operators)
+            .into_iter()
+            .filter_map(|(span, op)| {
+                let source = sources.original_span(span);
+                (sources.span_text(source) == Some(op.spelling())).then_some((source, op))
+            })
+            .collect();
         self.receivers = std::mem::take(&mut self.receivers)
             .into_iter()
             .filter_map(|(end, name)| {
@@ -368,7 +376,9 @@ impl<'a> Collector<'a> {
             .iter()
             .map(|p| self.text(p.span).to_owned())
             .collect();
-        if let Some(selector) = selector.filter(|s| s.parameter < params.len()) {
+        if let Some(selector) =
+            selector.filter(|s| s.operator.is_none() && s.parameter < params.len())
+        {
             let mut method = symbol.clone();
             method.name = selector.name.clone();
             method.name_span = selector.name_span;

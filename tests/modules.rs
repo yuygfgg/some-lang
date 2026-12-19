@@ -81,6 +81,71 @@ fn exported_guard_runs_its_destructor_at_explicit_drop_and_scope_exit() {
 }
 
 #[test]
+fn prelude_variants_and_operator_implementations_cross_module_boundaries() {
+    let project = Project::new(&[
+        ("units.lang", "export struct Step { n: i32; }"),
+        (
+            "scale.lang",
+            r#"
+            import ./units as u;
+            impl mul(factor: i32, step: u::Step) -> u::Step {
+                u::Step { n: factor * step.n }
+            }
+        "#,
+        ),
+        (
+            "main.lang",
+            r#"
+            import ./units as u;
+            import ./scale;
+            fn mul(x: i32) -> i32 { x }
+            fn main() -> void {
+                let step = u::Step { n: 3 };
+                if ((2*step).n != 6 || mul(3) != 3) { abort(); }
+                let earlier = Ordering::Less;
+                match (earlier) { Ordering::Less => {}, _ => abort(), }
+            }
+        "#,
+        ),
+    ]);
+    project.success(&["run"]);
+    project.write(
+        "main.lang",
+        "import /ops as o; enum Ordering { Local }
+         fn main()->void { let x = Ordering::Local;
+            if (o::Ordering::Less >= o::Ordering::Equal) { abort(); } }",
+    );
+    project.success(&["run"]);
+}
+
+#[test]
+fn named_infix_calls_resolve_module_paths_and_evaluate_operands_once() {
+    let p = Project::new(&[
+        ("ops.lang", "export fn left<T>(a:T,b:T) -> T { move a }"),
+        ("api.lang", "export import ./ops as ops;"),
+        (
+            "main.lang",
+            r#"
+            import /fmt/raw as out;
+            import ./api as api;
+            fn log(x: i64) -> i64 { out::write_i64(x); x }
+            fn main() -> void {
+                let @combine = |a:i64,b:i64| a + b;
+                let n = log(2)`api::ops::left::<i64>`log(3);
+                out::write_i64(n `combine` log(4));
+            }
+            "#,
+        ),
+    ]);
+    assert_eq!(p.success(&["run"]), b"2346");
+    p.write(
+        "main.lang",
+        "import ./api as api; fn main() -> void { let n = 1`api::left`2; }",
+    );
+    p.rejected_at("main.lang", "does not export `left`");
+}
+
+#[test]
 fn receiver_selectors_follow_import_visibility_and_preserve_call_order() {
     let p = Project::new(&[
         (

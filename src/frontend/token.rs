@@ -70,7 +70,7 @@ pub struct StringLiteral {
 macro_rules! words {
     ($(#[$doc:meta])* $name:ident { $($variant:ident => $text:literal,)* }) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $name {
             $($variant,)*
         }
@@ -231,6 +231,7 @@ pub enum TokenKind {
     ShrEq,
     Question,
     At,
+    Backtick,
 
     Eof,
 }
@@ -294,6 +295,7 @@ impl TokenKind {
             TokenKind::ShrEq => "`>>=`".to_owned(),
             TokenKind::Question => "`?`".to_owned(),
             TokenKind::At => "`@`".to_owned(),
+            TokenKind::Backtick => "backtick".to_owned(),
             TokenKind::Eof => "end of file".to_owned(),
         }
     }

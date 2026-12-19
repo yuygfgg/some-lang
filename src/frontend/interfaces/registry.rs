@@ -1,5 +1,6 @@
 //! Whole-program interface selection over module-resolved source types.
 mod bounds;
+mod coherence;
 mod markers;
 #[cfg(test)]
 mod tests;
@@ -8,9 +9,13 @@ use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::ast::*;
 use crate::ids::Span;
 use std::collections::{BTreeMap, BTreeSet};
-pub(super) use types::names_in;
+pub(super) use types::{bare_name, names_in};
 pub(crate) use types::{match_type, same_type, substitute, type_key, Bindings};
 use types::{named, Pattern};
+
+const MAX_PROOF_DEPTH: usize = 64;
+const MAX_PROOF_STEPS: usize = 16_384;
+const MAX_TYPE_DEPTH: usize = 128;
 
 pub(crate) struct Selection {
     pub function: String,
@@ -25,10 +30,26 @@ struct Implementation {
     function: FnDef,
     vars: BTreeSet<String>,
     signature_bindings: Bindings,
+    requirements: Vec<Requirement>,
+}
+
+/// An alias-expanded obligation, including its receiver at index zero.
+#[derive(Clone)]
+pub(super) struct Requirement {
+    pub(super) op: String,
+    pub(super) args: Vec<Type>,
+    pub(super) excluded: bool,
+}
+
+struct FrameStep {
+    op: String,
+    span: Span,
+    head: Vec<Type>,
+    vars: BTreeSet<String>,
 }
 
 pub(crate) struct Registry {
-    frame_step: Option<(String, Span)>,
+    frame_step: Option<FrameStep>,
     operations: BTreeMap<String, InterfaceDef>,
     aliases: BTreeMap<String, InterfaceAlias>,
     impls: BTreeMap<String, Vec<Implementation>>,
@@ -48,20 +69,7 @@ fn path_name(path: &PathExpr) -> String {
 }
 
 fn all_params(params: &[GenericParam]) -> Vec<&GenericParam> {
-    let mut out: Vec<_> = params.iter().collect();
-    let mut cursor = 0;
-    while cursor < out.len() {
-        let param = out[cursor];
-        cursor += 1;
-        for term in &param.bounds {
-            for arg in &term.args {
-                if let ConstraintArg::Hidden(p) = arg {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    out
+    GenericParam::with_hidden(params).collect()
 }
 
 pub(crate) fn overlapping(
@@ -71,14 +79,14 @@ pub(crate) fn overlapping(
     right_params: &[GenericParam],
 ) -> bool {
     let vars = |p: &[GenericParam]| all_params(p).into_iter().map(|p| p.name.clone()).collect();
-    Pattern::new(left, &vars(left_params), false).unify(
-        &Pattern::new(right, &vars(right_params), true),
+    Pattern::new(left, &vars(left_params), 0).unify(
+        Pattern::new(right, &vars(right_params), 1),
         &mut BTreeMap::new(),
     )
 }
 
 impl Registry {
-    pub(super) fn register_frame_step(&mut self, decl: &ImplDef) -> Result<(), Diagnostic> {
+    fn register_frame_step(&mut self, decl: &ImplDef) -> Result<(), Diagnostic> {
         let op = path_name(&decl.interface);
         let TypeKind::Reference { target: frame, .. } = &decl.function.params[0].ty.kind else {
             unreachable!("the embedded frame step takes a reference")
@@ -96,7 +104,19 @@ impl Registry {
                 ));
             }
         }
-        self.frame_step = Some((op, decl.interface.span));
+        self.frame_step = Some(FrameStep {
+            op,
+            span: decl.interface.span,
+            head: std::iter::once((**frame).clone())
+                .chain(decl.arguments.iter().cloned())
+                .collect(),
+            vars: decl
+                .function
+                .generics
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+        });
         Ok(())
     }
 
@@ -218,9 +238,24 @@ impl Registry {
             }
         }
         if diagnostics.is_empty() {
+            for item in &crate::types::prelude::source_declarations().items {
+                if let ItemKind::Impl(decl) = &item.kind {
+                    if matches!(&decl.interface.segments[..], [op] if op.name == "next")
+                        && r.operations.contains_key("next")
+                    {
+                        if let Err(e) = r.register_frame_step(decl) {
+                            diagnostics.push(e);
+                        }
+                    }
+                }
+            }
             if let Err(e) = r.collect_shapes(file) {
                 diagnostics.push(e);
             }
+        }
+        // A later declaration can satisfy a bound on either implementation.
+        if diagnostics.is_empty() {
+            r.check_coherence(&mut diagnostics);
         }
         // Bounds on an operation's own parameters are part of its signature.
         // Check these after registration so a later impl can satisfy them.
@@ -346,6 +381,20 @@ impl Registry {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(symbol) = sig.selector.as_ref().and_then(|s| s.operator) {
+            if !super::operators::builtin(&imp.name)
+                && super::operators::primitive_signature(symbol, &head[..sig.params.len()])
+            {
+                return Err(error(
+                    imp.span,
+                    format!(
+                        "duplicate impl for built-in operator `{}`",
+                        symbol.spelling()
+                    ),
+                )
+                .with_related(sig.name_span, "operator declared here"));
+            }
+        }
         let vars: BTreeSet<_> = all_params(&imp.generics)
             .into_iter()
             .map(|p| p.name.clone())
@@ -384,79 +433,17 @@ impl Registry {
             fun.result = substitute(&sig.result, &env);
         }
         // The module and source span distinguish private impls reached through different imports.
-        fun.name = format!("<impl:{name}@{}:{}>", imp.span.file.index(), imp.span.start);
+        if !super::operators::builtin(&fun.name) {
+            fun.name = format!("<impl:{name}@{}:{}>", imp.span.file.index(), imp.span.start);
+        }
         let implementation = Implementation {
             head,
             function: fun,
             vars,
             signature_bindings: env,
+            requirements: self.requirements(&imp.generics)?,
         };
-        let entries = self.impls.entry(name.clone()).or_default();
-        for other in entries.iter() {
-            Self::compare_impls(&name, op, other, &implementation)?;
-        }
-        entries.push(implementation);
-        Ok(())
-    }
-
-    fn compare_impls(
-        name: &str,
-        op: &InterfaceDef,
-        left: &Implementation,
-        right: &Implementation,
-    ) -> Result<(), Diagnostic> {
-        let a: Vec<_> = left
-            .head
-            .iter()
-            .map(|t| Pattern::new(t, &left.vars, false))
-            .collect();
-        let b: Vec<_> = right
-            .head
-            .iter()
-            .map(|t| Pattern::new(t, &right.vars, true))
-            .collect();
-        let mut solution = BTreeMap::new();
-        let n = op.determined_from.unwrap_or(a.len());
-        if !(0..n).all(|i| a[i].unify(&b[i], &mut solution)) {
-            return Ok(());
-        }
-        let conflict = |reason: &str| {
-            error(
-                right.function.span,
-                format!("{reason} for interface `{name}`"),
-            )
-            .with_related(left.function.span, "other impl")
-        };
-        if (n..a.len()).any(|i| a[i].resolve(&solution) != b[i].resolve(&solution)) {
-            return Err(conflict(
-                "overlapping impls with conflicting determined parameters",
-            ));
-        }
-        // Concrete duplicates and alpha-equivalent unconstrained templates can never be distinguished.
-        let canonical = |i: &Implementation| {
-            let rename = i
-                .function
-                .generics
-                .iter()
-                .enumerate()
-                .map(|(n, p)| (p.name.clone(), named(&format!("<{n}>"), p.span)))
-                .collect();
-            i.head
-                .iter()
-                .map(|t| type_key(&substitute(t, &rename)))
-                .collect::<Vec<_>>()
-        };
-        if (left.vars.is_empty() && right.vars.is_empty())
-            || (left
-                .function
-                .generics
-                .iter()
-                .chain(&right.function.generics)
-                .all(|p| p.bounds.is_empty())
-                && canonical(left) == canonical(right))
-        {
-            return Err(conflict("duplicate impl"));
-        }
+        self.impls.entry(name).or_default().push(implementation);
         Ok(())
     }
 }

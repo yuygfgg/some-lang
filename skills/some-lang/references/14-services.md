@@ -1,4 +1,4 @@
-# 13 Networking and Databases
+# 14 Networking and Databases
 
 When the sensor is on another computer, the server must receive readings over the network. Suppose the client sends reading 42; the server should store it in a database and, after a successful write, return a confirmation to the client.
 
@@ -6,11 +6,11 @@ This chapter divides the process into two independently verifiable parts. The fi
 
 This chapter requires CMake 3.20 or later, Clang, and a C/C++ toolchain. The first example uses only the local loopback address. The standard library includes both `/net` and `/sqlite`.
 
-## 13.1 TCP Byte Streams and Message Boundaries
+## 14.1 TCP Byte Streams and Message Boundaries
 
 When the sender writes `"42"`, the receiver's first read may obtain only `"4"`. Because `"4"` is itself a valid integer, the receiver cannot determine whether the reading is complete from whether parsing succeeds.
 
-TCP transmits bytes in order. A single write may be read back in multiple reads, and multiple writes may be returned in a single read. The two communicating sides must therefore agree on message boundaries. Chapter 7 separated readings with newlines; this example uses a fixed-length protocol in which each request occupies two bytes and each response occupies one byte. Under this convention, `"42"` and `"-3"` can be transmitted, but `"100"` cannot.
+TCP transmits bytes in order. A single write may be read back in multiple reads, and multiple writes may be returned in a single read. The two communicating sides must therefore agree on message boundaries. Chapter 8 separated readings with newlines; this example uses a fixed-length protocol in which each request occupies two bytes and each response occupies one byte. Under this convention, `"42"` and `"-3"` can be transmitted, but `"100"` cannot.
 
 ```text
 client                                      server
@@ -92,7 +92,7 @@ If the sender sends `"4"` and `"2"` as two separate UDP datagrams, the receiver 
 
 Call `net::udp_bind(&addr)?` to create a socket and `net::send_to(&socket, bytes, &peer)?` to send one datagram. After executing `let packet = net::recv_from(&socket, &mut buf[..])?;`, only `&buf[..packet.size]` contains the received data, and the reply address is `&packet.peer`. Zero-length datagrams are also valid. If the receive buffer is too small, the excess portion is discarded.
 
-## 13.2 Storing Readings with SQLite
+## 14.2 Storing Readings with SQLite
 
 After parsing a request, the server obtains an integer. To verify storage independently, the following program passes the station name `north` and reading 42 directly to `save`, temporarily omitting network communication.
 
@@ -166,8 +166,8 @@ Database handles should remain in the task that created them. Ordinary blocking 
 
 Use `/sql` to build a typed query. A table declaration describes the columns
 that the program expects. The macro keeps the record and adds a table
-function. Here `Sample` provides the function `samples`. In a method chain,
-`s.reading.ge(0)` builds a SQL predicate. Use [`@(query)`](../../../std/sql/README.md#query)
+function. Here `Sample` provides the function `samples`. The expression
+`s.reading >= 0` builds a SQL predicate because the left operand is a column. Use [`@(query)`](../../../std/sql/README.md#query)
 only for `from … select` clauses.
 
 ```some-lang
@@ -181,7 +181,7 @@ struct Sample { id: i64; reading: i64; }
 
 fn recent(conn: &db::Connection) -> Result<Option<f64>, db::SqliteError> {
     let last_two = samples(db::SQLite {})
-        .where(|s| s.reading.ge(0))
+        .where(|s| s.reading >= 0)
         .order_by_desc(|s| s.id)
         .take(2);
     let average = (move last_two).aggregate(|s| s.reading.avg());
@@ -216,9 +216,9 @@ at a time. The resulting cursor borrows the connection. Drop the cursor
 before closing the connection. See the [query guide](../../../std/sql/README.md)
 and [checked SQL](../../../std/sqlite/checked.md) for more examples.
 
-## 13.3 Combined Exercise: Return a Confirmation After a Successful Write
+## 14.3 Combined Exercise: Return a Confirmation After a Successful Write
 
-Keep `main` and `run` from Section 13.1, and add the database import and `save` function from Section 13.2 to the same file. Modify the client and server so that the program satisfies the conventions in the table below.
+Keep `main` and `run` from Section 14.1, and add the database import and `save` function from Section 14.2 to the same file. Modify the client and server so that the program satisfies the conventions in the table below.
 
 | Client request | Server operation | Expected response |
 | --- | --- | --- |
@@ -249,13 +249,13 @@ In addition to the three inputs in the table, verify the case where the request 
 
 ### Extended Exercise: Compute an Average Across Requests
 
-Change the requirement to display the average of the two most recent valid measurements for each station. `mean` from Chapter 7 can read multiple lines in one run and return after obtaining two valid readings. Here each request contains only one number, so after the first request ends, the program must retain that reading for the corresponding station.
+Change the requirement to display the average of the two most recent valid measurements for each station. `mean` from Chapter 8 can read multiple lines in one run and return after obtaining two valid readings. Here each request contains only one number, so after the first request ends, the program must retain that reading for the corresponding station.
 
 The service task can hold a database connection that stays open across requests. After each successful insert, query the station's two most recent valid records in measurement order. If only one record exists, use `Option::None` to indicate that no average is available yet.
 
 Test the same station with the five readings from Chapter 1 in sequence. To satisfy the two-byte-per-request convention, send `"12"`, `"-2"`, `"07"`, `"00"`, and `"09"` in order. Negative numbers can still be stored in the database, but only non-negative readings are selected when computing the average. On receiving 7, the two most recent valid readings are 12 and 7, with an average of 9.5. After receiving 0, the two most recent valid readings become 7 and 0, with an average of 3.5.
 
-## 13.4 Reuse a connection with HTTP
+## 14.4 Reuse a connection with HTTP
 
 Closing the connection after each response forces the next request to
 open a new connection. HTTP/1.1 can mark a message boundary with a byte
@@ -334,4 +334,4 @@ its stream after its last response. If the accept loop returns an error,
 the scope waits for the remaining connections. Read and write deadlines
 bound each socket wait.
 
-[Previous chapter](12-projects.md) · [Back to contents](../SKILL.md)
+[Previous chapter](13-projects.md) · [Back to contents](../SKILL.md)

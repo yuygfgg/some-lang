@@ -19,7 +19,7 @@ the parser with CMake and a C compiler.
 | [Send data in chunks](#send-data-in-chunks) | [`encode_chunked_request`](#encode_chunked_request) · [`encode_chunked_response`](#encode_chunked_response) · [`encode_chunk`](#encode_chunk) · [`end_chunks`](#end_chunks) |
 | [Errors](#errors) | [`Error`](#error-enum) · [`ReadError`](#readerror-enum) |
 
-[Protocol scope](#protocol-scope) · [HTTPS example](../../examples/https_digest.lang) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[Protocol scope](#protocol-scope) · [HTTPS example](../../examples/https_digest.lang) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)
 
 ## Message fields
 

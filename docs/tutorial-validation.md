@@ -16,7 +16,7 @@ python3 tools/test-tutorial.py
 python3 tools/test-tutorial.py --native
 ```
 
-The default run covers `SKILL.md`, the 13 chapters, and the quick reference.
+The default run covers `SKILL.md`, the 14 chapters, and the quick reference.
 The runner uses a temporary directory for each case. It compares successful
 programs' output byte for byte. For an expected failure, `check` must exit
 with code 1 and report the specified diagnostic.

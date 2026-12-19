@@ -371,4 +371,4 @@ Implement `fmt::format` for `Reading` so that it outputs `7+1=8`, using the exis
 
 The first function can use the same `T` for both parameters and the return value, and require `T` to provide an operation that queries size. The second function only needs to query the size of each item, so it can accept a group of dynamic references that implement that operation.
 
-[Previous chapter](05-iteration.md) · [Next chapter · Input, Output, and Pipelines](07-io.md) · [Contents](../SKILL.md)
+[Previous chapter](05-iteration.md) · [Next chapter · Operators and Infix Calls](07-operators.md) · [Contents](../SKILL.md)

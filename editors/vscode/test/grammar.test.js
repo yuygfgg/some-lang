@@ -45,6 +45,15 @@ test("distinguishes ranges, literals and generic functions", () => {
     assert.equal(new Map(parts).get("read"), "entity.name.function.some-lang");
 });
 
+test("infix function names preserve adjacent operands", () => {
+    const parts = tokens("a`geom::dot::<Array<i64>>`b`combine`c");
+    const functions = parts.filter(([, scope]) => scope === "entity.name.function.some-lang");
+    assert.deepEqual(functions.map(([text]) => text), ["dot", "combine"]);
+    assert.equal(new Map(parts).get("geom"), "entity.name.namespace.some-lang");
+    assert.equal(new Map(parts).get("i64"), "storage.type.primitive.some-lang");
+    assert.equal(new Map(parts).get("`"), "keyword.operator.some-lang");
+});
+
 test("contextual words can also name values", () => {
     const parts = tokens("private n: i64; owned interface I; no_park no_affinity model {}");
     const modifiers = parts.filter(([, scope]) => scope === "storage.modifier.some-lang");

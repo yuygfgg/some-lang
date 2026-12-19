@@ -13,7 +13,7 @@ early return through `?`. Use `drop` to release it earlier.
 | [Access a locked value](#access-a-locked-value) | [`MutexGuard<T>`](#mutexguard-struct) · [`lock`](#lock) · [`try_lock`](#try_lock) · [`value`](#value) |
 | [Limit concurrent work](#limit-concurrent-work) | [`Semaphore`](#semaphore-struct) · [`semaphore`](#semaphore) · [`clone`](#clone-a-semaphore) · [`Permit`](#permit-struct) · [`acquire`](#acquire) · [`try_acquire`](#try_acquire) |
 | [Coordinate phases](#coordinate-phases) | [`Barrier`](#barrier-struct) · [`barrier`](#barrier) · [`clone`](#clone-a-barrier) · [`barrier_wait`](#barrier_wait) |
-| [Waiting and cancellation](#waiting-and-cancellation) | [Task scheduling](../../skills/some-lang/references/09-tasks.md#98-runtime-scheduling) · [Cancellation requests](../prelude/builtins/README.md#request_cancel) |
+| [Waiting and cancellation](#waiting-and-cancellation) | [Task scheduling](../../skills/some-lang/references/10-tasks.md#108-runtime-scheduling) · [Cancellation requests](../prelude/builtins/README.md#request_cancel) |
 
 [Ownership for Rust users](ownership.md) · [Shared storage and claims](../prelude/builtins/README.md#shared-storage-and-claims) · [Task scopes](../task/README.md#scope) · [Standard library](../README.md)
 

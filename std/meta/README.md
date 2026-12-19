@@ -21,7 +21,7 @@ in the calling module. Compile trusted projects only. Even `check` and
 | [Child roles](#child-roles) | [`Role`](#role-enum) · [`role_name`](#role_name) · [`role_tag`](#role_tag) · [`decode_role`](#decode_role) |
 | [Expansion entry points](#expansion-entry-points) | [`input`](#input) · [`finish`](#finish) |
 
-[Double an expression once](#quote) · [Expansion rules](../../docs/meta.md) · [Standard library](../README.md) · [Metaprogramming tutorial](../../skills/some-lang/references/11-meta.md)
+[Double an expression once](#quote) · [Expansion rules](../../docs/meta.md) · [Standard library](../README.md) · [Metaprogramming tutorial](../../skills/some-lang/references/12-meta.md)
 
 ## Create and combine fragments
 
@@ -1075,4 +1075,4 @@ Submit the transformation outcome.
 **Effect** — Transfers the primary result and added items or reports the failure. A
 successful result is committed only after execution and cleanup succeed.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Metaprogramming tutorial](../../skills/some-lang/references/11-meta.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Metaprogramming tutorial](../../skills/some-lang/references/12-meta.md)

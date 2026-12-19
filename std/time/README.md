@@ -11,7 +11,7 @@ Use [`/io`](../io/README.md#io-deadlines) to limit a socket wait.
 | [Unix timestamps](#unix-timestamps) | [`unix_seconds`](#unix_seconds) · [`unix_ms`](#unix_ms) |
 | [Elapsed time](#elapsed-time) | [`Instant`](#instant-struct) · [`now`](#now) · [`elapsed_ns`](#elapsed_ns) |
 
-[Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/09-tasks.md)
+[Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/10-tasks.md)
 
 ## Unix timestamps
 

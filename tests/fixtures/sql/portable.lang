@@ -11,7 +11,7 @@ struct User { id: i64; name: str::String; score: Option<i64>; }
 
 fn page<D: Dialect<V = _>, A: parameter<D, i64> + Copy>(d: D, floor: A, ceiling: A) -> Command<D, str::String> {
     users(d)
-        .where(|u| u.score.ge(floor).and(u.score.lt(ceiling)))
+        .where(|u| u.score >= floor && u.score < ceiling)
         .order_by_desc(|u| u.score)
         .select(|u| u.name)
         .skip(2).take(5)

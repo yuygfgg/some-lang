@@ -46,7 +46,7 @@ full document changes, and UTF-16 positions.
   and markers. It skips removed and excluded members.
 - The document outline groups fields and variants under their types.
 - Diagnostics include compiler codes, notes, and related locations.
-  An ownership error can include a [possible counterexample](../../skills/some-lang/references/12-projects.md#checking-a-possible-counterexample).
+  An ownership error can include a [possible counterexample](../../skills/some-lang/references/13-projects.md#checking-a-possible-counterexample).
 
 ## What the server checks
 

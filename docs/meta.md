@@ -89,7 +89,7 @@ imported function or supply a closure. There are two ways to pass input.
 The compiler groups a replacement expression as one operand. The generated
 expression can refer to local names in the target scope. The transformation
 cannot read those locals at compile time. See the
-[expression expansion example](../skills/some-lang/references/11-meta.md#111-expanding-expressions).
+[expression expansion example](../skills/some-lang/references/12-meta.md#121-expanding-expressions).
 
 | Library operation | Effect |
 | --- | --- |
@@ -183,7 +183,7 @@ locations follow the source through successive rounds.
 `@(m::quote)` is itself a [library transformation](../std/meta/quote.lang).
 It runs when the generator is compiled and expands into calls to `m::emit`.
 The resulting code builds a `Fragment` when the generator runs. The
-[square example](../skills/some-lang/references/11-meta.md#112-expression-precedence-and-evaluation-count)
+[square example](../skills/some-lang/references/12-meta.md#122-expression-precedence-and-evaluation-count)
 uses `m::fresh` and `@(m::quote)` to evaluate the argument once.
 
 Use `$name` for a local variable in the generator. The name must immediately
@@ -204,8 +204,9 @@ of a fresh row name, checked column names and a quoted SQL string. Library
 authors can support another value type `T` by implementing `m::emit` for `&T`.
 
 The [SQL transformation](../std/sql/README.md#query) uses the same API to
-translate `from … select` clauses. It converts operators in the `where`
-predicate to typed calls. Ordinary method chains keep their usual semantics.
+translate `from … select` clauses to method calls. It preserves each clause
+expression. [Column operators](../std/sql/README.md#predicate-operators)
+build predicates in both clause expressions and method chains.
 The [SQLite transformation](../std/sqlite/checked.md) prepares a single SQL
 statement against an in-memory schema.
 
@@ -336,7 +337,9 @@ instance, come before the first field.
 | `Ref`, `MutRef`, `SliceType` | The inner type. |
 | `ArrayType` | Element type followed by `Length`. |
 | `Binary` | Left expression, `Operator`, right expression. |
-| `Call` | Callee followed by argument expressions. |
+| `Assign` | Destination, `Operator` and value. |
+| `Interface` | Name, generic parameters, parameters, return type and optional `Operator` selector. |
+| `Call` | Callee followed by argument expressions. An infix call lists the function path first, then its left and right operands. |
 
 ## SDK compatibility
 
@@ -379,7 +382,7 @@ The C host runs on the build machine, even when the final program targets
 another architecture. A header inside a library can call a generator
 imported from `./helper` and use the library's own CMake targets. The driver also
 accepts `--c-shim`, `-I`, `-L` and `-l` during expansion. See
-[project manifests](../skills/some-lang/references/12-projects.md#122-project-manifests)
+[project manifests](../skills/some-lang/references/13-projects.md#132-project-manifests)
 for the manifest format.
 
 | Scope | Limits |

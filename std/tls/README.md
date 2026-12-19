@@ -24,7 +24,7 @@ the 3.x series with `tls13`, `x509`, `certstor_system`, `pem` and `system_rng`.
 | [Stream cleanup](#stream-cleanup) | [`shutdown_write`](#shutdown_write) · [`close`](#close) |
 | [Diagnostics](#diagnostics) | [`TlsError`](#tlserror-enum) |
 
-[HTTPS example](#https-example) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[HTTPS example](#https-example) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)
 
 ## Handshake settings
 
@@ -530,4 +530,4 @@ some-lang run --manifest-path examples/some.toml --entry https-digest
 The example uses a public test key and a test CA. Never install this CA in a
 system trust store or use the key for another service.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)

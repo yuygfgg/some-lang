@@ -9,7 +9,7 @@ Use `import /os as os;` to inspect the process and its operating system.
 | Process | [`pid`](#pid) · [Arguments and environment](../env/README.md) |
 | System | [`name`](#name) · [`cpu_count`](#cpu_count) |
 
-[Runtime scheduling](../../skills/some-lang/references/09-tasks.md#98-runtime-scheduling) · [Standard library](../README.md)
+[Runtime scheduling](../../skills/some-lang/references/10-tasks.md#108-runtime-scheduling) · [Standard library](../README.md)
 
 ### `pid`
 

@@ -12,7 +12,7 @@ are available without an import.
 | [Ordered results](#ordered-results) | [`join_all`](#join_all) · [Handle child errors](#handle-child-errors) |
 | [Group lifetime](#group-lifetime) | [`scope`](#scope) · [`TaskGroup`](../prelude/builtins/README.md#taskgroup-struct) · [`spawn_in`](../prelude/builtins/README.md#spawn_in) · [Return early](#return-early) |
 
-[Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/09-tasks.md)
+[Standard library](../README.md) · [Asynchronous waiting and concurrency](../../skills/some-lang/references/10-tasks.md)
 
 ## Ordered results
 

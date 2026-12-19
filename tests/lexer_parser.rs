@@ -63,7 +63,7 @@ fn lex_kinds(text: &str) -> (Vec<TokenKind>, Vec<Diagnostic>) {
 
 #[test]
 fn lexes_every_operator_with_longest_match() {
-    let text = "( ) { } [ ] , ; : :: -> => . .. = == != < <= > >= + - * / % & && | || ^ ! ~ << >> += -= *= /= %= &= |= ^= <<= >>= ? @";
+    let text = "( ) { } [ ] , ; : :: -> => . .. = == != < <= > >= + - * / % & && | || ^ ! ~ << >> += -= *= /= %= &= |= ^= <<= >>= ? @ `";
     let (kinds, diagnostics) = lex_kinds(text);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let expected = vec![
@@ -114,6 +114,7 @@ fn lexes_every_operator_with_longest_match() {
         TokenKind::ShrEq,
         TokenKind::Question,
         TokenKind::At,
+        TokenKind::Backtick,
         TokenKind::Eof,
     ];
     assert_eq!(kinds, expected);
@@ -406,6 +407,28 @@ fn main() -> void {
     ));
 }
 
+#[test]
+fn type_closers_and_assignments_keep_their_own_spans_without_spaces() {
+    let text = "fn f() -> void { let @x:Box<Box<i64>>=boxed(boxed(0)); **x=1; **x>>=2; }";
+    let parsed = assert_clean("tight.lang", text);
+    let ItemKind::Fn(f) = &parsed.file.items[0].kind else {
+        panic!()
+    };
+    let StmtKind::Let(binding) = &f.body.stmts[0].kind else {
+        panic!()
+    };
+    let spelling = |s: some_lang::ids::Span| &text[s.start as usize..s.end as usize];
+    assert_eq!(spelling(binding.ty.as_ref().unwrap().span), "Box<Box<i64>>");
+    for (statement, op) in f.body.stmts[1..].iter().zip(["=", ">>="]) {
+        let StmtKind::Assign(a) = &statement.kind else {
+            panic!()
+        };
+        assert_eq!(spelling(a.op_span), op);
+    }
+    assert_eq!(binary(&first_let_expr("f::<T>==g")).op, BinOp::Eq);
+    assert_eq!(binary(&first_let_expr("f::<T>>>n")).op, BinOp::Shr);
+}
+
 fn first_let_expr(text: &str) -> Expr {
     let source = format!("fn test() -> void {{ let value = {text}; }}");
     let output = assert_clean("expr.lang", &source);
@@ -429,6 +452,81 @@ fn atomic_name(expr: &Expr) -> &str {
     match &expr.kind {
         ExprKind::Path(path) => &path.segments[0].name,
         other => panic!("expected path, found {other:?}"),
+    }
+}
+
+#[test]
+fn named_infix_calls_preserve_precedence_paths_and_argument_order() {
+    fn call(e: &Expr) -> &some_lang::frontend::ast::CallExpr {
+        let ExprKind::Call(call) = &e.kind else {
+            panic!("{e:?}")
+        };
+        assert_eq!(call.args.len(), 2);
+        call
+    }
+
+    let expr = first_let_expr("a + b`dot`c * d `cross` e > n && ok");
+    assert_eq!(binary(&expr).op, BinOp::And);
+    let test = binary(&binary(&expr).lhs);
+    assert_eq!(test.op, BinOp::Gt);
+    let outer = call(&test.lhs);
+    assert_eq!(atomic_name(&outer.callee), "cross");
+    assert_eq!(atomic_name(&outer.args[1].expr), "e");
+    let inner = call(&outer.args[0].expr);
+    assert_eq!(atomic_name(&inner.callee), "dot");
+    assert_eq!(binary(&inner.args[0].expr).op, BinOp::Add);
+    assert_eq!(binary(&inner.args[1].expr).op, BinOp::Mul);
+
+    let expr = first_let_expr("a..b ` /* scope */ geom::dot::<Array<i64>> ` -c");
+    let qualified = call(&expr);
+    assert_eq!(binary(&qualified.args[0].expr).op, BinOp::Range);
+    assert!(matches!(qualified.args[1].expr.kind, ExprKind::Unary(_)));
+    let ExprKind::Generic(g) = &qualified.callee.kind else {
+        panic!()
+    };
+    assert_eq!(g.args.len(), 1);
+    let ExprKind::Path(path) = &g.base.kind else {
+        panic!()
+    };
+    assert_eq!(path.segments[0].name, "geom");
+    assert_eq!(path.segments[1].name, "dot");
+}
+
+#[test]
+fn named_infix_errors_stay_in_the_enclosing_body() {
+    for expr in [
+        "a func b",
+        "a`func b",
+        "a`",
+        "a`func",
+        "a``b",
+        "a`_`b",
+        "a`if`b",
+        "a`+`b",
+        "a`x.y`b",
+        "a`x::`b",
+        "a`func`",
+        "a`f`b<c<d",
+    ] {
+        let text = format!("fn broken() -> void {{ let _ = {expr}; }} fn next() -> void {{}}");
+        let parsed = parse_source(FileId::from_u32(0), &text);
+        assert!(parsed.has_errors(), "{text}");
+        if expr.contains('`') {
+            assert_eq!(
+                parsed.diagnostics.len(),
+                1,
+                "{text}: {:?}",
+                parsed.diagnostics
+            );
+        }
+        assert!(
+            parsed.declarations_valid,
+            "{expr}: {:?}",
+            parsed.diagnostics
+        );
+        assert!(
+            matches!(&parsed.file.items[1].kind, ItemKind::Fn(f) if f.name == "next" && !f.body.invalid)
+        );
     }
 }
 

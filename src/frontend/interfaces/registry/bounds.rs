@@ -14,12 +14,6 @@ impl Term {
     }
 }
 
-#[derive(Clone)]
-struct Fact {
-    receiver: Type,
-    term: Term,
-}
-
 enum Failure {
     // Every implementation is ruled out under the current evidence.
     Absent(Diagnostic),
@@ -34,11 +28,13 @@ impl Failure {
     }
 }
 
+type ObligationKey = (String, Vec<Option<String>>);
+
 #[derive(Default)]
 pub(super) struct Context {
-    assumptions: Vec<Fact>,
+    assumptions: Vec<Requirement>,
     rigid: BTreeSet<String>,
-    visiting: BTreeSet<(String, Vec<Option<String>>)>,
+    visiting: BTreeSet<ObligationKey>,
     steps: usize,
     undecided: Option<(String, String)>,
     marker_cases: BTreeMap<(String, String), Option<bool>>,
@@ -46,7 +42,28 @@ pub(super) struct Context {
 
 impl Context {
     pub(super) fn exhausted(&self) -> bool {
-        self.steps >= 16_384
+        self.steps >= MAX_PROOF_STEPS
+    }
+
+    fn enter<'a>(
+        &mut self,
+        op: &str,
+        args: impl Iterator<Item = Option<&'a Type>>,
+    ) -> Option<ObligationKey> {
+        self.steps += 1;
+        if self.visiting.len() >= MAX_PROOF_DEPTH || self.exhausted() {
+            return None;
+        }
+        let mut remaining = MAX_PROOF_STEPS;
+        let mut inputs = Vec::new();
+        for arg in args {
+            inputs.push(match arg {
+                Some(ty) => Some(types::bounded_type_key(ty, &mut remaining, MAX_TYPE_DEPTH)?),
+                None => None,
+            });
+        }
+        let key = (op.to_owned(), inputs);
+        self.visiting.insert(key.clone()).then_some(key)
     }
 }
 
@@ -145,7 +162,7 @@ impl Registry {
                 format!("wrong number of interface alias arguments for `{name}`"),
             ));
         }
-        if stack.len() >= 128 || stack.iter().any(|n| n == name) {
+        if stack.len() >= MAX_TYPE_DEPTH || stack.iter().any(|n| n == name) {
             return Err(error(
                 span,
                 format!("cyclic or excessively nested interface alias `{name}`"),
@@ -241,7 +258,7 @@ impl Registry {
                 .cloned()
                 .map(Some)
                 .collect::<Vec<_>>();
-            self.prove(&term, &types, span, &mut ctx)
+            self.prove(&term.op, term.excluded, &types, span, &mut ctx)
                 .map_err(Failure::diagnostic)?;
         }
         Ok(())
@@ -290,30 +307,29 @@ impl Registry {
         params: &[GenericParam],
         known: &mut BTreeSet<String>,
     ) -> Result<(), Diagnostic> {
-        let all = all_params(params);
-        let vars = all.iter().map(|p| p.name.clone()).collect::<BTreeSet<_>>();
+        let vars = GenericParam::with_hidden(params)
+            .map(|p| p.name.clone())
+            .collect::<BTreeSet<_>>();
         let mut deps = Vec::new();
-        for p in &all {
-            for term in self.terms(&p.bounds, &Bindings::new(), &mut Vec::new())? {
-                let Some(n) = self
-                    .operations
-                    .get(&term.op)
-                    .and_then(|op| op.determined_from)
-                else {
-                    continue;
-                };
-                if term.excluded {
-                    continue;
-                }
-                let mut inputs = BTreeSet::from([p.name.clone()]);
-                let mut outputs = BTreeSet::new();
-                for (i, arg) in term.args.iter().enumerate() {
-                    names_in(arg, if i + 1 < n { &mut inputs } else { &mut outputs });
-                }
-                inputs.retain(|n| vars.contains(n));
-                outputs.retain(|n| vars.contains(n));
-                deps.push((inputs, outputs));
+        for term in self.requirements(params)? {
+            let Some(n) = self
+                .operations
+                .get(&term.op)
+                .and_then(|op| op.determined_from)
+            else {
+                continue;
+            };
+            if term.excluded {
+                continue;
             }
+            let mut inputs = BTreeSet::new();
+            let mut outputs = BTreeSet::new();
+            for (i, arg) in term.args.iter().enumerate() {
+                names_in(arg, if i < n { &mut inputs } else { &mut outputs });
+            }
+            inputs.retain(|n| vars.contains(n));
+            outputs.retain(|n| vars.contains(n));
+            deps.push((inputs, outputs));
         }
         loop {
             let n = known.len();
@@ -328,18 +344,74 @@ impl Registry {
         }
     }
 
-    pub(super) fn context(&self, params: &[GenericParam]) -> Result<Context, Diagnostic> {
-        let mut result = Context::default();
-        for p in all_params(params) {
-            result.rigid.insert(p.name.clone());
+    pub(in crate::frontend::interfaces) fn requirements(
+        &self,
+        params: &[GenericParam],
+    ) -> Result<Vec<Requirement>, Diagnostic> {
+        let mut result = Vec::new();
+        for p in GenericParam::with_hidden(params) {
             for term in self.terms(&p.bounds, &Bindings::new(), &mut Vec::new())? {
-                result.assumptions.push(Fact {
-                    receiver: named(&p.name, p.span),
-                    term,
+                result.push(Requirement {
+                    op: term.op,
+                    args: std::iter::once(named(&p.name, p.span))
+                        .chain(term.args)
+                        .collect(),
+                    excluded: term.excluded,
                 });
             }
         }
         Ok(result)
+    }
+
+    pub(super) fn context(&self, params: &[GenericParam]) -> Result<Context, Diagnostic> {
+        Ok(Context {
+            rigid: GenericParam::with_hidden(params)
+                .map(|p| p.name.clone())
+                .collect(),
+            assumptions: self.requirements(params)?,
+            ..Context::default()
+        })
+    }
+
+    /// Test only for contradictions. Failure to select an operation for a rigid
+    /// input does not show that no concrete instance can satisfy it.
+    pub(super) fn contradictory(&self, facts: Vec<Requirement>, rigid: BTreeSet<String>) -> bool {
+        let mut ctx = Context {
+            rigid,
+            ..Context::default()
+        };
+        let mut seen = BTreeMap::new();
+        for f in &facts {
+            let key = (&f.op, f.args.iter().map(type_key).collect::<Vec<_>>());
+            if seen
+                .insert(key, f.excluded)
+                .is_some_and(|v| v != f.excluded)
+            {
+                return true;
+            }
+            if self.markers.contains(&f.op) {
+                if let Some(var) = types::bare_name(&f.args[0]).filter(|v| ctx.rigid.contains(*v)) {
+                    ctx.marker_cases
+                        .insert((var.to_owned(), f.op.clone()), Some(!f.excluded));
+                }
+            }
+        }
+        // An exclusion is impossible when the ordinary solver proves the
+        // operation for every remaining substitution. The same test in either
+        // direction handles nominal and structural markers.
+        for fact in &facts {
+            if !fact.excluded && !self.markers.contains(&fact.op) {
+                continue;
+            }
+            let args = fact.args.iter().cloned().map(Some).collect::<Vec<_>>();
+            if self
+                .prove(&fact.op, !fact.excluded, &args, fact.args[0].span, &mut ctx)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Structural properties use the same hidden type arguments as the final
@@ -350,7 +422,7 @@ impl Registry {
         ctx: &mut Context,
         depth: usize,
     ) -> bool {
-        if self.markers.projections.is_empty() || depth >= 128 || ctx.exhausted() {
+        if self.markers.projections.is_empty() || depth >= MAX_TYPE_DEPTH || ctx.exhausted() {
             return false;
         }
         let mut changed = match &mut ty.kind {
@@ -379,15 +451,13 @@ impl Registry {
         else {
             return false;
         };
-        let key = (
-            format!("<marker layout:{}>", segment.name),
-            segment.args.iter().map(|t| Some(type_key(t))).collect(),
-        );
-        if ctx.visiting.len() >= 64 || !ctx.visiting.insert(key.clone()) {
+        let Some(key) = ctx.enter(
+            &format!("<marker layout:{}>", segment.name),
+            segment.args.iter().map(Some),
+        ) else {
             return false;
-        }
+        };
 
-        ctx.steps += 1;
         let mut bindings = params
             .iter()
             .zip(&segment.args)
@@ -460,6 +530,21 @@ impl Registry {
             .map_err(Failure::diagnostic)
     }
 
+    /// An early type estimate can disagree with the final scalar width.
+    /// Fall back to scalar inference only if no overload applies.
+    pub(in crate::frontend::interfaces) fn has_overload(
+        &self,
+        op: &str,
+        args: &[Option<Type>],
+        span: Span,
+    ) -> Result<bool, Diagnostic> {
+        match self.solve(op, args, span, &mut Context::default()) {
+            Ok(_) => Ok(true),
+            Err(Failure::Missing(_) | Failure::Absent(_)) => Ok(false),
+            Err(Failure::Invalid(e)) => Err(e),
+        }
+    }
+
     pub(crate) fn select_in(
         &self,
         op: &str,
@@ -507,19 +592,12 @@ impl Registry {
         span: Span,
         ctx: &mut Context,
     ) -> Result<(Option<Selection>, Vec<Type>), Failure> {
-        let key = (
-            op.to_owned(),
-            args.iter()
-                .map(|a| a.as_ref().map(type_key))
-                .collect::<Vec<_>>(),
-        );
-        ctx.steps += 1;
-        if ctx.visiting.len() >= 64 || ctx.exhausted() || !ctx.visiting.insert(key.clone()) {
+        let Some(key) = ctx.enter(op, args.iter().map(Option::as_ref)) else {
             return Err(Failure::Invalid(error(
                 span,
                 format!("cyclic or excessively complex interface obligation for `{op}`"),
             )));
-        }
+        };
         let result = self.covered_candidates(op, args, span, ctx, 0);
         ctx.visiting.remove(&key);
         result
@@ -545,7 +623,7 @@ impl Registry {
             return result;
         }
         ctx.steps += 1;
-        if depth + ctx.visiting.len() >= 64 || ctx.exhausted() {
+        if depth + ctx.visiting.len() >= MAX_PROOF_DEPTH || ctx.exhausted() {
             return Err(Failure::Invalid(error(
                 span,
                 "interface marker coverage is too complex",
@@ -605,18 +683,16 @@ impl Registry {
         }
         let mut assumed: Option<Vec<Type>> = None;
         for fact in &ctx.assumptions {
-            if fact.term.op != op {
+            if fact.op != op {
                 continue;
             }
-            let full = std::iter::once(&fact.receiver)
-                .chain(&fact.term.args)
-                .collect::<Vec<_>>();
-            if full
+            if fact
+                .args
                 .iter()
                 .zip(args)
                 .all(|(t, a)| a.as_ref().is_none_or(|a| same_type(t, a)))
             {
-                if fact.term.excluded {
+                if fact.excluded {
                     if args.iter().all(Option::is_some) {
                         return Err(Failure::Absent(error(
                             span,
@@ -625,24 +701,24 @@ impl Registry {
                     }
                     continue;
                 }
-                let values = full.into_iter().cloned().collect::<Vec<_>>();
                 if assumed
                     .as_ref()
-                    .is_some_and(|old| old.iter().zip(&values).any(|(a, b)| !same_type(a, b)))
+                    .is_some_and(|old| old.iter().zip(&fact.args).any(|(a, b)| !same_type(a, b)))
                 {
                     return Err(Failure::Invalid(error(
                         span,
                         format!("ambiguous interface obligation `{op}`"),
                     )));
                 }
-                assumed = Some(values);
+                assumed = Some(fact.args.clone());
             }
         }
         if let Some(args) = assumed {
             return Ok((None, args));
         }
         let mut selected: Option<(Selection, Span)> = None;
-        if let Some((_, decl_span)) = self.frame_step.as_ref().filter(|(name, _)| name == op) {
+        let frame_step = self.frame_step.as_ref().filter(|step| step.op == op);
+        if let Some(step) = frame_step {
             if let Some(Some(
                 frame @ Type {
                     kind: TypeKind::GeneratorFrame { yielded, .. },
@@ -657,24 +733,37 @@ impl Registry {
                             generics: vec![],
                             arguments: vec![frame.clone(), (**yielded).clone()],
                         },
-                        *decl_span,
+                        step.span,
                     ));
                 }
             }
         }
         // A head mismatch on a rigid parameter can become a match at
         // instantiation. A matched head with impossible bounds cannot.
-        let mut all_ruled_out = self.frame_step.as_ref().is_none_or(|(name, _)| name != op);
+        let mut all_ruled_out = frame_step.is_none_or(|step| {
+            args[0].as_ref().is_some_and(|arg| {
+                !Pattern::new(&step.head[0], &step.vars, 0)
+                    .unify(Pattern::new(arg, &ctx.rigid, 1), &mut BTreeMap::new())
+            })
+        });
         for implementation in self.impls.get(op).into_iter().flatten() {
             let mut env = Bindings::new();
             if !implementation.head.iter().zip(args).all(|(p, a)| {
                 a.as_ref()
                     .is_none_or(|a| match_type(p, a, &implementation.vars, &mut env))
             }) {
-                all_ruled_out = false;
+                if all_ruled_out && !ctx.rigid.is_empty() {
+                    all_ruled_out = !implementation.can_specialize(args, &ctx.rigid);
+                }
                 continue;
             }
-            match self.bounds(&implementation.function.generics, &mut env, span, ctx) {
+            match self.apply_requirements(
+                &implementation.requirements,
+                &implementation.vars,
+                &mut env,
+                span,
+                ctx,
+            ) {
                 Ok(()) => {}
                 Err(Failure::Absent(_)) => continue,
                 Err(Failure::Missing(_)) => {
@@ -735,12 +824,13 @@ impl Registry {
 
     fn prove(
         &self,
-        term: &Term,
+        op: &str,
+        excluded: bool,
         args: &[Option<Type>],
         span: Span,
         ctx: &mut Context,
     ) -> Result<Option<Vec<Type>>, Failure> {
-        if self.markers.contains(&term.op) {
+        if self.markers.contains(op) {
             let [Some(receiver)] = args else {
                 return Err(Failure::Missing(error(
                     span,
@@ -759,13 +849,13 @@ impl Registry {
             let mut question = None;
             let verdict = self
                 .markers
-                .query(&term.op, &source, &rigid, |param, marker| {
+                .query(op, &source, &rigid, |param, marker| {
                     if let Some(facts) = views.get(param) {
                         return facts.get(marker).copied();
                     }
                     let known = ctx.assumptions.iter().find_map(|f| {
-                        (f.term.op == marker && types::bare_name(&f.receiver) == Some(param))
-                            .then_some(!f.term.excluded)
+                        (f.op == marker && types::bare_name(&f.args[0]) == Some(param))
+                            .then_some(!f.excluded)
                     });
                     if known.is_some() || !ctx.rigid.contains(param) {
                         return known;
@@ -785,28 +875,25 @@ impl Registry {
                             .expect("type resolution diagnostic"),
                     )
                 })?;
-            if verdict != Some(!term.excluded) {
-                let polarity = if term.excluded { "!" } else { "" };
-                let e = error(
-                    span,
-                    format!("cannot prove marker bound `{polarity}{}`", term.op),
-                );
+            if verdict != Some(!excluded) {
+                let polarity = if excluded { "!" } else { "" };
+                let e = error(span, format!("cannot prove marker bound `{polarity}{op}`"));
                 if let Some(question) = question.filter(|_| verdict.is_none()) {
                     ctx.undecided.get_or_insert(question);
                     return Err(Failure::Missing(e));
                 }
                 return Err(Failure::Absent(e));
             }
-            return Ok((!term.excluded).then(|| vec![receiver.clone()]));
+            return Ok((!excluded).then(|| vec![receiver.clone()]));
         }
-        let solved = self.solve(&term.op, args, span, ctx);
-        if !term.excluded {
+        let solved = self.solve(op, args, span, ctx);
+        if !excluded {
             return solved.map(|(_, types)| Some(types));
         }
         match solved {
-            Ok(_) => Err(Failure::Missing(error(
+            Ok(_) => Err(Failure::Absent(error(
                 span,
-                format!("negative bound `!{}` is not satisfied", term.op),
+                format!("negative bound `!{op}` is not satisfied"),
             ))),
             Err(Failure::Invalid(e)) => Err(Failure::Invalid(e)),
             Err(Failure::Absent(_)) => Ok(None),
@@ -830,35 +917,39 @@ impl Registry {
         span: Span,
         ctx: &mut Context,
     ) -> Result<(), Failure> {
-        let all = all_params(params);
-        let vars = all.iter().map(|p| p.name.clone()).collect::<BTreeSet<_>>();
-        let mut pending = Vec::new();
-        for p in &all {
-            for term in self
-                .terms(&p.bounds, &Bindings::new(), &mut Vec::new())
-                .map_err(Failure::Invalid)?
-            {
-                pending.push((p.name.clone(), term));
-            }
+        if params.iter().all(|p| p.bounds.is_empty()) {
+            return Ok(());
         }
+        let vars = GenericParam::with_hidden(params)
+            .map(|p| p.name.clone())
+            .collect();
+        let requirements = self.requirements(params).map_err(Failure::Invalid)?;
+        self.apply_requirements(&requirements, &vars, env, span, ctx)
+    }
+
+    fn apply_requirements(
+        &self,
+        requirements: &[Requirement],
+        vars: &BTreeSet<String>,
+        env: &mut Bindings,
+        span: Span,
+        ctx: &mut Context,
+    ) -> Result<(), Failure> {
+        let mut pending = requirements.iter().collect::<Vec<_>>();
         while !pending.is_empty() {
             let before = pending.len();
             let mut later = Vec::new();
-            for (receiver, term) in pending {
-                let Some(receiver_ty) = env.get(&receiver).cloned() else {
-                    later.push((receiver, term));
-                    continue;
-                };
-                let mut args = vec![Some(receiver_ty)];
+            for term in pending {
                 let input_count = self
                     .operations
                     .get(&term.op)
                     .and_then(|op| op.determined_from)
-                    .unwrap_or(term.args.len() + 1);
+                    .unwrap_or(term.args.len());
+                let mut args = Vec::with_capacity(term.args.len());
                 for arg in &term.args {
                     let mut names = BTreeSet::new();
                     names_in(arg, &mut names);
-                    let known = names.intersection(&vars).all(|n| env.contains_key(n));
+                    let known = names.intersection(vars).all(|n| env.contains_key(n));
                     args.push(known.then(|| substitute(arg, env)));
                 }
                 if args
@@ -870,12 +961,12 @@ impl Registry {
                     })
                     .any(Option::is_none)
                 {
-                    later.push((receiver, term));
+                    later.push(term);
                     continue;
                 }
-                if let Some(solved) = self.prove(&term, &args, span, ctx)? {
-                    for (pat, res) in term.args.iter().zip(solved.iter().skip(1)) {
-                        if !match_type(pat, res, &vars, env) {
+                if let Some(solved) = self.prove(&term.op, term.excluded, &args, span, ctx)? {
+                    for (pat, res) in term.args.iter().zip(&solved).skip(input_count) {
+                        if !match_type(pat, res, vars, env) {
                             return Err(Failure::Missing(error(
                                 span,
                                 format!("inconsistent determined argument of `{}`", term.op),

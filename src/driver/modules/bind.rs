@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Uses {
     pub(super) interfaces: bool,
-    pub(super) defaults: bool,
+    pub(super) defaults: BTreeSet<FileId>,
 }
 
 pub(super) fn bind(
@@ -18,7 +18,7 @@ pub(super) fn bind(
     visible: &Names,
     exports: &BTreeMap<FileId, Names>,
     prefixes: &BTreeMap<FileId, String>,
-    defaults: Option<&Names>,
+    defaults: &[(FileId, &Names)],
 ) -> Result<(Uses, Vec<Diagnostic>), Vec<Diagnostic>> {
     let mut binder = Binder {
         uses: Uses::default(),
@@ -42,7 +42,7 @@ pub(super) fn bind(
 }
 
 struct Binder<'a> {
-    defaults: Option<&'a Names>,
+    defaults: &'a [(FileId, &'a Names)],
     uses: Uses,
     visible: &'a Names,
     exports: &'a BTreeMap<FileId, Names>,
@@ -158,10 +158,15 @@ impl<'a> Binder<'a> {
                 let file = unique(name, span, candidates)?;
                 return Ok(Some((index, super::qualified(&self.prefixes[&file], name))));
             }
-            if index == 0 && remaining == 1 {
-                if let Some(candidates) = self.defaults.and_then(|d| d.get(namespace, name)) {
+            // A default type can also qualify a variant, as in Ordering::Less.
+            if index == 0 {
+                if let Some(candidates) = self
+                    .defaults
+                    .iter()
+                    .find_map(|(_, d)| d.get(namespace, name))
+                {
                     let file = unique(name, span, candidates)?;
-                    self.uses.defaults = true;
+                    self.uses.defaults.insert(file);
                     return Ok(Some((index, super::qualified(&self.prefixes[&file], name))));
                 }
             }
@@ -542,8 +547,12 @@ impl<'a> Binder<'a> {
         if let Some(functions) = names.selectors.get(name) {
             Ok(functions.iter().cloned().collect())
         } else if qualifier.is_empty() {
-            if let Some(functions) = self.defaults.and_then(|d| d.selectors.get(name)) {
-                self.uses.defaults = true;
+            if let Some((id, functions)) = self
+                .defaults
+                .iter()
+                .find_map(|(id, d)| d.selectors.get(name).map(|functions| (*id, functions)))
+            {
+                self.uses.defaults.insert(id);
                 return Ok(functions.iter().cloned().collect());
             }
             Ok(Vec::new())

@@ -11,7 +11,9 @@ mod expressions;
 pub(crate) mod frames;
 mod iteration;
 mod layouts;
+mod literals;
 mod navigation;
+mod operators;
 pub(crate) mod registry;
 mod selectors;
 mod specializations;
@@ -114,10 +116,22 @@ fn param_names(f: &FnDef) -> BTreeSet<String> {
         .map(|p| p.name.clone())
         .collect()
 }
+#[derive(Clone)]
+struct Local {
+    ty: Option<Type>,
+    literal: Option<literals::Literal>,
+}
+
+impl Local {
+    fn new(ty: Option<Type>) -> Self {
+        Self { ty, literal: None }
+    }
+}
+
 #[derive(Default, Clone)]
 struct Scope {
     // A binding shadows globals even before its type is inferred.
-    locals: BTreeMap<String, Option<Type>>,
+    locals: BTreeMap<String, Local>,
     substitutions: Bindings,
     assumptions: Vec<GenericParam>,
     result: Option<Type>,
@@ -126,6 +140,7 @@ struct Scope {
 
 struct Elaborator {
     registry: Registry,
+    operators: operators::Operators,
     selections: Option<navigation::Selections>,
     annotations: annotations::Annotations,
     layouts: layouts::Layouts,
@@ -159,21 +174,16 @@ pub(crate) fn elaborate(
             })
             .cloned(),
     );
+    let operators = operators::Operators::collect(&mut file)?;
     let mut members = registry::AliasMembers::new();
     let registry =
         Registry::collect_in(&file, owners, navigation.is_some().then_some(&mut members));
     let selections = navigation
         .as_deref_mut()
         .map(|links| links.collect(&file.items[..source_items], members));
-    let mut registry = registry?;
-    for item in &prelude.items {
-        if let ItemKind::Impl(decl) = &item.kind {
-            if matches!(&decl.interface.segments[..], [op] if op.name == "next") {
-                registry.register_frame_step(decl).map_err(|e| vec![e])?;
-            }
-        }
-    }
+    let registry = registry?;
     let mut this = Elaborator {
+        operators,
         selections,
         functions: BTreeMap::new(),
         generators: BTreeSet::new(),
@@ -227,7 +237,13 @@ pub(crate) fn elaborate(
         }
     }
     let mut declarations = std::mem::take(&mut file.items);
-    declarations.extend(this.registry.functions().cloned().map(fn_item));
+    declarations.extend(
+        this.registry
+            .functions()
+            .filter(|f| !operators::builtin(&f.name))
+            .cloned()
+            .map(fn_item),
+    );
     let (templates, roots): (Vec<_>, Vec<_>) = declarations
         .into_iter()
         .partition(|item| specializations::generic_body(item).is_some());
@@ -301,6 +317,10 @@ pub(crate) fn elaborate(
         }
     }
     out.retain(|item| !matches!(&item.kind, ItemKind::Fn(f) if f.name.starts_with("<interface:") && !this.witnesses.contains(&f.name)));
+    // Only function values and non-inlined calls need callable bodies.
+    for name in this.witnesses.iter().filter(|n| operators::builtin(n)) {
+        out.push(fn_item(operators::wrapper(this.functions[name].clone())));
+    }
     file.items = out;
     Ok((file, this.annotations))
 }
@@ -509,7 +529,7 @@ impl Elaborator {
         for p in &mut f.params {
             scope.locals.insert(
                 p.name.clone(),
-                Some(substitute(&p.ty, &scope.substitutions)),
+                Local::new(Some(substitute(&p.ty, &scope.substitutions))),
             );
             p.ty = self.lower_ty(&p.ty, &scope)?;
         }

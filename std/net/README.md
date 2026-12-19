@@ -19,7 +19,7 @@ shows both endpoints on a single loopback connection.
 | [UDP datagrams](#udp-datagrams) | [`UdpSocket`](#udpsocket-struct) · [`Datagram`](#datagram-struct) · [`udp_bind`](#udp_bind) · [`send_to`](#send_to) · [`recv_from`](#recv_from) |
 | [Socket cleanup](#socket-cleanup) | [`close`](#close) |
 
-[Format an address](#write_ip) · [TCP example](../../examples/tcp_notes.lang) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[Format an address](#write_ip) · [TCP example](../../examples/tcp_notes.lang) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)
 
 ## IP addresses
 
@@ -484,4 +484,4 @@ without reporting a result.
 **Errors** — `Err(io::IoError::Os(code))` on failure. The owner has been consumed even on
 this path.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/13-services.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Networking and databases](../../skills/some-lang/references/14-services.md)

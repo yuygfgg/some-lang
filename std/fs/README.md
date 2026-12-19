@@ -13,7 +13,7 @@ Use [`/path`](../path/README.md) to combine or split path components.
 | [Create and remove entries](#create-and-remove-entries) | [`create_dir`](#create_dir) · [`create_dir_all`](#create_dir_all) · [`remove_file`](#remove_file) · [`remove_dir`](#remove_dir) |
 | [Move and copy files](#move-and-copy-files) | [`rename`](#rename) · [`copy`](#copy) |
 
-[Standard library](../README.md) · [File ownership](../../skills/some-lang/references/07-io.md#75-lifetimes-of-files-and-descriptors) · [Generators](../../skills/some-lang/references/05-iteration.md)
+[Standard library](../README.md) · [File ownership](../../skills/some-lang/references/08-io.md#85-lifetimes-of-files-and-descriptors) · [Generators](../../skills/some-lang/references/05-iteration.md)
 
 Paths are nonempty byte slices on macOS and Linux. The OS resolves
 relative paths from the working directory. A zero byte gives

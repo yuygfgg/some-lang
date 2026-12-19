@@ -1,8 +1,7 @@
 //! Recursive-descent item/statement/type parser plus a Pratt expression parser.
 //!
-//! The parser owns a token cursor. The only cursor-level token rewriting is
-//! splitting `>>` into two `>` tokens while a type argument list expects its
-//! closing bracket; expression parsing never performs that split.
+//! The parser owns a token cursor. It can separate a closing type bracket
+//! or a selector delimiter from the following operator.
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, ResourceLimitCode, SyntaxCode};
 use crate::ids::{FileId, Span};
@@ -22,9 +21,10 @@ mod interfaces;
 use super::token::{IntBase, IntLiteral, Keyword, Token, TokenKind};
 pub use expansion::{parse_fragment, parse_skeleton, Category, FragmentSyntax, Header, Site};
 
-const BP_OR: u8 = 4;
-const BP_AND: u8 = 5;
-const BP_COMPARISON: u8 = 6;
+const BP_OR: u8 = 3;
+const BP_AND: u8 = 4;
+const BP_COMPARISON: u8 = 5;
+const BP_NAMED: u8 = 6;
 const BP_RANGE: u8 = 7;
 const BP_BITOR: u8 = 8;
 const BP_BITXOR: u8 = 9;
@@ -712,7 +712,7 @@ impl Parser {
             self.bump();
         }
         let selector = if matches!(keyword, Keyword::Fn | Keyword::Gen) && !foreign {
-            self.parse_receiver_selector(&params)
+            self.parse_receiver_selector(&params, false)
         } else {
             None
         };
@@ -1100,14 +1100,7 @@ impl Parser {
     }
 
     fn eat_gt_in_type_list(&mut self) -> bool {
-        if self.eat(&TokenKind::Gt) {
-            return true;
-        }
-        if self.at(&TokenKind::Shr) {
-            self.split_shift_right();
-            return self.eat(&TokenKind::Gt);
-        }
-        false
+        self.eat_delimiter(TokenKind::Gt)
     }
 
     fn expect_gt_in_type_list(&mut self) -> bool {
@@ -1119,20 +1112,41 @@ impl Parser {
         }
     }
 
-    fn split_shift_right(&mut self) {
-        if let TokenKind::Shr = self.current().kind {
-            let span = self.current().span;
-            let first = Token::new(
-                TokenKind::Gt,
-                Span::new(span.file, span.start, span.start + 1),
-            );
-            let second = Token::new(
-                TokenKind::Gt,
-                Span::new(span.file, span.start + 1, span.end),
-            );
-            self.tokens[self.pos] = first;
-            self.tokens.insert(self.pos + 1, second);
+    /// A type list ends at one `>`. A selector starts at one `=`. Preserve
+    /// longest match for adjacent punctuation, including `T>=x` and `T===;`.
+    fn eat_delimiter(&mut self, delimiter: TokenKind) -> bool {
+        use TokenKind::*;
+        if self.eat(&delimiter) {
+            return true;
         }
+        let remaining = match (&delimiter, &self.current().kind) {
+            (Gt, Shr) | (Eq, FatArrow) => Gt,
+            (Gt, GtEq) | (Eq, EqEq) => Eq,
+            (Gt, ShrEq) => GtEq,
+            _ => return false,
+        };
+        let span = self.current().span;
+        let next = self.peek(1);
+        let joined = match (&remaining, &next.kind) {
+            (Eq, Eq) => Some(EqEq),
+            (Eq, Gt) => Some(FatArrow),
+            (Gt, Eq) => Some(GtEq),
+            (Gt, Gt) => Some(Shr),
+            (Gt, GtEq) => Some(ShrEq),
+            _ => None,
+        };
+        let split = span.start + 1;
+        if let Some(kind) = joined.filter(|_| span.end == next.span.start) {
+            let tail = Span::new(self.file, split, next.span.end);
+            self.tokens[self.pos + 1] = Token::new(kind, tail);
+        } else {
+            let tail = Span::new(self.file, split, span.end);
+            self.tokens
+                .insert(self.pos + 1, Token::new(remaining, tail));
+        }
+        self.tokens[self.pos] = Token::new(delimiter, Span::new(self.file, span.start, split));
+        self.pos += 1;
+        true
     }
 
     // ------------------------------------------------------------------
@@ -1340,37 +1354,22 @@ impl Parser {
         } else {
             self.parse_expr()
         };
-        if !block_like_stmt && self.at(&TokenKind::Eq) {
-            self.bump();
+        let op = compound_op(&self.current().kind);
+        if !block_like_stmt && (self.at(&TokenKind::Eq) || op.is_some()) {
+            let op_span = self.bump().span;
             let value = self.parse_expr();
             self.expect(&TokenKind::Semi, "`;`");
-            let end = self.consumed_end();
+            let span = self.span_from(start.start);
             return Stmt {
-                span: Span::new(self.file, start.start, end),
+                span,
                 kind: StmtKind::Assign(AssignStmt {
                     target: expr,
-                    op: None,
+                    op,
+                    op_span,
                     value,
-                    span: Span::new(self.file, start.start, end),
+                    span,
                 }),
             };
-        }
-        if !block_like_stmt {
-            if let Some(op) = compound_op(&self.current().kind) {
-                self.bump();
-                let value = self.parse_expr();
-                self.expect(&TokenKind::Semi, "`;`");
-                let end = self.consumed_end();
-                return Stmt {
-                    span: Span::new(self.file, start.start, end),
-                    kind: StmtKind::Assign(AssignStmt {
-                        target: expr,
-                        op: Some(op),
-                        value,
-                        span: Span::new(self.file, start.start, end),
-                    }),
-                };
-            }
         }
 
         let semicolon = if self.eat(&TokenKind::Semi) {
@@ -1729,6 +1728,9 @@ impl Parser {
             }
             let token = self.bump();
             match infix {
+                Infix::Named => {
+                    lhs = self.parse_infix_call(lhs, rbp);
+                }
                 Infix::Cast => {
                     lhs = self.parse_cast(lhs);
                 }
@@ -1767,6 +1769,71 @@ impl Parser {
             }
         }
         lhs
+    }
+
+    /// A backtick path calls an ordinary function with the two operands in source order.
+    fn parse_infix_call(&mut self, lhs: Expr, rbp: u8) -> Expr {
+        let errors = self.diagnostics.len();
+        let callee = if self.current().kind.is_ident() {
+            let path = self.parse_expr_path();
+            if path.segments[0].name == "_" {
+                self.unexpected_at(path.span, "an infix call requires a function name");
+            }
+            let expr = Expr {
+                span: path.span,
+                kind: ExprKind::Path(path),
+            };
+            if self.at(&TokenKind::ColonColon) && self.peek(1).kind == TokenKind::Lt {
+                self.parse_specialization(expr)
+            } else {
+                expr
+            }
+        } else {
+            self.expected("a function path after the opening backtick");
+            Expr {
+                span: self.current().span,
+                kind: ExprKind::Invalid,
+            }
+        };
+        if !self.at(&TokenKind::Backtick) && self.diagnostics.len() == errors {
+            self.expected("a closing backtick after the function path");
+        }
+        // Keep a damaged path inside its delimiters. Leave outer list and
+        // statement boundaries for their own grammar.
+        while !self.eat(&TokenKind::Backtick) {
+            if self.at_brace_boundary()
+                || self.starts_statement_only()
+                || matches!(
+                    self.current().kind,
+                    TokenKind::Semi
+                        | TokenKind::Comma
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::LBrace
+                )
+            {
+                return Expr {
+                    span: self.span_from(lhs.span.start),
+                    kind: ExprKind::Invalid,
+                };
+            }
+            self.bump();
+        }
+        let rhs = self.parse_expr_bp(rbp);
+        let span = Span::new(self.file, lhs.span.start, rhs.span.end);
+        let arg = |expr: Expr| CallArg {
+            span: expr.span,
+            vacant: false,
+            expr,
+        };
+        Expr {
+            kind: ExprKind::Call(CallExpr {
+                callee: Box::new(callee),
+                args: vec![arg(lhs), arg(rhs)],
+                span,
+            }),
+            span,
+        }
     }
 
     fn parse_cast(&mut self, expr: Expr) -> Expr {
@@ -1966,23 +2033,7 @@ impl Parser {
                     };
                 }
                 TokenKind::ColonColon if matches!(self.peek(1).kind, TokenKind::Lt) => {
-                    self.bump();
-                    let (args, args_span) = self.parse_type_args();
-                    if matches!(&expr.kind, ExprKind::Field(field) if !field.qualifier.is_empty())
-                        && !self.at(&TokenKind::LParen)
-                    {
-                        self.expected("a qualified selector call");
-                    }
-                    let span = Span::new(self.file, expr.span.start, self.consumed_end());
-                    expr = Expr {
-                        kind: ExprKind::Generic(GenericExpr {
-                            base: Box::new(expr),
-                            args,
-                            args_span: args_span.unwrap_or(span),
-                            span,
-                        }),
-                        span,
-                    };
+                    expr = self.parse_specialization(expr);
                 }
                 TokenKind::LBrace if expr_is_path_like(&expr.kind) => {
                     expr = self.parse_record(expr);
@@ -1991,6 +2042,26 @@ impl Parser {
             }
         }
         expr
+    }
+
+    fn parse_specialization(&mut self, base: Expr) -> Expr {
+        self.bump();
+        let (args, args_span) = self.parse_type_args();
+        if matches!(&base.kind, ExprKind::Field(field) if !field.qualifier.is_empty())
+            && !self.at(&TokenKind::LParen)
+        {
+            self.expected("a qualified selector call");
+        }
+        let span = self.span_from(base.span.start);
+        Expr {
+            kind: ExprKind::Generic(GenericExpr {
+                base: Box::new(base),
+                args,
+                args_span: args_span.unwrap_or(span),
+                span,
+            }),
+            span,
+        }
     }
 
     fn parse_call(&mut self, callee: Expr) -> Expr {
@@ -2528,6 +2599,7 @@ fn compound_op(kind: &TokenKind) -> Option<CompoundOp> {
 
 enum Infix {
     Cast,
+    Named,
     Binary(BinOp, bool),
 }
 
@@ -2535,6 +2607,7 @@ impl Infix {
     fn binding_power(&self) -> (u8, u8) {
         match self {
             Infix::Cast => (BP_CAST, BP_CAST + 1),
+            Infix::Named => (BP_NAMED, BP_NAMED + 1),
             Infix::Binary(op, _) => match op {
                 BinOp::Mul | BinOp::Div | BinOp::Rem => (BP_PRODUCT, BP_PRODUCT + 1),
                 BinOp::Add | BinOp::Sub => (BP_SUM, BP_SUM + 1),
@@ -2556,6 +2629,7 @@ impl Infix {
 fn infix_op(kind: &TokenKind) -> Option<Infix> {
     let binary = match kind {
         TokenKind::Keyword(Keyword::As) => return Some(Infix::Cast),
+        TokenKind::Backtick => return Some(Infix::Named),
         TokenKind::Star => (BinOp::Mul, false),
         TokenKind::Slash => (BinOp::Div, false),
         TokenKind::Percent => (BinOp::Rem, false),

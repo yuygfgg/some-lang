@@ -3383,10 +3383,8 @@ impl<'d> TypeInference<'d> {
             }
             Err(error) => {
                 errors.push(error);
-                // Inference stopped early, but variables bound before the
-                // failure still have concrete types. Preserve them so
-                // finalization reports the primary error instead of a
-                // fabricated "unresolved type" for every affected local.
+                // Keep all known bindings so that unresolved locals do not
+                // hide the primary error during finalization.
                 substitution = self.build_substitution_partial(types);
             }
         }
@@ -3413,11 +3411,16 @@ impl<'d> TypeInference<'d> {
         types: &mut TypeInterner,
         resolved: &mut BTreeMap<RequestKey, ResolvedRequest>,
     ) -> Result<(), InferenceError> {
+        // Lowering probes use the bindings in a partial solution. A failed
+        // constraint must not discard the types of later expressions.
+        let mut first_error = None;
         loop {
-            self.run_worklist(types)?;
-            let progressed = self.resolve_requests(types, resolved)?;
-            if progressed {
+            self.run_worklist(types, &mut first_error)?;
+            if self.resolve_requests(types, resolved, &mut first_error)? {
                 continue;
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             if !self.pending.is_empty() {
                 return Err(self.missing_from_pending());
@@ -3431,6 +3434,7 @@ impl<'d> TypeInference<'d> {
         &mut self,
         types: &mut TypeInterner,
         resolved: &mut BTreeMap<RequestKey, ResolvedRequest>,
+        first_error: &mut Option<InferenceError>,
     ) -> Result<bool, InferenceError> {
         let keys = self.requests.keys().copied().collect::<Vec<_>>();
         let mut progressed = false;
@@ -3446,11 +3450,17 @@ impl<'d> TypeInference<'d> {
                     self.make_incomplete(IncompleteReason::ConstraintLimit, span),
                 ));
             }
-            if let Some(entry) = self.resolve_request(&request, types)? {
-                resolved.insert(key, entry);
-                self.requests.remove(&key);
-                progressed = true;
+            match self.resolve_request(&request, types) {
+                Ok(None) => continue,
+                Ok(Some(entry)) => {
+                    resolved.insert(key, entry);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
+            self.requests.remove(&key);
+            progressed = true;
         }
         Ok(progressed)
     }
@@ -3686,7 +3696,11 @@ impl<'d> TypeInference<'d> {
         }
     }
 
-    fn run_worklist(&mut self, types: &mut TypeInterner) -> Result<(), InferenceError> {
+    fn run_worklist(
+        &mut self,
+        types: &mut TypeInterner,
+        first_error: &mut Option<InferenceError>,
+    ) -> Result<(), InferenceError> {
         loop {
             if self.iterations >= self.limits.max_iterations {
                 let span = self
@@ -3705,35 +3719,26 @@ impl<'d> TypeInference<'d> {
             }
 
             let count = self.pending.len();
-            let mut deferred = VecDeque::new();
-            let mut progress = false;
-
             for _ in 0..count {
                 let constraint = self
                     .pending
                     .pop_front()
                     .expect("worklist length was just measured");
                 match self.process(constraint.clone(), types) {
-                    Ok(Step::Done) => progress = true,
-                    Ok(Step::Deferred) => deferred.push_back(constraint),
+                    Ok(Step::Done) => {}
+                    Ok(Step::Deferred) => self.pending.push_back(constraint),
                     Err(error) => {
-                        self.pending = deferred;
-                        return Err(error);
+                        first_error.get_or_insert(error);
                     }
                 }
             }
-
-            self.pending = deferred;
 
             if self.pending.is_empty() {
                 break;
             }
 
-            if !progress {
-                let changed = self.apply_defaults(types)?;
-                if !changed {
-                    return Ok(());
-                }
+            if self.pending.len() == count && !self.apply_defaults(types)? {
+                break;
             }
         }
 

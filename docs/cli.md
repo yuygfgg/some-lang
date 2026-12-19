@@ -34,7 +34,7 @@ before running Cargo.
 | macOS on Apple silicon or Intel | macOS SDK and LLVM with both targets | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
 | x86-64 Linux with glibc | glibc development headers and a system linker | `x86_64-unknown-linux-gnu` |
 
-Packages that use [CMake targets](../skills/some-lang/references/10-ffi.md#106-configuring-a-shim-in-a-project)
+Packages that use [CMake targets](../skills/some-lang/references/11-ffi.md#116-configuring-a-shim-in-a-project)
 require CMake 3.20 or later and a C/C++ toolchain. This includes
 [`/fs`](../std/fs/README.md), [`/math`](../std/math/README.md), [`/uuid`](../std/uuid/README.md),
 [`/net`](../std/net/README.md), [`/sqlite`](../std/sqlite/README.md),
@@ -94,7 +94,7 @@ the error in the function being checked. These values can differ from
 the arguments a caller passes at a particular call site. For example,
 the compiler can check the full range of an `i64` parameter even when
 the caller passes the constant `1`.
-See [Checking a possible counterexample](../skills/some-lang/references/12-projects.md#checking-a-possible-counterexample).
+See [Checking a possible counterexample](../skills/some-lang/references/13-projects.md#checking-a-possible-counterexample).
 
 Use `--meta-checks` to enable runtime ownership checks during expansion.
 The interpreter checks the target program by default. With `run`,
@@ -116,9 +116,9 @@ An explicit source file uses project metadata only if you also pass
 Use `--std-root DIR` to select a standard library with its own `some.toml`.
 Use `import ./model;` to read a file in the importing module's directory.
 Use `import model;` for an exact package export. A missing export is an error.
-See [modules, manifests, and dependencies](../skills/some-lang/references/12-projects.md).
+See [modules, manifests, and dependencies](../skills/some-lang/references/13-projects.md).
 
-For [C bindings](../skills/some-lang/references/10-ffi.md), all four commands
+For [C bindings](../skills/some-lang/references/11-ffi.md), all four commands
 accept `--c-shim FILE`, `-I DIR`, `-L DIR`, and `-l LIB`. The compiler
 resolves these paths from the working directory.
 
@@ -157,7 +157,7 @@ arguments. Compiler options and source paths must be valid UTF-8.
 | `SOME_WORKERS` | Set the number of native workers or interpreter C host lanes from 1 to 256. The default is 2. Each worker can serve many tasks. |
 | `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. `budget_yields` counts handoffs after a task spent its scheduling budget. `direct_jobs` counts children that ran without a private stack. |
 
-See [runtime scheduling](../skills/some-lang/references/09-tasks.md#98-runtime-scheduling)
+See [runtime scheduling](../skills/some-lang/references/10-tasks.md#108-runtime-scheduling)
 for a single-worker example.
 
 ## Exit codes
@@ -171,7 +171,7 @@ for a single-worker example.
 | 4 | Internal compiler error |
 
 An abort skips destructors and preserves output already written.
-See [how to read a diagnostic](../skills/some-lang/references/12-projects.md#124-locating-errors-from-diagnostics)
+See [how to read a diagnostic](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics)
 to trace a failure to its source.
 
 `R002` reports an analysis limit. The default budgets include 16 million

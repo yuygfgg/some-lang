@@ -83,7 +83,7 @@ This program now outputs `37`. If the loop body is changed to `let t = &s[..]; p
 
 ## Method Inference for Payload-Free Variants
 
-When a model added tests to [compile-time derivation](../../skills/some-lang/references/11-meta.md), it replaced a payload-carrying variant with a parameterless variant, and calling the method then reported T002. Replacing the generated code with an ordinary impl still reproduces the problem.
+When a model added tests to [compile-time derivation](../../skills/some-lang/references/12-meta.md), it replaced a payload-carrying variant with a parameterless variant, and calling the method then reported T002. Replacing the generated code with an ordinary impl still reproduces the problem.
 
 ```some-lang
 interface<T> fn variants(x: &T) -> usize = .variants;

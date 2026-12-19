@@ -23,7 +23,7 @@ needs to handle write errors. All four line writers accept [the same inputs](#pr
 | [Digit buffers](#digit-buffers) | [`unsigned`](#unsigned) · [`signed`](#signed) |
 | [Floating point output](#floating-point-output) | [`write_float`](#write_float) |
 
-[Input forms and examples](#println) · [Handle write errors](#try_println) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+[Input forms and examples](#println) · [Handle write errors](#try_println) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/08-io.md)
 
 ## Formatting expressions
 
@@ -456,4 +456,4 @@ fn write_float<T: decimal::bytes>(
 **Effect** — Writes a short round-tripping decimal for finite values. Special spellings
 include `0.0`, `-0.0`, `inf`, `-inf` and `NaN`. The function adds no newline.
 
-[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+[Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/08-io.md)

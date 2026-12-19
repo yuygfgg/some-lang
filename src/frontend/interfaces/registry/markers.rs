@@ -4,11 +4,19 @@ use crate::ids::FileId;
 use crate::package::ModuleOwners;
 use crate::types::markers::{Marker, SourceMarkers};
 
+struct Declaration {
+    span: Span,
+    positive: bool,
+    receiver: Type,
+    vars: BTreeSet<String>,
+}
+
 pub(super) struct Markers {
     names: BTreeMap<String, bool>,
     nominal: BTreeMap<String, (FileId, usize)>,
     pub(super) projections: BTreeMap<String, Vec<GenericParam>>,
-    implementations: BTreeMap<(String, String), (bool, Span)>,
+    // Index declarations by marker, then by receiver.
+    implementations: BTreeMap<String, BTreeMap<String, Declaration>>,
     owners: ModuleOwners,
     structural: Option<SourceMarkers>,
 }
@@ -128,17 +136,25 @@ impl Markers {
                 "a marker implementation must cover every instantiation of its nominal type",
             ));
         }
-        if let Some((previous, site)) = self
+        let decl = Declaration {
+            span,
+            positive: !i.negative,
+            receiver: i.receiver.clone(),
+            vars: params.into_iter().map(str::to_owned).collect(),
+        };
+        if let Some(previous) = self
             .implementations
-            .insert((marker, head.name.clone()), (!i.negative, span))
+            .entry(marker)
+            .or_default()
+            .insert(head.name.clone(), decl)
         {
-            let issue = if previous != i.negative {
+            let issue = if previous.positive != i.negative {
                 "duplicate"
             } else {
                 "conflicting"
             };
             return Err(error(span, format!("{issue} marker implementation"))
-                .with_related(site, "previous marker implementation"));
+                .with_related(previous.span, "previous marker implementation"));
         }
         Ok(())
     }
@@ -160,9 +176,23 @@ impl Markers {
                 .expect("collected declaration shapes")
                 .query(receiver, marker, rigid, |p, m| assumption(p, m.name()));
         }
-        let implemented = nominal_head(receiver)
-            .and_then(|s| self.implementations.get(&(name.to_owned(), s.name.clone())));
-        Ok(Some(implemented.is_some_and(|(positive, _)| *positive)))
+        let implemented = self
+            .implementations
+            .get(name)
+            .and_then(|decls| decls.get(&nominal_head(receiver)?.name));
+        Ok(Some(implemented.is_some_and(|d| d.positive)))
+    }
+
+    /// A positive user marker restricts a type variable to the nominal types
+    /// that implement it. Each declaration covers every type argument list.
+    /// Structural markers still need the ordinary layout rules.
+    pub(super) fn grants(&self, name: &str) -> impl Iterator<Item = (&Type, &BTreeSet<String>)> {
+        self.implementations
+            .get(name)
+            .into_iter()
+            .flat_map(|decls| decls.values())
+            .filter(|d| d.positive)
+            .map(|d| (&d.receiver, &d.vars))
     }
 }
 
@@ -317,15 +347,15 @@ impl Registry {
         self.markers
             .implementations
             .iter()
-            .filter(|((_, name), _)| name == original)
-            .map(|((marker, _), (positive, _))| {
-                super::super::build::marker_impl(
+            .filter_map(|(marker, decls)| {
+                let decl = decls.get(original)?;
+                Some(super::super::build::marker_impl(
                     marker,
                     receiver.clone(),
                     vec![],
-                    *positive && self.markers.names[marker],
-                    !positive,
-                )
+                    decl.positive && self.markers.names[marker],
+                    !decl.positive,
+                ))
             })
             .collect()
     }

@@ -1,4 +1,4 @@
-# 08 Matrices and Row Views
+# 09 Matrices and Row Views
 
 Two probes each produce one reading per second. After two seconds, the program has received four numbers, `[1, 2, 3, 4]`. To compare how the same probe's readings change over two seconds, the program must determine which positions in the array correspond to time and probe number.
 
@@ -12,7 +12,7 @@ row 1               3         4
 
 Under this convention, the 4 in the lower-right corner and the 2 in the row above come from the same probe. To change the lower-right reading into its change from the previous second, compute 4 − 2. For a one-dimensional array, the index can be computed as `row × columns + column`. A matrix stores the row and column counts together with the data and also lets the program hand different regions to different functions.
 
-## 8.1 Partitioning a Matrix into Contiguous Rows
+## 9.1 Partitioning a Matrix into Contiguous Rows
 
 The slices in Chapter 3 access a contiguous range of elements. A row view `RowView<T>` instead accesses a group of rows in a matrix. The view borrows the matrix's storage and records which rows are currently accessible, so creating a view does not copy matrix elements.
 
@@ -52,7 +52,7 @@ The table below lists the correspondence between view coordinates and original m
 
 Processing functions can always use the view's local coordinates, while the caller specifies the region by partitioning the view. The same function can therefore process the upper and lower halves separately without receiving the original matrix's starting row number.
 
-## 8.2 Grouping Rows and Strided Layouts
+## 9.2 Grouping Rows and Strided Layouts
 
 Now extend sampling to three seconds and apply different calibration values to even and odd rows. Add 10 to the readings in rows 0 and 2, and subtract 1 from row 1. A one-off calibration can branch directly on the row number. If an existing `adjust` function can calibrate a group of rows, the rows in the same group can also be organized into a view to reuse that function.
 
@@ -151,4 +151,4 @@ The first two pairs cover original rows 0 and 1. A third attempt obtains the fir
 
 **Exercise** Change the row count passed to `matrix_from_values` in the second program to 1 and delete the last four input values. The odd-row group is now empty, and the expected output is only 11 and 12. Restore the original three-row matrix, then change the stride in `compact` to 1, record how many layout transformations fail, and verify that the program still produces the same calibration result when it uses the original view.
 
-[Previous chapter](07-io.md) · [Next chapter · Asynchronous Waiting and Concurrency](09-tasks.md) · [Contents](../SKILL.md)
+[Previous chapter](08-io.md) · [Next chapter · Asynchronous Waiting and Concurrency](10-tasks.md) · [Contents](../SKILL.md)

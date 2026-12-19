@@ -60,9 +60,9 @@ On the first call to `g.next()`, the generator starts iterating over the array. 
 
 Unlike an ordinary function, which ends after executing `return`, a generator retains the loop's current position while suspended. On the next call to `next`, execution resumes after the `yield`.
 
-The generator and its caller run in the same task. `yield` hands control back to the caller of `next`. If `@(fmt::println)` inside the generator has to wait for output, the runtime can [park the whole task](09-tasks.md#suspending-and-resuming-tasks) before `next` returns.
+The generator and its caller run in the same task. `yield` hands control back to the caller of `next`. If `@(fmt::println)` inside the generator has to wait for output, the runtime can [park the whole task](10-tasks.md#suspending-and-resuming-tasks) before `next` returns.
 
-The second call first reads -2. This value does not pass the filter, so the loop continues until it reads 7 and suspends again. The main program outputs the sum of the two items, 19, and never calls `next` again. The debug output confirms that the final two items, 0 and 9, are never visited. Chapter 7 changes the input to a pipe and uses this sum to compute an average.
+The second call first reads -2. This value does not pass the filter, so the loop continues until it reads 7 and suspends again. The main program outputs the sum of the two items, 19, and never calls `next` again. The debug output confirms that the final two items, 0 and 9, are never visited. Chapter 8 changes the input to a pipe and uses this sum to compute an average.
 
 If the input is changed to `[-2, 7]`, the first call returns `Option::Some(7)`, and the second call reaches the end of the loop and returns `Option::None`. The `-> i64` in the generator declaration specifies the type of each element. The return type of `next` must also represent the end of the sequence, so it is `Option<i64>`.
 
@@ -452,7 +452,7 @@ Both tuple operands run from left to right **before** `match` picks an arm. That
 
 Completing `zip` tells us that a pair was unavailable. The left generator is still suspended. After `drop paired;`, we can move `left` into `tail` because the cells it borrows live in `data` outside its frame. Its next item is 40, which we set to 0. Dropping the child frames releases their remaining borrows before we print the array. To process **all** unmatched readings, count successful pairs and revisit the original array from that index after cleanup.
 
-Rust's standard [`Iterator`](https://doc.rust-lang.org/std/iter/trait.Iterator.html) has one `Item` type per implementation. It can yield references into an external slice, but that signature cannot tie the item's lifetime to the individual borrow of `self` in `next`. Here `biases` lends the same internal cell repeatedly. In some-lang the checker follows that dependency from `next` through a callback, a tuple, a `yield`, and the caller's `Option`. [Chapter 8](08-matrix.md#pairing-cells-across-the-two-views) uses the same reasoning for two views into one matrix.
+Rust's standard [`Iterator`](https://doc.rust-lang.org/std/iter/trait.Iterator.html) has one `Item` type per implementation. It can yield references into an external slice, but that signature cannot tie the item's lifetime to the individual borrow of `self` in `next`. Here `biases` lends the same internal cell repeatedly. In some-lang the checker follows that dependency from `next` through a callback, a tuple, a `yield`, and the caller's `Option`. [Chapter 9](09-matrix.md#pairing-cells-across-the-two-views) uses the same reasoning for two views into one matrix.
 
 ## 5.8 Exercises
 

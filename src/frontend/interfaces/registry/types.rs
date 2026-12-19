@@ -45,6 +45,7 @@ fn constructor(ty: &Type) -> String {
         TypeKind::Path(p) => path_name(p),
         TypeKind::Dyn(p) => format!("dyn {}", path_name(p)),
         TypeKind::GeneratorFrame { .. } => "Frame#1".into(),
+        TypeKind::Tuple(elements) if elements.is_empty() => "void".into(),
         TypeKind::Tuple(_) => "tuple".into(),
         TypeKind::InlineArray { length, .. } => format!("array:{:?}", length.value),
         TypeKind::Slice(_) => "slice".into(),
@@ -126,19 +127,35 @@ pub(super) fn for_each_child(ty: &mut Type, replace: &mut impl FnMut(&mut Type))
 }
 
 pub(crate) fn type_key(ty: &Type) -> String {
-    let head = constructor(ty);
-    let terms = children(ty);
-    if terms.is_empty() {
-        return head;
+    let mut remaining = usize::MAX;
+    bounded_type_key(ty, &mut remaining, usize::MAX).expect("a materialized type fits in memory")
+}
+
+/// A recursive impl can double its arguments at every step. Check the size
+/// while building the key, before the next round of matching and substitution.
+pub(super) fn bounded_type_key(ty: &Type, remaining: &mut usize, depth: usize) -> Option<String> {
+    fn append(key: &mut String, ty: &Type, remaining: &mut usize, depth: usize) -> Option<()> {
+        if *remaining == 0 || depth == 0 {
+            return None;
+        }
+        *remaining -= 1;
+        key.push_str(&constructor(ty));
+        let terms = children(ty);
+        if !terms.is_empty() {
+            key.push('(');
+            for (index, term) in terms.iter().enumerate() {
+                if index != 0 {
+                    key.push(',');
+                }
+                append(key, term, remaining, depth - 1)?;
+            }
+            key.push(')');
+        }
+        Some(())
     }
-    format!(
-        "{head}({})",
-        terms
-            .into_iter()
-            .map(type_key)
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+    let mut key = String::new();
+    append(&mut key, ty, remaining, depth)?;
+    Some(key)
 }
 
 pub(crate) fn same_type(a: &Type, b: &Type) -> bool {
@@ -176,62 +193,138 @@ pub(in crate::frontend::interfaces) fn names_in(ty: &Type, into: &mut BTreeSet<S
     }
 }
 
-// Unlike matching, coherence unifies two patterns, with distinct binders.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Pattern {
-    Var(bool, String),
-    App(String, Vec<Pattern>),
+// Unlike one-way matching, coherence unifies two types. Each occurrence of
+// an implementation gets its own scope, even during recursive proof search.
+#[derive(Clone, Copy)]
+pub(super) struct Pattern<'a> {
+    ty: &'a Type,
+    vars: &'a BTreeSet<String>,
+    scope: usize,
 }
 
-impl Pattern {
-    pub fn new(ty: &Type, variables: &BTreeSet<String>, right: bool) -> Self {
-        match bare_name(ty).filter(|n| variables.contains(*n)) {
-            Some(n) => Self::Var(right, n.into()),
-            None => Self::App(
-                constructor(ty),
-                children(ty)
-                    .into_iter()
-                    .map(|t| Self::new(t, variables, right))
-                    .collect(),
-            ),
-        }
+type Variable<'a> = (usize, &'a str);
+pub(super) type Equations<'a> = BTreeMap<Variable<'a>, Pattern<'a>>;
+
+impl<'a> Pattern<'a> {
+    pub fn new(ty: &'a Type, vars: &'a BTreeSet<String>, scope: usize) -> Self {
+        Self { ty, vars, scope }
     }
-    pub fn resolve(&self, bindings: &BTreeMap<Pattern, Pattern>) -> Self {
-        match self {
-            Self::Var(..) => bindings
-                .get(self)
-                .map_or_else(|| self.clone(), |p| p.resolve(bindings)),
-            Self::App(head, children) => Self::App(
-                head.clone(),
-                children.iter().map(|p| p.resolve(bindings)).collect(),
-            ),
-        }
+
+    fn variable(self) -> Option<Variable<'a>> {
+        bare_name(self.ty)
+            .filter(|name| self.vars.contains(*name))
+            .map(|name| (self.scope, name))
     }
-    fn contains(&self, other: &Pattern) -> bool {
-        self == other
-            || matches!(self,Self::App(_,children) if children.iter().any(|p|p.contains(other)))
+
+    fn root(mut self, eq: &Equations<'a>) -> Self {
+        while let Some(&bound) = self.variable().and_then(|v| eq.get(&v)) {
+            self = bound;
+        }
+        self
     }
-    pub fn unify(&self, other: &Self, bindings: &mut BTreeMap<Pattern, Pattern>) -> bool {
-        let a = self.resolve(bindings);
-        let b = other.resolve(bindings);
-        if a == b {
-            return true;
+
+    pub fn unresolved(self, eq: &Equations<'a>) -> bool {
+        self.root(eq).variable().is_some()
+    }
+
+    fn children(self) -> impl ExactSizeIterator<Item = Self> {
+        children(self.ty)
+            .into_iter()
+            .map(move |ty| Self { ty, ..self })
+    }
+
+    // Repeated fields can share a variable. Visit each binding once even
+    // when expanding all field types would take exponential space.
+    fn contains(self, var: Variable<'a>, eq: &Equations<'a>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![self];
+        while let Some(value) = pending.pop() {
+            if let Some(key) = value.variable() {
+                if key == var {
+                    return true;
+                }
+                if seen.insert(key) {
+                    pending.extend(eq.get(&key).copied());
+                }
+            } else {
+                pending.extend(value.children());
+            }
         }
-        match (&a, &b) {
-            (Self::Var(..), _) if !b.contains(&a) => {
-                bindings.insert(a, b);
-                true
+        false
+    }
+
+    pub fn same(self, other: Self, eq: &Equations<'a>) -> bool {
+        // Equality requires unification without adding any equations.
+        let mut probe = eq.clone();
+        self.unify(other, &mut probe) && probe.len() == eq.len()
+    }
+
+    pub fn unify(self, other: Self, eq: &mut Equations<'a>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            let a = left.root(eq);
+            let b = right.root(eq);
+            let (variable, value) = match (a.variable(), b.variable()) {
+                (Some(v), Some(w)) if v == w => continue,
+                (Some(v), _) => (v, b),
+                (_, Some(w)) => (w, a),
+                (None, None) => {
+                    if constructor(a.ty) != constructor(b.ty) {
+                        return false;
+                    }
+                    // Only a substitution can revisit a pair of subtrees.
+                    // Fingerprint the written types before any expansion.
+                    if left.variable().is_some() || right.variable().is_some() {
+                        let pair = ((a.scope, type_key(a.ty)), (b.scope, type_key(b.ty)));
+                        if !seen.insert(pair) {
+                            continue;
+                        }
+                    }
+                    let (xs, ys) = (a.children(), b.children());
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    pending.extend(xs.zip(ys));
+                    continue;
+                }
+            };
+            if value.contains(variable, eq) {
+                return false;
             }
-            (_, Self::Var(..)) if !a.contains(&b) => {
-                bindings.insert(b, a);
-                true
-            }
-            (Self::App(x, xs), Self::App(y, ys)) => {
-                x == y
-                    && xs.len() == ys.len()
-                    && xs.iter().zip(ys).all(|(x, y)| x.unify(y, bindings))
-            }
-            _ => false,
+            eq.insert(variable, value);
         }
+        true
+    }
+
+    /// Bound the size and depth of the expanded type before allocating it.
+    pub fn instantiate(
+        self,
+        eq: &Equations<'a>,
+        rigid: &mut BTreeSet<String>,
+        remaining: &mut usize,
+    ) -> Option<Type> {
+        let mut pending = vec![(self, 0)];
+        while let Some((value, depth)) = pending.pop() {
+            if *remaining == 0 || depth >= super::MAX_TYPE_DEPTH {
+                return None;
+            }
+            *remaining -= 1;
+            pending.extend(value.root(eq).children().map(|child| (child, depth + 1)));
+        }
+        Some(self.materialize(eq, rigid))
+    }
+
+    fn materialize(self, eq: &Equations<'a>, rigid: &mut BTreeSet<String>) -> Type {
+        let value = self.root(eq);
+        rewrite(value.ty, &mut |ty| {
+            let param = bare_name(ty).filter(|p| value.vars.contains(*p))?;
+            if let Some(bound) = eq.get(&(value.scope, param)) {
+                return Some(bound.materialize(eq, rigid));
+            }
+            let fresh = format!("<overlap:{}:{param}>", value.scope);
+            rigid.insert(fresh.clone());
+            Some(named(&fresh, ty.span))
+        })
     }
 }

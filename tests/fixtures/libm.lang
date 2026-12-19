@@ -5,13 +5,33 @@ fn close(x: f64, y: f64) -> void {
     if (!(m::abs(x - y) < 1e-12)) { abort(); }
 }
 
+fn check_clamp() -> void {
+    if (m::clamp(-7, -5, 5) != -5) { abort(); }
+    if (m::clamp::<i8>(-128, -100, 100) != -100) { abort(); }
+    if (m::clamp::<i16>(-3, -4, -2) != -3) { abort(); }
+    if (m::clamp::<i32>(7, 2, 2) != 2) { abort(); }
+    if (m::clamp::<u8>(255, 0, 100) != 100) { abort(); }
+    if (m::clamp::<u16>(0, 1, 65535) != 1) { abort(); }
+    if (m::clamp::<u32>(5, 0, 5) != 5) { abort(); }
+    let max: u64 = 0xffffffffffffffff;
+    if (m::clamp(max, 0, max - 1) != max - 1) { abort(); }
+    if (m::clamp::<usize>(4, 2, 6) != 4) { abort(); }
+
+    let four: f32 = 4.0;
+    if (m::clamp(four, 0.0, 3.0) != 3.0) { abort(); }
+    if (!m::is_nan(m::clamp(m::nan(), -1.0, 1.0))) { abort(); }
+    if (!m::signbit(m::clamp(-0.0, 0.0, 1.0))) { abort(); }
+    if (m::signbit(m::clamp(0.0, -1.0, -0.0))) { abort(); }
+}
+
 fn main() -> void {
+    check_clamp();
     let four: f32 = 4.0;
     let two: f32 = m::sqrt(four);
     if (two != 2.0 || m::pow(two, 2.0) != four) { abort(); }
     if (!m::is_nan(m::sqrt(-four)) || !m::is_infinite(m::ln(four - four))) { abort(); }
     if (!m::is_finite(m::max(four, two)) || !m::signbit(-four)) { abort(); }
-    if (m::clamp(four, 0.0, 3.0) != 3.0 || m::min(-two, four) != -two) { abort(); }
+    if (m::min(-two, four) != -two) { abort(); }
 
     close(m::sqrt(81.0), 9.0);
     close(m::cbrt(-8.0), -2.0);
@@ -36,7 +56,6 @@ fn main() -> void {
     close(m::round(1.5), 2.0);
     if (!m::signbit(-0.0) || m::signbit(m::abs(-0.0))) { abort(); }
     if (!m::is_infinite(m::infinity()) || m::is_finite(m::nan())) { abort(); }
-    if (!m::is_nan(m::clamp(m::nan(), -1.0, 1.0))) { abort(); }
     close(m::min(m::nan(), 1.0), 1.0);
     close(m::max(2.0, m::nan()), 2.0);
     @(fmt::println) { "ok" };

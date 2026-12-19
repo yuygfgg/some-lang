@@ -1,11 +1,9 @@
-// Expand from/where/orderby/select clauses. Only the where predicate uses
-// SQL operators. All other expressions keep ordinary some-lang semantics.
+// Translate query clauses to method calls. Keep each expression intact.
 import /meta as m;
 import /string as str;
-import /unwrap;
 
 struct Words { text: &m::Fragment; tokens: &m::Tokens; count: usize; }
-struct Clause { text: m::Fragment; tree: m::Syntax; descending: bool; next: usize; }
+struct Clause { text: m::Fragment; descending: bool; next: usize; }
 
 fn word(w: Words, i: usize) -> &[u8] {
     if (i >= w.count) { return ""; }
@@ -26,8 +24,8 @@ fn clause(w: Words, start: usize, sort: bool) -> Result<Clause, m::Error> {
             !str::equal(next, "orderby") && !str::equal(next, "select")) { continue; }
         let expr = section(w, start, end);
         match (m::parse_expr(&expr)) {
-            Result::Ok(tree) => {
-                return Result::Ok(Clause { text: move expr, tree: move tree, descending: false, next: end });
+            Result::Ok(_) => {
+                return Result::Ok(Clause { text: move expr, descending: false, next: end });
             },
             Result::Err(e) => {
                 let last = word(w, end - 1);
@@ -35,8 +33,8 @@ fn clause(w: Words, start: usize, sort: bool) -> Result<Clause, m::Error> {
                 if (sort && end > start + 1 && (desc || str::equal(last, "ascending"))) {
                     let key = section(w, start, end - 1);
                     match (m::parse_expr(&key)) {
-                        Result::Ok(tree) => {
-                            return Result::Ok(Clause { text: move key, tree: move tree, descending: desc, next: end });
+                        Result::Ok(_) => {
+                            return Result::Ok(Clause { text: move key, descending: desc, next: end });
                         },
                         Result::Err(_) => {},
                     }
@@ -49,89 +47,25 @@ fn clause(w: Words, start: usize, sort: bool) -> Result<Clause, m::Error> {
     Result::Err(m::error_at(&site, "expected an expression after this query clause"))
 }
 
-fn call(out: &mut m::Fragment, ns: &m::Fragment, name: &[u8]) -> void {
+fn emit_clause(
+    out: &mut m::Fragment, ns: &m::Fragment, name: &[u8], row: &m::Fragment, body: &m::Fragment
+) -> void {
     m::emit(out, ".");
     m::emit(out, ns);
     m::emit(out, "::");
     m::emit(out, name);
-    m::emit(out, "(");
-}
-
-fn copy_range(out: &mut m::Fragment, text: &m::Fragment, start: usize, end: usize) -> void {
-    let part = m::slice(text, start, end);
-    m::emit(out, &part);
-}
-
-fn comparison(op: &m::Fragment) -> Result<&[u8], m::Error> {
-    let names = [("==", "eq"), ("!=", "ne"), ("<", "lt"), ("<=", "le"), (">", "gt"), (">=", "ge")];
-    for (pair in &names[..]) {
-        let (symbol, name) = *pair;
-        if (str::equal(m::bytes(op), symbol)) { return Result::Ok(name); }
-    }
-    Result::Err(m::error_at(op, "expected a comparison, && or || in a SQL predicate"))
-}
-
-fn predicate(out: &mut m::Fragment, expr: &Clause, ns: &m::Fragment, n: m::Node) -> Result<void, m::Error> {
-    let tree = &(*expr).tree;
-    let text = &(*expr).text;
-    match (n.kind) {
-        m::Kind::Paren => predicate(out, expr, ns, m::node(tree, n.index + 1))?,
-        m::Kind::Unary => {
-            let op = m::source(text, m::node(tree, n.index + 1));
-            if (!str::equal(m::bytes(&op), "!")) {
-                return Result::Err(m::error_at(&op, "expected ! in a SQL predicate"));
-            }
-            m::emit(out, "(");
-            predicate(out, expr, ns, m::child(tree, n, m::Role::Operand).unwrap())?;
-            m::emit(out, ")");
-            call(out, ns, "not");
-            m::emit(out, ")");
-        },
-        m::Kind::Binary => {
-            let lhs = m::node(tree, n.index + 1);
-            let op = m::source(text, m::node(tree, lhs.next));
-            let rhs = m::node(tree, lhs.next + 1);
-            let and = str::equal(m::bytes(&op), "&&");
-            let or = str::equal(m::bytes(&op), "||");
-            m::emit(out, "(");
-            if (and || or) {
-                predicate(out, expr, ns, lhs)?;
-                m::emit(out, ")");
-                call(out, ns, if (and) { "and" } else { "or" });
-                predicate(out, expr, ns, rhs)?;
-            } else {
-                let name = comparison(&op)?;
-                copy_range(out, text, lhs.span.start, lhs.span.end);
-                m::emit(out, ")");
-                call(out, ns, name);
-                copy_range(out, text, rhs.span.start, rhs.span.end);
-            }
-            m::emit(out, ")");
-        },
-        _ => copy_range(out, text, n.span.start, n.span.end),
-    }
-    Result::Ok(())
-}
-
-// A block can compute host values before its final SQL predicate.
-fn where_body(out: &mut m::Fragment, expr: &Clause, ns: &m::Fragment) -> Result<void, m::Error> {
-    let root = m::root(&(*expr).tree);
-    let test = match (root.kind) {
-        m::Kind::Block => m::child(&(*expr).tree, root, m::Role::Tail).unwrap_or(root),
-        _ => root,
-    };
-    let text = &(*expr).text;
-    copy_range(out, text, 0, test.span.start);
-    predicate(out, expr, ns, test)?;
-    copy_range(out, text, test.span.end, len(m::bytes(text)));
-    Result::Ok(())
+    m::emit(out, "(|");
+    m::emit(out, row);
+    m::emit(out, "| ");
+    m::emit(out, body);
+    m::emit(out, ")");
 }
 
 fn comprehension(w: Words, ns: &m::Fragment) -> Result<m::Fragment, m::Error> {
     if (!str::equal(word(w, 0), "from")) {
         let first = if (w.count == 0) { m::text("") } else { section(w, 0, 1) };
         return Result::Err(m::error_at(&first,
-            "expected 'from' to start a query. Write method chains without @(query) and use predicate methods such as .eq()"));
+            "expected 'from' to start a query. Write method chains without @(query)"));
     }
     if (w.count < 3 || !m::is_identifier(word(w, 1)) || !str::equal(word(w, 2), "in")) {
         return Result::Err(m::error_at(w.text, "expected from <name> in <query>"));
@@ -145,13 +79,7 @@ fn comprehension(w: Words, ns: &m::Fragment) -> Result<m::Fragment, m::Error> {
         let sort = str::equal(*kind, "orderby");
         let expr = clause(w, i + 1, sort)?;
         let name = if (!sort) { *kind } else if (expr.descending) { "order_by_desc" } else { "order_by" };
-        call(&mut code, ns, name);
-        m::emit(&mut code, "|");
-        m::emit(&mut code, &row);
-        m::emit(&mut code, "| ");
-        if (str::equal(*kind, "where")) { where_body(&mut code, &expr, ns)?; }
-        else { m::emit(&mut code, &expr.text); }
-        m::emit(&mut code, ")");
+        emit_clause(&mut code, ns, name, &row, &expr.text);
         if (str::equal(*kind, "select") && expr.next == w.count) { return Result::Ok(move code); }
         i = expr.next;
     }

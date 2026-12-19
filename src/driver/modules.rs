@@ -229,23 +229,26 @@ pub(super) fn load(
     let sdk = packages.sdk.clone();
     let entry_dir = parent(&path).to_owned();
     let mut owners = ModuleOwners::default();
-    let default_path = sdk.prelude(sdk::CLONE);
     let mut ids = BTreeMap::from([(path.clone(), entry)]);
     let mut stack = vec![Module::new(file, path)];
-    // Bind the default library as ordinary source. Its exported names have lower
-    // priority than explicit imports. A program that never uses its declarations
-    // keeps the normal non-interface compilation path.
-    let default_id = if let Some(&id) = ids.get(&default_path) {
-        id
-    } else {
-        let file = prepare_module(session, sources, &default_path, &sdk, diagnostics, None)?;
-        let id = file.span.file;
-        stack.push(Module::new(file, default_path.clone()));
-        ids.insert(default_path.clone(), id);
-        id
-    };
-    let mut default_items = Vec::new();
-    let mut needs_defaults = default_id == entry;
+    // Default modules supply lower-priority names. Only include a module
+    // in the program if it is imported or one of its names is used.
+    let mut defaults = BTreeMap::new();
+    for (prefix, path) in sdk.defaults() {
+        let id = if let Some(&id) = ids.get(&path) {
+            id
+        } else {
+            let file = prepare_module(session, sources, &path, &sdk, diagnostics, None)?;
+            let id = file.span.file;
+            stack.push(Module::new(file, path.clone()));
+            ids.insert(path, id);
+            id
+        };
+        defaults.insert(id, prefix);
+    }
+    let mut default_items = BTreeMap::new();
+    let mut used = BTreeSet::from([entry]);
+    let mut operators = BTreeMap::new();
     let mut exports = BTreeMap::new();
     let mut prefixes = BTreeMap::new();
     let mut items = Vec::new();
@@ -297,7 +300,7 @@ pub(super) fn load(
             .map_err(import_error)?;
             if let Some(&target) = ids.get(&path) {
                 session.record_import(import.span, target);
-                needs_defaults |= target == default_id;
+                used.insert(target);
                 if !exports.contains_key(&target) {
                     let mut error = name_error(
                         import.span,
@@ -346,8 +349,8 @@ pub(super) fn load(
         let relative = module.path.strip_prefix(&entry_dir).unwrap_or(&module.path);
         prefixes.insert(
             file_id,
-            if file_id == default_id {
-                "<default-prelude>".into()
+            if let Some(&prefix) = defaults.get(&file_id) {
+                prefix.into()
             } else if single_entry && file_id == entry {
                 String::new()
             } else {
@@ -389,7 +392,22 @@ pub(super) fn load(
                 ast::ItemKind::Gen(g) => g.selector.as_ref().map(|s| (&g.name, s)),
                 _ => None,
             };
-            if let Some((name, selector)) = selector {
+            // Symbols have one declaration even if the default library is
+            // otherwise unused. A dot selector follows ordinary visibility.
+            if let Some((op, span)) =
+                selector.and_then(|(_, s)| s.operator.map(|op| (op, s.name_span)))
+            {
+                if let Some(previous) = operators.insert(op, span) {
+                    let diagnostic = Diagnostic::new(
+                        DiagnosticCode::Type(TypeCode::Mismatch),
+                        format!("duplicate operator selector `{}`", op.spelling()),
+                        span,
+                    )
+                    .with_related(previous, "first declaration")
+                    .with_note("use impl to supply the operation for new operand types");
+                    return Err(CompileFailure::new(CompileStage::Collect, vec![diagnostic]));
+                }
+            } else if let Some((name, selector)) = selector {
                 let canonical = qualified(&prefixes[&file_id], name);
                 visible
                     .selectors
@@ -446,27 +464,33 @@ pub(super) fn load(
             }
             *name = qualified(&prefixes[&file_id], name);
         }
+        let default_names: Vec<_> = defaults
+            .keys()
+            .filter_map(|id| exports.get(id).map(|names| (*id, names)))
+            .collect();
         let (uses, body_errors) = bind::bind(
             &mut declarations,
             &visible,
             &exports,
             &prefixes,
-            exports.get(&default_id),
+            &default_names,
         )
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
         diagnostics.record(CompileStage::Collect, body_errors);
-        needs_defaults |= uses.defaults;
-        if file_id == default_id {
-            default_items = declarations;
+        used.extend(uses.defaults);
+        if defaults.contains_key(&file_id) {
+            default_items.insert(file_id, declarations);
         } else {
             uses_interfaces |= uses.interfaces;
             items.extend(declarations);
         }
         exports.insert(file_id, public);
     }
-    if needs_defaults {
-        uses_interfaces = true;
-        items.extend(default_items);
+    for (id, declarations) in default_items {
+        if used.contains(&id) {
+            uses_interfaces = true;
+            items.extend(declarations);
+        }
     }
     Ok((
         ast::File {
