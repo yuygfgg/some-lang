@@ -546,14 +546,12 @@ impl Packages {
     pub fn validate_sdk(root: &Path) -> Result<(), String> {
         let mut packages = Self::new(sdk::Sdk::external(root));
         packages.load_dependencies(Vec::new())?;
-        for module in [sdk::CLONE, sdk::OUTPUT] {
-            let path = packages.sdk.prelude(module);
-            if !path.is_file() {
-                return Err(format!(
-                    "missing standard library module '{}'",
-                    path.display()
-                ));
-            }
+        let path = packages.sdk.prelude(sdk::CLONE);
+        if !path.is_file() {
+            return Err(format!(
+                "missing standard library module '{}'",
+                path.display()
+            ));
         }
         Ok(())
     }

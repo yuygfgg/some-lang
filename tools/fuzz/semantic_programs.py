@@ -58,9 +58,10 @@ def evaluation_order(rng: random.Random) -> tuple[str, str]:
 
     expr = integer(rng.randint(2, 4))
     source = (
-        'fn mark(x: i64) -> i64 { print_i64(x); print("|"); x }\n'
+        'import /fmt/raw as out;\n'
+        'fn mark(x: i64) -> i64 { out::write_i64(x); out::write_bytes("|"); x }\n'
         'fn pair(a: i64, b: i64) -> i64 { 2 * a + b }\n'
-        f'fn main() -> void {{ print_i64({expr.source}); }}\n'
+        f'fn main() -> void {{ out::write_i64({expr.source}); }}\n'
     )
     return source, expr.output + str(expr.value)
 
@@ -68,6 +69,7 @@ def evaluation_order(rng: random.Random) -> tuple[str, str]:
 def array_sequence(rng: random.Random) -> tuple[str, str]:
     values = [rng.randrange(-9, 10) for _ in range(rng.randrange(5))]
     lines = [
+        'import /fmt/raw as out;',
         'fn adjusted(x: i64, delta: i64) -> i64 { x + delta }',
         'fn main() -> void {',
         f'    let @a: Array<i64> = [{", ".join(map(str, values))}];',
@@ -82,7 +84,7 @@ def array_sequence(rng: random.Random) -> tuple[str, str]:
         else:
             i = rng.randrange(len(values))
             if op == "remove":
-                lines.append(f"    print_i64(remove(&mut a, {i}));")
+                lines.append(f"    out::write_i64(remove(&mut a, {i}));")
                 expected.append(str(values.pop(i)))
             elif op == "add":
                 delta = rng.randrange(-9, 10)
@@ -93,10 +95,10 @@ def array_sequence(rng: random.Random) -> tuple[str, str]:
                 lines.append(f"    a[{i}] = a[{j}];")
                 values[i] = values[j]
             else:
-                lines.append(f"    print_i64(a[{i}]);")
+                lines.append(f"    out::write_i64(a[{i}]);")
                 expected.append(str(values[i]))
-        lines.append('    print("|");')
+        lines.append('    out::write_bytes("|");')
         expected.append("|")
-    lines.append('    for (v in &a[..]) { print_i64(*v); print(","); }')
+    lines.append('    for (v in &a[..]) { out::write_i64(*v); out::write_bytes(","); }')
     lines.append("}")
     return "\n".join(lines) + "\n", "".join(expected) + "".join(f"{v}," for v in values)

@@ -40,14 +40,14 @@ reports offset 2 and `width` returns zero.
 **Example — advance by the width of each scalar**
 
 ```some-lang
+import /fmt as fmt;
 import /utf8 as utf8;
 
 fn lines(data: &[u8]) -> Result<void, utf8::Utf8Error> {
     let @i: usize = 0;
     while (i < len(data)) {
         let (_, size) = utf8::decode(data, i)?;
-        print(&data[i..i+size]);
-        print("\n");
+        @(fmt::println) { &data[i..i+size] };
         i += size;
     }
     Result::Ok(())
@@ -56,7 +56,7 @@ fn lines(data: &[u8]) -> Result<void, utf8::Utf8Error> {
 fn main() -> void {
     match (lines("Aé€🌙")) {
         Result::Ok(()) => {},
-        Result::Err(e) => { print("invalid byte at "); print_i64(e.offset as i64); },
+        Result::Err(e) => { @(fmt::println) { "invalid byte at {}", e.offset }; },
     }
 }
 ```

@@ -62,14 +62,14 @@ by `..` can point to a different directory after normalization.
 **Example — build a display path**
 
 ```some-lang
+import /fmt as fmt;
 import /path as path;
 
 fn main() -> void {
     let input = path::combine("/srv/cache", "../logs//today");
     let display = path::normalize(&input[..]);
     if (path::is_absolute(&display[..])) {
-        print(&display[..]);
-        print("\n");
+        @(fmt::println) { &display[..] };
     }
 }
 ```
@@ -125,17 +125,16 @@ names without an eligible dot and `..` return `None`.
 **Example — inspect an archive name**
 
 ```some-lang
+import /fmt as fmt;
 import /path as path;
 import /unwrap;
 
 fn main() -> void {
     let file = "dist/archive.tar.gz";
-    print(path::parent(file).unwrap());
-    print(" ");
-    print(path::file_name(file).unwrap());
-    print(" ");
-    print(path::extension(file).unwrap());
-    print("\n");
+    let parent = path::parent(file).unwrap();
+    let name = path::file_name(file).unwrap();
+    let extension = path::extension(file).unwrap();
+    @(fmt::println) { "{} {} {}", parent, name, extension };
 }
 ```
 

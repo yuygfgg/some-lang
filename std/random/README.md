@@ -76,13 +76,14 @@ Draw a floating-point sample from the half-open interval `[0, 1)`.
 **Example — replay a sample**
 
 ```some-lang
+import /fmt as fmt;
 import /random as r;
 
 fn main() -> void {
     let @first = r::seed(42);
     let @second = first;
     if (r::unit(&mut first) == r::unit(&mut second)) {
-        print("same sample\n");
+        @(fmt::println) { "same sample" };
     }
 }
 ```
@@ -108,14 +109,14 @@ returns `None` and leaves the stream unchanged.
 **Example — roll a six-sided die**
 
 ```some-lang
+import /fmt as fmt;
 import /random as r;
 import /unwrap;
 
 fn main() -> void {
     let @rng = r::seed(42);
     let roll = r::range(&mut rng, 1, 7).unwrap();
-    print_i64(roll as i64);
-    print("\n");
+    @(fmt::println) { roll };
 }
 ```
 
@@ -144,14 +145,14 @@ leave the stream unchanged.
 **Example — shuffle four letters**
 
 ```some-lang
+import /fmt as fmt;
 import /random as r;
 
 fn main() -> void {
     let @rng = r::seed(42);
     let @letters: [u8; 4] = [97, 98, 99, 100];
     r::shuffle(&mut rng, &mut letters[..]);
-    print(&letters[..]);
-    print("\n");
+    @(fmt::println) { &letters[..] };
 }
 ```
 

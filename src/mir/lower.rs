@@ -38,7 +38,7 @@ use crate::types::infer::{
     ExpectedSource, InferenceResult, LiteralInfo, RequestKey as InferRequestKey, TypeInference,
     TypeTerm,
 };
-use crate::types::prelude::{definitions::OUTPUT_MODULE, IntrinsicKind};
+use crate::types::prelude::IntrinsicKind;
 use crate::types::{
     FloatType, IntType, InternalType, ParameterContract, ReadMode, RefMode, TypeInterner, TypeKind,
 };
@@ -4846,8 +4846,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    /// Prelude byte input operations borrow owned sequences for the duration
-    /// of the call. Evaluate the operand once, including any projected index.
+    /// `parse_i64` borrows owned sequences for the duration of the call.
+    /// Evaluate the operand once, including any projected index.
     fn lower_byte_input(&mut self, expression: &ast::Expr, expected: TypeTerm) -> Value {
         let inner = strip_parens(expression);
         if borrowed_array_span(inner).is_some() {
@@ -5120,12 +5120,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .collect();
 
         let arity_ok = call.args.len() == value.params.len();
-        let borrows_byte_input = matches!(intrinsic_kind, Some(IntrinsicKind::ParseI64))
-            || self
-                .definitions
-                .symbol_name(value.name)
-                .and_then(|name| name.rsplit_once("::"))
-                == Some((OUTPUT_MODULE, "print"));
         let mut arguments = Vec::with_capacity(call.args.len());
         let mut argument_terms = Vec::with_capacity(call.args.len());
         let mut saw_never_argument = false;
@@ -5158,7 +5152,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 }
             }
 
-            let value = if index == 0 && borrows_byte_input {
+            let value = if index == 0 && matches!(intrinsic_kind, Some(IntrinsicKind::ParseI64)) {
                 self.lower_byte_input(&argument.expr, expected_parameter.clone())
             } else {
                 self.reborrow_parameter_reference(&argument.expr, convention)

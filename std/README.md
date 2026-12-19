@@ -10,7 +10,7 @@ result and failure conditions. For a narrower import, see
 | Module | Common tasks | Direct links |
 | --- | --- | --- |
 | [Built-ins](prelude/builtins/README.md) | Manage values, collections, matrices and tasks without an import | [Arrays](prelude/builtins/README.md#arrays-and-boxes) · [Slices](prelude/builtins/README.md#exclusive-slices) · [Rows](prelude/builtins/README.md#matrix-ownership) · [Tasks](prelude/builtins/README.md#tasks-and-cancellation) · [Atomics](prelude/builtins/README.md#atomic-cells) |
-| [Prelude and `/clone`](prelude/README.md) | Copy views, clone values and write simple output | [`copy`](prelude/README.md#copy) · [`clone`](prelude/README.md#clone) · [`print`](prelude/README.md#print) · [`print_i64`](prelude/README.md#print_i64) |
+| [Prelude and `/clone`](prelude/README.md) | Copy views and clone values | [`copy`](prelude/README.md#copy) · [`clone`](prelude/README.md#clone) |
 | [`/algorithm`](algorithm/README.md) | Search, sort and reverse slices | [`sort_by`](algorithm/README.md#sort_by) · [`binary_search_by`](algorithm/README.md#binary_search_by) · [`reverse`](algorithm/README.md#reverse) |
 | [`/ascii`](ascii/README.md) | Classify and convert ASCII bytes | [`is_alpha`](ascii/README.md#is_alpha) · [`digit_value`](ascii/README.md#digit_value) · [`equal_ignore_case`](ascii/README.md#equal_ignore_case) |
 | [`/bytes`](bytes/README.md) | Copy, compare and encode byte slices | [`copy`](bytes/README.md#copy) · [`append`](bytes/README.md#append) · [`read_be`](bytes/README.md#read_be) · [`write_le`](bytes/README.md#write_le) |
@@ -94,6 +94,7 @@ Follow the links for the full signatures and the meaning of each parameter.
 | [`/fmt/decimal`](fmt/README.md#decimal-sinks) | Byte sinks and decimal rendering |
 | [`/fmt/digits`](fmt/README.md#digit-buffers) | Signed and unsigned decimal digits in a caller buffer |
 | [`/fmt/float`](fmt/README.md#floating-point-output) | Decimal rendering from IEEE floating-point bits |
+| [`/fmt/raw`](fmt/README.md#raw-standard-output) | Write bytes and decimal integers without adding a newline |
 | [`/io/bytes`](io/README.md#byte-helpers) | Raw writes and a complete-write loop for callbacks |
 | [`/io/error`](io/README.md#ioerror-enum) | The `IoError` type also exported by `/io` |
 | [`/json/codec`](json/README.md#read-and-write-values) | Encoders, decoders, cursors and scanning helpers |
@@ -111,6 +112,6 @@ all module examples from the repository root, build the release compiler
 and [set up Botan](../docs/cli.md#botan-for-crypto-and-tls). Then run
 
 ```sh
-python3 tools/test-tutorial.py std/*/README.md std/collections/{maps,queues}.md std/sync/ownership.md std/sqlite/checked.md
-python3 tools/test-tutorial.py --native std/*/README.md std/collections/{maps,queues}.md std/sync/ownership.md std/sqlite/checked.md
+python3 tools/test-tutorial.py std/*/*.md std/prelude/builtins/README.md
+python3 tools/test-tutorial.py --native std/*/*.md std/prelude/builtins/README.md
 ```

@@ -35,6 +35,7 @@ fn run(source: &str, spelling: &str, expected: &[u8]) {
 fn marked_slices_preserve_identity_and_plain_text_uses_caller_scope() {
     run(
         r#"
+        import /fmt/raw as out;
         import /meta as m;
         fn main() -> void {
             let __tmp_0 = 40;
@@ -57,7 +58,7 @@ fn marked_slices_preserve_identity_and_plain_text_uses_caller_scope() {
                 m::replace(move out)
             })
             @(|f| m::replace(m::slice(f, 0, len(m::bytes(f))))) { __tmp_0 };
-            print_i64(v);
+            out::write_i64(v);
         }
         "#,
         "__tmp_0",
@@ -69,6 +70,7 @@ fn marked_slices_preserve_identity_and_plain_text_uses_caller_scope() {
 fn a_fresh_helper_and_its_use_share_identity_through_another_round() {
     run(
         r#"
+        import /fmt/raw as out;
         import /meta as m;
         fn __helper_0() -> i64 { 40 }
         fn main() -> void {
@@ -84,7 +86,7 @@ fn a_fresh_helper_and_its_use_share_identity_through_another_round() {
                 m::emit(&mut expr, " }");
                 Result::Ok(m::Expansion { primary: Option::Some(move expr), items: [move helper] })
             }) { __helper_0() };
-            print_i64(v);
+            out::write_i64(v);
         }
         "#,
         "__helper_0",
@@ -96,6 +98,7 @@ fn a_fresh_helper_and_its_use_share_identity_through_another_round() {
 fn then_all_keeps_a_fresh_helper_distinct_from_the_same_spelling_in_the_input() {
     run(
         r#"
+        import /fmt/raw as out;
         import /meta as m;
         @(m::then_all(
             |f| {
@@ -109,7 +112,7 @@ fn then_all_keeps_a_fresh_helper_distinct_from_the_same_spelling_in_the_input() 
             |group| m::keep(),
         ))
         fn __helper_0() -> i64 { 40 }
-        fn main() -> void { print_i64(__helper_0() + value()); }
+        fn main() -> void { out::write_i64(__helper_0() + value()); }
         "#,
         "__helper_0",
         b"42",

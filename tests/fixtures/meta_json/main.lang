@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /json as json;
 import ./derive as derive;
 import /unwrap;
@@ -18,8 +19,7 @@ fn check(text: &[u8], valid: bool) -> void {
         Result::Ok(user) => {
             if (!valid) { abort(); }
             let bytes = json::to_vec(&user).unwrap();
-            print(&bytes[..]);
-            print("\n");
+            @(fmt::println) { &bytes[..] };
         },
         Result::Err(_) => { if (valid) { abort(); } },
     }

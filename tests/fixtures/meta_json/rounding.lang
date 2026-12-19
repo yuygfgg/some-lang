@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /json as j;
 import /unwrap;
 
@@ -6,7 +7,7 @@ fn check() -> Result<void, j::Error> {
     // rounding directions. The last two values differ beyond f64 precision.
     let values = j::parse::<Array<f32>>("[1e-45,3.4028235e38,16777217,16777219,1.000000059604644775390625,1.000000059604644775390626]")?;
     let encoded = j::to_vec(&values)?;
-    print(&encoded[..]);
+    out::write_bytes(&encoded[..]);
     let err = j::parse::<f64>("1.7976931348623159e308").unwrap_err();
     match (err.kind) { j::Kind::OutOfRange => {}, _ => abort(), }
     Result::Ok(())

@@ -49,19 +49,19 @@ separators, `NaN` and `inf`. Unsigned integers reject `-0`.
 **Example — read a count and a measurement**
 
 ```some-lang
+import /fmt as fmt;
 import /num as n;
 import /unwrap;
 
 fn main() -> void {
     let count = n::parse::<u16>("+004").unwrap();
     let value = n::parse::<f32>(".25e2").unwrap();
-    print_i64(((count as f32) * value) as i64);
-    print("\n");
+    @(fmt::println) { (count as f32) * value };
 }
 ```
 
 ```output
-100
+100.0
 ```
 
 ### `from_decimal`
@@ -129,14 +129,14 @@ Negative values have a leading `-`. Zero produces `"0"`.
 **Example — convert hexadecimal to binary**
 
 ```some-lang
+import /fmt as fmt;
 import /num as n;
 import /unwrap;
 
 fn main() -> void {
     let x = n::parse_radix::<i16>("-2A", 16).unwrap();
     let digits = n::format_radix(x, 2).unwrap();
-    print(&digits[..]);
-    print("\n");
+    @(fmt::println) { &digits[..] };
 }
 ```
 
@@ -158,13 +158,14 @@ implementations cover the same types as [`parse`](#parse).
 **Example — check a wider input before narrowing**
 
 ```some-lang
+import /fmt as fmt;
 import /num as n;
 import /unwrap;
 
 fn main() -> void {
     let bounds: (u8, u8) = n::limits();
     let input: Result<u16, n::Error> = n::from_decimal("256");
-    if (input.unwrap() > (bounds.1 as u16)) { print("too large\n"); }
+    if (input.unwrap() > (bounds.1 as u16)) { @(fmt::println) { "too large" }; }
 }
 ```
 

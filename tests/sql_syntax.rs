@@ -5,6 +5,7 @@ pub mod program;
 use some_lang::compile_source;
 
 const DIALECT: &str = r#"
+import /fmt/raw as out;
 import /sql as sql;
 
 struct Test {}
@@ -18,7 +19,7 @@ fn users() -> sql::Query<Test, sql::Column<Test, i64>> {
     sql::scan(Test {}, "users", sql::column::<Test, i64>("age"))
 }
 
-fn sample(x: i64) -> i64 { print_i64(x); print("\n"); x }
+fn sample(x: i64) -> i64 { out::write_i64(x); out::write_bytes("\n"); x }
 struct Limits { where: i64; }
 fn nested(x: i64, y: i64) -> i64 { x + y }
 "#;
@@ -32,8 +33,8 @@ fn main() -> void {{
     let orderby = 2;
     let q = {expression};
     let cmd = sql::compile(move q);
-    print(&cmd.text[..]);
-    for (v in &cmd.params[..]) {{ print(" "); print_i64(*v); }}
+    out::write_bytes(&cmd.text[..]);
+    for (v in &cmd.params[..]) {{ out::write_bytes(" "); out::write_i64(*v); }}
 }}
 "#
     )

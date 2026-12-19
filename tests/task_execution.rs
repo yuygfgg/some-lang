@@ -203,11 +203,12 @@ fn join_returns_the_childs_exclusive_slice_and_releases_it_at_result_drop() {
 #[test]
 fn child_loan_blocks_early_access_and_remains_live_in_the_joined_result() {
     for access in [
-        "print_i64(a[0]); let p = join(move t); print_i64(p[0]);",
-        "let p = join(move t); print_i64(a[0]); p[0] = 1;",
+        "out::write_i64(a[0]); let p = join(move t); out::write_i64(p[0]);",
+        "let p = join(move t); out::write_i64(a[0]); p[0] = 1;",
     ] {
         let source = format!(
-            "fn main() -> void {{
+            "import /fmt/raw as out;
+        fn main() -> void {{
             let @a: [i64; 1] = [10];
             let t = spawn(|| with (s = &mut a[..]) move s);
             {access}
@@ -225,10 +226,11 @@ fn child_loan_blocks_early_access_and_remains_live_in_the_joined_result() {
 #[test]
 fn returning_a_reference_to_worker_storage_fails_at_completion() {
     let source = r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let t = spawn(|| { let n: i64 = 31; &n });
             let p = join(move t);
-            print_i64(*p);
+            out::write_i64(*p);
         }
     "#;
     let compiled = compile_source("expired_task_result.lang", source).unwrap();

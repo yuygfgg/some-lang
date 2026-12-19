@@ -236,9 +236,10 @@ its exclusive authority.
 for borrowing; omitted bounds mean zero and length. Bounds are checked and abort
 on failure. A sequence reference may be indexed or sliced directly, as in
 `view[i]` or `&view[start..end]`; the index/slice base rule supplies the one
-implicit dereference, and `(*view)[i]` remains valid. Bounds checks do not
-establish separation between independent exclusive borrows. Consuming partition
-operations provide the required separation witnesses.
+implicit dereference, and `(*view)[i]` remains valid. The checker can prove that
+two accesses select disjoint half-open ranges of the same sequence. It uses
+the evaluated bounds at each access. The runtime still checks the bounds.
+Use `split_at` to establish separation when the checker cannot infer it.
 
 Moving an element out leaves a hole. Hole facts propagate through an exclusive
 `&mut` helper and through a returned array, and a conditional repair yields a
@@ -256,8 +257,11 @@ an element while closing the container's gap.
 
 `drop place;` destroys present components in place; it does not relocate the value
 first. Scope exit cleans up remaining initialized components in a valid dependency
-order. Temporary holes require state-aware cleanup. The PoC ends retained local
-references at explicit drop or scope exit; it does not require last-use inference.
+order. Temporary holes require state-aware cleanup. A local reference can end
+at its last use on a control-flow path. An explicit drop counts as a use.
+A move transfers the dependency. A copy can keep the dependency live through
+a different holder. Last-use analysis preserves the cleanup of resources
+and values with destructors.
 
 A complete value with a declared destructor first runs its destructor with an
 exclusive reference to its original storage. Normal return starts recursive
@@ -388,6 +392,8 @@ restriction depends on line breaks.
 ## 5. Functions, Calls, and Borrow Contracts
 
 ```text
+import /fmt as fmt;
+
 fn replace<T>(slot: &mut T, replacement: T) -> T {
     let old = move *slot;
     *slot = move replacement;
@@ -397,7 +403,7 @@ fn replace<T>(slot: &mut T, replacement: T) -> T {
 fn main() -> void {
     let @current: i64 = 1;
     let previous = replace(&mut current, 2);
-    print_i64(previous);
+    @(fmt::println) { previous };
 }
 ```
 
@@ -918,19 +924,20 @@ fn array<T>() -> Array<T>;
 fn len<T>(view: &[T]) -> usize;
 fn push<T>(array: &mut Array<T>, item: T) -> void;
 fn split_at<T>(whole: &mut [T], index: usize) -> (&mut [T], &mut [T]);
-fn print(text: &[u8]) -> void;
-fn print_i64(value: i64) -> void;
 fn parse_i64(text: &[u8]) -> Result<i64, ParseError>;
 fn abort() -> never;
 ```
 
-`print` and `print_i64` have ordinary library bodies in `std/prelude/output.lang`.
-The other signatures above bind compiler operations. Allocation, indexing, and invalid partition bounds
-abort in the PoC. Indices accept integer values and check sign and range; explicit
-function parameters still require their declared numeric types. Fallible library
-alternatives return `Option` or `Result`. `print` and `parse_i64` accept any
-valid byte view, including a shared `&[u8]`, an `Array<u8>` or inline `[u8; N]`
-view, and a bounded subslice; they read exactly the supplied view. `len` observes
+These signatures bind compiler operations. Import [`/fmt`](../std/fmt/README.md)
+to write a line with `@(fmt::println)`. Use [`/fmt/raw`](../std/fmt/README.md#raw-standard-output)
+when the output must contain exactly the supplied bytes. Its `write_bytes`
+function takes a shared slice. Pass `&buffer[..]` for an array.
+
+Allocation failure, invalid indices and invalid partition bounds abort the program.
+Indices accept integer values and check sign and range. Explicit function
+parameters require their declared numeric types. Fallible library alternatives
+return `Option` or `Result`. `parse_i64` reads the supplied byte view, including a
+shared `&[u8]`, an `Array<u8>`, an inline `[u8; N]` or a bounded subslice. `len` observes
 only the sequence length, so `len(&array[..])` is allowed on an array with a
 moved element hole. Split and recombination contracts retain lenders and
 establish only justified separation, provenance, and coverage. The two

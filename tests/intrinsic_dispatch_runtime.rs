@@ -281,8 +281,9 @@ fn array_intrinsic_is_supported_by_registry_id() {
 
 #[test]
 fn source_level_parse_i64_runs_through_the_driver() {
-    let source = r#"import /unwrap;
-                      fn main() -> void { print_i64(parse_i64("12").unwrap()); }"#;
+    let source = r#"import /fmt/raw as out;
+                      import /unwrap;
+                      fn main() -> void { out::write_i64(parse_i64("12").unwrap()); }"#;
     let checked = checked(source);
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
     assert_eq!(output_of(outcome), b"12");
@@ -290,8 +291,9 @@ fn source_level_parse_i64_runs_through_the_driver() {
 
 fn assert_cli_run(literal: &str, expected_stdout: &[u8]) {
     let source = format!(
-        r#"import /unwrap;
-           fn main() -> void {{ print_i64(parse_i64("{literal}").unwrap_or(-1)); }}"#
+        r#"import /fmt/raw as out;
+           import /unwrap;
+           fn main() -> void {{ out::write_i64(parse_i64("{literal}").unwrap_or(-1)); }}"#
     );
     let output = run_cli_source(&source);
     assert_eq!(
@@ -387,7 +389,8 @@ fn abort_intrinsic_dispatches_by_id_without_cleanup() {
 
 #[test]
 fn driver_registry_covers_every_registered_intrinsic_and_is_deterministic() {
-    let program = compile("fn main() -> void { print(\"registry\"); }\n");
+    let program =
+        compile("import /fmt/raw as out; fn main() -> void { out::write_bytes(\"registry\"); }\n");
     let definitions = &program.definitions;
     let first = intrinsic_registry(definitions);
     let second = intrinsic_registry(definitions);
@@ -419,10 +422,11 @@ fn driver_registry_covers_every_registered_intrinsic_and_is_deterministic() {
 
 #[test]
 fn source_prints_and_abort_run_through_the_built_registry_deterministically() {
-    let source = "fn main() -> void {\n\
-                      print(\"a\");\n\
-                      print_i64(-7);\n\
-                      print(\"\\n\");\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
+                      out::write_bytes(\"a\");\n\
+                      out::write_i64(-7);\n\
+                      out::write_bytes(\"\\n\");\n\
                   }\n";
     let first = checked(source);
     let first_outcome = execute_checked(&first, ExecutionLimits::unlimited());
@@ -434,8 +438,9 @@ fn source_prints_and_abort_run_through_the_built_registry_deterministically() {
     assert_eq!(first_output, b"a-7\n");
     assert_eq!(first_output, second_output);
 
-    let abort_source = "fn main() -> void {\n\
-                            print(\"before abort\");\n\
+    let abort_source = "import /fmt/raw as out;\n\
+                        fn main() -> void {\n\
+                            out::write_bytes(\"before abort\");\n\
                             abort();\n\
                         }\n";
     let outcome = execute_checked(&checked(abort_source), ExecutionLimits::unlimited());
@@ -451,11 +456,7 @@ fn source_prints_and_abort_run_through_the_built_registry_deterministically() {
 #[test]
 fn existing_source_body_ids_still_execute_after_registry_changes() {
     let program = compile("fn main() -> void { if (len(\"ok\") != 2) { abort(); } }\n");
-    let definition = program
-        .definitions
-        .value("main")
-        .expect("main definition")
-        .def_id;
+    let definition = program.entry_main().expect("main definition").def_id;
     let main: BodyId = *program.body_of.get(&definition).expect("main body");
     let runtime = some_lang::driver::build_runtime_program(&program);
     assert!(!runtime.intrinsics().is_empty());

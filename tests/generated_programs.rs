@@ -96,7 +96,8 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
             let subtract = rng.range(0, 9);
             let addend = rng.range(0, 9);
             format!(
-                "fn compute(n: i64) -> i64 {{\n\
+                "import /fmt/raw as out;\n\
+             fn compute(n: i64) -> i64 {{\n\
                  let @acc: i64 = 0;\n\
                  let @i: i64 = 0;\n\
                  while (i < n) {{ acc += i; i += 1; }}\n\
@@ -106,7 +107,7 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
                  }}\n\
                  fn main() -> void {{\n\
                  let v: i64 = compute({n});\n\
-                 print_i64(v);\n\
+                 out::write_i64(v);\n\
                  }}\n"
             )
         }
@@ -115,7 +116,8 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
             let b = rng.range(0, 30);
             let fallback = rng.range(0, 30);
             format!(
-                "struct Pair {{ left: i64; right: i64; }}\n\
+                "import /fmt/raw as out;\n\
+                 struct Pair {{ left: i64; right: i64; }}\n\
                  enum Maybe {{ Some(i64), None }}\n\
                  fn choose(flag: bool, a: i64, b: i64) -> i64 {{\n\
                  let p = Pair {{ left: a, right: b }};\n\
@@ -128,7 +130,7 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
                  fn main() -> void {{\n\
                  let first: i64 = choose(true, {a}, {b});\n\
                  let second: i64 = choose(false, {a}, {b});\n\
-                 print_i64(first + second);\n\
+                 out::write_i64(first + second);\n\
                  }}\n"
             )
         }
@@ -136,7 +138,8 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
             let start = rng.range(0, 30);
             let written = rng.range(0, 30);
             format!(
-                "fn read(r: &i64) -> i64 {{ *r }}\n\
+                "import /fmt/raw as out;\n\
+                 fn read(r: &i64) -> i64 {{ *r }}\n\
                  fn set(p: &mut i64, v: i64) -> void {{ *p = v; }}\n\
                  fn main() -> void {{\n\
                  let @x: i64 = {start};\n\
@@ -146,7 +149,7 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
                  let before: i64 = read(r);\n\
                  drop r;\n\
                  let after: i64 = move x;\n\
-                 print_i64(before + after);\n\
+                 out::write_i64(before + after);\n\
                  }}\n"
             )
         }
@@ -154,7 +157,8 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
             let n = rng.range(0, 7);
             let m = rng.range(0, 9);
             format!(
-                "fn fact(n: i64) -> i64 {{\n\
+                "import /fmt/raw as out;\n\
+             fn fact(n: i64) -> i64 {{\n\
                  if (n <= 1) {{ 1 }} else {{ n * fact(n - 1) }}\n\
                  }}\n\
                  fn even(n: i64) -> bool {{ if (n == 0) {{ true }} else {{ odd(n - 1) }} }}\n\
@@ -164,7 +168,7 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
                  let f: i64 = fact({n});\n\
                  let e: i64 = if (even({m})) {{ 1 }} else {{ 0 }};\n\
                  let g: i64 = add(f, e);\n\
-                 print_i64(g);\n\
+                 out::write_i64(g);\n\
                  }}\n"
             )
         }
@@ -172,13 +176,14 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
             let x = rng.range(0, 30);
             let flag = rng.boolean();
             format!(
-                "fn identity<T>(value: T) -> T {{ move value }}\n\
+                "import /fmt/raw as out;\n\
+                 fn identity<T>(value: T) -> T {{ move value }}\n\
                  fn main() -> void {{\n\
                  let x: i64 = {x};\n\
                  let y: i64 = identity::<i64>(x);\n\
                  let b: bool = identity::<bool>({flag});\n\
                  let z: i64 = if (b) {{ y + 1 }} else {{ y }};\n\
-                 print_i64(z);\n\
+                 out::write_i64(z);\n\
                  }}\n"
             )
         }
@@ -188,7 +193,8 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
             let fallback = rng.range(0, 30);
             let flag = rng.boolean();
             format!(
-                "enum E {{ Bad }}\n\
+                "import /fmt/raw as out;\n\
+                 enum E {{ Bad }}\n\
                  fn get(ok: bool) -> Result<i64, E> {{\n\
                  if (ok) {{ Result::Ok({ok}) }} else {{ Result::Err(E::Bad) }}\n\
                  }}\n\
@@ -202,17 +208,18 @@ fn generate_valid(template: usize, rng: &mut Rng) -> String {
                  Result::Ok(n) => n,\n\
                  Result::Err(E::Bad) => {fallback},\n\
                  }};\n\
-                 print_i64(out);\n\
+                 out::write_i64(out);\n\
                  }}\n"
             )
         }
         _ => {
             let value = rng.range(0, 30);
             format!(
-                "fn main() -> void {{\n\
-                 print(\"seed:\");\n\
-                 print_i64({value});\n\
-                 print(\"\\n\");\n\
+                "import /fmt/raw as out;\n\
+             fn main() -> void {{\n\
+                 out::write_bytes(\"seed:\");\n\
+                 out::write_i64({value});\n\
+                 out::write_bytes(\"\\n\");\n\
                  }}\n"
             )
         }

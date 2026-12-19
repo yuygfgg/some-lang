@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 use super::PackageSource;
 
 pub(crate) const CLONE: &str = "prelude/clone.lang";
-pub(crate) const OUTPUT: &str = "prelude/output.lang";
 
 #[derive(Debug)]
 pub(crate) enum Asset {

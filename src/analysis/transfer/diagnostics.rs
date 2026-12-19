@@ -411,7 +411,7 @@ impl Explanation<'_> {
                 || element_place_conflicts(shape, body, may, must, id, family)
                 || (exposes_elements
                     && selected_element_may_be_vacant(shape, must, may, slot, None)
-                    && !subslice_excludes_holes(shape, must, may, id, slot, body));
+                    && !subslice_excludes_holes(shape, must, may, place, slot, holder));
             let full = if matches!(access, Access::Borrow(RefMode::Exclusive))
                 && shape.is_owned_array_slot(slot)
                 && !exposes_elements
@@ -435,7 +435,7 @@ impl Explanation<'_> {
                 return Some(borrow_conflict(shape, body, loan, access));
             }
         }
-        if let Some(loan) = conflicting_loan(shape, may, slot, holder, access.writing()) {
+        if let Some(loan) = conflicting_loan(shape, may, must, slot, holder, access.writing()) {
             return Some(borrow_conflict(shape, body, loan, access));
         }
         None
@@ -448,6 +448,7 @@ pub(super) fn cleanup_failure(
     root: PlaceId,
     target: Option<(SlotId, Option<SlotId>)>,
     may: &MaySet,
+    must: &MustSet,
 ) -> FailureReason {
     if let Some((slot, holder)) = target {
         if let Some(reason) = cleanup_obligation_failure(shape, body, slot, may) {
@@ -456,7 +457,7 @@ pub(super) fn cleanup_failure(
         if let Some(reason) = frame_drop_failure(shape, body, may, slot) {
             return reason;
         }
-        if let Some(loan) = conflicting_loan(shape, may, slot, holder, true) {
+        if let Some(loan) = conflicting_loan(shape, may, must, slot, holder, true) {
             return borrow_conflict(shape, body, loan, Access::EndScope);
         }
     }
@@ -545,7 +546,7 @@ pub(super) fn operation_failure(
                 if let Some(reason) = cleanup_obligation_failure(shape, body, slot, may) {
                     return reason;
                 }
-                if let Some(loan) = conflicting_loan(shape, may, slot, None, true) {
+                if let Some(loan) = conflicting_loan(shape, may, must, slot, None, true) {
                     return borrow_conflict(shape, body, loan, Access::Write);
                 }
             }
@@ -562,7 +563,7 @@ pub(super) fn operation_failure(
             let access = match reason {
                 CleanupReason::AssignmentOverwrite => Access::Write,
                 CleanupReason::ExplicitDrop => Access::Drop,
-                _ => return cleanup_failure(shape, body, target, resolved, may),
+                _ => return cleanup_failure(shape, body, target, resolved, may, must),
             };
             resolved
                 .and_then(|(slot, _)| cleanup_obligation_failure(shape, body, slot, may))
@@ -578,7 +579,7 @@ pub(super) fn operation_failure(
         OperationKind::StorageDead(local) => {
             let target = shape.direct_local_slot(local);
             if let Some(loan) =
-                target.and_then(|slot| conflicting_loan(shape, may, slot, None, true))
+                target.and_then(|slot| conflicting_loan(shape, may, must, slot, None, true))
             {
                 return borrow_conflict(shape, body, loan, Access::EndScope);
             }

@@ -20,6 +20,7 @@ fn deque_wraps_before_growth_and_reuses_storage_after_clear() {
     returns(
         "wrapped_deque.lang",
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
 
@@ -50,9 +51,9 @@ fn deque_wraps_before_growth_and_reuses_storage_after_clear() {
             match (q.pop_front()) { Option::None => {}, _ => abort(), }
             match (q.pop_back()) { Option::None => {}, _ => abort(), }
             q.push_front(6);
-            print_i64(q.pop_back().unwrap());
+            out::write_i64(q.pop_back().unwrap());
             q.push_back(1);
-            print_i64(q.pop_front().unwrap());
+            out::write_i64(q.pop_front().unwrap());
         }
         "#,
         b"61",
@@ -64,6 +65,7 @@ fn deque_rotations_move_boxes_and_traverse_them_in_logical_order() {
     returns(
         "deque_owners.lang",
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
 
@@ -101,7 +103,7 @@ fn deque_rotations_move_boxes_and_traverse_them_in_logical_order() {
                 if (unbox(move item) != count) { abort(); }
                 count += 1;
             }
-            print_i64(count);
+            out::write_i64(count);
         }
         "#,
         b"38",
@@ -113,6 +115,7 @@ fn taking_a_reference_keeps_its_lender_borrowed_after_the_deque_drops() {
     returns(
         "borrowed_item.lang",
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
 
@@ -129,8 +132,8 @@ fn taking_a_reference_keeps_its_lender_borrowed_after_the_deque_drops() {
             *back += 7;
             drop front;
             drop back;
-            print_i64(a);
-            print_i64(b);
+            out::write_i64(a);
+            out::write_i64(b);
         }
         "#,
         b"85",
@@ -142,6 +145,7 @@ fn heap_retains_the_comparator_and_moves_each_box_to_the_caller() {
     returns(
         "box_heap.lang",
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
 
@@ -164,8 +168,8 @@ fn heap_retains_the_comparator_and_moves_each_box_to_the_caller() {
                 h.clear();
                 h.push(boxed(9));
                 h.push(boxed(2));
-                print_i64(unbox(h.pop().unwrap()));
-                print_i64(unbox(h.pop().unwrap()));
+                out::write_i64(unbox(h.pop().unwrap()));
+                out::write_i64(unbox(h.pop().unwrap()));
             }
             // One comparison per level up and at most two per level down.
             if (calls == 0 || calls > 3 * 67 * 7) { abort(); }
@@ -206,6 +210,7 @@ fn heap_view_preserves_items_and_consumption_obeys_priority_with_ties() {
     returns(
         "ranked.lang",
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /iter;
 
@@ -218,7 +223,7 @@ fn heap_view_preserves_items_and_consumption_obeys_priority_with_ties() {
                 if (total != 21) { abort(); }
             }
             let ordered = (move h).into_iter().collect();
-            for (score in move ordered) { print_i64(score); }
+            for (score in move ordered) { out::write_i64(score); }
         }
         "#,
         b"77421",
@@ -230,33 +235,34 @@ fn growth_and_sifting_transfer_cleanup_without_destroying_live_items() {
     returns(
         "queue_cleanup.lang",
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
 
         struct Token { n: i64; }
-        drop(t: &mut Token) { print("x"); }
+        drop(t: &mut Token) { out::write_bytes("x"); }
 
         fn main() -> void {
             let @q = deque::<Token>();
             for (i in 0..6) { q.push_front(Token { n: i }); }
             let front = q.pop_front().unwrap();
             let back = q.pop_back().unwrap();
-            print_i64(front.n);
-            print_i64(back.n);
+            out::write_i64(front.n);
+            out::write_i64(back.n);
             drop front;
             drop back;
-            print("|");
+            out::write_bytes("|");
             q.clear();
-            print("|");
+            out::write_bytes("|");
 
             let @h = heap::<Token>(|a, b| (*a).n < (*b).n);
             for (i in 0..5) { h.push(Token { n: 4 - i }); }
             let first = h.pop().unwrap();
-            print_i64(first.n);
+            out::write_i64(first.n);
             drop first;
-            print("|");
+            out::write_bytes("|");
             h.clear();
-            print("|");
+            out::write_bytes("|");
         }
         "#,
         b"50xx|xxxx|0x|xxxx|",
@@ -268,7 +274,7 @@ fn live_item_loans_prevent_reordering_or_lending_twice() {
     for (case, expected) in [
         (
             "let @q = deque_from([2, 3]); let p = q.front().unwrap();
-             q.push_front(1); print_i64(*p);",
+             q.push_front(1); out::write_i64(*p);",
             CapabilityCode::ConflictingBorrow,
         ),
         (
@@ -278,7 +284,7 @@ fn live_item_loans_prevent_reordering_or_lending_twice() {
         ),
         (
             "let @n: i64 = 1; let @q = deque::<&i64>(); q.push_back(&n);
-             let p = q.pop_front().unwrap(); drop q; n = 8; print_i64(*p);",
+             let p = q.pop_front().unwrap(); drop q; n = 8; out::write_i64(*p);",
             CapabilityCode::ConflictingBorrow,
         ),
         (
@@ -288,7 +294,7 @@ fn live_item_loans_prevent_reordering_or_lending_twice() {
         ),
         (
             "let @h = heap_from([1, 2], |a, b| *a < *b); let p = h.peek().unwrap();
-             h.push(3); print_i64(*p);",
+             h.push(3); out::write_i64(*p);",
             CapabilityCode::ConflictingBorrow,
         ),
         (
@@ -297,7 +303,7 @@ fn live_item_loans_prevent_reordering_or_lending_twice() {
             CapabilityCode::GeneratorBorrow,
         ),
     ] {
-        let source = format!("import /collections; import /unwrap; fn main() -> void {{ {case} }}");
+        let source = format!("import /fmt/raw as out; import /collections; import /unwrap; fn main() -> void {{ {case} }}");
         let errors = program::capability_rejection("borrowed_queue.lang", &source);
         assert!(
             errors

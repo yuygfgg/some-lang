@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -93,5 +94,5 @@ fn mixed() -> void {
 fn main() -> void {
     collisions();
     mixed();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

@@ -116,7 +116,7 @@ fn show(data: &[u8]) -> Result<void, Utf8Error> {
 fn main() -> void {
     match (show("café")) {
         Result::Ok(()) => {},
-        Result::Err(e) => { print("invalid UTF-8 at byte "); print_i64(e.offset as i64); },
+        Result::Err(e) => { @(fmt::println) { "invalid UTF-8 at byte {}", e.offset }; },
     }
 }
 ```
@@ -162,19 +162,20 @@ even when `s` already contains text.
 **Example — build a greeting from a borrowed name**
 
 ```some-lang
+import /fmt as fmt;
 import /string;
 
 fn greeting(name: &[u8]) -> Result<String, Utf8Error> {
     let @s = "Hello, ".to_string()?;
     s.push_str(name)?;
-    s.push_str("!\n")?;
+    s.push_str("!")?;
     Result::Ok(move s)
 }
 
 fn main() -> void {
     match (greeting("Zoë")) {
-        Result::Ok(s) => print(s.as_bytes()),
-        Result::Err(e) => print_i64(e.offset as i64),
+        Result::Ok(s) => { @(fmt::println) { s }; },
+        Result::Err(e) => { @(fmt::println) { e.offset }; },
     }
 }
 ```
@@ -274,16 +275,14 @@ can be empty. An empty or absent separator gives `None`.
 **Example — extract a setting**
 
 ```some-lang
+import /fmt as fmt;
 import /string as s;
 import /unwrap;
 
 fn main() -> void {
     let setting = " key = a=b ";
     let (key, value) = s::split_once(setting, "=").unwrap();
-    print(s::trim(key));
-    print(" ");
-    print(s::trim(value));
-    print("\n");
+    @(fmt::println) { "{} {}", s::trim(key), s::trim(value) };
 }
 ```
 
@@ -333,13 +332,13 @@ bytes. Empty input yields no lines. A final terminator adds no extra line.
 **Example — read names from two lines**
 
 ```some-lang
+import /fmt as fmt;
 import /string as s;
 
 fn main() -> void {
     let @rows = s::lines("Ada\r\nLin\n");
     for (line in &mut rows) {
-        print(line);
-        print("\n");
+        @(fmt::println) { line };
     }
 }
 ```
@@ -380,6 +379,7 @@ still count when inserting separators.
 **Example — preserve a missing middle field**
 
 ```some-lang
+import /fmt as fmt;
 import /string as s;
 import /iter;
 
@@ -387,8 +387,7 @@ fn main() -> void {
     let parts = s::split("one,,three", ",").collect();
     let row = s::join_with(&parts[..], "|");
     let filled = s::replace(&row[..], "||", "|two|");
-    print(&filled[..]);
-    print("\n");
+    @(fmt::println) { &filled[..] };
 }
 ```
 

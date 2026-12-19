@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import ../../examples/web_notes/app as app;
 import /http as http;
 import /string as str;
@@ -35,5 +36,5 @@ fn main() -> void {
     check("DELETE", "/notes/2", "", 404, "");
     check("GET", "/notes/2", "", 404, "");
     check("GET", "/notes/1", "", 200, first);
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

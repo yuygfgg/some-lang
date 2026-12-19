@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /json as wire;
 import /string as text;
 import /unwrap;
@@ -15,8 +16,8 @@ fn render() -> Result<void, wire::Error> {
     let user = wire::parse::<User>(r#"{"displayName":"Alice","_id":42}"#)?;
     let view = View { name: text::as_bytes(&user.name) };
     let data = wire::to_string(&view)?;
-    print(text::as_bytes(&data));
-    print(view.name);
+    out::write_bytes(text::as_bytes(&data));
+    out::write_bytes(view.name);
     Result::Ok(())
 }
 

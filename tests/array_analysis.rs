@@ -58,6 +58,7 @@ fn indexed_loop_reads_check() {
 #[test]
 fn indexed_array_fields_use_the_borrow_of_the_enclosing_record() {
     let program = r#"
+        import /fmt/raw as out;
         struct State { items: Array<i64>; other: i64; }
         fn put(s: &mut State, i: usize) -> void {
             (*s).items[i] = (*s).other;
@@ -65,13 +66,13 @@ fn indexed_array_fields_use_the_borrow_of_the_enclosing_record() {
         fn main() -> void {
             let @s = State { items: [1, 2], other: 7 };
             put(&mut s, 0);
-            print_i64(s.items[0]); print_i64(s.items[1]); print_i64(s.other);
+            out::write_i64(s.items[0]); out::write_i64(s.items[1]); out::write_i64(s.other);
         }
     "#;
     assert_eq!(program::run("borrowed_field_write.lang", program), b"727");
     for (before, after) in [
-        ("let r = &(*s).items[0];", "print_i64(*r);"),
-        ("let r = &mut (*s).items[0];", "print_i64(*r);"),
+        ("let r = &(*s).items[0];", "out::write_i64(*r);"),
+        ("let r = &mut (*s).items[0];", "out::write_i64(*r);"),
         ("let a = move (*s).items;", "(*s).items = move a;"),
     ] {
         check_capability_rejection(
@@ -87,13 +88,14 @@ fn indexed_array_fields_use_the_borrow_of_the_enclosing_record() {
 #[test]
 fn moving_array_elements_initializes_their_record_and_tuple_fields() {
     let source = r#"
+        import /fmt/raw as out;
         struct Name { bytes: Array<u8>; }
         fn main() -> void {
             let entries = [(1, Name { bytes: [65] }), (2, Name { bytes: [66] })];
             for (entry in move entries) {
                 let name = &entry.1;
-                print_i64(entry.0);
-                print(&(*name).bytes[..]);
+                out::write_i64(entry.0);
+                out::write_bytes(&(*name).bytes[..]);
             }
         }
     "#;
@@ -101,7 +103,7 @@ fn moving_array_elements_initializes_their_record_and_tuple_fields() {
     for change in ["let bytes = move entry.1.bytes;", "let old = move entry;"] {
         check_capability_rejection(
             "owned_element_borrow.lang",
-            &source.replace("print_i64(entry.0);", change),
+            &source.replace("out::write_i64(entry.0);", change),
         );
     }
 }
@@ -109,12 +111,13 @@ fn moving_array_elements_initializes_their_record_and_tuple_fields() {
 #[test]
 fn a_slice_through_a_record_reference_preserves_the_array_field() {
     let source = r#"
+        import /fmt/raw as out;
         struct Entry { name: Array<u8>; }
         struct Table { entries: Array<Entry>; }
         fn show(table: &Table) -> void {
             for (entry in &(*table).entries[..]) {
                 let bytes = &(*entry).name;
-                print(&bytes[..]);
+                out::write_bytes(&bytes[..]);
             }
         }
         fn main() -> void {
@@ -132,6 +135,7 @@ fn a_slice_through_a_record_reference_preserves_the_array_field() {
 #[test]
 fn indexed_repairs_resolve_the_same_family_as_the_move() {
     let program = r#"
+        import /fmt/raw as out;
         struct State { items: Array<i64>; }
         fn update(s: &mut State, i: usize) -> i64 {
             let old = move (*s).items[i];
@@ -140,7 +144,7 @@ fn indexed_repairs_resolve_the_same_family_as_the_move() {
         }
         fn main() -> void {
             let @s = State { items: [1, 2] };
-            print_i64(update(&mut s, 1)); print_i64(s.items[1]);
+            out::write_i64(update(&mut s, 1)); out::write_i64(s.items[1]);
         }
     "#;
     for index in ["i", "1"] {
@@ -152,12 +156,13 @@ fn indexed_repairs_resolve_the_same_family_as_the_move() {
         );
     }
     let view = r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let @a = [1, 2, 3];
             let view = &mut a[1..];
             let old = move view[0];
             view[0] = old + 3;
-            print_i64(view[0]);
+            out::write_i64(view[0]);
         }
     "#;
     assert_eq!(program::run("view_member_repair.lang", view), b"5");
@@ -261,11 +266,12 @@ fn push_without_write_authority_is_rejected() {
 
 #[test]
 fn moving_an_element_respects_the_borrowed_index() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let shared = &a[1];\n\
              let x: i64 = move a[0];\n\
-             print_i64(x + *shared);\n\
+             out::write_i64(x + *shared);\n\
              drop shared;\n\
          }\n";
     let checked = check_ok("disjoint_move.lang", source);
@@ -281,14 +287,15 @@ fn moving_an_element_respects_the_borrowed_index() {
 
 #[test]
 fn two_exclusive_element_borrows_require_distinct_indices() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let first = &mut a[0];\n\
              let second = &mut a[1];\n\
              *first = 7; *second = 8;\n\
              drop first;\n\
              drop second;\n\
-             print_i64(a[0] + a[1]);\n\
+             out::write_i64(a[0] + a[1]);\n\
          }\n";
     let checked = check_ok("disjoint_borrow.lang", source);
     assert!(
@@ -317,6 +324,7 @@ fn clear_with_an_external_element_loan_is_rejected() {
 #[test]
 fn an_appended_subslice_keeps_its_lender_alive_across_a_call() {
     let source = r#"
+        import /fmt/raw as out;
         fn append(rows: &mut Array<&[u8]>, key: &[u8]) -> void {
             push(rows, &key[1..]);
         }
@@ -325,7 +333,7 @@ fn an_appended_subslice_keeps_its_lender_alive_across_a_call() {
             let key: Array<u8> = [65, 66];
             append(&mut rows, &key[..]);
             let s = rows[0];
-            print_i64(s[0] as i64);
+            out::write_i64(s[0] as i64);
             drop s;
             drop rows;
             drop key;
@@ -341,6 +349,7 @@ fn an_appended_subslice_keeps_its_lender_alive_across_a_call() {
 #[test]
 fn storing_a_literal_replaces_the_old_field_loan_in_the_caller() {
     let source = r#"
+        import /fmt/raw as out;
         struct Entry { key: &[u8]; }
         fn set(e: &mut Entry) -> void { (*e).key = "A"; }
         fn main() -> void {
@@ -348,7 +357,7 @@ fn storing_a_literal_replaces_the_old_field_loan_in_the_caller() {
             let @e = Entry { key: &bytes[..] };
             set(&mut e);
             drop bytes;
-            print_i64(e.key[0] as i64);
+            out::write_i64(e.key[0] as i64);
         }
     "#;
     assert_eq!(program::run("store_literal.lang", source), b"65");

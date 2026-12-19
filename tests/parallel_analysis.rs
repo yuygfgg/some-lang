@@ -26,16 +26,17 @@ fn rejects(source: &str, reason: &str) {
 #[test]
 fn child_return_transfers_a_loan_through_a_join_helper() {
     let source = r#"
+import /fmt/raw as out;
 fn wait(t: Task<&mut i64>) -> &mut i64 { join(move t) }
 fn main() -> void {
     let @x: i64 = 0;
     let t = spawn(|| with (p = &mut x) move p);
     { let p = wait(move t); *p = 3; }
-    print_i64(x);
+    out::write_i64(x);
 }"#;
     accepts(source);
     rejects(
-        &source.replace("*p = 3", "print_i64(x); *p = 3"),
+        &source.replace("*p = 3", "out::write_i64(x); *p = 3"),
         "readable",
     );
 }
@@ -44,6 +45,7 @@ fn main() -> void {
 fn nested_worker_releases_the_grandparents_loan_at_completion() {
     accepts(
         r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @x: i64 = 0;
     let worker = spawn(|| with (p = &mut x) {
@@ -51,7 +53,7 @@ fn main() -> void {
         join(move nested);
     });
     join(move worker);
-    print_i64(x);
+    out::write_i64(x);
 }"#,
     );
 }
@@ -65,8 +67,9 @@ fn cleanup_and_return_check_task_obligations() {
     );
     rejects(
         r#"
+import /fmt/raw as out;
 fn leak() -> Task<i64> { spawn(|| 1) }
-fn main() -> void { let t = leak(); print_i64(join(move t)); }
+fn main() -> void { let t = leak(); out::write_i64(join(move t)); }
 "#,
         "join this task",
     );
@@ -102,6 +105,7 @@ fn main() -> void {
 fn retained_handle_keeps_an_external_borrow_alive() {
     accepts(
         r#"
+import /fmt/raw as out;
 import /unwrap;
 fn main() -> void {
     let x: i64 = 9;
@@ -109,7 +113,7 @@ fn main() -> void {
     let second = retain(&first);
     release(move first);
     let @claim = try_claim(&second).unwrap();
-    { let p = claim_mut(&mut claim); print_i64(**p); }
+    { let p = claim_mut(&mut claim); out::write_i64(**p); }
     publish(move claim);
     release(move second);
 }"#,
@@ -502,6 +506,7 @@ fn a_join_keeps_the_exposed_path_to_the_same_loan() {
 #[test]
 fn a_claim_lends_its_fields_only_until_publication() {
     let program = r#"
+import /fmt/raw as out;
 import /unwrap;
 struct Store { data: Array<i64>; }
 fn append(store: &mut Store) -> void { push(&mut (*store).data, 7); }
@@ -524,7 +529,7 @@ fn main() -> void {
     rejects(
         &program.replace(
             "publish(move c);",
-            "let saved = &(*claim_mut(&mut c)).data[..]; publish(move c); print_i64(saved[0]);",
+            "let saved = &(*claim_mut(&mut c)).data[..]; publish(move c); out::write_i64(saved[0]);",
         ),
         "borrow",
     );
@@ -591,6 +596,7 @@ fn main() -> void {
 #[test]
 fn an_explicit_guard_retains_the_claim_obligation_and_payload_borrow() {
     let source = r#"
+import /fmt/raw as out;
 import /unwrap;
 struct Guard<T> { private claim: Claim<T>; }
 
@@ -604,7 +610,7 @@ fn main() -> void {
     let group = shared(1);
     let @g = Guard { claim: try_claim(&group).unwrap() };
     *g.value() += 1;
-    print_i64(*g.value());
+    out::write_i64(*g.value());
     (move g).unlock();
 }
 "#;
@@ -613,7 +619,7 @@ fn main() -> void {
     rejects(
         &source.replace(
             "(move g).unlock();",
-            "let p = g.value(); (move g).unlock(); print_i64(*p);",
+            "let p = g.value(); (move g).unlock(); out::write_i64(*p);",
         ),
         "borrow",
     );
@@ -621,9 +627,10 @@ fn main() -> void {
 
 #[test]
 fn publication_restores_exclusive_referents_and_ends_their_reborrows() {
-    let source = |value: &str, access: &str| {
+    let source = |value: &str, access: &str, after_publish: &str| {
         format!(
             r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn main() -> void {{
             let @n: i64 = 1;
@@ -634,6 +641,7 @@ fn publication_restores_exclusive_referents_and_ends_their_reborrows() {
             {access}
             drop p;
             publish(move c);
+            {after_publish}
         }}
         "#
         )
@@ -641,6 +649,7 @@ fn publication_restores_exclusive_referents_and_ends_their_reborrows() {
     accepts(&source(
         "move inner",
         "let item = &mut **p; *item = 5; drop item;",
+        "",
     ));
     for (value, access) in [
         ("move inner", "let item = &mut **p;"),
@@ -652,13 +661,17 @@ fn publication_restores_exclusive_referents_and_ends_their_reborrows() {
         ("&mut inner", "let item = &mut ***p;"),
     ] {
         rejects(
-            &source(value, access),
+            &source(value, access, "out::write_i64(*item);"),
             "stored exclusive reference is borrowed",
         );
     }
     rejects(
-        &source("move inner", "let old = move **p;"),
+        &source("move inner", "let old = move **p;", ""),
         "restore the value behind",
     );
-    accepts(&source("&*inner", "let item = &**p;"));
+    accepts(&source(
+        "&*inner",
+        "let item = &**p;",
+        "out::write_i64(*item);",
+    ));
 }

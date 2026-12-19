@@ -15,6 +15,7 @@ fn rejected(source: &str, message: &str) {
 #[test]
 fn copy_evidence_reaches_generic_reads_and_aggregate_construction() {
     let source = r#"
+        import /fmt/raw as out;
         interface Both = Copy + Send;
         interface OnlyCopy = Both - Send;
         fn twice<T: OnlyCopy>(x: &T) -> (T, T) { (*x, *x) }
@@ -22,7 +23,7 @@ fn copy_evidence_reaches_generic_reads_and_aggregate_construction() {
         fn main() -> void {
             let x = 7;
             let result = twice(&x);
-            print_i64(result.0); print_i64(result.1); print_i64(x);
+            out::write_i64(result.0); out::write_i64(result.1); out::write_i64(x);
             let y = Option::Some(x);
             let z = project(&y);
             drop z;
@@ -39,7 +40,7 @@ fn copy_evidence_reaches_generic_reads_and_aggregate_construction() {
 #[test]
 fn negative_copy_changes_value_semantics_without_creating_a_destructor() {
     let header = "struct Permit { id: i64; } impl !Copy for Permit;";
-    let source = format!("{header} fn main() -> void {{ let p = Permit {{ id: 7 }}; let view = &p; let second = view; print_i64((*second).id); drop second; drop view; let q = move p; print_i64(q.id); }}");
+    let source = format!("import /fmt/raw as out; {header} fn main() -> void {{ let p = Permit {{ id: 7 }}; let view = &p; let second = view; out::write_i64((*second).id); drop second; drop view; let q = move p; out::write_i64(q.id); }}");
     assert_eq!(program::run("permit.lang", &source), b"77");
     rejected(
         &format!(
@@ -137,6 +138,7 @@ fn complementary_structural_bounds_do_not_cover_an_unconstrained_parameter() {
 #[test]
 fn cloneable_payloads_with_erased_callbacks_clone_through_generic_enums() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Callback { call: fn() -> i64; }
         fn answer() -> i64 { 42 }
@@ -147,10 +149,10 @@ fn cloneable_payloads_with_erased_callbacks_clone_through_generic_enums() {
         fn main() -> void {
             let a = Option::Some(Callback { call: answer });
             let success = option(&a).unwrap();
-            print_i64((success.call)());
+            out::write_i64((success.call)());
             let b: Result<i64, Callback> = Result::Err(Callback { call: answer });
             let error = result(&b).unwrap_err();
-            print_i64((error.call)());
+            out::write_i64((error.call)());
         }
     "#;
     assert_eq!(program::run("clone_callback.lang", source), b"4242");

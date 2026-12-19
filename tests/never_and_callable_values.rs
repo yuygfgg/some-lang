@@ -83,10 +83,11 @@ fn never_binding_sinks_abort_and_do_not_store_a_value() {
 fn statements_after_a_never_call_are_unreachable() {
     accepts_and_aborts(
         "never4.lang",
-        "fn stop() -> never { abort() }\n\
+        "import /fmt/raw as out;\n\
+         fn stop() -> never { abort() }\n\
          fn main() -> void {\n\
              let x = stop();\n\
-             print_i64(1);\n\
+             out::write_i64(1);\n\
          }\n",
     );
 }
@@ -101,14 +102,16 @@ fn never_assign_and_never_return_expressions_abort() {
     );
     accepts_and_aborts(
         "d10_never_return_expr.lang",
-        "fn f() -> i64 { return abort(); }\n\
-         fn main() -> void { print_i64(f()); }\n",
+        "import /fmt/raw as out;\n\
+         fn f() -> i64 { return abort(); }\n\
+         fn main() -> void { out::write_i64(f()); }\n",
     );
     accepts_and_aborts(
         "c02_let_abort_i64.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let x: i64 = abort();\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n",
     );
 }
@@ -128,12 +131,13 @@ fn copyable_scalar_capture_closure_copies_dispatch_independently() {
     );
     accepts_and_returns(
         "clo2_e01_closure_copy.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let offset: i64 = 10;\n\
              let f = |v: i64| v + offset;\n\
              let g = f;\n\
-             print_i64(f(1));\n\
-             print_i64(g(2));\n\
+             out::write_i64(f(1));\n\
+             out::write_i64(g(2));\n\
          }\n",
         b"1112",
     );
@@ -143,12 +147,13 @@ fn copyable_scalar_capture_closure_copies_dispatch_independently() {
 fn copyable_shared_capture_closure_copies_dispatch() {
     accepts_and_returns(
         "clo2_e03_closure_copy_sharedcap.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let x: i64 = 10;\n\
              let r = &x;\n\
              let f = |v: i64| v + *r;\n\
              let g = f;\n\
-             print_i64(g(2));\n\
+             out::write_i64(g(2));\n\
          }\n",
         b"12",
     );
@@ -158,11 +163,12 @@ fn copyable_shared_capture_closure_copies_dispatch() {
 fn copying_a_noncopyable_closure_capture_stays_a_type_error() {
     let diagnostics = compile_source(
         "clo2_e04_closure_copy_noncopy.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let a: Array<i64> = [1];\n\
              let f = || with (x = move a) { len(&x[..]) };\n\
              let g = f;\n\
-             print_i64(g() as i64);\n\
+             out::write_i64(g() as i64);\n\
          }\n",
     )
     .expect_err("copying a closure with an owned capture must be rejected");
@@ -178,13 +184,14 @@ fn copying_a_noncopyable_closure_capture_stays_a_type_error() {
 fn record_with_multiple_callable_fields_dispatches_each_field() {
     accepts_and_returns(
         "c_record2.lang",
-        "struct Pair { f: fn(i64) -> i64; g: fn(i64) -> i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct Pair { f: fn(i64) -> i64; g: fn(i64) -> i64; }\n\
          fn apply(p: Pair, v: i64) -> i64 { (p.f)((p.g)(v)) }\n\
          fn main() -> void {\n\
              let k: i64 = 2;\n\
              let p = Pair { f: |v: i64| v + k, g: |v: i64| v * k };\n\
              let x = apply(move p, 3);\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n",
         b"8",
     );

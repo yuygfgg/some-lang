@@ -726,6 +726,8 @@ fn live_element_loans_in_one_group_block_other_indices_until_they_end() {
                             let @v = matrix_rows(&mut m);\n\
                             let first = element_mut(&mut v, 0, 0);\n\
                             let second = element_mut(&mut v, 0, 1);\n\
+                            *first = 10;\n\
+                            *second = 20;\n\
                         }\n";
     let run = execute(conflicting);
     assert_eq!(violation(&run), ResourceErrorKind::ExclusiveConflict);
@@ -771,6 +773,7 @@ fn recombination_requires_conflicting_element_loans_to_end_first() {
                        let b = move right;\n\
                        let cell = element_mut(&mut a, 0, 0);\n\
                        let @whole = recombine_rows(move a, move b);\n\
+                       *cell = 11;\n\
                    }\n";
     let run = execute(blocked);
     assert_eq!(violation(&run), ResourceErrorKind::MoveBlockedByLoan);

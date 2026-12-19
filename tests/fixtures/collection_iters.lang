@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -61,5 +62,5 @@ fn main() -> void {
     from_arrays();
     maps();
     sets();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

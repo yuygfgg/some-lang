@@ -5,5 +5,5 @@
 // min-span: 5
 
 fn main() -> void {
-    print("unterminated);
+    print_bytes("unterminated);
 }

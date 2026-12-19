@@ -32,7 +32,7 @@ use support::mir_builder::ProgramBuilder;
 use support::prelude::{intrinsic_id, intrinsic_registry, prelude_field_id, prelude_type_id};
 
 fn main_body(program: &CompiledProgram) -> BodyId {
-    let definition = program.definitions.value("main").expect("main").def_id;
+    let definition = program.entry_main().expect("main").def_id;
     *program.body_of.get(&definition).expect("main body")
 }
 
@@ -44,7 +44,7 @@ fn empty_definitions() -> CompiledProgram {
 fn an_empty_runtime_registry_never_falls_back_to_prelude_ordinals() {
     let program = compile(
         "audit_registry_strict.lang",
-        "fn main() -> void { print(\"must not print\"); }\n",
+        "import /fmt/raw as out; fn main() -> void { out::write_bytes(\"must not print\"); }\n",
     );
     let main = main_body(&program);
     let mut runtime = build_runtime_program(&program);
@@ -103,7 +103,7 @@ fn driver_prelude_carries_exact_collected_type_and_field_identities() {
 fn an_invalid_prelude_u8_identity_is_a_structured_layout_error() {
     let program = compile(
         "audit_u8_validation.lang",
-        "fn main() -> void { print(\"x\"); }\n",
+        "import /fmt/raw as out; fn main() -> void { out::write_bytes(\"x\"); }\n",
     );
     let main = main_body(&program);
     let mut runtime = build_runtime_program(&program);

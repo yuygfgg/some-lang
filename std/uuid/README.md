@@ -38,14 +38,14 @@ The high nibble of byte 6 is `4`. The top two bits of byte 8 are `10` in binary.
 **Example — check the generated version and variant**
 
 ```some-lang
+import /fmt as fmt;
 import /uuid as uuid;
 import /unwrap;
 
 fn main() -> void {
     let id = uuid::new_v4().unwrap();
     if ((id.bytes[8] >> 6) != 2) { abort(); }
-    print_i64((id.bytes[6] >> 4) as i64);
-    print("\n");
+    @(fmt::println) { id.bytes[6] >> 4 };
 }
 ```
 
@@ -85,14 +85,14 @@ Format a UUID as lowercase hexadecimal text with hyphens.
 **Example — normalize the letter case**
 
 ```some-lang
+import /fmt as fmt;
 import /uuid as uuid;
 import /unwrap;
 
 fn main() -> void {
     let id = uuid::parse("00112233-4455-4677-8899-AABBCCDDEEFF").unwrap();
     let text = uuid::format(&id);
-    print(&text[..]);
-    print("\n");
+    @(fmt::println) { &text[..] };
 }
 ```
 

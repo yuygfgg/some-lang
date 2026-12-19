@@ -95,8 +95,8 @@ pub struct LoanInstance {
     pub holders: BTreeSet<ValueOccurrenceId>,
     /// Cells whose addresses this loan requires.
     pub address_requirements: BTreeSet<CellId>,
-    /// This loan can delegate access to an independently allocated array element.
-    array_handle: bool,
+    /// Access to sequence members can be delegated by disjoint ranges.
+    sequence: bool,
     /// Allocation lifetimes this loan requires.
     pub lifetime_requirements: Arc<BTreeSet<AllocationId>>,
     /// Parent obligations restored when this loan ends.
@@ -197,7 +197,7 @@ impl LoanStore {
                 site: None,
                 mode,
                 address_requirements: target.address_requirements,
-                array_handle: false,
+                sequence: false,
                 lifetime_requirements: Arc::default(),
                 target: target.access,
                 parents,
@@ -309,11 +309,8 @@ impl LoanStore {
         self.loans.values().any(|loan| loan.parents.contains(&id))
     }
 
-    pub(crate) fn mark_array_handle(&mut self, id: LoanInstanceId) {
-        self.loans
-            .get_mut(&id)
-            .expect("new array loan")
-            .array_handle = true;
+    pub(crate) fn mark_sequence(&mut self, id: LoanInstanceId) {
+        self.loans.get_mut(&id).expect("new sequence loan").sequence = true;
     }
 
     /// Loans whose target footprint intersects the supplied cells.
@@ -401,13 +398,15 @@ impl LoanStore {
             }
             if authority.contains(&loan.id) {
                 // A shared delegation suspends writes, but both the parent
-                // and child can still read. An exclusive child suspends all
-                // access through its parent. Checking direct children suffices
-                // because check_borrow forbids strengthening a shared loan.
+                // and child can still read. For a sequence, suspension covers
+                // the delegated members, including any vacant addresses.
                 if loan.mode == RefMode::Exclusive
                     && self.loans.values().any(|child| {
                         child.parents.contains(&loan.id)
                             && (write || child.mode == RefMode::Exclusive)
+                            && (!loan.sequence
+                                || child.target.intersects(target)
+                                || !child.address_requirements.is_disjoint(target))
                     })
                 {
                     return Err(ResourceError::new(
@@ -594,25 +593,27 @@ impl LoanStore {
             }
             ended.push(id);
         }
-        // An expired array-handle reference retains only the authority that
-        // its surviving children can exercise. Process children first so a
-        // chain of returned reborrows narrows to the same backing cells.
-        let arrays: Vec<_> = self
+        // Once the last holder ends, only surviving children can exercise
+        // the grant. Narrow children first so a grandchild that points to a
+        // single field does not keep unrelated sibling fields suspended.
+        let parents: Vec<_> = self
             .loans
             .values()
             .rev()
-            .filter(|loan| loan.array_handle && loan.holders.is_empty())
+            .filter(|loan| loan.holders.is_empty())
             .map(|loan| loan.id)
             .collect();
-        for parent in arrays {
+        for parent in parents {
             let delegated: BTreeSet<_> = self
                 .loans
                 .values()
                 .filter(|loan| loan.parents.contains(&parent))
                 .flat_map(|loan| loan.target.cells().iter().copied())
                 .collect();
-            if !delegated.is_empty() {
-                let loan = self.loans.get_mut(&parent).expect("live parent loan");
+            let loan = self.loans.get_mut(&parent).expect("live parent loan");
+            // A recombined slice can have several parents. Never widen
+            // one parent's delegation to include another parent's cells.
+            if !delegated.is_empty() && loan.target.cells().is_superset(&delegated) {
                 loan.address_requirements
                     .retain(|cell| delegated.contains(cell));
                 loan.target = ConcreteFootprint::from_cells(delegated);

@@ -15,13 +15,14 @@ use some_lang::ids::VariantId;
 #[test]
 fn generic_box_arguments_preserve_payload_loans() {
     let source = r#"
+import /fmt/raw as out;
 fn relay<T>(value: T) -> T { move value }
 fn main() -> void {
     let @n: i64 = 42;
     let owner = relay(boxed(boxed(&n)));
     let inner = unbox(move owner);
     let r = unbox(move inner);
-    print_i64(*r);
+    out::write_i64(*r);
 }
 "#;
     accepts("boxed_loan.lang", source);
@@ -32,18 +33,20 @@ fn main() -> void {
 #[test]
 fn drop_through_exclusive_reference_vacates_referent() {
     let source = r#"
+import /fmt/raw as out;
 fn f(r: &mut i64) -> void { drop *r; }
-fn main() -> void { let @x: i64 = 1; f(&mut x); print_i64(x); }
+fn main() -> void { let @x: i64 = 1; f(&mut x); out::write_i64(x); }
 "#;
     rejects("drop_deref.lang", source);
 
     let aggregate = r#"
+import /fmt/raw as out;
 struct S { a: Box<i64>; }
 fn f(s: &mut S) -> void { drop *s; }
 fn main() -> void {
     let @s = S { a: boxed(1) };
     f(&mut s);
-    print_i64(*s.a);
+    out::write_i64(*s.a);
     drop s;
 }
 "#;
@@ -53,10 +56,11 @@ fn main() -> void {
 #[test]
 fn dynamic_drop_records_family_hole_across_calls_and_push() {
     let local = r#"
+import /fmt/raw as out;
 fn f(i: usize) -> void {
     let @a: Array<i64> = [10, 20, 30];
     drop a[i];
-    print_i64(a[i]);
+    out::write_i64(a[i]);
     drop a;
 }
 fn main() -> void { f(0); }
@@ -64,33 +68,36 @@ fn main() -> void { f(0); }
     rejects("dynamic_drop.lang", local);
 
     let cross_call = r#"
+import /fmt/raw as out;
 fn punch(a: &mut Array<i64>, i: usize) -> void { drop a[i]; }
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     punch(&mut a, 0);
-    print_i64(a[0]);
+    out::write_i64(a[0]);
     drop a;
 }
 "#;
     rejects("dynamic_drop_call.lang", cross_call);
 
     let cross_slice = r#"
+import /fmt/raw as out;
 fn f(a: &mut [i64], i: usize) -> void { drop a[i]; }
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     f(&mut a[..], 0);
-    print_i64(a[0]);
+    out::write_i64(a[0]);
     drop a;
 }
 "#;
     rejects("dynamic_drop_slice.lang", cross_slice);
 
     let pushed = r#"
+import /fmt/raw as out;
 fn f(i: usize) -> void {
     let @a: Array<i64> = [10, 20, 30];
     drop a[i];
     push(&mut a, 40);
-    print_i64(a[i]);
+    out::write_i64(a[i]);
     drop a;
 }
 fn main() -> void { f(0); }
@@ -101,6 +108,7 @@ fn main() -> void { f(0); }
 #[test]
 fn loop_guard_does_not_readmit_dropped_field() {
     let source = r#"
+import /fmt/raw as out;
 struct R { a: Box<i64>; b: Box<i64>; }
 fn go(n: i64) -> void {
     let @r = R { a: boxed(1), b: boxed(2) };
@@ -111,7 +119,7 @@ fn go(n: i64) -> void {
         i += 1;
     }
     drop r;
-    print_i64(0);
+    out::write_i64(0);
 }
 fn main() -> void { go(1); }
 "#;
@@ -121,11 +129,12 @@ fn main() -> void { go(1); }
 #[test]
 fn aggregate_element_holes_survive_push_and_remove() {
     let push = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<[i64;2]> = [[1,2],[3,4]];
     let h = move a[1];
     push(&mut a, [7,8]);
-    print_i64(a[1][0]);
+    out::write_i64(a[1][0]);
     drop h;
     drop a;
 }
@@ -133,11 +142,12 @@ fn main() -> void {
     rejects("push_hole.lang", push);
 
     let remove = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<[i64;2]> = [[1,2],[3,4],[5,6]];
     let h = move a[1];
     let w = remove(&mut a, 2);
-    print_i64(a[1][0]);
+    out::write_i64(a[1][0]);
     drop w;
     drop h;
     drop a;
@@ -146,11 +156,12 @@ fn main() -> void {
     rejects("remove_hole.lang", remove);
 
     let nested = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<Array<i64>> = [[1,2],[3,4]];
     let h = move a[1];
     push(&mut a, [7,8]);
-    print_i64(a[1][0]);
+    out::write_i64(a[1][0]);
     drop h;
     drop a;
 }
@@ -219,10 +230,11 @@ fn main() -> void { f(true); }
 #[test]
 fn split_half_element_copy_does_not_retain_the_half_loan() {
     let direct = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<u8> = [65, 66];
     let (l, r) = split_at(&mut a[..], 1);
-    print_i64(l[0] as i64);
+    out::write_i64(l[0] as i64);
     drop l;
     drop r;
     drop a;
@@ -231,6 +243,7 @@ fn main() -> void {
     accepts("split_copy.lang", direct);
 
     let copied = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<u8> = [65, 66];
     let (l, r) = split_at(&mut a[..], 1);
@@ -238,22 +251,23 @@ fn main() -> void {
     drop l;
     drop r;
     drop a;
-    print_i64(x as i64);
+    out::write_i64(x as i64);
 }
 "#;
     accepts("split_copy_scalar.lang", copied);
 
     let recombined = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<u8> = [65, 66];
     let (l, r) = split_at(&mut a[..], 1);
     let x: u8 = l[0];
     let joined = recombine_slices(move l, move r);
     match (move joined) {
-        Result::Ok(@j) => { print_i64(j[0] as i64); },
+        Result::Ok(@j) => { out::write_i64(j[0] as i64); },
         Result::Err(_e) => { },
     }
-    print_i64(x as i64);
+    out::write_i64(x as i64);
 }
 "#;
     accepts("split_recombine.lang", recombined);
@@ -262,23 +276,25 @@ fn main() -> void {
 #[test]
 fn copying_a_shared_reference_out_of_a_dereference_keeps_its_loan() {
     let nested = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let x: i64 = 7;
     let r = &x;
     let rr = &r;
     let z = *rr;
-    print_i64(*z);
+    out::write_i64(*z);
 }
 "#;
     accepts("reference_out_of_deref.lang", nested);
 
     let call = r#"
+import /fmt/raw as out;
 fn dup(rr: & &i64) -> &i64 { *rr }
 fn main() -> void {
     let x: i64 = 7;
     let r = &x;
     let z = dup(&r);
-    print_i64(*z);
+    out::write_i64(*z);
 }
 "#;
     accepts("reference_out_of_deref_call.lang", call);
@@ -383,11 +399,12 @@ fn partition_key_contains_handles_unsorted_positional_keys() {
 #[test]
 fn bounded_subslice_can_exclude_an_existing_hole() {
     let source = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     let hole = move a[0];
     let s = &a[1..2];
-    print_i64(s[0]);
+    out::write_i64(s[0]);
     drop s;
     drop hole;
     drop a;

@@ -56,16 +56,15 @@ Identify a malformed percent escape.
 **Example — encode a path component and recover the original bytes**
 
 ```some-lang
+import /fmt as fmt;
 import /url as url;
 import /unwrap;
 
 fn main() -> void {
     let encoded = url::percent_encode("x/y + z");
-    print(&encoded[..]);
-    print("\n");
+    @(fmt::println) { &encoded[..] };
     let decoded = url::percent_decode(&encoded[..]).unwrap();
-    print(&decoded[..]);
-    print("\n");
+    @(fmt::println) { &decoded[..] };
 }
 ```
 
@@ -77,13 +76,13 @@ x/y + z
 **Example — locate an invalid escape**
 
 ```some-lang
+import /fmt as fmt;
 import /url as url;
 import /unwrap;
 
 fn main() -> void {
     let error = url::percent_decode("abc%G0").unwrap_err();
-    print_i64(error.offset as i64);
-    print("\n");
+    @(fmt::println) { error.offset };
 }
 ```
 
@@ -136,14 +135,14 @@ Empty values retain the equals sign.
 **Example — preserve repeated names**
 
 ```some-lang
+import /fmt as fmt;
 import /url as url;
 import /unwrap;
 
 fn main() -> void {
     let params = url::parse_query("q=a+b&q=%26&flag").unwrap();
     let text = url::encode_query(&params[..]);
-    print(&text[..]);
-    print("\n");
+    @(fmt::println) { &text[..] };
 }
 ```
 

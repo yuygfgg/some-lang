@@ -9,6 +9,7 @@ use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 #[test]
 fn empty_field_and_absent_optional_input_do_not_introduce_a_borrowed_variant() {
     let source = r#"
+import /fmt/raw as out;
 enum Token { Number(&i64), Name(&[u8]), Nil }
 struct List { items: Array<Token>; }
 struct Query { extra: Option<List>; }
@@ -31,8 +32,8 @@ fn main() -> void {
     let n: i64 = 42;
     for (item in build(query(), &n)) {
         match (move item) {
-            Token::Number(x) => print_i64(*x),
-            Token::Name(name) => { for (byte in name) { print_i64(*byte as i64); } },
+            Token::Number(x) => out::write_i64(*x),
+            Token::Name(name) => { for (byte in name) { out::write_i64(*byte as i64); } },
             Token::Nil => {},
         }
     }
@@ -50,6 +51,7 @@ const LITERAL: &str = "let @xs: Array<Token<&i64>> = [Token::Text(&n)];";
 
 fn nested_members(initial: &str, change: &str) -> String {
     let source = r#"
+import /fmt/raw as out;
 enum Label<T> { Name(T), Position(usize) }
 struct Field<T> { label: Label<T>; }
 enum Token<T> { Text(T), Order(Field<T>), Nil }
@@ -80,7 +82,7 @@ fn main() -> void {
     let n: i64 = 42;
     INITIAL
     CHANGE
-    print_i64(inspect(through(move xs)));
+    out::write_i64(inspect(through(move xs)));
 }
 "#;
     source.replace("INITIAL", initial).replace("CHANGE", change)
@@ -138,6 +140,7 @@ fn writes_through_an_erased_index_update_the_possible_tags() {
 #[test]
 fn a_borrowed_member_field_keeps_the_new_variant_across_generic_replacement() {
     let source = r#"
+import /fmt/raw as out;
 enum Token { Text(&i64), Number(&i64), Nil }
 struct Row { item: Token; }
 fn replace<T>(slot: &mut T, value: T) -> void { *slot = move value; }
@@ -154,7 +157,7 @@ fn main() -> void {
             Token::Nil => {},
         }
     }
-    print_i64(*guard);
+    out::write_i64(*guard);
 }
 "#;
     for initial in [

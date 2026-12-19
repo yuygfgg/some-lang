@@ -48,6 +48,7 @@ and the last claim are gone.
 **Example — release both handles while a claim is active**
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 fn main() -> void {
@@ -58,13 +59,12 @@ fn main() -> void {
     release(move first);
     match (try_claim(&second)) {
         Option::Some(unexpected) => abort(),
-        Option::None => print("busy\n"),
+        Option::None => { @(fmt::println) { "busy" }; },
     }
     publish(move owner);
     let @next = try_claim(&second).unwrap();
     release(move second);
-    print_i64(*claim_mut(&mut next));
-    print("\n");
+    @(fmt::println) { *claim_mut(&mut next) };
     publish(move next);
 }
 ```

@@ -14,6 +14,7 @@ const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 #[test]
 fn matching_an_unknown_tag_restores_only_its_present_inline_fields() {
     let source = r#"
+        import /fmt/raw as out;
         struct Value { n: i64; }
         enum Choice { Left(Value), Right(Value) }
         struct Record { choice: Choice; }
@@ -29,7 +30,7 @@ fn matching_an_unknown_tag_restores_only_its_present_inline_fields() {
                     Choice::Left(v) => update(&mut (*v).n),
                     Choice::Right(v) => update(&mut (*v).n),
                 };
-                print_i64(n);
+                out::write_i64(n);
             }
         }
     "#;

@@ -13,6 +13,7 @@ fn owned_arguments_preserve_active_variant_fields_and_callable_storage() {
     accepts(
         "owned_argument.lang",
         r#"
+import /fmt/raw as out;
 struct P { f: fn() -> i64; }
 fn read(s: (Result<i64, i64>, P)) -> i64 {
     let v = move s.0;
@@ -20,8 +21,8 @@ fn read(s: (Result<i64, i64>, P)) -> i64 {
 }
 fn main() -> void {
     let p = P { f: || 7 };
-    print_i64(read((Result::Ok(5), p)));
-    print_i64(read((Result::Err(3), p)));
+    out::write_i64(read((Result::Ok(5), p)));
+    out::write_i64(read((Result::Err(3), p)));
 }
 "#,
     );
@@ -32,6 +33,7 @@ fn recursion_keeps_the_original_grant_and_suspends_local_reborrow_holders() {
     accepts(
         "recursive_local.lang",
         r#"
+import /fmt/raw as out;
 fn rec(n: i64, r: &mut i64) -> void {
     if (n > 0) {
         let q = &mut *r;
@@ -39,7 +41,7 @@ fn rec(n: i64, r: &mut i64) -> void {
         *q = n;
     }
 }
-fn main() -> void { let @x = 0; rec(3, &mut x); print_i64(x); }
+fn main() -> void { let @x = 0; rec(3, &mut x); out::write_i64(x); }
 "#,
     );
 }
@@ -64,6 +66,7 @@ fn main() -> void {
 #[test]
 fn repeated_accessors_keep_returned_field_borrows_on_their_own_lenders() {
     let source = r#"
+import /fmt/raw as out;
 struct Owner { value: i64; }
 struct View { p: &i64; }
 fn view(o: &Owner) -> View { View { p: &(*o).value } }
@@ -74,7 +77,7 @@ fn main() -> void {
     let y = view(&b);
     drop y;
     b.value = 3;
-    print_i64(*x.p);
+    out::write_i64(*x.p);
 }"#;
     let nested = source.replace(
         "fn view(o: &Owner) -> View { View { p: &(*o).value } }",
@@ -97,13 +100,14 @@ fn main() -> void {
 #[test]
 fn a_helper_can_append_another_variant_with_a_borrowed_payload() {
     let source = r#"
+import /fmt/raw as out;
 enum Part { Text(&[u8]), Name(&[u8]) }
 struct Query { parts: Array<Part>; }
 fn extend(query: &mut Query, items: Array<Part>) -> void {
     for (item in move items) { push(&mut (*query).parts, item); }
 }
 fn emit(bytes: &[u8]) -> void {
-    for (b in bytes) { print_i64(*b as i64); }
+    for (b in bytes) { out::write_i64(*b as i64); }
 }
 fn main() -> void {
     let @query = Query { parts: array::<Part>() };
@@ -122,6 +126,7 @@ fn main() -> void {
 #[test]
 fn an_append_helper_publishes_callback_targets_and_captures() {
     let source = r#"
+import /fmt/raw as out;
 struct Job { run: fn() -> i64; }
 fn append(jobs: &mut Array<Job>, n: &i64) -> void {
     push(jobs, Job { run: || 20 });
@@ -133,7 +138,7 @@ fn main() -> void {
     append(&mut jobs, &n);
     let @total = 0;
     for (@job in move jobs) { total += job.run(); }
-    print_i64(total);
+    out::write_i64(total);
 }"#;
     assert_eq!(program::run("append_jobs.lang", source), b"42");
     rejects(
@@ -144,6 +149,7 @@ fn main() -> void {
     assert_eq!(program::run("append_without_capture.lang", &plain), b"42");
 
     let nested = r#"
+import /fmt/raw as out;
 struct Job { run: fn() -> i64; }
 struct Queue { items: Array<Job>; }
 fn append(q: &mut Queue, n: i64) -> void {
@@ -154,7 +160,7 @@ fn main() -> void {
     append(&mut q, 22);
     let @total = 0;
     for (@job in move q.items) { total += job.run(); }
-    print_i64(total);
+    out::write_i64(total);
 }"#;
     assert_eq!(program::run("append_to_record_field.lang", nested), b"42");
 }
@@ -164,17 +170,18 @@ fn generic_value_transfers_preserve_callable_layouts() {
     accepts(
         "forward_callables.lang",
         r#"
+import /fmt/raw as out;
 struct P { f: fn() -> i64; }
 fn id<T>(x: T) -> T { move x }
 fn main() -> void {
     let n = 5;
     let f = id(|| n + 1);
-    print_i64(f());
+    out::write_i64(f());
     let p = id(P { f: || n + 2 });
-    print_i64((p.f)());
+    out::write_i64((p.f)());
     let @a: Array<fn() -> i64> = [|| 1, || 2];
     let b = id(move a);
-    print_i64(b[0]());
+    out::write_i64(b[0]());
 }
 "#,
     );
@@ -183,13 +190,14 @@ fn main() -> void {
 #[test]
 fn nested_generic_calls_keep_capture_loans_until_the_result_is_dropped() {
     let source = r#"
+import /fmt/raw as out;
 struct P { f: fn() -> i64; }
 fn id<T>(x: T) -> T { move x }
 fn forward<T>(x: T) -> T { id(move x) }
 fn main() -> void {
     let @n = 1;
     let p = forward(P { f: || with (r = &n) { *r } });
-    print_i64((p.f)());
+    out::write_i64((p.f)());
     drop p;
     n = 2;
 }"#;
@@ -215,8 +223,9 @@ fn concrete_generic_layout_exceeding_the_preparation_budget_is_incomplete() {
 #[test]
 fn consumed_capture_diagnostic_names_the_call_and_the_capture_use() {
     let source = r#"
+import /fmt/raw as out;
 struct G { n: i64; }
-drop(g: &mut G) { print_i64((*g).n); }
+drop(g: &mut G) { out::write_i64((*g).n); }
 fn consume(g: G) -> void { drop g; }
 fn main() -> void {
     let @f = || with (a = G { n: 1 }) { consume(move a); };
@@ -287,25 +296,27 @@ fn main() -> void {
     rejects("fix2_f7a_returned_field_move_lender.lang", move_lender);
 
     let read_sibling = r#"
+import /fmt/raw as out;
 struct S { a: i64; b: i64; }
 fn borrow_a(s: &mut S) -> &mut i64 { &mut (*s).a }
 fn main() -> void {
     let @s = S { a: 1, b: 2 };
     let r = borrow_a(&mut s);
-    print_i64(s.b);
+    out::write_i64(s.b);
     drop r;
 }
 "#;
     rejects("fix2_f7b_returned_field_read_sibling.lang", read_sibling);
 
     let ordinary = r#"
+import /fmt/raw as out;
 struct S { a: i64; b: i64; }
 fn borrow_a(s: &mut S) -> &mut i64 { &mut (*s).a }
 fn main() -> void {
     let @s = S { a: 1, b: 2 };
     let r = borrow_a(&mut s);
     *r = 5;
-    print_i64(*r);
+    out::write_i64(*r);
     drop r;
     let t = move s;
     drop t;
@@ -317,41 +328,45 @@ fn main() -> void {
 #[test]
 fn shared_parameters_do_not_authorize_writes_or_moves() {
     let write_through_shared = r#"
+import /fmt/raw as out;
 fn f(r: &i64) -> void { *r = 5; }
 fn main() -> void {
     let @x: i64 = 1;
     f(&x);
-    print_i64(x);
+    out::write_i64(x);
 }
 "#;
     rejects("fix2_f2_shared_param_write.lang", write_through_shared);
 
     let move_through_shared = r#"
+import /fmt/raw as out;
 fn f(r: &i64) -> void { let y = move *r; drop y; }
 fn main() -> void {
     let @x: i64 = 1;
     f(&x);
-    print_i64(x);
+    out::write_i64(x);
 }
 "#;
     rejects("fix2_shared_param_move.lang", move_through_shared);
 
     let shared_read = r#"
+import /fmt/raw as out;
 fn f(r: &i64) -> i64 { *r + 1 }
 fn main() -> void {
     let @x: i64 = 1;
     let y = f(&x);
-    print_i64(y);
+    out::write_i64(y);
 }
 "#;
     accepts("fix2_shared_param_read.lang", shared_read);
 
     let exclusive_write = r#"
+import /fmt/raw as out;
 fn f(r: &mut i64) -> void { *r = 5; }
 fn main() -> void {
     let @x: i64 = 1;
     f(&mut x);
-    print_i64(x);
+    out::write_i64(x);
 }
 "#;
     accepts("fix2_exclusive_param_write.lang", exclusive_write);
@@ -414,33 +429,36 @@ fn main() -> void {
 #[test]
 fn subslice_start_offset_holes_cross_call_boundaries() {
     let moved_view_element = r#"
+import /fmt/raw as out;
 fn f(s: &mut [i64]) -> void { drop s[0]; }
 fn main() -> void {
     let @a: Array<i64> = [10,20,30,40];
     f(&mut a[1..3]);
-    print_i64(a[1]);
+    out::write_i64(a[1]);
     drop a;
 }
 "#;
     rejects("fix2_subslice_offset_moved.lang", moved_view_element);
 
     let untouched_prefix = r#"
+import /fmt/raw as out;
 fn f(s: &mut [i64]) -> void { drop s[0]; }
 fn main() -> void {
     let @a: Array<i64> = [10,20,30,40];
     f(&mut a[1..3]);
-    print_i64(a[0]);
+    out::write_i64(a[0]);
     drop a;
 }
 "#;
     accepts("fix2_subslice_offset_prefix.lang", untouched_prefix);
 
     let returned_move = r#"
+import /fmt/raw as out;
 fn f(s: &mut [i64]) -> i64 { move s[0] }
 fn main() -> void {
     let @a: Array<i64> = [10,20,30,40];
     let h = f(&mut a[1..3]);
-    print_i64(a[1]);
+    out::write_i64(a[1]);
     drop h;
     drop a;
 }
@@ -521,11 +539,12 @@ fn nested_enum_returns_preserve_borrowed_payload_tags() {
 #[test]
 fn optional_reference_arguments_keep_per_branch_restoration_obligations() {
     let source = r#"
+        import /fmt/raw as out;
         fn maybe(n: &i64, b: bool) -> Option<&i64> {
             if (b) { Option::Some(n) } else { Option::None }
         }
         fn show(v: Option<&i64>) -> void {
-            match (v) { Option::Some(n) => print_i64(*n), Option::None => print("-"), }
+            match (v) { Option::Some(n) => out::write_i64(*n), Option::None => out::write_bytes("-"), }
         }
         fn main() -> void {
             let n = 7;
@@ -537,6 +556,7 @@ fn optional_reference_arguments_keep_per_branch_restoration_obligations() {
     rejects(
         "optional_exclusive_hole.lang",
         r#"
+        import /fmt/raw as out;
         fn empty(v: Option<&mut i64>) -> void {
             match (move v) { Option::Some(n) => { drop *n; }, Option::None => {}, }
         }
@@ -544,7 +564,7 @@ fn optional_reference_arguments_keep_per_branch_restoration_obligations() {
             let @n = 7;
             let v = if (n > 0) { Option::Some(&mut n) } else { Option::None };
             empty(move v);
-            print_i64(n);
+            out::write_i64(n);
         }
         "#,
     );
@@ -553,6 +573,7 @@ fn optional_reference_arguments_keep_per_branch_restoration_obligations() {
 #[test]
 fn shared_enum_matches_and_copies_keep_unit_variants_across_calls() {
     let source = r#"
+        import /fmt/raw as out;
         struct View { value: &Result<Option<&i64>, bool>; }
         fn find(x: &i64) -> Result<Option<&i64>, bool> {
             if (*x < 0) { return Result::Err(false); }
@@ -561,22 +582,22 @@ fn shared_enum_matches_and_copies_keep_unit_variants_across_calls() {
         }
         fn show(v: &View) -> void {
             match ((*v).value) {
-                Result::Ok(Option::Some(r)) => print_i64(**r),
-                Result::Ok(Option::None) => print("-"),
-                Result::Err(_) => print("!"),
+                Result::Ok(Option::Some(r)) => out::write_i64(**r),
+                Result::Ok(Option::None) => out::write_bytes("-"),
+                Result::Err(_) => out::write_bytes("!"),
             }
         }
         fn test(x: i64) -> void {
             let result = find(&x);
             match (&result) {
-                Result::Ok(Option::Some(r)) => print_i64(**r),
-                _ => print("_"),
+                Result::Ok(Option::Some(r)) => out::write_i64(**r),
+                _ => out::write_bytes("_"),
             }
             let view = View { value: &result };
             show(&view);
             match (*view.value) {
-                Result::Ok(Option::Some(r)) => print_i64(*r),
-                _ => print("_"),
+                Result::Ok(Option::Some(r)) => out::write_i64(*r),
+                _ => out::write_bytes("_"),
             }
         }
         fn main() -> void { test(0); test(7); test(-1); }
@@ -591,13 +612,14 @@ fn shared_enum_matches_and_copies_keep_unit_variants_across_calls() {
 #[test]
 fn borrowed_enum_tags_must_follow_the_current_value() {
     let source = r#"
+        import /fmt/raw as out;
         enum Choice { Idle, Ready, Read(&i64) }
         struct State { choice: Choice; }
         fn inspect(s: &State) -> void {
             match (s) {
-                State { choice: Choice::Read(n) } => print_i64(**n),
-                State { choice: Choice::Idle } => print("-"),
-                State { choice: Choice::Ready } => print("+"),
+                State { choice: Choice::Read(n) } => out::write_i64(**n),
+                State { choice: Choice::Idle } => out::write_bytes("-"),
+                State { choice: Choice::Ready } => out::write_bytes("+"),
             }
         }
         fn set(s: &mut State, x: &i64) -> void { (*s).choice = Choice::Read(x); }
@@ -632,12 +654,13 @@ fn borrowed_enum_tags_must_follow_the_current_value() {
 #[test]
 fn borrowing_a_tuple_field_preserves_its_payloadless_variant() {
     let source = r#"
+        import /fmt/raw as out;
         enum Status { Ready, Busy, Failed(i64) }
         fn inspect(s: &Status) -> void {
             let x = 3;
             let r = &x;
             match (s) { Status::Busy => { drop x; }, _ => {}, }
-            print_i64(*r);
+            out::write_i64(*r);
         }
         fn main() -> void {
             let value = (Status::Ready, 0);
@@ -654,9 +677,10 @@ fn borrowing_a_tuple_field_preserves_its_payloadless_variant() {
 #[test]
 fn container_moves_keep_a_proven_common_variant_without_payload_facts() {
     let source = r#"
+        import /fmt/raw as out;
         fn pass<T>(v: T) -> T { move v }
         fn show(v: Option<&[u8]>) -> void {
-            match (v) { Option::Some(s) => print(s), Option::None => print("-"), }
+            match (v) { Option::Some(s) => out::write_bytes(s), Option::None => out::write_bytes("-"), }
         }
         fn main() -> void {
             let items: Array<Option<&[u8]>> = [Option::None, Option::None];

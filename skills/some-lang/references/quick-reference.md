@@ -7,6 +7,7 @@ This page summarizes commonly used syntax, types, and interfaces. Derivations of
 In a set of sensor readings, negative numbers indicate failed measurements. Take the first two valid readings, add 1 to each, and sum them. In Python, this can combine a generator expression, `islice`, and `sum`. In some-lang, a generator performs filtering, `take` limits the count, and `map` and `fold` perform the transformation and summation.
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 gen valid(xs: &[i64]) -> i64 {
@@ -22,8 +23,7 @@ fn main() -> void {
         .take(2)
         .map(|x| x + bias)
         .fold(0, |sum, x| sum + x);
-    print_i64(total);
-    print("\n");
+    @(fmt::println) { total };
 }
 ```
 
@@ -40,7 +40,7 @@ fn main() -> void {
 | [`fn contribution(x: i64) -> i64 = .amount { ... }`](01-start.md#19-receiver-selectors-on-ordinary-functions) | `x.amount()` calls `contribution(x)`. The first parameter is the default receiver. Ordinary functions, generators, and interface operations can all declare selectors |
 | [`fn increase(by: i64, n: &mut i64) -> void = n.raise { ... }`](02-ownership.md#23-how-borrowing-restricts-access) | `n.raise(2)` calls `increase(2, &mut n)`. Fill the named slot with the receiver and evaluate in parameter order. Only the receiver can get an automatic borrow |
 | [`item.g::read()`](12-projects.md#121-modules-and-visibility) | With `import ./gauge as g;`, the qualifier selects the exported operation. An unqualified callable field takes precedence over a selector |
-| [`let @r = &a;`, then `r = &b;`](02-ownership.md#26-what-keeps-a-borrow-live) | `@` permits reassignment. The reference now borrows `b`. A last read leaves a named reference live. Replacement, `drop`, or scope exit releases that reference. Other copies can still retain the borrow |
+| [`let @r = &a;`, then `r = &b;`](02-ownership.md#26-what-keeps-a-borrow-live) | `@` permits reassignment. The reference now borrows `b`. A local reference can release its borrow at the last use. An explicit `drop` counts as a use. Other copies can retain the borrow |
 | [`let kept = choose((&mut a, &mut b));`](02-ownership.md#28-following-borrows-through-a-call) | Follow the checked body to see which input survives in the result or in updated storage. After a branch the caller must account for every possible source |
 | [`let @paired = left.zip(&mut right, f, g);`](05-iteration.md#57-zipping-two-lending-generators) | Chapter 5 defines this generator locally. The callbacks advance the two cursors. Release each yielded pair before advancing again, then release `paired` before reusing its children |
 | [`let h = move g;`](05-iteration.md#56-when-can-a-generator-frame-move) | Check the current suspension point. A reference stored inside the frame may still need its address after a yielded item is dropped. Moving a `Box` handle leaves the frame in place |
@@ -73,7 +73,7 @@ When checking a function call, verify the types of arguments, parameters, and th
 | `let @i: usize = 0;` | Lengths, indices, split positions, the `take(count)` argument, and syntax-tree node indices all use `usize`. Related function parameters can be declared `count: usize`. Readings and signed totals commonly use `i64`. There are no implicit conversions between integer types |
 | `Result::Err(e)` in `match (&r)` | If `r` is `Result<T, E>`, then `e` has type `&E`. After changing to `match (move r)`, `e` has type `E`. When matching by borrow, if `E` is copyable, `Result::Err(*e)` can be returned |
 | `let x = f()?;` | If `f` returns `Result<T, E>`, then `x` has type `T`. To obtain multiple results before handling errors, save each `Result` first and then use `?` in sequence |
-| `let s = "ok";` | `s` has type `&[u8]`, and `s[0]` has type `u8`. Call `print(s)` or `@(fmt::println) { s }`. Provide explicit `u8` type information when constructing a writable byte array |
+| `let s = "ok";` | `s` has type `&[u8]`, and `s[0]` has type `u8`. After `import /fmt as fmt;`, use `@(fmt::println) { s }`. Provide explicit `u8` type information when constructing a writable byte array |
 | `for (item in move items)` | Each iteration's `item` is a new binding. If an element owns a resource such as an array, destructure it with `match (move item)`. When passing a noncopyable field `v` of it by value, still write `push(&mut out, move v)`. See Chapter 4 for generic examples |
 | Heterogeneous collections | When declaring separately, write the element type explicitly, as in `let a: [&dyn I; 2] = [&x, &y];`. References of different concrete types can dispatch through the same interface. Omitting the annotation attempts to unify them into one concrete type |
 | `unsafe { foreign(...) }` | Verify the C prototype against the language declaration item by item. When a count may reach the slice length, use `size_t` on the C side and `usize` on the some-lang side. `model` should cover all possible writes, returns, and callbacks |

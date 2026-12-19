@@ -51,7 +51,7 @@ pub enum MismatchKind {
 /// One mismatch with its selected partition.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Mismatch {
-    /// The concrete partition selection.
+    /// The candidate partition that failed the check.
     pub partition: PartitionKey,
     /// The structured reason.
     pub kind: MismatchKind,
@@ -60,7 +60,7 @@ pub struct Mismatch {
 /// The result of one correspondence check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CorrespondenceReport {
-    /// The selected concrete partition.
+    /// The covering partition, or the observed labels when no partition matches.
     pub selected: PartitionKey,
     /// Mismatches in canonical order.
     pub mismatches: Vec<Mismatch>,
@@ -110,27 +110,79 @@ pub fn check_observation(
     check_correspondence(observation, state, &labels)
 }
 
-/// Check a concrete observation against one selected abstract partition.
-///
-/// `labels` is the concrete label selection. It must name a reachable abstract
-/// partition; a merely present sibling partition is a mismatch.
+/// Require one reachable partition with the observed labels to cover all facts.
 pub fn check_correspondence(
     observation: &ConcreteObservation,
     state: &AbstractState,
     labels: &[ObservationLabel],
 ) -> CorrespondenceReport {
-    let selected = PartitionKey::from_positional(labels.iter().copied());
-    let mut mismatches = Vec::new();
+    let mut report = select_partition(observation, state, labels);
     for (&payload, group) in &observation.packages {
         if !group.payload_live || group.controllers.len() != usize::from(group.claimed) {
-            mismatches.push(Mismatch {
-                partition: selected.clone(),
+            report.mismatches.push(Mismatch {
+                partition: report.selected.clone(),
                 kind: MismatchKind::InvalidSharedPackage { payload },
             });
         }
     }
+    for loan in observation.loans.values().filter(|loan| {
+        loan.live
+            && loan.role.is_none()
+            && !loan
+                .task_environment
+                .is_some_and(|owner| observation.tasks.contains_key(&owner))
+    }) {
+        report.mismatches.push(Mismatch {
+            partition: report.selected.clone(),
+            kind: MismatchKind::UnmappedLiveLoan {
+                instance: loan.instance,
+            },
+        });
+    }
+    report.mismatches.sort();
+    report.mismatches.dedup();
+    report
+}
 
-    let Some(base) = state.get(&selected) else {
+/// Branch histories have no runtime label. Check each history separately so
+/// facts from mutually exclusive paths cannot satisfy one observation.
+fn select_partition(
+    observation: &ConcreteObservation,
+    state: &AbstractState,
+    labels: &[ObservationLabel],
+) -> CorrespondenceReport {
+    let mut mismatches = Vec::new();
+    for (key, base) in state.iter().filter(|(key, _)| key.labels() == labels) {
+        let BaseState::Reachable { may, must } = base else {
+            continue;
+        };
+        let start = mismatches.len();
+        for fact in observation.may.iter() {
+            if !may.contains(fact) && !implied_observation(fact, may, must) {
+                mismatches.push(Mismatch {
+                    partition: key.clone(),
+                    kind: MismatchKind::MayNotCovered { fact: *fact },
+                });
+            }
+        }
+        for fact in must {
+            if !observation.must.contains(fact) {
+                mismatches.push(Mismatch {
+                    partition: key.clone(),
+                    kind: MismatchKind::MustNotSupported { fact: *fact },
+                });
+            }
+        }
+        if mismatches.len() == start {
+            return CorrespondenceReport {
+                selected: key.clone(),
+                mismatches: Vec::new(),
+            };
+        }
+    }
+
+    let selected = PartitionKey::from_positional(labels.iter().copied());
+    if mismatches.is_empty() {
         let reachable: BTreeSet<PartitionKey> = state
             .iter()
             .filter_map(|(key, base)| (!base.is_unreachable()).then_some(key.clone()))
@@ -147,56 +199,7 @@ pub fn check_correspondence(
             partition: selected.clone(),
             kind,
         });
-        return CorrespondenceReport {
-            selected,
-            mismatches,
-        };
-    };
-
-    let BaseState::Reachable { may, must } = base else {
-        mismatches.push(Mismatch {
-            partition: selected.clone(),
-            kind: MismatchKind::AbstractUnreachable,
-        });
-        return CorrespondenceReport {
-            selected,
-            mismatches,
-        };
-    };
-
-    for loan in observation.loans.values().filter(|loan| {
-        loan.live
-            && loan.role.is_none()
-            && !loan
-                .task_environment
-                .is_some_and(|owner| observation.tasks.contains_key(&owner))
-    }) {
-        mismatches.push(Mismatch {
-            partition: selected.clone(),
-            kind: MismatchKind::UnmappedLiveLoan {
-                instance: loan.instance,
-            },
-        });
     }
-    for fact in observation.may.iter() {
-        if !may.contains(fact) && !implied_observation(fact, may, must) {
-            mismatches.push(Mismatch {
-                partition: selected.clone(),
-                kind: MismatchKind::MayNotCovered { fact: *fact },
-            });
-        }
-    }
-    for fact in must {
-        if !observation.must.contains(fact) {
-            mismatches.push(Mismatch {
-                partition: selected.clone(),
-                kind: MismatchKind::MustNotSupported { fact: *fact },
-            });
-        }
-    }
-    mismatches.sort();
-    mismatches.dedup();
-
     CorrespondenceReport {
         selected,
         mismatches,

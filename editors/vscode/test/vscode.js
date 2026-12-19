@@ -10,7 +10,7 @@ impl number(x: &i64) { *x }
 fn main() -> void {
     let inferred = increment(41);
     let annotated: i64 = inferred;
-    print_i64(annotated);
+    let _ = annotated;
 }
 `;
 

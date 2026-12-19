@@ -38,6 +38,7 @@ fn tokens_use_byte_spans_and_keep_nested_expansions_opaque() {
 fn quote_borrows_repeated_fragments_and_leaves_literals_and_comments_alone() {
     // Deliberately use the spellings of quote's fresh import and local binding.
     let source = r##"
+        import /fmt/raw as out;
         import /meta as __meta_0;
         fn main() -> void {
             let x = @(|input| {
@@ -45,14 +46,14 @@ fn quote_borrows_repeated_fragments_and_leaves_literals_and_comments_alone() {
                 let code = @(__meta_0::quote) {
                     {
                         let $__quoted_1 = ($input);
-                        print("$ignored"); /* $ignored */
-                        print(r#" $ignored "#); // $ignored
+                        out::write_bytes("$ignored"); /* $ignored */
+                        out::write_bytes(r#" $ignored "#); // $ignored
                         $__quoted_1 * $__quoted_1
                     }
                 };
                 __meta_0::replace(move code)
             }) { 6 + 1 };
-            print_i64(x);
+            out::write_i64(x);
         }
     "##;
     let program = compile_source("quote.lang", source).unwrap();
@@ -67,6 +68,7 @@ fn quote_borrows_repeated_fragments_and_leaves_literals_and_comments_alone() {
 #[test]
 fn typed_splices_preserve_precedence_and_quote_data() {
     let source = r##"
+        import /fmt/raw as out;
         import /meta as m;
         fn main() -> void {
             let answer = @(|input| {
@@ -74,10 +76,10 @@ fn typed_splices_preserve_precedence_and_quote_data() {
                 let field = m::ident("total_1")?;
                 let text = m::string_literal("x = \"$x\"#\n");
                 m::replace(@(m::quote) {
-                    { print($text); let $field = 6 * $x; $field }
+                    { out::write_bytes($text); let $field = 6 * $x; $field }
                 })
             }) { 3 + 4 };
-            print_i64(answer);
+            out::write_i64(answer);
         }
     "##;
     let program = compile_source("quote.lang", source).unwrap();

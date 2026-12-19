@@ -30,12 +30,13 @@ fn update(vacant p: &mut Pair) -> Result<void, i64> {
 fn error_exit_invalidates_the_moved_field_and_the_whole_record() {
     use CapabilityCode::{PartialInitialization, UninitializedValue};
     for (access, expected) in [
-        ("print_i64(*p.data);", PartialInitialization),
+        ("out::write_i64(*p.data);", PartialInitialization),
         ("let taken = move p.data;", UninitializedValue),
         ("let all = move p;", PartialInitialization),
     ] {
         let source = format!(
-            r#"{PARTIAL_UPDATE}
+            r#"import /fmt/raw as out;
+{PARTIAL_UPDATE}
 fn main() -> void {{
     let @p = Pair {{ data: boxed(23), tag: -1 }};
     match (update(vacant &mut p)) {{
@@ -60,7 +61,8 @@ fn main() -> void {{
 #[test]
 fn error_exit_keeps_siblings_and_allows_field_repair() {
     let source = format!(
-        r#"{PARTIAL_UPDATE}
+        r#"import /fmt/raw as out;
+{PARTIAL_UPDATE}
 fn exercise(tag: i64) -> void {{
     let @p = Pair {{ data: boxed(23), tag: tag }};
     match (update(vacant &mut p)) {{
@@ -68,8 +70,8 @@ fn exercise(tag: i64) -> void {{
         Result::Err(_) => {{ p.data = boxed(p.tag); }},
     }}
     let all = move p;
-    print_i64(*all.data);
-    print("\n");
+    out::write_i64(*all.data);
+    out::write_bytes("\n");
 }}
 fn main() -> void {{ exercise(1); exercise(-1); }}
 "#

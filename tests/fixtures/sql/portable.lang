@@ -1,3 +1,5 @@
+import /fmt as fmt;
+import /fmt/raw as out;
 import /sql;
 import /unwrap;
 import /sqlite as db;
@@ -45,20 +47,20 @@ impl finish_row<Failure>(r: &Reply) {
 fn main() -> void {
     let a = page(db::SQLite {}, 10, 100);
     let b = page(test::Preview {}, 10, 100);
-    print(&a.text[..]); print("\n");
-    print(&b.text[..]); print("\n");
+    @(fmt::println) { &a.text[..] };
+    @(fmt::println) { &b.text[..] };
     if (len(&a.params[..]) != 2 || len(&b.params[..]) != 2) { abort(); }
     for (v in move a.params) {
-        match (move v) { db::Value::Integer(i) => print_i64(i), _ => abort(), }
+        match (move v) { db::Value::Integer(i) => out::write_i64(i), _ => abort(), }
     }
     for (v in move b.params) {
-        match (v) { test::Parameter::Int(i) => print_i64(i), }
+        match (v) { test::Parameter::Int(i) => out::write_i64(i), }
     }
-    print("\n");
+    out::write_bytes("\n");
     let avg1: Command<db::SQLite, Option<f64>> = users(db::SQLite {}).aggregate(|u| u.score.avg());
     let avg2: Command<test::Preview, Option<test::Decimal>> = users(test::Preview {}).aggregate(|u| u.score.avg());
-    print(&avg1.text[..]); print("\n");
-    print(&avg2.text[..]); print("\n");
+    @(fmt::println) { &avg1.text[..] };
+    @(fmt::println) { &avg2.text[..] };
 
     let probe = Probe { expected: "SELECT AVG(t.`score`) FROM `users` AS t" };
     let row: Result<Option<Option<test::Decimal>>, Failure> = (move avg2).fetch_optional(&probe);

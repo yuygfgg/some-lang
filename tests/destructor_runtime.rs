@@ -18,10 +18,11 @@ fn returns(source: &str, expected: &[u8]) {
 fn container_cleanup_runs_outer_then_live_elements_once() {
     returns(
         r#"
+import /fmt/raw as out;
 struct Elem { n: i64; }
-drop(e: &mut Elem) { print_i64((*e).n); }
+drop(e: &mut Elem) { out::write_i64((*e).n); }
 struct Owner { values: Array<Elem>; }
-drop(o: &mut Owner) { print("O"); }
+drop(o: &mut Owner) { out::write_bytes("O"); }
 fn main() -> void {
     let @a: Array<Elem> = [Elem { n: 1 }, Elem { n: 2 }];
     clear(&mut a);
@@ -37,12 +38,13 @@ fn main() -> void {
 fn nested_hook_can_update_a_reference_before_loan_cleanup() {
     returns(
         r#"
+import /fmt/raw as out;
 struct Guard { count: &mut i64; }
 drop(g: &mut Guard) { *(*g).count += 1; }
 fn main() -> void {
     let @n: i64 = 3;
     { let guard = boxed(Guard { count: &mut n }); }
-    print_i64(n);
+    out::write_i64(n);
 }"#,
         b"4",
     );
@@ -52,11 +54,12 @@ fn main() -> void {
 fn active_callback_can_spawn_and_join_another_worker() {
     returns(
         r#"
+import /fmt/raw as out;
 struct Guard { n: i64; }
 drop(g: &mut Guard) {
-    let t = spawn(|| { print("w"); });
+    let t = spawn(|| { out::write_bytes("w"); });
     join(move t);
-    print_i64((*g).n);
+    out::write_i64((*g).n);
 }
 fn main() -> void { let g = Guard { n: 2 }; drop g; }
 "#,
@@ -68,13 +71,14 @@ fn main() -> void { let g = Guard { n: 2 }; drop g; }
 fn worker_releases_its_owned_capture_before_join_completes() {
     returns(
         r#"
+import /fmt/raw as out;
 struct Guard { n: i64; }
-drop(g: &mut Guard) { print_i64((*g).n); }
+drop(g: &mut Guard) { out::write_i64((*g).n); }
 fn main() -> void {
     let g = Guard { n: 7 };
-    let worker = spawn(|| with (guard = move g) { print_i64(guard.n); });
+    let worker = spawn(|| with (guard = move g) { out::write_i64(guard.n); });
     join(move worker);
-    print("|");
+    out::write_bytes("|");
 }"#,
         b"77|",
     );
@@ -84,10 +88,11 @@ fn main() -> void {
 fn abort_from_outer_destructor_stops_nested_cleanup() {
     match execute(
         r#"
+import /fmt/raw as out;
 struct Child {}
-drop(c: &mut Child) { print("child"); }
+drop(c: &mut Child) { out::write_bytes("child"); }
 struct Parent { child: Child; }
-drop(p: &mut Parent) { print("parent"); abort(); }
+drop(p: &mut Parent) { out::write_bytes("parent"); abort(); }
 fn main() -> void { let p = Parent { child: Child {} }; }
 "#,
     ) {
@@ -99,15 +104,16 @@ fn main() -> void { let p = Parent { child: Child {} }; }
 #[test]
 fn assignment_evaluates_rhs_before_old_value_cleanup() {
     let definitions = r#"
+import /fmt/raw as out;
 struct Token { n: i64; }
-drop(t: &mut Token) { print_i64((*t).n); }
-fn make() -> Token { print("r"); Token { n: 2 } }
-fn failing() -> Token { print("r"); abort(); }
+drop(t: &mut Token) { out::write_i64((*t).n); }
+fn make() -> Token { out::write_bytes("r"); Token { n: 2 } }
+fn failing() -> Token { out::write_bytes("r"); abort(); }
 "#;
     returns(
         &format!(
             "{definitions} fn main() -> void {{
-        let @t = Token {{ n: 1 }}; t = make(); print(\"|\"); }}"
+        let @t = Token {{ n: 1 }}; t = make(); out::write_bytes(\"|\"); }}"
         ),
         b"r1|2",
     );
@@ -131,12 +137,13 @@ fn failing() -> Token { print("r"); abort(); }
 fn assignment_through_the_same_slot_transfers_its_existing_obligation() {
     returns(
         r#"
+import /fmt/raw as out;
 struct T { n: i64; }
-drop(t: &mut T) { print_i64((*t).n); }
+drop(t: &mut T) { out::write_i64((*t).n); }
 fn main() -> void {
     let @t = T { n: 8 };
     t = move t;
-    print("|");
+    out::write_bytes("|");
 }"#,
         b"|8",
     );
@@ -146,10 +153,11 @@ fn main() -> void {
 fn partial_construction_only_drops_initialized_members() {
     returns(
         r#"
+import /fmt/raw as out;
 struct Inner { n: i64; }
-drop(i: &mut Inner) { print_i64((*i).n); }
+drop(i: &mut Inner) { out::write_i64((*i).n); }
 struct Outer { first: Inner; missing: Inner; }
-drop(o: &mut Outer) { print("whole"); }
+drop(o: &mut Outer) { out::write_bytes("whole"); }
 fn main() -> void {
     let @o: Outer;
     o.first = Inner { n: 4 };

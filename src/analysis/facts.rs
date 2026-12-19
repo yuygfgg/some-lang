@@ -379,14 +379,14 @@ impl fmt::Display for GroupMask {
 
 /// The identity of one element-family member consumed by a dynamic index move.
 ///
-/// A provably constant index is identified by its value. Any other index keeps
-/// the index local as its identity: the same local denotes the same member, and
-/// two different locals are not assumed distinct unless their prepared constant
-/// values differ.
+/// Constants identify absolute or view-relative indices. A dynamic key
+/// identifies the evaluated index only within the current body.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum FamilyMemberKey {
     /// A provably constant element index.
     Constant(u64),
+    /// A constant index relative to an immutable slice parameter.
+    Relative(SlotId, u64),
     /// An index supplied by one body local.
     Dynamic(LocalId),
     /// The position in the parent array is unknown after a view or layout change.
@@ -398,8 +398,18 @@ impl FamilyMemberKey {
         index.map_or(Self::Dynamic(local), Self::Constant)
     }
 
+    /// A boundary cannot transport a body-local index or descriptor identity.
+    pub(super) fn outside_body(self) -> Self {
+        match self {
+            Self::Dynamic(_) | Self::Relative(..) => Self::Unknown,
+            other => other,
+        }
+    }
+
     pub(super) fn shifted(self, offset: Option<u64>) -> Self {
         match (self, offset) {
+            // Parameter identities are local to one activation.
+            (Self::Relative(..), _) => Self::Unknown,
             (_, Some(0)) => self,
             (Self::Constant(index), Some(start)) => index
                 .checked_add(start)
@@ -413,6 +423,7 @@ impl fmt::Display for FamilyMemberKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FamilyMemberKey::Constant(index) => write!(f, "Constant({index})"),
+            FamilyMemberKey::Relative(view, index) => write!(f, "Relative({view}, {index})"),
             FamilyMemberKey::Dynamic(local) => write!(f, "Dynamic({local})"),
             FamilyMemberKey::Unknown => f.write_str("Unknown"),
         }
@@ -447,6 +458,9 @@ pub enum MayFact {
     LiveLoan(LoanRoleId),
     /// A returned reborrow keeps its exclusive lender suspended.
     SuspendsExclusive(LoanRoleId),
+    /// Start of a slice reborrow in this activation's coordinates. A missing
+    /// index is an explicit unknown, so a join retains every possibility.
+    ViewOffset(LoanRoleId, crate::ids::BodyId, Option<u64>),
     /// Protection on an exclusive access path, including a forwarded reborrow.
     DropGuard(LoanRoleId, DropGuard),
     /// A slot retains a loan. An optional summary describes the public
@@ -512,6 +526,7 @@ impl MayFact {
             | Self::NeedsAddress(loan, _)
             | Self::NeedsLifetime(loan, _)
             | Self::SuspendsExclusive(loan)
+            | Self::ViewOffset(loan, ..)
             | Self::DropGuard(loan, _)
             | Self::RestoreOnEnd(loan, _) => ending.contains(loan),
             Self::Parent(child, parent) => ending.contains(child) || ending.contains(parent),
@@ -620,6 +635,9 @@ impl fmt::Display for MayFact {
             MayFact::Depends(slot, target) => write!(f, "Depends({slot}, {target})"),
             MayFact::LiveLoan(loan) => write!(f, "LiveLoan({loan})"),
             MayFact::SuspendsExclusive(loan) => write!(f, "SuspendsExclusive({loan})"),
+            MayFact::ViewOffset(loan, scope, offset) => {
+                write!(f, "ViewOffset({loan}, {scope}, {offset:?})")
+            }
             MayFact::DropGuard(loan, guard) => write!(f, "DropGuard({loan}, {guard:?})"),
             MayFact::HeldBy(loan, slot, None) => write!(f, "HeldBy({loan}, {slot})"),
             MayFact::HeldBy(loan, slot, Some(summary)) => {
@@ -685,6 +703,8 @@ pub enum MustFact {
     BoolValue(SlotId, bool),
     /// A slot is definitely vacant.
     Vacant(SlotId),
+    /// The owned box chain ends at a vacant cell of this type.
+    VacantPayload(SlotId, TypeId),
     /// A prepared aggregate field slot is definitely initialized.
     FieldFull(SlotId),
     /// A prepared aggregate field slot is definitely vacant.
@@ -815,6 +835,7 @@ impl fmt::Display for MustFact {
             }
             MustFact::BoolValue(slot, value) => write!(f, "BoolValue({slot}, {value})"),
             MustFact::Vacant(slot) => write!(f, "Vacant({slot})"),
+            MustFact::VacantPayload(slot, ty) => write!(f, "VacantPayload({slot}, {ty})"),
             MustFact::FieldFull(slot) => write!(f, "FieldFull({slot})"),
             MustFact::FieldVacant(slot) => write!(f, "FieldVacant({slot})"),
             MustFact::CaptureReady(slot) => write!(f, "CaptureReady({slot})"),

@@ -246,6 +246,22 @@ pub fn finalize_program(
         VerificationStatus::SkippedRecoveryOnly
     };
 
+    // Liveness reads verified control flow and the declared field layout.
+    // It leaves the frame states and scope cleanup sets intact.
+    if diagnostics.is_empty() {
+        let proofs = super::symbolic::ProofSession::default();
+        for body in &mut typed_bodies {
+            super::liveness::end_dead_loans(
+                body,
+                definitions,
+                types,
+                &constants,
+                &cleanup_sets,
+                &proofs,
+            );
+        }
+    }
+
     let (diagnostics, diagnostic_origins) = diagnostics.into_parts();
     FinalizeOutput {
         bodies: typed_bodies,

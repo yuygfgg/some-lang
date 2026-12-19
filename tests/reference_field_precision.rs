@@ -16,6 +16,7 @@ const RECORD: &str = "struct R { a: i64; b: i64; }\n";
 #[test]
 fn subslices_of_stored_references_borrow_the_underlying_data() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Cursor { data: &[u8]; pos: usize; }
         fn suffix(c: &mut Cursor) -> &[u8] { &(*c).data[(*c).pos..] }
@@ -24,7 +25,7 @@ fn subslices_of_stored_references_borrow_the_underlying_data() {
             let @out = array::<Option<&[u8]>>();
             let @c = Cursor { data: s, pos: 1 };
             let tail = suffix(&mut c);
-            print_i64(c.pos as i64);
+            out::write_i64(c.pos as i64);
             push(&mut out, first(&c));
             push(&mut out, Option::Some(tail));
             move out
@@ -32,7 +33,7 @@ fn subslices_of_stored_references_borrow_the_underlying_data() {
         fn main() -> void {
             let bytes: Array<u8> = [97, 98, 99];
             for (item in collect(&bytes[..])) {
-                print(item.unwrap());
+                out::write_bytes(item.unwrap());
             }
         }
     "#;
@@ -44,6 +45,7 @@ fn stored_reference_views_outlive_the_descriptor_but_not_the_owner() {
     let view = |action| {
         format!(
             r#"
+            import /fmt/raw as out;
             struct View {{ data: &[u8]; }}
             fn main() -> void {{
                 let @bytes: Array<u8> = [97, 98, 99];
@@ -53,7 +55,7 @@ fn stored_reference_views_outlive_the_descriptor_but_not_the_owner() {
                 drop r;
                 drop v;
                 {action}
-                print(suffix);
+                out::write_bytes(suffix);
             }}
             "#
         )
@@ -65,13 +67,14 @@ fn stored_reference_views_outlive_the_descriptor_but_not_the_owner() {
     rejected(
         "owned_field.lang",
         r#"
+        import /fmt/raw as out;
         struct Owner { data: Array<u8>; }
         fn part(s: &Owner) -> &[u8] { &(*s).data[..] }
         fn bad() -> &[u8] {
             let s = Owner { data: [97, 98] };
             part(&s)
         }
-        fn main() -> void { print(bad()); }
+        fn main() -> void { out::write_bytes(bad()); }
         "#,
     );
 }
@@ -218,7 +221,8 @@ fn variant_payload_fields_move_through_a_reference() {
 fn borrowed_variant_payload_can_be_passed_to_another_function() {
     accepted(
         "deref_variant_payload_call.lang",
-        "enum Choice { Number(i64), Owned(Box<i64>), Empty }\n\
+        "import /fmt/raw as out;\n\
+         enum Choice { Number(i64), Owned(Box<i64>), Empty }\n\
          fn read(value: &i64) -> i64 { *value }\n\
          fn inspect(value: &Choice) -> i64 {\n\
              match (value) {\n\
@@ -230,8 +234,8 @@ fn borrowed_variant_payload_can_be_passed_to_another_function() {
          fn main() -> void {\n\
              let owned = Choice::Owned(boxed(7));\n\
              let empty = Choice::Empty;\n\
-             print_i64(inspect(&owned));\n\
-             print_i64(inspect(&empty));\n\
+             out::write_i64(inspect(&owned));\n\
+             out::write_i64(inspect(&empty));\n\
          }\n",
     );
 }
@@ -369,19 +373,20 @@ fn boundary_exit_preserves_caller_target_siblings() {
 #[test]
 fn each_dereference_uses_the_reference_that_lends_its_target() {
     let source = r#"
+        import /fmt/raw as out;
         struct Pair { left: Box<i64>; right: Box<i64>; }
         fn update(p: &mut &mut Pair) -> void {
             let old = move (**p).left;
             (**p).left = boxed(7);
-            print_i64(*old);
+            out::write_i64(*old);
         }
         fn main() -> void {
             let @pair = Pair { left: boxed(4), right: boxed(2) };
             let @inner = &mut pair;
             update(&mut inner);
             drop inner;
-            print_i64(*pair.left);
-            print_i64(*pair.right);
+            out::write_i64(*pair.left);
+            out::write_i64(*pair.right);
         }
     "#;
     assert_eq!(program::run("nested_ref.lang", source), b"472");
@@ -395,7 +400,8 @@ fn each_dereference_uses_the_reference_that_lends_its_target() {
 fn a_loan_at_either_level_suspends_conflicting_access() {
     let source = |body: &str| {
         format!(
-            "fn main() -> void {{
+            "import /fmt/raw as out;
+        fn main() -> void {{
             let @n: i64 = 41;
             let @inner = &mut n;
             let outer = &mut inner;
@@ -406,16 +412,16 @@ fn a_loan_at_either_level_suspends_conflicting_access() {
     assert_eq!(
         program::run(
             "reborrow.lang",
-            &source("let child = &mut **outer; *child += 1; drop child; print_i64(**outer);")
+            &source("let child = &mut **outer; *child += 1; drop child; out::write_i64(**outer);")
         ),
         b"42"
     );
     for body in [
-        "*inner = 0; print_i64(**outer);",
-        "let child = &mut *outer; print_i64(**outer); **child += 1;",
-        "let child = &*outer; **outer = 0; print_i64(**child);",
-        "let child = &mut **outer; **outer = 0; print_i64(*child);",
-        "let child = &**outer; **outer = 0; print_i64(*child);",
+        "*inner = 0; out::write_i64(**outer);",
+        "let child = &mut *outer; out::write_i64(**outer); **child += 1;",
+        "let child = &*outer; **outer = 0; out::write_i64(**child);",
+        "let child = &mut **outer; **outer = 0; out::write_i64(*child);",
+        "let child = &**outer; **outer = 0; out::write_i64(*child);",
     ] {
         rejected("suspended_ref.lang", &source(body));
     }

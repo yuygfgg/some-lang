@@ -169,6 +169,7 @@ Use [`address`](#address) to accept only numeric input.
 **Example — check the port on all local addresses**
 
 ```some-lang
+import /fmt as fmt;
 import /net as net;
 import /unwrap;
 
@@ -177,7 +178,7 @@ fn main() -> void {
     for (addr in &results[..]) {
         if (net::port(addr) != 8080) { abort(); }
     }
-    print("resolved\n");
+    @(fmt::println) { "resolved" };
 }
 ```
 
@@ -217,6 +218,7 @@ candidate accepts the connection.
 **Example — connect by name to a local listener**
 
 ```some-lang
+import /fmt as fmt;
 import /io as io;
 import /net as net;
 import /unwrap;
@@ -227,10 +229,10 @@ fn main() -> void {
     let local = net::local_addr(&listener).unwrap();
     let client = net::connect_host("localhost", net::port(&local)).unwrap();
     let server = net::accept(&listener).unwrap();
-    io::write_all(net::descriptor(&client), "ok\n").unwrap();
-    let @buf: [u8; 3] = [0, 0, 0];
+    io::write_all(net::descriptor(&client), "ok").unwrap();
+    let @buf: [u8; 2] = [0, 0];
     io::read_exact(net::descriptor(&server), &mut buf[..]).unwrap();
-    print(&buf[..]);
+    @(fmt::println) { &buf[..] };
 }
 ```
 

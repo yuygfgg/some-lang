@@ -45,12 +45,13 @@ Copy a slice to the end of an array.
 **Example — extend a message**
 
 ```some-lang
+import /fmt as fmt;
 import /bytes as b;
 
 fn main() -> void {
     let @msg = b::copy("id=");
-    b::append(&mut msg, "42\n");
-    print(&msg[..]);
+    b::append(&mut msg, "42");
+    @(fmt::println) { &msg[..] };
 }
 ```
 
@@ -101,6 +102,7 @@ no match. An empty sequence matches at zero.
 **Example — inspect a field name**
 
 ```some-lang
+import /fmt as fmt;
 import /bytes as b;
 import /unwrap;
 
@@ -109,8 +111,7 @@ fn main() -> void {
     let i = b::find(field, "=").unwrap();
     let name = &field[..i];
     if (b::equal(name, "size") && b::compare(name, "type") < 0) {
-        print(&field[i + 1..]);
-        print("\n");
+        @(fmt::println) { &field[i + 1..] };
     }
 }
 ```
@@ -175,16 +176,16 @@ integer that exceeds the field returns `false` and leaves `dst` unchanged.
 **Example — read the same two bytes in both orders**
 
 ```some-lang
+import /fmt as fmt;
 import /bytes as b;
 import /unwrap;
 
 fn main() -> void {
     let @field: [u8; 2] = [0, 0];
     if (!b::write_be(&mut field[..], 258)) { abort(); }
-    print_i64(b::read_be(&field[..]).unwrap() as i64);
-    print(" ");
-    print_i64(b::read_le(&field[..]).unwrap() as i64);
-    print("\n");
+    let big = b::read_be(&field[..]).unwrap();
+    let little = b::read_le(&field[..]).unwrap();
+    @(fmt::println) { "{} {}", big, little };
 }
 ```
 

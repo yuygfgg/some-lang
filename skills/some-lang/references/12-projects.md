@@ -29,14 +29,14 @@ export fn read(g: &Gauge) -> i64 = .read { (*g).n }
 `main.lang` in the same directory uses only the public interface.
 
 ```some-lang
+import /fmt as fmt;
 import ./gauge as g;
 
 fn main() -> void {
     match (g::create(7)) {
-        Option::Some(item) => { print_i64(item.g::read()); },
-        Option::None => { print("invalid"); },
+        Option::Some(item) => { @(fmt::println) { item.g::read() }; },
+        Option::None => { @(fmt::println) { "invalid" }; },
     }
-    print("\n");
 }
 ```
 
@@ -64,7 +64,7 @@ The import prefix selects the module source. Use `./` for a file next to the imp
 
 | Import form | Resolution rule |
 | --- | --- |
-| `import /fmt as fmt;` | Imports a [standard library module](../SKILL.md#standard-library). Common operations such as `clone` and `print` are visible by default |
+| `import /fmt as fmt;` | Imports a [standard library module](../SKILL.md#standard-library). Use `@(fmt::println)` to write a line. The prelude supplies `clone` without an import |
 | `import ./gauge;`, `import ../gauge;` | Resolved relative to the current file's directory, omitting the `.lang` suffix. Without an alias, exported names are used directly |
 | `import gauge as g;` | Requires a package export named `gauge`. Use `g::create(7)` to call the imported function. |
 | `export import ./gauge as g;` | Re-exports the module as a namespace. Omitting the alias re-exports public names directly |
@@ -161,7 +161,7 @@ Save the following program as `main.lang` in another empty directory. This examp
 fn main() -> void {
     let a = [7];
     let b = move a;
-    print_i64(a[0]);
+    let _ = a[0];
 }
 ```
 
@@ -169,17 +169,68 @@ Run `some-lang check main.lang` to see the following message. Some paths and mar
 
 ```text
 error[C005]: cannot read this value because it has already been moved
-  --> main.lang:4:15
-4 |     print_i64(a[0]);
+  --> main.lang:4:13
+4 |     let _ = a[0];
   = related: main.lang:3:13: value moved here
 3 |     let b = move a;
 ```
 
-The two locations in the diagnostic correspond to the invalid read and the earlier move. Line 2 binds the array to `a`, and line 3 transfers ownership to `b` with `move a`. The move itself is valid, but from that point on `a` no longer holds the original array. Line 4 therefore fails while computing `a[0]` for `print_i64`.
+The two locations in the diagnostic correspond to the invalid read and the earlier move. Line 2 binds the array to `a`, and line 3 transfers ownership to `b` with `move a`. The move itself is valid, but from that point on `a` no longer holds the original array. Line 4 still has to read `a[0]` before it can discard the value.
 
 To fix the error, first inspect the failing expression, then trace the ownership changes using the location marked `related`. If the array only needs to be read, change `a[0]` to `b[0]`. If both variables must hold independently modifiable data, clone the array on line 3.
 
 For a longer program, keep the failing call and the values it depends on, replace file reads with literals, and reduce a loop count from one hundred to two. After each change, confirm that the original diagnostic still appears. If deleting a statement makes the error disappear, restore that statement and check which value's ownership or borrow state it changed.
+
+### Checking a possible counterexample
+
+The compiler can suggest an input that leaves a variable uninitialized.
+The two conditions below miss one integer.
+
+```some-lang error=C004
+fn classify(n: i64) -> i64 {
+    let @code: i64;
+    if (n < 0) { code = 1; }
+    if (n > 0) { code = 2; }
+    code
+}
+
+fn main() -> void { let _ = classify(0); }
+```
+
+The note gives `n = 0`. Neither assignment runs for that input. The read
+of `code` then fails the initialization check.
+
+Change only `classify(0)` to `classify(1)`. Now `main` passes 1, so the
+second assignment would run. The compiler still reports C004 because
+it checks `classify` for the full range of `i64` in this example. The
+suggested input `n = 0` shows the gap in `classify`.
+
+To cover every integer, change the second condition to `n >= 0`.
+
+Some arguments do affect the check inside a function. For example, the
+compiler can track a known Boolean argument across a call.
+
+```some-lang
+import /fmt as fmt;
+
+fn report(ready: bool) -> i64 {
+    let @value: i64;
+    if (ready) { value = 1; }
+    value
+}
+
+fn main() -> void {
+    let result = report(true);
+    @(fmt::println) { result };
+}
+```
+
+```output
+1
+```
+
+Here the compiler knows that the assignment runs. Change `report(true)`
+to `report(false)` to see C004 with `ready = false`.
 
 ### Common Diagnostics
 

@@ -67,7 +67,7 @@ Access standard output.
 
 `fn stdout() -> Fd`
 
-**Returns** — An `Fd` for descriptor 1, shared with `print` and `fmt::println`.
+**Returns** — An `Fd` for descriptor 1, also used by [`@(fmt::println)`](../fmt/README.md#println).
 
 ### `stderr`
 
@@ -323,6 +323,7 @@ descriptor does not support this operation.
 Run this example in an empty directory. It creates or replaces `record`.
 
 ```some-lang
+import /fmt as fmt;
 import /io as io;
 import /unwrap;
 
@@ -334,8 +335,7 @@ fn main() -> void {
     io::write_all(fd, "id").unwrap();
     io::set_len(&file, io::position(&file).unwrap()).unwrap();
     io::sync_all(&file).unwrap();
-    print_i64(io::length(&file).unwrap());
-    print("\n");
+    @(fmt::println) { io::length(&file).unwrap() };
 }
 ```
 
@@ -411,6 +411,7 @@ The cursor cannot replay bytes already consumed.
 **Example — handle a line split across refills**
 
 ```some-lang
+import /fmt as fmt;
 import /io as io;
 import /unwrap;
 
@@ -419,10 +420,10 @@ fn main() -> void {
     let @reader = io::buf_reader(io::stdin(), &mut buf[..]).unwrap();
     let @initial: [u8; 1] = [0];
     let n = io::read_buffered(&mut reader, &mut initial[..]).unwrap();
-    print(&initial[..n]);
+    io::write_all(io::stdout(), &initial[..n]).unwrap();
     while (true) {
         match (io::read_line(&mut reader).unwrap()) {
-            Option::Some(line) => { print(&line[..]); print("\n"); },
+            Option::Some(line) => { @(fmt::println) { &line[..] }; },
             Option::None => { break; },
         }
     }

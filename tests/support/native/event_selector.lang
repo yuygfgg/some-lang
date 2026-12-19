@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /wait as w;
 import /unwrap;
 
@@ -7,8 +8,8 @@ extern "C" fn extension_result() -> i64 model { model_unknown::<i64>() }
 
 fn print_index(index: Option<usize>) -> void {
     match (index) {
-        Option::Some(n) => { print_i64(n as i64); },
-        Option::None => { print_i64(-1); },
+        Option::Some(n) => { out::write_i64(n as i64); },
+        Option::None => { out::write_i64(-1); },
     }
 }
 
@@ -42,7 +43,7 @@ fn main() -> void {
     let trigger = spawn(|| unsafe { extension_trigger(); });
     w::wait(&done);
     join(move trigger);
-    print_i64(unsafe { extension_result() });
+    out::write_i64(unsafe { extension_result() });
 
     let pending = w::event();
     let deadline = w::after_ms(5);

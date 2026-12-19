@@ -39,6 +39,7 @@ use `import /iter as it;` to distinguish the two `map` functions.
 **Example — queue the first occurrence of each item**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -49,8 +50,7 @@ fn main() -> void {
         if (seen.insert(item)) { pending.push_back(item); }
     }
     while (!pending.is_empty()) {
-        print_i64(pending.pop_front().unwrap());
-        print("\n");
+        @(fmt::println) { pending.pop_front().unwrap() };
     }
 }
 ```
@@ -71,6 +71,7 @@ to `record` releases its guard before the parent waits for the child.
 **Example — count two readings with the same key**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /sync;
 import /unwrap;
@@ -90,8 +91,7 @@ fn main() -> void {
     record(&counts, 7);
     join(move child);
     let @guard = counts.lock();
-    print_i64(*(*guard.value()).get(7).unwrap());
-    print("\n");
+    @(fmt::println) { *(*guard.value()).get(7).unwrap() };
 }
 ```
 

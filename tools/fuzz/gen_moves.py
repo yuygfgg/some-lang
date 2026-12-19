@@ -9,7 +9,7 @@ from pathlib import Path
 import harness
 
 
-PREAMBLE = "struct S { a: i64; b: i64; }\nstruct N { p: Box<i64>; }\n"
+PREAMBLE = "import /fmt/raw as out;\nstruct S { a: i64; b: i64; }\nstruct N { p: Box<i64>; }\n"
 
 BASES = {
     "box_i": "let @b = boxed(1);",
@@ -36,7 +36,7 @@ MOVES = {
 }
 
 USES = {
-    "box_i": ["let _ = *b", "let _ = b", "*b = 5", "b = boxed(3)", "drop b", "print_i64(*b)", "print_i64(b.0)"],
+    "box_i": ["let _ = *b", "let _ = b", "*b = 5", "b = boxed(3)", "drop b", "out::write_i64(*b)", "out::write_i64(b.0)"],
     "box_t": ["let _ = *b", "let _ = (*b).0", "let _ = b", "(*b).0 = 5", "drop b"],
     "box_s": ["let _ = *b", "let _ = (*b).a", "let _ = b", "(*b).a = 5", "drop b"],
     "tuple": ["let _ = t", "let _ = t.0", "t.0 = 5", "drop t"],
@@ -63,7 +63,7 @@ def main() -> int:
     {declaration}
     let q = {move};
     {use};
-    print_i64(0);
+    out::write_i64(0);
 }}
 """.format(declaration=declaration, move=move, use=use)
                 digest = hashlib.sha1((base + move + use).encode("utf-8")).hexdigest()[:8]

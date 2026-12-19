@@ -42,8 +42,9 @@ fn completing_a_record_field_by_field_checks_its_hook_before_storage_erases_the_
     ] {
         rejected(
             &format!(
-                "struct R {{ n: i64; }}
-                 drop(r: &mut R) {{ let n = move (*r).n; print_i64((*r).n); }}
+                "import /fmt/raw as out;
+                 struct R {{ n: i64; }}
+                 drop(r: &mut R) {{ let n = move (*r).n; out::write_i64((*r).n); }}
                  fn main() -> void {{ let @r: R; r.n = 42; {cleanup} }}"
             ),
             "field of a value with a destructor",
@@ -54,8 +55,9 @@ fn completing_a_record_field_by_field_checks_its_hook_before_storage_erases_the_
 #[test]
 fn completing_a_nested_record_checks_its_hook_before_the_outer_record_is_complete() {
     rejected(
-        "struct Inner { n: i64; }
-         drop(r: &mut Inner) { let n = move (*r).n; print_i64((*r).n); }
+        "import /fmt/raw as out;
+         struct Inner { n: i64; }
+         drop(r: &mut Inner) { let n = move (*r).n; out::write_i64((*r).n); }
          struct Outer { inner: Inner; missing: i64; }
          fn main() -> void { let @o: Outer; o.inner.n = 42; }",
         "field of a value with a destructor",

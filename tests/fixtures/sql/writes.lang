@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /sql;
 import /sqlite as db;
 import /string as str;
@@ -13,13 +14,13 @@ struct Sample { group_id: i64; active: bool; amount: f64; data: Option<Array<u8>
 fn items_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let table = db::table::<Item>();
     let create = table.create_if_not_exists(|i| i.id);
-    print(&create.text[..]); print("\n");
+    @(fmt::println) { &create.text[..] };
     let _ = (move create).execute(conn)?;
 
     let @name = str::from("Kim's").unwrap();
     let first = table.insert(|i| i.order, &name);
     name.str::push_str(" later").unwrap();
-    print(&first.text[..]); print("\n");
+    @(fmt::println) { &first.text[..] };
     if ((move first).execute(conn)? != 1 || db::last_insert_rowid(conn)? != 1) { abort(); }
 
     let missing: Option<i64> = Option::None;
@@ -35,7 +36,7 @@ fn items_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
 
     let limit = 2;
     let remove = table.delete_where(|i| i.id.le(limit).and(i.order.ne("Kim's")));
-    print(&remove.text[..]); print("\n");
+    @(fmt::println) { &remove.text[..] };
     if ((move remove).execute(conn)? != 1) { abort(); }
     if (table.delete_where(|i| i.id.eq(2)).execute(conn)? != 0) { abort(); }
     let remaining = items(db::SQLite {}).count().fetch_optional(conn)?.unwrap();
@@ -46,7 +47,7 @@ fn items_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
 fn schema_test(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let table = db::table::<Sample>();
     let create = table.create_if_not_exists(|s| (s.group_id, s.active));
-    print(&create.text[..]); print("\n");
+    @(fmt::println) { &create.text[..] };
     let _ = (move create).execute(conn)?;
     let _ = table.insert(|s| (s.group_id, s.active, s.amount), (1, true, 2.5)).execute(conn)?;
     let duplicate = table.insert(|s| (s.group_id, s.active, s.amount), (1, true, 7.0));
@@ -69,6 +70,6 @@ fn main() -> void {
     let target = table_of::<Sample, preview::Preview>(preview::Preview {});
     let add = target.insert(|s| s.group_id, 4);
     let remove = target.delete_where(|s| s.group_id.eq(5));
-    print(&add.text[..]); print("\n");
-    print(&remove.text[..]); print("\n");
+    @(fmt::println) { &add.text[..] };
+    @(fmt::println) { &remove.text[..] };
 }

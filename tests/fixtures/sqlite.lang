@@ -1,3 +1,5 @@
+import /fmt as fmt;
+import /fmt/raw as out;
 import /sqlite as db;
 import /unwrap;
 
@@ -162,10 +164,10 @@ fn main() -> void {
         Result::Ok(_) => {},
         Result::Err(e) => {
             let message = db::error_message(&e);
-            print(&message[..]);
+            out::write_bytes(&message[..]);
             abort();
         },
     }
     compatibility();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

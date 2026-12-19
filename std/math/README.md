@@ -111,18 +111,18 @@ Compute the length of a two-dimensional vector.
 **Example — limit the length of a vector**
 
 ```some-lang
+import /fmt as fmt;
 import /math as m;
 
 fn main() -> void {
     let x: f32 = 3.0;
     let length = m::hypot(x, 4.0);
-    print_i64(m::clamp(length, 0.0, 4.0) as i64);
-    print("\n");
+    @(fmt::println) { m::clamp(length, 0.0, 4.0) };
 }
 ```
 
 ```output
-4
+4.0
 ```
 
 ## Powers and logarithms
@@ -197,17 +197,17 @@ Compute a decimal logarithm.
 **Example — double a quantity five times**
 
 ```some-lang
+import /fmt as fmt;
 import /math as m;
 
 fn main() -> void {
     let amount = 3.0 * m::exp2(5.0);
-    print_i64(amount as i64);
-    print("\n");
+    @(fmt::println) { amount };
 }
 ```
 
 ```output
-96
+96.0
 ```
 
 ## Angles
@@ -293,18 +293,18 @@ Compute the direction of a two-dimensional vector.
 **Example — find the direction in degrees**
 
 ```some-lang
+import /fmt as fmt;
 import /math as m;
 
 fn main() -> void {
     let radians = m::atan2(1.0, -1.0);
     let degrees = m::round(radians * 180.0 / m::pi());
-    print_i64(degrees as i64);
-    print("\n");
+    @(fmt::println) { degrees };
 }
 ```
 
 ```output
-135
+135.0
 ```
 
 ## Rounding
@@ -356,18 +356,16 @@ Round toward zero.
 **Example — compare rounding directions**
 
 ```some-lang
+import /fmt as fmt;
 import /math as m;
 
 fn main() -> void {
-    print_i64(m::round(-1.5) as i64);
-    print(" ");
-    print_i64(m::trunc(-1.5) as i64);
-    print("\n");
+    @(fmt::println) { "{} {}", m::round(-1.5), m::trunc(-1.5) };
 }
 ```
 
 ```output
--2 -1
+-2.0 -1.0
 ```
 
 ## Classification
@@ -419,10 +417,11 @@ Read the sign bit.
 **Example — detect an invalid square root**
 
 ```some-lang
+import /fmt as fmt;
 import /math as m;
 
 fn main() -> void {
-    if (m::is_nan(m::sqrt(-1.0))) { print("outside domain\n"); }
+    if (m::is_nan(m::sqrt(-1.0))) { @(fmt::println) { "outside domain" }; }
 }
 ```
 

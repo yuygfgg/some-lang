@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /bytes as bytes;
 import /fs as fs;
 import /io as io;
@@ -144,5 +145,5 @@ fn main() -> void {
     buffered();
     files();
     hosts();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

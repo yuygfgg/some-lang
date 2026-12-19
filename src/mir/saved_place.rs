@@ -190,6 +190,28 @@ fn aliases(body: &TypedBody, types: &TypeInterner) -> Aliases {
     }
 }
 
+/// Map a local to the inline storage that its references can reach. Calls
+/// can also write references through arguments. The caller must account for
+/// those escapes separately.
+pub(super) fn borrowed_locals(
+    body: &TypedBody,
+    types: &TypeInterner,
+    exposed: &BTreeSet<LocalId>,
+) -> BTreeMap<LocalId, BTreeSet<LocalId>> {
+    let mut result = BTreeMap::<_, BTreeSet<_>>::new();
+    for (holder, paths) in aliases(body, types) {
+        for path in paths {
+            let place = path.place;
+            if exposed.contains(&place.base)
+                && !place.projections.contains(&Projection::Dereference)
+            {
+                result.entry(holder).or_default().insert(place.base);
+            }
+        }
+    }
+    result
+}
+
 /// Direct calls translate the remaining path to the corresponding parameter.
 /// Opaque calls may invalidate any storage below their exclusive arguments.
 #[derive(Clone, Copy)]

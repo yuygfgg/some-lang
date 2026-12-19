@@ -222,6 +222,7 @@ fn float_output_round_trips_with_the_shortest_precision_across_all_exponents() {
 #[test]
 fn bit_cast_preserves_numeric_representations_in_both_directions() {
     let source = r#"
+        import /fmt/raw as out;
         fn round32(bits: u32) -> u32 {
             let f: f32 = bit_cast(bits);
             bit_cast(f)
@@ -238,7 +239,7 @@ fn bit_cast_preserves_numeric_representations_in_both_directions() {
             if (round32(0x80000000) != 0x80000000 || round32(0x7f801234) != 0x7f801234) { abort(); }
             if (round64(0x8000000000000000) != 0x8000000000000000) { abort(); }
             if (round64(0xfff8000000001234) != 0xfff8000000001234) { abort(); }
-            print("ok");
+            out::write_bytes("ok");
         }
     "#;
     let compiled = compile_source("bit_cast.lang", source).unwrap();
@@ -314,6 +315,7 @@ fn a_single_expression_prints_its_value_without_parsing_runtime_text() {
 fn format_evaluates_the_destination_and_arguments_once_before_writing() {
     let program = format_program(
         r###"
+        import /fmt/raw as out;
         import /fmt as __fmt_0;
         import /io as io;
         import /unwrap;
@@ -323,7 +325,7 @@ fn format_evaluates_the_destination_and_arguments_once_before_writing() {
             move out
         }
         fn step(n: &mut i64, amount: i64) -> i64 {
-            print("+");
+            out::write_bytes("+");
             *n += amount;
             *n
         }
@@ -410,16 +412,17 @@ const PEEKABLE: &str = r#"
 #[test]
 fn hidden_types_determine_struct_fields_enum_payloads_and_borrowed_results() {
     let source = format!(
-        r#"{PEEKABLE}
+        r#"import /fmt/raw as out;
+        {PEEKABLE}
         fn main() -> void {{
             let flag = true;
             let n: i64 = 9;
             let a = Peekable {{ inner: flag, cached: flag.peek_value() }};
             let b: Peekable<i64> = Peekable {{ inner: n, cached: n.peek_value() }};
-            print_i64(*peek(&a));
-            if (*peek(&b)) {{ print("t"); }}
+            out::write_i64(*peek(&a));
+            if (*peek(&b)) {{ out::write_bytes("t"); }}
             match (stash(flag)) {{
-                Entry::Stored(i, v) => print_i64(v),
+                Entry::Stored(i, v) => out::write_i64(v),
                 Entry::Empty => abort(),
             }}
         }}"#
@@ -432,12 +435,13 @@ fn hidden_types_determine_struct_fields_enum_payloads_and_borrowed_results() {
 #[test]
 fn borrowing_a_hidden_field_prevents_moving_its_owner() {
     let source = format!(
-        r#"{PEEKABLE}
+        r#"import /fmt/raw as out;
+        {PEEKABLE}
         fn main() -> void {{
             let p = Peekable {{ inner: true, cached: 42 }};
             let cached = peek(&p);
             let moved = move p;
-            print_i64(*cached);
+            out::write_i64(*cached);
         }}"#
     );
     let compiled = compile_source("loan.lang", &source).unwrap();
@@ -453,7 +457,8 @@ fn borrowing_a_hidden_field_prevents_moving_its_owner() {
 #[test]
 fn nested_nominal_bounds_use_source_arguments_before_expanding_the_layout() {
     let source = format!(
-        r#"{PEEKABLE}
+        r#"import /fmt/raw as out;
+        {PEEKABLE}
         struct Envelope<I:peek_value<Value = _>> {{ payload: I; cached: Value; }}
         impl peek_value<i64>(p: &Peekable<bool>) {{ (*p).cached }}
         impl peek_value<Peekable<bool>>(p: &u8) {{ Peekable {{ inner: true, cached: 21 }} }}
@@ -461,10 +466,10 @@ fn nested_nominal_bounds_use_source_arguments_before_expanding_the_layout() {
         fn main() -> void {{
             let p = Peekable {{ inner: true, cached: 12 }};
             let e = Envelope {{ payload: p, cached: 12 }};
-            print_i64(read(&e));
+            out::write_i64(read(&e));
             let n:u8 = 1;
             let nested = Envelope {{ payload:n, cached:n.peek_value() }};
-            print_i64(nested.cached.cached);
+            out::write_i64(nested.cached.cached);
         }}"#
     );
     let compiled = compile_source("nested.lang", &source).unwrap();
@@ -494,12 +499,13 @@ fn structural_copy_follows_associated_types_in_nested_nominal_fields() {
         }
     "#;
     let source = format!(
-        r#"{declarations}
+        r#"import /fmt/raw as out;
+        {declarations}
         fn main() -> void {{
             let cached = Cached::<bool> {{ value: 42 }};
             let nested = Nested::<bool> {{ inner: cached }};
             let result = generic(&nested);
-            print_i64(result.inner.value);
+            out::write_i64(result.inner.value);
         }}"#
     );
     let compiled = compile_source("associated_copy.lang", &source).unwrap();
@@ -529,12 +535,13 @@ fn inferred_constructors_check_bounds_and_determine_unused_hidden_layouts() {
         struct Holder<T:size<Item = _>> { value:T; }
     "#;
     let source = format!(
-        r#"{declarations}
+        r#"import /fmt/raw as out;
+        {declarations}
         fn main()->void {{
             let v = Saved::Value(true);
-            match(v) {{ Saved::Value(x)=>print_i64(size(&x)), Saved::Other(x)=>print_i64(x), Saved::Empty=>abort() }}
+            match(v) {{ Saved::Value(x)=>out::write_i64(size(&x)), Saved::Other(x)=>out::write_i64(x), Saved::Empty=>abort() }}
             let e = Saved::Empty::<bool>;
-            match(e) {{ Saved::Empty=>print("e"), _=>abort() }}
+            match(e) {{ Saved::Empty=>out::write_bytes("e"), _=>abort() }}
         }}"#
     );
     let program = compile_source("enum_layout.lang", &source).unwrap();
@@ -561,11 +568,12 @@ fn inferred_constructors_check_bounds_and_determine_unused_hidden_layouts() {
 #[test]
 fn borrowed_literal_infers_a_slice_receiver() {
     let source = r#"
+        import /fmt/raw as out;
         interface<T> fn count(x: T) -> usize = .count;
         impl count(x: &[i64]) { len(x) }
         fn main() -> void {
             let xs = &[1, 2];
-            print_i64(xs.count() as i64);
+            out::write_i64(xs.count() as i64);
         }
     "#;
     let compiled = compile_source("slice.lang", source).unwrap();
@@ -576,6 +584,7 @@ fn borrowed_literal_infers_a_slice_receiver() {
 #[test]
 fn projected_callable_field_supplies_the_dynamic_argument_type() {
     let source = r#"
+        import /fmt/raw as out;
         interface<T> fn measure(x:&T)->i64;
         impl measure(x:&i64){ *x }
         struct Hooks { read:fn(&dyn measure)->i64; }
@@ -584,7 +593,7 @@ fn projected_callable_field_supplies_the_dynamic_argument_type() {
         fn main()->void {
             let svc=Service { hooks:Hooks {read:read} };
             let n=8;
-            print_i64(svc.hooks.read(&n));
+            out::write_i64(svc.hooks.read(&n));
         }
     "#;
     let program = compile_source("field.lang", source).unwrap();

@@ -92,11 +92,12 @@ fn analysis_keeps_successful_checks_silent() {
 
 #[test]
 fn nested_borrow_conflict_reports_both_borrows_at_the_source() {
-    let text = r#"fn clash<T>(value: T) -> void {
+    let text = r#"import /fmt/raw as out;
+fn clash<T>(value: T) -> void {
     let @x: i64 = 0;
     let a = &mut x;
     let b = &mut x;
-    print_i64(*a + *b);
+    out::write_i64(*a + *b);
 }
 fn main() -> void {
     match (parse_i64("7")) {
@@ -131,11 +132,12 @@ fn main() -> void {
 #[test]
 fn an_indirect_call_follows_the_borrowed_array_to_its_callback() {
     let source = TempSource::new(
-        "fn invoke(fs: &mut [fn() -> void]) -> void {
+        "import /fmt/raw as out;
+fn invoke(fs: &mut [fn() -> void]) -> void {
     fs[0]();
 }
 fn main() -> void {
-    let @fs: [fn() -> void; 1] = [|| print(\"ok\")];
+    let @fs: [fn() -> void; 1] = [|| out::write_bytes(\"ok\")];
     invoke(&mut fs[..]);
 }",
     );

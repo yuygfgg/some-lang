@@ -38,11 +38,12 @@ Times before the epoch have negative values.
 **Example — compare an expiration time in seconds with a timestamp in milliseconds**
 
 ```some-lang
+import /fmt as fmt;
 import /time as time;
 
 fn main() -> void {
     let expires = time::unix_seconds() + 3600;
-    if (time::unix_ms() < expires * 1000) { print("valid\n"); }
+    if (time::unix_ms() < expires * 1000) { @(fmt::println) { "valid" }; }
 }
 ```
 
@@ -84,13 +85,14 @@ other tasks. Two readings within one clock tick can give zero.
 **Example — measure a timer wait**
 
 ```some-lang
+import /fmt as fmt;
 import /time as time;
 import /wait as wait;
 
 fn main() -> void {
     let started = time::now();
     wait::sleep_ms(10);
-    if (time::elapsed_ns(started) > 0) { print("timer completed\n"); }
+    if (time::elapsed_ns(started) > 0) { @(fmt::println) { "timer completed" }; }
 }
 ```
 

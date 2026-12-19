@@ -9,6 +9,7 @@ use std::process::Command;
 mod native;
 
 const SOURCE: &str = r#"
+import /fmt/raw as out;
 import /bytes as bytes;
 import /env as env;
 import /io as io;
@@ -19,7 +20,7 @@ fn main() -> void {
     let args = env::args();
     for (a in &args[..]) {
         io::write_all(io::stdout(), &a[..]).unwrap();
-        print("\n");
+        out::write_bytes("\n");
     }
     let here = env::current_dir().unwrap();
     let expected = env::var("SOME_TEST_CWD").unwrap().unwrap();
@@ -36,7 +37,7 @@ fn main() -> void {
     let _ = env::var("bad=key").unwrap_err();
     let _ = env::var("a\0b").unwrap_err();
     if (os::pid() == 0 || os::cpu_count() == 0) { abort(); }
-    print(os::name());
+    out::write_bytes(os::name());
 }
 "#;
 

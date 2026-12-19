@@ -50,28 +50,31 @@ fn repeated_returns_keep_the_original_field_borrow_precise() {
 #[test]
 fn recursive_calls_do_not_import_the_callers_local_shared_holders() {
     let source = r#"
+import /fmt/raw as out;
 fn visit(text: &[u8], n: usize) -> void {
     if (n == 0) { return; }
     let first = &text[0..1];
     visit(text, n - 1);
-    print(first);
+    out::write_bytes(first);
 }
 fn main() -> void {
     let @data: Array<u8> = [65, 66];
     visit(&data[..], 3);
     data[0] = 67;
-    print(&data[..]);
+    out::write_bytes(&data[..]);
 }"#;
     for argument in ["text", "first"] {
         let source = source.replace("visit(text, n", &format!("visit({argument}, n"));
         assert_eq!(run("recursive_slice.lang", &source), b"AAACB");
     }
+    let kept = source.replace(
+        "visit(&data[..], 3);",
+        "let kept = &data[..]; visit(kept, 3);",
+    );
+    assert_eq!(run("recursive_slice_last_call.lang", &kept), b"AAACB");
     rejects(
         "recursive_slice_still_borrowed.lang",
-        &source.replace(
-            "visit(&data[..], 3);",
-            "let kept = &data[..]; visit(kept, 3);",
-        ),
+        &kept.replace("out::write_bytes(&data[..]);", "out::write_bytes(kept);"),
     );
 }
 
@@ -80,21 +83,23 @@ fn recursive_locals_are_distinct_from_their_borrowed_ancestors() {
     // The two incoming references can designate two different activations
     // of the same local. Reuse the finite layouts at greater depths.
     let fib = r#"
+import /fmt/raw as out;
 fn fib(a: &i64, b: &i64, n: usize) -> i64 {
     if (n == 0) { return *a; }
     let next = *a + *b;
     fib(b, &next, n - 1)
 }
-fn main() -> void { let a = 0; let b = 1; print_i64(fib(&a, &b, 10)); }
+fn main() -> void { let a = 0; let b = 1; out::write_i64(fib(&a, &b, 10)); }
 "#;
     assert_eq!(run("recursive_targets.lang", fib), b"55");
 
     let visit = r#"
+import /fmt/raw as out;
 fn visit(text: &[u8], n: usize) -> void {
     if (n == 0) { return; }
     let child: Array<u8> = [65];
     descend(&child[..], n - 1);
-    print(text);
+    out::write_bytes(text);
 }
 fn descend(text: &[u8], n: usize) -> void { visit(text, n); }
 fn main() -> void { visit("X", 4); }
@@ -105,21 +110,25 @@ fn main() -> void { visit("X", 4); }
 #[test]
 fn a_recursive_call_does_not_extend_the_lifetime_of_its_argument() {
     let source = r#"
+import /fmt/raw as out;
 fn borrow(x: &i64, n: usize) -> &i64 {
     if (n == 0) { return x; }
     let @next = *x + 1;
     let child = borrow(&next, n - 1);
-    print_i64(*child);
+    out::write_i64(*child);
     x
 }
-fn main() -> void { let x = 1; print_i64(*borrow(&x, 4)); }
+fn main() -> void { let x = 1; out::write_i64(*borrow(&x, 4)); }
 "#;
     assert_eq!(run("recursive_return.lang", source), b"54321");
     rejects(
         "recursive_escape.lang",
         &source.replace("\n    x\n", "\n    child\n"),
     );
-    let invalid = source.replace("print_i64(*child);", "next = 0; print_i64(*child);");
+    let invalid = source.replace(
+        "out::write_i64(*child);",
+        "next = 0; out::write_i64(*child);",
+    );
     let errors = rejects("recursive_overwrite.lang", &invalid);
     assert_eq!(
         errors[0].primary.start as usize,
@@ -130,13 +139,14 @@ fn main() -> void { let x = 1; print_i64(*borrow(&x, 4)); }
 #[test]
 fn recursive_reborrow_restores_write_access_at_each_return() {
     let source = r#"
+import /fmt/raw as out;
 fn step(r: &mut i64, n: i64) -> void {
     if (n > 0) { step(r, n - 1); *r += 1; }
 }
 fn main() -> void {
     let @x: i64 = 0;
     step(&mut x, 5);
-    print_i64(x);
+    out::write_i64(x);
 }"#;
     assert_eq!(run("recursive_reborrow.lang", source), b"5");
 }
@@ -144,6 +154,7 @@ fn main() -> void {
 #[test]
 fn mutually_recursive_calls_restore_the_callers_exclusive_reference() {
     let source = r#"
+import /fmt/raw as out;
 fn a(r: &mut i64, n: i64) -> void { if (n > 0) { b(r, n - 1); } }
 fn b(r: &mut i64, n: i64) -> void { if (n > 0) { a(r, n - 1); } }
 fn main() -> void {
@@ -151,7 +162,7 @@ fn main() -> void {
     let r = &mut x;
     a(&mut *r, 5);
     *r += 2;
-    print_i64(*r);
+    out::write_i64(*r);
 }"#;
     assert_eq!(run("mutual_reborrow.lang", source), b"3");
 }
@@ -174,14 +185,15 @@ fn parent_access_is_suspended_by_a_live_child_reborrow() {
         ),
         (
             "child_parent_read.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @x: i64 = 1;\n\
                  let r = &mut x;\n\
                  let c = &mut *r;\n\
                  let v = *r;\n\
                  drop c;\n\
                  drop r;\n\
-                 print_i64(v);\n\
+                 out::write_i64(v);\n\
              }\n",
         ),
         (
@@ -232,14 +244,15 @@ fn whole_parent_operations_see_descendant_field_loans() {
         ),
         (
             "move_field_while_loan.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @s = S { a: 1, b: 2 };\n\
                  let r = &mut s.a;\n\
                  let v = move s.a;\n\
                  *r = 8;\n\
                  drop r;\n\
                  drop s;\n\
-                 print_i64(v);\n\
+                 out::write_i64(v);\n\
              }\n",
         ),
         (
@@ -289,19 +302,21 @@ fn whole_parent_operations_see_descendant_field_loans() {
 
     rejects(
         "move_tuple_field_while_loan.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @t: (i64, i64) = (1, 2);\n\
              let r = &mut t.0;\n\
              let v = move t.0;\n\
              *r = 9;\n\
              drop r;\n\
-             print_i64(v);\n\
+             out::write_i64(v);\n\
          }\n",
     );
 
     rejects(
         "nested_move_while_loan.lang",
-        "struct Inner { x: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct Inner { x: i64; }\n\
          struct Outer { inner: Inner; y: i64; }\n\
          fn main() -> void {\n\
              let @o = Outer { inner: Inner { x: 1 }, y: 2 };\n\
@@ -309,7 +324,7 @@ fn whole_parent_operations_see_descendant_field_loans() {
              let v = move o.inner;\n\
              *r = 9;\n\
              drop r;\n\
-             print_i64(v.x);\n\
+             out::write_i64(v.x);\n\
          }\n",
     );
 }
@@ -335,10 +350,11 @@ fn nested_reference_holders_block_lender_invalidation() {
     );
     rejects(
         "closure_ref_drop_lender.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @x: i64 = 1;\n\
              let c = || with (v = &x) {\n\
-                 print_i64(*v);\n\
+                 out::write_i64(*v);\n\
              };\n\
              drop x;\n\
              drop c;\n\
@@ -347,15 +363,18 @@ fn nested_reference_holders_block_lender_invalidation() {
 }
 
 #[test]
-fn write_through_reference_does_not_regrant_parent_access() {
+fn write_through_a_live_reference_does_not_regrant_parent_access() {
+    let source = "import /fmt/raw as out;
+    fn main() -> void {
+        let @x: i64 = 1;
+        let r = &mut x;
+        *r = 5;
+        out::write_i64(x);
+    }";
+    assert_eq!(run("last_write.lang", source), b"5");
     rejects(
         "write_then_read.lang",
-        "fn main() -> void {\n\
-             let @x: i64 = 1;\n\
-             let r = &mut x;\n\
-             *r = 5;\n\
-             print_i64(x);\n\
-         }\n",
+        &source.replace("out::write_i64(x);", "out::write_i64(x); *r = 6;"),
     );
     rejects(
         "capture_move_lender.lang",
@@ -396,29 +415,32 @@ fn ordinary_exclusive_loan_needs_a_present_leaf_target_when_it_ends() {
 fn box_deref_read_write_and_reborrow_are_valid() {
     accepts_and_runs(
         "box_deref_read.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let b = boxed(5);\n\
-             print_i64(*b);\n\
+             out::write_i64(*b);\n\
              drop b;\n\
          }\n",
     );
     accepts_and_runs(
         "box_deref_write.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @b = boxed(5);\n\
              *b = 7;\n\
-             print_i64(*b);\n\
+             out::write_i64(*b);\n\
              drop b;\n\
          }\n",
     );
     accepts_and_runs(
         "box_reborrow_local.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @b = boxed(1);\n\
              let r = &mut *b;\n\
              *r = 2;\n\
              drop r;\n\
-             print_i64(unbox(move b));\n\
+             out::write_i64(unbox(move b));\n\
          }\n",
     );
 }
@@ -502,7 +524,8 @@ fn generator_yielded_items_must_not_escape_while_the_frame_is_dropped() {
 fn valid_reborrow_and_element_holes_remain_accepted() {
     accepts_and_runs(
         "reborrow_then_assign.lang",
-        "fn f(@n: i64, r: &mut i64) -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn f(@n: i64, r: &mut i64) -> void {\n\
              if (n > 0) {\n\
                  f(n - 1, &mut *r);\n\
              }\n\
@@ -511,34 +534,37 @@ fn valid_reborrow_and_element_holes_remain_accepted() {
          fn main() -> void {\n\
              let @x: i64 = 1;\n\
              f(3, &mut x);\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n",
     );
     accepts_and_runs(
         "push_after_element_move.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[0];\n\
              push(&mut a, 5);\n\
-             print_i64(v);\n\
+             out::write_i64(v);\n\
          }\n",
     );
     accepts_and_runs(
         "remove_after_element_move.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[1];\n\
              let w = remove(&mut a, 0);\n\
-             print_i64(v + w);\n\
+             out::write_i64(v + w);\n\
          }\n",
     );
     accepts_and_runs(
         "clear_after_element_move.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[1];\n\
              clear(&mut a);\n\
-             print_i64(v);\n\
+             out::write_i64(v);\n\
          }\n",
     );
 }
@@ -583,9 +609,10 @@ fn match_reborrow_ends_at_arm_exit() {
 
 #[test]
 fn by_value_record_fields_preserve_exclusive_access_and_restoration() {
-    let source = "struct S { r: &mut i64; }
+    let source = "import /fmt/raw as out;
+        struct S { r: &mut i64; }
         fn update(s: S) -> void { let old = move *s.r; *s.r = old + 1; }
-        fn main() -> void { let @x = 4; update(S { r: &mut x }); print_i64(x); }";
+        fn main() -> void { let @x = 4; update(S { r: &mut x }); out::write_i64(x); }";
     assert_eq!(run("update_record_referent.lang", source), b"5");
     rejects(
         "vacated_record_referent.lang",
@@ -597,19 +624,21 @@ fn by_value_record_fields_preserve_exclusive_access_and_restoration() {
 fn two_exclusive_arguments_cannot_borrow_the_same_field() {
     rejects(
         "two_exclusive_arguments_cannot_borrow_the_same_field.lang",
-        r#"struct S { a: i64; b: i64; }
+        r#"import /fmt/raw as out;
+struct S { a: i64; b: i64; }
 fn f(x: &mut i64, y: &mut i64) -> void { *x += 1; *y += 1; }
 fn main() -> void {
     let @s = S { a: 1, b: 2 };
     f(&mut s.a, &mut s.a);
-    print_i64(s.a);
+    out::write_i64(s.a);
 }"#,
     );
 }
 
 #[test]
 fn moving_a_frame_preserves_a_yielded_heap_array_element() {
-    let source = r#"gen lend() -> &mut i64 {
+    let source = r#"import /fmt/raw as out;
+gen lend() -> &mut i64 {
     let @a: Array<i64> = [7, 8];
     yield &mut a[0];
     yield &mut a[1];
@@ -619,10 +648,10 @@ fn main() -> void {
     let x = next(&mut g);
     let @h = move g;
     match (move x) {
-        Option::Some(r) => { print_i64(*r); },
-        Option::None => { print_i64(-1); },
+        Option::Some(r) => { out::write_i64(*r); },
+        Option::None => { out::write_i64(-1); },
     }
-    print("\n");
+    out::write_bytes("\n");
     drop h;
 }"#;
     assert_eq!(

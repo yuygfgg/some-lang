@@ -25,12 +25,13 @@ fn nested_generic_arguments_keep_structural_copyability() {
     assert_eq!(
         run(
             "copy_nested_option.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let x: Option<Option<bool>> = Option::Some(Option::Some(true));\n\
                  let y = x;\n\
                  let z = x;\n\
-                 match (y) { Option::Some(_) => { print_i64(1); }, Option::None => { print_i64(2); } }\n\
-                 match (z) { Option::Some(_) => { print_i64(3); }, Option::None => { print_i64(4); } }\n\
+                 match (y) { Option::Some(_) => { out::write_i64(1); }, Option::None => { out::write_i64(2); } }\n\
+                 match (z) { Option::Some(_) => { out::write_i64(3); }, Option::None => { out::write_i64(4); } }\n\
              }\n",
         ),
         b"13"
@@ -38,12 +39,13 @@ fn nested_generic_arguments_keep_structural_copyability() {
     assert_eq!(
         run(
             "copy_nested_option_i64.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let x: Option<Option<i64>> = Option::Some(Option::Some(1));\n\
                  let y = x;\n\
                  let z = x;\n\
-                 match (y) { Option::Some(Option::Some(v)) => { print_i64(v); }, _ => { print_i64(0); } }\n\
-                 match (z) { Option::Some(Option::Some(v)) => { print_i64(v); }, _ => { print_i64(0); } }\n\
+                 match (y) { Option::Some(Option::Some(v)) => { out::write_i64(v); }, _ => { out::write_i64(0); } }\n\
+                 match (z) { Option::Some(Option::Some(v)) => { out::write_i64(v); }, _ => { out::write_i64(0); } }\n\
              }\n",
         ),
         b"11"
@@ -55,7 +57,8 @@ fn aggregate_initializers_consume_owned_place_fields() {
     assert_eq!(
         run(
             "aggregate_field_consume.lang",
-            "struct Pair<A, B> { left: A; right: B; }\n\
+            "import /fmt/raw as out;\n\
+             struct Pair<A, B> { left: A; right: B; }\n\
              fn identity<T>(@x: T) -> T { move x }\n\
              fn wrap<T>(@x: T) -> T { identity::<T>(move x) }\n\
              fn pair_swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {\n\
@@ -68,8 +71,8 @@ fn aggregate_initializers_consume_owned_place_fields() {
                  let r = pair_swap::<i64, bool>(move q);\n\
                  let s = wrap::<Pair<bool, i64>>(move r);\n\
                  let Pair { left, right } = move s;\n\
-                 if (left) { print_i64(1); } else { print_i64(0); }\n\
-                 print_i64(right);\n\
+                 if (left) { out::write_i64(1); } else { out::write_i64(0); }\n\
+                 out::write_i64(right);\n\
              }\n",
         ),
         b"11"
@@ -97,7 +100,8 @@ fn never_calls_terminate_enclosing_blocks() {
     assert_eq!(
         run(
             "layout_fail_keeps_compact.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @m: Matrix<i64> = matrix_from_values(5, 1, [1, 2, 3, 4, 5]);\n\
                  let v = matrix_rows(&mut m);\n\
                  let (prefix, rest) = split_rows(move v, 3);\n\
@@ -111,7 +115,7 @@ fn never_calls_terminate_enclosing_blocks() {
                      Result::Err((o, e)) => { drop e; move o },\n\
                  };\n\
                  let cell = element_mut(&mut kept, 1, 0);\n\
-                 print_i64(*cell);\n\
+                 out::write_i64(*cell);\n\
                  drop cell;\n\
                  drop kept;\n\
                  drop m;\n\
@@ -127,17 +131,18 @@ fn explicit_discard_evaluates_and_cleans_up_before_the_next_statement() {
         run(
             "discard_value_statements.lang",
             r#"
+            import /fmt/raw as out;
             struct Guard { id: i64; }
-            drop(g: &mut Guard) { print_i64((*g).id); }
+            drop(g: &mut Guard) { out::write_i64((*g).id); }
             fn make() -> Result<Guard, Guard> {
-                print("start");
+                out::write_bytes("start");
                 Result::Err(Guard { id: 1 })
             }
             fn main() -> void {
                 let _ = make();
                 let _ = [Guard { id: 2 }];
                 let _ = if (true) { Guard { id: 3 } } else { abort() };
-                print("end");
+                out::write_bytes("end");
             }
             "#,
         ),
@@ -150,14 +155,15 @@ fn reference_parameters_reborrow_for_calls_and_intrinsics() {
     assert_eq!(
         run(
             "parameter_reborrow.lang",
-            "struct S { a: i64; b: i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct S { a: i64; b: i64; }\n\
              fn set<T>(slot: &mut T, @val: T) -> void { *slot = move val; }\n\
              fn wrap<T>(slot: &mut T, @val: T) -> void { set(slot, move val); }\n\
              fn main() -> void {\n\
                  let @s = S { a: 1, b: 2 };\n\
                  let @t = S { a: 3, b: 4 };\n\
                  wrap(&mut s, move t);\n\
-                 print_i64(s.a);\n\
+                 out::write_i64(s.a);\n\
              }\n",
         ),
         b"3"
@@ -186,10 +192,11 @@ fn callable_array_literals_infer_a_common_function_shape() {
     assert_eq!(
         run(
             "callable_array_inline.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let k: i64 = 3;\n\
                  let fs = [|v: i64| v + k, |v: i64| v - k];\n\
-                 print_i64(fs[0](4));\n\
+                 out::write_i64(fs[0](4));\n\
              }\n",
         ),
         b"7"
@@ -197,12 +204,13 @@ fn callable_array_literals_infer_a_common_function_shape() {
     assert_eq!(
         run(
             "callable_array_paths.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let k: i64 = 3;\n\
                  let a = |v: i64| v + k;\n\
                  let b = |v: i64| v - k;\n\
                  let fs = [a, b];\n\
-                 print_i64(fs[0](4));\n\
+                 out::write_i64(fs[0](4));\n\
              }\n",
         ),
         b"7"
@@ -214,7 +222,8 @@ fn try_consumes_its_operand() {
     assert_eq!(
         run(
             "try_owned_operand.lang",
-            "import /unwrap;\n\
+            "import /fmt/raw as out;\n\
+             import /unwrap;\n\
              fn make() -> Result<Array<i64>, i64> { Result::Ok([1, 2]) }\n\
              fn run() -> Result<i64, i64> {\n\
                  let r = make();\n\
@@ -222,7 +231,7 @@ fn try_consumes_its_operand() {
                  Result::Ok(len(&x[..]) as i64)\n\
              }\n\
              fn main() -> void {\n\
-                 print_i64(run().unwrap_or(-1));\n\
+                 out::write_i64(run().unwrap_or(-1));\n\
              }\n",
         ),
         b"2"

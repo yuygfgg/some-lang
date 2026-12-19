@@ -227,8 +227,9 @@ fn foreign_parking_defaults_and_callback_effects_are_independent() {
 fn implicit_cleanup_and_erased_container_elements_propagate_parking() {
     let program = checked(
         r#"
+        import /fmt/raw as out;
         struct Guard { id: i64; }
-        drop(g: &mut Guard) { let task = spawn(|| 1); print_i64(join(move task)); }
+        drop(g: &mut Guard) { let task = spawn(|| 1); out::write_i64(join(move task)); }
         fn clean() -> void { let g = Guard { id: 1 }; }
         fn clear_guards() -> void { let @a = [Guard { id: 2 }]; clear(&mut a); }
         fn main() -> void { clean(); clear_guards(); }
@@ -246,6 +247,7 @@ fn implicit_cleanup_and_erased_container_elements_propagate_parking() {
 #[test]
 fn a_new_publication_revisits_earlier_claims_before_classifying_parking() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Action { call: fn() -> i64; }
         fn fast() -> i64 { 3 }
@@ -255,7 +257,7 @@ fn a_new_publication_revisits_earlier_claims_before_classifying_parking() {
             let f = shared(Action { call: fast });
             for (i in 0..2) {
                 let @c = try_claim(&f).unwrap();
-                print_i64(visit(claim_mut(&mut c)));
+                out::write_i64(visit(claim_mut(&mut c)));
                 (*claim_mut(&mut c)).call = slow;
                 publish(move c);
             }

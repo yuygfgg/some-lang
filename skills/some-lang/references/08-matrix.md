@@ -19,6 +19,8 @@ The slices in Chapter 3 access a contiguous range of elements. A row view `RowVi
 The following divides the matrix into two views: `top` contains the first row and `bottom` contains the second. The two calls to `element_mut` use the same row and column numbers, but because they belong to different views, they access different elements.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let @m = matrix_from_values(2, 2, [1, 2, 3, 4]);
     let (@top, @bottom) = split_rows(matrix_rows(&mut m), 1);
@@ -29,8 +31,7 @@ fn main() -> void {
     }
     let @all = recombine_rows(move top, move bottom);
     let cell = element_mut(&mut all, 1, 1);
-    print_i64(*cell);
-    print("\n");
+    @(fmt::println) { *cell };
 }
 ```
 
@@ -40,7 +41,7 @@ fn main() -> void {
 
 `matrix_from_values(rows, cols, values)` arranges elements by row and requires the array length to equal the product of the row and column counts. The function takes ownership of the array; if the array is stored in a variable, pass `move values`.
 
-`matrix_rows` takes an exclusive borrow of the entire matrix. After partitioning, both views number their rows starting at 0. When the inner block ends, the borrows of both cells have ended, so the views can be recombined.
+`matrix_rows` takes an exclusive borrow of the entire matrix. After partitioning, both views number their rows starting at 0. The assignment is the last use of both cell references. The program can then recombine the views.
 
 The table below lists the correspondence between view coordinates and original matrix coordinates.
 
@@ -71,6 +72,8 @@ To create two empty views, the program calls `split_rows(..., 0)` twice. The two
 `partition` performs the grouping, and `adjust` performs the modifications. Between them, `compact` changes only the view's representation. For example, the row sequence 0, 2, 4 is uniquely determined by starting row 0, row count 3, and stride 2.
 
 ```some-lang
+import /fmt as fmt;
+
 fn partition<T>(m: &mut Matrix<T>) -> (RowView<T>, RowView<T>) {
     let (@even, rest) = split_rows(matrix_rows(move m), 0);
     let (@odd, @pending) = split_rows(move rest, 0);
@@ -119,7 +122,7 @@ fn main() -> void {
     adjust(&mut odd, -1);
     let @all = recombine_rows(move even, move odd);
     let @items = cells(&mut all);
-    for (x in &mut items) { print_i64(*x); print("\n"); }
+    for (x in &mut items) { @(fmt::println) { *x }; }
 }
 ```
 

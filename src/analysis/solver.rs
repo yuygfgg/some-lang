@@ -481,17 +481,10 @@ impl<'a> Solver<'a> {
         point: ProgramPoint,
         incoming: AbstractState,
     ) -> Result<(), AnalysisFailure> {
-        let previous = self.node_states.load(&point);
-        let (joined, changed) = match previous {
-            Some(previous) => {
-                let joined = previous.join(&incoming);
-                let changed = !joined.leq(&previous);
-                (joined, changed)
-            }
-            None => (incoming, true),
-        };
-
-        self.node_states.insert(point, joined);
+        let incoming = incoming.enter_block(point, &self.shape.proofs().paths);
+        let changed = self
+            .node_states
+            .join_at(point, incoming, self.limits.max_partition_entries);
         if changed && self.queued.insert(point) {
             self.worklist.push_back(point);
         }
@@ -633,6 +626,7 @@ impl StateUsage {
 }
 
 struct ProgramSolver<'a> {
+    proofs: crate::mir::symbolic::ProofSession,
     usage: StateUsage,
     bodies: &'a BTreeMap<BodyId, TypedBody>,
     prepared: &'a PreparedBodyShapeTable,
@@ -715,6 +709,7 @@ impl<'a> ProgramSolver<'a> {
             types,
             limits,
             contexts: ContextTable::new(),
+            proofs: Default::default(),
             usage: StateUsage::default(),
             waiters: WaiterTable::new(),
             roots: Vec::new(),
@@ -940,6 +935,11 @@ impl<'a> ProgramSolver<'a> {
             let mut shape = shape.clone();
             shape.share_foreign_schema(self.field_schema.clone());
             return Ok(shape);
+        }
+        if let Some(pool) = self.constants {
+            prepared
+                .shape
+                .prepare_proofs(&self.proofs, &self.bodies[&body], self.types, pool);
         }
         let shape = prepared
             .instantiate_with_fields(
@@ -2321,6 +2321,7 @@ impl<'a> ProgramSolver<'a> {
                 .entry(callee_context)
                 .or_insert_with(|| {
                     let mut shape = prepared.shape;
+                    shape.record_parameter_origins(&callee_entry, &prepared.parameter_slots);
                     shape.shared_slices.clone_from(&mapping.shared_slices);
                     for (loan, mode) in &mapping.shared_loan_modes {
                         shape.record_loan_mode(*loan, *mode);
@@ -2711,6 +2712,7 @@ impl<'a> ProgramSolver<'a> {
             .get(&generator)
             .map(|contexts| contexts.iter().copied().collect())
             .unwrap_or_default();
+        let unique_constructor = body_contexts.len() == 1;
         // A generic generator body has one context per type-argument vector.
         // A resume site may only observe the instantiation named by its frame
         // type; aggregating every instantiation would let one yield's loans
@@ -3026,6 +3028,22 @@ impl<'a> ProgramSolver<'a> {
                     continue;
                 };
                 let mut some_may = released_may.clone();
+                let mut some_must = released_must.clone();
+                // An array summary can also hold a sibling's grants. Only a
+                // direct frame can retire all its old holders at this point.
+                if unique_constructor
+                    && caller_shape.frame_value(frame_slot).is_some()
+                    && caller_shape.direct_locals().iter().any(|(&id, &slot)| {
+                        slot == frame_slot
+                            && matches!(
+                                self.types.get(self.bodies[&caller_body].locals[id].ty),
+                                Some(TypeKind::GeneratorFrame { .. })
+                            )
+                    })
+                    && restored_frame_inputs(&some_may, frame_slot, &suspension.state)
+                {
+                    release_loan_holder(&caller_shape, &mut some_may, &mut some_must, frame_slot);
+                }
                 let mut frame_may = BTreeSet::new();
                 frame_may.insert(MayFact::live_loan(internal));
                 frame_may.insert(MayFact::held_by(internal, frame_slot));
@@ -3169,7 +3187,6 @@ impl<'a> ProgramSolver<'a> {
                         }
                     }
                 }
-                let mut some_must = released_must.clone();
                 retain_external_observations(
                     &caller_shape,
                     &writes,
@@ -3770,7 +3787,9 @@ impl<'a> ProgramSolver<'a> {
                 }
                 labels.push(ObservationLabel::Closure(body));
             }
-            result.insert_join(PartitionKey::positional(labels), base);
+            let mut next = PartitionKey::positional(labels);
+            next.guards = key.guards;
+            result.insert_join(next, base);
             self.limits
                 .check_partition_entries(result.entry_count(), self.body_of(context), Some(point))
                 .map_err(AnalysisFailure::Incomplete)?;
@@ -3787,26 +3806,21 @@ impl<'a> ProgramSolver<'a> {
         if incoming.is_unreachable() {
             return Ok(());
         }
+        let incoming = incoming.enter_block(point, &self.context_shapes[&context].proofs().paths);
         let incoming = self.partition_callables(context, point, incoming)?;
         let body = self.body_of(context);
         let Some(data) = self.contexts.get_mut(context) else {
             return Err(self.internal("join names a missing context", body, Some(point)));
         };
-        let previous = data.nodes.load(&point);
-        let (joined, changed) = match &previous {
-            Some(previous) => {
-                let joined = previous.join(&incoming);
-                let changed = !joined.leq(previous);
-                (joined, changed)
-            }
-            None => (incoming, true),
-        };
         let old_facts = data.nodes.fact_count();
+        let old_entries = data.nodes.entries_at(point);
+        let changed = data
+            .nodes
+            .join_at(point, incoming, self.limits.max_partition_entries);
         self.usage.replace_entries(
-            previous.as_ref().map(AbstractState::entry_count),
-            joined.entry_count(),
+            old_entries,
+            data.nodes.entries_at(point).expect("joined point"),
         );
-        data.nodes.insert(point, joined);
         self.usage.facts = self.usage.facts - old_facts + data.nodes.fact_count();
         if changed {
             self.enqueue(WorkItem::Visit { context, point });
@@ -3820,6 +3834,9 @@ impl<'a> ProgramSolver<'a> {
         label: ExitLabel,
         state: AbstractState,
     ) -> Result<(), AnalysisFailure> {
+        // Each returning path has checked its obligations. Branch outcomes
+        // are private to this invocation. Callers resume their own history.
+        let state = state.forget_guards();
         let body = self.body_of(context);
         let changed = {
             let Some(data) = self.contexts.get_mut(context) else {
@@ -4542,7 +4559,9 @@ fn frame_state_must(
                 MustFact::FieldVacant(slot) if local_slots.contains(&slot) => {
                     Some(MustFact::FieldVacant(slot))
                 }
-                MustFact::InactivePayload(slot) | MustFact::Enrolled(slot, _, _)
+                MustFact::InactivePayload(slot)
+                | MustFact::VacantPayload(slot, _)
+                | MustFact::Enrolled(slot, _, _)
                     if local_slots.contains(&slot) =>
                 {
                     Some(*fact)
@@ -4599,6 +4618,7 @@ fn strip_frame_must(
         | MustFact::Enrolled(slot, _, _)
         | MustFact::BoolValue(slot, _)
         | MustFact::Vacant(slot)
+        | MustFact::VacantPayload(slot, _)
         | MustFact::FieldFull(slot)
         | MustFact::FieldVacant(slot)
         | MustFact::CaptureReady(slot)
@@ -4626,6 +4646,7 @@ fn loan_fact_id(fact: &MayFact) -> Option<crate::ids::LoanRoleId> {
         | MayFact::NeedsLifetime(loan, _)
         | MayFact::RestoreOnEnd(loan, _)
         | MayFact::SuspendsExclusive(loan)
+        | MayFact::ViewOffset(loan, ..)
         | MayFact::DropGuard(loan, _)
         | MayFact::Parent(loan, _) => Some(*loan),
         _ => None,
@@ -5017,6 +5038,39 @@ fn reference_targets(may: &BTreeSet<MayFact>, reference: SlotId) -> BTreeSet<Slo
     targets
 }
 
+/// The suspension includes the yielded value and all saved locals. Require
+/// every incoming path to have released its loans and restored every lender.
+fn restored_frame_inputs(
+    may: &BTreeSet<MayFact>,
+    frame: SlotId,
+    suspension: &AbstractState,
+) -> bool {
+    let loans = super::transfer::loans_held_by(may, frame);
+    if loans.is_empty() || suspension.is_unreachable() {
+        return false;
+    }
+    let mut targets = BTreeSet::new();
+    for loan in loans {
+        let lenders = super::transfer::loan_targets(may, &[loan]);
+        if lenders.is_empty() {
+            return false;
+        }
+        targets.extend(lenders);
+    }
+    suspension.iter().all(|(_, state)| {
+        let BaseState::Reachable { may, must } = state else {
+            return false;
+        };
+        !may.iter()
+            .any(|fact| matches!(fact, MayFact::LiveLoan(_) | MayFact::Depends(..)))
+            && targets.iter().all(|&slot| {
+                must.contains(&MustFact::full(slot))
+                    && must.contains(&MustFact::can_read(slot))
+                    && must.contains(&MustFact::can_write(slot))
+            })
+    })
+}
+
 fn live_loan(may: &BTreeSet<MayFact>, loan: crate::ids::LoanRoleId) -> bool {
     may.contains(&MayFact::live_loan(loan))
 }
@@ -5027,21 +5081,8 @@ fn release_loan_holder(
     must: &mut BTreeSet<MustFact>,
     holder: SlotId,
 ) {
-    let (directly_held, ending) = super::transfer::holder_loan_sets(may, holder);
-    for loan in directly_held {
-        super::transfer::remove_loan_holder(may, loan, holder);
-    }
-    let mut targeted = BTreeSet::new();
-    for loan in &ending {
-        for fact in may.iter() {
-            if let MayFact::Targets(candidate, slot) = fact {
-                if candidate == loan {
-                    targeted.insert(*slot);
-                }
-            }
-        }
-    }
-    may.retain(|fact| !fact.ends_with_loans(&ending));
+    let ending = super::transfer::loans_ending_with(may, holder);
+    let targeted = super::transfer::remove_holder_facts(shape, may, holder, &ending);
 
     super::transfer::restore_after_ending_loans(shape, may, must, &targeted);
     for slot in targeted {
@@ -5202,17 +5243,25 @@ fn closed_loop_blocks(
         reachable.insert(id);
         let edges = match &block.terminator.kind {
             TerminatorKind::Branch {
-                condition: crate::mir::Operand::Local(local),
+                condition,
                 then_block,
                 else_block,
-            } => match reached
-                .get(&point)
-                .and_then(|input| super::transfer::branch_value(shape, input, *local))
-            {
-                Some(true) => vec![*then_block],
-                Some(false) => vec![*else_block],
-                None => vec![*then_block, *else_block],
-            },
+            } => {
+                let input = reached.get(&point).expect("reached branch");
+                [(true, *then_block), (false, *else_block)]
+                    .into_iter()
+                    .filter_map(|(taken, target)| {
+                        input
+                            .iter()
+                            .any(|(key, base)| {
+                                super::transfer::branch_possible(
+                                    shape, point, *condition, taken, key, base,
+                                )
+                            })
+                            .then_some(target)
+                    })
+                    .collect()
+            }
             TerminatorKind::Suspend { .. } => {
                 pending.push(id);
                 continue;

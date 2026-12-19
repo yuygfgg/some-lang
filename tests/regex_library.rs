@@ -86,6 +86,7 @@ fn main() -> void { let p = @(re::literal) r#"你好(?P<名>[z-a])"#; }
 #[test]
 fn a_match_keeps_both_pattern_and_subject_borrowed() {
     let source = r#"
+        import /fmt/raw as out;
         import /regex as re;
         import /unwrap;
         fn test() -> Result<void, re::Error> {
@@ -94,7 +95,7 @@ fn a_match_keeps_both_pattern_and_subject_borrowed() {
             match (p.re::search(&subject[..])?) {
                 Option::Some(m) => {
                     if (m.pos == 0) { drop p; } else { drop subject; }
-                    print(m.re::whole());
+                    out::write_bytes(m.re::whole());
                 },
                 Option::None => {},
             }

@@ -1,5 +1,6 @@
 # some-lang language server
 
+Install the [Z3 development library](../../docs/cli.md#toolchain) and `pkg-config`.
 Install the server separately from the [VS Code extension](../../editors/vscode/README.md).
 Run this command from the repository root.
 
@@ -17,7 +18,7 @@ some-lang-lsp --std-root "$PWD/std"
 ```
 
 The directory must contain a `stdlib` manifest named `some.toml`, its
-dependencies, and the modules `prelude/clone.lang` and `prelude/output.lang`.
+dependencies, and `prelude/clone.lang`.
 The server validates these inputs before starting the protocol.
 It reads library source files from the selected directory.
 
@@ -45,6 +46,7 @@ full document changes, and UTF-16 positions.
   and markers. It skips removed and excluded members.
 - The document outline groups fields and variants under their types.
 - Diagnostics include compiler codes, notes, and related locations.
+  An ownership error can include a [possible counterexample](../../skills/some-lang/references/12-projects.md#checking-a-possible-counterexample).
 
 ## What the server checks
 

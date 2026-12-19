@@ -23,6 +23,7 @@ fn check_workers(source: &str, expected: &[u8]) {
 fn join_all_preserves_order_moves_and_errors() {
     check_workers(
         r#"
+        import /fmt/raw as out;
         import /task as task;
 
         fn work(n: i64) -> Result<Box<i64>, i64> {
@@ -47,7 +48,7 @@ fn join_all_preserves_order_moves_and_errors() {
                 }
                 count += 1;
             }
-            print_i64(count);
+            out::write_i64(count);
         }"#,
         b"16",
     );
@@ -57,6 +58,7 @@ fn join_all_preserves_order_moves_and_errors() {
 fn a_batch_can_return_closures_and_owed_handles() {
     check_workers(
         r#"
+        import /fmt/raw as out;
         import /task as task;
         fn add(n: i64) -> fn(i64) -> i64 { |x: i64| with (d = n) x + d }
         fn multiply(n: i64) -> fn(i64) -> i64 { |x: i64| with (k = n) x * k }
@@ -74,7 +76,7 @@ fn a_batch_can_return_closures_and_owed_handles() {
             let values = task::join_all(task::join_all(move outer));
             let @sum: i64 = 0;
             for (@f in move functions) { sum += f(3); }
-            print_i64(sum + values[2]);
+            out::write_i64(sum + values[2]);
         }
         "#,
         b"26",
@@ -85,6 +87,7 @@ fn a_batch_can_return_closures_and_owed_handles() {
 fn a_scope_waits_for_children_after_an_early_error() {
     check_workers(
         r#"
+        import /fmt/raw as out;
         import /task as task;
 
         fn enroll(group: &mut TaskGroup, n: &Atomic<i64>) -> Result<void, i64> {
@@ -106,7 +109,7 @@ fn a_scope_waits_for_children_after_an_early_error() {
                 Result::Err(7) => {},
                 _ => abort(),
             }
-            print_i64(atomic_load(&n));
+            out::write_i64(atomic_load(&n));
         }"#,
         b"32",
     );
@@ -116,6 +119,7 @@ fn a_scope_waits_for_children_after_an_early_error() {
 fn joins_and_nested_groups_share_one_worker() {
     check_workers(
         r#"
+        import /fmt/raw as out;
         import /task as task;
         fn main() -> void {
             let n: Atomic<i64> = atomic(0);
@@ -129,7 +133,7 @@ fn joins_and_nested_groups_share_one_worker() {
                     join_group(move inner);
                 });
             });
-            print_i64(atomic_load(&n));
+            out::write_i64(atomic_load(&n));
         }"#,
         b"42",
     );
@@ -139,6 +143,7 @@ fn joins_and_nested_groups_share_one_worker() {
 fn owned_capture_cleanup_can_park_before_group_or_batch_completion() {
     check_workers(
         r#"
+        import /fmt/raw as out;
         import /task as task;
 
         struct Guard { counter: &Atomic<i64>; }
@@ -158,7 +163,7 @@ fn owned_capture_cleanup_can_park_before_group_or_batch_completion() {
             let values = task::join_all(move handles);
             if (len(&values[..]) != 1) { abort(); }
             join_group(move group);
-            print_i64(atomic_load(&counter));
+            out::write_i64(atomic_load(&counter));
         }"#,
         b"2",
     );
@@ -168,6 +173,7 @@ fn owned_capture_cleanup_can_park_before_group_or_batch_completion() {
 fn a_single_signal_releases_all_waiters_in_a_group() {
     check_workers(
         r#"
+        import /fmt/raw as out;
         import /task as task;
         import /wait as w;
 
@@ -189,7 +195,7 @@ fn a_single_signal_releases_all_waiters_in_a_group() {
                 w::wait(ready);
                 w::signal(go);
             });
-            print_i64(atomic_load(&total));
+            out::write_i64(atomic_load(&total));
         }"#,
         b"2016",
     );

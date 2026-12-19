@@ -35,13 +35,13 @@ Require a present value.
 **Example — transfer a box without cloning it**
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 fn main() -> void {
     let pending = Option::Some(boxed(7));
     let item = (move pending).unwrap();
-    print_i64(unbox(move item));
-    print("\n");
+    @(fmt::println) { unbox(move item) };
 }
 ```
 
@@ -144,16 +144,14 @@ returns its result.
 **Example — use a fixed limit and recover from a parse error**
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 fn main() -> void {
     let limit: Option<i64> = Option::None;
-    print_i64(limit.unwrap_or(10));
-    print(" ");
-    print_i64(parse_i64("42").unwrap());
-    print(" ");
-    print_i64(parse_i64("bad").unwrap_or_else(|err| -1));
-    print("\n");
+    let valid = parse_i64("42").unwrap();
+    let fallback = parse_i64("bad").unwrap_or_else(|err| -1);
+    @(fmt::println) { "{} {} {}", limit.unwrap_or(10), valid, fallback };
 }
 ```
 

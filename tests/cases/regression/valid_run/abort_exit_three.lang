@@ -1,4 +1,6 @@
+import /fmt/raw as out;
+
 fn main() -> void {
-    print("before abort");
+    out::write_bytes("before abort");
     abort();
 }

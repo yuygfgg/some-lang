@@ -59,7 +59,7 @@ fn runtime_for(program: CompiledProgram) -> RuntimeProgram {
 }
 
 fn compute_value(program: CompiledProgram, name: &str) -> ObservedValue {
-    let def = program.definitions.value(name).expect("value").def_id;
+    let def = program.entry_value(name).expect("value").def_id;
     let body = *program.body_of.get(&def).expect("body id");
     let runtime = runtime_for(program);
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
@@ -427,6 +427,7 @@ fn tuple_patterns_destructure_in_let_and_match() {
 #[test]
 fn copied_enum_payloads_in_a_tuple_are_fresh_on_each_iteration() {
     let source = r#"
+        import /fmt/raw as out;
         fn item(x: i64) -> Result<Option<i64>, bool> {
             if (x > 0) { return Result::Ok(Option::Some(x)); }
             if (x == 0) { return Result::Ok(Option::None); }
@@ -445,7 +446,7 @@ fn copied_enum_payloads_in_a_tuple_are_fresh_on_each_iteration() {
                     _ => {},
                 }
             }
-            print_i64(len(&items[..]) as i64);
+            out::write_i64(len(&items[..]) as i64);
             Result::Ok(())
         }
         fn main() -> void { let _ = pairs(); }
@@ -461,12 +462,13 @@ fn copied_enum_payloads_in_a_tuple_are_fresh_on_each_iteration() {
 #[test]
 fn a_single_variant_with_irrefutable_payloads_can_bind_in_let_and_for() {
     let source = r#"
+        import /fmt/raw as out;
         enum Item { Number(i64), }
         fn main() -> void {
             let Item::Number(n) = Item::Number(2);
-            print_i64(n);
+            out::write_i64(n);
             let values: [Item; 2] = [Item::Number(3), Item::Number(4)];
-            for (Item::Number(i) in move values) { print_i64(i); }
+            for (Item::Number(i) in move values) { out::write_i64(i); }
         }
     "#;
     let program = compile_source("single_variant_bindings.lang", source).expect("compile");

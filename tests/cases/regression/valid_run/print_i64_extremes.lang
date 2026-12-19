@@ -1,6 +1,8 @@
+import /fmt/raw as out;
+
 fn main() -> void {
-    print_i64(-7);
-    print(" ");
+    out::write_i64(-7);
+    out::write_bytes(" ");
     let minimum: i64 = -9223372036854775808;
-    print_i64(minimum);
+    out::write_i64(minimum);
 }

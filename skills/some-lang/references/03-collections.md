@@ -12,14 +12,15 @@ print(xs[1])
 The program outputs 20. When the slice is created, the corresponding positions in the two lists refer to the same elements, but the assignment replaces only one item in the new list. The following compares the analogous operations in some-lang.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let @xs = [10, 20, 30, 40];
     {
         let middle = &mut xs[1..3];
         middle[0] = 99;
     }
-    print_i64(xs[1]);
-    print("\n");
+    @(fmt::println) { xs[1] };
 }
 ```
 
@@ -27,7 +28,7 @@ fn main() -> void {
 99
 ```
 
-A some-lang slice reference describes a contiguous region of the original array; it can be understood in terms of a starting position and a length. The range `1..3` covers original array indices 1 and 2. Within the slice, numbering starts at 0, so `middle[0]` and `xs[1]` refer to the same location. When the inner block ends, the borrow ends, and the written value 99 remains in the original array.
+A some-lang slice reference describes a contiguous region of the original array; it can be understood in terms of a starting position and a length. The range `1..3` covers original array indices 1 and 2. Within the slice, numbering starts at 0, so `middle[0]` and `xs[1]` refer to the same location. The assignment is the last use of `middle`. It leaves 99 in the original array. You can remove the inner braces and still read `xs[1]` after the assignment.
 
 ```text
 original index   0     1     2     3
@@ -57,6 +58,8 @@ The range of a slice determines which operations are allowed. For example, `midd
 Which address must stay valid for `r` below? [Chapter 2](02-ownership.md#28-following-borrows-through-a-call) gives us a way to find out. Trace the result of `first` back through the call to the storage it borrows.
 
 ```some-lang
+import /fmt as fmt;
+
 fn first(xs: &mut Array<i64>) -> &mut i64 { &mut xs[0] }
 
 fn main() -> void {
@@ -64,11 +67,9 @@ fn main() -> void {
     let r = first(&mut a);
     let b = move a;
     *r += 1;
-    print_i64(b[1]);
-    print(" ");
+    let second = b[1];
     drop r;
-    print_i64(b[0]);
-    print("\n");
+    @(fmt::println) { "{} {}", second, b[0] };
 }
 ```
 
@@ -76,7 +77,7 @@ fn main() -> void {
 7 13
 ```
 
-`first` returns a reference to element 0 in the heap buffer. Moving the `Array` transfers ownership of that buffer to `b` and leaves the elements in place. The reference still works, and its exclusive access still applies. Reading `b[1]` is fine. Reading `b[0]` before `drop r;` reports C008. An operation that could relocate the buffer, such as `push`, also has to wait.
+`first` returns a reference to element 0 in the heap buffer. Moving the `Array` transfers ownership of that buffer to `b` and leaves the elements in place. The reference still works, and its exclusive access still applies. Reading `b[1]` into `second` is valid. Change that read to `b[0]` to see C008. The later `drop r;` keeps the exclusive borrow live through the read. An operation that could relocate the buffer, such as `push`, also has to wait.
 
 Change both array types to `[i64; 2]`. The same move now fails checking.
 
@@ -91,13 +92,15 @@ fn main() -> void {
 }
 ```
 
-This time element 0 lives inside `a` itself. Moving `a` would relocate the very storage that `r` needs. Finish the update and drop `r` before the move. The same distinction explains why a [suspended generator](05-iteration.md#56-when-can-a-generator-frame-move) can sometimes travel inside a `Box` even when it cannot be taken out.
+This time element 0 lives inside `a` itself. Moving `a` would relocate the very storage that `r` needs. Make the last use of `r` before the move. The same distinction explains why a [suspended generator](05-iteration.md#56-when-can-a-generator-frame-move) can sometimes travel inside a `Box` even when it cannot be taken out.
 
 ## 3.2 Element Types During Iteration
 
 The following program selects readings strictly greater than zero from the input, adds one to each, removes the first, and sums the rest. It contains three `for` loops that read, modify, and move out elements, respectively, and the type of the loop variable `x` changes accordingly.
 
 ```some-lang
+import /fmt as fmt;
+
 fn positives(xs: &[i64]) -> Array<i64> {
     let @out = array::<i64>();
     for (x in xs) {
@@ -112,10 +115,7 @@ fn main() -> void {
     let first = remove(&mut a, 0);
     let @rest = 0;
     for (x in move a) { rest += x; }
-    print_i64(first);
-    print(" ");
-    print_i64(rest);
-    print("\n");
+    @(fmt::println) { "{} {}", first, rest };
 }
 ```
 
@@ -139,11 +139,45 @@ To access both the index and the value, write `for (i in 0..len(xs))`. Use `len(
 
 A device stores two sets of readings in the same buffer. The first two items `[10, 20]` are baseline values from two probes, and the last two `[13, 18]` are current readings. Calibration must preserve the baselines and change the last two values to 13 − 10 and 18 − 20, respectively.
 
-When borrowing two ranges separately at run time, the checker may not be able to prove that their boundaries do not overlap. `split_at` takes a split point and divides the original slice into two parts. Elements before the split point belong to the left part, and elements from the split point onward belong to the right part; every element belongs to exactly one part.
+A slice excludes its upper bound. Two slices of the same array can meet
+at a variable index without sharing an element.
+
+```some-lang
+import /fmt as fmt;
+
+fn adjust(xs: &mut [i64], mid: usize) -> void {
+    let base = &xs[..mid];
+    let current = &mut xs[mid..];
+    current[0] -= base[0];
+}
+
+fn main() -> void {
+    let @a = [10, 20, 13, 18];
+    adjust(&mut a[..], 2);
+    @(fmt::println) { a[2] };
+}
+```
+
+```output
+3
+```
+
+The first slice ends where the second starts. Change `&xs[..mid]` to
+`&xs[..mid + 1]`. Both slices now include element `mid`, so the checker
+reports C008 at the exclusive borrow. Restore the original bound.
+
+The program also needs at least one element in each slice to use index 0.
+The runtime checks the bounds. This example needs `0 < mid` and
+`mid < len(&*xs)`.
+
+To divide the entire slice in one operation, use `split_at`. Each element
+belongs to exactly one part.
 
 Thus, in `current[i] -= base[i]`, the same index corresponds to two different locations in the original array. For `i = 0`, for example, the read comes from original index 0 and the write goes to index 2.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let @a: [i64; 4] = [10, 20, 13, 18];
     let (base, current) = split_at(&mut a[..], 2);
@@ -152,10 +186,7 @@ fn main() -> void {
     }
     match (recombine_slices(move base, move current)) {
         Result::Ok(all) => {
-            print_i64(all[2]);
-            print(" ");
-            print_i64(all[3]);
-            print("\n");
+            @(fmt::println) { "{} {}", all[2], all[3] };
         },
         Result::Err((left, right)) => {
             drop left;
@@ -172,7 +203,7 @@ fn main() -> void {
 
 `split_at` consumes the original exclusive reference and returns two exclusive references. If the original reference is already stored in a local variable `whole`, the call should be written `split_at(move whole, mid)`.
 
-`recombine_slices` attempts to merge the two parts. They must come from the same storage, be adjacent, and be in the correct order. If the only goal is to restore access to the original array, letting both references leave scope is sufficient.
+`recombine_slices` attempts to merge the two parts. They must come from the same storage, be adjacent, and be in the correct order. You can also access the original array after both borrows end at their last uses.
 
 The example uses `match` to handle the two outcomes of recombination separately. On success, `all` refers to the entire range. On failure, the function returns the original two parts, and the caller can still use them separately. The next chapter explains how to define and handle such return values.
 
@@ -182,11 +213,13 @@ The example uses `match` to handle the two outcomes of recombination separately.
 
 `==` applies to numbers and booleans. To compare the byte contents of two texts, compare their lengths first and then compare byte by byte. The following example uses this method to count occurrences of each word while preserving the order in which words first appear.
 
-In Python, the usual form is `counts[word] = counts.get(word, 0) + 1`. The some-lang standard library has no built-in dictionary, so this example uses an array to store a small frequency table. Each record is represented by a `struct` containing a word and an occurrence count.
+In Python, the usual form is `counts[word] = counts.get(word, 0) + 1`. This example uses an array to preserve the order of the first occurrences. Each record is a `struct` that contains a word and a count. [The next example](#using-a-library-collection) uses a map from the standard library.
 
 `record` first scans the existing records; if it finds a match, it increments the count and returns. If no match is found, it must append a record to the table. Its parameter must therefore allow changing the entire array's length. Each lookup compares existing keys in sequence, which is suitable when the number of distinct words is small.
 
 ```some-lang
+import /fmt as fmt;
+
 fn equal(a: &[u8], b: &[u8]) -> bool {
     if (len(a) != len(b)) { return false; }
     for (i in 0..len(a)) {
@@ -212,10 +245,7 @@ fn main() -> void {
     let labels = ["red", "blue", "red"];
     for (label in move labels) { record(&mut rows, label); }
     for (row in &rows[..]) {
-        print((*row).key);
-        print(" ");
-        print_i64((*row).count);
-        print("\n");
+        @(fmt::println) { "{} {}", (*row).key, (*row).count };
     }
 }
 ```
@@ -233,9 +263,9 @@ In the example, `labels` stores references to string literals. When the loop end
 
 If words come from a file-reading buffer that is reused repeatedly, the next read overwrites the previous bytes. The frequency table must preserve the old contents, so `Entry.key` can be changed to `Array<u8>`. Before inserting a new key, copy the bytes into a new array with `for (b in key) { push(&mut bytes, *b); }`, then move the array into the record with `move bytes`. Cloning a `&[u8]` copies only the reference and cannot preserve the contents of the buffer.
 
-When comparing and printing, use `&(*row).key[..]` to borrow the bytes in the record. To concatenate text, the bytes of each part can also be appended in sequence to the same array and finally output with `print(&out[..]);`.
+When comparing and printing, use `&(*row).key[..]` to borrow the bytes in the record. To concatenate text, the bytes of each part can also be appended in sequence to the same array and finally output with `@(fmt::println) { &out[..] };`.
 
-**Checker limitation** If slices from two different dynamic arrays are stored in the same array, the current slice `s` may point to different storage regions during iteration. As long as every possible target is readable, the checker allows copying a value such as `s[0]`. However, taking a slice of `s` again, as in `&s[..]`, may still trigger `C001`. `print(s)` also slices internally. Call the processing function separately when the source is known, or store the text in a single byte array and record the start and end indices of each segment.
+**Checker limitation** If slices from two different dynamic arrays are stored in the same array, the current slice `s` may point to different storage regions during iteration. As long as every possible target is readable, the checker allows copying a value such as `s[0]`. However, taking a slice of `s` again, as in `&s[..]`, may still trigger `C001`. Call the processing function separately when the source is known, or store the text in a single byte array and record the start and end indices of each segment.
 
 **Exercise** Change `equal` to determine whether one byte string is a prefix of another. The empty prefix matches every input, and a prefix longer than the input returns `false` directly. When comparing, the loop bound should be the prefix length.
 
@@ -253,6 +283,7 @@ returns a [matching count or `None`](04-results.md). Only the `None`
 branch needs to copy the word.
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -270,10 +301,7 @@ fn main() -> void {
     buffer[0] = "b"[0];
     record(&mut counts, &buffer[..]);
     record(&mut counts, "red");
-    print_i64(*counts.get("red").unwrap());
-    print(" ");
-    print_i64(*counts.get("bed").unwrap());
-    print("\n");
+    @(fmt::println) { "{} {}", *counts.get("red").unwrap(), *counts.get("bed").unwrap() };
 }
 ```
 

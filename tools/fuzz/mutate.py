@@ -102,7 +102,7 @@ def classic_drop_del(text: str, rng: random.Random) -> str:
 
 
 def classic_wrap(text: str, rng: random.Random) -> str:
-    return re.sub(r"print_i64\(([^()]*)\)", r"print_i64({ \1 })", text, count=1)
+    return re.sub(r"\bwrite_i64\(([^()]*)\)", r"write_i64({ \1 })", text, count=1)
 
 
 def classic_index(text: str, rng: random.Random) -> str:
@@ -282,7 +282,7 @@ def structural_drop(text: str, rng: random.Random) -> str:
 
 def structural_if_wrap(text: str, rng: random.Random) -> str:
     return re.sub(
-        r"(\n\s*)(print_i64\([^;]*\);)", r"\1if (true) { \2 }", text, count=1
+        r"(\n\s*)((?:\w+::)?write_i64\([^;]*\);)", r"\1if (true) { \2 }", text, count=1
     )
 
 

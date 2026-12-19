@@ -12,8 +12,9 @@ fn run(program: &str, output: &[u8]) {
         &path,
         format!(
             "
+        import /fmt/raw as out;
         struct Token {{ id: i64; }}
-        drop(t: &mut Token) {{ print_i64((*t).id); }}
+        drop(t: &mut Token) {{ out::write_i64((*t).id); }}
         {program}
     "
         ),
@@ -50,8 +51,9 @@ fn run(program: &str, output: &[u8]) {
 fn checking_field_construction_does_not_run_the_destructor_early() {
     run(
         r#"
+        import /fmt/raw as out;
         struct Pair { a: Token; b: Token; }
-        drop(p: &mut Pair) { print("P"); }
+        drop(p: &mut Pair) { out::write_bytes("P"); }
         fn main() -> void {
             {
                 let @partial: Pair;
@@ -61,7 +63,7 @@ fn checking_field_construction_does_not_run_the_destructor_early() {
             complete.a.id = 2;
             complete.b.id = 3;
             let owner = boxed(move complete);
-            print("|");
+            out::write_bytes("|");
             drop owner;
         }
         "#,
@@ -72,11 +74,12 @@ fn checking_field_construction_does_not_run_the_destructor_early() {
 #[test]
 fn shared_payload_lives_until_its_last_handle_is_released() {
     run(
-        "fn main() -> void {
+        "import /fmt/raw as out;
+    fn main() -> void {
         let a = shared(Token { id: 1 });
         let b = retain(&a);
         release(move a);
-        print(\"|\");
+        out::write_bytes(\"|\");
         release(move b);
     }",
         b"|1",
@@ -86,10 +89,11 @@ fn shared_payload_lives_until_its_last_handle_is_released() {
 #[test]
 fn publishing_the_last_claim_cleans_the_shared_payload() {
     run(
-        "fn main() -> void {
+        "import /fmt/raw as out;
+    fn main() -> void {
         let a = shared(Token { id: 1 });
         match (try_claim(&a)) {
-            Option::Some(c) => { release(move a); print(\"|\"); publish(move c); },
+            Option::Some(c) => { release(move a); out::write_bytes(\"|\"); publish(move c); },
             Option::None => { abort(); },
         }
     }",
@@ -100,12 +104,13 @@ fn publishing_the_last_claim_cleans_the_shared_payload() {
 #[test]
 fn dropping_multiple_handles_together_finds_the_last_handle() {
     run(
-        "struct Handles { a: Shared<Token>; b: Shared<Token>; }
+        "import /fmt/raw as out;
+    struct Handles { a: Shared<Token>; b: Shared<Token>; }
     fn main() -> void {
         let a = shared(Token { id: 1 });
         let b = retain(&a);
         let both = Handles { a: move a, b: move b };
-        print(\"|\");
+        out::write_bytes(\"|\");
         drop both;
     }",
         b"|1",
@@ -115,10 +120,11 @@ fn dropping_multiple_handles_together_finds_the_last_handle() {
 #[test]
 fn joined_result_moves_from_the_worker_to_the_parent() {
     run(
-        "fn main() -> void {
+        "import /fmt/raw as out;
+    fn main() -> void {
         let task = spawn(|| Token { id: 1 });
         let result = join(move task);
-        print(\"|\");
+        out::write_bytes(\"|\");
         drop result;
     }",
         b"|1",
@@ -128,16 +134,17 @@ fn joined_result_moves_from_the_worker_to_the_parent() {
 #[test]
 fn dropping_a_suspended_generator_cleans_its_saved_locals() {
     run(
-        "gen values() -> i64 {
+        "import /fmt/raw as out;
+    gen values() -> i64 {
         let stored = Token { id: 1 };
         yield 3;
-        print_i64(stored.id);
+        out::write_i64(stored.id);
     }
     fn main() -> void {
         let @frame = values();
         let item = next(&mut frame);
         drop item;
-        print(\"|\");
+        out::write_bytes(\"|\");
         drop frame;
     }",
         b"|1",
@@ -147,11 +154,12 @@ fn dropping_a_suspended_generator_cleans_its_saved_locals() {
 #[test]
 fn array_clear_drops_elements_before_the_next_statement() {
     run(
-        "fn main() -> void {
+        "import /fmt/raw as out;
+    fn main() -> void {
         let @a = array::<Token>();
         push(&mut a, Token { id: 1 });
         clear(&mut a);
-        print(\"|\");
+        out::write_bytes(\"|\");
         push(&mut a, Token { id: 2 });
     }",
         b"1|2",
@@ -161,11 +169,12 @@ fn array_clear_drops_elements_before_the_next_statement() {
 #[test]
 fn replacing_a_field_destroys_the_old_value_once() {
     run(
-        "struct Envelope { item: Token; }
+        "import /fmt/raw as out;
+    struct Envelope { item: Token; }
     fn main() -> void {
         let @e = Envelope { item: Token { id: 1 } };
         e.item = Token { id: 2 };
-        print(\"|\");
+        out::write_bytes(\"|\");
     }",
         b"1|2",
     );

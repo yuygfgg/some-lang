@@ -161,11 +161,11 @@ fn project_discovery_resolves_library_exports_and_the_selected_sdk() {
 }
 
 #[test]
-fn missing_prelude_files_cannot_fall_back_to_the_compiler_sdk() {
+fn a_missing_clone_module_cannot_fall_back_to_the_compiler_sdk() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let entry = root.join("main.lang");
-    let text = "fn main() -> void { let n: i64 = 7; print_i64(clone(&n)); }";
+    let text = "fn main() -> void { let n: i64 = 7; let _ = clone(&n); }";
     let buffers = BTreeMap::from([(entry.clone(), text.into())]);
     let sdk = root.join("sdk");
     let prelude = sdk.join("prelude");
@@ -181,29 +181,46 @@ fn missing_prelude_files_cannot_fall_back_to_the_compiler_sdk() {
     "#,
     )
     .unwrap();
-    let files = [
-        (
-            "clone.lang",
-            "export fn clone(value: &i64) -> i64 { *value }",
-        ),
-        ("output.lang", "export fn print_i64(value: i64) -> void {}"),
-    ];
-    for (name, text) in files {
-        fs::write(prelude.join(name), text).unwrap();
-    }
+    let module = prelude.join("clone.lang");
+    fs::write(&module, "export fn clone(value: &i64) -> i64 { *value }").unwrap();
     let valid = check(&entry, &buffers, &sdk);
     assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
     assert!(valid.program.is_some());
-    for (name, text) in files {
-        fs::remove_file(prelude.join(name)).unwrap();
-        let report = check(&entry, &buffers, &sdk);
-        assert!(report.program.is_none(), "unexpected fallback for {name}");
+    fs::remove_file(module).unwrap();
+    let report = check(&entry, &buffers, &sdk);
+    assert!(report.program.is_none());
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("clone.lang")),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
+fn output_names_require_an_ordinary_declaration_or_import() {
+    for name in ["print", "print_i64"] {
+        let missing = check_source(&format!("fn main() -> void {{ {name}(7); }}"));
         assert!(
-            report.diagnostics.iter().any(|d| d.message.contains(name)),
+            missing
+                .diagnostics
+                .iter()
+                .any(|d| d.code.code() == "T002" && d.message.contains(name)),
             "{:?}",
-            report.diagnostics
+            missing.diagnostics
         );
-        fs::write(prelude.join(name), text).unwrap();
+        let local = check_source(&format!(
+            "fn {name}(n: i64) -> i64 {{ n + 1 }}
+             fn main() -> void {{ let _ = {name}(7); }}"
+        ));
+        assert!(local.diagnostics.is_empty(), "{:?}", local.diagnostics);
+        let alias = check_source(&format!(
+            "import /clone as {name};
+             fn main() -> void {{ let n = 7; let _ = {name}::clone(&n); }}"
+        ));
+        assert!(alias.diagnostics.is_empty(), "{:?}", alias.diagnostics);
     }
 }
 
@@ -242,7 +259,7 @@ fn a_library_needs_no_main_but_its_bodies_must_type_check() {
 fn ownership_failures_preserve_types_and_related_spans() {
     let report = check_source(
         "fn main() -> void {
-        let a = [7]; let b = move a; print_i64(a[0]);
+        let a = [7]; let b = move a; let _ = a[0];
     }",
     );
     assert!(report.program.is_some(), "{:?}", report.diagnostics);

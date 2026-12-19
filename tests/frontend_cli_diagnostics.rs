@@ -79,12 +79,13 @@ fn has_internal_cascade(outcome: &CliOutcome) -> bool {
 #[test]
 fn if_statement_boundary_allows_a_following_parenthesized_assignment() {
     let (outcome, sources) = check(
-        "fn g(x: i64) -> i64 { x }\n\
+        "import /fmt/raw as out;\n\
+         fn g(x: i64) -> i64 { x }\n\
          fn f(flag: bool) -> void {\n\
              let @x: i64 = 1;\n\
              if (flag) { return; }\n\
              (x) = 5;\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n\
          fn main() -> void { f(false); }\n",
     );
@@ -94,7 +95,8 @@ fn if_statement_boundary_allows_a_following_parenthesized_assignment() {
 #[test]
 fn if_statement_boundary_allows_a_following_whole_deref_assignment() {
     let (outcome, sources) = check(
-        "fn f(r: &mut i64, flag: bool) -> i64 {\n\
+        "import /fmt/raw as out;\n\
+         fn f(r: &mut i64, flag: bool) -> i64 {\n\
              let v = *r;\n\
              if (flag) { return v; }\n\
              *r = v + 1;\n\
@@ -102,7 +104,7 @@ fn if_statement_boundary_allows_a_following_whole_deref_assignment() {
          }\n\
          fn main() -> void {\n\
              let @x = 1;\n\
-             print_i64(f(&mut x, true));\n\
+             out::write_i64(f(&mut x, true));\n\
          }\n",
     );
     assert_eq!(outcome.code, EXIT_SUCCESS, "{}", outcome.render(&sources));
@@ -190,11 +192,12 @@ fn borrow_of_a_literal_and_assignment_to_a_literal_are_source_errors() {
 #[test]
 fn duplicate_pattern_binding_stops_before_invalid_mir() {
     let (outcome, sources) = check(
-        "struct P { x: i64; y: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct P { x: i64; y: i64; }\n\
          fn main() -> void {\n\
              let p = P { x: 1, y: 2 };\n\
              let P { x: a, y: a } = move p;\n\
-             print_i64(a);\n\
+             out::write_i64(a);\n\
          }\n",
     );
     assert_eq!(
@@ -280,7 +283,7 @@ fn analysis_dump_labels_compile_stage_failures() {
 
     let duplicate = dump(
         "analysis",
-        "fn main() -> void { let (x, x) = (1, 2); print_i64(x); }\n",
+        "import /fmt/raw as out; fn main() -> void { let (x, x) = (1, 2); out::write_i64(x); }\n",
     );
     assert_eq!(duplicate.code, EXIT_SOURCE_REJECTED);
     assert_eq!(duplicate.output, b"analysis rejected\n");
@@ -290,12 +293,13 @@ fn analysis_dump_labels_compile_stage_failures() {
 #[test]
 fn overflowing_float_literal_is_rejected() {
     let (outcome, sources) = check(
-        r#"fn main() -> void {
+        r#"import /fmt/raw as out;
+fn main() -> void {
     let x: f32 = 1.0e400;
     let y: f64 = 1.0e400;
-    if (x > 3.0e38) { print("xbig "); }
-    if (y > 1.0e308) { print("ybig"); }
-    print("\n");
+    if (x > 3.0e38) { out::write_bytes("xbig "); }
+    if (y > 1.0e308) { out::write_bytes("ybig"); }
+    out::write_bytes("\n");
 }"#,
     );
     assert_eq!(
@@ -379,9 +383,9 @@ fn postfix_try_binds_inside_move() {
 
 #[test]
 fn bom_vertical_tab_and_cr_line_endings_preserve_locations() {
-    let program = "\u{feff}fn\u{000b}main() -> void {\r// comment\rprint_i64(1);\r}";
+    let program = "\u{feff}fn\u{000b}main() -> void {\r// comment\rlet _ = 1;\r}";
     assert_eq!(check(program).0.code, EXIT_SUCCESS);
-    let (outcome, sources) = check(&program.replace("print_i64(1)", "drop missing"));
+    let (outcome, sources) = check(&program.replace("let _ = 1", "drop missing"));
     let diag = &outcome.diagnostics[0];
     assert_eq!(
         sources
@@ -407,7 +411,7 @@ fn long_diagnostics_bound_the_excerpt_and_the_number_shown() {
 
 #[test]
 fn zero_length_array_ends_inline_layout_expansion() {
-    let source = TempSource::new("struct B { y: [B; 0]; n: i64; } fn main() -> void { let b = B { y: [], n: 5 }; print_i64(b.n); }");
+    let source = TempSource::new("import /fmt/raw as out; struct B { y: [B; 0]; n: i64; } fn main() -> void { let b = B { y: [], n: 5 }; out::write_i64(b.n); }");
     let (outcome, sources) = run(&["run", &source.display()]);
     assert_eq!(outcome.code, EXIT_SUCCESS, "{}", outcome.render(&sources));
     assert_eq!(outcome.output, b"5");

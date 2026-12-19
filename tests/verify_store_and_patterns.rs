@@ -158,20 +158,22 @@ fn store_callable_parameters_are_contravariant_and_results_covariant() {
 fn nested_never_and_callable_container_stores_verify() {
     accepts(
         "fix2_never_option_widen.lang",
-        "fn make() -> Option<never> { Option::None }\n\
+        "import /fmt/raw as out;\n\
+         fn make() -> Option<never> { Option::None }\n\
          fn main() -> void {\n\
              let x: Option<i64> = make();\n\
              match (move x) {\n\
-                 Option::None => { print_i64(0); },\n\
-                 Option::Some(v) => { print_i64(v); },\n\
+                 Option::None => { out::write_i64(0); },\n\
+                 Option::Some(v) => { out::write_i64(v); },\n\
              }\n\
-             print(\"\\n\");\n\
+             out::write_bytes(\"\\n\");\n\
          }\n",
     );
     accepts(
         "fix2_never_tuple_widen.lang",
-        "fn make() -> (never, i64) { abort() }\n\
-         fn main() -> void { let x: (i64, i64) = make(); print_i64(x.1); print(\"\\n\"); }\n",
+        "import /fmt/raw as out;\n\
+         fn make() -> (never, i64) { abort() }\n\
+         fn main() -> void { let x: (i64, i64) = make(); out::write_i64(x.1); out::write_bytes(\"\\n\"); }\n",
     );
     accepts(
         "fix2_wrap_closure_to_fn.lang",
@@ -332,20 +334,22 @@ fn direct_index_and_subslice_on_arrays_still_verify() {
 fn signed_zero_literal_patterns_are_duplicate_arms() {
     let diagnostics = rejects_without_internal(
         "fix2_signed_zero_float.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let x: f64 = 0.0;\n\
              let n = match (x) { 0.0 => 1, -0.0 => 2, _ => 3 };\n\
-             print_i64(n);\n\
+             out::write_i64(n);\n\
          }\n",
     );
     assert!(has_unreachable(&diagnostics), "{diagnostics:?}");
 
     let diagnostics = rejects_without_internal(
         "fix2_signed_zero_int.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let x: i64 = 0;\n\
              let n = match (x) { 0 => 1, -0 => 2, _ => 3 };\n\
-             print_i64(n);\n\
+             out::write_i64(n);\n\
          }\n",
     );
     assert!(has_unreachable(&diagnostics), "{diagnostics:?}");
@@ -355,20 +359,22 @@ fn signed_zero_literal_patterns_are_duplicate_arms() {
 fn value_equivalent_literal_patterns_remain_duplicate_arms() {
     let diagnostics = rejects_without_internal(
         "fix2_hex_decimal_duplicate.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let x: i64 = 255;\n\
              let n = match (x) { 0xff => 1, 255 => 2, _ => 3 };\n\
-             print_i64(n);\n\
+             out::write_i64(n);\n\
          }\n",
     );
     assert!(has_unreachable(&diagnostics), "{diagnostics:?}");
 
     let diagnostics = rejects_without_internal(
         "fix2_float_spelling_duplicate.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let x: f64 = 1.0;\n\
              let n = match (x) { 1.0 => 1, 1.00 => 2, _ => 3 };\n\
-             print_i64(n);\n\
+             out::write_i64(n);\n\
          }\n",
     );
     assert!(has_unreachable(&diagnostics), "{diagnostics:?}");
@@ -381,17 +387,19 @@ fn never_index_lowers_without_invalid_mir() {
     // source type error.
     compile_source(
         "fix2_never_index.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let a: [i64; 2] = [1, 2];\n\
-             print_i64(a[abort()]);\n\
+             out::write_i64(a[abort()]);\n\
          }\n",
     )
     .expect("a never index should be lowered as a diverging path");
     let diagnostics = compile_source(
         "fix2_bool_index.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let a: [i64; 2] = [1, 2];\n\
-             print_i64(a[true]);\n\
+             out::write_i64(a[true]);\n\
          }\n",
     )
     .expect_err("a boolean index must stay rejected");

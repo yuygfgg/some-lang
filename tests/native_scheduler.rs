@@ -149,6 +149,7 @@ fn a_group_publishes_completion_only_after_parking_capture_cleanup() {
 #[test]
 fn nested_joins_publish_every_result_on_one_two_and_four_workers() {
     let source = r#"
+        import /fmt/raw as out;
         fn nested(n: i64) -> i64 {
             let t = spawn(|| with (p = n) p + 1);
             join(move t)
@@ -163,7 +164,7 @@ fn nested_joins_publish_every_result_on_one_two_and_four_workers() {
                 total += join(move b);
                 n += 1;
             }
-            print_i64(total);
+            out::write_i64(total);
         }"#;
     native::for_each_command(source, &[false, true], |backend, mut command| {
         for workers in ["1", "2", "4"] {

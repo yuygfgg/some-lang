@@ -28,20 +28,21 @@ fn nested_generator_resumes_keep_the_yield_and_completion_paths_reachable() {
     let source = [
         NESTED_GENERATORS,
         r#"
+        import /fmt/raw as out;
         gen wrapped<T>(item: T) -> Box<T> {
             let @source = values([boxed(move item)]);
             for (owner in &mut source) { yield move owner; }
         }
         fn main() -> void {
             let @numbers = relay([3, 7]);
-            for (n in &mut numbers) { print_i64(n); }
+            for (n in &mut numbers) { out::write_i64(n); }
             let @owners = relay([boxed(4), boxed(8)]);
-            for (owner in &mut owners) { print_i64(unbox(move owner)); }
+            for (owner in &mut owners) { out::write_i64(unbox(move owner)); }
             let @boxes = wrapped(6);
-            for (owner in &mut boxes) { print_i64(unbox(move owner)); }
+            for (owner in &mut boxes) { out::write_i64(unbox(move owner)); }
             let @empty = relay(array::<i64>());
             for (item in &mut empty) { abort(); }
-            print("!");
+            out::write_bytes("!");
         }
         "#,
     ]
@@ -54,11 +55,12 @@ fn nested_generator_resumes_keep_the_yield_and_completion_paths_reachable() {
 #[test]
 fn nested_generator_resumes_check_both_sides_of_loop_exit() {
     for tail in [
-        "for (n in &mut it) { print_i64(*dead); }",
-        "for (n in &mut it) {} print_i64(*dead);",
+        "for (n in &mut it) { out::write_i64(*dead); }",
+        "for (n in &mut it) {} out::write_i64(*dead);",
     ] {
         let source = format!(
-            "{NESTED_GENERATORS}
+            "import /fmt/raw as out;
+             {NESTED_GENERATORS}
              fn main() -> void {{
                  let @it = relay([1]);
                  let dead = boxed(3);
@@ -80,6 +82,7 @@ fn nested_generator_resumes_check_both_sides_of_loop_exit() {
 #[test]
 fn callable_values_with_different_signatures_retain_their_implementations() {
     let source = r#"
+        import /fmt/raw as out;
         fn relay<T>(x: T) -> T { move x }
         fn constant() -> i64 { 5 }
         fn twice(x: i64) -> i64 { x * 2 }
@@ -88,7 +91,7 @@ fn callable_values_with_different_signatures_retain_their_implementations() {
             let b: fn(i64) -> i64 = twice;
             let get = relay(move a);
             let map = relay(move b);
-            print_i64(map(get()));
+            out::write_i64(map(get()));
         }
     "#;
     let program = compile_source("callable_shapes.lang", source).unwrap();
@@ -99,8 +102,9 @@ fn callable_values_with_different_signatures_retain_their_implementations() {
 #[test]
 fn recursive_boxing_reuses_code_and_drops_the_actual_payload() {
     let source = r#"
+        import /fmt/raw as out;
         struct Token { n: i64; }
-        drop(t: &mut Token) { print_i64((*t).n); }
+        drop(t: &mut Token) { out::write_i64((*t).n); }
         fn descend<T>(x: T, n: usize) -> void {
             if (n == 0) { drop x; }
             else { descend(boxed(move x), n - 1); }
@@ -120,11 +124,12 @@ fn recursive_boxing_reuses_code_and_drops_the_actual_payload() {
 #[test]
 fn negative_narrow_indices_and_slice_bounds_abort() {
     for access in [
-        "print_i64(items[index]);",
-        "print_i64(len(&items[..index]) as i64);",
+        "out::write_i64(items[index]);",
+        "out::write_i64(len(&items[..index]) as i64);",
     ] {
         let source = format!(
-            "fn main() -> void {{
+            "import /fmt/raw as out;
+            fn main() -> void {{
                 let @items = array::<i64>();
                 for (i in 0..256) {{ push(&mut items, 19); }}
                 let index: i8 = -1;
@@ -140,11 +145,12 @@ fn negative_narrow_indices_and_slice_bounds_abort() {
 #[test]
 fn closures_and_generator_frames_keep_the_construction_type_arguments() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Token { n: i64; }
-        drop(t: &mut Token) { print_i64((*t).n); }
+        drop(t: &mut Token) { out::write_i64((*t).n); }
         struct Packet<T> { value: T; }
-        drop<T>(p: &mut Packet<T>) { print("P"); }
+        drop<T>(p: &mut Packet<T>) { out::write_bytes("P"); }
 
         gen once<T>(x: T) -> T { yield move x; }
         fn relay<T>(x: T) -> T {
@@ -154,7 +160,7 @@ fn closures_and_generator_frames_keep_the_construction_type_arguments() {
         }
         fn main() -> void {
             let n: i64 = relay(7);
-            print_i64(n);
+            out::write_i64(n);
             let packet = relay(Packet { value: Token { n: 9 } });
             drop packet;
         }

@@ -43,6 +43,7 @@ fn llvm(checked: &CheckedProgram, optimize: bool) -> String {
 fn recursive_array_element_layout_is_resolved_at_allocation() {
     check(
         r#"
+        import /fmt/raw as out;
         struct Branch<T> { children: Array<Branch<Array<T>>>; value: T; }
         fn main() -> void {
             let leaf: Branch<Array<i64>> = Branch {
@@ -52,7 +53,7 @@ fn recursive_array_element_layout_is_resolved_at_allocation() {
                 children: array::<Branch<Array<i64>>>(), value: 3
             };
             push(&mut tree.children, move leaf);
-            print_i64(tree.children[0].value[1] + tree.value);
+            out::write_i64(tree.children[0].value[1] + tree.value);
         }
         "#,
         b"11",
@@ -63,16 +64,17 @@ fn recursive_array_element_layout_is_resolved_at_allocation() {
 fn a_slice_leaf_receives_a_pointer_and_length_and_loads_bytes_directly() {
     let checked = check(
         r#"
+        import /fmt/raw as out;
         fn first(xs: &[u8]) -> u8 { xs[0] }
         fn main() -> void {
             let bytes: Array<u8> = [65, 66];
-            print_i64(first(&bytes[1..]) as i64);
+            out::write_i64(first(&bytes[1..]) as i64);
         }
         "#,
         b"66",
     );
     let ir = llvm(&checked, false);
-    let id = checked.program.body_of[&checked.program.definitions.value("first").unwrap().def_id];
+    let id = checked.program.body_of[&checked.program.entry_value("first").unwrap().def_id];
     let name = format!("define internal i8 @sl_native_{}_", id.index());
     let function = ir.split_once(&name).unwrap().1.split_once("\n}").unwrap().0;
     assert!(
@@ -92,6 +94,7 @@ fn a_slice_leaf_receives_a_pointer_and_length_and_loads_bytes_directly() {
 #[test]
 fn products_cross_direct_recursive_and_erased_calls() {
     let source = r#"
+        import /fmt/raw as out;
         struct Sample { a: i64; b: f64; ok: bool; }
         fn step(s: Sample, delta: i64) -> Sample {
             Sample { a: s.a + delta, b: s.b + 1.5, ok: !s.ok }
@@ -103,13 +106,13 @@ fn products_cross_direct_recursive_and_erased_calls() {
         fn main() -> void {
             let v = repeat(Sample { a: 3, b: 0.0, ok: true }, 4);
             let (a, b) = pair(v);
-            if (v.ok) { print_i64(a + b); }
+            if (v.ok) { out::write_i64(a + b); }
             let f: fn(Sample, i64) -> Sample = step;
             let @p = f(v, 2);
             let x = &mut p.a;
             *x += 1;
             drop x;
-            print_i64(step(p, 1).a);
+            out::write_i64(step(p, 1).a);
         }
     "#;
     let checked = check(source, b"1917");
@@ -127,6 +130,7 @@ fn products_cross_direct_recursive_and_erased_calls() {
 #[test]
 fn packed_elements_support_moves_growth_and_escaping_mutable_references() {
     let source = r#"
+        import /fmt/raw as out;
         fn replace<T>(p: &mut T, incoming: T) -> T {
             let old = move *p;
             *p = move incoming;
@@ -143,14 +147,14 @@ fn packed_elements_support_moves_growth_and_escaping_mutable_references() {
             for (i in 3..200) { push(&mut a, i); }
             let removed = remove(&mut a, 1);
             for (x in &mut a[0..2]) { *x += removed; }
-            print_i64(a[0]);
-            print_i64(a[1]);
+            out::write_i64(a[0]);
+            out::write_i64(a[1]);
             let x = move a[2];
             a[2] = x + 10;
-            print_i64(a[2]);
+            out::write_i64(a[2]);
             clear(&mut a);
             push(&mut a, 7);
-            print_i64(a[0]);
+            out::write_i64(a[0]);
         }
     "#;
     let checked = check(source, b"235137");
@@ -165,6 +169,7 @@ fn packed_elements_support_moves_growth_and_escaping_mutable_references() {
 fn generic_push_preserves_nan_payloads_signed_zero_and_boolean_elements() {
     check(
         r#"
+        import /fmt/raw as out;
         fn append<T>(xs: &mut Array<T>, item: T) -> void { push(xs, move item); }
         fn main() -> void {
             let @floats = array::<f32>();
@@ -178,7 +183,7 @@ fn generic_push_preserves_nan_payloads_signed_zero_and_boolean_elements() {
             append(&mut flags, true);
             for (b in &mut flags[..]) { *b = !*b; }
             if (flags[0] || !flags[1] || flags[2]) { abort(); }
-            print("ok");
+            out::write_bytes("ok");
         }
         "#,
         b"ok",
@@ -188,13 +193,14 @@ fn generic_push_preserves_nan_payloads_signed_zero_and_boolean_elements() {
 #[test]
 fn live_slice_tracking_is_preserved_for_recombination() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn main() -> void {
             let @a = [1, 2, 3, 4];
             let (left, right) = split_at(&mut a[..], 2);
             for (x in &mut *left) { *x += 1; }
             let xs = recombine_slices(move left, move right).unwrap();
-            print_i64(xs[0] + xs[3]);
+            out::write_i64(xs[0] + xs[3]);
         }
     "#;
     let checked = check(source, b"6");
@@ -205,8 +211,9 @@ fn live_slice_tracking_is_preserved_for_recombination() {
 fn removing_clearing_and_reusing_slots_destroys_each_owner_once() {
     check(
         r#"
+        import /fmt/raw as out;
         struct Token { id: i64; }
-        drop(t: &mut Token) { print_i64((*t).id); }
+        drop(t: &mut Token) { out::write_i64((*t).id); }
         fn main() -> void {
             let @a = [Token { id: 1 }, Token { id: 2 }];
             push(&mut a, Token { id: 3 });
@@ -225,13 +232,14 @@ fn removing_clearing_and_reusing_slots_destroys_each_owner_once() {
 fn literal_element_references_outlive_the_local_slice() {
     check(
         r#"
+        import /fmt/raw as out;
         fn letter() -> &u8 { let text = "abcdef"; &text[2] }
         fn main() -> void {
             let x = letter();
             let y = letter();
-            print_i64((*x + *y) as i64);
+            out::write_i64((*x + *y) as i64);
             let tail = &"zzz123!"[3..6];
-            print(tail);
+            out::write_bytes(tail);
         }
     "#,
         b"198123",
@@ -241,18 +249,19 @@ fn literal_element_references_outlive_the_local_slice() {
 #[test]
 fn a_borrowed_sum_has_no_per_element_heap_allocation() {
     let source = r#"
+        import /fmt/raw as out;
         fn sum(xs: &[u8]) -> i64 {
             let @total = 0;
             for (x in xs) { total += *x as i64; }
             total
         }
-        fn main() -> void { print_i64(sum("abc")); }
+        fn main() -> void { out::write_i64(sum("abc")); }
     "#;
     let checked = check(source, b"294");
     let ir = llvm(&checked, true);
     // The optimizer may inline the entire sum into the language entry.
     for name in ["main", "sum"] {
-        let id = checked.program.body_of[&checked.program.definitions.value(name).unwrap().def_id];
+        let id = checked.program.body_of[&checked.program.entry_value(name).unwrap().def_id];
         let prefix = if name == "sum" {
             "sl_native"
         } else {

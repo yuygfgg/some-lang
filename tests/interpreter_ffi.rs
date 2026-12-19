@@ -14,6 +14,7 @@ fn blocking_shims_and_nested_callbacks_use_the_tasks_original_worker() {
     fs::write(
         dir.path().join("main.lang"),
         r#"
+        import /fmt/raw as out;
         extern "C" fn meet(n: i64) -> void no_park model {}
         extern "C" fn local() -> i64 no_park model { model_unknown::<i64>() }
         extern "C" fn invoke(f: fn() -> i64) -> i64 no_park model { f() }
@@ -26,7 +27,7 @@ fn blocking_shims_and_nested_callbacks_use_the_tasks_original_worker() {
             let other = spawn(|| verify(11));
             verify(22);
             join(move other);
-            print("ok");
+            out::write_bytes("ok");
         }
     "#,
     )
@@ -133,8 +134,9 @@ fn a_terminating_c_call_preserves_abort_and_prior_output() {
     fs::write(
         dir.path().join("main.lang"),
         r#"
+        import /fmt/raw as out;
         extern "C" fn stop() -> void model {abort();}
-        fn main() -> void { print("before"); unsafe {stop();} }
+        fn main() -> void { out::write_bytes("before"); unsafe {stop();} }
     "#,
     )
     .unwrap();

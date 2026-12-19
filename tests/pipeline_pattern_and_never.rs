@@ -77,9 +77,10 @@ fn iteration_items_check_the_whole_pattern() {
 fn inferred_destructuring_constrains_tuple_arity() {
     let source = |argument: &str| {
         format!(
-            "fn main() -> void {{
+            "import /fmt/raw as out;
+        fn main() -> void {{
             let first = |pair| {{ let (x, _) = move pair; x }};
-            print_i64(first({argument}));
+            out::write_i64(first({argument}));
         }}"
         )
     };

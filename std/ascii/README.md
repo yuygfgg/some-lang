@@ -86,6 +86,7 @@ carriage return.
 **Example — count the digits in a tag**
 
 ```some-lang
+import /fmt as fmt;
 import /ascii as ascii;
 
 fn main() -> void {
@@ -93,8 +94,7 @@ fn main() -> void {
     for (b in "a72-b9") {
         if (ascii::is_digit(*b)) { count += 1; }
     }
-    print_i64(count);
-    print("\n");
+    @(fmt::println) { count };
 }
 ```
 
@@ -131,14 +131,14 @@ Check the result against the input base.
 **Example — decode a hexadecimal digit**
 
 ```some-lang
+import /fmt as fmt;
 import /ascii as ascii;
 import /unwrap;
 
 fn main() -> void {
     let digit = "E"[0];
     if (ascii::is_hex_digit(digit)) {
-        print_i64(ascii::digit_value(digit).unwrap() as i64);
-        print("\n");
+        @(fmt::println) { ascii::digit_value(digit).unwrap() };
     }
 }
 ```
@@ -187,10 +187,11 @@ for each pair of bytes.
 **Example — recognize a command**
 
 ```some-lang
+import /fmt as fmt;
 import /ascii as ascii;
 
 fn main() -> void {
-    if (ascii::equal_ignore_case("Stop", "STOP")) { print("stop\n"); }
+    if (ascii::equal_ignore_case("Stop", "STOP")) { @(fmt::println) { "stop" }; }
 }
 ```
 

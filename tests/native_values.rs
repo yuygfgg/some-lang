@@ -10,8 +10,9 @@ fn expect(source: &str, status: i32, stdout: &[u8]) {
 }
 
 fn expect_abort(expression: &str) {
-    let source =
-        format!(r#"fn main() -> void {{ print("x"); let n = {expression}; print("y"); }}"#);
+    let source = format!(
+        r#"import /fmt/raw as out; fn main() -> void {{ out::write_bytes("x"); let n = {expression}; out::write_bytes("y"); }}"#
+    );
     expect(&source, 3, b"x");
 }
 
@@ -19,10 +20,11 @@ fn expect_abort(expression: &str) {
 fn explicit_maximum_slice_bound_is_checked() {
     expect(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let text = "a";
-            print(&text[..]);
-            print(&text[..18446744073709551615]);
+            out::write_bytes(&text[..]);
+            out::write_bytes(&text[..18446744073709551615]);
         }
     "#,
         3,
@@ -34,12 +36,13 @@ fn explicit_maximum_slice_bound_is_checked() {
 fn decimal_parse_handles_signed_limits_and_bad_bytes() {
     expect(
         r#"
+        import /fmt/raw as out;
         fn show(text: &[u8]) -> void {
             match (parse_i64(text)) {
-                Result::Ok(n) => { print_i64(n); },
-                Result::Err(e) => { drop e; print("?"); },
+                Result::Ok(n) => { out::write_i64(n); },
+                Result::Err(e) => { drop e; out::write_bytes("?"); },
             }
-            print(" ");
+            out::write_bytes(" ");
         }
         fn main() -> void {
             show("-9223372036854775808");
@@ -59,6 +62,7 @@ fn decimal_parse_handles_signed_limits_and_bad_bytes() {
 fn invalid_row_layout_returns_the_view_and_its_error_category() {
     expect(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let @m: Matrix<i64> = matrix_from_values(3, 1, [7, 8, 9]);
             let rows = matrix_rows(&mut m);
@@ -81,7 +85,7 @@ fn invalid_row_layout_returns_the_view_and_its_error_category() {
                         LayoutError::LayoutMismatch => {},
                         LayoutError::SourceMismatch => { abort(); },
                     }
-                    print_i64(row_count(&v) as i64);
+                    out::write_i64(row_count(&v) as i64);
                 },
             }
         }
@@ -110,12 +114,13 @@ fn checked_integer_arithmetic_aborts_after_its_operands() {
 fn integer_shifts_check_the_count_and_result() {
     expect(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
-            print_i64((((-3) as i8) >> 1) as i64);
-            print(" ");
-            print_i64(((128 as u8) >> 1) as i64);
-            print(" ");
-            print_i64((((-1) as i8) << 7) as i64);
+            out::write_i64((((-3) as i8) >> 1) as i64);
+            out::write_bytes(" ");
+            out::write_i64(((128 as u8) >> 1) as i64);
+            out::write_bytes(" ");
+            out::write_i64((((-1) as i8) << 7) as i64);
         }
     "#,
         0,
@@ -130,17 +135,18 @@ fn integer_shifts_check_the_count_and_result() {
 fn float_casts_check_the_truncated_integer() {
     expect(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
-            print_i64((127.75 as i8) as i64);
-            print(" ");
-            print_i64(((-128.75) as i8) as i64);
-            print(" ");
-            print_i64((((-0.5) as f32) as u8) as i64);
-            print(" ");
-            print_i64((-9223372036854775808.0) as i64);
+            out::write_i64((127.75 as i8) as i64);
+            out::write_bytes(" ");
+            out::write_i64(((-128.75) as i8) as i64);
+            out::write_bytes(" ");
+            out::write_i64((((-0.5) as f32) as u8) as i64);
+            out::write_bytes(" ");
+            out::write_i64((-9223372036854775808.0) as i64);
             let almost = 18446744073709549568.0 as u64;
-            print(" ");
-            print_i64(((almost >> 63) as i64));
+            out::write_bytes(" ");
+            out::write_i64(((almost >> 63) as i64));
         }
     "#,
         0,
@@ -166,7 +172,8 @@ fn nan_is_unordered_at_both_float_widths() {
         expect(
             &format!(
                 r#"
-            fn bit(b: bool) -> void {{ if (b) {{ print("1"); }} else {{ print("0"); }} }}
+            import /fmt/raw as out;
+            fn bit(b: bool) -> void {{ if (b) {{ out::write_bytes("1"); }} else {{ out::write_bytes("0"); }} }}
             fn main() -> void {{
                 let zero: {ty} = 0.0;
                 let nan = zero / zero;
@@ -190,12 +197,13 @@ fn nan_is_unordered_at_both_float_widths() {
 fn unsigned_64_bit_float_conversions_round_once_at_the_target_width() {
     expect(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let max = ~(0 as u64);
-            if ((max as f32) == 18446744073709551616.0) { print("F"); }
-            if ((max as f64) == 18446744073709551616.0) { print("D"); }
+            if ((max as f32) == 18446744073709551616.0) { out::write_bytes("F"); }
+            if ((max as f64) == 18446744073709551616.0) { out::write_bytes("D"); }
             let tie: u64 = 9007199254740993;
-            print_i64((tie as f64) as i64);
+            out::write_i64((tie as f64) as i64);
         }
         "#,
         0,

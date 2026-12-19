@@ -37,20 +37,19 @@ slot keeps its value.
 **Example — retrieve a field before its owner runs cleanup**
 
 ```some-lang
+import /fmt as fmt;
 import /mem as mem;
 
 struct Entry { value: Box<i64>; }
 drop(entry: &mut Entry) {
-    print_i64(*(*entry).value);
-    print("\n");
+    @(fmt::println) { *(*entry).value };
 }
 
 fn main() -> void {
     let @entry = Entry { value: boxed(4) };
     let next = boxed(9);
     let old = mem::replace(&mut entry.value, move next);
-    print_i64(unbox(move old));
-    print("\n");
+    @(fmt::println) { unbox(move old) };
     drop entry;
 }
 ```
@@ -80,6 +79,7 @@ borrow checks apply as for [`replace`](#replace).
 **Example — publish a claim when a guard leaves scope**
 
 ```some-lang
+import /fmt as fmt;
 import /mem;
 import /unwrap;
 
@@ -98,8 +98,7 @@ fn main() -> void {
         let guard = Guard { held: try_claim(&store) };
     }
     let @reader = try_claim(&store).unwrap();
-    print_i64(*claim_mut(&mut reader));
-    print("\n");
+    @(fmt::println) { *claim_mut(&mut reader) };
     publish(move reader);
 }
 ```

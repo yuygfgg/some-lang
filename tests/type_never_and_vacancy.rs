@@ -29,11 +29,12 @@ fn zero_length_inline_array_can_have_never_elements() {
 fn never_expected_rejects_concrete_actual_values() {
     rejects(
         "fix_never_result_bool.lang",
-        "fn make() -> (i64,) { (7,) }\n\
+        "import /fmt/raw as out;\n\
+         fn make() -> (i64,) { (7,) }\n\
          fn main() -> void {\n\
              let x: (never,) = make();\n\
              let b: bool = x.0;\n\
-             if (b) { print(\"yes\\n\"); } else { print(\"no\\n\"); }\n\
+             if (b) { out::write_bytes(\"yes\\n\"); } else { out::write_bytes(\"no\\n\"); }\n\
          }\n",
     );
     rejects(
@@ -66,14 +67,15 @@ fn never_actual_still_satisfies_expected_value_types() {
 fn occurs_check_follows_bound_variables() {
     rejects(
         "fix_occurs_cycle.lang",
-        "fn make<T>() -> T { abort() }\n\
+        "import /fmt/raw as out;\n\
+         fn make<T>() -> T { abort() }\n\
          fn h<T>(p: T, q: T) -> void { }\n\
          fn main() -> void {\n\
              let a = make();\n\
              let b = make();\n\
              h(b, (a,));\n\
              h(a, (b,));\n\
-             print_i64(1);\n\
+             out::write_i64(1);\n\
          }\n",
     );
 }
@@ -82,12 +84,13 @@ fn occurs_check_follows_bound_variables() {
 fn function_type_parameters_and_results_reject_standalone_slices() {
     rejects(
         "fix_fn_slice_ret.lang",
-        "fn make() -> fn() -> [i64] { abort() }\nfn main() -> void { print_i64(1); }\n",
+        "import /fmt/raw as out; fn make() -> fn() -> [i64] { abort() }\nfn main() -> void { out::write_i64(1); }\n",
     );
     rejects(
         "fix_fn_slice_param.lang",
-        "fn apply(f: fn([i64]) -> void, x: i64) -> void { print_i64(x); }\n\
-         fn main() -> void { print_i64(1); }\n",
+        "import /fmt/raw as out;\n\
+         fn apply(f: fn([i64]) -> void, x: i64) -> void { out::write_i64(x); }\n\
+         fn main() -> void { out::write_i64(1); }\n",
     );
 }
 
@@ -95,14 +98,16 @@ fn function_type_parameters_and_results_reject_standalone_slices() {
 fn vacant_requires_an_exclusive_reference() {
     rejects(
         "fix_vacant_shared_decl.lang",
-        "fn f(vacant x: &i64) -> Result<void, void> { Result::Ok(()) }\n\
-         fn main() -> void { print(\"ok\\n\"); }\n",
+        "import /fmt/raw as out;\n\
+         fn f(vacant x: &i64) -> Result<void, void> { Result::Ok(()) }\n\
+         fn main() -> void { out::write_bytes(\"ok\\n\"); }\n",
     );
     rejects(
         "fix_vacant_shared_type.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @f: fn(vacant &i64) -> Result<void, void>;\n\
-             print_i64(1);\n\
+             out::write_i64(1);\n\
          }\n",
     );
 }
@@ -115,7 +120,7 @@ fn out_of_range_float_literals_are_rejected() {
     );
     rejects(
         "fix_float_f64_infinite.lang",
-        "fn main() -> void { let x: f64 = 1e999999999; print_i64(1); }\n",
+        "import /fmt/raw as out; fn main() -> void { let x: f64 = 1e999999999; out::write_i64(1); }\n",
     );
 }
 
@@ -147,12 +152,13 @@ fn unary_minus_rejects_unsigned_operands() {
 fn box_is_not_indexable() {
     rejects(
         "fix_box_index.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let b = boxed([1, 2]);\n\
              let a = move b[0];\n\
              let x: Array<i64> = move a;\n\
-             print_i64(len(&x[..]) as i64);\n\
-             print(\"\\n\");\n\
+             out::write_i64(len(&x[..]) as i64);\n\
+             out::write_bytes(\"\\n\");\n\
          }\n",
     );
 }

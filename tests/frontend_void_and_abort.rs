@@ -25,11 +25,12 @@ fn rejects(name: &str, source: &str) -> Vec<Diagnostic> {
 #[test]
 fn blocks_conditionals_and_loops_pass_their_unit_results_to_calls() {
     let source = r#"
-        fn consume(x: void) -> void { print("b"); }
+        import /fmt/raw as out;
+        fn consume(x: void) -> void { out::write_bytes("b"); }
         fn main() -> void {
-            consume({ print("a"); });
+            consume({ out::write_bytes("a"); });
             consume(if (true) { () } else { () });
-            consume(if (false) { print("x"); });
+            consume(if (false) { out::write_bytes("x"); });
             consume(match (true) { true => {}, false => (), });
             consume(while (false) {});
         }
@@ -40,13 +41,14 @@ fn blocks_conditionals_and_loops_pass_their_unit_results_to_calls() {
 #[test]
 fn an_if_statement_with_only_returning_arms_has_no_fallthrough() {
     let source = r#"
+        import /fmt/raw as out;
         fn choose(n: i64) -> i64 {
             if (n == 0) { return 1; }
             else if (n == 1) { return 2; }
             else { return 3; };
         }
         fn main() -> void {
-            for (i in 0..3) { print_i64(choose(i)); }
+            for (i in 0..3) { out::write_i64(choose(i)); }
         }
     "#;
     assert_eq!(run("return_from_every_arm.lang", source), b"123");
@@ -57,11 +59,12 @@ fn an_index_is_checked_before_later_effects_or_a_wildcard_match() {
     for statement in [
         "let @items: [i64; 1] = [0]; items[index()] = value();",
         "let _ = a[index()][value()];",
-        "match (&a[index()]) { _ => print(\"r\"), }",
+        "match (&a[index()]) { _ => out::write_bytes(\"r\"), }",
     ] {
         let source = format!(
-            "fn index() -> usize {{ print(\"i\"); 2 }}
-             fn value() -> i64 {{ print(\"r\"); 0 }}
+            "import /fmt/raw as out;
+             fn index() -> usize {{ out::write_bytes(\"i\"); 2 }}
+             fn value() -> i64 {{ out::write_bytes(\"r\"); 0 }}
              fn main() -> void {{ let @a: [[i64; 1]; 1] = [[0]]; {statement} }}"
         );
         let program = checked("indexed_place_order.lang", &source);
@@ -80,21 +83,21 @@ fn void_values_can_be_bound_and_stored() {
     assert_eq!(
         run(
             "C1_void_block.lang",
-            "fn main() -> void { let x: void = { }; print(\"ok\\n\"); }\n",
+            "import /fmt/raw as out; fn main() -> void { let x: void = { }; out::write_bytes(\"ok\\n\"); }\n",
         ),
         b"ok\n"
     );
     assert_eq!(
         run(
             "C1_void_call.lang",
-            "fn main() -> void { let x: void = print(\"a\"); print(\"b\\n\"); }\n",
+            "import /fmt/raw as out; fn main() -> void { let x: void = out::write_bytes(\"a\"); out::write_bytes(\"b\\n\"); }\n",
         ),
         b"ab\n"
     );
     assert_eq!(
         run(
             "C1_void_if.lang",
-            "fn main() -> void { let x: void = if (true) { } else { }; print(\"ok\\n\"); }\n",
+            "import /fmt/raw as out; fn main() -> void { let x: void = if (true) { } else { }; out::write_bytes(\"ok\\n\"); }\n",
         ),
         b"ok\n"
     );
@@ -105,13 +108,14 @@ fn immutable_descriptors_can_write_through_their_referents() {
     assert_eq!(
         run(
             "immutable_reference_field.lang",
-            "struct P { r: &mut i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct P { r: &mut i64; }\n\
              fn main() -> void {\n\
                  let @x = 1;\n\
                  let p = P { r: &mut x };\n\
                  let q = move p;\n\
                  *q.r = 2;\n\
-                 print_i64(*q.r);\n\
+                 out::write_i64(*q.r);\n\
              }\n",
         ),
         b"2"
@@ -119,12 +123,13 @@ fn immutable_descriptors_can_write_through_their_referents() {
     assert_eq!(
         run(
             "immutable_boxed_reference.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @x = 1;\n\
                  let b = boxed(&mut x);\n\
                  let c = move b;\n\
                  *(*c) = 8;\n\
-                 print_i64(*(*c));\n\
+                 out::write_i64(*(*c));\n\
              }\n",
         ),
         b"8"
@@ -132,11 +137,12 @@ fn immutable_descriptors_can_write_through_their_referents() {
     assert_eq!(
         run(
             "immutable_slice_reference.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: [i64; 4] = [1, 2, 3, 4];\n\
                  let (l, r) = split_at(&mut a[..], 2);\n\
                  l[1] = 9;\n\
-                 print_i64(l[1]);\n\
+                 out::write_i64(l[1]);\n\
                  drop r;\n\
              }\n",
         ),

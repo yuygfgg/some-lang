@@ -267,6 +267,77 @@ or dependencies use the full state. [Analysis measurements](../tests/analysis_me
 check deterministic results and [limit tests](../tests/resource_limits.rs)
 exercise both explicit budgets and the defaults.
 
+## Last use and scalar path proofs
+
+[Last-use analysis](../src/mir/liveness.rs) computes the live holders of
+borrows by propagating uses backwards through the control-flow graph.
+A whole assignment defines a new value. A projected assignment still uses
+the base. A move transfers the dependency. A later read, call or explicit
+drop keeps the current value live. The analysis follows aliases of a
+holder when it can account for their uses. It keeps the holder alive
+when an alias can escape.
+
+The compiler inserts `Drop` operations with reason `LastUse` into the
+shared MIR. An operation can release a holder only when every feasible
+continuation has finished using its value. A successor can release a
+holder that another successor still needs. This pass preserves the cleanup
+of owned resources and values with destructors. The interpreter, the
+capability checker and the native backend use the same MIR.
+
+[Scalar analysis](../src/mir/symbolic.rs) uses Z3 to check Boolean and
+integer expressions. A local holds the expression for its current
+definition. Each call result, unsupported load and read of a scalar
+exposed to mutation can introduce an independent value. Checked integer
+operations use mathematical values. Only an in-range result can reach
+the next operation. An overflow proof checks the range before assuming
+that the operation succeeded.
+
+The analysis starts each loop header with arbitrary inputs. A branch
+or switch selects a successor. A join selects all incoming values from
+one predecessor. Only an unsatisfiable counterexample query can exclude
+an edge or prove two regions disjoint. A model can suggest a constant
+index. A second query must exclude every other value.
+
+The checker keeps a bounded set of branch outcomes in the caller's
+partition key. These outcomes distinguish initialization, surviving loans
+and cleanup on related paths. The checker first compares pairs of branches.
+It can then combine up to four earlier outcomes to rule out a later edge.
+Z3 can identify which assumptions suffice to prove the contradiction.
+A path must contain all the required outcomes before the checker can
+exclude that edge. Calls save the caller's outcomes. A new
+invocation or loop iteration starts with an empty history. When the
+partition budget is tight, the checker can merge the optional histories
+and retain the existing tag, frame and callable labels.
+
+Region proofs compare snapshots of half-open intervals at the original
+borrow and the later access. They apply to individual accesses through
+the same sequence or stable descriptor. They do not authorize relocation
+or restore a vacant member. An ordinary dynamic extraction can exclude a
+second evaluated index when the checker proves separation. An index
+relative to one slice parameter cannot restore a different parameter's
+element at the same relative index. A reborrow or a split records its
+offset at creation. Releasing an intermediate holder can shorten the
+loan chain, but cannot change the position of a surviving view.
+When a function returns a new slice, the checker translates its start
+to the caller's coordinates. If several starts are possible, a move or
+drop records each possible vacancy. A write can restore an element only
+at a definite position. If the set exceeds its limit, the checker treats
+the start as unknown.
+
+The solver has a per-query work limit. The pass also bounds the number
+of queries and the size of the MIR it processes. An unknown result or
+an exhausted budget provides no new permission. The ordinary ownership
+rules still apply. On rejection, a [separate search](../src/mir/symbolic/counterexample.rs)
+can show input values for a possible path in the failing function.
+For a conflict with a local borrow, the search follows the holder past
+the conflicting access to a later use. The model must satisfy the guards
+on that same path. This search cannot affect acceptance.
+
+See the [liveness](../tests/nll.rs), [control-flow](../tests/symbolic_paths.rs)
+and [sequence](../tests/symbolic_ranges.rs) tests. The
+[finite input checks](../tools/fuzz/verify_paths.py) also compare reported
+counterexamples with the inputs that trigger each conflict.
+
 ## Section 17 decisions
 
 | ID | Topic | Decision | Status | Milestone / condition |
@@ -284,7 +355,7 @@ exercise both explicit budgets and the defaults.
 | D08 | Cleanup order | Cleanup uses a dependency-valid order with deterministic ties. A separate whole-region rule handles values whose components cannot be ordered independently. If no verified order exists, preparation rejects the program; declaration order is not proof. | Implemented | M1 baseline, whole-region cleanup, and M6 runtime frame cleanup are implemented and tested; the ordering argument remains local and executable rather than machine-checked |
 | D08a | User-defined destruction | A module can bind one destructor to each of its own nominal types. All generic instances share the declaration. A complete value runs the user body before recursively cleaning its owned fields. Moving the value transfers this obligation. | Interpreter | `destructor_declarations`, `modules::exported_guard_runs_its_destructor_at_explicit_drop_and_scope_exit` |
 | D09 | Finite boundary quotient | Preparation builds the reached specialization states, rejects a call cycle that visibly grows a constructor around an argument, and rejects nonregular inline nominal layout. Unchanged recursion, finite permutations, finite closed substitutions, and data behind `Box`, `Array`, a reference, or another indirection are admitted. A budget exhaustion is reported as incomplete, never as a regularity proof. | Complete for the implemented finite-state check | M3/M8; `specialization_regularity` unchanged/swap/rotation/closed-substitution, expanding-cycle, inline-recursion, and resource-limit tests |
-| D10 | Coverage transport | Fixed group-role coverage masks support split, selection, append, recombination, loop normalization, and boundary projection. Per-field moves and constant-index element children have precise prepared slots; a dynamic index is one conservative family member, and distinctness between dynamic indices is rejected unless constant-proven. | Implemented for the prepared fixed-role model | The remaining conservatism is dynamic-index distinctness and exact runtime layout/membership; no general source-indexed rewriting beyond the prepared roles is claimed |
+| D10 | Coverage transport | Fixed group-role coverage masks support split, selection, append, recombination, loop normalization, and boundary projection. Per-field moves and constant-index element children have precise prepared slots; a dynamic index uses a family member unless scalar analysis proves a specific selection. | Implemented for the prepared fixed-role model | The checker uses the prepared roles for layout and membership |
 | D11 | Unsafe result order | Use an absorbing unsafe top for a failed required safety check. Unsafe top implies `Bad` and dominates all exits and status observations. Safe nontermination has no exits and carries `MayAbort`; it is not unsafe top. Source abort produces `MayAbort` and no continuing state. An empty exit table is not success. Status propagation preserves failure independently of exits. | Frozen for implementation | Order semantics frozen at M0; executable tests now exist in `tests/abstract_domain.rs` and `tests/transfers.rs` |
 
 ## Prelude signatures frozen by D06
@@ -338,9 +409,9 @@ the status/current-behavior column records what the code does now.
 ## M5 array, slice, range, and intrinsic decisions added by this package
 
 These decisions describe the current executable subset. Per-field moves and
-constant-index element children are precise. A dynamic index is one conservative
-family member: distinctness is rejected unless the index is constant-proven, and
-the base remains usable for reads and proven-distinct moves.
+constant-index element children are precise. A dynamic index can select a
+specific member under a guard. The checker can also prove that two evaluated
+indices differ without determining their values.
 
 | Topic | Decision | Status |
 | --- | --- | --- |
@@ -397,14 +468,14 @@ executable contract that backs it.
 | Recovered syntax | `parse_source` and `parse_lexed` return the syntax tree, transformation sites and diagnostics together. The parser leaves a following declaration in place when a closing brace is missing. The diagnostic links the insertion point to the opening brace. | [Parser recovery tests](../tests/frontend_recovery.rs) |
 | Checks after a body error | The driver retains callable signatures after body errors. It checks independent bodies when the declarations are valid. Unexpanded sites and parser limits stop recovery. The driver discards partial drafts before MIR finalization. | [Cross-stage recovery tests](../tests/frontend_recovery.rs) |
 | Frontend grammar and diagnostics | Closure parameter lists accept a trailing comma, and a block or control-flow statement may carry a trailing semicolon. Wildcard declarations require an initializer (`let _ = expr;` or `let @_ = expr;`). Unknown constructors and record types are source unknown-name errors. User diagnostics use source type names and never expose internal `TypeId`/`TypeVarId` values, and unknown dump modes are structured usage errors. | Implemented; `frontend_parser_and_bindings::closure_trailing_comma_and_bare_block_semicolon_are_accepted`, `frontend_bindings_and_types::closure_parameters_allow_trailing_comma_and_bare_block_statements`, `frontend_bindings_and_types::unknown_constructors_are_source_errors`, `frontend_bindings_and_types::user_diagnostics_do_not_expose_internal_type_ids`, `runtime_byte_views_and_argv::dump_mode_labels_and_usage_failures_are_structured` |
-| Runtime byte-sequence print/parse | `print` emits the exact bytes of the supplied byte view, including a shared `&[u8]`, an `Array<u8>` or inline `[u8; N]` view, and a bounded subslice, with no added newline and no retained hidden input loan. `parse_i64` reads exactly the supplied byte view under the frozen grammar and returns an ordinary `Result`; failure never aborts. | Implemented; `print_and_abort::print_emits_exact_bytes_without_a_newline`, `print_and_abort::shared_reference_prints_survive_earlier_prints`, `docs_conflicts::print_and_parse_accept_array_inline_and_subslice_byte_views`, `intrinsic_dispatch_runtime::source_level_parse_i64_runs_through_the_driver`, `intrinsic_dispatch_runtime::cli_parse_i64_out_of_range_invalid_and_empty_are_err` |
+| Byte output and parsing | The `/fmt/raw` module writes an explicit byte slice without a newline. `parse_i64` reads only the supplied byte view. A parse error returns a `Result::Err` value. | Implemented; `print_and_abort::raw_output_writes_exact_bytes_without_a_newline`, `print_and_abort::repeated_writes_preserve_shared_views`, `docs_conflicts::raw_output_and_parse_accept_byte_views`, `intrinsic_dispatch_runtime::source_level_parse_i64_runs_through_the_driver`, `intrinsic_dispatch_runtime::cli_parse_i64_out_of_range_invalid_and_empty_are_err` |
 | Loop temporary cleanup | Compiler-created temporaries in a loop body, including reused call destinations, are scoped to the iteration, use fixed prepared roles, and are cleared/cleaned on the backedge and on `break`/`continue` exits rather than leaking a stale value into the next iteration. | Implemented; `runtime_byte_views_and_argv::reused_compiler_temporary_call_destinations_are_cleared_in_loops`, `e2e::loop_body_reusing_temporaries_checks_and_runs`, `for_range_lowering::break_cleans_the_body_scope_and_targets_the_exit_block`, `iteration_lowering::break_and_continue_end_the_item_loan_each_iteration` |
 | Partial aggregate initialization and drop | A mutable binding may be initialized component by component. Present components are tracked independently, so partial cleanup skips vacant components, including inline array elements, while a partial error-path vacancy summary still reaches the caller for explicit repair. | Implemented; `runtime_byte_views_and_argv::componentwise_initialization_runs_and_partial_drop_skips_vacant_components`, `analysis_loops_closures_vacancy::vacant_partial_component_err_summaries_reach_the_caller` |
 | Box payload restoration through the vacated target | Moving a payload out through `*box` vacates the payload slot but keeps the allocation usable through the surviving handle. A later assignment through the same handle, an exclusive reference to it, a field, or an array element restores the payload at the same slot. A second payload move or use after the handle is moved or dropped is rejected. | Implemented; `analysis_matrix_box_generators::a_moved_box_payload_can_be_restored_by_assignment`, `analysis_loops_closures_vacancy::box_payload_can_be_restored_after_a_move`, `runtime_box_payload_restore::box_payload_restoration_through_references_and_fields_is_checked_and_runs`, `runtime_box_payload_restore::array_element_holes_remain_reinitializable_after_a_move` |
 | Matrix source and coverage witness | Each runtime matrix value has its own allocated source origin; equal construction sites do not make different matrices one source. Split/append/recombine require a matching source-instance witness. Fixed group-role coverage masks are tracked through loops and boundaries, while exact layout, bounds, membership, adjacency, and stale partial coverage remain runtime-validated. Runtime authority also keeps cross-domain append, unboxing a boxed matrix with a live view, and stale-coverage recombination as runtime errors rather than silently succeeding. | Implemented; `prelude_registry_identity::matrix_domains_use_allocated_origins_not_a_fabricated_zero`, `analysis_matrix_and_generators::matrix_append_requires_a_source_instance_witness`, `analysis_mutation_soundness::recombination_requires_a_source_instance_witness`, `runtime_byte_views_and_argv::cross_domain_matrix_append_remains_a_runtime_error`, `runtime_byte_views_and_argv::box_matrix_unbox_with_a_live_view_remains_a_runtime_error`, `runtime_byte_views_and_argv::stale_partial_coverage_recombine_remains_a_runtime_error`, `coverage_loops::partition_rows_loop_exports_exact_ab_coverage_and_recombines` |
 | External-yield frame relocation | Loans that target only caller/external storage do not pin an inline generator frame, even while a yielded item is live. A saved self-borrow into frame storage pins the suspended state even after the yielded item ends. A yielded reference into frame storage pins only while that item survives. A `Box` handle move leaves the payload address unchanged; unboxing follows payload address rules. | Implemented; `generator_mobility_precision::external_yield_allows_the_suspended_move_while_the_item_is_live`, `generator_mobility_precision::external_lender_only_frame_moves_between_yields`, `generator_mobility_precision::scratch_internal_borrow_blocks_inline_movement_after_item_drop` |
 | Generator frame instances and array-of-frame behavior | Each constructor call is a distinct frame instance, and resume/movement are refined per suspension state. Arrays of frames keep per-element state: resuming one element does not advance a sibling, pushing an external-lender sibling is allowed, moving the array handle preserves a suspended frame payload, and growth that would relocate a suspended self-borrowing frame is rejected. | Implemented; `analysis_false_rejects::interleaved_sibling_frames_from_one_body_are_distinct`, `analysis_false_rejects::frames_in_owned_arrays_resume_twice_and_push_siblings`, `analysis_callable_never_and_resume::generator_growth_and_reentry_with_a_live_child_are_rejected`, `generator_runtime::moving_an_array_handle_preserves_a_suspended_frame_payload`, `generator_runtime::array_growth_that_relocates_a_frame_with_an_internal_loan_is_rejected` |
-| `void` value binding | A block producing no value, a call such as `print("a")`, and an `if` whose continuing branches are `void` may initialize a `void` binding. Binding or materializing the value runs the expression normally and stores no payload. | Implemented; `frontend_void_and_abort::void_values_can_be_bound_and_stored` |
+| `void` value binding | A block producing no value, a call that returns `void`, and an `if` whose continuing branches are `void` may initialize a `void` binding. Binding or materializing the value runs the expression normally and stores no payload. | Implemented; `frontend_void_and_abort::void_values_can_be_bound_and_stored` |
 | Immutable descriptor referent writes | An immutable binding may hold an exclusive reference and write through it because the referent, not the descriptor, is mutated. This includes an exclusive reference reached through an immutable field (`*q.r`), one stored in an immutable box (`*(*c)`), and a pattern-bound `split_at` half (`l[1]`). Reassigning the descriptor, taking `&mut` of an owned value, projected writes through owned storage, and `push` still require `@`. | Implemented; `frontend_void_and_abort::immutable_descriptors_can_write_through_their_referents`, `frontend_void_and_abort::owned_mutation_and_descriptor_reassignment_stay_rejected` |
 | Diverging initializer block | A `let` right-hand-side block that ends in `abort()` has type `never` and type-checks through the never-bottom rule. No store occurs on that path; execution aborts instead of leaving the binding with an unresolved type. | Implemented; `frontend_void_and_abort::abort_inside_a_let_rhs_terminates_instead_of_leaving_unresolved_types` |
 | Array element holes across boundaries | A moved element hole propagates through an exclusive `&mut` helper and through a returned array; a conditional restoration leaves the result may-be-vacant rather than full. The caller may repair, `push`, remove a different element, or call `len(&a[..])` because length does not read elements. Reading or removing the still-vacant element is `Bad`. | Implemented; `analysis_element_holes::helper_element_holes_reach_the_caller_and_can_be_repaired`, `analysis_element_holes::helper_element_holes_stay_rejected_when_read_directly`, `analysis_element_holes::returned_array_hole_conditional_restore_is_selected_by_the_call`, `analysis_element_holes::a_hole_survives_push_and_len_only_observes_the_length` |
@@ -460,11 +531,10 @@ as described below.
 
 ## Remaining design and proof gaps
 
-- Dynamic-index distinctness is conservative. A nonconstant index remains one
-  family member, so two dynamic moves are rejected statically unless the keys are
-  constant-proven distinct. This is a precision loss, not a runtime-only safety
-  claim: constant-index children are precise, and the runtime still checks the
-  coarse residual cleanup case for early exit.
+- An unresolved dynamic index still denotes a possible member of the whole
+  sequence. Loop iterations and unknown view offsets can hide the distinction
+  between two members. The checker then rejects a second move that might
+  select a vacant member.
 - Coverage transport is implemented for the prepared fixed group-role masks,
   including loop normalization and call-boundary projection. General
   source-indexed rewriting beyond those prepared roles is not claimed.

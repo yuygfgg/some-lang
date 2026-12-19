@@ -161,7 +161,7 @@ fn tuple_index_syntax_and_overflow_have_distinct_diagnostics() {
 fn sixty_four_nested_parentheses_are_safely_accepted() {
     let depth = 64;
     let source = format!(
-        "fn main() -> void {{ let x: i64 = {}1{}; print_i64(x); }}\n",
+        "import /fmt/raw as out; fn main() -> void {{ let x: i64 = {}1{}; out::write_i64(x); }}\n",
         "(".repeat(depth),
         ")".repeat(depth)
     );
@@ -189,11 +189,11 @@ fn deeply_nested_parser_inputs_exit_two_without_aborting() {
 fn closure_trailing_comma_and_bare_block_semicolon_are_accepted() {
     accepts(
         "closure_trailing_comma.lang",
-        "fn main() -> void { let f = |a: i64,| a + 1; print_i64(f(1)); }",
+        "import /fmt/raw as out; fn main() -> void { let f = |a: i64,| a + 1; out::write_i64(f(1)); }",
     );
     accepts(
         "bare_block_semicolon.lang",
-        "fn main() -> void { { print(\"a\"); }; print(\"b\"); }",
+        "import /fmt/raw as out; fn main() -> void { { out::write_bytes(\"a\"); }; out::write_bytes(\"b\"); }",
     );
     accepts(
         "control_flow_semicolon.lang",
@@ -280,7 +280,7 @@ fn immutable_owned_bindings_reject_projected_writes_borrows_and_push() {
         ),
         (
             "mutating_closure.lang",
-            "fn main() -> void { let f = || with (count = 0) { count += 1; count }; print_i64(f()); }",
+            "import /fmt/raw as out; fn main() -> void { let f = || with (count = 0) { count += 1; count }; out::write_i64(f()); }",
         ),
     ];
     for (name, source) in cases {
@@ -303,7 +303,7 @@ fn immutable_annotated_uninitialized_bindings_are_rejected() {
     );
     accepts(
         "mutable_vacant.lang",
-        "fn main() -> void { let @x: i64; x = 3; print_i64(x); }",
+        "import /fmt/raw as out; fn main() -> void { let @x: i64; x = 3; out::write_i64(x); }",
     );
 }
 
@@ -374,7 +374,7 @@ fn user_diagnostics_do_not_expose_internal_type_identifiers() {
 
 #[test]
 fn wildcard_parameters_consume_arguments_without_declaring_names() {
-    accepts("wildcard_parameters.lang", "fn f(_: i64, _: i64) -> i64 { 3 } fn main() -> void { let g = |_: i64, _: i64| 4; print_i64(f(1, 2) + g(1, 2)); }");
+    accepts("wildcard_parameters.lang", "import /fmt/raw as out; fn f(_: i64, _: i64) -> i64 { 3 } fn main() -> void { let g = |_: i64, _: i64| 4; out::write_i64(f(1, 2) + g(1, 2)); }");
     let errors = rejects(
         "wildcard_parameter_read.lang",
         "fn f(_: i64) -> i64 { _ } fn main() -> void {}",
@@ -395,7 +395,7 @@ fn wildcard_parameters_consume_arguments_without_declaring_names() {
 fn chained_numeric_tuple_fields_parse_without_spaces() {
     accepts(
         "tuple_fields.lang",
-        "fn main() -> void { let p = ((1, 2), (3, 4)); print_i64(p.0.1); }",
+        "import /fmt/raw as out; fn main() -> void { let p = ((1, 2), (3, 4)); out::write_i64(p.0.1); }",
     );
 }
 
@@ -409,7 +409,7 @@ fn block_results_resolve_shadowed_reference_bindings_in_the_inner_scope() {
         accepts(
             "shadowed_reference.lang",
             &format!(
-                "fn main() -> void {{ let x = 7; let p = 0; let q = {value}; print_i64(*q); }}"
+                "import /fmt/raw as out; fn main() -> void {{ let x = 7; let p = 0; let q = {value}; out::write_i64(*q); }}"
             ),
         );
     }
@@ -419,7 +419,7 @@ fn block_results_resolve_shadowed_reference_bindings_in_the_inner_scope() {
 fn inferred_string_literal_bindings_support_shared_reborrows() {
     accepts(
         "reborrow_text.lang",
-        r#"fn main() -> void { let a = "abc"; print(&*a); }"#,
+        r#"import /fmt/raw as out; fn main() -> void { let a = "abc"; out::write_bytes(&*a); }"#,
     );
 }
 

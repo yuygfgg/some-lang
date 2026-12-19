@@ -109,6 +109,17 @@ finding or expectation mismatch, and `2` for usage/setup errors.
 
 ### Focused suites and probes
 
+* `verify_paths.py` checks initialization, borrow conflicts, index and slice
+  overlap, and conditional release. It enumerates the inputs to each set of
+  guards. It also tests references stored directly, in a tuple, or in an
+  `Option`. Each valid program must run successfully. Each invalid program
+  must produce an ownership diagnostic with a counterexample that satisfies
+  the conflict conditions. The script keeps only the failing programs
+  and writes the results to `paths.json`. Run the default set with
+  `python3 tools/fuzz/verify_paths.py --binary target/release/some-lang`.
+  The default seed selects 1,200 sets of three to five comparisons.
+  Use `--seed N` to select a different sample. Use `--exhaustive` to check
+  all sets of these sizes from the 21 comparisons in the script.
 * `gen_areas.py` / `run_areas.py` — curated capability/edge cases for array
   holes, nested arrays, matrices, generators, string forms, and vacancy, with
   expected `valid` stdout, `abort`, or `reject`.

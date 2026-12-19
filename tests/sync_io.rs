@@ -25,7 +25,9 @@ fn check(source: &str) -> Result<some_lang::driver::CheckedProgram, String> {
 
 #[test]
 fn checked_stdout_uses_the_io_library() {
-    let ordinary = check(r#"fn main() -> void { print("real"); }"#).unwrap();
+    let ordinary =
+        check(r#"import /fmt/raw as out; fn main() -> void { out::write_bytes("real"); }"#)
+            .unwrap();
     assert!(
         matches!(execute_checked(&ordinary, ExecutionLimits::unlimited()), ExecutionOutcome::Returned {output,..} if output==b"real")
     );

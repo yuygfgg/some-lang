@@ -37,6 +37,7 @@ CASES = {
     ),
     "record": (
         """
+        import /fmt/raw as out;
         struct Point { x: i64; y: i64; }
         fn step(p: Point, i: i64) -> Point {
             Point { x: (p.x + p.y) % 1000003, y: (p.x + i) % 1000003 }
@@ -44,7 +45,7 @@ CASES = {
         fn main() -> void {
             let @p = Point { x: 1, y: 2 };
             for (i in 0..500000) { p = step(p, i); }
-            print_i64(p.x);
+            out::write_i64(p.x);
         }
         """,
         """
@@ -61,6 +62,7 @@ CASES = {
     ),
     "array": (
         """
+        import /fmt/raw as out;
         fn sum(xs: &[i64]) -> i64 {
             let @s = 0;
             for (x in xs) { s += *x; }
@@ -71,7 +73,7 @@ CASES = {
             for (i in 0..200000) { push(&mut a, i); }
             let @s = 0;
             for (i in 0..10) { s += sum(&a[..]); }
-            print_i64(s);
+            out::write_i64(s);
         }
         """,
         """
@@ -99,13 +101,14 @@ CASES = {
     ),
     "mut_slice": (
         """
+        import /fmt/raw as out;
         fn update(xs: &mut [i64]) -> void {
             for (x in &mut xs[..]) { *x = *x * 48271 % 2147483647; }
         }
         fn main() -> void {
             let @a = [1, 2, 3, 4];
             for (i in 0..500000) { update(&mut a[..]); }
-            print_i64(a[0] + a[1] + a[2] + a[3]);
+            out::write_i64(a[0] + a[1] + a[2] + a[3]);
         }
         """,
         """
@@ -128,8 +131,13 @@ def measure(directory, compilers, clang, rounds, source, c_source):
         "#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
         + c_source + '\nint main(void) { printf("%" PRId64, run()); }\n'
     )
+    # Compare code generation with identical library sources on both compilers.
     for name, compiler in compilers.items():
-        subprocess.run([compiler, "build", "main.lang", "-O2", "-o", name], cwd=directory, check=True)
+        subprocess.run(
+            [compiler, "--std-root", ROOT / "std", "build", "main.lang", "-O2", "-o", name],
+            cwd=directory,
+            check=True,
+        )
     subprocess.run([clang, *C_FLAGS, "main.c", "-o", "c_checked"], cwd=directory, check=True)
     env = dict(os.environ, SOME_WORKERS="1")
     timings = {name: [] for name in [*compilers, "c_checked"]}

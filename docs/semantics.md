@@ -2035,6 +2035,17 @@ ordinary result.
 
 ### 9.4 Escape Checks
 
+A reference holder is live if a continuing path can use its current value.
+A loop can use a reference again on the next iteration. An assignment to
+the whole holder replaces its old value. A call that returns a reborrow
+transfers a dependency to the result. After the last use of a local
+reference, the compiler can end that holder's loan before scope exit.
+Other holders and surviving reborrows retain their own requirements.
+
+An explicit drop uses the holder. A value with a destructor can use its
+fields during cleanup. Last-use analysis preserves the point at which the
+destructor runs.
+
 At every scope exit, each surviving value must retain only dependencies whose
 storage and lenders remain valid. Internal cleanup is checked before the storage
 it releases becomes unavailable.

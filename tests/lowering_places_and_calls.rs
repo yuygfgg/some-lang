@@ -101,8 +101,9 @@ fn immutable_bindings_reject_projected_writes_and_borrows() {
         ),
         (
             "closure_environment_call.lang",
-            "fn main() -> void { let f = || with (count = 0) { count += 1; count };\n\
-             print_i64(f()); }",
+            "import /fmt/raw as out;\n\
+             fn main() -> void { let f = || with (count = 0) { count += 1; count };\n\
+             out::write_i64(f()); }",
         ),
         (
             "immutable_parameter_field.lang",
@@ -120,31 +121,34 @@ fn immutable_bindings_reject_projected_writes_and_borrows() {
 fn mutable_bindings_still_allow_projected_mutation() {
     runs(
         "mutable_projected_places.lang",
-        "struct I { a: i64; } struct O { inner: I; }\n\
+        "import /fmt/raw as out;\n\
+         struct I { a: i64; } struct O { inner: I; }\n\
          fn main() -> void {\n\
              let @t = (1, 2); t.0 = 3;\n\
              let @o = O { inner: I { a: 4 } }; o.inner.a = 5;\n\
              let @b = boxed(6); *b = *b + 1;\n\
              let @a: [i64; 2] = [1, 2]; a[0] = 7;\n\
              let @arr: Array<i64> = [8]; push(&mut arr, 9);\n\
-             print_i64(t.0 + o.inner.a + *b + a[0] + arr[1]);\n\
+             out::write_i64(t.0 + o.inner.a + *b + a[0] + arr[1]);\n\
          }",
         b"31",
     );
     runs(
         "mutable_closure_environment.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @count = || with (c = 0) { c += 1; c };\n\
-             print_i64(count());\n\
+             out::write_i64(count());\n\
          }",
         b"1",
     );
     runs(
         "mutable_match_exclusive_borrow.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @o = Option::Some(1);\n\
              match (&mut o) { Option::Some(v) => { *v += 1; }, Option::None => {}, }\n\
-             match (o) { Option::Some(v) => print_i64(v), Option::None => {}, }\n\
+             match (o) { Option::Some(v) => out::write_i64(v), Option::None => {}, }\n\
          }",
         b"2",
     );
@@ -154,39 +158,43 @@ fn mutable_bindings_still_allow_projected_mutation() {
 fn projected_indexing_lowers_implicit_dereference() {
     runs(
         "splitmid_plain.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let (l, r) = split_at(&mut a[..], 2);\n\
-             print_i64(l[1]); print_i64(r[0]);\n\
+             out::write_i64(l[1]); out::write_i64(r[0]);\n\
          }",
         b"23",
     );
     runs(
         "tuple_ref_index.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let pair = split_at(&mut a[..], 2);\n\
-             print_i64(pair.0[1]);\n\
+             out::write_i64(pair.0[1]);\n\
          }",
         b"2",
     );
     runs(
         "struct_ref_index.lang",
-        "struct S { r: &mut [i64]; }\n\
+        "import /fmt/raw as out;\n\
+         struct S { r: &mut [i64]; }\n\
          fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let s = S { r: &mut a[..] };\n\
-             print_i64(s.r[0]);\n\
+             out::write_i64(s.r[0]);\n\
          }",
         b"1",
     );
     runs(
         "match_ref_index.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let (l, r) = split_at(&mut a[..], 2);\n\
              match (Option::Some(move l)) {\n\
-                 Option::Some(x) => { print_i64(x[0]); },\n\
+                 Option::Some(x) => { out::write_i64(x[0]); },\n\
                  Option::None => {},\n\
              }\n\
          }",
@@ -194,22 +202,24 @@ fn projected_indexing_lowers_implicit_dereference() {
     );
     runs(
         "fn_ret_ref_index.lang",
-        "fn cut(x: &mut [i64]) -> (&mut [i64], &mut [i64]) { split_at(move x, 1) }\n\
+        "import /fmt/raw as out;\n\
+         fn cut(x: &mut [i64]) -> (&mut [i64], &mut [i64]) { split_at(move x, 1) }\n\
          fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let (l, r) = cut(&mut a[..]);\n\
-             print_i64(l[0]);\n\
+             out::write_i64(l[0]);\n\
          }",
         b"1",
     );
     runs(
         "recombine_ref_index.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3, 4];\n\
              let (l, r) = split_at(&mut a[..], 2);\n\
              match (recombine_slices(move l, move r)) {\n\
-                 Result::Ok(w) => { print_i64(len(&*w) as i64); print_i64(w[3]); },\n\
-                 Result::Err(e) => { drop e; print_i64(-1); },\n\
+                 Result::Ok(w) => { out::write_i64(len(&*w) as i64); out::write_i64(w[3]); },\n\
+                 Result::Err(e) => { drop e; out::write_i64(-1); },\n\
              }\n\
          }",
         b"44",
@@ -220,33 +230,36 @@ fn projected_indexing_lowers_implicit_dereference() {
 fn loop_call_temporaries_are_reset_without_overwriting_user_destinations() {
     runs(
         "while_condition_call.lang",
-        "fn less(x: i64) -> bool { x < 3 }\n\
+        "import /fmt/raw as out;\n\
+         fn less(x: i64) -> bool { x < 3 }\n\
          fn main() -> void {\n\
              let @i: i64 = 0;\n\
              let @sum: i64 = 0;\n\
              while (less(i)) { sum += 1; i += 1; }\n\
-             print_i64(sum);\n\
+             out::write_i64(sum);\n\
          }",
         b"3",
     );
     runs(
         "for_compound_call.lang",
-        "fn id(x: i64) -> i64 { x }\n\
+        "import /fmt/raw as out;\n\
+         fn id(x: i64) -> i64 { x }\n\
          fn main() -> void {\n\
              let @sum: i64 = 0;\n\
              for (i in 0..2) { sum += id(i); }\n\
-             print_i64(sum);\n\
+             out::write_i64(sum);\n\
          }",
         b"1",
     );
     runs(
         "while_user_destination_call.lang",
-        "fn make(x: i64) -> Box<i64> { boxed(x) }\n\
+        "import /fmt/raw as out;\n\
+         fn make(x: i64) -> Box<i64> { boxed(x) }\n\
          fn main() -> void {\n\
              let @out = make(0);\n\
              let @i: i64 = 0;\n\
              while (i < 3) { out = make(i); i += 1; }\n\
-             print_i64(unbox(move out));\n\
+             out::write_i64(unbox(move out));\n\
          }",
         b"2",
     );
@@ -281,10 +294,11 @@ fn move_drop_and_unknown_constructors_are_source_errors() {
 fn function_values_vacant_callables_and_closure_sinks_lower() {
     runs(
         "generic_function_value.lang",
-        "fn identity<T>(@x: T) -> T { move x }\n\
+        "import /fmt/raw as out;\n\
+         fn identity<T>(@x: T) -> T { move x }\n\
          fn main() -> void {\n\
              let f: fn(i64) -> i64 = identity::<i64>;\n\
-             print_i64(f(7));\n\
+             out::write_i64(f(7));\n\
          }",
         b"7",
     );
@@ -302,7 +316,7 @@ fn function_values_vacant_callables_and_closure_sinks_lower() {
     );
     runs(
         "closure_return_only_sink.lang",
-        "fn main() -> void { let f: fn() -> i64 = || { return 1; }; print_i64(f()); }",
+        "import /fmt/raw as out; fn main() -> void { let f: fn() -> i64 = || { return 1; }; out::write_i64(f()); }",
         b"1",
     );
 }
@@ -311,34 +325,37 @@ fn function_values_vacant_callables_and_closure_sinks_lower() {
 fn unit_variants_and_recursive_box_construction_lower() {
     runs(
         "unit_variant_array.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let values: Array<Option<i64>> = [Option::None, Option::Some(1)];\n\
              match (values[0]) {\n\
-                 Option::Some(v) => { print_i64(v); },\n\
-                 Option::None => { print_i64(9); },\n\
+                 Option::Some(v) => { out::write_i64(v); },\n\
+                 Option::None => { out::write_i64(9); },\n\
              }\n\
          }",
         b"9",
     );
     runs(
         "unit_variant_struct.lang",
-        "struct S { value: Option<i64>; }\n\
+        "import /fmt/raw as out;\n\
+         struct S { value: Option<i64>; }\n\
          fn main() -> void {\n\
              let s = S { value: Option::None };\n\
              match (s.value) {\n\
-                 Option::Some(x) => { print_i64(x); },\n\
-                 Option::None => { print_i64(8); },\n\
+                 Option::Some(x) => { out::write_i64(x); },\n\
+                 Option::None => { out::write_i64(8); },\n\
              }\n\
          }",
         b"8",
     );
     runs(
         "recursive_box_enum.lang",
-        "enum L { N, C(Box<L>) }\n\
+        "import /fmt/raw as out;\n\
+         enum L { N, C(Box<L>) }\n\
          fn main() -> void {\n\
              let x: L = L::C(boxed::<L>(L::N));\n\
              drop x;\n\
-             print_i64(0);\n\
+             out::write_i64(0);\n\
          }",
         b"0",
     );
@@ -348,24 +365,27 @@ fn unit_variants_and_recursive_box_construction_lower() {
 fn documented_implementation_extensions_stay_sound() {
     runs(
         "index_auto_deref.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2];\n\
              let view = &a[..];\n\
-             print_i64(view[1]);\n\
+             out::write_i64(view[1]);\n\
          }",
         b"2",
     );
     runs(
         "parameter_reborrow.lang",
-        "fn take(r: &mut i64) -> i64 { *r }\n\
+        "import /fmt/raw as out;\n\
+         fn take(r: &mut i64) -> i64 { *r }\n\
          fn wrap(@r: &mut i64) -> i64 { take(r) + take(r) }\n\
-         fn main() -> void { let @x: i64 = 3; print_i64(wrap(&mut x)); }",
+         fn main() -> void { let @x: i64 = 3; out::write_i64(wrap(&mut x)); }",
         b"6",
     );
     runs(
         "non_void_statement_discard.lang",
-        "fn value() -> i64 { 7 }\n\
-         fn main() -> void { let _ = value(); print_i64(1); }",
+        "import /fmt/raw as out;\n\
+         fn value() -> i64 { 7 }\n\
+         fn main() -> void { let _ = value(); out::write_i64(1); }",
         b"1",
     );
 }

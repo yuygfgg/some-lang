@@ -92,9 +92,10 @@ fn receiver_selectors_follow_import_visibility_and_preserve_call_order() {
         (
             "main.lang",
             r#"
+            import /fmt/raw as out;
             import ./api as api;
-            fn log(x: i64) -> i64 { print_i64(x); x }
-            fn main() -> void { print_i64(log(2).api::ops::choose(log(1))); }
+            fn log(x: i64) -> i64 { out::write_i64(x); x }
+            fn main() -> void { out::write_i64(log(2).api::ops::choose(log(1))); }
         "#,
         ),
     ]);
@@ -137,6 +138,7 @@ fn selectors_borrow_places_and_callable_fields_keep_their_call_syntax() {
     let p = Project::new(&[(
         "main.lang",
         r#"
+        import /fmt/raw as out;
         struct Counter { n: i64; count: fn() -> i64; }
         fn add(c: &mut Counter) -> void = .increment { (*c).n += 1; }
         fn current(c: &Counter) -> i64 = .count { (*c).n }
@@ -146,8 +148,8 @@ fn selectors_borrow_places_and_callable_fields_keep_their_call_syntax() {
             let @c = Counter { n: 3, count: one };
             c.increment();
             use_ref(&mut c);
-            print_i64(c.count());
-            print_i64(current(&c));
+            out::write_i64(c.count());
+            out::write_i64(current(&c));
         }
     "#,
     )]);
@@ -172,6 +174,7 @@ fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
     let p = Project::new(&[(
         "main.lang",
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Count { value: i64; }
         interface<C -> Item> fn read(c: &C) -> Item = .read;
@@ -188,20 +191,21 @@ fn dependency_bound_selects_the_item_type_in_a_generic_generator() {
             let c = Count { value: 7 };
             let @g = once(&c);
             let x = next(&mut g).unwrap();
-            print_i64(x.twice());
+            out::write_i64(x.twice());
             let @another = forward(once(&c), &c);
-            for (x in &mut another) { print_i64(x.twice()); }
+            for (x in &mut another) { out::write_i64(x.twice()); }
             let @third = forward(unchanged(3), &c);
-            for (x in &mut third) { print_i64(x.twice()); }
+            for (x in &mut third) { out::write_i64(x.twice()); }
         }
     "#,
     )]);
     assert_eq!(p.success(&["run"]), b"14146");
     p.write(
         "main.lang",
-        "gen numbers() -> i64 { yield 1; }
+        "import /fmt/raw as out;
+        gen numbers() -> i64 { yield 1; }
         fn doubled(n: &i64) -> i64 = .twice { *n + *n }
-        fn main() -> void { let g = numbers(); print_i64(g.twice()); }",
+        fn main() -> void { let g = numbers(); out::write_i64(g.twice()); }",
     );
     p.rejected_at("main.lang", "no selector `twice` accepts this receiver");
 }
@@ -211,12 +215,13 @@ fn shared_and_exclusive_receiver_selectors_dispatch_through_a_mutable_view() {
     let p = Project::new(&[(
         "main.lang",
         r#"
+        import /fmt/raw as out;
         interface<T> fn get(n: &T) -> i64 = .get;
         interface<T> fn add(n: &mut T) -> void = .add;
         interface Counter = get + add;
         impl get(n: &i64) -> i64 { *n }
         impl add(n: &mut i64) -> void { *n += 1; }
-        fn show(v: &dyn get) -> void { print_i64(v.get()); }
+        fn show(v: &dyn get) -> void { out::write_i64(v.get()); }
         fn main() -> void {
             let @n: i64 = 5;
             n.add();
@@ -224,9 +229,9 @@ fn shared_and_exclusive_receiver_selectors_dispatch_through_a_mutable_view() {
             {
                 let view: &mut dyn Counter = &mut n;
                 view.add();
-                print_i64(view.get());
+                out::write_i64(view.get());
             }
-            print_i64(n);
+            out::write_i64(n);
         }
     "#,
     )]);
@@ -238,12 +243,13 @@ fn qualified_types_constructors_patterns_generics_and_entry_main() {
     let p = Project::new(&[
         (
             "main.lang",
-            "import ./lib/api as api;
+            "import /fmt/raw as out;
+            import ./lib/api as api;
             fn main() -> void {
                 let p: api::model::Pair<i64> = api::model::Pair::<i64> { x: 37 };
                 let api::model::Pair { x: n } = p;
                 let v = api::model::Event::Value(n);
-                match (v) { api::model::Event::Value(x) => print_i64(api::read(x)),
+                match (v) { api::model::Event::Value(x) => out::write_i64(api::read(x)),
                             api::model::Event::End => abort(), }
             }",
         ),
@@ -275,7 +281,7 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
     let p = Project::new(&[
         (
             "main.lang",
-            "import ./left; import ./nested/right; fn main() -> void { print_i64(shared_value()); }",
+            "import /fmt/raw as out; import ./left; import ./nested/right; fn main() -> void { out::write_i64(shared_value()); }",
         ),
         (
             "left.lang",
@@ -309,8 +315,9 @@ fn reexports_deduplicate_by_origin_and_only_used_names_need_disambiguation() {
     assert!(outcome.render(&sources).contains("left.lang"));
     p.write(
         "main.lang",
-        "import ./left; import ./nested/right; fn main() -> void {
-        let collide = |n: i64| n + 1; print_i64(collide(8)); }",
+        "import /fmt/raw as out;
+        import ./left; import ./nested/right; fn main() -> void {
+        let collide = |n: i64| n + 1; out::write_i64(collide(8)); }",
     );
     assert_eq!(p.success(&["run"]), b"9");
 }
@@ -363,8 +370,9 @@ fn private_fields_keep_their_declaring_module_through_a_reexport() {
         ),
         (
             "main.lang",
-            "import ./facade as api;
-             fn main() -> void { let t = api::ticket(); print_i64(t.public_id); print_i64(api::value(t)); }",
+            "import /fmt/raw as out;
+             import ./facade as api;
+             fn main() -> void { let t = api::ticket(); out::write_i64(t.public_id); out::write_i64(api::value(t)); }",
         ),
     ]);
     assert_eq!(p.success(&["run"]), b"843");
@@ -507,7 +515,7 @@ fn bare_paths_never_load_files_next_to_the_importer() {
             p.write(
                 "main.lang",
                 &format!(
-                    "{prefix} {path} as local; fn main() -> void {{ print_i64(local::value()); }}"
+                    "import /fmt/raw as out; {prefix} {path} as local; fn main() -> void {{ out::write_i64(local::value()); }}"
                 ),
             );
             p.rejected_at(
@@ -518,7 +526,7 @@ fn bare_paths_never_load_files_next_to_the_importer() {
         p.write(
             "main.lang",
             &format!(
-                "import ./{path} as local; fn main() -> void {{ print_i64(local::value()); }}"
+                "import /fmt/raw as out; import ./{path} as local; fn main() -> void {{ out::write_i64(local::value()); }}"
             ),
         );
         assert_eq!(p.success(&["run"]), expected);
@@ -540,12 +548,9 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
         ),
         (
             "nested/lib.lang",
-            "import /std/output; export fn go() -> void { emit(); }",
+            "import /std/output; export fn go() -> void { if (value() != 7) { abort(); } }",
         ),
-        (
-            "std/output.lang",
-            "export fn emit() -> void { print(\"default\"); }",
-        ),
+        ("std/output.lang", "export fn value() -> i64 { 1 }"),
         (
             "sdk/some.toml",
             r#"manifest_version = 1
@@ -556,21 +561,15 @@ fn standard_root_and_in_memory_entry_resolve_from_their_own_directories() {
             "/std/output" = "std/output.lang"
             "#,
         ),
-        (
-            "sdk/std/output.lang",
-            "export fn emit() -> void { print(\"sdk\"); }",
-        ),
+        ("sdk/std/output.lang", "export fn value() -> i64 { 7 }"),
     ]);
     p.rejected_at("nested/lib.lang", "cannot resolve import");
     let sdk = p.0.path().join("sdk");
-    assert_eq!(
-        p.success(&["--std-root", sdk.to_str().unwrap(), "run"]),
-        b"sdk"
-    );
+    p.success(&["--std-root", sdk.to_str().unwrap(), "run"]);
     let entry = p.0.path().join("unsaved.lang");
     compile_source(
         entry.to_str().unwrap(),
-        "import ./std/output; import /iter; fn main() -> void { emit(); }",
+        "import ./std/output; import /iter; fn main() -> void { let _ = value(); }",
     )
     .unwrap();
     let mut sources = SourceMap::new();
@@ -612,6 +611,7 @@ fn default_clone_preserves_values_and_allocates_distinct_owners() {
     let p = Project::new(&[(
         "main.lang",
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn duplicate_option<T: Clone>(value: &Option<T>) -> Option<T> { clone(value) }
         fn duplicate_result<T: Clone, E: Clone>(value: &Result<T, E>) -> Result<T, E> {
@@ -622,15 +622,15 @@ fn default_clone_preserves_values_and_allocates_distinct_owners() {
             let original: Array<Box<i64>> = [boxed(7)];
             let @copy = original.clone();
             *copy[0] = 9;
-            print_i64(*original[0]);
-            print_i64(*copy[0]);
+            out::write_i64(*original[0]);
+            out::write_i64(*copy[0]);
 
             let some: Option<Box<i64>> = Option::Some(boxed(3));
-            print_i64(*duplicate_option(&some).unwrap());
+            out::write_i64(*duplicate_option(&some).unwrap());
             let result: Result<i64, Box<i64>> = Result::Err(boxed(5));
-            print_i64(*duplicate_result(&result).unwrap_err());
+            out::write_i64(*duplicate_result(&result).unwrap_err());
             let plain = Option::Some(8);
-            print_i64(plain.clone().unwrap());
+            out::write_i64(plain.clone().unwrap());
         }
     "#,
     )]);
@@ -654,9 +654,10 @@ fn a_negative_clone_constraint_observes_default_implementations() {
 fn a_local_clone_can_use_the_qualified_library_operation() {
     let p = Project::new(&[(
         "main.lang",
-        "import /clone as copying;
+        "import /fmt/raw as out;
+         import /clone as copying;
          fn clone(value: &i64) -> i64 { copying::clone(value) + 1 }
-         fn main() -> void { let x = 5; print_i64(clone(&x)); print_i64(x.clone()); }",
+         fn main() -> void { let x = 5; out::write_i64(clone(&x)); out::write_i64(x.clone()); }",
     )]);
     assert_eq!(p.success(&["run"]), b"65");
 }

@@ -56,7 +56,7 @@ fn scopes_exclude_initializers_and_unrelated_branches() {
     let text = r#"
         fn visit<T>(arg: T) -> void {
             let (left, right) = (arg, 7);
-            for (i in 0..right) { print_i64(i); }
+            for (i in 0..right) { let _ = i; }
             let f = |x| with (bias = right) x + bias;
             match (left) { Option::Some(v) => f(v), Option::None => 0, };
         }
@@ -66,7 +66,7 @@ fn scopes_exclude_initializers_and_unrelated_branches() {
     assert!(scope("T").starts_with("fn visit"));
     assert!(scope("arg").starts_with('{'));
     assert!(scope("left").trim_start().starts_with("for"));
-    assert_eq!(scope("i"), "{ print_i64(i); }");
+    assert_eq!(scope("i"), "{ let _ = i; }");
     assert_eq!(scope("x"), "x + bias");
     assert_eq!(scope("bias"), scope("x"));
     assert_eq!(scope("v"), "f(v)");

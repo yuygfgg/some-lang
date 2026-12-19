@@ -100,7 +100,7 @@ fn valid_source_checks_successfully() {
 
 #[test]
 fn bounds_failures_name_the_projection_line() {
-    for operation in ["print_i64(a[3]);", "let tail = &a[2..1];"] {
+    for operation in ["let _ = a[3];", "let tail = &a[2..1];"] {
         let source = TempSource::new(&format!(
             "fn main() -> void {{\n    let a: Array<i64> = [1, 2];\n    {operation}\n}}"
         ));

@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Uses {
     pub(super) interfaces: bool,
-    pub(super) output: bool,
     pub(super) defaults: bool,
 }
 
@@ -168,10 +167,6 @@ impl<'a> Binder<'a> {
             }
             if index != 0 {
                 return Err(name_error(span, format!("module does not export `{name}`")));
-            }
-            if remaining == 1 && space == Namespace::Value && super::OUTPUT_NAMES.contains(&name) {
-                self.uses.output = true;
-                return Ok(Some((index, super::qualified(super::OUTPUT_MODULE, name))));
             }
             // Ordinary unresolved names, including the prelude, pass to the
             // existing type and value resolvers with their source spelling.

@@ -12,11 +12,12 @@ use program::{capability_rejection as rejects, run as accepts_and_runs};
 
 #[test]
 fn writing_through_a_dynamic_outer_index_preserves_other_elements() {
-    let source = "fn row(i: usize) -> usize { i }
+    let source = "import /fmt/raw as out;
+        fn row(i: usize) -> usize { i }
         fn main() -> void {
             let @a: [[i64; 2]; 2] = [[1, 2], [3, 4]];
             a[row(1)][0] = 7;
-            print_i64(a[0][0] + a[1][0] + a[1][1]);
+            out::write_i64(a[0][0] + a[1][0] + a[1][1]);
         }";
     assert_eq!(accepts_and_runs("dynamic_row_write.lang", source), b"12");
     rejects(
@@ -32,12 +33,13 @@ fn writing_through_a_dynamic_outer_index_preserves_other_elements() {
 fn copying_a_record_preserves_holes_in_its_array_field() {
     rejects(
         "copy_field_hole.lang",
-        "struct R { xs: [i64; 2]; } struct S { r: R; }
+        "import /fmt/raw as out;
+        struct R { xs: [i64; 2]; } struct S { r: R; }
         fn index(i: usize) -> usize { i }
         fn main() -> void {
             let @s = S { r: R { xs: [1, 2] } };
             let x = move s.r.xs[index(0)]; let r = s.r;
-            print_i64(x + r.xs[0]);
+            out::write_i64(x + r.xs[0]);
         }",
     );
 }
@@ -46,24 +48,26 @@ fn copying_a_record_preserves_holes_in_its_array_field() {
 fn removing_a_record_cannot_restore_a_vacant_nested_element() {
     rejects(
         "remove_nested_hole.lang",
-        "struct R { xs: [i64; 2]; }
+        "import /fmt/raw as out;
+        struct R { xs: [i64; 2]; }
         fn main() -> void {
             let @a: Array<R> = [R { xs: [1, 2] }];
             let x = move a[0].xs[1]; let r = remove(&mut a, 0);
-            print_i64(x + r.xs[1]);
+            out::write_i64(x + r.xs[1]);
         }",
     );
 }
 
 #[test]
 fn repeated_push_keeps_old_holes_and_preserves_intact_records() {
-    let source = "struct R { xs: [i64; 2]; }
+    let source = "import /fmt/raw as out;
+        struct R { xs: [i64; 2]; }
         fn main() -> void {
             let @a: Array<R> = [R { xs: [1, 2] }, R { xs: [3, 4] }];
             let x = move a[0];
             push(&mut a, R { xs: [5, 6] });
             push(&mut a, R { xs: [7, 8] });
-            print_i64(a[1].xs[1] + a[3].xs[1]);
+            out::write_i64(a[1].xs[1] + a[3].xs[1]);
         }";
     assert_eq!(accepts_and_runs("push_intact_siblings.lang", source), b"12");
     rejects(
@@ -75,11 +79,12 @@ fn repeated_push_keeps_old_holes_and_preserves_intact_records() {
 #[test]
 fn nested_owned_array_writes_restore_only_the_selected_element() {
     let source = r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let @a: Array<Array<i64>> = [[1, 2], [3, 4]];
             let x = move a[0][1];
             a[0][1] = 9;
-            print_i64(x); print(" "); print_i64(a[0][1]); print("\n");
+            out::write_i64(x); out::write_bytes(" "); out::write_i64(a[0][1]); out::write_bytes("\n");
         }"#;
     assert_eq!(
         accepts_and_runs("nested_owned_array.lang", source),
@@ -96,14 +101,15 @@ fn nested_owned_array_writes_restore_only_the_selected_element() {
 #[test]
 fn returned_and_cloned_arrays_keep_their_handles_during_nested_writes() {
     let source = r#"
+        import /fmt/raw as out;
         fn rows() -> Array<Array<i64>> { [[8], [1, 2]] }
         fn main() -> void {
             let @a = rows();
             let @b = a.clone();
             a[1][0] = 7;
             b[1][0] = 9;
-            print_i64(a[1][0]); print_i64(b[1][0]);
-            print_i64(a[0][0]); print_i64(b[1][1]);
+            out::write_i64(a[1][0]); out::write_i64(b[1][0]);
+            out::write_i64(a[0][0]); out::write_i64(b[1][1]);
         }"#;
     assert_eq!(accepts_and_runs("returned_rows.lang", source), b"7982");
 }
@@ -112,12 +118,12 @@ fn returned_and_cloned_arrays_keep_their_handles_during_nested_writes() {
 fn nested_writes_to_returned_arrays_require_a_live_row_and_write_access() {
     for preceding in [
         "let row = move a[1];",
-        "let r = &a[1][0];",
-        "let other = move a;",
+        "let row = &a[1][0];",
+        "let row = move a;",
     ] {
         let source = format!(
             "fn rows() -> Array<Array<i64>> {{ [[8], [1, 2]] }}
-             fn main() -> void {{ let @a = rows(); {preceding} a[1][0] = 7; }}"
+             fn main() -> void {{ let @a = rows(); {preceding} a[1][0] = 7; drop row; }}"
         );
         let diagnostics = rejects("unavailable_row.lang", &source);
         assert!(
@@ -132,6 +138,7 @@ fn nested_writes_to_returned_arrays_require_a_live_row_and_write_access() {
 #[test]
 fn array_length_joins_keep_only_the_rows_that_agree() {
     let source = r#"
+        import /fmt/raw as out;
         fn run(flag: bool) -> i64 {
             let @a: Array<Array<i64>> = if (flag) { [[1], [2, 3, 4]] }
                                         else { [[5, 6], [7, 8, 9]] };
@@ -139,16 +146,17 @@ fn array_length_joins_keep_only_the_rows_that_agree() {
             a[1][2] = 10;
             x + a[1][2]
         }
-        fn main() -> void { print_i64(run(true)); print_i64(run(false)); }"#;
+        fn main() -> void { out::write_i64(run(true)); out::write_i64(run(false)); }"#;
     assert_eq!(accepts_and_runs("joined_row_lengths.lang", source), b"1419");
 }
 
 #[test]
 fn reading_a_repaired_element_requires_the_loop_to_execute() {
-    let source = "fn main() -> void {
+    let source = "import /fmt/raw as out;
+    fn main() -> void {
         let @a: Array<i64> = [1, 2]; let x = move a[1]; let @i = 0;
         while (i < 1) { a[1] = 9; i += 1; }
-        print_i64(a[1]);
+        out::write_i64(a[1]);
     }";
     assert_eq!(accepts_and_runs("repaired_element.lang", source), b"9");
     rejects("unrepaired_element.lang", &source.replace("i < 1", "i < 0"));
@@ -165,13 +173,14 @@ fn helper_element_holes_reach_the_caller_and_can_be_repaired() {
         accepts_and_runs(
             "final_helper_hole_then_clear_read.lang",
             &format!(
-                "{PUNCH_FIRST}\
+                "import /fmt/raw as out;\n\
+                 {PUNCH_FIRST}\
                  fn main() -> void {{\n\
                      let @a: Array<i64> = [1, 2, 3];\n\
                      punch(&mut a);\n\
                      clear(&mut a);\n\
                      push(&mut a, 4);\n\
-                     print_i64(a[0]);\n\
+                     out::write_i64(a[0]);\n\
                      drop a;\n\
                  }}\n"
             ),
@@ -182,12 +191,13 @@ fn helper_element_holes_reach_the_caller_and_can_be_repaired() {
         accepts_and_runs(
             "final_helper_hole_then_push_read_new.lang",
             &format!(
-                "{PUNCH_FIRST}\
+                "import /fmt/raw as out;\n\
+                 {PUNCH_FIRST}\
                  fn main() -> void {{\n\
                      let @a: Array<i64> = [1, 2, 3];\n\
                      punch(&mut a);\n\
                      push(&mut a, 4);\n\
-                     print_i64(a[3]);\n\
+                     out::write_i64(a[3]);\n\
                      drop a;\n\
                  }}\n"
             ),
@@ -197,7 +207,8 @@ fn helper_element_holes_reach_the_caller_and_can_be_repaired() {
     assert_eq!(
         accepts_and_runs(
             "final_helper_hole_then_remove_shift.lang",
-            "fn punch(a: &mut Array<i64>) -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn punch(a: &mut Array<i64>) -> void {\n\
                  let x = move a[1];\n\
                  drop x;\n\
              }\n\
@@ -205,7 +216,7 @@ fn helper_element_holes_reach_the_caller_and_can_be_repaired() {
                  let @a: Array<i64> = [1, 2, 3];\n\
                  punch(&mut a);\n\
                  let w = remove(&mut a, 0);\n\
-                 print_i64(w);\n\
+                 out::write_i64(w);\n\
                  drop a;\n\
              }\n",
         ),
@@ -218,11 +229,12 @@ fn helper_element_holes_stay_rejected_when_read_directly() {
     rejects(
         "final_helper_hole_read.lang",
         &format!(
-            "{PUNCH_FIRST}\
+            "import /fmt/raw as out;\n\
+             {PUNCH_FIRST}\
              fn main() -> void {{\n\
                  let @a: Array<i64> = [1, 2, 3];\n\
                  punch(&mut a);\n\
-                 print_i64(a[0]);\n\
+                 out::write_i64(a[0]);\n\
                  drop a;\n\
              }}\n"
         ),
@@ -230,12 +242,13 @@ fn helper_element_holes_stay_rejected_when_read_directly() {
     rejects(
         "final_helper_hole_remove_vacant.lang",
         &format!(
-            "{PUNCH_FIRST}\
+            "import /fmt/raw as out;\n\
+             {PUNCH_FIRST}\
              fn main() -> void {{\n\
                  let @a: Array<i64> = [1, 2, 3];\n\
                  punch(&mut a);\n\
                  let w = remove(&mut a, 0);\n\
-                 print_i64(w);\n\
+                 out::write_i64(w);\n\
                  drop a;\n\
              }}\n"
         ),
@@ -253,11 +266,12 @@ fn returned_array_hole_conditional_restore_is_selected_by_the_call() {
         accepts_and_runs(
             "final_ret_array_hole_conditional_restore.lang",
             &format!(
-                "{conditional}\
+                "import /fmt/raw as out;\n\
+                 {conditional}\
                  fn main() -> void {{\n\
                      let @a: Array<i64> = [1, 2, 3];\n\
                      let b = punch(move a, true);\n\
-                     print_i64(b[0]);\n\
+                     out::write_i64(b[0]);\n\
                      drop b;\n\
                  }}\n"
             ),
@@ -267,11 +281,12 @@ fn returned_array_hole_conditional_restore_is_selected_by_the_call() {
     rejects(
         "final_ret_array_hole_conditional_no_restore.lang",
         &format!(
-            "{conditional}\
+            "import /fmt/raw as out;\n\
+             {conditional}\
              fn main() -> void {{\n\
                  let @a: Array<i64> = [1, 2, 3];\n\
                  let b = punch(move a, false);\n\
-                 print_i64(b[0]);\n\
+                 out::write_i64(b[0]);\n\
                  drop b;\n\
              }}\n"
         ),
@@ -283,12 +298,13 @@ fn a_hole_survives_push_and_len_only_observes_the_length() {
     assert_eq!(
         accepts_and_runs(
             "final_array_hole_push_len.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [1, 2, 3];\n\
                  let v = move a[0];\n\
                  push(&mut a, 5);\n\
-                 print_i64(len(&a[..]) as i64);\n\
-                 print_i64(v);\n\
+                 out::write_i64(len(&a[..]) as i64);\n\
+                 out::write_i64(v);\n\
              }\n",
         ),
         b"41"
@@ -300,11 +316,12 @@ fn shared_prints_of_disjoint_exclusive_halves_do_not_retain_loans() {
     assert_eq!(
         accepts_and_runs(
             "final_print_split_part.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<u8> = [65, 66];\n\
                  let (l, r) = split_at(&mut a[..], 1);\n\
-                 print(&*l);\n\
-                 print(&*r);\n\
+                 out::write_bytes(&*l);\n\
+                 out::write_bytes(&*r);\n\
              }\n",
         ),
         b"AB"
@@ -314,6 +331,7 @@ fn shared_prints_of_disjoint_exclusive_halves_do_not_retain_loans() {
 #[test]
 fn borrowing_an_owned_payload_through_an_array_element_pins_the_array() {
     let source = r#"
+        import /fmt/raw as out;
         fn payload(v: &Option<Array<i64>>) -> &Array<i64> {
             match (v) {
                 Option::Some(a) => a,
@@ -327,7 +345,7 @@ fn borrowing_an_owned_payload_through_an_array_element_pins_the_array() {
             let @a = array::<Option<Array<i64>>>();
             push(&mut a, Option::Some([42]));
             let item = get(&a, 0);
-            print_i64(item[0]);
+            out::write_i64(item[0]);
         }"#;
     assert_eq!(accepts_and_runs("shared_payload.lang", source), b"42");
     for mutation in [
@@ -339,8 +357,8 @@ fn borrowing_an_owned_payload_through_an_array_element_pins_the_array() {
         rejects(
             "live_payload.lang",
             &source.replace(
-                "print_i64(item[0]);",
-                &format!("{mutation} print_i64(item[0]);"),
+                "out::write_i64(item[0]);",
+                &format!("{mutation} out::write_i64(item[0]);"),
             ),
         );
     }
@@ -349,6 +367,7 @@ fn borrowing_an_owned_payload_through_an_array_element_pins_the_array() {
 #[test]
 fn independent_moves_through_disjoint_views_restore_both_elements() {
     let source = r#"
+        import /fmt/raw as out;
         fn exchange<T>(a: &mut T, b: &mut T) -> void {
             let x = move *a;
             let y = move *b;
@@ -362,7 +381,7 @@ fn independent_moves_through_disjoint_views_restore_both_elements() {
         fn main() -> void {
             let @xs = [boxed(1), boxed(2), boxed(2)];
             rearrange(&mut xs[..], 2, 0);
-            print_i64(*xs[0]); print_i64(*xs[1]); print_i64(*xs[2]);
+            out::write_i64(*xs[0]); out::write_i64(*xs[1]); out::write_i64(*xs[2]);
         }"#;
     assert_eq!(accepts_and_runs("disjoint_owners.lang", source), b"221");
     let inline = source.replace("let @xs =", "let @xs: [Box<i64>; 3] =");

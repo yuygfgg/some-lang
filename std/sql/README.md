@@ -199,6 +199,7 @@ command to send it to a connection.
 **Example — create, write, read and delete a note**
 
 ```some-lang
+import /fmt as fmt;
 import /sql;
 import /sqlite as db;
 import /string as str;
@@ -220,12 +221,10 @@ fn run() -> Result<void, db::SqliteError> {
         select n
     }.fetch_optional(&conn)?;
     let note = (move result).unwrap();
-    print(str::as_bytes(&note.title));
-    print("\n");
+    @(fmt::println) { note.title };
 
     let removed = target.delete_where(|n| n.id.eq(id)).execute(&conn)?;
-    print_i64(removed);
-    print("\n");
+    @(fmt::println) { removed };
     db::close(move conn)
 }
 
@@ -341,6 +340,7 @@ that have no default.
 **Example — select the insertion order and bind a nullable value**
 
 ```some-lang
+import /fmt as fmt;
 import /sql;
 import /sqlite as db;
 import /unwrap;
@@ -356,10 +356,7 @@ fn main() -> void {
     let add = scores.insert(|s| (s.player, s.team, s.points), (7, 2, missing));
     let _ = (move add).execute(&conn).unwrap();
     let row = scores.query().where(|s| s.points.is_null()).fetch_optional(&conn).unwrap().unwrap();
-    print_i64(row.team);
-    print(" ");
-    print_i64(row.player);
-    print("\n");
+    @(fmt::println) { "{} {}", row.team, row.player };
     db::close(move conn).unwrap();
 }
 ```

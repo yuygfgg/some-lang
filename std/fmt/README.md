@@ -18,6 +18,7 @@ needs to handle write errors. All four line writers accept [the same inputs](#pr
 | [Formatting expressions](#formatting-expressions) | [`println`](#println) · [`eprintln`](#eprintln) · [`try_println`](#try_println) · [`try_eprintln`](#try_eprintln) · [`write_fmt`](#write_fmt) |
 | [Format implementations](#format-implementations) | [`Format`](#format-interface) · [`format`](#format) |
 | [Descriptor output](#descriptor-output) | [`Formatter`](#formatter-struct) · [`formatter`](#formatter) · [`write_bytes`](#write_bytes) · [`status`](#status) · [`try_finish_line`](#try_finish_line) · [`finish_line`](#finish_line) |
+| [Raw standard output](#raw-standard-output) | [`out::write_bytes`](#outwrite_bytes) · [`out::write_i64`](#outwrite_i64) |
 | [Decimal sinks](#decimal-sinks) | [`bytes`](#bytes) · [`write_unsigned`](#write_unsigned) · [`write_signed`](#write_signed) · [`write_decimal`](#write_decimal) |
 | [Digit buffers](#digit-buffers) | [`unsigned`](#unsigned) · [`signed`](#signed) |
 | [Floating point output](#floating-point-output) | [`write_float`](#write_float) |
@@ -279,6 +280,59 @@ End a line when output failure is fatal.
 **Effect** — Appends one newline if earlier writes succeeded. Releases the formatter.
 
 **Failure** — Aborts on a stored error or a failed newline.
+
+[Quick lookup](#quick-lookup)
+
+## Raw standard output
+
+Use `import /fmt/raw as out;` to write a record in parts. Each call writes
+to standard output without adding a separator or a newline. For a complete
+line, use [`@(fmt::println)`](#println). For recoverable byte writes, use
+[`io::write_all`](../io/README.md#write_all).
+
+### `out::write_bytes`
+
+Write a byte slice to standard output.
+
+`fn write_bytes(text: &[u8]) -> void`
+
+**Args**
+- `text` — Bytes to write in order, including any embedded zero bytes.
+
+**Effect** — Waits until all bytes have been written. An empty slice produces
+no output. The function borrows the slice for the duration of the call.
+
+**Failure** — A write error or a write that makes no progress aborts the program.
+
+### `out::write_i64`
+
+Write a signed integer to standard output in base ten.
+
+`fn write_i64(value: i64) -> void`
+
+**Args**
+- `value` — Integer to write. The full `i64` range is valid.
+
+**Effect** — Writes the decimal digits without padding. A negative value
+starts with a minus sign.
+
+**Failure** — A write error or a write that makes no progress aborts the program.
+
+**Example — write a label and a signed reading as one record**
+
+```some-lang
+import /fmt/raw as out;
+
+fn main() -> void {
+    out::write_bytes("temp=");
+    out::write_i64(-7);
+    out::write_bytes(" C\n");
+}
+```
+
+```output
+temp=-7 C
+```
 
 [Quick lookup](#quick-lookup)
 

@@ -180,6 +180,7 @@ generated bounds and member operations.
 **Example — reorder fields and supply a missing optional value**
 
 ```some-lang
+import /fmt as fmt;
 import /string;
 import /json as json;
 
@@ -202,8 +203,8 @@ fn normalize(data: &[u8]) -> Result<String, json::Error> {
 fn main() -> void {
     let input = r#"{"status":{"Ready":null}, "readings":[3,5], "label":"caf\u00e9"}"#;
     match (normalize(input)) {
-        Result::Ok(s) => { print(s.as_bytes()); print("\n"); },
-        Result::Err(e) => { print("invalid report at byte "); print_i64(e.offset as i64); },
+        Result::Ok(s) => { @(fmt::println) { s }; },
+        Result::Err(e) => { @(fmt::println) { "invalid report at byte {}", e.offset }; },
     }
 }
 ```
@@ -258,6 +259,7 @@ a writer.
 **Example — encode a borrowed reply**
 
 ```some-lang
+import /fmt as fmt;
 import /string;
 import /json as json;
 
@@ -275,8 +277,7 @@ fn respond(data: &[u8]) -> Result<void, json::Error> {
     let batch = json::parse::<Batch>(data)?;
     let receipt = Receipt { id: batch.station_id, label: batch.label.as_bytes() };
     let reply = json::to_string(&receipt)?;
-    print(reply.as_bytes());
-    print("\n");
+    @(fmt::println) { reply };
     Result::Ok(())
 }
 
@@ -284,7 +285,7 @@ fn main() -> void {
     let line = r#"{"stationId":42,"label":"caf\u00e9","readings":[7,9]}"#;
     match (respond(line)) {
         Result::Ok(()) => {},
-        Result::Err(e) => { print("invalid message at byte "); print_i64(e.offset as i64); },
+        Result::Err(e) => { @(fmt::println) { "invalid message at byte {}", e.offset }; },
     }
 }
 ```

@@ -93,24 +93,26 @@ fn assert_rejected_without_invalid_mir(text: &str) {
 #[test]
 fn deref_field_array_index_reads_and_writes_through_reference() {
     let read = r#"
+import /fmt/raw as out;
 struct H { r: &mut Array<i64>; }
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     let @h = H { r: &mut a };
-    print_i64(h.r[0]);
-    print("\n");
+    out::write_i64(h.r[0]);
+    out::write_bytes("\n");
 }
 "#;
     assert_eq!(run_main(read), b"10\n");
 
     let write = r#"
+import /fmt/raw as out;
 struct H { r: &mut Array<i64>; }
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     let @h = H { r: &mut a };
     h.r[1] = 99;
-    print_i64(h.r[1]);
-    print("\n");
+    out::write_i64(h.r[1]);
+    out::write_bytes("\n");
 }
 "#;
     assert_eq!(run_main(write), b"99\n");
@@ -119,12 +121,13 @@ fn main() -> void {
 #[test]
 fn deref_tuple_field_array_index_reads_through_reference() {
     let source = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     let t = (&mut a,);
     let x: i64 = t.0[0];
-    print_i64(x);
-    print("\n");
+    out::write_i64(x);
+    out::write_bytes("\n");
 }
 "#;
     assert_eq!(run_main(source), b"10\n");
@@ -133,6 +136,7 @@ fn main() -> void {
 #[test]
 fn deref_field_slice_write_still_accepts_f5() {
     let source = r#"
+import /fmt/raw as out;
 struct S { r: &mut [i64]; }
 fn bump(p: &mut i64) -> void { *p = *p + 1; }
 fn main() -> void {
@@ -140,9 +144,9 @@ fn main() -> void {
     let s = S { r: &mut a[..] };
     s.r[0] = 9;
     bump(&mut s.r[1]);
-    print_i64(s.r[0]);
-    print_i64(s.r[1]);
-    print("\n");
+    out::write_i64(s.r[0]);
+    out::write_i64(s.r[1]);
+    out::write_bytes("\n");
 }
 "#;
     assert_eq!(run_main(source), b"93\n");
@@ -151,11 +155,12 @@ fn main() -> void {
 #[test]
 fn match_expected_never_rejects_concrete_arms() {
     let source = r#"
+import /fmt/raw as out;
 fn value() -> i64 { 41 }
 fn main() -> void {
     let x: never = match (true) { true => value(), false => abort() };
-    print_i64(1);
-    print("\n");
+    out::write_i64(1);
+    out::write_bytes("\n");
 }
 "#;
     let diagnostics = diagnostics_of(source);
@@ -171,10 +176,11 @@ fn main() -> void {
 #[test]
 fn diverging_match_arm_still_accepts() {
     let source = r#"
+import /fmt/raw as out;
 fn f() -> i64 {
     match (true) { true => 7, false => abort() }
 }
-fn main() -> void { print_i64(f()); print("\n"); }
+fn main() -> void { out::write_i64(f()); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(source), b"7\n");
 }
@@ -182,12 +188,12 @@ fn main() -> void { print_i64(f()); print("\n"); }
 #[test]
 fn unsigned_negation_is_rejected_in_lowered_forms() {
     let cases = [
-        r#"struct S { x: u8; } fn main() -> void { let s = S { x: 5 }; let y: u8 = -s.x; print_i64(y as i64); }"#,
-        r#"fn main() -> void { let x: u8 = 5; let y: u8 = -{ x }; print_i64(y as i64); }"#,
-        r#"fn main() -> void { let x: u8 = 5; let p: &u8 = &x; let y: u8 = -*p; print_i64(y as i64); }"#,
-        r#"fn id<T>(x: T) -> T { move x } fn main() -> void { let y: u8 = -id::<u8>(5); print_i64(y as i64); }"#,
-        r#"struct S { x: u8; } fn main() -> void { let f: fn(S) -> u8 = |s| -s.x; print_i64(f(S { x: 5 }) as i64); }"#,
-        r#"fn main() -> void { let a: [u8; 1] = [5]; let y: u8 = -a[0]; print_i64(y as i64); }"#,
+        r#"import /fmt/raw as out; struct S { x: u8; } fn main() -> void { let s = S { x: 5 }; let y: u8 = -s.x; out::write_i64(y as i64); }"#,
+        r#"import /fmt/raw as out; fn main() -> void { let x: u8 = 5; let y: u8 = -{ x }; out::write_i64(y as i64); }"#,
+        r#"import /fmt/raw as out; fn main() -> void { let x: u8 = 5; let p: &u8 = &x; let y: u8 = -*p; out::write_i64(y as i64); }"#,
+        r#"import /fmt/raw as out; fn id<T>(x: T) -> T { move x } fn main() -> void { let y: u8 = -id::<u8>(5); out::write_i64(y as i64); }"#,
+        r#"import /fmt/raw as out; struct S { x: u8; } fn main() -> void { let f: fn(S) -> u8 = |s| -s.x; out::write_i64(f(S { x: 5 }) as i64); }"#,
+        r#"import /fmt/raw as out; fn main() -> void { let a: [u8; 1] = [5]; let y: u8 = -a[0]; out::write_i64(y as i64); }"#,
     ];
     for source in cases {
         let diagnostics = diagnostics_of(source);
@@ -203,21 +209,23 @@ fn unsigned_negation_is_rejected_in_lowered_forms() {
 #[test]
 fn signed_and_float_negation_remain_valid() {
     let source = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let x: i64 = 5;
     let y: i64 = -x;
-    print_i64(y);
-    print("\n");
+    out::write_i64(y);
+    out::write_bytes("\n");
 }
 "#;
     assert_eq!(run_main(source), b"-5\n");
 
     let source = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let x: f64 = 1.5;
     let y: f64 = -x;
-    print_i64(1);
-    print("\n");
+    out::write_i64(1);
+    out::write_bytes("\n");
 }
 "#;
     assert_eq!(run_main(source), b"1\n");
@@ -226,17 +234,18 @@ fn main() -> void {
 #[test]
 fn never_index_and_bound_operands_never_reach_invalid_mir() {
     let index = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let a: [i64; 2] = [1, 2];
-    print_i64(a[abort()]);
+    out::write_i64(a[abort()]);
 }
 "#;
     let outcome = cli("run", index);
     assert_eq!(outcome.code, EXIT_SOURCE_ABORT, "{:?}", outcome.diagnostics);
 
     for source in [
-        r#"fn main() -> void { let a: [i64; 2] = [1, 2]; print_i64(len(&a[abort()..1]) as i64); }"#,
-        r#"fn main() -> void { let a: [i64; 2] = [1, 2]; print_i64(len(&a[0..abort()]) as i64); }"#,
+        r#"import /fmt/raw as out; fn main() -> void { let a: [i64; 2] = [1, 2]; out::write_i64(len(&a[abort()..1]) as i64); }"#,
+        r#"import /fmt/raw as out; fn main() -> void { let a: [i64; 2] = [1, 2]; out::write_i64(len(&a[0..abort()]) as i64); }"#,
     ] {
         let outcome = cli("check", source);
         assert_ne!(outcome.code, 4, "{:?}", outcome.diagnostics);
@@ -272,76 +281,84 @@ fn main() -> void {
 #[test]
 fn if_with_one_diverging_branch_keeps_the_other_arm_concrete() {
     let simple = r#"
+import /fmt/raw as out;
 fn f(b: bool) -> i64 {
     let x = if (b) { 1 } else { return 0; };
     x
 }
-fn main() -> void { print_i64(f(true)); print("\n"); }
+fn main() -> void { out::write_i64(f(true)); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(simple), b"1\n");
 
     let nested = r#"
+import /fmt/raw as out;
 fn f(b: bool, c: bool) -> i64 {
     let x = if (b) { 1 } else if (c) { 2 } else { return 0; };
     x
 }
-fn main() -> void { print_i64(f(true, false)); print_i64(f(false, true)); print("\n"); }
+fn main() -> void { out::write_i64(f(true, false)); out::write_i64(f(false, true)); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(nested), b"12\n");
 
     let match_arm = r#"
+import /fmt/raw as out;
 fn f(b: bool) -> i64 {
     let x = match (b) { true => 3, false => { return 0; } };
     x
 }
-fn main() -> void { print_i64(f(true)); print("\n"); }
+fn main() -> void { out::write_i64(f(true)); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(match_arm), b"3\n");
 }
 
 #[test]
 fn string_literals_escape_through_returns_and_aggregates() {
-    let direct = r#"fn make() -> &[u8] { "ab" } fn main() -> void { print(make()); print("\n"); }"#;
+    let direct = r#"import /fmt/raw as out; fn make() -> &[u8] { "ab" } fn main() -> void { out::write_bytes(make()); out::write_bytes("\n"); }"#;
     assert_eq!(run_main(direct), b"ab\n");
 
-    let tuple = r#"fn make() -> (&[u8],) { let s: &[u8] = "ab"; (s,) } fn main() -> void { let x = make(); print(x.0); print("\n"); }"#;
+    let tuple = r#"import /fmt/raw as out; fn make() -> (&[u8],) { let s: &[u8] = "ab"; (s,) } fn main() -> void { let x = make(); out::write_bytes(x.0); out::write_bytes("\n"); }"#;
     assert_eq!(run_main(tuple), b"ab\n");
 
-    let record = r#"struct R { s: &[u8]; } fn make() -> R { let s: &[u8] = "ab"; R { s: s } } fn main() -> void { let x = make(); print(x.s); print("\n"); }"#;
+    let record = r#"import /fmt/raw as out; struct R { s: &[u8]; } fn make() -> R { let s: &[u8] = "ab"; R { s: s } } fn main() -> void { let x = make(); out::write_bytes(x.s); out::write_bytes("\n"); }"#;
     assert_eq!(run_main(record), b"ab\n");
 
-    let array = r#"fn make() -> [&[u8]; 1] { ["ab"] } fn main() -> void { let x = make(); print(x[0]); print("\n"); }"#;
+    let array = r#"import /fmt/raw as out; fn make() -> [&[u8]; 1] { ["ab"] } fn main() -> void { let x = make(); out::write_bytes(x[0]); out::write_bytes("\n"); }"#;
     assert_eq!(run_main(array), b"ab\n");
 
-    let conditional = r#"fn make(b: bool) -> &[u8] { if (b) { "ab" } else { "cd" } } fn main() -> void { print(make(true)); print("\n"); }"#;
+    let conditional = r#"import /fmt/raw as out; fn make(b: bool) -> &[u8] { if (b) { "ab" } else { "cd" } } fn main() -> void { out::write_bytes(make(true)); out::write_bytes("\n"); }"#;
     assert_eq!(run_main(conditional), b"ab\n");
 }
 
 #[test]
 fn string_literals_remain_indexable_through_control_flow_results() {
     let call_arg = r#"
+import /fmt/raw as out;
 fn first(s: &[u8]) -> u8 { s[0] }
-fn main() -> void { print_i64(first("abc") as i64); print("\n"); }
+fn main() -> void { out::write_i64(first("abc") as i64); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(call_arg), b"97\n");
 
     let if_result = r#"
-fn main() -> void { let s: &[u8] = if (true) { "abc" } else { "xyz" }; print_i64(s[1] as i64); print("\n"); }
+import /fmt/raw as out;
+fn main() -> void { let s: &[u8] = if (true) { "abc" } else { "xyz" }; out::write_i64(s[1] as i64); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(if_result), b"98\n");
 
     let match_result = r#"
-fn main() -> void { let s: &[u8] = match (true) { true => "abc", false => "xyz", }; print_i64(s[2] as i64); print("\n"); }
+import /fmt/raw as out;
+fn main() -> void { let s: &[u8] = match (true) { true => "abc", false => "xyz", }; out::write_i64(s[2] as i64); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(match_result), b"99\n");
 
     let closure_result = r#"
-fn main() -> void { let f = || "abc"; let t = f(); print_i64(t[0] as i64); print("\n"); }
+import /fmt/raw as out;
+fn main() -> void { let f = || "abc"; let t = f(); out::write_i64(t[0] as i64); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(closure_result), b"97\n");
 
     let block_result = r#"
-fn main() -> void { let s: &[u8] = { "abc" }; print_i64(s[0] as i64); print("\n"); }
+import /fmt/raw as out;
+fn main() -> void { let s: &[u8] = { "abc" }; out::write_i64(s[0] as i64); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(block_result), b"97\n");
 }
@@ -349,12 +366,13 @@ fn main() -> void { let s: &[u8] = { "abc" }; print_i64(s[0] as i64); print("\n"
 #[test]
 fn abort_in_try_is_bottom_not_a_result_requirement() {
     let source = r#"
+import /fmt/raw as out;
 enum E { Bad }
 fn f() -> Result<i64, E> {
     let x: i64 = abort()?;
     Result::Ok(x)
 }
-fn main() -> void { print_i64(1); print("\n"); }
+fn main() -> void { out::write_i64(1); out::write_bytes("\n"); }
 "#;
     assert_eq!(run_main(source), b"1\n");
 }

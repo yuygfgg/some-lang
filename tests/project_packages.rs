@@ -78,10 +78,11 @@ fn cpp_shims_check_private_bindings_without_importing_unrelated_c_symbols() {
     write(
         dir,
         "src/app.lang",
-        r#"import bridge;
+        r#"import /fmt/raw as out;
+        import bridge;
         extern "C" fn new() -> i32 model { 42 }
         fn main() -> void {
-            if (answer()) { print_i64(unsafe { new() } as i64); }
+            if (answer()) { out::write_i64(unsafe { new() } as i64); }
         }"#,
     );
     write(dir, "app.c", "int32_t new(void) { return 42; }");
@@ -119,7 +120,7 @@ fn expansion_in_a_library_links_its_private_helpers_native_target() {
     write(
         dir,
         "src/app.lang",
-        "import bridge as b; fn main() -> void { print_i64(b::answer()); }",
+        "import /fmt/raw as out; import bridge as b; fn main() -> void { out::write_i64(b::answer()); }",
     );
     let lib = dir.join("packages/bridge");
     write(&lib, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
@@ -218,7 +219,7 @@ fn entry_discovery_and_library_exports_use_the_selected_project() {
     write(
         dir,
         "src/app.lang",
-        "import bridge as b; fn main() -> void { print_i64(b::answer()); }",
+        "import /fmt/raw as out; import bridge as b; fn main() -> void { out::write_i64(b::answer()); }",
     );
     write(dir, "packages/bridge/some.toml", LIBRARY);
     write(
@@ -226,7 +227,11 @@ fn entry_discovery_and_library_exports_use_the_selected_project() {
         "packages/bridge/api.lang",
         "export fn answer() -> i64 { 42 }",
     );
-    write(dir, "other.lang", "fn main() -> void { print_i64(7); }");
+    write(
+        dir,
+        "other.lang",
+        "import /fmt/raw as out; fn main() -> void { out::write_i64(7); }",
+    );
     success(cli(&dir.join("src"), &["check"]));
     assert_eq!(success(cli(dir, &["run"])), b"42");
     assert_eq!(success(cli(dir, &["run", "--entry", "other"])), b"7");
@@ -263,12 +268,12 @@ fn import_prefix_selects_the_sdk_package_or_sibling_with_the_same_name() {
         import bridge as package;
         import ./bridge as sibling;
         fn main() -> void {
-            print_i64(standard::value());
-            print_i64(package::value());
-            print_i64(sibling::value());
+            if (standard::value() != 1) { abort(); }
+            if (package::value() != 2) { abort(); }
+            if (sibling::value() != 3) { abort(); }
         }"#,
     );
-    assert_eq!(success(cli(dir, &["--std-root", "sdk", "run"])), b"123");
+    success(cli(dir, &["--std-root", "sdk", "run"]));
     let missing = cli(dir, &["check"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot resolve import '/bridge'"));
@@ -289,7 +294,7 @@ fn package_subpaths_require_exact_exports_even_with_a_matching_local_file() {
     write(
         dir,
         "src/app.lang",
-        "import bridge/api as api; fn main() -> void { print_i64(api::value()); }",
+        "import /fmt/raw as out; import bridge/api as api; fn main() -> void { out::write_i64(api::value()); }",
     );
     let missing = cli(dir, &["check"]);
     assert_eq!(missing.status.code(), Some(1));
@@ -327,12 +332,9 @@ fn sdk_files_are_private_until_exported() {
     write(
         dir,
         "main.lang",
-        "import /bridge; fn main() -> void { print_i64(value()); }",
+        "import /bridge; fn main() -> void { if (value() != 7) { abort(); } }",
     );
-    assert_eq!(
-        success(cli(dir, &["--std-root", "sdk", "run", "main.lang"])),
-        b"7"
-    );
+    success(cli(dir, &["--std-root", "sdk", "run", "main.lang"]));
 }
 
 #[test]
@@ -343,7 +345,7 @@ fn local_dependencies_follow_manifest_roots_and_reject_conflicting_exports() {
     write(
         dir,
         "src/app.lang",
-        "import bridge as b; fn main() -> void { print_i64(b::answer()); }",
+        "import /fmt/raw as out; import bridge as b; fn main() -> void { out::write_i64(b::answer()); }",
     );
     let bridge = dir.join("packages/bridge");
     write(
@@ -451,12 +453,12 @@ fn cmake_rebuilds_one_output_across_package_and_program_changes() {
     write(
         dir,
         "src/app.lang",
-        "import bridge; fn main() -> void { print_i64(answer()); }",
+        "import /fmt/raw as out; import bridge; fn main() -> void { out::write_i64(answer()); }",
     );
     write(
         dir,
         "other.lang",
-        "import bridge; import extra; fn main() -> void { print_i64(answer()); }",
+        "import /fmt/raw as out; import bridge; import extra; fn main() -> void { out::write_i64(answer()); }",
     );
 
     let build = |entry| {
@@ -477,7 +479,7 @@ fn cmake_rebuilds_one_output_across_package_and_program_changes() {
     write(
         dir,
         "src/app.lang",
-        "import bridge; fn main() -> void { print_i64(answer() + 2); }",
+        "import /fmt/raw as out; import bridge; fn main() -> void { out::write_i64(answer() + 2); }",
     );
     assert_eq!(build("app"), b"2");
     assert_eq!(modified(), cached);
@@ -518,7 +520,7 @@ fn cmake_switches_package_prefix_for_the_same_output() {
     write(
         dir,
         "src/app.lang",
-        "import bridge; fn main() -> void { print_i64(answer()); }",
+        "import /fmt/raw as out; import bridge; fn main() -> void { out::write_i64(answer()); }",
     );
     let bridge = dir.join("packages/bridge");
     write(&bridge, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
@@ -575,8 +577,9 @@ fn cmake_links_transitive_cpp_and_shared_libraries_for_the_selected_target() {
     write(
         &dir,
         "src/app.lang",
-        r#"import bridge as b;
-        fn main() -> void { let t = spawn(b::answer); print_i64(join(move t) as i64); }"#,
+        r#"import /fmt/raw as out;
+        import bridge as b;
+        fn main() -> void { let t = spawn(b::answer); out::write_i64(join(move t) as i64); }"#,
     );
     write(&dir, "other.lang", "fn main() -> void {}");
     let lib = dir.join("packages/bridge");
@@ -694,11 +697,12 @@ fn owned_operations_allow_receiver_package_impls_and_reject_downstream_impls() {
         root,
         "src/app.lang",
         r#"
+        import /fmt/raw as out;
         import bridge;
         fn main() -> void {
             let cursor = Cursor { position: 17 };
             let second = cursor.clone();
-            print_i64(second.position);
+            out::write_i64(second.position);
         }
     "#,
     );

@@ -11,7 +11,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
 fn run_without_check(name: &str, source: &str) -> ExecutionOutcome {
     let program = compile(name, source);
-    let main = program.definitions.value("main").expect("main").def_id;
+    let main = program.entry_main().expect("main").def_id;
     let body = *program.body_of.get(&main).expect("main body");
     let runtime = build_runtime_program(&program);
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
@@ -48,15 +48,16 @@ fn a_shared_record_cannot_delegate_exclusive_access_to_a_stored_slice() {
         accepts_and_runs(
             "owned_descriptor.lang",
             r#"
+                import /fmt/raw as out;
                 struct S { data: &mut [u8]; }
-                fn read(s: &S) -> void { print(&(*s).data[..]); }
+                fn read(s: &S) -> void { out::write_bytes(&(*s).data[..]); }
                 fn main() -> void {
                     let @a: Array<u8> = [97, 98];
                     let s = S { data: &mut a[..] };
                     read(&s);
                     s.data[0] = 99;
                     drop s;
-                    print(&a[..]);
+                    out::write_bytes(&a[..]);
                 }
             "#,
         ),
@@ -67,6 +68,7 @@ fn a_shared_record_cannot_delegate_exclusive_access_to_a_stored_slice() {
 #[test]
 fn an_exclusive_parent_can_delegate_slices_of_different_owned_fields() {
     let source = r#"
+        import /fmt/raw as out;
         struct Record { a: Array<u8>; b: Array<u8>; n: i64; }
         fn update(r: &mut Record) -> void {
             let x = &(*r).a[..];
@@ -74,8 +76,8 @@ fn an_exclusive_parent_can_delegate_slices_of_different_owned_fields() {
             let cell = &mut y[0];
             *cell = 66;
             drop cell;
-            print(x);
-            print(&y[..]);
+            out::write_bytes(x);
+            out::write_bytes(&y[..]);
         }
         fn main() -> void {
             let @v = Record { a: [88], b: [65], n: 0 };
@@ -165,7 +167,8 @@ fn returned_reborrow_suspends_the_surviving_parent() {
     assert_eq!(
         accepts_and_runs(
             "fix3_returned_child_only_write.lang",
-            "fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
+            "import /fmt/raw as out;\n\
+             fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
              fn main() -> void {\n\
                  let @x: i64 = 1;\n\
                  let r = &mut x;\n\
@@ -173,12 +176,13 @@ fn returned_reborrow_suspends_the_surviving_parent() {
                  *c = 2;\n\
                  drop c;\n\
                  drop r;\n\
-                 print_i64(x);\n\
+                 out::write_i64(x);\n\
              }\n",
         ),
         b"2"
     );
-    let source = "fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
+    let source = "import /fmt/raw as out;\n\
+         fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
          fn main() -> void {\n\
              let @x: i64 = 1;\n\
              let r = &mut x;\n\
@@ -187,7 +191,7 @@ fn returned_reborrow_suspends_the_surviving_parent() {
              *c = 3;\n\
              drop c;\n\
              drop r;\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n";
     rejects("fix3_parent_write_with_live_child.lang", source);
     assert!(
@@ -201,15 +205,16 @@ fn returned_reborrow_suspends_the_surviving_parent() {
 
 #[test]
 fn a_field_child_suspends_all_access_through_the_parent_reference() {
-    let source = "struct S { a: i64; b: i64; }\n\
+    let source = "import /fmt/raw as out;\n\
+         struct S { a: i64; b: i64; }\n\
          fn main() -> void {\n\
              let @s = S { a: 1, b: 2 };\n\
              let r = &mut s;\n\
              let ca = &mut (*r).a;\n\
-             print_i64((*r).b);\n\
+             out::write_i64((*r).b);\n\
              drop ca;\n\
              drop r;\n\
-             print(\"\\n\");\n\
+             out::write_bytes(\"\\n\");\n\
          }\n";
     rejects("fix3_field_ref_sibling_read.lang", source);
     assert!(
@@ -226,7 +231,8 @@ fn a_frame_stored_in_the_dropped_array_is_an_internal_holder() {
     assert_eq!(
         accepts_and_runs(
             "fix3_array_push_after_resume.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
@@ -236,7 +242,7 @@ fn main() -> void {
     drop x;
     push(&mut a, each_mut(&mut ys));
     drop a;
-    print_i64(1);
+    out::write_i64(1);
 }
 "#,
         ),
@@ -246,55 +252,59 @@ fn main() -> void {
 
 #[test]
 fn a_yielded_owner_with_an_internal_loan_stays_suspended() {
-    let handle = "gen g() -> Array<i64> {\n\
+    let handle = "import /fmt/raw as out;\n\
+     gen g() -> Array<i64> {\n\
          let @a: Array<i64> = [1, 2, 3];\n\
          let r = &a[0];\n\
          yield move a;\n\
+         drop r;\n\
      }\n\
      fn main() -> void {\n\
          let @it = g();\n\
          let x = next(&mut it);\n\
          match (move x) {\n\
              Option::Some(arr) => {\n\
-                 print_i64(arr[0]);\n\
-                 print_i64(arr[1]);\n\
-                 print_i64(arr[2]);\n\
-                 print(\" \");\n\
+                 out::write_i64(arr[0]);\n\
+                 out::write_i64(arr[1]);\n\
+                 out::write_i64(arr[2]);\n\
+                 out::write_bytes(\" \");\n\
                  drop arr;\n\
              },\n\
-             Option::None => { print_i64(-1); },\n\
+             Option::None => { out::write_i64(-1); },\n\
          }\n\
          let y = next(&mut it);\n\
-         match (move y) { Option::Some(z) => { drop z; print_i64(9); }, Option::None => { print(\"done\"); } }\n\
-         print(\"\\n\");\n\
+         match (move y) { Option::Some(z) => { drop z; out::write_i64(9); }, Option::None => { out::write_bytes(\"done\"); } }\n\
+         out::write_bytes(\"\\n\");\n\
      }\n";
     rejects("fix3_yield_array_handle.lang", handle);
 
     assert_eq!(
         accepts_and_runs(
             "fix3_yield_array_ok.lang",
-            "gen g() -> Array<i64> {\n\
+            "import /fmt/raw as out;\n\
+             gen g() -> Array<i64> {\n\
                  let @a: Array<i64> = [1, 2, 3];\n\
                  let r = &a[0];\n\
                  yield move a;\n\
+                 drop r;\n\
              }\n\
              fn main() -> void {\n\
                  let @it = g();\n\
                  let x = next(&mut it);\n\
                  match (move x) {\n\
                      Option::Some(@arr) => {\n\
-                         print_i64(arr[0]);\n\
-                         print_i64(arr[1]);\n\
-                         print_i64(arr[2]);\n\
-                         print(\" \");\n\
+                         out::write_i64(arr[0]);\n\
+                         out::write_i64(arr[1]);\n\
+                         out::write_i64(arr[2]);\n\
+                         out::write_bytes(\" \");\n\
                          let y = next(&mut it);\n\
-                         match (move y) { Option::Some(z) => { drop z; print_i64(9); }, Option::None => { print(\"done \"); } }\n\
-                         print_i64(arr[1]);\n\
+                         match (move y) { Option::Some(z) => { drop z; out::write_i64(9); }, Option::None => { out::write_bytes(\"done \"); } }\n\
+                         out::write_i64(arr[1]);\n\
                          drop arr;\n\
                      },\n\
-                     Option::None => { print_i64(-1); },\n\
+                     Option::None => { out::write_i64(-1); },\n\
                  }\n\
-                 print(\"\\n\");\n\
+                 out::write_bytes(\"\\n\");\n\
              }\n",
         ),
         b"123 done 2\n"
@@ -321,7 +331,8 @@ fn main() -> void {
 fn reborrow_returned_through_a_helper_suspends_the_parent() {
     rejects(
         "reborrow_returned_through_a_helper_suspends_the_parent.lang",
-        r#"fn f(r: &mut i64) -> &mut i64 { &mut *r }
+        r#"import /fmt/raw as out;
+fn f(r: &mut i64) -> &mut i64 { &mut *r }
 fn g(r: &mut i64) -> &mut i64 { f(r) }
 fn main() -> void {
     let @x: i64 = 1;
@@ -330,7 +341,7 @@ fn main() -> void {
     *r = 2;
     drop c;
     drop r;
-    print_i64(x);
+    out::write_i64(x);
 }"#,
     );
 }
@@ -339,15 +350,16 @@ fn main() -> void {
 fn a_match_extracted_yielded_reference_blocks_generator_reentry() {
     rejects(
         "a_match_extracted_yielded_reference_blocks_generator_reentry.lang",
-        r#"gen g(x: &mut i64) -> &mut i64 {
+        r#"import /fmt/raw as out;
+gen g(x: &mut i64) -> &mut i64 {
     yield move x;
 }
 fn main() -> void {
     let @v: i64 = 5;
     let @g = g(&mut v);
     let item = match (next(&mut g)) { Option::Some(x) => { move x }, Option::None => { abort(); } };
-    match (next(&mut g)) { Option::Some(x) => { drop x; print("B"); }, Option::None => { print("N"); } }
-    print("\n");
+    match (next(&mut g)) { Option::Some(x) => { drop x; out::write_bytes("B"); }, Option::None => { out::write_bytes("N"); } }
+    out::write_bytes("\n");
     drop item;
     drop g;
 }"#,
@@ -358,7 +370,8 @@ fn main() -> void {
 fn an_array_of_initial_generator_frames_can_grow() {
     let output = accepts_and_runs(
         "an_array_of_initial_generator_frames_can_grow.lang",
-        r#"fn wrap<T>(x: T) -> Array<T> {
+        r#"import /fmt/raw as out;
+fn wrap<T>(x: T) -> Array<T> {
     let @a = array::<T>();
     push(&mut a, move x);
     move a
@@ -371,8 +384,8 @@ gen g() -> &mut i64 {
 fn main() -> void {
     let @a = wrap(g());
     push(&mut a, g());
-    print_i64(9);
-    print("\n");
+    out::write_i64(9);
+    out::write_bytes("\n");
     drop a;
 }"#,
     );
@@ -383,12 +396,13 @@ fn main() -> void {
 fn dropping_an_array_of_frames_releases_external_parameter_loans() {
     let output = accepts_and_runs(
         "dropping_an_array_of_frames_releases_external_parameter_loans.lang",
-        r#"gen g(xs: &mut i64) -> i64 { yield *xs; }
+        r#"import /fmt/raw as out;
+gen g(xs: &mut i64) -> i64 { yield *xs; }
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @x: i64 = 1;
     let @a = wrap(g(&mut x));
-    print_i64(len(&a[..]) as i64);
+    out::write_i64(len(&a[..]) as i64);
 }"#,
     );
     assert_eq!(output, b"1");
@@ -399,6 +413,7 @@ fn a_reborrow_can_outlive_the_descriptor_but_keeps_the_referent_alive() {
     let program = |action: &str| {
         format!(
             r#"
+            import /fmt/raw as out;
             struct Item {{ text: Array<u8>; }}
             fn names(items: &[Item]) -> Array<&[u8]> {{
                 let @out = array::<&[u8]>();
@@ -409,7 +424,7 @@ fn a_reborrow_can_outlive_the_descriptor_but_keeps_the_referent_alive() {
                 let @items = [Item {{ text: [97] }}, Item {{ text: [98] }}];
                 let parts = names(&items[..]);
                 {action}
-                for (s in move parts) {{ print(s); }}
+                for (s in move parts) {{ out::write_bytes(s); }}
             }}
             "#
         )
@@ -421,9 +436,10 @@ fn a_reborrow_can_outlive_the_descriptor_but_keeps_the_referent_alive() {
     assert_eq!(
         program::run(
             "release_reference.lang",
-            "fn main() -> void {
+            "import /fmt/raw as out;
+            fn main() -> void {
                 let x = 7; let parent = &x; let child = &*parent;
-                drop parent; print_i64(*child);
+                drop parent; out::write_i64(*child);
             }"
         ),
         b"7"
@@ -433,11 +449,12 @@ fn a_reborrow_can_outlive_the_descriptor_but_keeps_the_referent_alive() {
 #[test]
 fn the_implicit_callable_borrow_excludes_a_live_reader_of_the_enclosing_value() {
     let source = r#"
+        import /fmt/raw as out;
         struct Counter { next: fn() -> i64; limit: i64; }
         fn work(c: &mut Counter) -> void {
             let reader = &*c;
-            print_i64((*c).next());
-            print_i64((*reader).limit);
+            out::write_i64((*c).next());
+            out::write_i64((*reader).limit);
         }
         fn main() -> void {
             let @c = Counter { next: || with (n = 0) { n += 1; n }, limit: 5 };
@@ -458,6 +475,7 @@ fn the_implicit_callable_borrow_excludes_a_live_reader_of_the_enclosing_value() 
 #[test]
 fn split_at_on_an_array_field_preserves_disjoint_reborrows() {
     let source = r#"
+        import /fmt/raw as out;
         struct Buffer { data: Array<Box<i64>>; }
         fn work(b: &mut Buffer) -> void {
             let (left, right) = split_at(&mut (*b).data[..], 1);
@@ -469,8 +487,8 @@ fn split_at_on_an_array_field_preserves_disjoint_reborrows() {
         fn main() -> void {
             let @b = Buffer { data: [boxed(3), boxed(5)] };
             work(&mut b);
-            print_i64(*b.data[0]);
-            print_i64(*b.data[1]);
+            out::write_i64(*b.data[0]);
+            out::write_i64(*b.data[1]);
         }
     "#;
     assert_eq!(accepts_and_runs("split_field.lang", source), b"47");

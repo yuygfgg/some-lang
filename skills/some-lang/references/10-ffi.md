@@ -25,14 +25,15 @@ uint64_t interval_ms(uint32_t seconds) {
 Declare and call `interval_ms` in `main.lang`.
 
 ```some-lang
+import /fmt as fmt;
+
 extern "C" fn interval_ms(seconds: u32) -> u64 no_park model {
     model_unknown::<u64>()
 }
 
 fn main() -> void {
     let delay = unsafe { interval_ms(3) };
-    print_i64(delay as i64);
-    print("\n");
+    @(fmt::println) { delay };
 }
 ```
 
@@ -50,7 +51,7 @@ The 3000 output by the program comes from the multiplication in `interval.c`. To
 
 **At run time**, the program calls the C function `interval_ms`. Change the 1000 in the C macro to 1001 and run the program again; the output becomes 3003. Both results conform to the model. Passing the check therefore does not guarantee that the unit conversion is correct; the conversion formula must still be verified by testing.
 
-`unsafe` marks a call whose correctness the wrapper author must verify. In addition to checking the widths of parameters and return values on both sides, confirm the range of subsequent type conversions. This example first widens the `u32` seconds to 64 bits and then multiplies by 1000; the maximum result is still within the range representable by `i64` and can be passed safely to `print_i64`. If the parameter receiving seconds were changed to `u64`, the multiplication and type conversion would need to be rechecked for overflow.
+`unsafe` marks a call whose correctness the wrapper author must verify. Check the widths of the parameters and the return value on both sides. Check the range of each computation too. The C macro widens the seconds to 64 bits before it multiplies by 1000. Even the largest `u32` input gives a result that fits in `u64`. The formatter displays that result directly. If you change the input type to `u64`, check the multiplication for overflow.
 
 ## 10.2 Passing Buffers
 
@@ -76,6 +77,8 @@ int32_t mark(uint8_t *dst, size_t n) {
 ```
 
 ```some-lang
+import /fmt as fmt;
+
 extern "C" fn mark(dst: &mut [u8]) -> i32 no_park model {
     if (len(&*dst) == 0) { return -1; }
     dst[0] = 65;
@@ -90,8 +93,7 @@ fn mark_first(dst: &mut [u8]) -> bool {
 fn main() -> void {
     let @buf: [u8; 2] = [0, 66];
     if (mark_first(&mut buf[0..0])) { abort(); }
-    if (mark_first(&mut buf[..])) { print(&buf[..]); }
-    print("\n");
+    if (mark_first(&mut buf[..])) { @(fmt::println) { &buf[..] }; }
 }
 ```
 
@@ -212,6 +214,8 @@ void visit_pair(int64_t a, int64_t b,
 ```
 
 ```some-lang
+import /fmt as fmt;
+
 extern "C" fn visit_pair(a: i64, b: i64, @f: fn(i64) -> void) -> void no_park model {
     f(a);
     f(b);
@@ -222,8 +226,7 @@ fn main() -> void {
     unsafe {
         visit_pair(12, 7, |n| with (p = &mut sum) { *p += n; });
     }
-    print_i64(sum);
-    print("\n");
+    @(fmt::println) { sum };
 }
 ```
 
@@ -237,7 +240,7 @@ If the C library performs the second callback after the function returns, the or
 
 Callbacks must therefore complete synchronously and serially on the original thread. C code must not re-enter the same callback and must not retain the function pointer or context. Exceptions and `longjmp` cannot cross the call boundary. Callback parameters and return values are limited to scalars or handles, and the return type may also be `void`.
 
-During `f(a)`, the C frame for `visit_pair` is still on the worker stack. The callback must return to it before the worker can run another task. Both `run` and `build` require proof that the callback and its cleanup cannot park, even if you remove `no_park` from `visit_pair`. This explains why the example accumulates into `sum` and prints afterward. Calling `print_i64` inside the callback could wait for I/O.
+During `f(a)`, the C frame for `visit_pair` is still on the worker stack. The callback must return to it before the worker can run another task. Both `run` and `build` require proof that the callback and its cleanup cannot park, even if you remove `no_park` from `visit_pair`. This explains why the example accumulates into `sum` and prints afterward. Using `@(fmt::println)` inside the callback could make the task wait for I/O.
 
 The model in this example calls `f(a)` and `f(b)` in the actual order. If the C function may call the callback once or not at all, express that with `if (model_unknown::<bool>()) { f(a); }`. When the count is uncertain, write `while (model_unknown::<bool>()) { f(model_unknown::<i64>()); }`. Each `model_unknown::<T>()` independently represents an unknown scalar or handle.
 
@@ -287,14 +290,14 @@ drop(m: &mut Meter) { unsafe { meter_close((*m).raw); } }
 ```
 
 ```some-lang
+import /fmt as fmt;
 import ./meter as m;
 
 fn main() -> void {
     match (m::create(42)) {
-        Option::Some(owner) => { print_i64(m::read(&owner)); },
-        Option::None => { print("allocation failed"); },
+        Option::Some(owner) => { @(fmt::println) { m::read(&owner) }; },
+        Option::None => { @(fmt::println) { "allocation failed" }; },
     }
-    print("\n");
 }
 ```
 

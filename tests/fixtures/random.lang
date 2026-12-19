@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /random as r;
 import /unwrap;
 
@@ -45,5 +46,5 @@ fn main() -> void {
     let @owned = [boxed(4), boxed(1), boxed(1)];
     r::shuffle(&mut a, &mut owned[..]);
     if (*owned[0] + *owned[1] + *owned[2] != 6) { abort(); }
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

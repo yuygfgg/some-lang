@@ -208,7 +208,8 @@ fn inference_constraint_limit_is_a_resource_limit() {
 fn owned_array_elements_are_invariant_inside_callable_parameters() {
     rejects(
         "owned_array_elements_are_invariant_inside_callable_parameters.lang",
-        r#"fn fill(o: Option<Array<i64>>) -> i64 {
+        r#"import /fmt/raw as out;
+fn fill(o: Option<Array<i64>>) -> i64 {
     let @inner: Array<i64> = match (move o) {
         Option::Some(a) => move a,
         Option::None => array::<i64>(),
@@ -219,8 +220,8 @@ fn owned_array_elements_are_invariant_inside_callable_parameters() {
 fn call(g: fn(Option<Array<never>>) -> i64, arg: Option<Array<never>>) -> i64 { g(move arg) }
 fn main() -> void {
     let arg: Option<Array<never>> = Option::Some(array::<never>());
-    print_i64(call(fill, move arg));
-    print("\n");
+    out::write_i64(call(fill, move arg));
+    out::write_bytes("\n");
 }"#,
     );
 }

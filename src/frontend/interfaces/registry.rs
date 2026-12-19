@@ -128,7 +128,6 @@ impl Registry {
                 ItemKind::Enum(e) => Some(e.name.as_str()),
                 _ => None,
             })
-            .chain(crate::types::prelude::definitions::OUTPUT_NAMES)
             .collect();
         for item in &file.items {
             let (name, span, interface) = match &item.kind {

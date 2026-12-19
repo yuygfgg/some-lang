@@ -13,20 +13,21 @@ fn expect_output(source: &str, expected: &[u8]) {
 fn nested_worker_returns_a_parent_borrow_and_cancellation_is_task_local() {
     expect_output(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let n: i64 = 31;
             let t = spawn(|| with (r = &n) {
                 let inner = spawn(|| r);
                 join(move inner)
             });
-            print_i64(*join(move t));
+            out::write_i64(*join(move t));
             let polling = spawn(|| {
                 while (!cancel_requested()) {}
                 27
             });
             request_cancel(&polling);
             if (cancel_requested()) { abort(); }
-            print_i64(join(move polling));
+            out::write_i64(join(move polling));
         }
     "#,
         b"3127",
@@ -37,17 +38,18 @@ fn nested_worker_returns_a_parent_borrow_and_cancellation_is_task_local() {
 fn dropping_a_suspended_frame_runs_user_cleanup_at_its_active_state() {
     expect_output(
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Token { n: i64; }
-        drop(t: &mut Token) { print_i64((*t).n); }
+        drop(t: &mut Token) { out::write_i64((*t).n); }
         gen ticks() -> i64 {
             let guard = Token { n: 7 };
             yield 2;
-            print("continued");
+            out::write_bytes("continued");
         }
         fn main() -> void {
             let @g = ticks();
-            print_i64(next(&mut g).unwrap());
+            out::write_i64(next(&mut g).unwrap());
             drop g;
         }
     "#,
@@ -59,12 +61,13 @@ fn dropping_a_suspended_frame_runs_user_cleanup_at_its_active_state() {
 fn closure_drops_independent_captures_in_field_order() {
     expect_output(
         r#"
+        import /fmt/raw as out;
         struct Token { n: i64; }
-        drop(t: &mut Token) { print_i64((*t).n); }
+        drop(t: &mut Token) { out::write_i64((*t).n); }
         fn main() -> void {
             let one = Token { n: 1 };
             let two = Token { n: 2 };
-            let f = || with (a = move one, b = move two) { print("unused"); };
+            let f = || with (a = move one, b = move two) { out::write_bytes("unused"); };
             drop f;
         }
         "#,
@@ -76,6 +79,7 @@ fn closure_drops_independent_captures_in_field_order() {
 fn retained_handles_publish_updates_between_workers() {
     expect_output(
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn increment(g: Shared<i64>) -> void {
             let @done = false;
@@ -100,7 +104,7 @@ fn retained_handles_publish_updates_between_workers() {
             join(move a);
             join(move b);
             let @c = try_claim(&group).unwrap();
-            { let p = claim_mut(&mut c); print_i64(*p); }
+            { let p = claim_mut(&mut c); out::write_i64(*p); }
             publish(move c);
             release(move group);
         }

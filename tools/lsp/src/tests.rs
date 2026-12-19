@@ -374,18 +374,10 @@ fn dot_completion_filters_unrelated_types_and_keeps_generic_selectors() {
 fn prelude_is_visible_during_recovery() {
     let snapshot = check("fn main() -> void { let n = 7; ", &[]);
     let names = labels(&snapshot, "; ");
-    for label in [
-        "n",
-        "print",
-        "print_i64",
-        "array",
-        "Option",
-        "Clone",
-        "bool",
-        "while",
-    ] {
+    for label in ["n", "array", "Option", "Clone", "bool", "while"] {
         assert!(names.iter().any(|s| s == label), "{label} missing");
     }
+    assert!(!names.iter().any(|s| s == "print" || s == "print_i64"));
     let option = check("fn main() -> void { Option::", &[]);
     assert_eq!(labels(&option, "Option::"), ["None", "Some"]);
     let complete = check("fn main() -> void { let xs = array::<i64>(); }", &[]);

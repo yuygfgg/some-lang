@@ -66,6 +66,7 @@ fn unused_pure_calls_leave_no_runtime_work_in_main() {
 #[test]
 fn scalar_abi_passes_floats_booleans_and_recursive_results() {
     let source = r#"
+        import /fmt/raw as out;
         fn odd(n: i32) -> bool { if (n == 0) { false } else { even(n - 1) } }
         fn even(n: i32) -> bool { if (n == 0) { true } else { odd(n - 1) } }
         fn sum(x: f32, n: i32) -> f64 {
@@ -77,7 +78,7 @@ fn scalar_abi_passes_floats_booleans_and_recursive_results() {
             }
             total
         }
-        fn main() -> void { print_i64(sum(2.5, 8) as i64); }
+        fn main() -> void { out::write_i64(sum(2.5, 8) as i64); }
     "#;
     let checked = check_main(
         compile_source("abi.lang", source).unwrap(),
@@ -123,12 +124,13 @@ fn scalar_abi_passes_floats_booleans_and_recursive_results() {
 #[test]
 fn scalar_functions_keep_checked_overflow_and_nan_semantics() {
     let source = r#"
+        import /fmt/raw as out;
         fn unordered(x: f64) -> bool { let nan = x / x; nan != nan }
         fn increment(n: i8) -> i8 { n + 1 }
         fn main() -> void {
-            if (unordered(0.0)) { print("nan"); }
-            print_i64(increment(126) as i64);
-            print_i64(increment(127) as i64);
+            if (unordered(0.0)) { out::write_bytes("nan"); }
+            out::write_i64(increment(126) as i64);
+            out::write_i64(increment(127) as i64);
         }
     "#;
     let checked = check_main(
@@ -142,6 +144,7 @@ fn scalar_functions_keep_checked_overflow_and_nan_semantics() {
 #[test]
 fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() {
     let source = r#"
+        import /fmt/raw as out;
         struct Pair { x: i64; y: i64; }
         fn inc(n: i64) -> i64 { n + 1 }
         fn read(p: &Pair) -> i64 { (*p).x + (*p).y }
@@ -152,7 +155,7 @@ fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() 
             let copy = local;
             read(&b) + copy.x + local.y
         }
-        fn main() -> void { print_i64(measure(7)); }
+        fn main() -> void { out::write_i64(measure(7)); }
     "#;
     let checked = check_main(
         compile_source("mixed.lang", source).unwrap(),
@@ -163,9 +166,8 @@ fn mixed_body_scalarizes_independent_record_copies_and_calls_the_scalar_entry() 
     if !cfg!(feature = "native") {
         return;
     }
-    let id = |name| {
-        checked.program.body_of[&checked.program.definitions.value(name).unwrap().def_id].index()
-    };
+    let id =
+        |name| checked.program.body_of[&checked.program.entry_value(name).unwrap().def_id].index();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mixed.ll");
     build(

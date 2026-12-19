@@ -427,6 +427,7 @@ to pass a replacement to the next rule.
 **Example — give a table row a JSON representation**
 
 ```some-lang
+import /fmt as fmt;
 import /meta as m;
 import /sql;
 import /json as json;
@@ -437,8 +438,7 @@ struct Note { id: i64; }
 
 fn main() -> void {
     let note = json::parse::<Note>(r#"{"id":42}"#).unwrap();
-    print_i64(note.id);
-    print("\n");
+    @(fmt::println) { note.id };
 }
 ```
 

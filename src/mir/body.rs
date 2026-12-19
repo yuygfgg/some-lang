@@ -414,6 +414,8 @@ pub enum CleanupReason {
     ErrorReturn,
     /// A temporary is ending.
     Temporary,
+    /// No path uses the references held in this local before replacing it.
+    LastUse,
 }
 
 /// One explicit cleanup set prepared from typed MIR scopes and frame states.

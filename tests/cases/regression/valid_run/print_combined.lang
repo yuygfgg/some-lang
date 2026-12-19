@@ -1,5 +1,7 @@
+import /fmt/raw as out;
+
 fn main() -> void {
-    print("a");
-    print_i64(42);
-    print("\n");
+    out::write_bytes("a");
+    out::write_i64(42);
+    out::write_bytes("\n");
 }

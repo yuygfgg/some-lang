@@ -1414,7 +1414,8 @@ pub fn observe_parts(
             .slot_root(*slot)
             .or_else(|| cells.first().copied());
         if let Some(root) = root {
-            let live = storage.is_live(root);
+            let content = slot_content(storage, root);
+            let live = storage.is_live(content);
             if let Ok(RuntimeValue::Bool(value)) = storage.value(root) {
                 observation.must.insert(MustFact::BoolValue(*slot, *value));
             }
@@ -1423,10 +1424,7 @@ pub fn observe_parts(
                     observation.must.insert(MustFact::EmptyArray(*slot));
                 }
             }
-            let present = storage
-                .cell(root)
-                .map(|entry| entry.is_present())
-                .unwrap_or(false);
+            let present = storage.value(content).is_ok();
             let (can_read, can_write) =
                 derive_slot_access(storage, loans, root, *slot, interpretation);
             if can_read {
@@ -1458,8 +1456,18 @@ pub fn observe_parts(
             let is_field_slot = interpretation.field_cells.contains_key(slot)
                 || interpretation.field_absent.contains_key(slot);
             let children_present = slot_children_present(storage, interpretation, root);
-            if !is_field_slot && live && matches!(storage.value(root), Ok(RuntimeValue::Array(_))) {
+            let owned_box = content != root && (!present || children_present);
+            let owned_array =
+                !is_field_slot && matches!(storage.value(root), Ok(RuntimeValue::Array(_)));
+            if live && (owned_box || owned_array) {
                 observation.must.insert(MustFact::owns(*slot));
+            }
+            if live && owned_box && !present {
+                if let Some(cell) = storage.cell(content) {
+                    observation
+                        .must
+                        .insert(MustFact::VacantPayload(*slot, cell.ty));
+                }
             }
             if !is_field_slot && live && present && children_present {
                 observation.must.insert(MustFact::full(*slot));
@@ -1528,7 +1536,11 @@ pub fn observe_parts(
         if can_write {
             observation.must.insert(MustFact::can_write(*slot));
         }
-        if live && present {
+        let content = slot_content(storage, *cell);
+        if !storage.is_live(content) {
+            continue;
+        }
+        if storage.value(content).is_ok() {
             observation.must.insert(MustFact::field_full(*slot));
             if config.initialization {
                 observation.may.insert(MayFact::field_initialization(
@@ -1536,7 +1548,7 @@ pub fn observe_parts(
                     crate::analysis::facts::InitAlternative::Full,
                 ));
             }
-        } else if live {
+        } else {
             observation.must.insert(MustFact::field_vacant(*slot));
             if config.initialization {
                 observation.may.insert(MayFact::field_initialization(
@@ -1712,6 +1724,15 @@ pub fn observe_parts(
     observation
 }
 
+/// A box and its payload share a prepared slot. The handle can remain owned
+/// while the innermost payload is vacant. Keep the physical cells distinct.
+fn slot_content(storage: &Storage, mut cell: CellId) -> CellId {
+    while let Ok(RuntimeValue::Box(handle)) = storage.value(cell) {
+        cell = handle.payload;
+    }
+    cell
+}
+
 /// Whether every prepared child cell concretely modelled below `root` is
 /// present and live. A partially moved aggregate is still a present aggregate
 /// value, but it is no longer a whole-slot `Full`/`Owns` value.
@@ -1724,10 +1745,7 @@ fn slot_children_present(
         if interpretation.field_base(*field_slot) != Some(root) || *cell == root {
             continue;
         }
-        let Some(entry) = storage.cell(*cell) else {
-            return false;
-        };
-        if !storage.is_live(*cell) || !entry.is_present() {
+        if storage.value(slot_content(storage, *cell)).is_err() {
             return false;
         }
     }
@@ -1751,7 +1769,7 @@ fn derive_slot_access(
     // the storage-live prologue. Live loans then suspend the relevant direct
     // access: an exclusive loan suspends both reads and writes, while a shared
     // loan suspends only writes.
-    let mut can_read = live && present;
+    let mut can_read = storage.value(slot_content(storage, root)).is_ok();
     let mut can_write = interpretation.slot_writable(slot) || (live && present);
     let footprint = storage.access_footprint(root);
     for (_, loan) in loans.iter() {
@@ -1839,9 +1857,7 @@ fn resolve_field_cell(
 ) -> Result<CellId, MissingField> {
     let mut current = root;
     for step in steps {
-        while let Ok(RuntimeValue::Box(handle)) = storage.value(current) {
-            current = handle.payload;
-        }
+        current = slot_content(storage, current);
         let missing = |inactive| MissingField {
             parent: current,
             inactive,

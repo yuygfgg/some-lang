@@ -90,6 +90,7 @@ fn returning_a_wrapper_preserves_its_callbacks_captures() {
 #[test]
 fn returning_a_wrapper_keeps_the_inner_borrow_live() {
     let source = r#"
+        import /fmt/raw as out;
         fn defer(f: fn() -> i64) -> fn() -> i64 {
             || with (g = move f) { g() }
         }
@@ -97,7 +98,7 @@ fn returning_a_wrapper_keeps_the_inner_borrow_live() {
             let @x = 3;
             let work = || with (p = &x) { *p };
             let @wrapped = defer(move work);
-            print_i64(wrapped());
+            out::write_i64(wrapped());
             drop wrapped;
             x += 1;
         }
@@ -113,6 +114,7 @@ fn returning_a_wrapper_keeps_the_inner_borrow_live() {
 #[test]
 fn repeated_calls_use_the_same_selected_function() {
     let source = r#"
+        import /fmt/raw as out;
         fn keep(p: (&i64, &i64)) -> (&i64, &i64) { p }
         fn flip(p: (&i64, &i64)) -> (&i64, &i64) { (p.1, p.0) }
         fn twice(@f: fn((&i64, &i64)) -> (&i64, &i64), p: (&i64, &i64)) -> (&i64, &i64) {
@@ -125,14 +127,15 @@ fn repeated_calls_use_the_same_selected_function() {
             let f = if (a < b) { keep } else { flip };
             let r = twice(move f, (&a, &b)).0;
             b += 1;
-            print_i64(*r);
+            out::write_i64(*r);
         }
     "#;
     assert_eq!(output_of(source), b"1");
     assert_eq!(output_of(&source.replace("a < b", "a > b")), b"1");
     let once = source.replace("f(one)", "one");
+    assert_eq!(output_of(&once), b"1");
     assert!(has_capability(
-        &reject(&once),
+        &reject(&once.replace("a < b", "a > b")),
         CapabilityCode::ConflictingBorrow
     ));
     // Replacing f between calls breaks the correlation. flip followed by
@@ -163,6 +166,7 @@ fn repeated_calls_use_the_same_selected_function() {
 #[test]
 fn replacing_a_capture_updates_the_next_invocation() {
     let source = r#"
+        import /fmt/raw as out;
         fn second(@f: fn() -> &i64) -> &i64 {
             let first = f();
             drop first;
@@ -174,7 +178,7 @@ fn replacing_a_capture_updates_the_next_invocation() {
             let work = || with (x = &a, y = &b) { let old = x; x = y; old };
             let r = second(move work);
             a += 1;
-            print_i64(*r);
+            out::write_i64(*r);
         }
     "#;
     assert_eq!(output_of(source), b"2");
@@ -207,11 +211,12 @@ fn replacing_a_capture_with_an_argument_transfers_the_borrow() {
 
 #[test]
 fn simple_closure_calls_are_accepted_and_execute() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let offset: i64 = 10;\n\
                       let f = |v: i64| v + offset;\n\
-                      print_i64(f(2));\n\
-                      print_i64(f(3));\n\
+                      out::write_i64(f(2));\n\
+                      out::write_i64(f(3));\n\
                   }\n";
     checked(source);
     assert_eq!(output_of(source), b"1213");
@@ -219,13 +224,14 @@ fn simple_closure_calls_are_accepted_and_execute() {
 
 #[test]
 fn mutable_capture_count_increments_across_calls() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let @next = || with (count = 0) {\n\
                           count += 1;\n\
                           count\n\
                       };\n\
-                      print_i64(next());\n\
-                      print_i64(next());\n\
+                      out::write_i64(next());\n\
+                      out::write_i64(next());\n\
                   }\n";
     checked(source);
     assert_eq!(output_of(source), b"12");
@@ -264,11 +270,12 @@ fn moved_callable_use_is_rejected() {
 
 #[test]
 fn closure_passed_to_a_non_generic_function_is_accepted() {
-    let source = "fn apply(@f: fn(i64) -> i64, x: i64) -> i64 { f(x) }\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn apply(@f: fn(i64) -> i64, x: i64) -> i64 { f(x) }\n\
                   fn main() -> void {\n\
                       let offset: i64 = 5;\n\
                       let f = |v: i64| v + offset;\n\
-                      print_i64(apply(move f, 7));\n\
+                      out::write_i64(apply(move f, 7));\n\
                   }\n";
     checked(source);
     assert_eq!(output_of(source), b"12");
@@ -276,10 +283,11 @@ fn closure_passed_to_a_non_generic_function_is_accepted() {
 
 #[test]
 fn unused_explicit_capture_is_accepted() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let n: i64 = 5;\n\
                       let f = || with (unused = n) { 1 };\n\
-                      print_i64(f());\n\
+                      out::write_i64(f());\n\
                   }\n";
     checked(source);
     assert_eq!(output_of(source), b"1");
@@ -287,14 +295,15 @@ fn unused_explicit_capture_is_accepted() {
 
 #[test]
 fn environment_fields_are_independent() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let left: i64 = 3;\n\
                       let right: i64 = 4;\n\
                       let f = || with (left = move left, right = right) {\n\
                           let taken: i64 = move left;\n\
                           right + taken\n\
                       };\n\
-                      print_i64(f());\n\
+                      out::write_i64(f());\n\
                   }\n";
     checked(source);
     assert_eq!(output_of(source), b"7");
@@ -302,13 +311,14 @@ fn environment_fields_are_independent() {
 
 #[test]
 fn capture_loans_are_tracked_across_calls() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let f = || with (v = 5) {\n\
                           let r = &v;\n\
                           *r\n\
                       };\n\
-                      print_i64(f());\n\
-                      print_i64(f());\n\
+                      out::write_i64(f());\n\
+                      out::write_i64(f());\n\
                   }\n";
     checked(source);
     assert_eq!(output_of(source), b"55");
@@ -509,17 +519,18 @@ fn branch_selected_callable_implementations_dispatch_each_alternative() {
 #[test]
 fn a_reborrow_of_a_callable_uses_the_parent_grant_only_for_the_selected_value() {
     let source = r#"
+        import /fmt/raw as out;
         fn call(f: &mut fn() -> i64) -> i64 { (*f)() }
         fn main() -> void {
             let @f = || with (n = 0) { n += 1; n };
             let p = &mut f;
-            print_i64(call(&mut *p));
-            print_i64((*p)());
+            out::write_i64(call(&mut *p));
+            out::write_i64((*p)());
         }
     "#;
     assert_eq!(output_of(source), b"12");
     assert!(has_capability(
-        &reject(&source.replace("print_i64(call(&mut *p));", "print_i64(f());")),
+        &reject(&source.replace("out::write_i64(call(&mut *p));", "out::write_i64(f());")),
         CapabilityCode::ConflictingBorrow,
     ));
 }
@@ -527,16 +538,17 @@ fn a_reborrow_of_a_callable_uses_the_parent_grant_only_for_the_selected_value() 
 #[test]
 fn a_shared_closure_cannot_lose_a_borrow_or_regain_a_consumed_capture() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn main() -> void {
             let @n: i64 = 0;
             {
                 let h = shared(|| with (p = &mut n) { *p += 1; *p });
                 let @c = try_claim(&h).unwrap();
-                { let f = claim_mut(&mut c); print_i64((*f)()); }
+                { let f = claim_mut(&mut c); out::write_i64((*f)()); }
                 publish(move c);
             }
-            print_i64(n);
+            out::write_i64(n);
         }
     "#;
     assert_eq!(output_of(source), b"11");
@@ -546,13 +558,14 @@ fn a_shared_closure_cannot_lose_a_borrow_or_regain_a_consumed_capture() {
     ));
     let consumed = reject(
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Callback { call: fn() -> i64; }
         fn main() -> void {
             let h = shared(Callback { call: || with (item = boxed(3)) unbox(move item) });
             for (i in 0..2) {
                 let @c = try_claim(&h).unwrap();
-                { let x = claim_mut(&mut c); print_i64((*x).call()); }
+                { let x = claim_mut(&mut c); out::write_i64((*x).call()); }
                 publish(move c);
             }
         }
@@ -590,6 +603,7 @@ fn publishing_a_new_callback_cannot_smuggle_in_an_external_borrow() {
 #[test]
 fn a_callback_from_a_shared_array_can_change_which_argument_another_group_borrows() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn first(a: &i64, b: &i64) -> &i64 { a }
         fn second(a: &i64, b: &i64) -> &i64 { b }
@@ -609,12 +623,12 @@ fn a_callback_from_a_shared_array_can_change_which_argument_another_group_borrow
             let @y: i64 = 3;
             let @reader = try_claim(&selected).unwrap();
             let item = (*claim_mut(&mut reader)).pick(&x, &y);
-            print_i64(*item);
+            out::write_i64(*item);
             publish(move reader);
         }
     "#;
     assert_eq!(output_of(source), b"3");
-    let invalid = source.replace("print_i64(*item);", "y = 7; print_i64(*item);");
+    let invalid = source.replace("out::write_i64(*item);", "y = 7; out::write_i64(*item);");
     assert!(has_capability(
         &reject(&invalid),
         CapabilityCode::ConflictingBorrow
@@ -624,13 +638,14 @@ fn a_callback_from_a_shared_array_can_change_which_argument_another_group_borrow
 #[test]
 fn a_borrowed_array_of_records_keeps_the_selected_callback_field() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Action { call: fn() -> i64; }
         fn main() -> void {
             let items: Array<Action> = [Action { call: || 3 }, Action { call: || 7 }];
             let h = shared(move items);
             let @owner = try_claim(&h).unwrap();
-            { let actions = claim_mut(&mut owner); print_i64(actions[1].call()); }
+            { let actions = claim_mut(&mut owner); out::write_i64(actions[1].call()); }
             publish(move owner);
         }
     "#;
@@ -640,8 +655,9 @@ fn a_borrowed_array_of_records_keeps_the_selected_callback_field() {
 #[test]
 fn shared_arrays_and_nested_closures_preserve_capture_state_on_publication() {
     let array = r#"
+        import /fmt/raw as out;
         import /unwrap;
-        fn invoke(fs: &mut [fn() -> i64]) -> void { print_i64(fs[0]()); }
+        fn invoke(fs: &mut [fn() -> i64]) -> void { out::write_i64(fs[0]()); }
         fn main() -> void {
             let fs: Array<fn() -> i64> = [|| with (n = 1) { n += 1; n }];
             let h = shared(move fs);
@@ -653,13 +669,14 @@ fn shared_arrays_and_nested_closures_preserve_capture_state_on_publication() {
         }
     "#;
     let nested = r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn main() -> void {
             let inner = || with (n = 1) { n += 1; n };
             let h = shared(|| with (next = move inner) next());
             for (i in 0..3) {
                 let @c = try_claim(&h).unwrap();
-                { let p = claim_mut(&mut c); print_i64((*p)()); }
+                { let p = claim_mut(&mut c); out::write_i64((*p)()); }
                 publish(move c);
             }
         }

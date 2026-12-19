@@ -37,6 +37,7 @@ fn rejects(source: &str, code: &str) {
 fn a_failed_try_lock_leaves_a_unit_mutex_held_by_its_owner() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         import /unwrap;
 
@@ -49,14 +50,14 @@ fn a_failed_try_lock_leaves_a_unit_mutex_held_by_its_owner() {
                     Option::Some(unexpected) => 0,
                 }
             });
-            print_i64(join(move t));
+            out::write_i64(join(move t));
             match (m.try_lock()) {
                 Option::None => {},
                 Option::Some(unexpected) => abort(),
             }
             drop g;
             let again = m.try_lock().unwrap();
-            print(" released");
+            out::write_bytes(" released");
         }
         "#,
         b"1 released",
@@ -67,6 +68,7 @@ fn a_failed_try_lock_leaves_a_unit_mutex_held_by_its_owner() {
 fn publication_precedes_wakeup_and_cancellation_cannot_lose_a_grant() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         import /wait as w;
         import /unwrap;
@@ -89,7 +91,7 @@ fn publication_precedes_wakeup_and_cancellation_cannot_lose_a_grant() {
             drop first;
             join(move t);
             let @g = m.try_lock().unwrap();
-            print_i64(*g.value());
+            out::write_i64(*g.value());
         }
         "#,
         b"42",
@@ -100,6 +102,7 @@ fn publication_precedes_wakeup_and_cancellation_cannot_lose_a_grant() {
 fn cloned_mutex_handles_serialize_updates_under_contention() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         struct Counter { n: i64; }
         impl !Sync for Counter;
@@ -118,7 +121,7 @@ fn cloned_mutex_handles_serialize_updates_under_contention() {
             }
             join_group(move group);
             let @g = m.lock();
-            print_i64((*g.value()).n);
+            out::write_i64((*g.value()).n);
         }
         "#,
         b"128",
@@ -128,6 +131,7 @@ fn cloned_mutex_handles_serialize_updates_under_contention() {
 #[test]
 fn the_last_handle_and_guard_restore_access_to_borrowed_storage() {
     let source = r#"
+        import /fmt/raw as out;
         import /sync;
         struct Stats { n: i64; total: i64; }
         fn record(m: &Mutex<&mut Stats>, x: i64) -> void {
@@ -144,9 +148,9 @@ fn the_last_handle_and_guard_restore_access_to_borrowed_storage() {
                 join(move t);
                 record(&m, 5);
             }
-            print_i64(stats.n);
-            print(" ");
-            print_i64(stats.total);
+            out::write_i64(stats.n);
+            out::write_bytes(" ");
+            out::write_i64(stats.total);
         }
     "#;
     returns(source, b"2 12");
@@ -160,6 +164,7 @@ fn the_last_handle_and_guard_restore_access_to_borrowed_storage() {
 fn error_propagation_releases_both_guards_and_preserves_updates() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         import /unwrap;
         fn fail() -> Result<void, i64> { Result::Err(3) }
@@ -173,10 +178,10 @@ fn error_propagation_releases_both_guards_and_preserves_updates() {
         fn main() -> void {
             let m = mutex(2);
             let s = semaphore(1);
-            print_i64(change(&m, &s).unwrap_err());
+            out::write_i64(change(&m, &s).unwrap_err());
             let permit = s.try_acquire().unwrap();
             let @g = m.try_lock().unwrap();
-            print_i64(*g.value());
+            out::write_i64(*g.value());
         }
         "#,
         b"37",
@@ -187,10 +192,11 @@ fn error_propagation_releases_both_guards_and_preserves_updates() {
 fn a_guard_keeps_the_data_alive_after_all_mutex_handles_are_gone() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         import /mem as mem;
         struct Value { data: Box<i64>; }
-        drop(v: &mut Value) { print_i64(*(*v).data); }
+        drop(v: &mut Value) { out::write_i64(*(*v).data); }
         fn main() -> void {
             let m = mutex(Value { data: boxed(3) });
             let copy = m.clone();
@@ -199,8 +205,8 @@ fn a_guard_keeps_the_data_alive_after_all_mutex_handles_are_gone() {
             drop copy;
             *(*g.value()).data += 1;
             let old = mem::replace(&mut (*g.value()).data, boxed(5));
-            print_i64(unbox(move old));
-            print("|");
+            out::write_i64(unbox(move old));
+            out::write_bytes("|");
             drop g;
         }
         "#,
@@ -212,6 +218,7 @@ fn a_guard_keeps_the_data_alive_after_all_mutex_handles_are_gone() {
 fn replacing_a_noncopyable_payload_returns_the_old_owner() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         import /mem as mem;
         import /unwrap;
@@ -221,9 +228,9 @@ fn replacing_a_noncopyable_payload_returns_the_old_owner() {
                 let @g = m.lock();
                 mem::replace(g.value(), boxed(5))
             };
-            print_i64(unbox(move old));
+            out::write_i64(unbox(move old));
             let @g = m.try_lock().unwrap();
-            print_i64(**g.value());
+            out::write_i64(**g.value());
         }
         "#,
         b"35",
@@ -271,6 +278,7 @@ fn moving_a_permit_allows_the_only_worker_to_run_the_releaser() {
 fn semaphore_clones_share_a_bounded_pool_across_suspensions() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         import /wait as w;
         import /unwrap;
@@ -293,7 +301,7 @@ fn semaphore_clones_share_a_bounded_pool_across_suspensions() {
             let b = s.try_acquire().unwrap();
             match (s.try_acquire()) {
                 Option::Some(bad) => abort(),
-                Option::None => print_i64(atomic_load(&active)),
+                Option::None => out::write_i64(atomic_load(&active)),
             }
             drop s;
         }
@@ -306,12 +314,13 @@ fn semaphore_clones_share_a_bounded_pool_across_suspensions() {
 fn a_single_party_completes_every_round_immediately() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         fn main() -> void {
             let b = barrier(1);
             if (!b.wait()) { abort(); }
             if (!barrier_wait(&b)) { abort(); }
-            print("ready");
+            out::write_bytes("ready");
         }
         "#,
         b"ready",
@@ -322,6 +331,7 @@ fn a_single_party_completes_every_round_immediately() {
 fn a_reusable_barrier_releases_all_parties_with_one_leader_per_round() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         fn worker(b: &Barrier, arrivals: &Atomic<i64>, leaders: &Atomic<i64>) -> void {
             for (i in 0..8) {
@@ -349,9 +359,9 @@ fn a_reusable_barrier_releases_all_parties_with_one_leader_per_round() {
             }
             drop gate;
             join_group(move group);
-            print_i64(atomic_load(&arrivals));
-            print(" ");
-            print_i64(atomic_load(&leaders));
+            out::write_i64(atomic_load(&arrivals));
+            out::write_bytes(" ");
+            out::write_i64(atomic_load(&leaders));
         }
         "#,
         b"48 16",
@@ -476,6 +486,7 @@ fn a_guard_cannot_publish_an_incomplete_payload_or_release_a_live_entry() {
 fn a_worker_can_drop_a_captured_guard_and_lock_a_send_only_value_again() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         struct State { n: i64; }
         impl !Sync for State;
@@ -494,7 +505,7 @@ fn a_worker_can_drop_a_captured_guard_and_lock_a_send_only_value_again() {
             bump(&m);
             join(move t);
             let @reader = m.lock();
-            print_i64((*reader.value()).n);
+            out::write_i64((*reader.value()).n);
         }
         "#,
         b"2",
@@ -504,6 +515,7 @@ fn a_worker_can_drop_a_captured_guard_and_lock_a_send_only_value_again() {
 #[test]
 fn a_heap_comparator_keeps_its_borrow_and_implementation_across_workers() {
     let source = r#"
+        import /fmt/raw as out;
         import /sync;
         import /collections;
         import /unwrap;
@@ -521,10 +533,10 @@ fn a_heap_comparator_keeps_its_borrow_and_implementation_across_workers() {
                 });
                 join(move child);
                 let @g = jobs.lock();
-                print_i64((*g.value()).pop().unwrap());
-                print_i64((*g.value()).pop().unwrap());
+                out::write_i64((*g.value()).pop().unwrap());
+                out::write_i64((*g.value()).pop().unwrap());
             }
-            print_i64(comparisons);
+            out::write_i64(comparisons);
         }
     "#;
     returns(source, b"381");
@@ -538,14 +550,15 @@ fn a_heap_comparator_keeps_its_borrow_and_implementation_across_workers() {
 fn a_shared_heap_drops_its_items_and_owned_comparator_once() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /sync;
         import /unwrap;
 
         struct Item { n: i64; }
-        drop(t: &mut Item) { print("i"); }
+        drop(t: &mut Item) { out::write_bytes("i"); }
         struct Order { descending: bool; }
-        drop(t: &mut Order) { print("o"); }
+        drop(t: &mut Order) { out::write_bytes("o"); }
 
         fn main() -> void {
             {
@@ -560,18 +573,18 @@ fn a_shared_heap_drops_its_items_and_owned_comparator_once() {
                     let @g = peer.lock();
                     (*g.value()).push(Item { n: 9 });
                     let top = (*g.value()).pop().unwrap();
-                    print_i64(top.n);
+                    out::write_i64(top.n);
                 });
                 join(move t);
                 let @g = jobs.lock();
                 let top = (*g.value()).pop().unwrap();
-                print_i64(top.n);
+                out::write_i64(top.n);
                 drop top;
-                print("|");
+                out::write_bytes("|");
                 (*g.value()).clear();
-                print("|");
+                out::write_bytes("|");
             }
-            print(".");
+            out::write_bytes(".");
         }
         "#,
         b"9i8i|ii|o.",
@@ -582,13 +595,14 @@ fn a_shared_heap_drops_its_items_and_owned_comparator_once() {
 fn calling_a_closure_through_a_guard_preserves_mutable_state() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         fn main() -> void {
             let counter = mutex(|| with (n = 0) { n += 1; n });
             for (i in 0..3) {
                 let @g = counter.lock();
                 let p = g.value();
-                print_i64((*p)());
+                out::write_i64((*p)());
             }
         }
         "#,
@@ -599,6 +613,7 @@ fn calling_a_closure_through_a_guard_preserves_mutable_state() {
 #[test]
 fn an_update_through_another_handle_changes_the_possible_returned_borrow() {
     let source = r#"
+        import /fmt/raw as out;
         import /sync;
         fn first(a: &i64, b: &i64) -> &i64 { a }
         fn second(a: &i64, b: &i64) -> &i64 { b }
@@ -615,7 +630,7 @@ fn an_update_through_another_handle_changes_the_possible_returned_borrow() {
             join(move child);
             let @reader = m.lock();
             let item = (*reader.value()).pick(&x, &y);
-            print_i64(*item);
+            out::write_i64(*item);
         }
     "#;
     for program in [
@@ -629,7 +644,7 @@ fn an_update_through_another_handle_changes_the_possible_returned_borrow() {
     ] {
         returns(&program, b"3");
         rejects(
-            &program.replace("print_i64(*item);", "y = 7; print_i64(*item);"),
+            &program.replace("out::write_i64(*item);", "y = 7; out::write_i64(*item);"),
             "C008",
         );
     }
@@ -638,6 +653,7 @@ fn an_update_through_another_handle_changes_the_possible_returned_borrow() {
 #[test]
 fn replacing_a_mutex_transfers_the_old_and_new_callback_origins_separately() {
     let source = r#"
+        import /fmt/raw as out;
         import /mem;
         import /sync;
         fn first(a: &i64, b: &i64) -> &i64 { a }
@@ -654,12 +670,12 @@ fn replacing_a_mutex_transfers_the_old_and_new_callback_origins_separately() {
                 let @g = old.lock();
                 let p = (*g.value()).select(&x, &y);
                 y = 5;
-                print_i64(*p);
+                out::write_i64(*p);
             }
             let @g = slot.held.lock();
             let q = (*g.value()).select(&x, &y);
             x = 7;
-            print_i64(*q);
+            out::write_i64(*q);
         }
     "#;
     returns(source, b"15");
@@ -671,6 +687,7 @@ fn replacing_a_mutex_transfers_the_old_and_new_callback_origins_separately() {
 fn distinct_handles_and_distinct_fields_keep_their_own_callbacks() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /sync;
         fn first(a: &i64, b: &i64) -> &i64 { a }
         fn second(a: &i64, b: &i64) -> &i64 { b }
@@ -686,9 +703,9 @@ fn distinct_handles_and_distinct_fields_keep_their_own_callbacks() {
             let @g = a.lock();
             let item = (*g.value()).left(&x, &y);
             y = 7;
-            print_i64(*item);
+            out::write_i64(*item);
             let @other = b.lock();
-            print_i64(*(*other.value()).left(&x, &y));
+            out::write_i64(*(*other.value()).left(&x, &y));
         }
         "#,
         b"17",
@@ -699,6 +716,7 @@ fn distinct_handles_and_distinct_fields_keep_their_own_callbacks() {
 fn a_replacement_heap_can_use_a_comparator_with_a_larger_environment() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /mem;
         import /sync;
@@ -710,7 +728,7 @@ fn a_replacement_heap_can_use_a_comparator_with_a_larger_environment() {
                 let @g = jobs.lock();
                 (*g.value()).push(3);
                 (*g.value()).push(8);
-                print_i64((*g.value()).pop().unwrap());
+                out::write_i64((*g.value()).pop().unwrap());
                 let largest_first = true;
                 let next = heap::<i64>(|a, b| {
                     if (largest_first) { *a > *b } else { *a < *b }
@@ -720,7 +738,7 @@ fn a_replacement_heap_can_use_a_comparator_with_a_larger_environment() {
             let @g = jobs.lock();
             (*g.value()).push(3);
             (*g.value()).push(8);
-            print_i64((*g.value()).pop().unwrap());
+            out::write_i64((*g.value()).pop().unwrap());
         }
         "#,
         b"38",

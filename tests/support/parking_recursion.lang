@@ -1,3 +1,5 @@
+import /fmt/raw as out;
+
 fn continue_with(f: fn(i64, &i64) -> i64, n: i64, root: &i64) -> i64 {
     f(n, root)
 }
@@ -16,5 +18,5 @@ fn descend(n: i64, root: &i64) -> i64 {
 
 fn main() -> void {
     let root: i64 = 7;
-    print_i64(descend(48, &root));
+    out::write_i64(descend(48, &root));
 }

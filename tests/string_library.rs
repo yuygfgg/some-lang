@@ -8,6 +8,7 @@ fn strings_own_valid_utf8_and_append_atomically() {
     let checked = program::checked(
         "strings.lang",
         r#"
+        import /fmt/raw as out;
         import /string;
         import /fmt as fmt;
         import /unwrap;
@@ -32,7 +33,7 @@ fn strings_own_valid_utf8_and_append_atomically() {
             if (append_scalar(&mut buf, 0xd800) || append_scalar(&mut buf, 0x110000)) { abort(); }
             if (!append_scalar(&mut buf, 0x1f600)) { abort(); }
             let owned = from_utf8(move buf)?;
-            print(owned.as_bytes());
+            out::write_bytes(owned.as_bytes());
             bad(&[0xc0, 0x80], 0);
             bad(&[97, 0xe0, 0x9f, 0xbf], 1);
             bad(&[0xed, 0xa0, 0x80], 0);

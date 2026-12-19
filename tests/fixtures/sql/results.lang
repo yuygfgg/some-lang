@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /sql/core;
 import /sqlite as db;
 import /unwrap;
@@ -61,5 +62,5 @@ fn run() -> Result<void, db::SqliteError> {
 
 fn main() -> void {
     run().unwrap();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

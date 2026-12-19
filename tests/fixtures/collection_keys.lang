@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /collections as c;
 import /string as str;
 import /unwrap;
@@ -72,5 +73,5 @@ fn main() -> void {
     representatives();
     byte_keys();
     numbers();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

@@ -124,6 +124,7 @@ names for multi-scalar sequences give `None`.
 **Example — resolve a name, encode the result and test the identifier**
 
 ```some-lang
+import /fmt as fmt;
 import /unicode as u;
 import /utf8 as utf8;
 import /unwrap;
@@ -132,8 +133,8 @@ fn main() -> void {
     let @text = array::<u8>();
     let cp = u::lookup("Greek small letter pi").unwrap();
     if (!utf8::append_scalar(&mut text, cp)) { abort(); }
-    if (u::is_identifier(&text[..])) { print(&text[..]); print("\n"); }
-    if (u::case_in_range(0x212a, 65, 90)) { print("Kelvin sign matches A-Z\n"); }
+    if (u::is_identifier(&text[..])) { @(fmt::println) { &text[..] }; }
+    if (u::case_in_range(0x212a, 65, 90)) { @(fmt::println) { "Kelvin sign matches A-Z" }; }
 }
 ```
 

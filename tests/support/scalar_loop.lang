@@ -1,3 +1,5 @@
+import /fmt/raw as out;
+
 fn step(value: i64) -> i64 { value * 48271 % 2147483647 }
 
 fn iterate(seed: i64, count: i64) -> i64 {
@@ -10,4 +12,4 @@ fn iterate(seed: i64, count: i64) -> i64 {
     value
 }
 
-fn main() -> void { print_i64(iterate(1, 4000000)); }
+fn main() -> void { out::write_i64(iterate(1, 4000000)); }

@@ -50,12 +50,13 @@ fn field_and_aggregate_moves_respect_live_loans() {
     );
     accepts_and_runs(
         "audit2_move_sibling_field.lang",
-        "struct R { a: i64; b: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct R { a: i64; b: i64; }\n\
          fn main() -> void {\n\
              let @r = R { a: 1, b: 2 };\n\
              let p = &r.a;\n\
              let b: i64 = move r.b;\n\
-             print_i64(*p + b);\n\
+             out::write_i64(*p + b);\n\
              drop p;\n\
          }\n",
     );
@@ -65,30 +66,33 @@ fn field_and_aggregate_moves_respect_live_loans() {
 fn element_holes_survive_aggregate_moves_boxes_and_returns() {
     rejects(
         "audit2_struct_hole_move.lang",
-        "struct P { a: Array<i64>; b: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct P { a: Array<i64>; b: i64; }\n\
          fn main() -> void {\n\
              let @p = P { a: [1], b: 2 };\n\
              let x = move p.a[0];\n\
              let q = move p;\n\
-             print_i64(q.a[0]);\n\
+             out::write_i64(q.a[0]);\n\
              drop q;\n\
              drop x;\n\
          }\n",
     );
     rejects(
         "audit2_box_array_hole_move.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @b = boxed([1]);\n\
              let x = move (*b)[0];\n\
              let c = move b;\n\
-             print_i64((*c)[0]);\n\
+             out::write_i64((*c)[0]);\n\
              drop c;\n\
              drop x;\n\
          }\n",
     );
     rejects(
         "audit2_array_hole_return.lang",
-        "fn hole(@a: Array<i64>) -> Array<i64> {\n\
+        "import /fmt/raw as out;\n\
+         fn hole(@a: Array<i64>) -> Array<i64> {\n\
              let x = move a[0];\n\
              drop x;\n\
              move a\n\
@@ -96,29 +100,31 @@ fn element_holes_survive_aggregate_moves_boxes_and_returns() {
          fn main() -> void {\n\
              let @a: Array<i64> = [1];\n\
              let b = hole(move a);\n\
-             print_i64(b[0]);\n\
+             out::write_i64(b[0]);\n\
              drop b;\n\
          }\n",
     );
     rejects(
         "audit2_slice_read_moved_element.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = array::<i64>();\n\
              push(&mut a, 10);\n\
              push(&mut a, 20);\n\
              let x: i64 = move a[0];\n\
              let s = &a[..];\n\
-             print_i64((*s)[0]);\n\
-             print_i64(x);\n\
+             out::write_i64((*s)[0]);\n\
+             out::write_i64(x);\n\
          }\n",
     );
     accepts_and_runs(
         "audit2_push_after_hole.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[0];\n\
              push(&mut a, 5);\n\
-             print_i64(v);\n\
+             out::write_i64(v);\n\
          }\n",
     );
 }
@@ -128,7 +134,7 @@ fn generator_frames_keep_loans_and_instance_identity() {
     rejects(
         "audit2_generic_struct_frame_move.lang",
         "struct Holder<G> { g: G; n: i64; }\n\
-         gen scratch_mut() -> &mut i64 { let @scratch: [i64; 1] = [0]; let saved = &mut scratch; yield &mut (*saved)[0]; }\n\
+         gen scratch_mut() -> &mut i64 { let @scratch: [i64; 1] = [0]; let saved = &mut scratch; yield &mut (*saved)[0]; drop saved; }\n\
          fn main() -> void {\n\
              let @h = Holder { g: scratch_mut(), n: 5 };\n\
              let a = next(&mut h.g);\n\
@@ -204,16 +210,17 @@ fn nested_callable_environments_do_not_reach_a_runtime_conflict() {
     assert_eq!(
         accepts_and_runs(
             "audit2_nested_callable_local.lang",
-            "fn main() -> void { let f = |x: i64| x + 1; print_i64(f(f(1))); }\n",
+            "import /fmt/raw as out; fn main() -> void { let f = |x: i64| x + 1; out::write_i64(f(f(1))); }\n",
         ),
         b"3",
     );
     assert_eq!(
         accepts_and_runs(
             "audit2_nested_callable_param.lang",
-            "fn add(x: i64) -> i64 { x + 1 }\n\
+            "import /fmt/raw as out;\n\
+             fn add(x: i64) -> i64 { x + 1 }\n\
              fn twice(f: fn(i64) -> i64, x: i64) -> i64 { f(f(x)) }\n\
-             fn main() -> void { print_i64(twice(add, 7)); }\n",
+             fn main() -> void { out::write_i64(twice(add, 7)); }\n",
         ),
         b"9",
     );
@@ -224,12 +231,13 @@ fn loop_temporaries_from_calls_run_normally() {
     assert_eq!(
         accepts_and_runs(
             "audit2_while_condition_call.lang",
-            "fn less(x: i64) -> bool { x < 3 }\n\
+            "import /fmt/raw as out;\n\
+             fn less(x: i64) -> bool { x < 3 }\n\
              fn main() -> void {\n\
                  let @i: i64 = 0;\n\
                  let @sum: i64 = 0;\n\
                  while (less(i)) { sum += 1; i += 1; }\n\
-                 print_i64(sum);\n\
+                 out::write_i64(sum);\n\
              }\n",
         ),
         b"3",
@@ -237,11 +245,12 @@ fn loop_temporaries_from_calls_run_normally() {
     assert_eq!(
         accepts_and_runs(
             "audit2_for_compound_call.lang",
-            "fn id(x: i64) -> i64 { x }\n\
+            "import /fmt/raw as out;\n\
+             fn id(x: i64) -> i64 { x }\n\
              fn main() -> void {\n\
                  let @sum: i64 = 0;\n\
                  for (i in 0..2) { sum += id(i); }\n\
-                 print_i64(sum);\n\
+                 out::write_i64(sum);\n\
              }\n",
         ),
         b"1",
@@ -252,13 +261,14 @@ fn loop_temporaries_from_calls_run_normally() {
 fn owned_array_iteration_keeps_the_hole() {
     rejects(
         "audit2_owned_iter_partial.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<Box<i64>> = array::<Box<i64>>();\n\
              push(&mut a, boxed(1));\n\
              push(&mut a, boxed(2));\n\
              let x = move a[0];\n\
              for (v in move a) { drop v; }\n\
-             print_i64(unbox(move x));\n\
+             out::write_i64(unbox(move x));\n\
          }\n",
     );
 }

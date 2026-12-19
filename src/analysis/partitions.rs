@@ -58,6 +58,8 @@ impl fmt::Display for ObservationLabel {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PartitionKey {
     labels: Vec<ObservationLabel>,
+    // Local branch outcomes. A call keeps these in the suspended caller.
+    pub(super) guards: crate::mir::symbolic::GuardMask,
 }
 
 impl PartitionKey {
@@ -65,7 +67,7 @@ impl PartitionKey {
     pub fn new(mut labels: Vec<ObservationLabel>) -> Self {
         labels.sort_unstable();
         labels.dedup();
-        Self { labels }
+        Self::positional(labels)
     }
 
     /// Build a positional key without sorting or deduplicating.
@@ -74,7 +76,7 @@ impl PartitionKey {
     /// constructor for prepared variant/implementation carriers; using
     /// [`PartitionKey::new`] would lose the position association.
     pub fn positional(labels: Vec<ObservationLabel>) -> Self {
-        Self { labels }
+        Self { labels, guards: 0 }
     }
 
     /// Build a positional key from any label iterator.
@@ -149,7 +151,10 @@ impl PartitionKey {
             labels.resize(position.saturating_add(1), ObservationLabel::Inactive);
         }
         labels[position] = label;
-        Self::positional(labels)
+        Self {
+            labels,
+            guards: self.guards,
+        }
     }
 
     /// Return a positional key of exactly `width` labels, padding missing
@@ -159,13 +164,13 @@ impl PartitionKey {
     /// all positions become `Inactive`. This keeps a key that crossed a
     /// different prepared context from claiming a variant for the current one.
     pub fn padded_for_width(&self, width: usize) -> Self {
-        if width == 0 {
-            return Self::empty();
+        if self.labels.len() == width {
+            return self.clone();
         }
-        if self.labels.is_empty() || self.labels.len() != width {
-            return Self::positional(vec![ObservationLabel::Inactive; width]);
+        Self {
+            labels: vec![ObservationLabel::Inactive; width],
+            guards: self.guards,
         }
-        Self::positional(self.labels.clone())
     }
 }
 
@@ -178,7 +183,11 @@ impl fmt::Display for PartitionKey {
             }
             write!(f, "{label}")?;
         }
-        f.write_str("]")
+        f.write_str("]")?;
+        if self.guards != 0 {
+            write!(f, "@{:02x}", self.guards)?;
+        }
+        Ok(())
     }
 }
 

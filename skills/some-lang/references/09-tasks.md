@@ -11,12 +11,13 @@ If both devices have already finished transmitting data, the next job is to cali
 The following program schedules two computations in a parent task and a child task. After starting the child, the parent continues computing until it needs the sum, at which point it waits for the child's result.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let pending = spawn(|| 6 * 7);
     let local = 10 + 1;
     let remote = join(move pending);
-    print_i64(local + remote);
-    print("\n");
+    @(fmt::println) { local + remote };
 }
 ```
 
@@ -41,9 +42,11 @@ The diagram shows only the ordering of operations. Either computation may finish
 The following program is expected to fail checking. `main` creates a task but returns without calling `join`.
 
 ```some-lang error=C014
+import /fmt as fmt;
+
 fn main() -> void {
     let pending = spawn(|| 6 * 7);
-    print("started\n");
+    @(fmt::println) { "started" };
 }
 ```
 
@@ -70,6 +73,8 @@ Suppose the first half of an array of readings must be increased by 10 and the s
 Each task computes the sum of its range while calibrating. The parent adds the two results afterward, so the two child tasks do not need to share an accumulator.
 
 ```some-lang
+import /fmt as fmt;
+
 fn calibrate(xs: &mut [i64], bias: i64) -> i64 {
     let @sum = 0;
     for (x in &mut xs[..]) {
@@ -86,10 +91,7 @@ fn main() -> void {
     let right = spawn(|| with (xs = move b) calibrate(move xs, -1));
     let x = join(move left);
     let y = join(move right);
-    print_i64(x + y);
-    print(" ");
-    print_i64(data[2]);
-    print("\n");
+    @(fmt::println) { "{} {}", x + y, data[2] };
 }
 ```
 
@@ -123,6 +125,8 @@ let y = join(move right)?;
 Expanding the first `?` into `match` reveals the problem. If the left task returns `Err`, the current function returns immediately, and the right task's handle `right` never gets a chance to be passed to `join`. The solution is to obtain both `Result` values first and then handle the errors separately.
 
 ```some-lang
+import /fmt as fmt;
+
 fn sum(a: &[u8], b: &[u8]) -> Result<i64, ParseError> {
     let left = spawn(|| parse_i64(a));
     let right = spawn(|| parse_i64(b));
@@ -133,10 +137,9 @@ fn sum(a: &[u8], b: &[u8]) -> Result<i64, ParseError> {
 
 fn main() -> void {
     match (sum("oops", "9")) {
-        Result::Ok(n) => { print_i64(n); },
-        Result::Err(_) => { print("bad number"); },
+        Result::Ok(n) => { @(fmt::println) { n }; },
+        Result::Err(_) => { @(fmt::println) { "bad number" }; },
     }
-    print("\n");
 }
 ```
 
@@ -154,6 +157,7 @@ closures can finish in any order. The result at index 2 still comes from
 reading 7.
 
 ```some-lang
+import /fmt as fmt;
 import /task as task;
 
 fn main() -> void {
@@ -162,8 +166,7 @@ fn main() -> void {
         push(&mut children, spawn(|| with (x = n) x * x));
     }
     let squares = task::join_all(move children);
-    print_i64(squares[2]);
-    print("\n");
+    @(fmt::println) { squares[2] };
 }
 ```
 
@@ -186,6 +189,7 @@ Move the work item into the child. Keep shared data outside the callback
 so that the data outlives the wait.
 
 ```some-lang
+import /fmt as fmt;
 import /task as task;
 
 fn main() -> void {
@@ -197,8 +201,7 @@ fn main() -> void {
             });
         }
     });
-    print_i64(atomic_load(&total));
-    print("\n");
+    @(fmt::println) { atomic_load(&total) };
 }
 ```
 
@@ -217,6 +220,7 @@ If a child task must receive a cancellation request when it has not completed af
 The child task below runs at most five rounds and checks the cancellation flag before each round. Regardless of why the loop ends, the child signals completion and the parent calls `join`.
 
 ```some-lang
+import /fmt as fmt;
 import /wait as w;
 
 fn work(done: w::Event) -> i64 {
@@ -244,7 +248,7 @@ fn main() -> void {
     let count = join(move child);
     w::wait(&done);
     if (count < 0 || count > 5) { abort(); }
-    print("joined\n");
+    @(fmt::println) { "joined" };
 }
 ```
 
@@ -286,13 +290,14 @@ parent writes 3                child writes 2
 The final result is 2, and the parent's update is lost. Even if each individual read and write is atomic, another task can still write a new value between them. `atomic_fetch_add` combines reading the old value and adding the new value into one indivisible operation.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let count: Atomic<i64> = atomic(0);
     let t = spawn(|| with (p = &count) { let _ = atomic_fetch_add(p, 2); });
     let _ = atomic_fetch_add(&count, 3);
     join(move t);
-    print_i64(atomic_load(&count));
-    print("\n");
+    @(fmt::println) { atomic_load(&count) };
 }
 ```
 
@@ -313,6 +318,7 @@ lock alive. The guard publishes both fields and unlocks the mutex when
 `record` returns. This also works on an early return through `?`.
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 
 struct Stats { n: i64; total: i64; }
@@ -329,12 +335,12 @@ fn main() -> void {
     let child = spawn(|| with (peer = stats.clone()) record(&peer, 12));
     record(&stats, 7);
     join(move child);
-    let @guard = stats.lock();
-    let p = guard.value();
-    print_i64((*p).n);
-    print(" ");
-    print_i64((*p).total);
-    print("\n");
+    let (n, total) = {
+        let @guard = stats.lock();
+        let p = guard.value();
+        ((*p).n, (*p).total)
+    };
+    @(fmt::println) { "{} {}", n, total };
 }
 ```
 
@@ -342,8 +348,9 @@ fn main() -> void {
 2 19
 ```
 
-Either task can acquire the lock first. Both release the lock before the
-parent reads the pair. A task that already holds a guard must release it
+Either task can acquire the lock first. After the join, the parent copies
+both fields under one lock. Leaving the block releases the guard before
+the parent writes the line. A task that already holds a guard must release it
 before waiting for another task that needs the same lock. Use
 `stats.try_lock()` to return `None` immediately when the lock is busy.
 
@@ -360,6 +367,7 @@ The two fields of `Stats` must therefore be treated as a unit when reading and w
 In the following program, the child records 12 first and the parent records 7 afterward. Both updates use the same `add` function.
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 struct Stats { n: i64; total: i64; }
@@ -387,8 +395,7 @@ fn main() -> void {
     let @c = try_claim(&group).unwrap();
     let total = { let p = claim_mut(&mut c); (*p).total };
     publish(move c);
-    print_i64(total);
-    print("\n");
+    @(fmt::println) { total };
     release(move group);
 }
 ```
@@ -408,6 +415,7 @@ The parent in this example keeps the integer in a local variable. The
 child receives access to the integer through the claim.
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 fn increment(store: &Shared<&mut i64>) -> void {
@@ -427,8 +435,7 @@ fn main() -> void {
         join(move worker);
         increment(&store);
     }
-    print_i64(count);
-    print("\n");
+    @(fmt::println) { count };
 }
 ```
 
@@ -474,6 +481,8 @@ can run directly on a worker stack.
 At each ordinary call site, the compiler asks whether the call can park the current task. If it can rule out parking (**NoPark**), the call can borrow the worker stack. Otherwise the compiler keeps the call on the task stack (**MayPark**). A MayPark call can still return immediately, as `w::wait(&done)` does after `join` in [Section 9.4](#94-events-timeouts-and-cancellation).
 
 ```some-lang
+import /fmt as fmt;
+
 fn apply(f: fn(i64) -> i64, n: i64) -> i64 { f(n) }
 
 fn main() -> void {
@@ -482,8 +491,7 @@ fn main() -> void {
         let child = spawn(|| n + 1);
         join(move child)
     }, 20);
-    print_i64(a + b);
-    print("\n");
+    @(fmt::println) { a + b };
 }
 ```
 

@@ -22,7 +22,7 @@ fn run_checked(name: &str, text: &str) -> Vec<u8> {
 
 fn run_unchecked(name: &str, text: &str) -> ExecutionOutcome {
     let program = compile(name, text);
-    let definition = program.definitions.value("main").expect("main").def_id;
+    let definition = program.entry_main().expect("main").def_id;
     let main = *program.body_of.get(&definition).expect("main body");
     let runtime = build_runtime_program(&program);
     Machine::new(&runtime, ExecutionLimits::unlimited()).execute(main)
@@ -100,12 +100,13 @@ fn box_payload_restoration_through_references_and_fields_is_checked_and_runs() {
     assert_eq!(
         run_checked(
             "audit2_final_box_handle_ref_restore.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @b = boxed(1);\n\
                  let r = &mut b;\n\
                  let x = move **r;\n\
                  **r = 9;\n\
-                 print_i64(**r + x);\n\
+                 out::write_i64(**r + x);\n\
              }\n",
         ),
         b"10"
@@ -113,12 +114,13 @@ fn box_payload_restoration_through_references_and_fields_is_checked_and_runs() {
     assert_eq!(
         run_checked(
             "audit2_final_box_field_restore.lang",
-            "struct R { a: Box<i64>; }\n\
+            "import /fmt/raw as out;\n\
+             struct R { a: Box<i64>; }\n\
              fn main() -> void {\n\
                  let @r = R { a: boxed(1) };\n\
                  let x = move *r.a;\n\
                  *r.a = 9;\n\
-                 print_i64(*r.a + x);\n\
+                 out::write_i64(*r.a + x);\n\
              }\n",
         ),
         b"10"
@@ -126,11 +128,12 @@ fn box_payload_restoration_through_references_and_fields_is_checked_and_runs() {
     assert_eq!(
         run_checked(
             "audit2_final_box_in_array_restore.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: [Box<i64>; 2] = [boxed(1), boxed(2)];\n\
                  let x = move *a[0];\n\
                  *a[0] = 9;\n\
-                 print_i64(*a[0] + x + *a[1]);\n\
+                 out::write_i64(*a[0] + x + *a[1]);\n\
              }\n",
         ),
         b"12"
@@ -138,11 +141,12 @@ fn box_payload_restoration_through_references_and_fields_is_checked_and_runs() {
     assert_eq!(
         run_checked(
             "audit2_final_owned_array_box_restore.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<Box<i64>> = [boxed(1), boxed(2)];\n\
                  let x = move *a[0];\n\
                  *a[0] = 9;\n\
-                 print_i64(*a[0] + x + *a[1]);\n\
+                 out::write_i64(*a[0] + x + *a[1]);\n\
              }\n",
         ),
         b"12"
@@ -154,11 +158,12 @@ fn array_element_holes_remain_reinitializable_after_a_move() {
     assert_eq!(
         run_checked(
             "audit2_final_owned_array_hole.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [1, 2];\n\
                  let x = move a[0];\n\
                  a[0] = 9;\n\
-                 print_i64(a[0] + x + a[1]);\n\
+                 out::write_i64(a[0] + x + a[1]);\n\
              }\n",
         ),
         b"12"
@@ -166,11 +171,12 @@ fn array_element_holes_remain_reinitializable_after_a_move() {
     assert_eq!(
         run_checked(
             "audit2_final_inline_array_hole.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: [i64; 2] = [1, 2];\n\
                  let x = move a[0];\n\
                  a[0] = 9;\n\
-                 print_i64(a[0] + x + a[1]);\n\
+                 out::write_i64(a[0] + x + a[1]);\n\
              }\n",
         ),
         b"12"
@@ -181,20 +187,22 @@ fn array_element_holes_remain_reinitializable_after_a_move() {
 fn a_vacated_box_payload_cannot_be_used_once_its_handle_is_gone() {
     assert_not_returned(
         "audit2_final_box_stale_after_drop.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @b = boxed(1);\n\
              let x = move *b;\n\
              drop b;\n\
-             print_i64(*b + x);\n\
+             out::write_i64(*b + x);\n\
          }\n",
     );
     assert_not_returned(
         "audit2_final_box_unbox_after_move.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @b = boxed(1);\n\
              let x = move *b;\n\
              let y = unbox(move b);\n\
-             print_i64(x + y);\n\
+             out::write_i64(x + y);\n\
          }\n",
     );
     assert_not_returned(
@@ -212,11 +220,12 @@ fn a_box_with_a_vacated_payload_can_still_be_dropped_or_overwritten() {
     assert_eq!(
         run_checked(
             "audit2_final_drop_vacated_box.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @b = boxed(1);\n\
                  let x = move *b;\n\
                  drop b;\n\
-                 print_i64(x);\n\
+                 out::write_i64(x);\n\
              }\n",
         ),
         b"1"
@@ -224,11 +233,12 @@ fn a_box_with_a_vacated_payload_can_still_be_dropped_or_overwritten() {
     assert_eq!(
         run_checked(
             "audit2_final_overwrite_vacated_box.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @b = boxed(1);\n\
                  let x = move *b;\n\
                  b = boxed(9);\n\
-                 print_i64(*b + x);\n\
+                 out::write_i64(*b + x);\n\
              }\n",
         ),
         b"10"
@@ -238,24 +248,25 @@ fn a_box_with_a_vacated_payload_can_still_be_dropped_or_overwritten() {
 #[test]
 fn collection_edits_preserve_empty_box_handles() {
     let source = r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let @a: Array<Box<i64>> = [boxed(1), boxed(2)];
             let x = move *a[0];
             let b = remove(&mut a, 1);
-            print_i64(x + *b);
+            out::write_i64(x + *b);
             let @empty = remove(&mut a, 0);
             *empty = 9;
-            print_i64(*empty);
+            out::write_i64(*empty);
             let @others: Array<Box<i64>> = [boxed(5)];
             let y = move *others[0];
             clear(&mut others);
-            print_i64(y);
+            out::write_i64(y);
             let @shift: Array<Box<i64>> = [boxed(3), boxed(4)];
             let saved = move *shift[1];
             let first = remove(&mut shift, 0);
             let @last = remove(&mut shift, 0);
             *last = saved;
-            print_i64(*first + *last);
+            out::write_i64(*first + *last);
         }
     "#;
     assert_eq!(run_checked("array_empty_boxes.lang", source), b"3957");

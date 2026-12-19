@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /io as io;
 import /net as net;
 import /wait as wait;
@@ -105,5 +106,5 @@ fn main() -> void {
     match (net::address("localhost", 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
     exercise("127.0.0.1").unwrap();
     exercise("::1").unwrap();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

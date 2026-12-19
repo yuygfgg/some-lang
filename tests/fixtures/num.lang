@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /bytes as bytes;
 import /num as n;
 import /unwrap;
@@ -60,5 +61,5 @@ fn main() -> void {
     if (bit_cast::<f64, u64>(n::parse::<f64>("5e-324").unwrap()) != 1) { abort(); }
     let _ = n::parse::<f32>("3.402824e38").unwrap_err();
     let _ = n::parse::<f64>("1e309").unwrap_err();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

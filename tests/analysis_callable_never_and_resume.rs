@@ -17,8 +17,9 @@ use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
 
 #[test]
 fn never_result_satisfies_an_expected_callable_result() {
-    let source = "fn stop() -> never { abort() }\n\
-        fn main() -> void { let f: fn() -> i64 = stop; print_i64(f()); }\n";
+    let source = "import /fmt/raw as out;\n\
+        fn stop() -> never { abort() }\n\
+        fn main() -> void { let f: fn() -> i64 = stop; out::write_i64(f()); }\n";
     let program = compile("stability_never_result.lang", source);
     let checked = check_main(program, &AnalysisLimits::default()).unwrap_or_else(|diagnostics| {
         panic!("callable result variance must check: {diagnostics:?}")
@@ -33,11 +34,12 @@ fn never_result_satisfies_an_expected_callable_result() {
 
 #[test]
 fn immutable_generator_frame_resume_is_rejected() {
-    let source = "gen c(n: i64) -> i64 { yield n; }\n\
+    let source = "import /fmt/raw as out;\n\
+        gen c(n: i64) -> i64 { yield n; }\n\
         fn main() -> void {\n\
             let g = c(2);\n\
             match (next(&mut g)) {\n\
-                Option::Some(v) => print_i64(v),\n\
+                Option::Some(v) => out::write_i64(v),\n\
                 Option::None => {}\n\
             }\n\
         }\n";
@@ -51,11 +53,12 @@ fn immutable_generator_frame_resume_is_rejected() {
         "{diagnostics:?}"
     );
 
-    let mutable = "gen c(n: i64) -> i64 { yield n; }\n\
+    let mutable = "import /fmt/raw as out;\n\
+        gen c(n: i64) -> i64 { yield n; }\n\
         fn main() -> void {\n\
             let @g = c(2);\n\
             match (next(&mut g)) {\n\
-                Option::Some(v) => print_i64(v),\n\
+                Option::Some(v) => out::write_i64(v),\n\
                 Option::None => {}\n\
             }\n\
         }\n";
@@ -89,11 +92,12 @@ fn moved_box_payload_can_be_restored_by_assignment() {
     assert_eq!(
         accepts_and_runs(
             "stability_c05_box_reassign_after_move.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+            fn main() -> void {\n\
                 let @b = boxed(1);\n\
                 let x: i64 = move *b;\n\
                 *b = 9;\n\
-                print_i64(*b + x);\n\
+                out::write_i64(*b + x);\n\
             }\n",
         ),
         b"10"
@@ -106,7 +110,8 @@ fn documented_conservatism_stays_rejected_because_the_runtime_rejects_it() {
     // is blocked by the concrete frame-drop rule.
     capability_rejection(
         "stability_c10_gen_move_frame_box_yield.lang",
-        "gen g() -> &mut i64 {\n\
+        "import /fmt/raw as out;\n\
+        gen g() -> &mut i64 {\n\
             let @b = boxed(1);\n\
             yield &mut *b;\n\
         }\n\
@@ -118,7 +123,7 @@ fn documented_conservatism_stays_rejected_because_the_runtime_rejects_it() {
             *item = 5;\n\
             drop i;\n\
             drop item;\n\
-            print_i64(0);\n\
+            out::write_i64(0);\n\
         }\n",
     );
 
@@ -126,13 +131,14 @@ fn documented_conservatism_stays_rejected_because_the_runtime_rejects_it() {
     // disjoint-looking array removal, so keep it statically rejected.
     capability_rejection(
         "stability_probe_array_remove_disjoint.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+        fn main() -> void {\n\
             let @arr = array::<Matrix<i64>>();\n\
             push(&mut arr, matrix_from_values(2, 1, [1,2]));\n\
             push(&mut arr, matrix_from_values(2, 1, [3,4]));\n\
             let @v = matrix_rows(&mut arr[0]);\n\
             let @m = remove(&mut arr, 1);\n\
-            let x = element_mut(&mut v, 1, 0); print_i64(*x); print(\"\\n\"); drop x;\n\
+            let x = element_mut(&mut v, 1, 0); out::write_i64(*x); out::write_bytes(\"\\n\"); drop x;\n\
             drop v; drop m; clear(&mut arr);\n\
         }\n",
     );
@@ -149,6 +155,7 @@ fn generator_growth_and_reentry_with_a_live_child_are_rejected() {
             let @scratch: [i64; 1] = [0];\n\
             let saved = &mut scratch;\n\
             yield &mut (*saved)[0];\n\
+            drop saved;\n\
         }\n\
         fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }\n\
         fn main() -> void {\n\

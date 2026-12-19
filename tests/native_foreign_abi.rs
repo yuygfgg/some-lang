@@ -22,6 +22,7 @@ fn expect_binding(source: &str, c_source: &str, status: i32, expected: &[u8]) {
 fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_levels() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn sample(@visit: fn(i8, f64) -> f32) -> f32 model {
             let _ = visit(-4, 3.5);
             visit(-4, 3.5)
@@ -33,9 +34,9 @@ fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_le
                 *p += 1;
                 ((v as f64) * scale + (*p as f64)) as f32
             }) };
-            print_i64(count);
-            print_i64(value as i64);
-            print_i64(unsafe { marker() } as i64);
+            out::write_i64(count);
+            out::write_i64(value as i64);
+            out::write_i64(unsafe { marker() } as i64);
         }
     "#,
         r#"
@@ -56,12 +57,13 @@ fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_le
 fn http_callbacks_do_not_capture_user_c_symbols() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         import /http as http;
         extern "C" fn value() -> i32 model { 20 }
         extern "C" fn method() -> i32 model { 21 }
         extern "C" fn TARGET() -> i32 model { 1 }
         fn main() -> void {
-            print_i64(unsafe { value() + method() + TARGET() } as i64);
+            out::write_i64(unsafe { value() + method() + TARGET() } as i64);
         }
         "#,
         r#"
@@ -78,9 +80,10 @@ fn http_callbacks_do_not_capture_user_c_symbols() {
 fn c_shims_can_define_their_own_boolean_names() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn invert(b: bool) -> bool model { !b }
         fn main() -> void {
-            if (unsafe { invert(false) }) { print("ok"); }
+            if (unsafe { invert(false) }) { out::write_bytes("ok"); }
         }
         "#,
         r#"
@@ -99,11 +102,12 @@ fn c_shims_can_define_their_own_boolean_names() {
 fn binding_symbols_can_match_header_guard_names() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn SOME_LANG_FFI_H() -> i32 model { 41 }
         extern "C" fn SOME_LANG_RT_H() -> i32 model { 1 }
         fn main() -> void {
             let total = unsafe { SOME_LANG_FFI_H() + SOME_LANG_RT_H() };
-            print_i64(total as i64);
+            out::write_i64(total as i64);
         }
     "#,
         r#"
@@ -120,13 +124,14 @@ fn binding_symbols_can_match_header_guard_names() {
 fn task_io_does_not_capture_user_c_symbols() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn some_async_fd_close(fd: i32) -> i32 model { 42 }
         extern "C" fn some_async_fd_write() -> i32 model { 7 }
         extern "C" fn some_event_wait() -> i32 model { 3 }
         fn main() -> void {
-            print_i64(unsafe { some_async_fd_close(-1) } as i64);
-            print_i64(unsafe { some_async_fd_write() } as i64);
-            print_i64(unsafe { some_event_wait() } as i64);
+            out::write_i64(unsafe { some_async_fd_close(-1) } as i64);
+            out::write_i64(unsafe { some_async_fd_write() } as i64);
+            out::write_i64(unsafe { some_event_wait() } as i64);
         }
         "#,
         r#"
@@ -143,6 +148,7 @@ fn task_io_does_not_capture_user_c_symbols() {
 fn callbacks_round_trip_opaque_handles_and_null() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" type Token;
         extern "C" fn visit_handles(@visit: fn(Token) -> Token) -> bool model {
             let _ = visit(model_unknown::<Token>());
@@ -155,8 +161,8 @@ fn callbacks_round_trip_opaque_handles_and_null() {
                 *seen = *seen * 10 + if (ffi_is_null(p)) { 0 } else { 1 };
                 p
             }) };
-            print_i64(digits);
-            if (same) { print("Y"); }
+            out::write_i64(digits);
+            if (same) { out::write_bytes("Y"); }
         }
     "#,
         r#"
@@ -177,6 +183,7 @@ fn callbacks_round_trip_opaque_handles_and_null() {
 fn byte_arguments_observe_only_the_borrowed_ranges_including_empty_views() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn patch(dst: &mut [u8], src: &[u8]) -> bool no_park model {
             if (len(&*dst) != 0 && len(src) != 0) {
                 dst[0] = src[0];
@@ -194,8 +201,8 @@ fn byte_arguments_observe_only_the_borrowed_ranges_including_empty_views() {
                 let (left, right) = split_at(&mut buf[..], 2);
                 if (!patch(&mut right[..], &left[1..2])) { abort(); }
             }
-            print(&buf[..]);
-            print(&fixed[..]);
+            out::write_bytes(&buf[..]);
+            out::write_bytes(&fixed[..]);
         }
     "#,
         r#"
@@ -215,6 +222,7 @@ fn byte_arguments_observe_only_the_borrowed_ranges_including_empty_views() {
 fn callback_parameters_use_their_declared_widths_and_result_type() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" type Token;
         extern "C" fn invoke_typed(f: fn(bool, u8, i16, u32, usize, f32, Token) -> i16) -> i16
             no_park model { f(true, 250, -512, 4000000000, 9, 2.5, model_unknown::<Token>()) }
@@ -226,7 +234,7 @@ fn callback_parameters_use_their_declared_widths_and_result_type() {
                     b + 1
                 } else { 0 }
             }) };
-            print_i64(value as i64);
+            out::write_i64(value as i64);
         }
     "#,
         r#"
@@ -246,12 +254,13 @@ fn callback_parameters_use_their_declared_widths_and_result_type() {
 fn a_wide_foreign_call_rebuilds_stack_arguments_after_a_join() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn wide(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64,
             h: i64, i: i64, j: i64, x: f64, y: f64) -> i64 model { 1 }
         fn main() -> void {
             let task = spawn(|| 9);
             let n = join(move task);
-            print_i64(unsafe { wide(1, 2, 3, 4, 5, 6, 7, 8, n, 10, 2.5, 0.25) });
+            out::write_i64(unsafe { wide(1, 2, 3, 4, 5, 6, 7, 8, n, 10, 2.5, 0.25) });
         }
         "#,
         r#"
@@ -270,11 +279,12 @@ fn a_wide_foreign_call_rebuilds_stack_arguments_after_a_join() {
 fn standard_output_and_shim_bytes_share_a_stream_up_to_abort() {
     expect_binding(
         r#"
+        import /fmt/raw as out;
         extern "C" fn write_bytes() -> void model {}
         fn main() -> void {
-            print("before");
+            out::write_bytes("before");
             unsafe { write_bytes(); }
-            print_i64(-7);
+            out::write_i64(-7);
             abort();
         }
         "#,

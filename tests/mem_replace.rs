@@ -34,12 +34,13 @@ fn rejects(source: &str, expected: CapabilityCode) {
 fn replacement_preserves_both_destructors_and_evaluates_the_input_first() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /mem as mem;
         struct Token { id: i64; }
-        drop(t: &mut Token) { print_i64((*t).id); }
+        drop(t: &mut Token) { out::write_i64((*t).id); }
         struct Owner { token: Token; }
-        drop(o: &mut Owner) { print("owner"); }
-        fn make() -> Token { print("make"); Token { id: 2 } }
+        drop(o: &mut Owner) { out::write_bytes("owner"); }
+        fn make() -> Token { out::write_bytes("make"); Token { id: 2 } }
         fn fail() -> Result<Token, void> { Result::Err(()) }
         fn attempt(o: &mut Owner) -> Result<void, void> {
             let old = mem::replace(&mut (*o).token, fail()?);
@@ -49,9 +50,9 @@ fn replacement_preserves_both_destructors_and_evaluates_the_input_first() {
             let @o = Owner { token: Token { id: 1 } };
             let _ = attempt(&mut o);
             let old = mem::replace(&mut o.token, make());
-            print("|");
+            out::write_bytes("|");
             drop old;
-            print("|");
+            out::write_bytes("|");
             drop o;
         }
         "#,
@@ -63,18 +64,19 @@ fn replacement_preserves_both_destructors_and_evaluates_the_input_first() {
 fn take_leaves_a_complete_empty_option_and_can_run_twice() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /iter;
         import /mem as mem;
         import /unwrap;
         fn main() -> void {
             let @v = Option::Some(boxed(4));
-            print_i64(unbox(mem::take(&mut v).unwrap()));
+            out::write_i64(unbox(mem::take(&mut v).unwrap()));
             match (mem::take(&mut v)) {
                 Option::Some(x) => abort(),
-                Option::None => print("empty"),
+                Option::None => out::write_bytes("empty"),
             }
             let _ = mem::replace(&mut v, Option::Some(boxed(9)));
-            print_i64(unbox((move v).unwrap()));
+            out::write_i64(unbox((move v).unwrap()));
         }
         "#,
         b"4empty9",
@@ -82,6 +84,7 @@ fn take_leaves_a_complete_empty_option_and_can_run_twice() {
 }
 
 const GUARD: &str = r#"
+    import /fmt/raw as out;
     import /mem;
     import /unwrap;
     struct Guard<T> { held: Option<Claim<T>>; }
@@ -94,7 +97,7 @@ const GUARD: &str = r#"
     drop<T>(g: &mut Guard<T>) {
         match ((*g).held.take()) {
             Option::Some(claim) => publish(move claim),
-            Option::None => print("empty"),
+            Option::None => out::write_bytes("empty"),
         }
     }
 "#;
@@ -117,7 +120,7 @@ fn guard_releases_a_claim_on_error_and_cannot_drop_while_borrowed() {
         let store = shared(5);
         let _ = update(&store);
         let @reader = try_claim(&store).unwrap();
-        print_i64(*claim_mut(&mut reader));
+        out::write_i64(*claim_mut(&mut reader));
         publish(move reader);
     }
     "#,
@@ -141,7 +144,7 @@ fn a_scoped_loan_ends_before_the_guard_releases_its_claim() {
                 *p += 4;
             }
             let @reader = try_claim(&store).unwrap();
-            print_i64(*claim_mut(&mut reader));
+            out::write_i64(*claim_mut(&mut reader));
             publish(move reader);
         }
     "#,
@@ -171,7 +174,7 @@ fn a_guard_can_lend_external_storage_only_until_publication() {
                 join(move child);
                 update(&store);
             }
-            print_i64(n);
+            out::write_i64(n);
         }
     "#,
     );
@@ -189,6 +192,7 @@ fn a_guard_can_lend_external_storage_only_until_publication() {
 fn the_last_claim_returns_access_to_the_external_lender() {
     let source = guard_program(
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let @n: i64 = 4;
             let store = shared(&mut n);
@@ -196,7 +200,7 @@ fn the_last_claim_returns_access_to_the_external_lender() {
             drop store;
             **g.value() += 2;
             drop g;
-            print_i64(n);
+            out::write_i64(n);
         }
     "#,
     );
@@ -210,6 +214,7 @@ fn the_last_claim_returns_access_to_the_external_lender() {
 #[test]
 fn a_boxed_guard_runs_the_hook_before_destroying_its_claim() {
     let source = r#"
+        import /fmt/raw as out;
         import /mem;
         import /unwrap;
         struct Guard<T> { held: Option<Claim<T>>; }
@@ -222,7 +227,7 @@ fn a_boxed_guard_runs_the_hook_before_destroying_its_claim() {
             let g = boxed(Guard { held: Option::Some(try_claim(&store).unwrap()) });
             drop g;
             let @reader = try_claim(&store).unwrap();
-            print_i64(*claim_mut(&mut reader));
+            out::write_i64(*claim_mut(&mut reader));
             publish(move reader);
         }
     "#;
@@ -236,6 +241,7 @@ fn a_boxed_guard_runs_the_hook_before_destroying_its_claim() {
 #[test]
 fn completion_obligations_follow_the_value_even_when_the_slot_becomes_empty() {
     let source = r#"
+        import /fmt/raw as out;
         import /mem;
         import /unwrap;
         fn main() -> void {
@@ -245,7 +251,7 @@ fn completion_obligations_follow_the_value_even_when_the_slot_becomes_empty() {
             publish(move c);
             let @work = Option::Some(spawn(|| 5));
             let h = work.take().unwrap();
-            print_i64(join(move h));
+            out::write_i64(join(move h));
         }
     "#;
     returns(source, b"5");
@@ -254,7 +260,7 @@ fn completion_obligations_follow_the_value_even_when_the_slot_becomes_empty() {
         CapabilityCode::InvalidClaim,
     );
     rejects(
-        &source.replace("print_i64(join(move h));", "drop h;"),
+        &source.replace("out::write_i64(join(move h));", "drop h;"),
         CapabilityCode::UnjoinedTask,
     );
     rejects(
@@ -271,6 +277,7 @@ fn completion_obligations_follow_the_value_even_when_the_slot_becomes_empty() {
 #[test]
 fn each_mutable_reference_keeps_its_own_loan() {
     let source = r#"
+        import /fmt/raw as out;
         import /mem;
         fn main() -> void {
             let @a: i64 = 1;
@@ -282,8 +289,8 @@ fn each_mutable_reference_keeps_its_own_loan() {
             drop old;
             a = 5;
             drop v;
-            print_i64(a);
-            print_i64(b);
+            out::write_i64(a);
+            out::write_i64(b);
         }
     "#;
     returns(source, b"54");
@@ -303,6 +310,7 @@ fn a_replacement_cannot_move_a_suspended_self_borrow() {
             let @n = 40;
             let saved = &mut n;
             yield *saved;
+            drop saved;
          }
          fn main() -> void {
             let @g = phases();
@@ -341,17 +349,20 @@ fn neither_the_active_receiver_nor_an_ordinary_move_gets_the_field_exception() {
 
 #[test]
 fn replacement_requires_a_complete_exclusive_target() {
-    let source = "import /mem;
+    let source = "import /fmt/raw as out;
+        import /mem;
         struct Pair { a: i64; b: i64; }
         fn main() -> void {
             let @v = Pair { a: 1, b: 2 };
             drop v.a;
             let old = replace(&mut v, Pair { a: 3, b: 4 });
-            print_i64(old.a);
+            out::write_i64(old.a);
         }";
     rejects(source, CapabilityCode::PartialInitialization);
     rejects(
-        &source.replace("drop v.a;", "let r = &v;"),
+        &source
+            .replace("drop v.a;", "let r = &v;")
+            .replace("out::write_i64(old.a);", "out::write_i64((*r).a);"),
         CapabilityCode::ConflictingBorrow,
     );
 }
@@ -359,6 +370,7 @@ fn replacement_requires_a_complete_exclusive_target() {
 #[test]
 fn a_loan_moves_out_of_an_option_without_leaving_an_extra_holder() {
     let source = r#"
+        import /fmt/raw as out;
         import /mem;
         import /unwrap;
         fn main() -> void {
@@ -369,12 +381,14 @@ fn a_loan_moves_out_of_an_option_without_leaving_an_extra_holder() {
             drop old;
             n = 7;
             drop value;
-            print_i64(n);
+            out::write_i64(n);
         }
     "#;
     returns(source, b"7");
     rejects(
-        &source.replace("drop old;", ""),
+        &source
+            .replace("drop old;", "")
+            .replace("out::write_i64(n);", "out::write_i64(*old);"),
         CapabilityCode::ConflictingBorrow,
     );
 }
@@ -383,16 +397,17 @@ fn a_loan_moves_out_of_an_option_without_leaving_an_extra_holder() {
 fn indexed_target_is_evaluated_once_and_each_loop_iteration_returns_its_own_value() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /mem;
-        fn index() -> usize { print("i"); 1 }
+        fn index() -> usize { out::write_bytes("i"); 1 }
         fn main() -> void {
             let @values = [boxed(1), boxed(2)];
             for (i in 0..3) {
                 let old = replace(&mut values[index()], boxed(8));
-                print_i64(unbox(move old));
+                out::write_i64(unbox(move old));
             }
-            print_i64(*values[0]);
-            print_i64(*values[1]);
+            out::write_i64(*values[0]);
+            out::write_i64(*values[1]);
         }
         "#,
         b"i2i8i818",
@@ -403,11 +418,12 @@ fn indexed_target_is_evaluated_once_and_each_loop_iteration_returns_its_own_valu
 fn generic_array_field_replacement_returns_each_destructor_to_its_owner() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /mem;
         import /unwrap;
 
         struct Token { n: i64; }
-        drop(t: &mut Token) { print_i64((*t).n); }
+        drop(t: &mut Token) { out::write_i64((*t).n); }
         struct Group<T> { items: Array<Option<T>>; count: i64; }
 
         fn exchange<T>(g: &mut Group<T>, i: usize, item: T) -> Option<T> {
@@ -420,13 +436,13 @@ fn generic_array_field_replacement_returns_each_destructor_to_its_owner() {
             let @g = Group { items: array::<Option<Token>>(), count: 42 };
             push(&mut g.items, Option::Some(Token { n: 3 }));
             let old = exchange(&mut g, 0, Token { n: 5 }).unwrap();
-            print("|");
+            out::write_bytes("|");
             drop old;
             let last = extract(&mut g, 0).unwrap();
-            print("|");
+            out::write_bytes("|");
             drop last;
-            print("|");
-            print_i64(g.count);
+            out::write_bytes("|");
+            out::write_i64(g.count);
         }
         "#,
         b"|3|5|42",
@@ -436,6 +452,7 @@ fn generic_array_field_replacement_returns_each_destructor_to_its_owner() {
 #[test]
 fn returning_a_borrow_of_an_indexed_field_keeps_the_original_storage_pinned() {
     let source = r#"
+        import /fmt/raw as out;
         struct Entry { n: i64; }
         fn field(v: &mut Entry) -> &mut i64 { &mut (*v).n }
         fn get(a: &mut Array<Entry>, i: usize) -> &mut i64 { field(&mut (*a)[i]) }
@@ -444,7 +461,7 @@ fn returning_a_borrow_of_an_indexed_field_keeps_the_original_storage_pinned() {
             push(&mut xs, Entry { n: 1 });
             let item = get(&mut xs, 0);
             *item += 1;
-            print_i64(*item);
+            out::write_i64(*item);
         }
     "#;
     returns(source, b"2");

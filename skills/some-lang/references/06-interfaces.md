@@ -22,6 +22,8 @@ The caller, however, must know what was returned. A timestamp can be used to com
 During preview, the original column remains alive, so the function can return a reference to the first item. When the column is empty, there is no element to reference, and the return type must use `Option` to represent that case.
 
 ```some-lang
+import /fmt as fmt;
+
 fn first_number(xs: &[i64]) -> Option<&i64> {
     if (len(xs) == 0) { Option::None } else { Option::Some(&xs[0]) }
 }
@@ -29,10 +31,9 @@ fn first_number(xs: &[i64]) -> Option<&i64> {
 fn main() -> void {
     let times = [10, 13, 19];
     match (first_number(&times[..])) {
-        Option::Some(t) => { print_i64(times[2] - *t); },
-        Option::None => { print("empty"); },
+        Option::Some(t) => { @(fmt::println) { times[2] - *t }; },
+        Option::None => { @(fmt::println) { "empty" }; },
     }
-    print("\n");
 }
 ```
 
@@ -53,6 +54,8 @@ any element   &[ T     ]  →  Option<& T     >
 The parameter type `&[T]` and the return type `Option<&T>` use the **same type parameter**. This means that whenever the return value contains a reference, the type it points to matches the input sequence's element type. Passing an integer slice returns `Option<&i64>`. Passing a station-name slice returns `Option<&&[u8]>`.
 
 ```some-lang
+import /fmt as fmt;
+
 fn first<T>(xs: &[T]) -> Option<&T> {
     if (len(xs) == 0) { Option::None } else { Option::Some(&xs[0]) }
 }
@@ -61,23 +64,22 @@ fn main() -> void {
     let numbers = [5, 8];
     let words = ["north", "south"];
     match (first(&numbers[..])) {
-        Option::Some(n) => { print_i64(*n); },
+        Option::Some(n) => { @(fmt::println) { *n }; },
         Option::None => {},
     }
-    print(" ");
     match (first(&words[..])) {
-        Option::Some(s) => { print(*s); },
+        Option::Some(s) => { @(fmt::println) { *s }; },
         Option::None => {},
     }
-    print("\n");
 }
 ```
 
 ```output
-5 north
+5
+north
 ```
 
-The `print(*s)` in the second branch follows directly from the signature. The element type of `words` is already `&[u8]`, and `first` returns a reference to an element. Therefore `s` has type `&&[u8]`. Dereferencing once produces `&[u8]`, which exactly matches the parameter type of `print`. This process copies only a reference, not the bytes of the station name.
+In the second match, `words` contains elements of type `&[u8]`. The function `first` returns a reference to an element, so `s` has type `&&[u8]`. In `@(fmt::println) { *s }`, dereferencing once gives the formatter the byte slice `&[u8]`. The station name stays in its original storage.
 
 In `first(&numbers[..])`, the compiler can infer `T = i64` from the argument. For `array()` with no arguments, the compiler needs additional information to determine the element type. The result type can be specified in the variable declaration with `let a: Array<i64> = array();`, or the type parameter can be specified explicitly at the call site with `let a = array::<i64>();`. Both forms provide the same information.
 
@@ -116,6 +118,8 @@ Change the non-empty branch to `Option::Some(move xs[0])`. The error now becomes
 If the preview tool only needs elements that are implicitly copyable, write `T: Copy` in the declaration. The `Copy` to the right of the colon is called a **bound**. It restricts which types the caller may pass and guarantees that the function body can copy values of type `T`.
 
 ```some-lang
+import /fmt as fmt;
+
 fn first_copy<T: Copy>(xs: &[T]) -> Option<T> {
     if (len(xs) == 0) { Option::None } else { Option::Some(xs[0]) }
 }
@@ -125,10 +129,9 @@ fn main() -> void {
     let saved = first_copy(&times[..]);
     drop times;
     match (saved) {
-        Option::Some(t) => { print_i64(t); },
-        Option::None => { print("empty"); },
+        Option::Some(t) => { @(fmt::println) { t }; },
+        Option::None => { @(fmt::println) { "empty" }; },
     }
-    print("\n");
 }
 ```
 
@@ -136,7 +139,7 @@ fn main() -> void {
 10
 ```
 
-This time `drop times;` executes before the result is displayed. Because `saved` stores a copy of the first item, releasing the original array does not affect subsequent output. If `first` from the previous section were used instead, releasing the array here would still conflict with the later read through the reference, even if the print statement were changed to `print_i64(*t);`.
+This time `drop times;` executes before the result is displayed. Because `saved` stores a copy of the first item, releasing the original array does not affect subsequent output. If `first` from the previous section were used instead, releasing the array here would still conflict with the later read through the reference, even if the print statement were changed to `@(fmt::println) { *t };`.
 
 Two other designs are common. If the original array must be preserved and the cache must independently own a `Box`, require `T: Clone` and write `Option::Some(clone(&xs[0]))` in the non-empty branch. This allocates storage for the copy. If the original array can be consumed directly by the function, the parameter can be changed to `Array<T>` and the needed element moved out. That design requires neither `Copy` nor `Clone`.
 
@@ -166,6 +169,8 @@ Replacing the concrete types in the two code fragments with `T` does not elimina
 In the following program, `total` is responsible only for iteration and accumulation. `interface` declares the operations the algorithm requires, and `impl` provides an implementation for each type.
 
 ```some-lang
+import /fmt as fmt;
+
 struct Reading { raw: i64; bias: i64; }
 
 interface<T> fn value(x: &T) -> i64 = .value;
@@ -183,10 +188,7 @@ fn total<T: Measured>(items: &[T]) -> i64 {
 fn main() -> void {
     let old = [12, 3];
     let new = [Reading { raw: 7, bias: 1 }, Reading { raw: 3, bias: -1 }];
-    print_i64(total(&old[..]));
-    print(" ");
-    print_i64(total(&new[..]));
-    print("\n");
+    @(fmt::println) { "{} {}", total(&old[..]), total(&new[..]) };
 }
 ```
 
@@ -224,6 +226,8 @@ When the set of device kinds is fixed, the enums from Chapter 4 can represent di
 Another design stores `&dyn Measured` uniformly in the array. Such a reference points to a concrete object that implements `Measured` and carries the dispatch information needed to call interface operations. Every reference in the array has the same type, but the objects they point to may have different types. Its usage resembles Rust trait objects or calling virtual functions through a base-class reference in C++.
 
 ```some-lang
+import /fmt as fmt;
+
 struct Reading { raw: i64; bias: i64; }
 
 interface<T> fn value(x: &T) -> i64 = .value;
@@ -242,8 +246,7 @@ fn main() -> void {
     let raw = 12;
     let sample = Reading { raw: 7, bias: 1 };
     let items: [&dyn Measured; 2] = [&raw, &sample];
-    print_i64(total(&items[..]));
-    print("\n");
+    @(fmt::println) { total(&items[..]) };
 }
 ```
 
@@ -277,6 +280,8 @@ Switch   → bool
 `interface<C -> Item>` writes this relationship into the declaration. `C` is the input type, and `Item` is the output type uniquely determined by it, similar to an associated type in Rust.
 
 ```some-lang
+import /fmt as fmt;
+
 interface<C -> Item> fn read(c: &C) -> Item = .read;
 interface Reader<A> = read<A>;
 
@@ -291,9 +296,8 @@ fn sample<C: Reader<Item = _>>(c: &C) -> Item { c.read() }
 fn main() -> void {
     let g = Gauge { height: 42 };
     let button = Switch { on: true };
-    print_i64(sample(&g));
-    if (sample(&button)) { print(" on"); }
-    print("\n");
+    let state = if (sample(&button)) { "on" } else { "off" };
+    @(fmt::println) { "{} {}", sample(&g), state };
 }
 ```
 
@@ -301,7 +305,7 @@ fn main() -> void {
 42 on
 ```
 
-The results of the two `sample` calls are used in different contexts. `sample(&g)` returns `i64`, which can be passed directly to `print_i64`. `sample(&button)` returns `bool`, which can be used directly as an `if` condition.
+The results of the two `sample` calls are used in different contexts. `sample(&button)` returns a `bool` that selects the text for `state`. The formatter displays the `i64` result of `sample(&g)` followed by that text.
 
 The bound `C: Reader<Item = _>` on `sample` requires the device type to implement the read operation and binds the inferred output type to the local type name `Item`, so the function's return type can refer to it.
 

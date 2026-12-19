@@ -20,12 +20,13 @@ In Python, `a` and `b` point to the same list. After appending an element throug
 In some-lang, ownership of the original array can be transferred from `a` to `b`, or an independent copy can be created. First consider transferring ownership.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let a = [12, 7];
     let @b = move a;
     push(&mut b, 9);
-    print_i64(len(&b[..]) as i64);
-    print("\n");
+    @(fmt::println) { len(&b[..]) };
 }
 ```
 
@@ -50,6 +51,8 @@ The calibration function `bump` also does not need to own the array, but it must
 The following program first saves the first reading, then calibrates the entire array, and finally performs a clone and a move on the calibrated data.
 
 ```some-lang
+import /fmt as fmt;
+
 fn first(xs: &[i64]) -> i64 { xs[0] }
 
 fn bump(xs: &mut [i64]) -> void {
@@ -63,12 +66,7 @@ fn main() -> void {
     let copy = clone(&a);
     let @b = move a;
     push(&mut b, 9);
-    print_i64(old);
-    print(" ");
-    print_i64(copy[0]);
-    print(" ");
-    print_i64(len(&b[..]) as i64);
-    print("\n");
+    @(fmt::println) { "{} {} {}", old, copy[0], len(&b[..]) };
 }
 ```
 
@@ -98,6 +96,8 @@ To keep accesses valid during a borrow, some-lang restricts access to the same l
 The [receiver selector](01-start.md#19-receiver-selectors-on-ordinary-functions) on `increase` lets us compare a borrow supplied by a dot call with one stored in a variable.
 
 ```some-lang
+import /fmt as fmt;
+
 fn increase(by: i64, n: &mut i64) -> void = n.raise { *n += by; }
 
 fn main() -> void {
@@ -106,8 +106,7 @@ fn main() -> void {
     let p = &mut n;
     *p += 1;
     drop p;
-    print_i64(n);
-    print("\n");
+    @(fmt::println) { n };
 }
 ```
 
@@ -145,6 +144,8 @@ This example uses `Box<i64>` as the element type. `Box<T>` owns a separately all
 In the loop, ownership of each element moves from `right` into the loop variable `item`, and then through `push` into `left`. When the function returns, the caller receives the merged array.
 
 ```some-lang
+import /fmt as fmt;
+
 fn concat<T>(@left: Array<T>, right: Array<T>) -> Array<T> {
     for (item in move right) { push(&mut left, move item); }
     move left
@@ -154,13 +155,13 @@ fn main() -> void {
     let a = [boxed(2)];
     let b = [boxed(5)];
     let joined = concat(move a, move b);
-    for (item in move joined) { print_i64(unbox(move item)); }
-    print("\n");
+    for (item in move joined) { @(fmt::println) { unbox(move item) }; }
 }
 ```
 
 ```output
-25
+2
+5
 ```
 
 The `@left` in the parameter declaration allows the function to modify `left`. The `move a` at the call site indicates that the caller transfers ownership of the array. These two markers describe mutability and ownership transfer separately.
@@ -179,57 +180,82 @@ Both `clone(&x)` and `x.clone()` explicitly invoke the clone operation; whether 
 
 ## 2.6 What Keeps a Borrow Live?
 
-The following example is expected to fail checking. Run `some-lang check main.lang` to observe the diagnostic produced when a shared borrow conflicts with a write.
+A local reference can release its borrow at its last use. The compiler
+checks which paths can still use the reference. This is called a
+**non-lexical lifetime** (NLL).
 
-```some-lang error=C008
+```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let @n = 4;
     let r = &n;
-    print_i64(*r);
+    @(fmt::println) { *r };
     n += 1;
-}
-```
-
-Even if `print_i64(*r);` is deleted, the compiler still reports C008. A last read does nothing to the reference stored in `r`. It still points to `n` at the write. Here an inner block limits how long `r` holds the reference.
-
-```text
-let @n = 4;
-{
-    let r = &n;
-    print_i64(*r);
-}
-n += 1;
-```
-
-Leaving the block or executing `drop r;` releases this reference. Moving it into another variable would keep the borrow alive there. Copying it with `let other = r;` would leave two references, so dropping only `r` would still leave `other` in the way.
-
-The same name can also stay in scope while its dependency changes. Here `r` has type `&i64` throughout.
-
-```some-lang
-fn main() -> void {
-    let @a = 12;
-    let @b = 7;
-    let @r = &a;
-    print_i64(*r);
-    r = &b;
-    a += 1;
-    print(" ");
-    print_i64(a + *r);
-    print("\n");
+    @(fmt::println) { n };
 }
 ```
 
 ```output
-12 20
+4
+5
 ```
 
-The assignment `r = &b;` replaces the only reference to `a`. We can now write to `a` and still read 7 through `r`. Changing the increment to `b += 1;` conflicts with the new borrow. The `@` on `r` allows replacing the reference, while both references permit only reads of their targets.
+The first call reads through `r`. No later operation uses `r`, so the write
+to `n` is valid. If a loop can read through `r` on its next iteration, that
+read keeps the borrow live across the end of the loop body.
+
+A copy can keep the same borrow live. The following program fails with
+C008 because the last call reads through `other` after the write.
+
+```some-lang error=C008
+import /fmt as fmt;
+
+fn main() -> void {
+    let @n = 4;
+    let r = &n;
+    let other = r;
+    drop r;
+    n += 1;
+    @(fmt::println) { *other };
+}
+```
+
+An explicit `drop r;` counts as a use. Place the drop before the write or
+omit it if no later operation needs `r`. Moving a reference transfers the
+borrow to the destination. A returned reference can keep the borrow live
+after a call. A destructor can use a stored reference during cleanup.
+
+The same name can also stay in scope while its dependency changes. Here `r` has type `&i64` throughout.
+
+```some-lang
+import /fmt as fmt;
+
+fn main() -> void {
+    let @a = 12;
+    let @b = 7;
+    let @r = &a;
+    @(fmt::println) { *r };
+    r = &b;
+    a += 1;
+    @(fmt::println) { a + *r };
+}
+```
+
+```output
+12
+20
+```
+
+The first output reads through `r` for the last time before reassignment. The assignment `r = &b;` gives `r` a new target. We can write to `a` and still read 7 through `r`. Changing the increment to `b += 1;` conflicts with the new borrow. The `@` on `r` allows replacing the reference, while both references permit only reads of their targets.
 
 ## 2.7 Reborrowing an Exclusive Reference
 
 The function `twice` must call `add_one` twice on the same integer. If the first call transferred ownership of the exclusive reference, the second call could not use it. The solution is to create a shorter-lived reference from the existing exclusive reference for `add_one` to use during the call. This is called **reborrowing**.
 
 ```some-lang
+import /fmt as fmt;
+
 fn add_one(p: &mut i64) -> void { *p += 1; }
 
 fn twice(p: &mut i64) -> void {
@@ -246,8 +272,7 @@ fn main() -> void {
     twice(&mut *p);
     *p += 1;
     add_one(move p);
-    print_i64(n - before);
-    print("\n");
+    @(fmt::println) { n - before };
 }
 ```
 
@@ -268,6 +293,8 @@ The original reference can be used again only after the reborrow ends. The final
 Suppose a calibration routine receives a real reading and a short-lived trial reading. It returns one of the two references. Can we update the selected reading after the trial goes out of scope?
 
 ```some-lang
+import /fmt as fmt;
+
 fn choose(pair: (&mut i64, &mut i64)) -> &mut i64 {
     let (left, right) = move pair;
     drop right;
@@ -282,8 +309,7 @@ fn main() -> void {
     };
     *kept += 1;
     drop kept;
-    print_i64(reading);
-    print("\n");
+    @(fmt::println) { reading };
 }
 ```
 
@@ -307,6 +333,8 @@ For comparison, in Rust one could write `fn choose<'a, 'b>(pair: (&'a mut i64, &
 Now keep the signature and caller exactly the same, but choose the larger reading. This example is expected to fail checking.
 
 ```some-lang error=C002
+import /fmt as fmt;
+
 fn choose(pair: (&mut i64, &mut i64)) -> &mut i64 {
     let (left, right) = move pair;
     if (*left >= *right) { move left } else { move right }
@@ -320,12 +348,11 @@ fn main() -> void {
     };
     *kept += 1;
     drop kept;
-    print_i64(reading);
-    print("\n");
+    @(fmt::println) { reading };
 }
 ```
 
-The second branch can return the reference to `trial`. At the end of the block the checker must allow for either source, so it reports C002 even though 12 wins this particular comparison. If we only need the number, change the block's final expression to `*choose((&mut reading, &mut trial))`. Now `kept` holds an independent `i64`. Replace the increment, drop, and first print with `print_i64(kept);` to print 12.
+The second branch can return the reference to `trial`. At the end of the block the checker must allow for either source, so it reports C002 even though 12 wins this particular comparison. If we only need the number, change the block's final expression to `*choose((&mut reading, &mut trial))`. Now `kept` holds an independent `i64`. Replace the last three statements in `main` with `@(fmt::println) { kept };` to display 12.
 
 The same analysis follows references stored in updated arguments and closure captures, even when the function returns `void`. It also tracks the state associated with each return variant. [Chapter 4](04-results.md) uses `vacant` to make a caller handle a missing value on `Err`. [Chapter 5](05-iteration.md) follows borrows through `yield` and the next call to `next`.
 
@@ -334,14 +361,14 @@ The same analysis follows references stored in updated arguments and closure cap
 [`mem::replace`](../../../std/mem/README.md#replace) writes a new value into an initialized location and returns the previous value. The caller supplies the replacement before the operation moves the old value. Neither value runs its destructor during the transfer.
 
 ```some-lang
+import /fmt as fmt;
 import /mem as mem;
 
 fn main() -> void {
     let @p = boxed([1, 2]);
     let old = mem::replace(&mut *p, [9]);
     let now = unbox(move p);
-    print_i64(old[1] + now[0]);
-    print("\n");
+    @(fmt::println) { old[1] + now[0] };
 }
 ```
 
@@ -360,6 +387,8 @@ The checker distinguishes known struct fields, tuple positions, and array elemen
 Python context managers and C++ RAII objects can both guarantee that cleanup runs when leaving a scope. some-lang destructors are also suitable for this kind of task. The following example uses a counter to record how many times a `Visit` object is destroyed, comparing early return with explicit release.
 
 ```some-lang
+import /fmt as fmt;
+
 struct Visit { count: &mut i64; }
 
 drop(v: &mut Visit) {
@@ -377,8 +406,7 @@ fn main() -> void {
     let @n = 0;
     visit(&mut n, true);
     visit(&mut n, false);
-    print_i64(n);
-    print("\n");
+    @(fmt::println) { n };
 }
 ```
 

@@ -35,8 +35,9 @@ fn indexed_writes_require_a_present_array_handle() {
     assert_eq!(
         accepts_and_runs(
             "restore_member.lang",
-            "fn main() -> void {
-        let @a: Array<i64> = [1, 2]; let x = move a[0]; a[0] = 7; print_i64(a[0]); }"
+            "import /fmt/raw as out;
+    fn main() -> void {
+        let @a: Array<i64> = [1, 2]; let x = move a[0]; a[0] = 7; out::write_i64(a[0]); }"
         ),
         b"7"
     );
@@ -47,13 +48,17 @@ fn split_results_from_a_helper_keep_the_owner_alive() {
     let program = |cleanup| {
         format!(
             "
+        import /fmt/raw as out;
         fn cut(s: &mut [i64]) -> (&mut [i64], &mut [i64]) {{ split_at(s, 1) }}
         fn main() -> void {{
             let @a: Array<i64> = [1, 2]; let (l, r) = cut(&mut a[..]); {cleanup}
         }}"
         )
     };
-    rejects("drop_split_owner.lang", &program("drop l; let _ = move a;"));
+    rejects(
+        "drop_split_owner.lang",
+        &program("drop l; let _ = move a; out::write_i64(r[0]);"),
+    );
     accepts_and_runs("end_split_views.lang", &program("drop l; drop r; drop a;"));
 }
 
@@ -88,21 +93,28 @@ fn dropping_a_selected_row_through_an_aggregate_loses_coverage() {
 
 #[test]
 fn dropping_the_yielded_borrow_allows_frame_array_growth() {
-    let program = |drop_item| {
+    let program = |operations| {
         format!(
             "
+        import /fmt/raw as out;
         gen frame() -> &mut i64 {{ let @a = [7]; yield &mut a[0]; }}
         fn main() -> void {{
             let @a = [frame(), frame()]; let item = next(&mut a[0]);
-            {drop_item} push(&mut a, frame()); print_i64(7);
+            {operations} out::write_i64(7);
         }}"
         )
     };
     assert_eq!(
-        accepts_and_runs("unpinned_frame.lang", &program("drop item;")),
+        accepts_and_runs(
+            "unpinned_frame.lang",
+            &program("drop item; push(&mut a, frame());"),
+        ),
         b"7"
     );
-    rejects("held_frame_item.lang", &program(""));
+    rejects(
+        "held_frame_item.lang",
+        &program("push(&mut a, frame()); drop item;"),
+    );
     rejects("saved_frame_reference.lang", "
         gen frame() -> i64 {
             let @a: [i64; 1] = [7]; let r = &mut a[0]; yield *r; *r += 1; yield *r;
@@ -117,9 +129,10 @@ fn closures_keep_their_environment_when_boxed_and_unboxed() {
     assert_eq!(
         accepts_and_runs(
             "boxed_closure.lang",
-            "fn main() -> void {
+            "import /fmt/raw as out;
+    fn main() -> void {
         let n = 5; let b = boxed(|| with (m = n) { m + 1 });
-        print_i64((*b)()); let f = unbox(move b); print_i64(f());
+        out::write_i64((*b)()); let f = unbox(move b); out::write_i64(f());
     }"
         ),
         b"66"
@@ -128,8 +141,9 @@ fn closures_keep_their_environment_when_boxed_and_unboxed() {
         accepts_and_runs(
             "returned_boxed_closure.lang",
             "
+        import /fmt/raw as out;
         fn make() -> Box<fn() -> i64> { let n = 5; boxed(|| n + 1) }
-        fn main() -> void { let b = make(); print_i64((*b)()); }
+        fn main() -> void { let b = make(); out::write_i64((*b)()); }
     "
         ),
         b"6"
@@ -142,8 +156,9 @@ fn growing_an_array_preserves_destructor_receivers() {
         accepts_and_runs(
             "push_destructible.lang",
             "
+        import /fmt/raw as out;
         struct E { n: i64; }
-        drop(e: &mut E) { print_i64((*e).n); }
+        drop(e: &mut E) { out::write_i64((*e).n); }
         fn main() -> void {
             let @a: Array<E> = [E { n: 1 }];
             push(&mut a, E { n: 2 }); drop a;
@@ -157,14 +172,15 @@ fn growing_an_array_preserves_destructor_receivers() {
 fn boolean_values_follow_writes_and_calls() {
     let program = |value: &str, call: &str| {
         format!(
-            "fn id<T>(x: T) -> T {{ move x }}
+            "import /fmt/raw as out;
+         fn id<T>(x: T) -> T {{ move x }}
          fn set(p: &mut bool) -> void {{ *p = {value}; }}
          fn main() -> void {{
              let @x: i64; let @b = true;
              {{ let r = &mut b; {call} }}
              b = id(b);
              if (b) {{ x = 7; }}
-             print_i64(x);
+             out::write_i64(x);
          }}"
         )
     };
@@ -176,9 +192,10 @@ fn boolean_values_follow_writes_and_calls() {
         b"7"
     );
 
-    let loop_and_copy = "fn f(@b: bool) -> void {
+    let loop_and_copy = "import /fmt/raw as out;
+    fn f(@b: bool) -> void {
         let @i = 0; while (i < 2) { i += 1; }
-        let @x: i64; b = b; if (b) { x = 9; b = false; } print_i64(x);
+        let @x: i64; b = b; if (b) { x = 9; b = false; } out::write_i64(x);
     } fn main() -> void { f(true); }";
     assert_eq!(accepts_and_runs("loop_and_copy.lang", loop_and_copy), b"9");
 }
@@ -187,12 +204,13 @@ fn boolean_values_follow_writes_and_calls() {
 fn enum_tag_changes_through_an_alias() {
     rejects(
         "changed_tag.lang",
-        "enum E { A, B }
+        "import /fmt/raw as out;
+        enum E { A, B }
         fn main() -> void {
             let @x: i64; let @e = E::A;
             { let r = &mut e; *r = E::B; }
             match (e) { E::A => { x = 1; }, E::B => {}, }
-            print_i64(x);
+            out::write_i64(x);
         }",
     );
 }
@@ -201,7 +219,8 @@ fn enum_tag_changes_through_an_alias() {
 fn copied_record_capture_keeps_its_lender_until_drop() {
     let program = |operations| {
         format!(
-            "struct S {{ r: &i64; }}
+            "import /fmt/raw as out;
+        struct S {{ r: &i64; }}
         fn main() -> void {{
             let @x = 1; let s = S {{ r: &x }};
             let f = || *s.r; drop s; {operations}
@@ -211,11 +230,11 @@ fn copied_record_capture_keeps_its_lender_until_drop() {
     assert_eq!(
         accepts_and_runs(
             "capture_drop.lang",
-            &program("print_i64(f()); drop f; x = 2; print_i64(x);")
+            &program("out::write_i64(f()); drop f; x = 2; out::write_i64(x);")
         ),
         b"12"
     );
-    rejects("capture_live.lang", &program("x = 2; print_i64(f());"));
+    rejects("capture_live.lang", &program("x = 2; out::write_i64(f());"));
 }
 
 #[test]
@@ -223,6 +242,7 @@ fn nested_capture_preserves_both_reference_targets() {
     let program = |operation| {
         format!(
             "
+        import /fmt/raw as out;
         struct Pair {{ left: &i64; right: &i64; }}
         struct Wrapper {{ pair: Pair; }}
         fn main() -> void {{
@@ -231,7 +251,7 @@ fn nested_capture_preserves_both_reference_targets() {
             let f = || s.pair.right; drop s;
             let selected = f(); drop f;
             {operation}
-            print_i64(*selected);
+            out::write_i64(*selected);
         }}"
         )
     };
@@ -258,7 +278,7 @@ fn unused_bindings_end_their_loans_at_scope_exit() {
         "while (true) { let r = &mut x; break; }",
         "match (true) { true => { let r = &x; }, false => {}, }",
     ] {
-        let source = format!("fn main() -> void {{ let @x = 1; {scope} x = 2; print_i64(x); }}");
+        let source = format!("import /fmt/raw as out; fn main() -> void {{ let @x = 1; {scope} x = 2; out::write_i64(x); }}");
         assert_eq!(
             accepts_and_runs("unused_borrow.lang", &source),
             b"2",
@@ -295,13 +315,14 @@ fn frames_in_owned_arrays_resume_twice_and_push_siblings() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_array_resume_twice.lang",
-            r#"import /unwrap;
+            r#"import /fmt/raw as out;
+import /unwrap;
 gen counter(n: i64) -> i64 { let @i: i64 = 0; while (i < n) { yield i; i += 1; } }
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @a = wrap(counter(2));
-    print_i64(next(&mut a[0]).unwrap_or(-1));
-    print_i64(next(&mut a[0]).unwrap_or(-1));
+    out::write_i64(next(&mut a[0]).unwrap_or(-1));
+    out::write_i64(next(&mut a[0]).unwrap_or(-1));
     drop a;
 }
 "#,
@@ -311,7 +332,8 @@ fn main() -> void {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_array_push_after_resume.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
@@ -321,7 +343,7 @@ fn main() -> void {
     drop x;
     push(&mut a, each_mut(&mut ys));
     drop a;
-    print_i64(1);
+    out::write_i64(1);
 }
 "#,
         ),
@@ -330,7 +352,8 @@ fn main() -> void {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_array_two_elements.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn wrap<T>(x: T) -> Array<T> { let @a = array::<T>(); push(&mut a, move x); move a }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
@@ -338,9 +361,9 @@ fn main() -> void {
     let @a = wrap(each_mut(&mut xs));
     push(&mut a, each_mut(&mut ys));
     let x = next(&mut a[0]);
-    match (move x) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    match (move x) { Option::Some(v) => { out::write_i64(*v); }, Option::None => { out::write_i64(-1); } }
     let y = next(&mut a[1]);
-    match (move y) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    match (move y) { Option::Some(v) => { out::write_i64(*v); }, Option::None => { out::write_i64(-1); } }
     drop a;
 }
 "#,
@@ -354,15 +377,16 @@ fn external_live_items_allow_unbox_box_and_forward_moves() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_unbox_external_live_item.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @b = boxed(each_mut(&mut xs));
     let a = next(&mut *b);
     let d = unbox(move b);
-    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    match (move a) { Option::Some(v) => { out::write_i64(*v); }, Option::None => { out::write_i64(-1); } }
     drop d;
-    print_i64(4);
+    out::write_i64(4);
 }
 "#,
         ),
@@ -371,15 +395,16 @@ fn main() -> void {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_box_external_live_item.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
     let a = next(&mut g);
     let b = boxed(move g);
-    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    match (move a) { Option::Some(v) => { out::write_i64(*v); }, Option::None => { out::write_i64(-1); } }
     drop b;
-    print_i64(4);
+    out::write_i64(4);
 }
 "#,
         ),
@@ -388,14 +413,15 @@ fn main() -> void {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_forward_external_live_item.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn fwd<T>(g: T) -> T { move g }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
     let a = next(&mut g);
     let @h = fwd(move g);
-    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    match (move a) { Option::Some(v) => { out::write_i64(*v); }, Option::None => { out::write_i64(-1); } }
     drop h;
 }
 "#,
@@ -409,13 +435,14 @@ fn owner_handle_moves_keep_element_loans_valid() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_array_handle_move_element_loan.lang",
-            r#"fn main() -> void {
+            r#"import /fmt/raw as out;
+fn main() -> void {
     let @a: Array<i64> = [1, 2, 3];
     let r = &mut a[0];
     let b = move a;
     *r = 9;
     drop r;
-    print_i64(b[0]);
+    out::write_i64(b[0]);
     drop b;
 }
 "#,
@@ -425,13 +452,14 @@ fn owner_handle_moves_keep_element_loans_valid() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_move_array_handle_element_loan.lang",
-            r#"fn main() -> void {
+            r#"import /fmt/raw as out;
+fn main() -> void {
     let @a: Array<i64> = [1, 2, 3];
     let r = &mut a[1];
     let b = move a;
     *r = 9;
     drop r;
-    print_i64(b[1]);
+    out::write_i64(b[1]);
     drop b;
 }
 "#,
@@ -445,16 +473,17 @@ fn returned_reborrow_pairs_rebase_to_the_surviving_owner() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_return_reborrow_param_pair.lang",
-            r#"fn f(r: &mut i64) -> (&mut i64, i64) { (&mut *r, 0) }
+            r#"import /fmt/raw as out;
+fn f(r: &mut i64) -> (&mut i64, i64) { (&mut *r, 0) }
 fn main() -> void {
     let @x: i64 = 1;
     let r = &mut x;
     let (c, n) = f(move r);
     *c = 2;
     drop c;
-    print_i64(n);
+    out::write_i64(n);
     x = 3;
-    print_i64(x);
+    out::write_i64(x);
 }
 "#,
         ),
@@ -492,12 +521,13 @@ fn moved_and_double_dropped_storage_stays_rejected() {
     // and the concrete runtime rejects it as well.
     rejects(
         "false_rejects_hole_remove_lower_safe.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[0];\n\
              let w = remove(&mut a, 2);\n\
-             print_i64(v + w);\n\
-             print_i64(a[0]);\n\
+             out::write_i64(v + w);\n\
+             out::write_i64(a[0]);\n\
              drop a;\n\
          }\n",
     );
@@ -508,15 +538,16 @@ fn valid_vacant_drop_noops_remain_accepted() {
     assert_eq!(
         accepts_and_runs(
             "false_rejects_vacant_local_drop_only.lang",
-            "fn main() -> void { let @x: i64; drop x; print_i64(0); }\n",
+            "import /fmt/raw as out; fn main() -> void { let @x: i64; drop x; out::write_i64(0); }\n",
         ),
         b"0"
     );
     assert_eq!(
         accepts_and_runs(
             "false_rejects_vacant_struct_partial_drop.lang",
-            "struct R { a: Box<i64>; b: Box<i64>; }\n\
-             fn main() -> void { let @r: R; r.a = boxed(1); drop r; print_i64(0); }\n",
+            "import /fmt/raw as out;\n\
+             struct R { a: Box<i64>; b: Box<i64>; }\n\
+             fn main() -> void { let @r: R; r.a = boxed(1); drop r; out::write_i64(0); }\n",
         ),
         b"0"
     );
@@ -577,6 +608,7 @@ fn immutable_string_storage_survives_control_flow_and_call_joins() {
         accepts_and_runs(
             "literal_exits.lang",
             r#"
+            import /fmt/raw as out;
             import /unwrap;
             struct Error { message: &[u8]; }
             fn label() -> &[u8] { "empty" }
@@ -594,10 +626,10 @@ fn immutable_string_storage_survives_control_flow_and_call_joins() {
             }
             fn main() -> void {
                 let data: Array<u8> = [65];
-                print(choose(&data[..]));
-                print(choose(&data[..0]));
+                out::write_bytes(choose(&data[..]));
+                out::write_bytes(choose(&data[..0]));
                 for (s in ["abc", ""]) {
-                    print(check(s).unwrap_err().message);
+                    out::write_bytes(check(s).unwrap_err().message);
                 }
             }
             "#,
@@ -607,11 +639,12 @@ fn immutable_string_storage_survives_control_flow_and_call_joins() {
     // A literal alternative does not extend the other target's lifetime.
     rejects(
         "local_or_literal.lang",
-        r#"fn choose(n: usize) -> &[u8] {
+        r#"import /fmt/raw as out;
+        fn choose(n: usize) -> &[u8] {
             let xs: Array<u8> = [65];
             if (n == 0) { "literal" } else { &xs[..] }
         }
-        fn main() -> void { print(choose(1)); }"#,
+        fn main() -> void { out::write_bytes(choose(1)); }"#,
     );
 }
 
@@ -621,13 +654,14 @@ fn an_unrelated_literal_call_keeps_the_returned_view_valid() {
         accepts_and_runs(
             "literal_holders.lang",
             r#"
+            import /fmt/raw as out;
             fn source() -> &[u8] { "ax" }
-            fn show(b: &[u8]) -> void { print(b); }
+            fn show(b: &[u8]) -> void { out::write_bytes(b); }
             fn main() -> void {
                 let a = source();
                 let b = "b";
                 show(b);
-                print_i64(a[0] as i64);
+                out::write_i64(a[0] as i64);
             }
             "#,
         ),

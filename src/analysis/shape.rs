@@ -24,13 +24,13 @@ use crate::ids::{
     LocalId, PlaceId, ProgramPoint, SelectionId, SlotId, StorageOriginId, StorageRoleId, TypeId,
     VariantId,
 };
-use crate::mir::{CleanupSet, CleanupSetTable, OperationKind, Place, Projection, TypedBody};
+use crate::mir::{CleanupSet, CleanupSetTable, Place, Projection, TypedBody};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::RefMode;
 
 /// A single offset must hold for every possible origin or partition.
 pub(super) fn common_view_offset(mut offsets: impl Iterator<Item = Option<u64>>) -> Option<u64> {
-    let first = offsets.next().unwrap_or(Some(0))?;
+    let first = offsets.next()??;
     offsets.all(|other| other == Some(first)).then_some(first)
 }
 
@@ -194,7 +194,6 @@ impl VariantObservation {
 /// of the rest of the array. Its reference still pins the original storage.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct IndexedReborrow {
-    pub view: SlotId,
     pub holder: SlotId,
     pub member: SlotId,
     pub independent: bool,
@@ -808,6 +807,14 @@ struct ArraySlot {
     ty: Option<TypeId>,
 }
 
+/// How a slice obtains its start in the current body's coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ViewStart {
+    Absolute(u64),
+    Relative(u64),
+    Unknown,
+}
+
 /// Immutable prepared shape for one abstract context.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextShape {
@@ -829,10 +836,15 @@ pub struct ContextShape {
     pub(super) indexed_reborrows: BTreeMap<LoanRoleId, IndexedReborrow>,
     pub(super) independent_result: bool,
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
+    /// Each body shares scalar proofs across all type instantiations. The
+    /// layout needs index values early. Other proofs wait for the first call.
+    proofs: std::sync::Arc<std::sync::OnceLock<crate::mir::symbolic::Proofs>>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
-    pub(super) safe_arithmetic: BTreeSet<ProgramPoint>,
     pub(super) scalar_locals: BTreeSet<LocalId>,
     pub(super) scalar_dereferences: BTreeSet<PlaceId>,
+    /// Place prefixes whose next dereference opens an owned box. The box
+    /// and its payload share a slot, even when the payload is a reference.
+    pub(super) box_dereferences: BTreeMap<LocalId, BTreeMap<Vec<Projection>, TypeId>>,
     pub(super) numeric_index_reads: BTreeSet<PlaceId>,
     place_slots: BTreeMap<PlaceId, SlotId>,
     place_value_types: BTreeMap<PlaceId, TypeId>,
@@ -859,6 +871,11 @@ pub struct ContextShape {
     borrow_modes: BTreeMap<ProgramPoint, RefMode>,
     loan_modes: BTreeMap<LoanRoleId, RefMode>,
     pub(crate) shared_slices: BTreeMap<LoanRoleId, (u64, u64)>,
+    /// A single incoming view establishes the callee's coordinate origin.
+    parameter_origins: BTreeSet<LoanRoleId>,
+    /// Offsets in a callee are relative to the views passed to that body.
+    pub(super) view_scope: Option<BodyId>,
+    pub(super) view_starts: BTreeMap<LoanRoleId, ViewStart>,
     slot_copyable: BTreeMap<SlotId, bool>,
     slot_conventions: BTreeMap<SlotId, OwnershipConvention>,
     writable_slots: BTreeSet<SlotId>,
@@ -888,7 +905,8 @@ pub struct ContextShape {
     /// must never be given a single choice for its element family.
     pub(crate) callable_locals: BTreeMap<SlotId, LocalId>,
     frame_values: BTreeMap<SlotId, FrameValueSchema>,
-    box_slots: BTreeSet<SlotId>,
+    /// Types from each owning box down to its innermost payload.
+    box_slots: BTreeMap<SlotId, Vec<TypeId>>,
     claim_slots: BTreeSet<SlotId>,
     generator_frame_slots: BTreeSet<SlotId>,
     variant_position_by_slot: BTreeMap<SlotId, usize>,
@@ -912,6 +930,25 @@ pub struct ContextShape {
 }
 
 impl ContextShape {
+    pub(super) fn prepare_proofs(
+        &self,
+        session: &crate::mir::symbolic::ProofSession,
+        body: &TypedBody,
+        types: &crate::types::TypeInterner,
+        pool: &crate::mir::ConstantPool,
+    ) {
+        self.proofs.get_or_init(|| {
+            crate::mir::symbolic::prepare(session, body, types, pool, self.cleanup_sets())
+        });
+    }
+
+    pub(super) fn proofs(&self) -> &crate::mir::symbolic::Proofs {
+        // Standalone transfers can use a manually built shape.
+        static EMPTY: std::sync::LazyLock<crate::mir::symbolic::Proofs> =
+            std::sync::LazyLock::new(Default::default);
+        self.proofs.get().unwrap_or(&EMPTY)
+    }
+
     /// Keep the prepared layout and rebuild the entry facts for a substitution.
     pub(super) fn into_builder(self) -> ContextShapeBuilder {
         ContextShapeBuilder {
@@ -1502,7 +1539,7 @@ impl ContextShape {
         for (slot, role) in &other.group_roles {
             self.group_roles.entry(*slot).or_insert(*role);
         }
-        self.box_slots.extend(other.box_slots.iter().copied());
+        self.box_slots.extend(other.box_slots.clone());
         self.claim_slots.extend(other.claim_slots.iter().copied());
         self.owned_array_slots
             .extend(other.owned_array_slots.iter().map(|(&s, &d)| (s, d)));
@@ -1623,67 +1660,118 @@ impl ContextShape {
         self.storage_origin_sites.get(&origin)
     }
 
-    /// Express a view start in the current body's coordinates.
-    /// The call boundary translates parameter-relative indices on return.
-    pub(super) fn view_offset(
-        &self,
-        body: &TypedBody,
-        holder: SlotId,
-        may: &BTreeSet<MayFact>,
-    ) -> Option<u64> {
-        common_view_offset(may.iter().filter_map(|fact| match *fact {
-            MayFact::HeldBy(loan, slot, _) if slot == holder => {
-                Some(self.loan_view_offset(body, loan, may))
+    /// Count the actual arguments at entry. A suspended lender in the
+    /// caller is not another view passed to this function. Dropping one
+    /// parameter later must not change the coordinates of a surviving one.
+    pub(super) fn record_parameter_origins(
+        &mut self,
+        entry: &AbstractState,
+        parameters: &[SlotId],
+    ) {
+        let mut roots = BTreeMap::<SlotId, BTreeSet<LoanRoleId>>::new();
+        for may in entry.iter().filter_map(|(_, base)| base.may()) {
+            let grants = may
+                .iter()
+                .filter_map(|fact| match *fact {
+                    MayFact::HeldBy(loan, holder, _) if parameters.contains(&holder) => Some(loan),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            for fact in may {
+                if let MayFact::Targets(loan, root) = *fact {
+                    if grants.contains(&loan) {
+                        roots.entry(root).or_default().insert(loan);
+                    }
+                }
             }
-            _ => None,
-        }))
+        }
+        let mut ambiguous = BTreeSet::new();
+        for loans in roots.into_values() {
+            if loans.len() == 1 {
+                self.parameter_origins.extend(loans);
+            } else {
+                ambiguous.extend(loans);
+            }
+        }
+        self.parameter_origins
+            .retain(|loan| !ambiguous.contains(loan));
     }
 
-    fn loan_view_offset(
+    /// Snapshot the start before the source descriptor can be consumed.
+    /// Keep an explicit unknown if any path lacks a known offset.
+    pub(super) fn capture_view_start(
         &self,
-        body: &TypedBody,
-        mut loan: LoanRoleId,
-        may: &BTreeSet<MayFact>,
-    ) -> Option<u64> {
-        let mut start = 0u64;
-        let mut visited = BTreeSet::new();
-        while visited.insert(loan) {
-            if let Some(&(offset, _)) = self.shared_slices.get(&loan) {
-                return start.checked_add(offset);
-            }
-            let site = self
-                .loan_origin(loan)
-                .and_then(|id| self.loan_origin_site(id));
-            let Some(LoanOriginSite::Borrow(point)) = site else {
-                return Some(start);
-            };
-            let OperationKind::Borrow { source, .. } = body.operation_at(*point)?.kind else {
-                return None;
-            };
-            let path = &body.place(source)?.projections;
-            let prefix = match path.split_last() {
-                Some((Projection::Subslice { start: lower, .. }, prefix)) => {
-                    if let Some(local) = lower {
-                        start = start.checked_add(self.constant_local(*local)?)?;
-                    }
-                    prefix
-                }
-                _ => path.as_slice(),
-            };
-            if !matches!(prefix.last(), Some(Projection::Dereference)) {
-                return Some(start);
-            }
-            let mut parents = may.iter().filter_map(|fact| match *fact {
-                MayFact::Parent(child, parent) if child == loan => Some(parent),
-                _ => None,
-            });
-            let parent = parents.next()?;
-            if parents.next().is_some() {
-                return None;
-            }
-            loan = parent;
+        loan: LoanRoleId,
+        parent: Option<SlotId>,
+        may: &mut BTreeSet<MayFact>,
+    ) {
+        let (Some(scope), Some(ViewStart::Relative(lower))) =
+            (self.view_scope, self.view_starts.get(&loan))
+        else {
+            return;
+        };
+        let Some(offsets) = parent.and_then(|holder| self.view_offsets(holder, may)) else {
+            may.insert(MayFact::ViewOffset(loan, scope, None));
+            return;
+        };
+        for start in offsets {
+            may.insert(MayFact::ViewOffset(loan, scope, start.checked_add(*lower)));
         }
-        None
+    }
+
+    /// Restoring a member needs one definite index on every path.
+    pub(super) fn view_offset(&self, holder: SlotId, may: &BTreeSet<MayFact>) -> Option<u64> {
+        let mut starts = self.view_offsets(holder, may)?.into_iter();
+        let first = starts.next()?;
+        starts.next().is_none().then_some(first)
+    }
+
+    /// A loan's live parent chain describes access rights. Releasing an
+    /// intermediate holder can shorten that chain, but cannot move the slice.
+    /// Keep all possible starts or return unknown. Never truncate the set.
+    pub(super) fn view_offsets(
+        &self,
+        holder: SlotId,
+        may: &BTreeSet<MayFact>,
+    ) -> Option<BTreeSet<u64>> {
+        const MAX_STARTS: usize = 8;
+        let mut starts = BTreeSet::new();
+        for &fact in may {
+            let MayFact::HeldBy(loan, slot, _) = fact else {
+                continue;
+            };
+            if slot != holder {
+                continue;
+            }
+            if let Some(&(offset, _)) = self.shared_slices.get(&loan) {
+                starts.insert(offset);
+            } else if self.parameter_origins.contains(&loan) {
+                starts.insert(0);
+            } else {
+                match self.view_starts.get(&loan) {
+                    Some(ViewStart::Absolute(start)) => {
+                        starts.insert(*start);
+                    }
+                    Some(ViewStart::Unknown) => return None,
+                    Some(ViewStart::Relative(_)) | None => {
+                        let mut snapshots = may.iter().filter_map(|fact| match *fact {
+                            MayFact::ViewOffset(id, scope, value) if id == loan => {
+                                Some(value.filter(|_| self.view_scope == Some(scope)))
+                            }
+                            _ => None,
+                        });
+                        starts.insert(snapshots.next()??);
+                        for offset in snapshots {
+                            starts.insert(offset?);
+                        }
+                    }
+                }
+            }
+            if starts.len() > MAX_STARTS {
+                return None;
+            }
+        }
+        (!starts.is_empty()).then_some(starts)
     }
 
     /// The prepared creation-site origin of one loan role.
@@ -2385,11 +2473,14 @@ impl ContextShape {
 
     /// Whether a slot stores a box handle whose payload is indirect.
     pub fn is_box_slot(&self, slot: SlotId) -> bool {
-        self.box_slots.contains(&slot)
-            || self
-                .foreign_schema
-                .as_ref()
-                .is_some_and(|schema| schema.box_slots.contains(&slot))
+        self.box_chain(slot).is_some()
+    }
+
+    pub(super) fn box_chain(&self, slot: SlotId) -> Option<&[TypeId]> {
+        self.box_slots
+            .get(&slot)
+            .or_else(|| self.foreign_schema.as_ref()?.box_slots.get(&slot))
+            .map(Vec::as_slice)
     }
 
     pub fn is_claim_slot(&self, slot: SlotId) -> bool {
@@ -2572,8 +2663,12 @@ impl ContextShapeBuilder {
     }
 
     /// Mark a slot as an indirect box handle.
-    pub fn box_slot(mut self, slot: SlotId) -> Self {
-        self.shape.box_slots.insert(slot);
+    pub fn box_slot(self, slot: SlotId) -> Self {
+        self.box_with_chain(slot, Vec::new())
+    }
+
+    pub(super) fn box_with_chain(mut self, slot: SlotId, chain: Vec<TypeId>) -> Self {
+        self.shape.box_slots.insert(slot, chain);
         self
     }
 

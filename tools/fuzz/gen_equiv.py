@@ -20,7 +20,7 @@ import harness
 
 KEYWORDS = set(
     "fn gen let mut move if else while for in match return break continue yield "
-    "drop print print_i64 abort boxed unbox array len push remove clear split_at "
+    "drop import abort boxed unbox array len push remove clear split_at "
     "recombine_slices matrix_from_values matrix_rows row_count column_count "
     "split_rows take_row append_rows try_row_layout element_mut recombine_rows "
     "parse_i64 true false Option Result Some None Ok Err void never i8 i16 i32 "

@@ -11,10 +11,12 @@ pub(crate) mod call_results;
 pub mod draft;
 pub mod finalize;
 pub mod frames;
+mod liveness;
 pub mod lower;
 pub mod patterns;
 pub mod place;
 mod saved_place;
+pub(crate) mod symbolic;
 pub mod verify;
 pub mod visit;
 

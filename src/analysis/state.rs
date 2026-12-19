@@ -341,6 +341,31 @@ pub struct AbstractState {
 }
 
 impl AbstractState {
+    /// Start each invocation and loop iteration with a fresh branch history.
+    pub(super) fn enter_block(
+        self,
+        point: crate::ids::ProgramPoint,
+        paths: &crate::mir::symbolic::Paths,
+    ) -> AbstractState {
+        if point.operation == 0 && paths.resets(point.block) {
+            self.forget_guards()
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn forget_guards(self) -> Self {
+        if self.iter().all(|(key, _)| key.guards == 0) {
+            return self;
+        }
+        let mut next = AbstractState::new();
+        for (mut key, base) in self.into_entries() {
+            key.guards = 0;
+            next.insert_join(key, base);
+        }
+        next
+    }
+
     /// The empty state, where every partition is unreachable.
     pub fn new() -> Self {
         Self::default()
@@ -571,12 +596,17 @@ fn normalize_sets(may: &mut BTreeSet<MayFact>, must: &mut BTreeSet<MustFact>) {
     canonicalize(may, MayFact::canonicalize);
     canonicalize(must, MustFact::canonicalize);
 
+    let mut payloads = Vec::new();
     let conflicts: Vec<_> = must
         .iter()
         .filter_map(|&full| {
             let vacant = match full {
                 MustFact::Full(slot) => MustFact::Vacant(slot),
                 MustFact::FieldFull(slot) => MustFact::FieldVacant(slot),
+                MustFact::VacantPayload(slot, _) => {
+                    payloads.push((slot, full));
+                    return None;
+                }
                 _ => return None,
             };
             must.contains(&vacant).then_some((full, vacant))
@@ -585,6 +615,15 @@ fn normalize_sets(may: &mut BTreeSet<MayFact>, must: &mut BTreeSet<MustFact>) {
     for (full, vacant) in conflicts {
         must.remove(&full);
         must.remove(&vacant);
+    }
+    // Filling the payload or consuming its owner ends this vacancy.
+    for (slot, fact) in payloads {
+        if !must.contains(&MustFact::owns(slot))
+            || !(must.contains(&MustFact::vacant(slot))
+                || must.contains(&MustFact::field_vacant(slot)))
+        {
+            must.remove(&fact);
+        }
     }
     may.retain(|fact| match *fact {
         MayFact::Initialization(slot, InitAlternative::Vacant) => {

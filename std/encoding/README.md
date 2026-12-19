@@ -56,14 +56,14 @@ The decoder checks the length first.
 **Example — normalize hexadecimal bytes**
 
 ```some-lang
+import /fmt as fmt;
 import /encoding/hex as hex;
 import /unwrap;
 
 fn main() -> void {
     let bytes = hex::decode("00Af12").unwrap();
     let text = hex::encode(&bytes[..]);
-    print(&text[..]);
-    print("\n");
+    @(fmt::println) { &text[..] };
 }
 ```
 
@@ -114,16 +114,15 @@ Read a complete standard Base64 value.
 **Example — encode and recover a word**
 
 ```some-lang
+import /fmt as fmt;
 import /encoding/base64 as b64;
 import /unwrap;
 
 fn main() -> void {
     let text = b64::encode("hello");
     let data = b64::decode(&text[..]).unwrap();
-    print(&text[..]);
-    print("\n");
-    print(&data[..]);
-    print("\n");
+    @(fmt::println) { &text[..] };
+    @(fmt::println) { &data[..] };
 }
 ```
 
@@ -162,6 +161,7 @@ Read a complete unpadded URL-safe Base64 value.
 **Example — encode a binary identifier**
 
 ```some-lang
+import /fmt as fmt;
 import /encoding/base64 as b64;
 import /unwrap;
 
@@ -169,8 +169,7 @@ fn main() -> void {
     let text = b64::encode_url(&[251, 255]);
     let bytes = b64::decode_url(&text[..]).unwrap();
     if (bytes[0] != 251 || bytes[1] != 255) { abort(); }
-    print(&text[..]);
-    print("\n");
+    @(fmt::println) { &text[..] };
 }
 ```
 

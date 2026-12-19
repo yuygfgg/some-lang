@@ -15,6 +15,7 @@ fn run(source: &str, expected: &[u8]) {
 fn function_items_select_the_implementation_from_the_expected_signature() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn count(x: &T) -> i64;
         impl count(x: &i64) { *x + 1 }
         impl count(x: &bool) { if (*x) { 10 } else { 0 } }
@@ -25,8 +26,8 @@ fn function_items_select_the_implementation_from_the_expected_signature() {
             let b = counted::<i64>;
             let n = 4;
             let flag = true;
-            print_i64(a(&flag)); print_i64(b(&n));
-            print_i64(invoke(count, &n)); print_i64(invoke(counted, &n));
+            out::write_i64(a(&flag)); out::write_i64(b(&n));
+            out::write_i64(invoke(count, &n)); out::write_i64(invoke(counted, &n));
         }
     "#,
         b"10555",
@@ -63,6 +64,7 @@ fn a_callback_checks_its_type_bounds_even_when_never_called() {
 fn inferred_function_items_respect_a_hidden_functional_dependency() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<I -> O> fn project(i: &I) -> O;
         impl project<i64>(i: &bool) { if (*i) { 17 } else { 0 } }
         fn project_item<I:project<Item = _>>(x:&I) -> Item { project(x) }
@@ -71,7 +73,7 @@ fn inferred_function_items_respect_a_hidden_functional_dependency() {
             let flag = true;
             let first: fn(&bool) -> i64 = project::<i64>;
             let second = make::<bool>();
-            print_i64(first(&flag)); print_i64(second(&flag));
+            out::write_i64(first(&flag)); out::write_i64(second(&flag));
         }
     "#,
         b"1717",
@@ -82,6 +84,7 @@ fn inferred_function_items_respect_a_hidden_functional_dependency() {
 fn callable_parameters_infer_their_type_from_a_later_argument() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn same(x:T)->T;
         impl same(x:i64) { x + 1 }
         impl same(x:bool) { !x }
@@ -89,7 +92,7 @@ fn callable_parameters_infer_their_type_from_a_later_argument() {
         fn first<T>(f:fn(T)->T, x:T)->T { f(move x) }
         fn main()->void {
             let n=first(bounded, 7);
-            print_i64(n);
+            out::write_i64(n);
         }
     "#,
         b"8",
@@ -100,6 +103,7 @@ fn callable_parameters_infer_their_type_from_a_later_argument() {
 fn dynamic_function_items_invoke_the_original_receivers() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn count(x: &T) -> i64;
         interface Counter = count;
         impl count(x: &i64) { *x }
@@ -111,7 +115,7 @@ fn dynamic_function_items_invoke_the_original_receivers() {
             let bump: fn(&mut dyn Mutable,i64)->void = advance;
             let @x = 7;
             bump(&mut x,3);
-            print_i64(cb(&x));
+            out::write_i64(cb(&x));
         }
     "#,
         b"10",
@@ -122,11 +126,12 @@ fn dynamic_function_items_invoke_the_original_receivers() {
 fn unconstrained_outer_generics_can_call_a_bounded_generic_with_a_blanket_impl() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn flag(x: &T) -> i64;
         impl<T> flag(x: &T) { 12 }
         fn checked<T:flag>(x:&T)->i64 { flag(x) }
         fn relay<X>(x:&X)->i64 { checked(x) }
-        fn main()->void { let v=true; print_i64(relay(&v)); }
+        fn main()->void { let v=true; out::write_i64(relay(&v)); }
     "#,
         b"12",
     );
@@ -157,12 +162,13 @@ fn the_operation_signature_can_return_a_type_hidden_in_its_receiver_bound() {
     for result in ["", "->i64"] {
         run(
             &format!(
-                r#"{declarations}
+                r#"import /fmt/raw as out;
+            {declarations}
             impl doubled(x:&bool) {result} {{ 6 }}
             fn main()->void {{
                 let flag=true;
                 let f:fn(&bool)->i64=doubled;
-                print_i64(f(&flag)); print_i64(doubled(&flag));
+                out::write_i64(f(&flag)); out::write_i64(doubled(&flag));
             }}"#
             ),
             b"66",

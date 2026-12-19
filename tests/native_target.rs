@@ -32,10 +32,11 @@ fn target_selection_controls_the_executable_runtime_and_c_shim() {
     let dir = temp.path();
     fs::write(
         dir.join("main.lang"),
-        r#"extern "C" fn is_intel() -> i64 no_park model { model_unknown::<i64>() }
+        r#"import /fmt/raw as out;
+           extern "C" fn is_intel() -> i64 no_park model { model_unknown::<i64>() }
            fn main() -> void {
                let t = spawn(|| unsafe { is_intel() });
-               print_i64(join(move t));
+               out::write_i64(join(move t));
            }"#,
     )
     .unwrap();

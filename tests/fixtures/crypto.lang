@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /crypto;
 import /unwrap;
 
@@ -132,5 +133,5 @@ fn main() -> void {
     derivation();
     limits();
     random();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

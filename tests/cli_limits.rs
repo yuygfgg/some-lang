@@ -80,8 +80,9 @@ fn run_with_deadline(args: &[&str], deadline: Duration) -> (Output, Duration) {
 #[test]
 fn nonterminating_run_hits_the_default_limit_and_exits_two() {
     let source = TempSource::new(
-        "fn main() -> void {\n\
-             print_i64(7);\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
+             out::write_i64(7);\n\
              while (true) {\n\
                  let x: i64 = 1;\n\
              }\n\

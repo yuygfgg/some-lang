@@ -216,13 +216,14 @@ pub fn dump_schema(program: &CompiledProgram, out: &mut dyn fmt::Write) -> Resul
         .and_then(|value| program.body_of.get(&value.def_id).copied())
         .map(|main| vec![main])
         .unwrap_or_else(|| program.bodies.iter().map(|body| body.id).collect());
-    crate::driver::check_specializations_for_roots(
+    let specializations = crate::driver::check_specializations_for_roots(
         program,
         &roots,
         crate::analysis::specialization::SpecializationLimits::default(),
     )
     .map_err(DumpError::Schema)?;
-    let prepared = crate::driver::prepare_program(program).map_err(DumpError::Schema)?;
+    let prepared =
+        crate::driver::prepare_program(program, &specializations).map_err(DumpError::Schema)?;
     dump_schema_prepared(program, &prepared, out).map_err(DumpError::Writer)
 }
 

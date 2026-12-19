@@ -43,13 +43,13 @@ the items.
 **Example — sum a slice without moving the array**
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 fn main() -> void {
     let xs = [1, 4, 5];
     let total = items(&xs[..]).fold(0, |acc, x| acc + *x);
-    print_i64(total);
-    print("\n");
+    @(fmt::println) { total };
 }
 ```
 
@@ -129,18 +129,19 @@ A shorter source produces no items.
 **Example — skip a header and keep positive values**
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 fn main() -> void {
     let xs = [99, 2, -1, 5];
     let kept = items(&xs[..]).skip(1).filter(|n| **n > 0).map(|n| *n).collect();
-    for (n in &kept[..]) { print_i64(*n); }
-    print("\n");
+    for (n in &kept[..]) { @(fmt::println) { *n }; }
 }
 ```
 
 ```output
-25
+2
+5
 ```
 
 ### `enumerate`
@@ -171,6 +172,7 @@ item. Dropping the adapter releases both iterators.
 **Example — pair labels with readings**
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 fn main() -> void {
@@ -180,17 +182,14 @@ fn main() -> void {
     for (entry in &mut pairs) {
         let (i, pair) = entry;
         let (name, value) = pair;
-        print_i64(i as i64);
-        print(*name);
-        print_i64(*value);
-        print("\n");
+        @(fmt::println) { "{} {} {}", i, *name, *value };
     }
 }
 ```
 
 ```output
-0A3
-1B7
+0 A 3
+1 B 7
 ```
 
 ## Early exit
@@ -238,6 +237,7 @@ Check whether every item passes a test.
 **Example — check a batch and find the first negative reading**
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 import /unwrap;
 
@@ -245,8 +245,7 @@ fn main() -> void {
     let xs = [2, -3, 0];
     if (items(&xs[..]).any(|n| *n < 0) && !items(&xs[..]).all(|n| *n >= 0)) {
         let bad = items(&xs[..]).find(|n| **n < 0).unwrap();
-        print_i64(*bad);
-        print("\n");
+        @(fmt::println) { *bad };
     }
 }
 ```
@@ -280,6 +279,7 @@ An item of type `Result` reaches `combine` like any other item.
 **Example — sum two squares**
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 gen readings(data: &[i64]) -> i64 {
@@ -294,8 +294,7 @@ fn main() -> void {
         .take(2)
         .map(|n| n * n)
         .fold(0, |sum, n| sum + n);
-    print_i64(total);
-    print("\n");
+    @(fmt::println) { total };
 }
 ```
 
@@ -338,15 +337,15 @@ to an independent value before collecting.
 **Example — keep borrowed fields and count lines**
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 import /string as s;
 
 fn main() -> void {
     let fields = s::split("a,,b", ",").filter(|f| len(*f) != 0).collect();
-    print(fields[1]);
-    print(" ");
-    print_i64(s::lines("a\nb\n").count() as i64);
-    print("\n");
+    let second = fields[1];
+    let count = s::lines("a\nb\n").count();
+    @(fmt::println) { "{} {}", second, count };
 }
 ```
 

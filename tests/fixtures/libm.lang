@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /math as m;
 
 fn close(x: f64, y: f64) -> void {
@@ -38,5 +39,5 @@ fn main() -> void {
     if (!m::is_nan(m::clamp(m::nan(), -1.0, 1.0))) { abort(); }
     close(m::min(m::nan(), 1.0), 1.0);
     close(m::max(2.0, m::nan()), 2.0);
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

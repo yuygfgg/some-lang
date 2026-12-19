@@ -16,7 +16,13 @@ some-lang --help
 Cargo uses the [pinned Rust toolchain](../rust-toolchain.toml).
 Both builds bundle the standard library. The interpreter-only build
 requires no LLVM installation. The interpreter needs Clang for C bindings,
-including `print` and `@(fmt::println)`.
+including the standard output used by `@(fmt::println)`.
+
+Both compiler builds link the Z3 development library (4.13.3 or later).
+Install `pkg-config` and check that `pkg-config --modversion z3` reports the
+installed version. If Z3 is in a custom prefix, add the directory that
+contains `z3.pc` to `PKG_CONFIG_PATH`. The compiler uses Z3 during analysis.
+Generated programs have no Z3 dependency from these checks.
 
 The native backend needs LLVM 23.1 development files, LLVM command-line
 tools, and Clang 23. Put `llvm-config` and Clang on `PATH`, or set
@@ -82,6 +88,13 @@ must also be available when the program runs.
 
 The last three dumps can span several megabytes. Redirect standard output
 to a file to inspect the results. Diagnostics go to standard error.
+
+An ownership diagnostic can show parameter values that could trigger
+the error in the function being checked. These values can differ from
+the arguments a caller passes at a particular call site. For example,
+the compiler can check the full range of an `i64` parameter even when
+the caller passes the constant `1`.
+See [Checking a possible counterexample](../skills/some-lang/references/12-projects.md#checking-a-possible-counterexample).
 
 Use `--meta-checks` to enable runtime ownership checks during expansion.
 The interpreter checks the target program by default. With `run`,

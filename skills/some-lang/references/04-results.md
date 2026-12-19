@@ -11,6 +11,8 @@ Chapter 1 noted that the accumulator's initial value determines the result for e
 In Python, `best` can be initialized to `None` and assigned an integer once the first number is read. some-lang uses `Option<i64>` to express these two states. `Option::None` means that no value is currently present, and `Option::Some(n)` means that the integer value `n` is present. `Some(0)` and `None` are two different results.
 
 ```some-lang
+import /fmt as fmt;
+
 fn maximum(xs: &[i64]) -> Option<i64> {
     let @best: Option<i64> = Option::None;
     for (x in xs) {
@@ -26,10 +28,9 @@ fn maximum(xs: &[i64]) -> Option<i64> {
 
 fn show(xs: &[i64]) -> void {
     match (maximum(xs)) {
-        Option::None => { print("empty"); },
-        Option::Some(n) => { print_i64(n); },
+        Option::None => { @(fmt::println) { "empty" }; },
+        Option::Some(n) => { @(fmt::println) { n }; },
     }
-    print("\n");
 }
 
 fn main() -> void {
@@ -85,6 +86,8 @@ For example, a blank line corresponds to `Ok(None)`, while the value 0 correspon
 ### Parsing and Display
 
 ```some-lang
+import /fmt as fmt;
+
 struct Reading { line: usize; value: i64; }
 enum Problem { BadNumber(usize), OutOfRange(usize, i64) }
 
@@ -102,18 +105,15 @@ fn decode(line: usize, text: &[u8]) -> Result<Option<Reading>, Problem> {
 
 fn show(line: usize, text: &[u8]) -> void {
     match (decode(line, text)) {
-        Result::Ok(Option::Some(r)) => { print_i64(r.value); },
-        Result::Ok(Option::None) => { print("skip"); },
+        Result::Ok(Option::Some(r)) => { @(fmt::println) { r.value }; },
+        Result::Ok(Option::None) => { @(fmt::println) { "skip" }; },
         Result::Err(Problem::BadNumber(i)) => {
-            print("bad line ");
-            print_i64(i as i64);
+            @(fmt::println) { "bad line {}", i };
         },
         Result::Err(Problem::OutOfRange(_, x)) => {
-            print("outside ");
-            print_i64(x);
+            @(fmt::println) { "outside {}", x };
         },
     }
-    print("\n");
 }
 
 fn main() -> void {
@@ -160,6 +160,8 @@ The second integer needs the same branch. Because both parses return encountered
 The `decode` function in the previous section must also add a line number, converting `ParseError` into `Problem`, so it must handle the error branch explicitly.
 
 ```some-lang
+import /fmt as fmt;
+
 fn pair(a: &[u8], b: &[u8]) -> Result<Array<i64>, ParseError> {
     let x = parse_i64(a)?;
     let y = parse_i64(b)?;
@@ -176,21 +178,23 @@ fn values(a: &[u8], b: &[u8]) -> Result<Array<i64>, ParseError> {
 fn main() -> void {
     let result = values("12", "7");
     match (&result) {
-        Result::Ok(xs) => { print_i64(len(&xs[..]) as i64); },
-        Result::Err(_) => { print("bad"); },
+        Result::Ok(xs) => { @(fmt::println) { "length={}", len(&xs[..]) }; },
+        Result::Err(_) => { @(fmt::println) { "bad" }; },
     }
     match (move result) {
         Result::Ok(xs) => {
-            for (x in move xs) { print(" "); print_i64(x); }
+            for (x in move xs) { @(fmt::println) { x }; }
         },
         Result::Err(_) => {},
     }
-    print("\n");
 }
 ```
 
 ```output
-3 12 7 0
+length=3
+12
+7
+0
 ```
 
 On `Ok`, `?` extracts the payload; on `Err`, it cleans up local values and returns early from the current function or closure. The enclosing function must return a `Result` with the same error type. The earlier `decode` must replace `ParseError` with a line-numbered `Problem`, so it matches explicitly. `Option`, generator bodies, and a `main` returning `void` cannot use `?` directly.
@@ -204,16 +208,15 @@ If the second input is changed to `"7\n"`, the second parse fails. The `?` in `p
 Import [`/unwrap`](../../../std/unwrap/README.md) for methods on `Option` and `Result`. Use `unwrap()` when failure must stop the program. Use `unwrap_or(value)` for a fixed fallback. The caller evaluates the fallback on every call. With `unwrap_or_else`, only a missing value or an error runs the callback.
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 fn main() -> void {
     let limit: Option<i64> = Option::None;
-    print_i64(limit.unwrap_or(10));
-    print(" ");
-    print_i64(parse_i64("42").unwrap());
-    print(" ");
-    print_i64(parse_i64("bad").unwrap_or_else(|error| -1));
-    print("\n");
+    let fallback = limit.unwrap_or(10);
+    let valid = parse_i64("42").unwrap();
+    let invalid = parse_i64("bad").unwrap_or_else(|error| -1);
+    @(fmt::println) { "{} {} {}", fallback, valid, invalid };
 }
 ```
 
@@ -244,6 +247,8 @@ When the goal is simply to propagate the same kind of error from each step, `?` 
 Taking `Option<Box<i64>>` as an example, extracting all `Box` values from a group of optional values requires moving each array element out in turn, opening the `Some` variant, and moving its value into the destination array. The following function uses the type parameter `T`, so it also applies to other noncopyable types.
 
 ```some-lang
+import /fmt as fmt;
+
 fn present<T>(items: Array<Option<T>>) -> Array<T> {
     let @kept = array::<T>();
     for (item in move items) {
@@ -258,13 +263,13 @@ fn present<T>(items: Array<Option<T>>) -> Array<T> {
 fn main() -> void {
     let input = [Option::Some(boxed(2)), Option::None, Option::Some(boxed(5))];
     let output = present(move input);
-    for (p in move output) { print_i64(unbox(move p)); }
-    print("\n");
+    for (p in move output) { @(fmt::println) { unbox(move p) }; }
 }
 ```
 
 ```output
-25
+2
+5
 ```
 
 `move items` consumes the input array, and each iteration's `item` is a new local variable. `match (move item)` transfers the payload into the pattern binding `value`, and `push(&mut kept, move value)` moves it into the output array. These three moves have different sources, so each must be marked separately.
@@ -274,6 +279,8 @@ fn main() -> void {
 If a conversion may fail, perform it before writing whenever possible, for example `let x = parse_i64(text)?; *slot = x;`. An ordinary `&mut T` requires the original location to still hold a value when `Err` is returned, but modifications already made are not rolled back automatically. If the conversion must first consume the old value and cannot restore the original location after failure, use `vacant`.
 
 ```some-lang
+import /fmt as fmt;
+
 enum Empty { NoData }
 
 fn finish(vacant slot: &mut Array<i64>) -> Result<void, Empty> {
@@ -289,8 +296,7 @@ fn main() -> void {
         Result::Ok(()) => {},
         Result::Err(Empty::NoData) => { batch = [0]; },
     }
-    print_i64(batch[0]);
-    print("\n");
+    @(fmt::println) { batch[0] };
 }
 ```
 

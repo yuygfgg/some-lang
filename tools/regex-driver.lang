@@ -101,8 +101,8 @@ export fn report(p: re::Pattern, text: &[u8], bytes: bool) -> void {
     metadata(&mut out, &p, bytes);
     let @it = re::finditer(&p, text).unwrap();
     for (m in &mut it) { hit(&mut out, &m); }
-    print(&out[..]);
-    print("\n");
+    push(&mut out, 10);
+    io::write_all(io::stdout(), &out[..]).unwrap();
 }
 
 fn run(q: Request, out: &mut Array<u8>) -> Result<void, re::Error> {

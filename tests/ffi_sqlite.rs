@@ -134,8 +134,9 @@ fn clang_checks_the_binding_prototype_before_replacing_the_executable() {
     std::fs::write(
         dir.path().join("main.lang"),
         r#"
+        import /fmt/raw as out;
         extern "C" fn foreign_number() -> i32 model { model_unknown::<i32>() }
-        fn main() -> void { print_i64(unsafe { foreign_number() } as i64); }
+        fn main() -> void { out::write_i64(unsafe { foreign_number() } as i64); }
     "#,
     )
     .unwrap();

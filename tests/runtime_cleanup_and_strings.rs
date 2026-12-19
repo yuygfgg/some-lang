@@ -113,18 +113,20 @@ fn finish(builder: ProgramBuilder, layouts: RuntimeLayouts) -> RuntimeProgram {
 }
 
 const MATRIX_BLOCK_DROP: &str = "\
+import /fmt/raw as out;\
 fn main() -> void {
     {
         let @m = matrix_from_values(2, 1, [10, 20]);
         let @v = matrix_rows(&mut m);
-        print_i64(row_count(&v) as i64);
-        print(\" \");
+        out::write_i64(row_count(&v) as i64);
+        out::write_bytes(\" \");
     }
-    print(\"\\n\");
+    out::write_bytes(\"\\n\");
 }
 ";
 
 const MATRIX_GENERATOR_DROP: &str = "\
+import /fmt/raw as out;\
 gen mg() -> i64 {
     let @m = matrix_from_values(2, 1, [10, 20]);
     let @v = matrix_rows(&mut m);
@@ -136,8 +138,8 @@ fn main() -> void {
     let a = next(&mut g);
     drop a;
     drop g;
-    print_i64(7);
-    print(\"\\n\");
+    out::write_i64(7);
+    out::write_bytes(\"\\n\");
 }
 ";
 
@@ -164,22 +166,24 @@ fn suspended_generator_frame_drops_matrix_and_row_view_cleanly() {
 }
 
 const CALL_LOOP: &str = "\
+import /fmt/raw as out;\
 fn increment(@x: &mut i64) -> i64 { *x += 1; *x }
 fn main() -> void {
     let @i: i64 = 0;
     let @s: i64 = 0;
     while (i < 5000) { i = increment(&mut i); s += 1; }
-    print_i64(s);
+    out::write_i64(s);
 }
 ";
 
 #[test]
 fn repeatedly_appending_scalars_uses_a_linear_number_of_cells() {
-    let source = "fn main() -> void {
+    let source = "import /fmt/raw as out;
+    fn main() -> void {
         let @a: Array<i64> = [];
         let @i: usize = 0;
         while (i < 128) { push(&mut a, i as i64); i += 1; }
-        print_i64(len(&a[..]) as i64);
+        out::write_i64(len(&a[..]) as i64);
     }";
     let limits = ExecutionLimits {
         max_cells: Some(1024),
@@ -249,11 +253,12 @@ fn main() -> void {
 #[test]
 fn inferred_string_literal_from_call_supports_indexing() {
     let source = "\
+import /fmt/raw as out;\
 fn id<T>(x: T) -> T { move x }
 fn main() -> void {
     let s = id(\"abc\");
-    print_i64(s[0] as i64);
-    print(\"\\n\");
+    out::write_i64(s[0] as i64);
+    out::write_bytes(\"\\n\");
 }
 ";
     let (outcome, output) = run_checked(
@@ -268,9 +273,10 @@ fn main() -> void {
 #[test]
 fn string_literal_from_if_and_closure_supports_indexing() {
     let if_source = "\
+import /fmt/raw as out;\
 fn main() -> void {
     let s = if (true) { \"abc\" } else { \"xyz\" };
-    print_i64(s[0] as i64);
+    out::write_i64(s[0] as i64);
 }
 ";
     let (if_outcome, if_output) = run_checked(
@@ -282,10 +288,11 @@ fn main() -> void {
     assert_eq!(if_output, b"97");
 
     let closure_source = "\
+import /fmt/raw as out;\
 fn main() -> void {
     let f = || \"abc\";
     let t = f();
-    print_i64(t[0] as i64);
+    out::write_i64(t[0] as i64);
 }
 ";
     let (closure_outcome, closure_output) = run_checked(
@@ -406,21 +413,22 @@ fn same_body_sibling_frames_are_not_over_blocked() {
 }
 
 const SHARED_YIELD_RESUME: &str = "\
+import /fmt/raw as out;\
 gen one(r: &i64) -> &i64 { yield r; }
 fn main() -> void {
     let x: i64 = 5;
     let r = &x;
     let @g = one(r);
     match (next(&mut g)) {
-        Option::Some(v) => { print_i64(*v); drop v; },
+        Option::Some(v) => { out::write_i64(*v); drop v; },
         Option::None => { abort(); },
     }
     match (next(&mut g)) {
-        Option::Some(v) => { drop v; print_i64(-1); },
-        Option::None => { print_i64(-1); },
+        Option::Some(v) => { drop v; out::write_i64(-1); },
+        Option::None => { out::write_i64(-1); },
     }
-    print_i64(x);
-    print(\"\\n\");
+    out::write_i64(x);
+    out::write_bytes(\"\\n\");
 }
 ";
 
@@ -439,6 +447,7 @@ fn yielded_shared_reference_allows_resume_after_item_drop() {
 }
 
 const LIVE_EXCLUSIVE_YIELD: &str = "\
+import /fmt/raw as out;\
 gen scratch() -> &mut i64 {
     let @x: i64 = 5;
     yield &mut x;
@@ -452,7 +461,7 @@ fn main() -> void {
     }
     match (next(&mut g)) {
         Option::Some(v) => { drop v; },
-        Option::None => { print_i64(1); },
+        Option::None => { out::write_i64(1); },
     }
     *item = 9;
     drop item;

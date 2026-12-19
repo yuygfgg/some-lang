@@ -60,17 +60,26 @@ enum Property {
     Marker(Marker),
     ReadCopy,
     TrivialCleanup,
+    /// Plain values can contain scalars and inline data.
+    PlainData,
+    /// A loan carrier can also contain shared or exclusive references.
+    LoanCarrier,
+    /// An argument with no path to writable storage or opaque state.
+    ReadOnlyInput,
 }
 
 const COPY: Property = Property::Marker(Marker::Copy);
 const SEND: Property = Property::Marker(Marker::Send);
 const SYNC: Property = Property::Marker(Marker::Sync);
-const PROPERTIES: [Property; 5] = [
+const PROPERTIES: [Property; 8] = [
     COPY,
     SEND,
     SYNC,
     Property::ReadCopy,
     Property::TrivialCleanup,
+    Property::PlainData,
+    Property::LoanCarrier,
+    Property::ReadOnlyInput,
 ];
 
 impl Property {
@@ -78,7 +87,9 @@ impl Property {
         match self {
             Self::Marker(m) => Some(m),
             Self::ReadCopy => Some(Marker::Copy),
-            Self::TrivialCleanup => None,
+            Self::TrivialCleanup | Self::PlainData | Self::LoanCarrier | Self::ReadOnlyInput => {
+                None
+            }
         }
     }
 
@@ -226,7 +237,9 @@ impl ShapeRules {
             return Rule::constant(Some(false));
         }
         match def.kind {
-            TypeDefKind::ForeignHandle => Rule::constant(Some(!matches!(prop, SEND | SYNC))),
+            TypeDefKind::ForeignHandle => {
+                Rule::constant(Some(!matches!(prop, SEND | SYNC | Property::ReadOnlyInput)))
+            }
             TypeDefKind::Builtin(builtin) => {
                 use BuiltinType::*;
                 match (builtin, prop) {
@@ -294,33 +307,39 @@ impl ShapeRules {
             }
             Some(TypeKind::Parameter(p)) => Rule::parameter(*p, prop),
             Some(TypeKind::InlineArray { element, .. }) => self.rule(defs, types, *element, prop),
-            Some(TypeKind::Slice { element }) if prop.is_transfer() => {
+            Some(TypeKind::Slice { element })
+                if prop.is_transfer() || prop == Property::ReadOnlyInput =>
+            {
                 self.rule(defs, types, *element, prop)
             }
             Some(TypeKind::Tuple(items)) => self.all(defs, types, items.iter().copied(), prop),
-            Some(TypeKind::Reference { mode, target }) => {
-                if let Property::Marker(marker @ (Marker::Send | Marker::Sync)) = prop {
-                    self.rule(
-                        defs,
-                        types,
-                        *target,
-                        Property::Marker(marker.through_reference(*mode)),
-                    )
-                } else {
-                    Rule::constant(Some(*mode == RefMode::Shared))
+            Some(TypeKind::Reference { mode, target }) => match prop {
+                Property::Marker(marker @ (Marker::Send | Marker::Sync)) => self.rule(
+                    defs,
+                    types,
+                    *target,
+                    Property::Marker(marker.through_reference(*mode)),
+                ),
+                Property::LoanCarrier => Rule::constant(Some(true)),
+                Property::PlainData => Rule::constant(Some(false)),
+                Property::ReadOnlyInput if *mode == RefMode::Shared => {
+                    self.rule(defs, types, *target, prop)
                 }
-            }
+                _ => Rule::constant(Some(*mode == RefMode::Shared)),
+            },
             Some(TypeKind::Function(_)) => Rule::constant(match prop {
                 // An ordinary read is checked again against the actual closure environment.
                 Property::ReadCopy => Some(true),
-                Property::TrivialCleanup => Some(false),
+                Property::TrivialCleanup | Property::PlainData | Property::LoanCarrier => {
+                    Some(false)
+                }
                 _ => None,
             }),
             Some(TypeKind::Closure { body, .. }) => {
                 if prop == Property::ReadCopy {
                     return Rule::constant(defs.closure_copyable(*body));
                 }
-                if prop == Property::TrivialCleanup {
+                if matches!(prop, Property::TrivialCleanup | Property::ReadOnlyInput) {
                     return Rule::constant(Some(false));
                 }
                 let Some(n) = defs.closure_capture_count(*body) else {
@@ -383,6 +402,35 @@ pub(super) fn can_read_copy(defs: &Definitions, types: &TypeInterner, ty: TypeId
 
 pub(super) fn trivial_cleanup(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
     declared_property(defs, types, ty, Property::TrivialCleanup) == Some(true)
+}
+
+/// Ending this local can only release references. A destructor, an owner, or
+/// an unknown field type requires the original cleanup point.
+pub(crate) fn only_holds_loans(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
+    match types.get(ty) {
+        Some(TypeKind::Reference { .. }) => true,
+        Some(
+            TypeKind::Tuple(_)
+            | TypeKind::InlineArray { .. }
+            | TypeKind::Nominal { .. }
+            | TypeKind::Closure { .. },
+        ) => {
+            declared_property(defs, types, ty, Property::LoanCarrier) == Some(true)
+                && declared_property(defs, types, ty, Property::PlainData) == Some(false)
+        }
+        _ => false,
+    }
+}
+
+/// A value with no reference fields, owned resources or destructor.
+pub(crate) fn plain_data(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
+    declared_property(defs, types, ty, Property::PlainData) == Some(true)
+}
+
+/// A call with only these inputs cannot store a borrowed address through an
+/// argument. A reference can still escape in the result.
+pub(crate) fn read_only_input(defs: &Definitions, types: &TypeInterner, ty: TypeId) -> bool {
+    declared_property(defs, types, ty, Property::ReadOnlyInput) == Some(true)
 }
 
 /// The interface solver runs before body elaboration. Resolve the source headers

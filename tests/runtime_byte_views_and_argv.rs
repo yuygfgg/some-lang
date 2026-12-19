@@ -99,13 +99,14 @@ fn shared_reborrow_keeps_its_shared_parent_readable() {
     assert_eq!(
         run_checked(
             r#"
+            import /fmt/raw as out;
             struct Decl { tree: &[u8]; text: &[u8]; }
             fn source(d: &Decl) -> &[u8] { &(*d).text[0..1] }
             fn read(d: &Decl) -> void {
                 let name = source(d);
-                print((*d).tree);
-                print((*d).text);
-                print(name);
+                out::write_bytes((*d).tree);
+                out::write_bytes((*d).text);
+                out::write_bytes(name);
             }
             fn main() -> void {
                 let d = Decl { tree: "a", text: "bc" };
@@ -122,6 +123,7 @@ fn an_exclusive_parent_can_read_alongside_shared_children() {
     assert_eq!(
         run_checked(
             r#"
+            import /fmt/raw as out;
             struct Cursor { data: Array<u8>; pos: usize; }
             fn at(data: &[u8], pos: usize) -> u8 { data[pos] }
             fn read(c: &mut Cursor) -> u8 {
@@ -129,15 +131,15 @@ fn an_exclusive_parent_can_read_alongside_shared_children() {
             }
             fn main() -> void {
                 let @cursor = Cursor { data: [7, 8], pos: 1 };
-                print_i64(read(&mut cursor) as i64);
+                out::write_i64(read(&mut cursor) as i64);
                 let @x = 5;
                 let parent = &mut x;
                 let child = &*parent;
-                print_i64(*parent + *child);
+                out::write_i64(*parent + *child);
                 drop child;
                 *parent = 3;
                 drop parent;
-                print_i64(x);
+                out::write_i64(x);
             }
             "#,
         ),
@@ -162,44 +164,47 @@ fn shared_reborrows_do_not_grant_write_or_override_exclusive_authority() {
 #[test]
 fn print_and_parse_accept_array_inline_and_subslice_byte_views() {
     assert_eq!(
-        run_checked("fn main() -> void { let a: Array<u8> = [65, 66]; print(&a[..]); }\n"),
+        run_checked("import /fmt/raw as out; fn main() -> void { let a: Array<u8> = [65, 66]; out::write_bytes(&a[..]); }\n"),
         b"AB"
     );
     assert_eq!(
-        run_checked("fn main() -> void { let a: [u8; 3] = [65, 66, 67]; print(&a[..]); }\n"),
+        run_checked("import /fmt/raw as out; fn main() -> void { let a: [u8; 3] = [65, 66, 67]; out::write_bytes(&a[..]); }\n"),
         b"ABC"
     );
     assert_eq!(
-        run_checked("fn main() -> void { let a: Array<u8> = [65, 66, 67]; print(&a[1..3]); }\n"),
+        run_checked("import /fmt/raw as out; fn main() -> void { let a: Array<u8> = [65, 66, 67]; out::write_bytes(&a[1..3]); }\n"),
         b"BC"
     );
     assert_eq!(
         run_checked(
-            "import /unwrap;\n\
+            "import /fmt/raw as out;\n\
+             import /unwrap;\n\
              fn main() -> void {\n\
                  let a: Array<u8> = [52, 50];\n\
-                 print_i64(parse_i64(&a[..]).unwrap_or(-1));\n\
+                 out::write_i64(parse_i64(&a[..]).unwrap_or(-1));\n\
              }\n"
         ),
         b"42"
     );
     assert_eq!(
         run_checked(
-            "import /unwrap;\n\
+            "import /fmt/raw as out;\n\
+             import /unwrap;\n\
              fn main() -> void {\n\
                  let a: [u8; 3] = [45, 52, 50];\n\
-                 print_i64(parse_i64(&a[..]).unwrap_or(-1));\n\
+                 out::write_i64(parse_i64(&a[..]).unwrap_or(-1));\n\
              }\n"
         ),
         b"-42"
     );
     assert_eq!(
         run_checked(
-            "import /unwrap;\n\
+            "import /fmt/raw as out;\n\
+             import /unwrap;\n\
              fn main() -> void {\n\
                  let a: Array<u8> = [52, 50];\n\
                  let s = &a[..];\n\
-                 print_i64(parse_i64(&s[..]).unwrap_or(-1));\n\
+                 out::write_i64(parse_i64(&s[..]).unwrap_or(-1));\n\
              }\n"
         ),
         b"42"
@@ -208,11 +213,12 @@ fn print_and_parse_accept_array_inline_and_subslice_byte_views() {
 
 #[test]
 fn print_consumes_both_split_half_shared_views() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+    fn main() -> void {\n\
         let @a: Array<u8> = [65, 66, 67];\n\
         let (l, r) = split_at(&mut a[..], 1);\n\
-        print(&*l);\n\
-        print(&*r);\n\
+        out::write_bytes(&*l);\n\
+        out::write_bytes(&*r);\n\
     }\n";
     assert_eq!(run_checked(source), b"ABC");
 }
@@ -220,18 +226,19 @@ fn print_consumes_both_split_half_shared_views() {
 #[test]
 fn shared_array_literals_evaluate_once_and_drop_call_owners_on_return() {
     let source = r#"
-        fn log(x: i64) -> i64 { print_i64(x); x }
-        fn pair(a: &[i64], b: &[i64]) -> void { print_i64(a[0] + b[0]); }
+        import /fmt/raw as out;
+        fn log(x: i64) -> i64 { out::write_i64(x); x }
+        fn pair(a: &[i64], b: &[i64]) -> void { out::write_i64(a[0] + b[0]); }
         fn count(xs: &[i64]) -> i64 { len(xs) as i64 }
-        fn read(xs: &[&i64]) -> void { print_i64(*xs[0]); }
+        fn read(xs: &[&i64]) -> void { out::write_i64(*xs[0]); }
         fn main() -> void {
             pair(&[log(1)], &[log(2)]);
-            print_i64(count(&[]));
-            print(&[65, 66]);
+            out::write_i64(count(&[]));
+            out::write_bytes(&[65, 66]);
             let @x = 4;
             read(&[&x]);
             x = 5;
-            print_i64(x);
+            out::write_i64(x);
         }
     "#;
     assert_eq!(run_checked(source), b"1230AB45");
@@ -240,8 +247,9 @@ fn shared_array_literals_evaluate_once_and_drop_call_owners_on_return() {
 #[test]
 fn call_cannot_return_a_slice_backed_by_its_argument_temporary() {
     let source = r#"
+        import /fmt/raw as out;
         fn id(xs: &[i64]) -> &[i64] { xs }
-        fn main() -> void { let xs = id(&[1, 2]); print_i64(xs[0]); }
+        fn main() -> void { let xs = id(&[1, 2]); out::write_i64(xs[0]); }
     "#;
     assert_resource_violation(source);
 }
@@ -249,12 +257,13 @@ fn call_cannot_return_a_slice_backed_by_its_argument_temporary() {
 #[test]
 fn borrowed_literal_argument_does_not_shorten_another_argument_loan() {
     let source = r#"
+        import /fmt/raw as out;
         struct Counter { n: i64; }
         fn counter() -> Counter { Counter { n: 6 } }
-        fn first(n: &i64, bytes: &[u8]) -> &i64 { print(bytes); n }
+        fn first(n: &i64, bytes: &[u8]) -> &i64 { out::write_bytes(bytes); n }
         fn main() -> void {
             let r = first(&counter().n, &[65]);
-            print_i64(*r);
+            out::write_i64(*r);
         }
     "#;
     assert_eq!(run_checked(source), b"A6");
@@ -331,35 +340,38 @@ fn componentwise_initialization_runs_and_partial_drop_skips_vacant_components() 
 fn reused_compiler_temporary_call_destinations_are_cleared_in_loops() {
     assert_eq!(
         run_checked(
-            "fn id(x: i64) -> i64 { x }\n\
+            "import /fmt/raw as out;\n\
+             fn id(x: i64) -> i64 { x }\n\
              fn main() -> void {\n\
                  let @sum: i64 = 0;\n\
                  for (i in 0..2) { sum += id(i); }\n\
-                 print_i64(sum);\n\
+                 out::write_i64(sum);\n\
              }\n"
         ),
         b"1"
     );
     assert_eq!(
         run_checked(
-            "fn idb(x: bool) -> bool { x }\n\
+            "import /fmt/raw as out;\n\
+             fn idb(x: bool) -> bool { x }\n\
              fn main() -> void {\n\
                  let @sum: i64 = 0;\n\
                  for (i in 0..3) { if (idb(i < 2)) { sum += 1; } }\n\
-                 print_i64(sum);\n\
+                 out::write_i64(sum);\n\
              }\n"
         ),
         b"2"
     );
     assert_eq!(
         run_checked(
-            "fn increment(@x: &mut i64) -> i64 { *x += 1; *x }\n\
+            "import /fmt/raw as out;\n\
+             fn increment(@x: &mut i64) -> i64 { *x += 1; *x }\n\
              fn main() -> void {\n\
                  let @i: i64 = 0;\n\
                  let @sum: i64 = 0;\n\
                  while (increment(&mut i) < 3) { sum += 1; }\n\
-                 print_i64(sum);\n\
-                 print_i64(i);\n\
+                 out::write_i64(sum);\n\
+                 out::write_i64(i);\n\
              }\n"
         ),
         b"23"

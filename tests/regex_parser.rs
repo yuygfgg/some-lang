@@ -10,6 +10,7 @@ fn relative_jumps_widths_and_pattern_diagnostics() {
     let checked = program::checked(
         "pattern.lang",
         r##"
+        import /fmt/raw as out;
         import /regex/parse as parser;
         import /regex/code;
         import /unwrap;
@@ -116,19 +117,19 @@ fn relative_jumps_widths_and_pattern_diagnostics() {
             match (parser::compile(pattern, 0, bytes)) {
                 Result::Ok(p) => {
                     validate(&p);
-                    print_i64(p.flags as i64);
-                    print(" ");
-                    print_i64(p.groups as i64);
-                    print(" ");
-                    print_i64(p.minimum as i64);
+                    out::write_i64(p.flags as i64);
+                    out::write_bytes(" ");
+                    out::write_i64(p.groups as i64);
+                    out::write_bytes(" ");
+                    out::write_i64(p.minimum as i64);
                 },
                 Result::Err(e) => {
-                    print_i64(e.offset as i64);
-                    print(" ");
-                    print(e.message);
+                    out::write_i64(e.offset as i64);
+                    out::write_bytes(" ");
+                    out::write_bytes(e.message);
                 },
             }
-            print("\n");
+            out::write_bytes("\n");
         }
         fn main() -> void {
             folded();

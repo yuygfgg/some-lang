@@ -633,11 +633,12 @@ Use [`task::join_all`](../../task/README.md#join_all) to collect a batch in orde
 **Example — use the result of one child**
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let child = spawn(|| 6 * 7);
     let local = 8;
-    print_i64(local + join(move child));
-    print("\n");
+    @(fmt::println) { local + join(move child) };
 }
 ```
 
@@ -672,6 +673,7 @@ The event ends the wait. The cancellation request tells the child which result t
 The parent still joins the child.
 
 ```some-lang
+import /fmt as fmt;
 import /wait as w;
 
 fn main() -> void {
@@ -682,7 +684,7 @@ fn main() -> void {
     });
     request_cancel(&child);
     w::signal(&ready);
-    if (join(move child)) { print("cancelled\n"); }
+    if (join(move child)) { @(fmt::println) { "cancelled" }; }
 }
 ```
 
@@ -754,6 +756,8 @@ before closing the group.
 **Example — lend a writable value to one child**
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let @value: i64 = 5;
     let @group = task_group();
@@ -761,8 +765,7 @@ fn main() -> void {
         *p += 7;
     });
     join_group(move group);
-    print_i64(value);
-    print("\n");
+    @(fmt::println) { value };
 }
 ```
 

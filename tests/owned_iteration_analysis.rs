@@ -225,8 +225,9 @@ fn same_index_double_move_is_rejected_statically() {
 #[test]
 fn a_consumed_dynamic_row_keeps_references_from_all_prepared_elements() {
     let source = r#"
+        import /fmt/raw as out;
         fn show(text: &[u8]) -> void {
-            for (b in text) { print_i64(*b as i64); }
+            for (b in text) { out::write_i64(*b as i64); }
         }
         fn main() -> void {
             let a: Array<u8> = [97];
@@ -261,6 +262,7 @@ fn a_consumed_dynamic_row_keeps_references_from_all_prepared_elements() {
 #[test]
 fn an_empty_row_cannot_yield_a_reference_after_a_result_boundary() {
     let source = r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn rows(text: &[u8]) -> Result<Array<Array<Array<&[u8]>>>, i64> {
             let @out = array::<Array<Array<&[u8]>>>();
@@ -274,7 +276,7 @@ fn an_empty_row_cannot_yield_a_reference_after_a_result_boundary() {
             Result::Ok(move out)
         }
         fn show(data: &[u8]) -> void {
-            for (b in data) { print_i64(*b as i64); }
+            for (b in data) { out::write_i64(*b as i64); }
         }
         fn walk(text: &[u8]) -> Result<void, i64> {
             let outer = rows(text)?;
@@ -311,6 +313,7 @@ fn writing_a_member_invalidates_an_all_empty_rows_guarantee() {
             "grown_row.lang",
             &format!(
                 r#"
+                import /fmt/raw as out;
                 struct Holder {{ rows: Array<Array<i64>>; }}
                 fn fillrow(row: &mut Array<i64>) -> void {{ push(row, 3); }}
                 fn fill(rows: &mut Array<Array<i64>>) -> void {{ push(rows, [3]); }}
@@ -322,7 +325,7 @@ fn writing_a_member_invalidates_an_all_empty_rows_guarantee() {
                     let @x = 1;
                     let p = &x;
                     for (row in move a) {{ for (v in move row) {{ x += v; }} }}
-                    print_i64(*p);
+                    out::write_i64(*p);
                 }}
                 "#
             ),
@@ -339,6 +342,7 @@ fn writing_a_member_invalidates_an_all_empty_rows_guarantee() {
 #[test]
 fn exclusive_access_to_nested_arrays_survives_calls_and_overwrites() {
     let source = r#"
+        import /fmt/raw as out;
         struct Record { values: Array<i64>; }
         fn append(row: &mut Array<i64>) -> void { push(row, 7); }
         fn main() -> void {
@@ -347,21 +351,22 @@ fn exclusive_access_to_nested_arrays_survives_calls_and_overwrites() {
             *r = [[3]];
             drop r;
             append(&mut a[0]);
-            print_i64(a[0][0]);
-            print_i64(a[0][1]);
+            out::write_i64(a[0][0]);
+            out::write_i64(a[0][1]);
             let @s = Record { values: [4] };
             append(&mut s.values);
-            print_i64(s.values[1]);
+            out::write_i64(s.values[1]);
         }
     "#;
     assert_eq!(program::run("mutate_row.lang", source), b"377");
 
     for body in [
-        "let p = &a[0][0]; append(&mut a[0]); print_i64(*p);",
-        "let r = &mut a; let p = &r[0][0]; *r = [[3]]; print_i64(*p);",
+        "let p = &a[0][0]; append(&mut a[0]); out::write_i64(*p);",
+        "let r = &mut a; let p = &r[0][0]; *r = [[3]]; out::write_i64(*p);",
     ] {
         let source = format!(
-            "fn append(row: &mut Array<i64>) -> void {{ push(row, 7); }}
+            "import /fmt/raw as out;
+             fn append(row: &mut Array<i64>) -> void {{ push(row, 7); }}
              fn main() -> void {{ let @a = [[1]]; {body} }}"
         );
         let errors = program::capability_rejection("retained_row.lang", &source);

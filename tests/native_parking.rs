@@ -68,8 +68,7 @@ fn retry_uses_one_native_body_for_both_callback_effects() {
     )
     .unwrap();
     if cfg!(feature = "native") {
-        let retry =
-            program.program.body_of[&program.program.definitions.value("retry").unwrap().def_id];
+        let retry = program.program.body_of[&program.program.entry_value("retry").unwrap().def_id];
         let prefix = format!("@sl_body_{}_", retry.index());
         let dir = tempfile::tempdir().unwrap();
         for optimize in [false, true] {
@@ -114,13 +113,14 @@ fn retry_uses_one_native_body_for_both_callback_effects() {
 #[test]
 fn dropping_a_container_parks_and_resumes_each_destructor_in_order() {
     let source = r#"
+        import /fmt/raw as out;
         struct Guard { id: i64; }
         drop(g: &mut Guard) {
             let task = spawn(|| 3);
-            print_i64((*g).id + join(move task));
+            out::write_i64((*g).id + join(move task));
         }
         fn clean() -> void { let a = [Guard { id: 4 }, Guard { id: 6 }]; }
-        fn main() -> void { clean(); print("|"); }
+        fn main() -> void { clean(); out::write_bytes("|"); }
     "#;
     let program = check_main(
         compile_source("cleanup.lang", source).unwrap(),
@@ -149,13 +149,14 @@ fn recursive_indirect_calls_preserve_each_live_borrow_across_a_deep_join() {
 #[test]
 fn synchronous_callbacks_return_through_default_and_no_park_c_bindings() {
     let source = r#"
+        import /fmt/raw as out;
         extern "C" fn opaque(f: fn(i64) -> i64) -> i64 model { f(6) }
         extern "C" fn direct(f: fn(i64) -> i64) -> i64 no_park model { f(6) }
         fn square(n: i64) -> i64 { n * n }
         fn main() -> void {
             let a = unsafe { opaque(square) };
             let b = unsafe { direct(square) };
-            print_i64(a + b);
+            out::write_i64(a + b);
         }
     "#;
     let program = check_main(
@@ -193,8 +194,7 @@ fn synchronous_callbacks_return_through_default_and_no_park_c_bindings() {
             ("opaque", "sl_call_on_stacklet"),
             ("direct", "sl_on_worker_stack"),
         ] {
-            let body =
-                program.program.body_of[&program.program.definitions.value(name).unwrap().def_id];
+            let body = program.program.body_of[&program.program.entry_value(name).unwrap().def_id];
             let target = format!("@sl_ffi_adapter_{})", body.index());
             assert!(
                 ir.lines()
@@ -209,6 +209,7 @@ fn synchronous_callbacks_return_through_default_and_no_park_c_bindings() {
 #[test]
 fn dead_calls_do_not_require_a_synchronous_callback_proof_or_a_c_symbol() {
     let source = r#"
+        import /fmt/raw as out;
         extern "C" fn invoke(f: fn() -> i64) -> i64 model { f() }
         extern "C" fn missing(f: fn() -> i64) -> i64 model { f() }
         fn identity(n: i64) -> i64 { n }
@@ -220,9 +221,9 @@ fn dead_calls_do_not_require_a_synchronous_callback_proof_or_a_c_symbol() {
         fn main() -> void {
             if (false) { unsafe { let _ = missing(|| 3); } }
             { let guard = [Guard {}]; }
-            print_i64(choose(true));
-            print_i64(choose(false));
-            print_i64(unsafe { invoke(callback) });
+            out::write_i64(choose(true));
+            out::write_i64(choose(false));
+            out::write_i64(unsafe { invoke(callback) });
             stop();
         }
     "#;
@@ -250,7 +251,7 @@ fn synchronous_c_callback_cannot_park_with_a_live_c_frame() {
     for (qualifier, callback) in [
         ("", "let child = spawn(|| 1); join(move child)"),
         ("no_park", "unsafe { read_one() }"),
-        ("no_park", "print(\"from C\"); 1"),
+        ("no_park", "out::write_bytes(\"from C\"); 1"),
         ("no_park", "let guard = Guard {}; 1"),
         (
             "no_affinity",
@@ -259,6 +260,7 @@ fn synchronous_c_callback_cannot_park_with_a_live_c_frame() {
     ] {
         let source = format!(
             r#"
+        import /fmt/raw as out;
         struct Guard {{}}
         drop(g: &mut Guard) {{ let ignored = unsafe {{ read_one() }}; }}
         extern "C" fn read_one() -> i64 model {{ model_unknown::<i64>() }}
@@ -316,13 +318,14 @@ fn one_large_machine_frame_gets_a_segment_before_its_first_store() {
         .collect::<Vec<_>>()
         .join("\n");
     let source = format!(
-        "fn large({parameters}) -> i64 {{
+        "import /fmt/raw as out;
+        fn large({parameters}) -> i64 {{
             let child = spawn(|| 1);
             let @total = join(move child);
             {sum}
             total
         }}
-        fn main() -> void {{ print_i64(large({arguments})); }}"
+        fn main() -> void {{ out::write_i64(large({arguments})); }}"
     );
     let checked = check_main(
         compile_source("large.lang", &source).unwrap(),

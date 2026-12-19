@@ -66,6 +66,7 @@ storage for the name.
 **Example — choose a default for a missing setting**
 
 ```some-lang
+import /fmt as fmt;
 import /env as env;
 import /unwrap;
 
@@ -75,7 +76,7 @@ fn main() -> void {
         Option::None => "blue",
         Option::Some(value) => if (len(&value[..]) == 0) { "blue" } else { &value[..] },
     };
-    if (len(color) > 0) { print("color configured\n"); }
+    if (len(color) > 0) { @(fmt::println) { "color configured" }; }
 }
 ```
 
@@ -97,13 +98,14 @@ operating system error if the directory is inaccessible or no longer exists.
 **Example — check the working directory**
 
 ```some-lang
+import /fmt as fmt;
 import /env as env;
 import /path as path;
 import /unwrap;
 
 fn main() -> void {
     let dir = env::current_dir().unwrap();
-    if (path::is_absolute(&dir[..])) { print("absolute\n"); }
+    if (path::is_absolute(&dir[..])) { @(fmt::println) { "absolute" }; }
 }
 ```
 

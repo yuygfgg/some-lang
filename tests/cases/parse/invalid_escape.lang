@@ -5,5 +5,5 @@
 // min-span: 2
 
 fn main() -> void {
-    print("bad \q escape");
+    print_bytes("bad \q escape");
 }

@@ -19,6 +19,7 @@ fn model_intrinsics_check_their_context_and_result_type() {
 #[test]
 fn documented_buffer_and_callback_models_pass_analysis() {
     let source = r#"
+import /fmt/raw as out;
 extern "C" fn write_first(dst: &mut [u8]) -> i32 model {
     if (len(&*dst) == 0) { return -1; }
     dst[0] = 42;
@@ -41,8 +42,8 @@ extern "C" fn visit(@callback: fn(i64) -> void) -> void model {
 
 fn main() -> void {
     let @dst: [u8; 1] = [0];
-    print_i64(unsafe { write_first(&mut dst[..]) } as i64);
-    print_i64(unsafe { read_one(&mut dst[..]) } as i64);
+    out::write_i64(unsafe { write_first(&mut dst[..]) } as i64);
+    out::write_i64(unsafe { read_one(&mut dst[..]) } as i64);
     unsafe { visit(|value: i64| { drop value; }); }
 }
 "#;
@@ -53,6 +54,7 @@ fn main() -> void {
 #[test]
 fn foreign_models_compose_through_unsafe_foreign_calls() {
     let source = r#"
+import /fmt/raw as out;
 extern "C" fn c_side_condition() -> bool model {
     model_unknown::<bool>()
 }
@@ -60,7 +62,7 @@ extern "C" fn choose(left: i32, right: i32) -> i32 model {
     if (unsafe { c_side_condition() }) { left } else { right }
 }
 fn main() -> void {
-    print_i64(unsafe { choose(1, 2) } as i64);
+    out::write_i64(unsafe { choose(1, 2) } as i64);
 }
 "#;
     let program = compile_source("ffi_composed_models.lang", source).unwrap();
@@ -70,12 +72,13 @@ fn main() -> void {
 #[test]
 fn unknown_model_condition_keeps_an_unsafe_branch_reachable() {
     let source = r#"
+import /fmt/raw as out;
 extern "C" fn status() -> bool model { model_unknown() }
 fn main() -> void {
     let @n = 0;
     let p = &n;
     if (unsafe { status() }) { n = 1; }
-    print_i64(*p);
+    out::write_i64(*p);
 }"#;
     let program = compile_source("ffi_condition.lang", source).unwrap();
     let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
@@ -116,8 +119,9 @@ fn main() -> void {
 
 #[test]
 fn interpreter_stops_before_any_statement_of_the_model() {
-    let source = r#"extern "C" fn print_status() -> void model { print_i64(99); }
-fn main() -> void { print_i64(1); unsafe { print_status(); } }"#;
+    let source = r#"import /fmt/raw as out;
+extern "C" fn print_status() -> void model { out::write_i64(99); }
+fn main() -> void { out::write_i64(1); unsafe { print_status(); } }"#;
     let program = compile_source("ffi_interpreter.lang", source).unwrap();
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let outcome = execute_checked(&checked, ExecutionLimits::default());

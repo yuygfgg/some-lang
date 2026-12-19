@@ -85,38 +85,41 @@ fn run_cli_args(args: &[&str]) -> some_lang::driver::CliOutcome {
 }
 
 #[test]
-fn print_emits_exact_bytes_without_a_newline() {
+fn raw_output_writes_exact_bytes_without_a_newline() {
     assert_eq!(
-        run_main("fn main() -> void { print(\"hello\"); }\n"),
+        run_main("import /fmt/raw as out; fn main() -> void { out::write_bytes(\"hello\"); }\n"),
         b"hello"
     );
 }
 
 #[test]
-fn print_decodes_newline_and_tab_escapes() {
+fn raw_output_decodes_newline_and_tab_escapes() {
     assert_eq!(
-        run_main("fn main() -> void { print(\"a\\nb\\tc\"); }\n"),
+        run_main(
+            "import /fmt/raw as out; fn main() -> void { out::write_bytes(\"a\\nb\\tc\"); }\n"
+        ),
         b"a\nb\tc"
     );
 }
 
 #[test]
-fn combined_print_and_print_i64_keep_source_order() {
+fn byte_and_decimal_writes_keep_source_order() {
     assert_eq!(
-        run_main("fn main() -> void { print(\"a\"); print_i64(42); print(\"\\n\"); }\n"),
+        run_main("import /fmt/raw as out; fn main() -> void { out::write_bytes(\"a\"); out::write_i64(42); out::write_bytes(\"\\n\"); }\n"),
         b"a42\n"
     );
 }
 
 #[test]
-fn print_i64_uses_canonical_decimal_for_negative_and_minimum_values() {
+fn raw_decimal_output_handles_negative_and_minimum_values() {
     assert_eq!(
         run_main(
-            "fn main() -> void {\n\
-                 print_i64(-7);\n\
-                 print(\" \");\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
+                 out::write_i64(-7);\n\
+                 out::write_bytes(\" \");\n\
                  let minimum: i64 = -9223372036854775808;\n\
-                 print_i64(minimum);\n\
+                 out::write_i64(minimum);\n\
              }\n"
         ),
         b"-7 -9223372036854775808"
@@ -126,44 +129,48 @@ fn print_i64_uses_canonical_decimal_for_negative_and_minimum_values() {
 #[test]
 fn string_literals_are_copyable_and_assignable_shared_references() {
     let output = run_main(
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let a = \"left\";\n\
              let b = a;\n\
              let @c: &[u8] = \"middle\";\n\
              c = \"right\";\n\
-             print(a);\n\
-             print(b);\n\
-             print(c);\n\
+             out::write_bytes(a);\n\
+             out::write_bytes(b);\n\
+             out::write_bytes(c);\n\
          }\n",
     );
     assert_eq!(output, b"leftleftright");
 }
 
 #[test]
-fn shared_reference_prints_survive_earlier_prints() {
+fn repeated_writes_preserve_shared_views() {
     let output = run_main(
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let s = \"hi\";\n\
-             print(s);\n\
-             print(s);\n\
+             out::write_bytes(s);\n\
+             out::write_bytes(s);\n\
              let t = s;\n\
-             print(t);\n\
+             out::write_bytes(t);\n\
          }\n",
     );
     assert_eq!(output, b"hihihi");
 }
 
 #[test]
-fn print_accepts_a_temporary_string_literal() {
+fn raw_output_accepts_a_temporary_string_literal() {
     assert_eq!(
-        run_main("fn main() -> void { print(\"temporary\"); }\n"),
+        run_main(
+            "import /fmt/raw as out; fn main() -> void { out::write_bytes(\"temporary\"); }\n"
+        ),
         b"temporary"
     );
 }
 
 #[test]
 fn distinct_literals_have_distinct_program_lifetime_storage() {
-    let program = compile("fn main() -> void { print(\"left\"); print(\"right\"); }\n");
+    let program = compile("import /fmt/raw as out; fn main() -> void { out::write_bytes(\"left\"); out::write_bytes(\"right\"); }\n");
     let storage = byte_storage_indices(&program.constants);
     assert_eq!(storage.len(), 2);
     assert_ne!(storage[0], storage[1]);
@@ -178,7 +185,7 @@ fn distinct_literals_have_distinct_program_lifetime_storage() {
 
 #[test]
 fn main_example_checks_runs_with_exit_zero_and_exact_output() {
-    let source = "fn main() -> void { print(\"a\"); print_i64(42); print(\"\\n\"); }\n";
+    let source = "import /fmt/raw as out; fn main() -> void { out::write_bytes(\"a\"); out::write_i64(42); out::write_bytes(\"\\n\"); }\n";
     let checked = checked(source);
     assert!(!checked.report.analysis.bad);
     let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
@@ -192,11 +199,12 @@ fn main_example_checks_runs_with_exit_zero_and_exact_output() {
 
 #[test]
 fn abort_returns_exit_three_without_source_cleanup() {
-    let source = "struct Guard {} drop(g: &mut Guard) { print(\"cleanup\"); }\n\
+    let source = "import /fmt/raw as out;\n\
+                  struct Guard {} drop(g: &mut Guard) { out::write_bytes(\"cleanup\"); }\n\
                   fn main() -> void {\n\
                       let guard = Guard {};\n\
                       let s = \"before abort\";\n\
-                      print(s);\n\
+                      out::write_bytes(s);\n\
                       abort();\n\
                   }\n";
     let outcome = execute_checked(&checked(source), ExecutionLimits::unlimited());
@@ -252,10 +260,11 @@ fn prior_bad_before_abort_remains_a_capability_rejection() {
 
 #[test]
 fn output_and_trace_are_deterministic() {
-    let source = "fn main() -> void {\n\
-                      print(\"x\");\n\
-                      print_i64(-1);\n\
-                      print(\"y\");\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
+                      out::write_bytes(\"x\");\n\
+                      out::write_i64(-1);\n\
+                      out::write_bytes(\"y\");\n\
                   }\n";
     let run = || {
         let (outcome, trace) = program::inspect(&checked(source), |machine| {
@@ -271,7 +280,8 @@ fn output_and_trace_are_deterministic() {
 
 #[test]
 fn mir_dump_is_sparse_for_byte_strings_and_has_no_pointer_text() {
-    let program = compile("fn main() -> void { print(\"hello\"); }\n");
+    let program =
+        compile("import /fmt/raw as out; fn main() -> void { out::write_bytes(\"hello\"); }\n");
     let mut dump = String::new();
     dump_program(&program, DumpMode::Mir, &mut dump).expect("mir dump");
     assert!(dump.contains("Constant {"));

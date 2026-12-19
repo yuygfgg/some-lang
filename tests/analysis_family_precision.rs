@@ -16,7 +16,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 /// this to prove that a rejected program is genuinely invalid at run time.
 fn run_without_check(name: &str, source: &str) -> ExecutionOutcome {
     let program = compile(name, source);
-    let main = program.definitions.value("main").expect("main").def_id;
+    let main = program.entry_main().expect("main").def_id;
     let body = *program.body_of.get(&main).expect("main body");
     let runtime = build_runtime_program(&program);
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
@@ -26,6 +26,7 @@ fn run_without_check(name: &str, source: &str) -> ExecutionOutcome {
 #[test]
 fn simultaneous_same_group_element_loans_are_rejected() {
     let source = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @m: Matrix<i64> = matrix_from_values(4, 1, [10, 20, 30, 40]);
     let v = matrix_rows(&mut m);
@@ -33,8 +34,8 @@ fn main() -> void {
     let @whole = recombine_rows(move b, move a);
     let c0 = element_mut(&mut whole, 0, 0);
     let c3 = element_mut(&mut whole, 3, 0);
-    print_i64(*c0);
-    print_i64(*c3);
+    out::write_i64(*c0);
+    out::write_i64(*c3);
     drop c0;
     drop c3;
     drop whole;
@@ -139,7 +140,8 @@ fn main() -> void {
 fn variant_field_move_through_mut_match_blocks_later_borrow() {
     rejects(
         "variant_field_move_mut_match.lang",
-        "struct R { a: i64; b: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct R { a: i64; b: i64; }\n\
          fn main() -> void {\n\
              let @e = Option::Some(R { a: 1, b: 2 });\n\
              match (&mut e) {\n\
@@ -147,7 +149,7 @@ fn variant_field_move_through_mut_match_blocks_later_borrow() {
                  Option::None => { },\n\
              }\n\
              let a = match (&e) { Option::Some(r) => (*r).a, Option::None => 0 };\n\
-             print_i64(a);\n\
+             out::write_i64(a);\n\
              drop e;\n\
          }\n",
     );
@@ -217,12 +219,13 @@ fn remove_at_a_distinct_constant_index_is_accepted() {
 fn remove_shifting_a_vacancy_blocks_the_new_index() {
     rejects(
         "remove_shifted_vacancy.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[1];\n\
              let w = remove(&mut a, 0);\n\
-             print_i64(v + w);\n\
-             print_i64(a[0]);\n\
+             out::write_i64(v + w);\n\
+             out::write_i64(a[0]);\n\
          }\n",
     );
 }
@@ -232,11 +235,12 @@ fn a_write_after_remove_keeps_the_surviving_array_iterable() {
     accepts_and_runs(
         "assign_after_remove_then_iterate.lang",
         r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<i64> = [10, 20, 30];
     let _ = remove(&mut a, 1);
     a[0] = a[0];
-    for (v in &a[..]) { print_i64(*v); }
+    for (v in &a[..]) { out::write_i64(*v); }
 }
 "#,
     );
@@ -245,12 +249,13 @@ fn main() -> void {
 #[test]
 fn remove_shifts_an_appended_value_or_hole_into_a_prepared_element() {
     let source = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let @a: Array<i64> = [10, 20];
     push(&mut a, 30);
     let _ = remove(&mut a, 0);
     a[0] = a[0];
-    print_i64(a[1]);
+    out::write_i64(a[1]);
 }
 "#;
     accepts_and_runs("remove_shifts_appended_value.lang", source);
@@ -265,12 +270,13 @@ fn main() -> void {
 fn element_read_after_move_through_a_distinct_index_local_is_rejected() {
     rejects(
         "element_read_after_move.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let moved = move a[0];\n\
              let kept: i64 = a[0];\n\
              push(&mut a, 9);\n\
-             print_i64(moved + kept);\n\
+             out::write_i64(moved + kept);\n\
          }\n",
     );
 }
@@ -279,14 +285,15 @@ fn element_read_after_move_through_a_distinct_index_local_is_rejected() {
 fn element_borrow_after_move_and_push_is_rejected() {
     rejects(
         "element_borrow_after_push.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let moved = move a[0];\n\
              push(&mut a, 9);\n\
              let r = &mut a[0];\n\
              *r = 4;\n\
              drop r;\n\
-             print_i64(moved);\n\
+             out::write_i64(moved);\n\
          }\n",
     );
 }
@@ -295,12 +302,13 @@ fn element_borrow_after_move_and_push_is_rejected() {
 fn push_preserves_distinct_constant_element_access() {
     accepts_and_runs(
         "push_distinct_constant.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let moved = move a[1];\n\
              push(&mut a, 9);\n\
              let kept: i64 = a[0];\n\
-             print_i64(moved + kept);\n\
+             out::write_i64(moved + kept);\n\
          }\n",
     );
 }
@@ -378,7 +386,8 @@ fn dropped_box_of_a_referencing_struct_releases_its_loan() {
 
 #[test]
 fn remove_shifts_an_element_vacated_by_a_call() {
-    let source = r#"enum E { Bad }
+    let source = r#"import /fmt/raw as out;
+enum E { Bad }
 fn update_vacant<T, E>(vacant slot: &mut T, @transform: fn(T) -> Result<T, E>) -> Result<void, E> {
     let old = move *slot;
     match (transform(move old)) {
@@ -392,10 +401,10 @@ fn main() -> void {
         if (old > 0) { Result::Err(E::Bad) } else { Result::Ok(old + 1) }
     })) {
         Result::Ok(()) => { },
-        Result::Err(E::Bad) => { let y = remove(&mut a, 0); print_i64(y); },
+        Result::Err(E::Bad) => { let y = remove(&mut a, 0); out::write_i64(y); },
     }
     a[0] = 41;
-    print_i64(a[0]);
+    out::write_i64(a[0]);
     drop a;
 }"#;
     accepts_and_runs("remove_shifts_an_element_vacated_by_a_call.lang", source);

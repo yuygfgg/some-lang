@@ -247,7 +247,7 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
     let entry = dir.path().join("main.lang");
     std::fs::write(
         &entry,
-        r#"import /wait as wait; fn main() -> void { wait::sleep_ms(0); print("ok"); }"#,
+        "import /wait as wait; fn main() -> void { wait::sleep_ms(0); }",
     )
     .unwrap();
     let compile = || compile_file(&mut SourceMap::new(), &entry, Some(&sdk));

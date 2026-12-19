@@ -87,7 +87,8 @@ fn generator_frame_state_survives_an_ordinary_call() {
 
     // A normal call between yields must still leave the frame resumable and
     // movable when the suspension itself is not self-borrowing.
-    let valid = "gen counter(start: i64, count: usize) -> i64 {\n\
+    let valid = "import /fmt/raw as out;\n\
+    gen counter(start: i64, count: usize) -> i64 {\n\
         let @index: usize = 0;\n\
         while (index < count) {\n\
             yield start;\n\
@@ -100,7 +101,7 @@ fn generator_frame_state_survives_an_ordinary_call() {
         let a0 = next(&mut g);\n\
         drop a0;\n\
         let z = touch(7);\n\
-        print_i64(z);\n\
+        out::write_i64(z);\n\
         let a1 = next(&mut g);\n\
         drop a1;\n\
         drop g;\n\
@@ -335,7 +336,8 @@ fn cleanup_survivor_inside_an_element_or_frame_region_is_rejected() {
 
 #[test]
 fn nested_aggregate_array_box_and_frame_cleanup_is_accepted() {
-    let source = "struct Inner { xs: Array<i64>; }\n\
+    let source = "import /fmt/raw as out;\n\
+        struct Inner { xs: Array<i64>; }\n\
         struct Outer { inner: Inner; boxed: Box<i64>; }\n\
         gen g() -> i64 {\n\
             let @x: i64 = 1;\n\
@@ -348,7 +350,7 @@ fn nested_aggregate_array_box_and_frame_cleanup_is_accepted() {
             drop v;\n\
             drop it;\n\
             drop outer;\n\
-            print_i64(4);\n\
+            out::write_i64(4);\n\
         }\n";
     assert_eq!(
         accepts_and_runs("audit_residual_nested_cleanup.lang", source),

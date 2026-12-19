@@ -40,21 +40,22 @@ fn borrowed_and_consuming_iterators_visit_each_member_once() {
 fn replacing_and_removing_return_ownership_before_cleanup() {
     returns(
         r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
 
         struct Token { id: i64; }
-        drop(t: &mut Token) { print_i64((*t).id); }
+        drop(t: &mut Token) { out::write_i64((*t).id); }
 
         fn main() -> void {
             let @m = map::<i64, Token>();
             let _ = m.insert(0, Token { id: 1 });
             let _ = m.insert(1, Token { id: 2 });
             let old = m.insert(0, Token { id: 3 }).unwrap();
-            print("a");
+            out::write_bytes("a");
             drop old;
             let v = m.remove(0).unwrap();
-            print("b");
+            out::write_bytes("b");
             drop v;
             m.clear();
         }
@@ -66,15 +67,16 @@ fn replacing_and_removing_return_ownership_before_cleanup() {
 #[test]
 fn a_live_borrow_prevents_relocation_or_destruction() {
     for body in [
-        "let p = m.get(1).unwrap(); let _ = m.insert(2, 9); print_i64(*p);",
+        "let p = m.get(1).unwrap(); let _ = m.insert(2, 9); out::write_i64(*p);",
         "let p = m.get_mut(1).unwrap(); m.clear(); *p = 7;",
         "let p = m.get_mut(1).unwrap(); let _ = m.remove(2); *p = 7;",
         "let @pairs = m.iter(); let _ = m.insert(2, 9); let _ = pairs.next();",
         "let @it = m.keys(); let p = it.next().unwrap(); drop it;
-         let _ = m.insert(2, 9); print_i64(*p);",
+         let _ = m.insert(2, 9); out::write_i64(*p);",
     ] {
         let program = format!(
-            "import /collections; import /unwrap;
+            "import /fmt/raw as out;
+             import /collections; import /unwrap;
              fn main() -> void {{
                 let @m = map::<i64, i64>();
                 let _ = m.insert(1, 8);
@@ -160,6 +162,7 @@ fn a_mutable_value_must_be_released_before_the_next_yield() {
 #[test]
 fn replacement_and_swap_removal_keep_the_correct_external_loans() {
     let source = r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
         fn main() -> void {
@@ -179,11 +182,11 @@ fn replacement_and_swap_removal_keep_the_correct_external_loans() {
                 let right = m.remove(2).unwrap();
                 *right += 8;
             }
-            print_i64(a);
-            print(" ");
-            print_i64(b);
-            print(" ");
-            print_i64(c);
+            out::write_i64(a);
+            out::write_bytes(" ");
+            out::write_i64(b);
+            out::write_bytes(" ");
+            out::write_i64(c);
         }
     "#;
     returns(source, b"5 10 9");
@@ -204,13 +207,14 @@ fn replacement_and_swap_removal_keep_the_correct_external_loans() {
 #[test]
 fn slice_keys_borrow_their_contents_and_compare_by_value() {
     let source = r#"
+        import /fmt/raw as out;
         import /collections;
         import /unwrap;
         fn main() -> void {
             let @data: Array<u8> = [97, 98, 99];
             let @counts = map::<&[u8], i64>();
             let _ = counts.insert(&data[..], 1);
-            print_i64(*counts.get("abc").unwrap());
+            out::write_i64(*counts.get("abc").unwrap());
             drop counts;
             data[0] = 101;
             let @seen = set::<&[u8]>();
@@ -221,7 +225,7 @@ fn slice_keys_borrow_their_contents_and_compare_by_value() {
     returns(source, b"1");
     let errors = program::capability_rejection(
         "key_lifetime.lang",
-        &source.replace("print_i64(", "data[0] = 104; print_i64("),
+        &source.replace("out::write_i64(", "data[0] = 104; out::write_i64("),
     );
     assert!(
         errors

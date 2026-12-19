@@ -37,7 +37,7 @@ fn evidence(code: &str, text: &str, problem: &str, primary: &str, origin: &str) 
 fn reads_distinguish_uninitialized_moved_and_dropped_values() {
     let error = evidence(
         "C004",
-        "fn main() -> void { let @n: i64; print_i64(n); }",
+        "fn main() -> void { let @n: i64; let _ = n; }",
         "uninitialized",
         "n",
         "n",
@@ -45,18 +45,18 @@ fn reads_distinguish_uninitialized_moved_and_dropped_values() {
     assert!(error.notes[0].contains("every path"));
     let error = evidence(
         "C005",
-        "fn main() -> void { let n = 4; let m = move n; print_i64(n); }",
+        "fn main() -> void { let n = 4; let m = move n; let _ = n; }",
         "already been moved",
         "n",
         "move n",
     );
     assert!(error.notes[0].contains("reinitialize"));
 
-    let text = "fn main() -> void { let @x = 1; let y = move x; x = 2; drop x; print_i64(x); }";
+    let text = "fn main() -> void { let @x = 1; let y = move x; x = 2; drop x; let _ = x; }";
     let error = evidence("C006", text, "already been dropped", "x", "x");
     assert_eq!(
         error.related[0].span.start as usize,
-        text.find("x; print").unwrap()
+        text.find("x; let _").unwrap()
     );
     evidence(
         "C006",
@@ -77,7 +77,7 @@ fn conditional_moves_and_loop_backedges_do_not_blame_unreached_code() {
         let @x = 1;
         if (choose()) {{ let y = move x; }}
         if (false) {{ drop x; }}
-        print_i64(x);
+        let _ = x;
     }}"
     );
     let error = evidence("C005", &text, "may have been moved", "x", "move x");
@@ -104,7 +104,7 @@ fn overlapping_fields_and_array_indices_retain_the_origin() {
     let record = "struct R { a: i64; b: i64; } fn main() -> void { let @x = R { a: 1, b: 2 };";
     evidence(
         "C005",
-        &format!("{record} let a = move x.a; let b = move x.b; print_i64(x.a); }}"),
+        &format!("{record} let a = move x.a; let b = move x.b; let _ = x.a; }}"),
         "moved",
         "x.a",
         "move x.a",
@@ -130,7 +130,7 @@ fn overlapping_fields_and_array_indices_retain_the_origin() {
         "x.a = 2;",
         "&x",
     );
-    for expr in ["print_i64(a[1])", "let r = &a[..]"] {
+    for expr in ["let _ = a[1]", "let r = &a[..]"] {
         let text = format!(
             "fn main() -> void {{
             let @a: Array<i64> = [1, 2, 3];
@@ -141,7 +141,7 @@ fn overlapping_fields_and_array_indices_retain_the_origin() {
         );
         let (sources, error) = rejected("C007", &text);
         assert!(error.message.contains("array element"), "{error:?}");
-        let expected = if expr.starts_with("print") {
+        let expected = if expr.starts_with("let _") {
             "move a[1]"
         } else {
             "move a[2]"
@@ -153,13 +153,7 @@ fn overlapping_fields_and_array_indices_retain_the_origin() {
 #[test]
 fn reads_moves_writes_and_drops_explain_the_live_borrow() {
     for (code, loan, use_site, problem, primary) in [
-        (
-            "C008",
-            "&mut x",
-            "print_i64(x);",
-            "exclusively borrowed",
-            "x",
-        ),
+        ("C008", "&mut x", "let _ = x;", "exclusively borrowed", "x"),
         ("C008", "&x", "x = 4;", "writable", "x = 4;"),
         ("C008", "&x", "let v = move x;", "cannot move", "move x"),
         ("C002", "&x", "drop x;", "cannot drop", "x"),
@@ -175,7 +169,7 @@ fn reads_moves_writes_and_drops_explain_the_live_borrow() {
     }
     evidence(
         "C008",
-        "fn main() -> void { let @x = 1; let r = &mut x; let s = &mut *r; print_i64(*r); drop s; }",
+        "fn main() -> void { let @x = 1; let r = &mut x; let s = &mut *r; let _ = *r; drop s; }",
         "exclusively borrowed",
         "*r",
         "&mut *r",
@@ -197,7 +191,7 @@ fn closure_diagnostics_distinguish_the_function_from_its_captures() {
         "fn apply(f: fn() -> i64) -> i64 { f() }
          fn main() -> void {
             let f = || with (count = 0) { count += 1; count };
-            print_i64(apply(move f));
+            let _ = apply(move f);
          }",
         "mutating closure",
         "f()",
@@ -233,7 +227,7 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
     evidence(
         "C008",
         "fn borrow(p: &mut i64) -> &mut i64 { &mut *p }
-         fn main() -> void { let @x = 1; let r = borrow(&mut x); print_i64(x); drop r; }",
+         fn main() -> void { let @x = 1; let r = borrow(&mut x); let _ = x; drop r; }",
         "exclusively borrowed",
         "x",
         "&mut *p",
@@ -241,7 +235,7 @@ fn a_callee_can_create_the_borrow_or_fail_to_restore_its_parameter() {
     evidence(
         "C010",
         "fn take(p: &mut i64) -> i64 { let old = move *p; old }
-         fn main() -> void { let @x = 1; print_i64(take(&mut x)); }",
+         fn main() -> void { let @x = 1; let _ = take(&mut x); }",
         "restoring the borrowed target",
         "take(&mut x)",
         "p",
@@ -426,7 +420,7 @@ fn cli_prints_specific_codes_once_and_keeps_the_rejection_exit_status() {
     let path = dir.path().join("input.lang");
     std::fs::write(
         &path,
-        "fn main() -> void { let x = 1; let y = move x; print_i64(x); }",
+        "fn main() -> void { let x = 1; let y = move x; let _ = x; }",
     )
     .unwrap();
     let mut sources = SourceMap::new();
@@ -454,7 +448,7 @@ fn cli_prints_specific_codes_once_and_keeps_the_rejection_exit_status() {
          fn main() -> void {
             let @x = 3;
             let r = borrow(&mut x);
-            print_i64(x);
+            let _ = x;
             drop r;
          }",
     )

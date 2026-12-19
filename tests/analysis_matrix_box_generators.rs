@@ -13,6 +13,7 @@ use program::{capability_rejection as rejects, run as accepts_and_runs};
 #[test]
 fn yielded_elements_retain_exclusive_access_to_their_own_view() {
     let source = r#"
+        import /fmt/raw as out;
         gen cells(v: &mut RowView<i64>) -> &mut i64 {
             for (i in 0..row_count(&*v)) {
                 yield element_mut(&mut *v, i, 0);
@@ -29,9 +30,9 @@ fn yielded_elements_retain_exclusive_access_to_their_own_view() {
             let @right = matrix_rows(&mut b);
             adjust(&mut left, 10);
             adjust(&mut right, -1);
-            print_i64(*element_mut(&mut left, 1, 0));
-            print(" ");
-            print_i64(*element_mut(&mut right, 0, 0));
+            out::write_i64(*element_mut(&mut left, 1, 0));
+            out::write_bytes(" ");
+            out::write_i64(*element_mut(&mut right, 0, 0));
         }
     "#;
     assert_eq!(accepts_and_runs("yielded_cells.lang", source), b"12 4");
@@ -57,11 +58,12 @@ fn a_moved_box_payload_can_be_restored_by_assignment() {
     assert_eq!(
         accepts_and_runs(
             "closure_c05_box_payload_assign_after_move.lang",
-            r#"fn main() -> void {
+            r#"import /fmt/raw as out;
+fn main() -> void {
     let @b = boxed(1);
     let x: i64 = move *b;
     *b = 9;
-    print_i64(*b + x);
+    out::write_i64(*b + x);
 }
 "#,
         ),
@@ -74,7 +76,8 @@ fn tuple_external_suspended_move_with_a_live_item_is_accepted() {
     assert_eq!(
         accepts_and_runs(
             "closure_x018_tuple_external_suspended_move_with_live_item.lang",
-            r#"gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
+            r#"import /fmt/raw as out;
+gen each_mut(xs: &mut [i64; 3]) -> &mut i64 { let @i: usize = 0; while (i < 3) { yield &mut (*xs)[i]; i += 1; } }
 fn main() -> void {
     let @xs: [i64; 3] = [1, 2, 3];
     let @g = each_mut(&mut xs);
@@ -82,9 +85,9 @@ fn main() -> void {
     let f = move g;
     let t = (move f, 7);
     let @h = move t;
-    match (move a) { Option::Some(v) => { print_i64(*v); }, Option::None => { print_i64(-1); } }
+    match (move a) { Option::Some(v) => { out::write_i64(*v); }, Option::None => { out::write_i64(-1); } }
     drop h;
-    print_i64(7);
+    out::write_i64(7);
 }
 "#,
         ),
@@ -97,7 +100,8 @@ fn matrix_cases_the_runtime_accepts_are_accepted_statically() {
     assert_eq!(
         accepts_and_runs(
             "closure_a_element_write_exact_sum.lang",
-            r#"fn main() -> void {
+            r#"import /fmt/raw as out;
+fn main() -> void {
     let @m = matrix_from_values(4, 2, [1,2,3,4,5,6,7,8]);
     let @v = matrix_rows(&mut m);
     for (r in 0..4) {
@@ -117,7 +121,7 @@ fn matrix_cases_the_runtime_accepts_are_accepted_statically() {
             drop x;
         }
     }
-    print_i64(sum); print("\n");
+    out::write_i64(sum); out::write_bytes("\n");
     drop whole; drop m;
 }
 "#,
@@ -195,13 +199,14 @@ fn main() -> void {
     // disjoint-removal probe, so it remains a documented rejection.
     rejects(
         "closure_probe_array_remove_disjoint.lang",
-        r#"fn main() -> void {
+        r#"import /fmt/raw as out;
+fn main() -> void {
     let @arr = array::<Matrix<i64>>();
     push(&mut arr, matrix_from_values(2, 1, [1,2]));
     push(&mut arr, matrix_from_values(2, 1, [3,4]));
     let @v = matrix_rows(&mut arr[0]);
     let @m = remove(&mut arr, 1);
-    let x = element_mut(&mut v, 1, 0); print_i64(*x); print("\n"); drop x;
+    let x = element_mut(&mut v, 1, 0); out::write_i64(*x); out::write_bytes("\n"); drop x;
     drop v; drop m; clear(&mut arr);
 }
 "#,
@@ -214,7 +219,8 @@ fn holes_transported_through_aggregates_returns_and_box_arrays_stay_rejected() {
     // moved storage.
     rejects(
         "closure_a1_array_hole_return_read.lang",
-        r#"fn hole(@a: Array<i64>) -> Array<i64> {
+        r#"import /fmt/raw as out;
+fn hole(@a: Array<i64>) -> Array<i64> {
     let x = move a[0];
     drop x;
     move a
@@ -222,7 +228,7 @@ fn holes_transported_through_aggregates_returns_and_box_arrays_stay_rejected() {
 fn main() -> void {
     let @a: Array<i64> = [1];
     let b = hole(move a);
-    print_i64(b[0]);
+    out::write_i64(b[0]);
     drop b;
 }
 "#,
@@ -230,12 +236,13 @@ fn main() -> void {
     // The hole survives a whole-struct move.
     rejects(
         "closure_a1_struct_array_hole_move_read.lang",
-        r#"struct P { a: Array<i64>; }
+        r#"import /fmt/raw as out;
+struct P { a: Array<i64>; }
 fn main() -> void {
     let @p = P { a: [1] };
     let x = move p.a[0];
     let q = move p;
-    print_i64(q.a[0]);
+    out::write_i64(q.a[0]);
     drop q;
     drop x;
 }
@@ -244,11 +251,12 @@ fn main() -> void {
     // A `Box<Array>` handle move does not erase the payload hole.
     rejects(
         "closure_a1_box_array_hole_move_read.lang",
-        r#"fn main() -> void {
+        r#"import /fmt/raw as out;
+fn main() -> void {
     let @b = boxed([1]);
     let x = move (*b)[0];
     let c = move b;
-    print_i64((*c)[0]);
+    out::write_i64((*c)[0]);
     drop c;
     drop x;
 }

@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /json as j;
 import /string;
 import /unwrap;
@@ -24,10 +25,10 @@ fn check() -> Result<void, j::Error> {
     j::parse::<void>(" \r\nnull\t")?;
     let bytes = j::parse::<Array<u8>>("[0, 127, 255]")?;
     let a = j::to_vec(&bytes)?;
-    print(&a[..]);
+    out::write_bytes(&a[..]);
     let word = j::parse::<String>(r#""\"\\\/\b\f\n\r\t\u001f\u00e9\u20ac\ud83d\ude00""#)?;
     let b = j::to_vec(&word)?;
-    print(&b[..]);
+    out::write_bytes(&b[..]);
     invalid::<String>(r#""\x41""#);
     invalid::<String>(r#""\u00x0""#);
     invalid::<String>(r#""\uD800""#);

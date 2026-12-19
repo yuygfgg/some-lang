@@ -3,14 +3,14 @@
 #[path = "support/program.rs"]
 pub mod program;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use program::checked;
 use some_lang::analysis::{
     AbstractState, BaseState, CardinalityClass, InitAlternative, MayFact, MustFact,
 };
 use some_lang::driver::build_runtime_program;
-use some_lang::ids::{BodyId, CellId, LocalId, ProgramPoint};
+use some_lang::ids::{CellId, LocalId, ProgramPoint};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, RuntimeValue};
 use some_lang::types::RefMode;
 use some_lang::validation::{
@@ -162,7 +162,8 @@ fn main() -> void { let @x = 0; let answer = visit(&mut x, 4); }
 fn recursive_activation_does_not_project_the_outer_frame() {
     let checked = checked(
         "rec.lang",
-        "fn rec(n: i64) -> i64 {\n\
+        "import /fmt/raw as out;\n\
+         fn rec(n: i64) -> i64 {\n\
              let @x: i64 = n;\n\
              if (n == 0) {\n\
                  let y: i64 = move x;\n\
@@ -171,7 +172,7 @@ fn recursive_activation_does_not_project_the_outer_frame() {
              let z: i64 = rec(n - 1);\n\
              x + z\n\
          }\n\
-         fn main() -> void { print_i64(rec(1)); }\n",
+         fn main() -> void { out::write_i64(rec(1)); }\n",
     );
     let root = checked.report.root;
     let root_body = checked
@@ -337,7 +338,8 @@ fn exclusive_loan_suspends_observed_capabilities() {
 fn loans_in_distinct_bodies_use_their_own_roles() {
     let checked = checked(
         "twobodies.lang",
-        "fn f() -> i64 {\n\
+        "import /fmt/raw as out;\n\
+         fn f() -> i64 {\n\
              let @x: i64 = 1;\n\
              let r = &x;\n\
              *r\n\
@@ -347,16 +349,10 @@ fn loans_in_distinct_bodies_use_their_own_roles() {
              let r = &y;\n\
              *r\n\
          }\n\
-         fn main() -> void { print_i64(f() + g()); }\n",
+         fn main() -> void { out::write_i64(f() + g()); }\n",
     );
-    let mut bodies: BTreeMap<String, BodyId> = BTreeMap::new();
-    for (definition, name) in &checked.program.def_name {
-        if let Some(body) = checked.program.body_of.get(definition) {
-            bodies.insert(name.clone(), *body);
-        }
-    }
-    let f_body = *bodies.get("f").expect("f body");
-    let g_body = *bodies.get("g").expect("g body");
+    let f_body = program::body_id(&checked.program, "f");
+    let g_body = program::body_id(&checked.program, "g");
     let root = checked.report.root;
     let root_body = checked
         .report

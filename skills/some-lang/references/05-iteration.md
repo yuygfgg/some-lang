@@ -21,11 +21,11 @@ The function `valid` is responsible for filtering, while the caller decides how 
 In the corresponding some-lang program, the generator prints once for every number it reads. These outputs show when the generator starts executing and how many items each call to `next` actually consumes.
 
 ```some-lang
+import /fmt as fmt;
+
 gen valid(xs: &[i64]) -> i64 {
     for (x in xs) {
-        print("read ");
-        print_i64(*x);
-        print("\n");
+        @(fmt::println) { "read {}", *x };
         if (*x >= 0) { yield *x; }
     }
 }
@@ -33,17 +33,16 @@ gen valid(xs: &[i64]) -> i64 {
 fn main() -> void {
     let data = [12, -2, 7, 0, 9];
     let @g = valid(&data[..]);
-    print("ready\n");
+    @(fmt::println) { "ready" };
     match (g.next()) {
         Option::Some(a) => {
             match (g.next()) {
-                Option::Some(b) => { print_i64(a + b); },
-                Option::None => { print("only one"); },
+                Option::Some(b) => { @(fmt::println) { a + b }; },
+                Option::None => { @(fmt::println) { "only one" }; },
             }
         },
-        Option::None => { print("empty"); },
+        Option::None => { @(fmt::println) { "empty" }; },
     }
-    print("\n");
 }
 ```
 
@@ -61,7 +60,7 @@ On the first call to `g.next()`, the generator starts iterating over the array. 
 
 Unlike an ordinary function, which ends after executing `return`, a generator retains the loop's current position while suspended. On the next call to `next`, execution resumes after the `yield`.
 
-The generator and its caller run in the same task. `yield` hands control back to the caller of `next`. If a `print` inside the generator has to wait for output, the runtime can [park the whole task](09-tasks.md#suspending-and-resuming-tasks) before `next` returns.
+The generator and its caller run in the same task. `yield` hands control back to the caller of `next`. If `@(fmt::println)` inside the generator has to wait for output, the runtime can [park the whole task](09-tasks.md#suspending-and-resuming-tasks) before `next` returns.
 
 The second call first reads -2. This value does not pass the filter, so the loop continues until it reads 7 and suspends again. The main program outputs the sum of the two items, 19, and never calls `next` again. The debug output confirms that the final two items, 0 and 9, are never visited. Chapter 7 changes the input to a pipe and uses this sum to compute an average.
 
@@ -74,6 +73,8 @@ Suppose one device accepts all non-negative numbers, while another accepts only 
 In this expression, `x` is the parameter and `limit` comes from outside the function body. A function together with the external environment it captures is called a **closure**. The following examples illustrate when captures occur and how a closure retains state across calls.
 
 ```some-lang
+import /fmt as fmt;
+
 fn apply_twice(@f: fn(i64) -> i64, n: i64) -> i64 {
     let first = f(n);
     f(first)
@@ -83,24 +84,21 @@ fn main() -> void {
     let @bias = 2;
     let adjust = |n: i64| n + bias;
     bias = 100;
-    print_i64(apply_twice(move adjust, 10));
-    print(" ");
+    let adjusted = apply_twice(move adjust, 10);
     let @next_id = || with (id = 0) { id += 1; id };
-    print_i64(next_id());
-    print_i64(next_id());
-    print("\n");
+    @(fmt::println) { "{} {} {}", adjusted, next_id(), next_id() };
 }
 ```
 
 ```output
-14 12
+14 1 2
 ```
 
 When `adjust` is created, the closure copies the current value of `bias`, namely 2. Changing the external variable to 100 afterward does not change the value stored in the closure. Python closures often read external variables at call time, so similar code may produce a different result.
 
 The parameter `f` of `apply_twice` accepts an integer and returns an integer, so the return value of the first call can be passed directly as the argument to the second call. After `adjust` is passed in, 10 first becomes 12 and then 14. The offset is stored in the closure, so `apply_twice` needs no additional parameter.
 
-The second closure initializes internal state with `with (id = 0)`. Initialization runs only once, when the closure is created, and two consecutive calls produce 1 and 2. The program does not insert a space between the two outputs, so they appear as `12`. If the initialization were moved into the function body, every call would start from 0 and the output would become `11`.
+The second closure initializes internal state with `with (id = 0)`. Initialization runs only once, when the closure is created, and two consecutive calls produce 1 and 2. The formatter evaluates its arguments from left to right. If you move the initialization into the closure body, both calls start from 0 and the output becomes `14 1 1`.
 
 ### Capture Modes and Data Lifetimes
 
@@ -108,13 +106,14 @@ How a closure captures a variable depends on how the variable will be used later
 
 - `fn(A, B) -> R` can describe a function or a closure. When the compiler can infer parameter types from context, `|x| x + 1` is sufficient. Otherwise, annotate parameter types explicitly, as in `|x: i64| ...`. A closure with no parameters uses `||`. When calling a closure that modifies internal state, the binding or parameter holding the closure should be marked `@`.
 - In `with (data = move a, count = &mut hits, factor = 2)`, the expressions are evaluated once from left to right when the closure is created, and the corresponding names are visible in the closure body. Free variables not listed explicitly are captured by value in order of first use. For non-`Copy` values, the move or borrow mode must be specified explicitly. some-lang does not support Rust's `move ||` syntax.
-- An external counter can be updated with `*count += 1;`. As long as the closure still holds the exclusive borrow, the outside cannot access `hits` directly. Similarly, a closure can borrow its owned array repeatedly, but if one call executes `move data` and moves the array out, the next call may trigger C011. The function signature alone cannot determine whether a closure can be called repeatedly.
+- An external counter can be updated with `*count += 1;`. A closure that captures only this reference can release it after its last call. Until then the caller cannot access `hits` directly. Similarly, a closure can borrow its owned array repeatedly, but if one call executes `move data` and moves the array out, the next call may trigger C011. The function signature alone cannot determine whether a closure can be called repeatedly.
 
 ## 5.3 Continuing Iteration After Interrupting a Loop
 
 The opening example calls `next` explicitly twice. To iterate over all remaining elements, use `for (x in &mut g)`. The loop calls `next` repeatedly until it returns `None`. If `break` exits early, the loop only returns the borrow of `g` when it ends, and the generator itself retains its current progress.
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 gen offsets(start: i64, count: i64) -> i64 {
@@ -124,20 +123,23 @@ gen offsets(start: i64, count: i64) -> i64 {
 fn main() -> void {
     let @g: Frame<offsets> = offsets(5, 3);
     for (x in &mut g) {
-        print_i64(x);
+        @(fmt::println) { x };
         break;
     }
-    print_i64(g.next().unwrap());
-    for (x in &mut g) { print_i64(x); }
+    @(fmt::println) { g.next().unwrap() };
+    for (x in &mut g) { @(fmt::println) { x }; }
     match (next(&mut g)) {
-        Option::None => { print(" done\n"); },
+        Option::None => { @(fmt::println) { "done" }; },
         Option::Some(_) => abort(),
     }
 }
 ```
 
 ```output
-567 done
+5
+6
+7
+done
 ```
 
 The 5, 6, and 7 in the output come from three places. The first loop exits after obtaining 5, and the separate call to `g.next()` then obtains 6. The second loop obtains 7, and the next request finds that the sequence has ended. All three code locations use the same generator frame, so iteration progress is continuous.
@@ -167,6 +169,7 @@ In some-lang, a type that provides a `next` operation can implement the `Iterato
 The generator `keep` separates iteration from the predicate. The bound `I: Iterator<i64>` means that `source` can be any iterator that produces integers one at a time. The parameter `test` is a closure that decides whether to keep the current item on each call. Chapter 6 explains this kind of bound in detail.
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 struct Down { left: i64; }
@@ -189,8 +192,7 @@ fn main() -> void {
     let odds = keep(move source, |x| x % 2 == 1);
     let limit: usize = 2;
     let sum = (move odds).take(limit).map(|x| x * x).fold(0, |s, x| s + x);
-    print_i64(sum);
-    print("\n");
+    @(fmt::println) { sum };
 }
 ```
 
@@ -228,13 +230,13 @@ element. [`filter`](../../../std/iter/README.md#filter) lends each item to
 the predicate. For a slice of `i64`, the predicate receives `&&i64`.
 
 ```some-lang
+import /fmt as fmt;
 import /iter;
 
 fn main() -> void {
     let readings = [8, 7, 6, 5, 4];
     let odds = items(&readings[..]).filter(|x| **x % 2 == 1).take(2).collect();
-    print_i64(*odds[0] + *odds[1]);
-    print("\n");
+    @(fmt::println) { *odds[0] + *odds[1] };
 }
 ```
 
@@ -267,12 +269,13 @@ fn main() -> void {
     let @g = scratch();
     let item = g.next();
     let again = g.next();
+    drop item;
 }
 ```
 
 `item` holds an `Option<&mut i64>`. Its `Some` payload gives the caller exclusive access to `n`. Resuming the frame would execute `*saved += 1` while the caller still holds that access. C012 points to the second `next`. Even an unopened `Option` can keep the borrow live.
 
-Insert `drop item;` before the second call and it succeeds. Now try replacing the second call with `let h = move g;` after that drop. This fails with C008. **Resuming and moving require different things.**
+Move `drop item;` before the second call and it succeeds. Removing the drop also lets the compiler end the unused borrow. Now try replacing the second call with `let h = move g;` after that drop. This fails with C008. **Resuming and moving require different things.**
 
 ```text
 item (held by the caller)  →  reborrow through saved
@@ -284,6 +287,7 @@ Dropping `item` ends the first borrow. The generator can use `saved` again. The 
 To transfer ownership during that suspension, put the frame in a `Box` **before** the first resume. At the first suspension the caller writes 41. After the transfer the generator adds one.
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 gen scratch() -> &mut i64 {
@@ -301,8 +305,7 @@ fn main() -> void {
         *x = 41;
     }
     let @q = move p;
-    for (x in &mut *q) { print_i64(*x); }
-    print("\n");
+    for (x in &mut *q) { @(fmt::println) { *x }; }
 }
 ```
 
@@ -317,18 +320,21 @@ fn main() -> void {
 Consider a generator that yields only integers. Each result is an independent copy, so the caller never borrows the frame through an item. Can we move the frame between any two calls to `next`?
 
 ```some-lang
+import /fmt as fmt;
+
 gen phases() -> i64 {
     let @n = 40;
     yield n;
     let saved = &mut n;
     *saved += 1;
     yield *saved;
+    drop saved;
 }
 
 fn show(item: Option<i64>) -> void {
     match (item) {
-        Option::Some(n) => { print_i64(n); print(" "); },
-        Option::None => { print("done\n"); },
+        Option::Some(n) => { @(fmt::println) { n }; },
+        Option::None => { @(fmt::println) { "done" }; },
     }
 }
 
@@ -343,7 +349,9 @@ fn main() -> void {
 ```
 
 ```output
-40 41 done
+40
+41
+done
 ```
 
 The frame has type `Frame<phases>` throughout. The checker follows the current suspension point and the references stored there.
@@ -352,7 +360,7 @@ The frame has type `Frame<phases>` throughout. The checker follows the current s
 | --- | --- | --- |
 | Fresh | The body has yet to run | Yes |
 | After yielding 40 | `n` exists and `saved` has yet to be created | Yes, as in `move g` |
-| After yielding 41 | `saved` points into the frame | No, even though `show` received an integer copy |
+| After yielding 41 | `drop saved;` still needs the reference into the frame | No, even though `show` received an integer copy |
 | After returning `None` | Cleanup ended the borrow by `saved` | Yes, as in `move h` |
 
 Delete the **last** `show(h.next());` and check again. Now `move h` reports C008, with the related location at `&mut n`. Putting the call back lets the frame finish. If several paths reach a move, the checker must allow for every remaining dependency on those paths. A branch that might skip the last resume can therefore matter.
@@ -370,6 +378,7 @@ Calibrate four readings using a generator that lends out the same bias twice. Af
 Here `zip` is an ordinary `gen` defined in the program. It borrows two cursors and takes a function for advancing each one. Its [selector](01-start.md#19-receiver-selectors-on-ordinary-functions) makes `left.zip(&mut right, f, g)` equivalent to `zip(&mut left, &mut right, f, g)`. Only the left argument gets an automatic borrow.
 
 ```some-lang
+import /fmt as fmt;
 import /unwrap;
 
 gen cells(xs: &mut [i64]) -> &mut i64 {
@@ -414,7 +423,7 @@ fn main() -> void {
     *tail.next().unwrap() = 0;
     drop right;
     drop tail;
-    for (x in &data[..]) { print_i64(*x); print("\n"); }
+    for (x in &data[..]) { @(fmt::println) { *x }; }
 }
 ```
 
@@ -431,7 +440,7 @@ Follow the first pair through the three suspended frames.
 
 1. `step_left(&mut *left)` reborrows the left cursor. The closure's `move g` passes this short reborrow on to `next`, leaving `left` available for later iterations. The first result holds exclusive access to `data[0]` while `step_right` runs. The second reference points into the separate `biases` frame, so the two can coexist.
 2. `yield (move x, move y)` transfers both references to the caller. The pair still depends on the frames that lent out the values. Writing through `x` changes the array, and writing through `y` changes the bias that the next step will lend again.
-3. Each loop iteration releases the pair before resuming `paired`. To see why, replace the loop with `let pair = paired.next(); let again = paired.next();`. The second call reports C012 while the first pair is still live.
+3. Each loop iteration releases the pair before resuming `paired`. To see why, replace the loop with `let pair = paired.next(); let again = paired.next(); drop pair;`. The second call reports C012 while the first pair is still live.
 
 Both tuple operands run from left to right **before** `match` picks an arm. That order explains the last two lines of output.
 

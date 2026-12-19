@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /bytes as bytes;
 import /encoding/base64 as b64;
 import /encoding/hex as hex;
@@ -55,5 +56,5 @@ fn main() -> void {
     let printed = uuid::format(&fresh);
     let again = uuid::parse(&printed[..]).unwrap();
     if (!bytes::equal(&again.bytes[..], &fresh.bytes[..])) { abort(); }
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

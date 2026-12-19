@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /fmt/decimal as decimal;
 import /http as http;
 import /string as str;
@@ -146,9 +147,9 @@ fn invalid() -> void {
 }
 
 fn main() -> void {
-    print("messages\n"); messages();
-    print("chunks\n"); chunks();
-    print("boundaries\n"); boundaries();
-    print("invalid input\n"); invalid();
-    print("ok\n");
+    @(fmt::println) { "messages" }; messages();
+    @(fmt::println) { "chunks" }; chunks();
+    @(fmt::println) { "boundaries" }; boundaries();
+    @(fmt::println) { "invalid input" }; invalid();
+    @(fmt::println) { "ok" };
 }

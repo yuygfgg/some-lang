@@ -93,6 +93,7 @@ fn reference_argument(local: LocalId, mode: RefMode) -> CallArgument {
 #[test]
 fn replacing_an_aggregate_element_does_not_pin_the_array_backing() {
     let source = r#"
+        import /fmt/raw as out;
         struct Buffer { items: Array<(i64, i64)>; }
         fn replace(a: &mut Array<(i64, i64)>) -> void {
             a[0] = (3, 4);
@@ -106,9 +107,9 @@ fn replacing_an_aggregate_element_does_not_pin_the_array_backing() {
             let @b = Buffer { items: [(1, 2)] };
             replace(&mut b.items);
             grow(&mut b);
-            print_i64(b.items[0].0);
-            print_i64(b.items[1].1);
-            print_i64(b.items[2].0);
+            out::write_i64(b.items[0].0);
+            out::write_i64(b.items[1].1);
+            out::write_i64(b.items[2].0);
         }
     "#;
     assert_eq!(program::run("replace_then_grow.lang", source), b"389");
@@ -116,7 +117,7 @@ fn replacing_an_aggregate_element_does_not_pin_the_array_backing() {
     // A real borrow into the replacement must still block relocation.
     let pinned = source.replace(
         "push(a, (5, 6));",
-        "let r = &a[0].0; push(a, (5, 6)); print_i64(*r);",
+        "let r = &a[0].0; push(a, (5, 6)); out::write_i64(*r);",
     );
     program::capability_rejection("pinned_after_replace.lang", &pinned);
     let program = program::compile("pinned_after_replace.lang", &pinned);
@@ -1281,13 +1282,14 @@ fn compile(text: &str) -> CompiledProgram {
 
 #[test]
 fn source_level_array_reads_execute_when_the_checker_admits_them() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let @a: Array<i64> = [1, 2, 3];\n\
                       let x: i64 = a[1];\n\
                       let y: i64 = a[0];\n\
-                      print_i64(x);\n\
-                      print(\" \");\n\
-                      print_i64(y);\n\
+                      out::write_i64(x);\n\
+                      out::write_bytes(\" \");\n\
+                      out::write_i64(y);\n\
                   }\n";
     let program = compile(source);
     let checked = check_main(program, &AnalysisLimits::default())

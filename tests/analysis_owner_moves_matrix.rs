@@ -14,7 +14,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine};
 
 fn run_without_check(name: &str, source: &str) -> ExecutionOutcome {
     let program = compile(name, source);
-    let main = program.definitions.value("main").expect("main").def_id;
+    let main = program.entry_main().expect("main").def_id;
     let body = *program.body_of.get(&main).expect("main body");
     let runtime = build_runtime_program(&program);
     let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
@@ -37,9 +37,10 @@ fn unit_variants_inside_aggregates_are_definitely_full() {
     assert_eq!(
         accepts_and_runs(
             "final2_unit_variant_array_len.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let values: Array<Option<i64>> = [Option::None, Option::Some(1)];\n\
-                 print_i64(len(&values[..]) as i64);\n\
+                 out::write_i64(len(&values[..]) as i64);\n\
              }\n",
         ),
         b"2"
@@ -68,11 +69,12 @@ fn recursive_box_layouts_stop_expanding() {
     assert_eq!(
         accepts_and_runs(
             "final2_recursive_box_enum.lang",
-            "enum L { N, C(Box<L>) }\n\
+            "import /fmt/raw as out;\n\
+             enum L { N, C(Box<L>) }\n\
              fn main() -> void {\n\
                  let x: L = L::C(boxed::<L>(L::N));\n\
                  drop x;\n\
-                 print_i64(0);\n\
+                 out::write_i64(0);\n\
              }\n",
         ),
         b"0"
@@ -80,13 +82,14 @@ fn recursive_box_layouts_stop_expanding() {
     assert_eq!(
         accepts_and_runs(
             "final2_recursive_box_tree.lang",
-            "enum Expr { Num(i64), Add(Box<Expr>, Box<Expr>) }\n\
+            "import /fmt/raw as out;\n\
+             enum Expr { Num(i64), Add(Box<Expr>, Box<Expr>) }\n\
              fn main() -> void {\n\
                  let a = Expr::Num(1);\n\
                  let b = Expr::Num(2);\n\
                  let e = Expr::Add(boxed(move a), boxed(move b));\n\
                  drop e;\n\
-                 print_i64(7);\n\
+                 out::write_i64(7);\n\
              }\n",
         ),
         b"7"
@@ -98,13 +101,14 @@ fn owner_handle_moves_keep_stable_payload_loans() {
     assert_eq!(
         accepts_and_runs(
             "final2_array_handle_slice_view.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [1, 2, 3];\n\
                  let v = &mut a[..];\n\
                  let b = move a;\n\
                  (*v)[0] = 9;\n\
                  drop v;\n\
-                 print_i64(b[0]);\n\
+                 out::write_i64(b[0]);\n\
                  drop b;\n\
              }\n",
         ),
@@ -112,28 +116,30 @@ fn owner_handle_moves_keep_stable_payload_loans() {
     );
     accepts_and_runs(
         "final2_struct_array_handle_view.lang",
-        "struct S { a: Array<i64>; }\n\
+        "import /fmt/raw as out;\n\
+         struct S { a: Array<i64>; }\n\
          fn main() -> void {\n\
              let @s = S { a: [1, 2, 3] };\n\
              let v = &mut s.a[..];\n\
              let t = move s;\n\
              (*v)[0] = 9;\n\
              drop v;\n\
-             print_i64(t.a[0]);\n\
+             out::write_i64(t.a[0]);\n\
              drop t;\n\
          }\n",
     );
     assert_eq!(
         accepts_and_runs(
             "final2_struct_box_payload_loan.lang",
-            "struct S { b: Box<i64>; }\n\
+            "import /fmt/raw as out;\n\
+             struct S { b: Box<i64>; }\n\
              fn main() -> void {\n\
                  let @s = S { b: boxed(1) };\n\
                  let r = &mut *s.b;\n\
                  let t = move s;\n\
                  *r = 9;\n\
                  drop r;\n\
-                 print_i64(*t.b);\n\
+                 out::write_i64(*t.b);\n\
                  drop t;\n\
              }\n",
         ),
@@ -153,11 +159,12 @@ fn owner_handle_moves_keep_stable_payload_loans() {
 
 #[test]
 fn inline_array_moves_still_respect_live_element_loans() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+     fn main() -> void {\n\
          let a: [i64; 2] = [1, 2];\n\
          let r = &a[0];\n\
          let b = move a;\n\
-         print_i64(*r);\n\
+         out::write_i64(*r);\n\
      }\n";
     rejects("final2_inline_array_move_element_loan.lang", source);
     assert!(matches!(
@@ -171,7 +178,8 @@ fn returned_reborrows_rebase_to_the_surviving_owner() {
     assert_eq!(
         accepts_and_runs(
             "final2_returned_reborrow.lang",
-            "fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
+            "import /fmt/raw as out;\n\
+             fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
              fn main() -> void {\n\
                  let @x: i64 = 1;\n\
                  let r = &mut x;\n\
@@ -179,12 +187,13 @@ fn returned_reborrows_rebase_to_the_surviving_owner() {
                  *c = 2;\n\
                  drop c;\n\
                  drop r;\n\
-                 print_i64(x);\n\
+                 out::write_i64(x);\n\
              }\n",
         ),
         b"2"
     );
-    let source = "fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
+    let source = "import /fmt/raw as out;\n\
+         fn f(r: &mut i64) -> &mut i64 { &mut *r }\n\
          fn main() -> void {\n\
              let @x: i64 = 1;\n\
              let r = &mut x;\n\
@@ -193,7 +202,7 @@ fn returned_reborrows_rebase_to_the_surviving_owner() {
              *c = 3;\n\
              drop c;\n\
              drop r;\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n";
     rejects("final2_parent_write_with_live_child.lang", source);
     assert!(
@@ -207,11 +216,12 @@ fn returned_reborrows_rebase_to_the_surviving_owner() {
 
 #[test]
 fn box_payload_holes_and_generic_matrix_unbox_are_statically_rejected() {
-    let hole = "fn main() -> void {\n\
+    let hole = "import /fmt/raw as out;\n\
+     fn main() -> void {\n\
          let @b = boxed([1, 2, 3]);\n\
          let x = move (*b)[0];\n\
          let c = unbox(move b);\n\
-         print_i64(c[0]);\n\
+         out::write_i64(c[0]);\n\
          drop c;\n\
          drop x;\n\
      }\n";
@@ -294,12 +304,13 @@ fn matrix_helper_and_empty_recombine_paths_remain_accepted() {
     assert_eq!(
         accepts_and_runs(
             "final2_matrix_empty_recombine.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @m: Matrix<i64> = matrix_from_values(0, 4, []);\n\
                  let @v = matrix_rows(&mut m);\n\
                  let (@a, @b) = split_rows(move v, 0);\n\
                  let @w = recombine_rows(move a, move b);\n\
-                 print_i64(row_count(&w) as i64); print(\" \"); print_i64(column_count(&w) as i64); print(\"\\n\");\n\
+                 out::write_i64(row_count(&w) as i64); out::write_bytes(\" \"); out::write_i64(column_count(&w) as i64); out::write_bytes(\"\\n\");\n\
                  drop w; drop m;\n\
              }\n",
         ),
@@ -311,11 +322,13 @@ fn matrix_helper_and_empty_recombine_paths_remain_accepted() {
 fn dropping_a_moved_array_handle_with_a_live_element_borrow_is_rejected() {
     rejects(
         "dropping_a_moved_array_handle_with_a_live_element_borrow_is_rejected.lang",
-        r#"fn main() -> void {
+        r#"import /fmt/raw as out;
+fn main() -> void {
     let a: Array<i64> = [1, 2];
     let r = &a[0];
     let b = move a;
-    print_i64(*r);
+    drop b;
+    out::write_i64(*r);
 }"#,
     );
 }
@@ -324,13 +337,15 @@ fn dropping_a_moved_array_handle_with_a_live_element_borrow_is_rejected() {
 fn dropping_a_moved_box_handle_with_a_live_field_borrow_is_rejected() {
     rejects(
         "dropping_a_moved_box_handle_with_a_live_field_borrow_is_rejected.lang",
-        r#"struct S { a: i64; b: i64; }
+        r#"import /fmt/raw as out;
+struct S { a: i64; b: i64; }
 fn main() -> void {
     let b = boxed(S { a: 1, b: 2 });
     let r = &(*b).a;
     let c = move b;
-    print_i64(*r);
-    print_i64((*c).b);
+    out::write_i64((*c).b);
+    drop c;
+    out::write_i64(*r);
 }"#,
     );
 }

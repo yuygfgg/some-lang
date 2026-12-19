@@ -65,9 +65,10 @@ const TRANSFORMS: &str = r#"
 fn emitted_strings_round_trip_delimiters_escapes_and_utf8() {
     let p = Project::new(
         r##"
+        import /fmt/raw as out;
         import /meta as m;
         fn main() -> void {
-            print(@(|f| {
+            out::write_bytes(@(|f| {
                 let @out = m::text("");
                 m::emit_string(&mut out, "π水🌿\"#\\\t\r\n\0");
                 m::replace(move out)
@@ -689,11 +690,12 @@ fn build_time_outputs_are_isolated_reused_only_for_completed_modules_and_cleaned
     p.write(
         "mac",
         r#"
+        import /fmt/raw as out;
         import /meta as m;
         extern "C" fn tick_host() -> i64 no_park model { model_unknown::<i64>() }
         export fn tick(f: &m::Fragment) -> Result<m::Expansion,m::Error> {
             if (unsafe { tick_host() } != 1) { abort(); }
-            print("must not escape into the expansion result");
+            out::write_bytes("must not escape into the expansion result");
             m::keep()
         }
     "#,

@@ -41,6 +41,7 @@ record, drops that partial record and stops.
 **Example — read a quoted comma and an embedded newline**
 
 ```some-lang
+import /fmt as fmt;
 import /csv as csv;
 import /unwrap;
 
@@ -48,8 +49,7 @@ fn main() -> void {
     let @rows = csv::records("1,\"a,b\"\r\n2,\"c\nd\"");
     for (item in &mut rows) {
         let row = (move item).unwrap();
-        print(&row[1][..]);
-        print("\n");
+        @(fmt::println) { &row[1][..] };
     }
 }
 ```
@@ -75,13 +75,14 @@ Report the first syntax error with a zero-based byte offset into the input.
 **Example — report a missing closing quote**
 
 ```some-lang
+import /fmt as fmt;
 import /csv as csv;
 import /unwrap;
 
 fn main() -> void {
     let @rows = csv::records("42,\"unfinished");
     match (rows.next().unwrap().unwrap_err()) {
-        csv::Error::UnclosedQuote(i) => { print_i64(i as i64); print("\n"); },
+        csv::Error::UnclosedQuote(i) => { @(fmt::println) { i }; },
         _ => abort(),
     }
 }
@@ -110,14 +111,14 @@ appends a blank line, which [`records`](#records) reads as one empty field.
 **Example — inspect the encoded fields before the terminator**
 
 ```some-lang
+import /fmt as fmt;
 import /csv as csv;
 
 fn main() -> void {
     let @out = array::<u8>();
     csv::write_record(&mut out, &["A", "one,two", "5\""]);
     let end = len(&out[..]) - 2;
-    print(&out[..end]);
-    print("\n");
+    @(fmt::println) { &out[..end] };
 }
 ```
 

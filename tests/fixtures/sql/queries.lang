@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /sql;
 import /sqlite as db;
 import /string as str;
@@ -61,8 +62,8 @@ fn names(conn: &db::Connection) -> Result<void, db::SqliteError> {
         select (u.id, u.name)
     }.fetch_all(conn)?;
     for (r in move unknown) {
-        print_i64(r.0);
-        print(str::as_bytes(&r.1));
+        out::write_i64(r.0);
+        out::write_bytes(str::as_bytes(&r.1));
     }
     Result::Ok(())
 }
@@ -79,9 +80,9 @@ fn pairs(conn: &db::Connection) -> Result<void, db::SqliteError> {
     let @rows = (move cmd).fetch(conn)?;
     for (item in &mut rows) {
         let row = (move item)?;
-        print_i64(row.0);
-        print_i64(row.1);
-        print(str::as_bytes(&row.2));
+        out::write_i64(row.0);
+        out::write_i64(row.1);
+        out::write_bytes(str::as_bytes(&row.2));
     }
     match (rows.next()) { Option::None => {}, _ => abort(), }
     Result::Ok(())
@@ -119,5 +120,5 @@ fn run() -> Result<void, db::SqliteError> {
 
 fn main() -> void {
     run().unwrap();
-    print("\n");
+    out::write_bytes("\n");
 }

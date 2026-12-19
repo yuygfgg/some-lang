@@ -60,55 +60,61 @@ fn saved_assignment_destination_is_invalidated_by_rhs() {
         ),
         (
             "saved_field_ancestor_move.lang",
-            "struct P { x: i64; y: i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct P { x: i64; y: i64; }\n\
              fn main() -> void {\n\
                  let @p = P { x: 1, y: 2 };\n\
                  p.x = { let q = move p; q.y };\n\
-                 print_i64(p.x);\n\
+                 out::write_i64(p.x);\n\
              }\n",
         ),
         (
             "saved_field_ancestor_drop.lang",
-            "struct P { x: i64; y: i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct P { x: i64; y: i64; }\n\
              fn main() -> void {\n\
                  let @p = P { x: 1, y: 2 };\n\
                  p.x = { drop p; 5 };\n\
-                 print_i64(p.x);\n\
+                 out::write_i64(p.x);\n\
              }\n",
         ),
         (
             "saved_index_clear.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [1];\n\
                  a[0] = { clear(&mut a); 5 };\n\
-                 print_i64(a[0]);\n\
+                 out::write_i64(a[0]);\n\
              }\n",
         ),
         (
             "saved_index_push.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [10];\n\
                  a[0] = { push(&mut a, 20); 99 };\n\
-                 print_i64(a[0]); print_i64(a[1]);\n\
+                 out::write_i64(a[0]); out::write_i64(a[1]);\n\
              }\n",
         ),
         (
             "saved_index_replace_owner.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [1];\n\
                  let @b: Array<i64> = [2];\n\
                  a[0] = { a = move b; 5 };\n\
-                 print_i64(a[0]);\n\
+                 out::write_i64(a[0]);\n\
              }\n",
         ),
         (
             "saved_index_drop_via_ref.lang",
-            "struct P { x: i64; y: i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct P { x: i64; y: i64; }\n\
              fn main() -> void {\n\
                  let @p = P { x: 1, y: 2 };\n\
                  let r = &mut p;\n\
                  p.x = { drop *r; 5 };\n\
-                 print_i64(p.x);\n\
+                 out::write_i64(p.x);\n\
              }\n",
         ),
     ] {
@@ -138,29 +144,32 @@ fn valid_saved_assignment_destinations_remain_accepted() {
         ),
         (
             "saved_index_variable_mutation.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @i: usize = 0;\n\
                  let @a: [i64; 3] = [10, 20, 30];\n\
                  a[i] = { i = 2; 5 };\n\
-                 print_i64(a[0]); print_i64(a[1]); print_i64(a[2]);\n\
+                 out::write_i64(a[0]); out::write_i64(a[1]); out::write_i64(a[2]);\n\
              }\n",
         ),
         (
             "saved_self_move.lang",
-            "struct P { x: i64; y: i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct P { x: i64; y: i64; }\n\
              fn main() -> void {\n\
                  let @p = P { x: 1, y: 2 };\n\
                  p.x = move p.x;\n\
-                 print_i64(p.x);\n\
+                 out::write_i64(p.x);\n\
              }\n",
         ),
         (
             "saved_sibling_move.lang",
-            "struct P { x: i64; y: i64; }\n\
+            "import /fmt/raw as out;\n\
+             struct P { x: i64; y: i64; }\n\
              fn main() -> void {\n\
                  let @p = P { x: 1, y: 2 };\n\
                  p.x = move p.y;\n\
-                 print_i64(p.x);\n\
+                 out::write_i64(p.x);\n\
              }\n",
         ),
     ] {
@@ -172,33 +181,37 @@ fn valid_saved_assignment_destinations_remain_accepted() {
 fn temporary_reborrow_preserves_the_exclusive_lender() {
     rejects(
         "capture_storage_escape.lang",
-        "fn main() -> void {
+        "import /fmt/raw as out;
+         fn main() -> void {
              let f = || with (x = 5) { &x };
-             let r = f(); drop f; print_i64(*r);
+             let r = f(); drop f; out::write_i64(*r);
          }",
     );
     rejects(
         "temporary_owner_escape.lang",
-        "struct S { x: i64; }
+        "import /fmt/raw as out;
+         struct S { x: i64; }
          fn make() -> S { S { x: 3 } }
          fn invalid() -> &i64 { &make().x }
-         fn main() -> void { let r = invalid(); print_i64(*r); }",
+         fn main() -> void { let r = invalid(); out::write_i64(*r); }",
     );
     rejects(
         "temporary_reborrow_exclusive_lender.lang",
-        "fn view(a: &mut Array<i64>) -> &mut [i64] { &mut a[..] }
+        "import /fmt/raw as out;
+         fn view(a: &mut Array<i64>) -> &mut [i64] { &mut a[..] }
          fn main() -> void {
              let @a: Array<i64> = [1, 2];
              let r = &view(&mut a)[0];
-             print_i64(a[1]);
-             print_i64(*r);
+             out::write_i64(a[1]);
+             out::write_i64(*r);
          }",
     );
 }
 
 #[test]
 fn removing_a_callable_transfers_only_its_capture_package() {
-    let setup = "fn main() -> void {
+    let setup = "import /fmt/raw as out;
+    fn main() -> void {
         let @x: i64 = 1;
         let @y: i64 = 2;
         let @a = array::<fn() -> i64>();
@@ -208,29 +221,29 @@ fn removing_a_callable_transfers_only_its_capture_package() {
     accepts_and_runs(
         "removed_capture.lang",
         &format!(
-            "{setup} print_i64(f()); drop f; print_i64(x);
-                  let g = remove(&mut a, 0); print_i64(g()); drop g; print_i64(y); }}"
+            "{setup} out::write_i64(f()); drop f; out::write_i64(x);
+                  let g = remove(&mut a, 0); out::write_i64(g()); drop g; out::write_i64(y); }}"
         ),
     );
     accepts_and_runs(
         "clear_and_push_capture.lang",
         &format!(
-            "{setup} drop f; clear(&mut a); print_i64(y);
+            "{setup} drop f; clear(&mut a); out::write_i64(y);
                   push(&mut a, || with (r = &mut x) {{ *r }}); let g = remove(&mut a, 0);
-                  print_i64(g()); drop g; print_i64(x); }}"
+                  out::write_i64(g()); drop g; out::write_i64(x); }}"
         ),
     );
     accepts_and_runs(
         "shifted_capture.lang",
-        &format!("{setup} drop f; print_i64(x); print_i64(a[0]()); }}"),
+        &format!("{setup} drop f; out::write_i64(x); out::write_i64(a[0]()); }}"),
     );
     rejects(
         "live_removed_capture.lang",
-        &format!("{setup} print_i64(x); drop f; }}"),
+        &format!("{setup} out::write_i64(x); drop f; }}"),
     );
     rejects(
         "surviving_capture.lang",
-        &format!("{setup} drop f; print_i64(y); }}"),
+        &format!("{setup} drop f; out::write_i64(y); }}"),
     );
 }
 
@@ -238,12 +251,13 @@ fn removing_a_callable_transfers_only_its_capture_package() {
 fn rebinding_a_reference_terminates_and_is_accepted() {
     accepts_and_runs(
         "rebind_reference.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @x: i64 = 1;\n\
              let @y: i64 = 2;\n\
              let @r = &mut x;\n\
              r = &mut y;\n\
-             print_i64(*r);\n\
+             out::write_i64(*r);\n\
          }\n",
     );
 }
@@ -407,6 +421,7 @@ fn generator_completion_and_boxed_handles() {
                  let @scratch: [i64; 1] = [0];\n\
                  let saved = &mut scratch;\n\
                  yield &mut (*saved)[0];\n\
+                 drop saved;\n\
              }\n\
              fn main() -> void {\n\
                  let @source = boxed(scratch_mut());\n\
@@ -434,24 +449,26 @@ fn generator_completion_and_boxed_handles() {
         ),
         (
             "box_reborrow_local.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @b = boxed(1);\n\
                  let r = &mut *b;\n\
                  *r = 2;\n\
                  drop r;\n\
-                 print_i64(unbox(move b));\n\
+                 out::write_i64(unbox(move b));\n\
              }\n",
         ),
         (
             "boxed_for_valid.lang",
-            "gen counter(n: i64) -> i64 {\n\
+            "import /fmt/raw as out;\n\
+             gen counter(n: i64) -> i64 {\n\
                  let @i: i64 = 0;\n\
                  while (i < n) { yield i; i += 1; }\n\
              }\n\
              fn main() -> void {\n\
                  let @source = boxed(counter(2));\n\
                  let @f = &mut *source;\n\
-                 for (v in &mut *f) { print_i64(v); }\n\
+                 for (v in &mut *f) { out::write_i64(v); }\n\
                  drop f;\n\
                  let @frame = unbox(move source);\n\
                  drop frame;\n\
@@ -459,14 +476,15 @@ fn generator_completion_and_boxed_handles() {
         ),
         (
             "generic_array_put.lang",
-            "fn put<T>(item: T) -> Array<T> {\n\
+            "import /fmt/raw as out;\n\
+             fn put<T>(item: T) -> Array<T> {\n\
                  let @a: Array<T> = array::<T>();\n\
                  push(&mut a, move item);\n\
                  move a\n\
              }\n\
              fn main() -> void {\n\
                  let @a = put(7);\n\
-                 print_i64(a[0]);\n\
+                 out::write_i64(a[0]);\n\
                  drop a;\n\
              }\n",
         ),
@@ -480,6 +498,7 @@ fn generator_completion_and_boxed_handles() {
              let @scratch: [i64; 1] = [0];\n\
              let saved = &mut scratch;\n\
              yield &mut (*saved)[0];\n\
+             drop saved;\n\
          }\n\
          fn main() -> void {\n\
              let @source = boxed(scratch_mut());\n\
@@ -494,7 +513,8 @@ fn generator_completion_and_boxed_handles() {
 fn recursively_nested_frames_receive_a_capability_diagnostic() {
     rejects(
         "recursive_gen.lang",
-        "gen down(n: i64) -> i64 {\n\
+        "import /fmt/raw as out;\n\
+         gen down(n: i64) -> i64 {\n\
              if (n > 0) {\n\
                  let @inner = down(n - 1);\n\
                  for (v in &mut inner) { yield v; }\n\
@@ -504,7 +524,7 @@ fn recursively_nested_frames_receive_a_capability_diagnostic() {
          }\n\
          fn main() -> void {\n\
              let @g = down(2);\n\
-             for (v in &mut g) { print_i64(v); }\n\
+             for (v in &mut g) { out::write_i64(v); }\n\
              drop g;\n\
          }\n",
     );
@@ -514,12 +534,13 @@ fn recursively_nested_frames_receive_a_capability_diagnostic() {
 fn partial_field_sibling_subslice_after_move() {
     accepts_and_runs(
         "subslice_after_field_move.lang",
-        "struct P { a: Array<i64>; b: Array<i64>; }\n\
+        "import /fmt/raw as out;\n\
+         struct P { a: Array<i64>; b: Array<i64>; }\n\
          fn main() -> void {\n\
              let @p = P { a: [1], b: [2, 3] };\n\
              let x = move p.a;\n\
-             print_i64(len(&p.b[..]) as i64);\n\
-             print_i64(len(&x[..]) as i64);\n\
+             out::write_i64(len(&p.b[..]) as i64);\n\
+             out::write_i64(len(&x[..]) as i64);\n\
          }\n",
     );
 }
@@ -541,14 +562,15 @@ fn call_and_reborrow_residuals() {
     );
     accepts_and_runs(
         "reborrow_then_assign.lang",
-        "fn f(@n: i64, r: &mut i64) -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn f(@n: i64, r: &mut i64) -> void {\n\
              if (n > 0) { f(n - 1, &mut *r); }\n\
              *r += 1;\n\
          }\n\
          fn main() -> void {\n\
              let @x: i64 = 1;\n\
              f(3, &mut x);\n\
-             print_i64(x);\n\
+             out::write_i64(x);\n\
          }\n",
     );
 }
@@ -573,12 +595,13 @@ fn a1_residuals_are_rejected() {
     );
     rejects(
         "read_shifted_vacant_element.lang",
-        "fn main() -> void {\n\
+        "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let v = move a[1];\n\
              let w = remove(&mut a, 0);\n\
-             print_i64(v + w);\n\
-             print_i64(a[0]);\n\
+             out::write_i64(v + w);\n\
+             out::write_i64(a[0]);\n\
          }\n",
     );
 }

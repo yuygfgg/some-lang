@@ -260,8 +260,8 @@ fn supported_intrinsics_are_accepted_and_deferred_ones_are_structured_unsupporte
              }\n",
         ),
         (
-            "print/print_i64",
-            "fn main() -> void { print(\"ok\"); print_i64(7); }\n",
+            "raw standard output",
+            "import /fmt/raw as out; fn main() -> void { out::write_bytes(\"ok\"); out::write_i64(7); }\n",
         ),
         (
             "parse_i64",
@@ -330,7 +330,7 @@ fn prior_bad_before_abort_remains_a_capability_rejection() {
 }
 
 #[test]
-fn single_body_print_dispatch_uses_intrinsic_kind_not_destination_type() {
+fn single_body_intrinsic_dispatch_does_not_depend_on_the_destination_type() {
     let mut builder = ProgramBuilder::new();
     let void_ty = builder.void_type();
     let i64_ty = builder.integer_type(IntType::I64);
@@ -362,21 +362,21 @@ fn single_body_print_dispatch_uses_intrinsic_kind_not_destination_type() {
     let body = program.body(body_id).expect("single body");
     let TerminatorKind::Call { destination, .. } = body.block(body.entry).unwrap().terminator.kind
     else {
-        panic!("expected a print call");
+        panic!("expected an intrinsic call");
     };
     let local = body.place(destination).unwrap().base;
     let shape = ContextShape::builder()
         .direct_local(local, some_lang::ids::SlotId::from_u32(0))
         .build();
     let analysis = analyze_body(body, &shape, &AnalysisLimits::default())
-        .expect("single-body print dispatch via intrinsic id");
+        .expect("single-body dispatch via intrinsic id");
     assert!(!analysis.bad);
     assert_eq!(analysis.return_states.len(), 1);
 }
 
 #[test]
 fn analysis_outcomes_and_unsupported_reports_are_deterministic() {
-    let print_source = "fn main() -> void { print_i64(7); }\n";
+    let print_source = "import /fmt/raw as out; fn main() -> void { out::write_i64(7); }\n";
     let first = analyze_main(
         &compile("analysis_fix_deterministic_a.lang", print_source),
         &AnalysisLimits::default(),

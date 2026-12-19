@@ -10,7 +10,6 @@ use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::{ast, ParseOutput};
 use crate::ids::{FileId, Span};
 use crate::source::{display_name, SourceMap};
-use crate::types::prelude::definitions::{OUTPUT_MODULE, OUTPUT_NAMES};
 use crate::types::prelude::Prelude;
 
 use crate::package::{sdk, ModuleOwners};
@@ -230,7 +229,6 @@ pub(super) fn load(
     let sdk = packages.sdk.clone();
     let entry_dir = parent(&path).to_owned();
     let mut owners = ModuleOwners::default();
-    let output_path = sdk.prelude(sdk::OUTPUT);
     let default_path = sdk.prelude(sdk::CLONE);
     let mut ids = BTreeMap::from([(path.clone(), entry)]);
     let mut stack = vec![Module::new(file, path)];
@@ -248,7 +246,6 @@ pub(super) fn load(
     };
     let mut default_items = Vec::new();
     let mut needs_defaults = default_id == entry;
-    let mut needs_output = false;
     let mut exports = BTreeMap::new();
     let mut prefixes = BTreeMap::new();
     let mut items = Vec::new();
@@ -257,7 +254,6 @@ pub(super) fn load(
         .iter()
         .map(|ty| ty.name)
         .chain(prelude.intrinsics.iter().map(|value| value.name))
-        .chain(OUTPUT_NAMES)
         .chain(
             crate::types::prelude::source_declarations()
                 .items
@@ -341,7 +337,6 @@ pub(super) fn load(
         packages.visit(&module.path);
         let file_id = module.file.span.file;
         owners.record(file_id, &module.path, packages, &entry_dir);
-        let is_output = module.path == output_path;
         // A copied SDK can use the compiler's private ABI. A custom module
         // at the same path retains ordinary C linkage for its declarations.
         let task_abi = module.path.ends_with("task_abi.lang")
@@ -353,8 +348,6 @@ pub(super) fn load(
             file_id,
             if file_id == default_id {
                 "<default-prelude>".into()
-            } else if is_output {
-                OUTPUT_MODULE.into()
             } else if single_entry && file_id == entry {
                 String::new()
             } else {
@@ -438,15 +431,6 @@ pub(super) fn load(
                 | ast::ItemKind::Destructor(_)
                 | ast::ItemKind::Invalid => continue,
             };
-            if !is_output && space == Namespace::Value && OUTPUT_NAMES.contains(&name.as_str()) {
-                return Err(CompileFailure::new(
-                    CompileStage::Collect,
-                    vec![name_error(
-                        span,
-                        format!("value name `{name}` is reserved by the prelude"),
-                    )],
-                ));
-            }
             visible.insert(space, name, file_id, span);
             if crate::frontend::interfaces::frames::reserved(name) {
                 return Err(CompileFailure::new(
@@ -471,7 +455,6 @@ pub(super) fn load(
         )
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
         diagnostics.record(CompileStage::Collect, body_errors);
-        needs_output |= uses.output;
         needs_defaults |= uses.defaults;
         if file_id == default_id {
             default_items = declarations;
@@ -480,12 +463,6 @@ pub(super) fn load(
             items.extend(declarations);
         }
         exports.insert(file_id, public);
-        if stack.is_empty() && needs_output && !ids.contains_key(&output_path) {
-            let file = prepare_module(session, sources, &output_path, &sdk, diagnostics, None)?;
-            let id = file.span.file;
-            stack.push(Module::new(file, output_path.clone()));
-            ids.insert(output_path.clone(), id);
-        }
     }
     if needs_defaults {
         uses_interfaces = true;

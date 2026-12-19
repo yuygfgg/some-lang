@@ -39,17 +39,18 @@ const COUNTER: &str = "gen counter(n: i64) -> i64 {\n\
 
 fn counter_explicit() -> String {
     format!(
-        "{COUNTER}\
+        "import /fmt/raw as out;\n\
+         {COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
              let a0 = next(&mut g);\n\
-             match (move a0) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             match (move a0) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
              let a1 = next(&mut g);\n\
-             match (move a1) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             match (move a1) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
              let a2 = next(&mut g);\n\
-             match (move a2) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             match (move a2) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
              let a3 = next(&mut g);\n\
-             match (move a3) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             match (move a3) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
          }}\n"
     )
 }
@@ -63,12 +64,13 @@ fn explicit_match_resume_accepts_some_and_none_paths() {
 #[test]
 fn for_over_mutable_generator_sums_and_cleans_each_item() {
     let text = format!(
-        "{COUNTER}\
+        "import /fmt/raw as out;\n\
+         {COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
              let @sum: i64 = 0;\n\
              for (value in &mut g) {{ sum += value; }}\n\
-             print_i64(sum);\n\
+             out::write_i64(sum);\n\
              drop g;\n\
          }}\n"
     );
@@ -78,15 +80,16 @@ fn for_over_mutable_generator_sums_and_cleans_each_item() {
 #[test]
 fn early_break_ends_the_yielded_loan_without_completing() {
     let text = format!(
-        "import /unwrap;\n{COUNTER}\
+        "import /fmt/raw as out;\n\
+         import /unwrap;\n{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
              for (value in &mut g) {{\n\
                  if (value == 1) {{ break; }}\n\
-                 print_i64(value);\n\
+                 out::write_i64(value);\n\
              }}\n\
              let r = next(&mut g);\n\
-             print_i64((move r).unwrap_or(-1));\n\
+             out::write_i64((move r).unwrap_or(-1));\n\
              drop g;\n\
          }}\n"
     );
@@ -96,12 +99,13 @@ fn early_break_ends_the_yielded_loan_without_completing() {
 #[test]
 fn continue_ends_each_yielded_loan_and_keeps_iterating() {
     let text = format!(
-        "{COUNTER}\
+        "import /fmt/raw as out;\n\
+         {COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
              for (value in &mut g) {{\n\
                  if (value == 1) {{ continue; }}\n\
-                 print_i64(value);\n\
+                 out::write_i64(value);\n\
              }}\n\
              drop g;\n\
          }}\n"
@@ -112,13 +116,14 @@ fn continue_ends_each_yielded_loan_and_keeps_iterating() {
 #[test]
 fn second_loop_after_completion_resumes_to_none() {
     let text = format!(
-        "import /unwrap;\n{COUNTER}\
+        "import /fmt/raw as out;\n\
+         import /unwrap;\n{COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(2);\n\
-             for (value in &mut g) {{ print_i64(value); }}\n\
+             for (value in &mut g) {{ out::write_i64(value); }}\n\
              let r = next(&mut g);\n\
-             print_i64((move r).unwrap_or(-1));\n\
-             for (value in &mut g) {{ print_i64(value + 10); }}\n\
+             out::write_i64((move r).unwrap_or(-1));\n\
+             for (value in &mut g) {{ out::write_i64(value + 10); }}\n\
              drop g;\n\
          }}\n"
     );
@@ -127,7 +132,8 @@ fn second_loop_after_completion_resumes_to_none() {
 
 #[test]
 fn tuple_yield_loop_binds_a_pair_pattern() {
-    let text = "gen pairs() -> (i64, i64) {\n\
+    let text = "import /fmt/raw as out;\n\
+    gen pairs() -> (i64, i64) {\n\
         yield (1, 2);\n\
         yield (3, 4);\n\
     }\n\
@@ -138,7 +144,7 @@ fn tuple_yield_loop_binds_a_pair_pattern() {
             sum += x;\n\
             sum += y;\n\
         }\n\
-        print_i64(sum);\n\
+        out::write_i64(sum);\n\
         drop g;\n\
     }\n";
     assert_eq!(run("generator_tuple_values.lang", text), b"10");
@@ -168,6 +174,7 @@ fn moving_a_suspended_self_borrowing_frame_inline_is_rejected() {
         let @scratch: [i64; 1] = [0];\n\
         let saved = &mut scratch;\n\
         yield &mut (*saved)[0];\n\
+        drop saved;\n\
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\

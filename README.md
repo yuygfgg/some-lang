@@ -8,7 +8,8 @@ through function calls, generators, and tasks without lifetime annotations.
 
 ## Run your first program
 
-Install Rust with rustup and put Clang on your `PATH`. The repository
+Install Rust with rustup. Put Clang on your `PATH`. Install the
+[Z3 development library](docs/cli.md#toolchain) and `pkg-config`. The repository
 [pins the Rust toolchain](rust-toolchain.toml). The interpreter uses Clang
 for C bindings, including standard output.
 

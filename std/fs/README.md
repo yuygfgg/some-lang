@@ -99,17 +99,17 @@ The result can change before the next file operation.
 **Example — inspect a file**
 
 ```some-lang
+import /fmt as fmt;
 import /fs as fs;
 import /io as io;
 import /unwrap;
 
 fn main() -> void {
     io::write_file("value", "42").unwrap();
-    let info = fs::metadata("value").unwrap();
-    print_i64(info.size);
-    print("\n");
+    let size = fs::metadata("value").unwrap().size;
+    @(fmt::println) { size };
     fs::remove_file("value").unwrap();
-    if (!fs::exists("value").unwrap()) { print("removed\n"); }
+    if (!fs::exists("value").unwrap()) { @(fmt::println) { "removed" }; }
 }
 ```
 
@@ -153,6 +153,7 @@ ends iteration. An empty directory yields no items.
 **Example — list names under a new directory**
 
 ```some-lang
+import /fmt as fmt;
 import /fs as fs;
 import /io as io;
 import /unwrap;
@@ -163,8 +164,7 @@ fn main() -> void {
     let @entries = fs::read_dir("notes");
     for (item in &mut entries) {
         let entry = (move item).unwrap();
-        print(&entry.name[..]);
-        print("\n");
+        @(fmt::println) { &entry.name[..] };
     }
     fs::remove_file("notes/title").unwrap();
     fs::remove_dir("notes").unwrap();
@@ -280,6 +280,7 @@ can leave a partial destination.
 **Example — create parent directories and copy a file**
 
 ```some-lang
+import /fmt as fmt;
 import /fs as fs;
 import /io as io;
 import /unwrap;
@@ -290,8 +291,7 @@ fn main() -> void {
     let @buf: [u8; 2] = [0, 0];
     let n = fs::copy("input", "out/data/temp", &mut buf[..]).unwrap();
     fs::rename("out/data/temp", "out/data/result").unwrap();
-    print_i64(n as i64);
-    print(" bytes\n");
+    @(fmt::println) { "{} bytes", n };
     fs::remove_file("out/data/result").unwrap();
     fs::remove_dir("out/data").unwrap();
     fs::remove_dir("out").unwrap();

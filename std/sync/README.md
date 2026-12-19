@@ -57,6 +57,7 @@ the comparator keeps its lender borrowed across calls to `lock`.
 **Example — share one borrowed counter through two handles**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 
 fn increment(counter: &Mutex<&mut i64>) -> void {
@@ -72,8 +73,7 @@ fn main() -> void {
         increment(&counter);
         join(move child);
     }
-    print_i64(n);
-    print("\n");
+    @(fmt::println) { n };
 }
 ```
 
@@ -132,6 +132,7 @@ on the same mutex can deadlock, including through a cloned handle.
 **Example — update two fields together**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 
 struct Stats { count: i64; total: i64; }
@@ -150,10 +151,7 @@ fn main() -> void {
     join(move child);
     let @guard = stats.lock();
     let p = guard.value();
-    print_i64((*p).count);
-    print(" ");
-    print_i64((*p).total);
-    print("\n");
+    @(fmt::println) { "{} {}", (*p).count, (*p).total };
 }
 ```
 
@@ -178,12 +176,13 @@ or reserved for a waiting task. The caller does not join the wait queue.
 **Example — skip an action while another guard is active**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 
 fn report(gate: &Mutex<void>) -> void {
     match (gate.try_lock()) {
-        Option::Some(guard) => print("ready\n"),
-        Option::None => print("busy\n"),
+        Option::Some(guard) => { @(fmt::println) { "ready" }; },
+        Option::None => { @(fmt::println) { "busy" }; },
     }
 }
 
@@ -220,6 +219,7 @@ install a replacement while holding the lock.
 **Example — process the previous value after unlocking**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 import /mem as mem;
 
@@ -229,8 +229,7 @@ fn main() -> void {
         let @guard = m.lock();
         mem::replace(guard.value(), boxed(5))
     };
-    print_i64(unbox(move old));
-    print("\n");
+    @(fmt::println) { unbox(move old) };
 }
 ```
 
@@ -305,17 +304,18 @@ owner releases a permit.
 **Example — transfer a permit to a child**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 
 fn main() -> void {
     let slots = semaphore(1);
     let first = slots.acquire();
     let child = spawn(|| with (p = move first) {
-        print("child\n");
+        @(fmt::println) { "child" };
         drop p;
     });
     let second = slots.acquire();
-    print("parent\n");
+    @(fmt::println) { "parent" };
     join(move child);
 }
 ```
@@ -342,6 +342,7 @@ leaves the caller outside the queue and the available count unchanged.
 **Example — check capacity through two handles**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 import /unwrap;
 
@@ -352,11 +353,11 @@ fn main() -> void {
     let second = peer.try_acquire().unwrap();
     match (slots.try_acquire()) {
         Option::Some(unexpected) => abort(),
-        Option::None => print("full\n"),
+        Option::None => { @(fmt::println) { "full" }; },
     }
     drop first;
     let third = peer.try_acquire().unwrap();
-    print("reserved\n");
+    @(fmt::println) { "reserved" };
 }
 ```
 
@@ -431,6 +432,7 @@ arrival or remove a participant.
 **Example — read a result before a worker overwrites it**
 
 ```some-lang
+import /fmt as fmt;
 import /sync;
 
 fn main() -> void {
@@ -444,12 +446,10 @@ fn main() -> void {
         last
     });
     let last = gate.wait();
-    print_i64(atomic_load(&count));
-    print(" ");
+    let first = atomic_load(&count);
     let _ = gate.wait();
     if (join(move child) == last) { abort(); }
-    print_i64(atomic_load(&count));
-    print("\n");
+    @(fmt::println) { "{} {}", first, atomic_load(&count) };
 }
 ```
 

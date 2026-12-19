@@ -133,6 +133,7 @@ pub struct PointStates {
     common: Option<Arc<BaseState>>,
     scalar_cursor: bool,
     max_entries: usize,
+    widened_guards: BTreeSet<ProgramPoint>,
 }
 
 impl PartialEq for PointStates {
@@ -411,6 +412,38 @@ impl PointStates {
         Ok(())
     }
 
+    pub(super) fn entries_at(&self, point: ProgramPoint) -> Option<usize> {
+        self.records.get(&point).map(|record| record.entries)
+    }
+
+    /// Drop optional branch distinctions before charging the partition
+    /// budget. Keep the coarser domain on all later visits to this point.
+    /// Required tag, frame and callable labels always retain their positions.
+    pub(super) fn join_at(
+        &mut self,
+        point: ProgramPoint,
+        incoming: AbstractState,
+        limit: usize,
+    ) -> bool {
+        let previous = self.load(&point);
+        let mut joined = match &previous {
+            Some(prior) => prior.join(&incoming),
+            None => incoming,
+        };
+        // Keep the optional path product small even with a large budget
+        // for required tags and callable identities.
+        const MAX_GUARDED_ENTRIES: usize = 32;
+        if joined.entry_count() > limit.min(MAX_GUARDED_ENTRIES) {
+            self.widened_guards.insert(point);
+        }
+        if self.widened_guards.contains(&point) {
+            joined = joined.forget_guards();
+        }
+        let changed = previous.is_none_or(|prior| !joined.leq(&prior));
+        self.insert(point, joined);
+        changed
+    }
+
     pub fn insert(&mut self, point: ProgramPoint, state: AbstractState) {
         let previous = self
             .records
@@ -547,7 +580,7 @@ mod tests {
         use crate::analysis::{analyze_body, prepare_body_shape, AnalysisLimits, RoleAllocator};
         for statements in [
             "let @s = 0; while (s < 4) { s += 1; } let pair = (s, s); drop pair;",
-            "let x = 7; let y = move x; print_i64(x);",
+            "let x = 7; let y = move x; let z = x;",
             "let @x = 1; { let p = &mut x; *p = 3; } let y = x;",
             "let @x = 1; let p = &x; let @y = 0; while (y < 4) { y += 1; } x = 3;",
             "let @x = 1; let p = &mut x; let y = move x; *p += 1;",

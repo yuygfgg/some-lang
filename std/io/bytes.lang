@@ -1,4 +1,4 @@
-// Shared POSIX write path for the prelude and the public descriptor API.
+// Shared write path for standard output and the public descriptor API.
 import ./error;
 import ../runtime/task_abi as task;
 

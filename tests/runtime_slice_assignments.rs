@@ -9,8 +9,9 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ResourceErr
 #[test]
 fn overwriting_the_first_record_of_a_view_runs_each_hook_once() {
     let source = r#"
+        import /fmt/raw as out;
         struct Slot { value: i64; }
-        drop(item: &mut Slot) { print_i64((*item).value); }
+        drop(item: &mut Slot) { out::write_i64((*item).value); }
         fn overwrite(items: &mut [Slot], v: i64) -> void {
             items[0] = Slot { value: v };
         }
@@ -18,10 +19,10 @@ fn overwriting_the_first_record_of_a_view_runs_each_hook_once() {
             let @items = [Slot { value: 1 }, Slot { value: 2 }];
             overwrite(&mut items[..], 3);
             overwrite(&mut items[1..], 4);
-            print("|");
-            print_i64(items[0].value);
-            print_i64(items[1].value);
-            print("|");
+            out::write_bytes("|");
+            out::write_i64(items[0].value);
+            out::write_i64(items[1].value);
+            out::write_bytes("|");
             drop items;
         }
     "#;
@@ -31,6 +32,7 @@ fn overwriting_the_first_record_of_a_view_runs_each_hook_once() {
 #[test]
 fn selecting_another_element_preserves_the_vacant_first_element() {
     let source = r#"
+        import /fmt/raw as out;
         struct Slot { value: i64; }
         fn swap(items: &mut [Slot]) -> void {
             let first = move items[0];
@@ -40,8 +42,8 @@ fn selecting_another_element_preserves_the_vacant_first_element() {
         fn main() -> void {
             let @a = [Slot { value: 1 }, Slot { value: 2 }];
             swap(&mut a[..]);
-            print_i64(a[0].value);
-            print_i64(a[1].value);
+            out::write_i64(a[0].value);
+            out::write_i64(a[1].value);
         }
     "#;
     assert_eq!(program::run("swap.lang", source), b"21");
@@ -50,6 +52,7 @@ fn selecting_another_element_preserves_the_vacant_first_element() {
 #[test]
 fn removal_detaches_owned_fields_from_every_enclosing_array_borrow() {
     let source = r#"
+        import /fmt/raw as out;
         struct Entry { key: Box<i64>; value: Box<i64>; }
         fn remove_value(items: &mut Array<Entry>, i: usize) -> Box<i64> {
             let removed = remove(items, i);
@@ -61,14 +64,14 @@ fn removal_detaches_owned_fields_from_every_enclosing_array_borrow() {
         }
         fn drain(items: &mut Array<Entry>) -> void {
             let a = remove_value(&mut *items, 1);
-            print_i64(*a);
+            out::write_i64(*a);
             drop a;
             let (key, value) = remove_pair(&mut *items);
-            print_i64(*value);
+            out::write_i64(*value);
             drop key;
             drop value;
             let b = remove_value(&mut *items, 0);
-            print_i64(*b);
+            out::write_i64(*b);
         }
         fn main() -> void {
             let @items = [
@@ -77,7 +80,7 @@ fn removal_detaches_owned_fields_from_every_enclosing_array_borrow() {
                 Entry { key: boxed(3), value: boxed(6) },
             ];
             drain(&mut items);
-            print_i64(len(&items[..]) as i64);
+            out::write_i64(len(&items[..]) as i64);
         }
     "#;
     assert_eq!(program::run("remove.lang", source), b"5460");
@@ -86,28 +89,29 @@ fn removal_detaches_owned_fields_from_every_enclosing_array_borrow() {
 #[test]
 fn empty_prefix_and_suffix_allow_moves_through_the_other_half() {
     let source = r#"
+        import /fmt/raw as out;
         import /mem;
         import /unwrap;
         fn main() -> void {
             let @items = [Option::Some(boxed(7))];
             let (empty, whole) = split_at(&mut items[..], 0);
             let old = take(&mut whole[0]);
-            print_i64(unbox((move old).unwrap()));
-            print_i64(len(&*empty) as i64);
+            out::write_i64(unbox((move old).unwrap()));
+            out::write_i64(len(&*empty) as i64);
             match (recombine_slices(move empty, move whole)) {
                 Result::Ok(v) => {
                     let (head, tail) = split_at(move v, 1);
                     let old = replace(&mut head[0], Option::Some(boxed(9)));
                     match (move old) {
                         Option::Some(bad) => abort(),
-                        Option::None => print_i64(len(&*tail) as i64),
+                        Option::None => out::write_i64(len(&*tail) as i64),
                     }
                     drop head;
                     drop tail;
                 },
                 Result::Err(pair) => abort(),
             }
-            print_i64(unbox((move items[0]).unwrap()));
+            out::write_i64(unbox((move items[0]).unwrap()));
         }
     "#;
     assert_eq!(program::run("halves.lang", source), b"7009");
@@ -115,13 +119,15 @@ fn empty_prefix_and_suffix_allow_moves_through_the_other_half() {
 
 #[test]
 fn a_surviving_empty_half_still_blocks_relocation_of_the_inline_source() {
-    for (at, other) in [(0, "right"), (2, "left")] {
+    for (at, empty, other) in [(0, "left", "right"), (2, "right", "left")] {
         let source = format!(
-            "fn main() -> void {{
+            "import /fmt/raw as out;
+            fn main() -> void {{
                 let @items: [i64; 2] = [7, 9];
                 let (left, right) = split_at(&mut items[..], {at});
                 drop {other};
                 let moved = move items;
+                out::write_i64(len(&*{empty}) as i64);
             }}"
         );
         let program = program::compile("live_empty_half.lang", &source);

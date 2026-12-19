@@ -16,6 +16,7 @@ const SCRATCH: &str = "gen scratch_mut() -> &mut i64 {\n\
     let @scratch: [i64; 1] = [0];\n\
     let saved = &mut scratch;\n\
     yield &mut (*saved)[0];\n\
+    drop saved;\n\
 }\n";
 
 const EXTERNAL: &str = r#"gen elements(xs: &mut [i64; 2]) -> &mut i64 {
@@ -38,6 +39,7 @@ fn assert_conflict(name: &str, source: &str, operation: &str) {
 #[test]
 fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
     let source = r#"
+        import /fmt/raw as out;
         gen first(xs: &[i64; 2]) -> &i64 { yield &(*xs)[0]; }
         fn main() -> void {
             let xs: [i64; 2] = [3, 5];
@@ -46,7 +48,7 @@ fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
             drop parent;
             let item = next(&mut g);
             match (move item) {
-                Option::Some(child) => print_i64(*child),
+                Option::Some(child) => out::write_i64(*child),
                 Option::None => abort(),
             }
         }
@@ -54,10 +56,16 @@ fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
     assert_eq!(run("shared_yield.lang", source), b"3");
     // The external array owns the elements, so dropping the generator
     // cannot invalidate the yielded shared reference.
-    let early = source.replace("print_i64(*child)", "{ drop g; print_i64(*child); }");
+    let early = source.replace(
+        "out::write_i64(*child)",
+        "{ drop g; out::write_i64(*child); }",
+    );
     assert_eq!(run("drop_source_cursor.lang", &early), b"3");
 
-    let changed = source.replace("print_i64(*child)", "{ drop xs; print_i64(*child); }");
+    let changed = source.replace(
+        "out::write_i64(*child)",
+        "{ drop xs; out::write_i64(*child); }",
+    );
     let program = compile("destroy_lender.lang", &changed);
     let errors = analyze_main(&program, &AnalysisLimits::default()).unwrap_err();
     assert_eq!(errors.len(), 1, "{errors:?}");
@@ -75,13 +83,14 @@ fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
 #[test]
 fn collected_shared_subslices_outlive_the_frame_and_retain_the_input() {
     let source = r#"
+        import /fmt/raw as out;
         import /iter;
         gen parts(xs: &[u8]) -> &[u8] { yield &xs[..1]; yield &xs[1..]; }
         fn main() -> void {
             let @data: Array<u8> = [65, 66];
             let fields = parts(&data[..]).collect();
-            print(fields[0]);
-            print(fields[1]);
+            out::write_bytes(fields[0]);
+            out::write_bytes(fields[1]);
             drop fields;
             data[0] = 42;
         }
@@ -169,6 +178,7 @@ const PHASES: &str = r#"
         yield n;
         let saved = &mut n;
         yield *saved;
+        drop saved;
     }
     fn step(g: &mut Frame<phases>) -> void {
         let item = next(&mut *g);
@@ -268,6 +278,7 @@ fn a_sibling_resume_cannot_replace_the_saved_borrow_origin() {
             let @y = 2;
             let second = &mut y;
             yield *second;
+            drop second;
         }
         fn main() -> void {
             let @g = pending();
@@ -322,7 +333,8 @@ fn unboxing_checks_only_the_selected_frames_saved_borrows() {
         );
     }
     let unrelated = format!(
-        r#"{PHASES}
+        r#"import /fmt/raw as out;
+        {PHASES}
         fn main() -> void {{
             let @g = phases();
             step(&mut g);
@@ -331,7 +343,7 @@ fn unboxing_checks_only_the_selected_frames_saved_borrows() {
             step(&mut *other);
             let moved = unbox(move other);
             let value = boxed(42);
-            print_i64(unbox(move value));
+            out::write_i64(unbox(move value));
         }}
     "#
     );
@@ -401,7 +413,7 @@ fn forwarded_frame_resumes_at_its_saved_state() {
         fn id<T>(x: T) -> T { move x }
         gen mixed(n: i64) -> i64 {
             let @x = 0; yield 1;
-            if (n > 0) { let saved = &mut x; yield *saved; }
+            if (n > 0) { let saved = &mut x; yield *saved; drop saved; }
         }
         fn main() -> void {
             let @g = mixed(1); let a = next(&mut g); drop a;
@@ -415,7 +427,7 @@ fn forwarded_frame_resumes_at_its_saved_state() {
         "let c = next(&mut h); drop c; let v = move h;",
     );
     run("forward_completed.lang", &completed);
-    let abort = source.replace("let saved = &mut x; yield *saved;", "abort();");
+    let abort = source.replace("let saved = &mut x; yield *saved; drop saved;", "abort();");
     let analysis = analyze_main(
         &compile("forward_abort.lang", &abort),
         &AnalysisLimits::default(),
@@ -483,15 +495,16 @@ fn captured_frames_retain_their_lenders() {
 #[test]
 fn returned_array_element_keeps_its_backing_cell() {
     let source = r#"
+        import /fmt/raw as out;
         fn first(a: &mut Array<i64>) -> &mut i64 { &mut a[0] }
         fn main() -> void {
             let @a: Array<i64> = [1, 2]; let r = first(&mut a); let @b = move a;
-            *r = 9; print_i64(b[1]); drop r; print_i64(b[0]);
+            *r = 9; out::write_i64(b[1]); drop r; out::write_i64(b[0]);
         }"#;
     assert_eq!(run("returned_element.lang", source), b"29");
     reject(
         "returned_element_alias.lang",
-        &source.replace("print_i64(b[1]);", "print_i64(b[0]);"),
+        &source.replace("out::write_i64(b[1]);", "out::write_i64(b[0]);"),
     );
 }
 
@@ -540,7 +553,8 @@ fn scratch_box_handle_move_and_unbox_follow_payload_addresses() {
 #[test]
 fn scratch_completed_inline_frame_moves_and_runs() {
     let text = format!(
-        "{SCRATCH}\
+        "import /fmt/raw as out;\n\
+         {SCRATCH}\
          fn main() -> void {{\n\
              let @g = scratch_mut();\n\
              let a = next(&mut g);\n\
@@ -549,7 +563,7 @@ fn scratch_completed_inline_frame_moves_and_runs() {
              drop b;\n\
              let @h = move g;\n\
              drop h;\n\
-             print_i64(7);\n\
+             out::write_i64(7);\n\
          }}\n"
     );
     assert_eq!(run("scratch_completed_move.lang", &text), b"7");
@@ -566,19 +580,20 @@ const EACH_MUT: &str = "gen each_mut(xs: &mut [u8]) -> &mut u8 {\n\
 #[test]
 fn external_lender_only_frame_moves_between_yields() {
     let text = format!(
-        "{EACH_MUT}\
+        "import /fmt/raw as out;\n\
+         {EACH_MUT}\
          fn main() -> void {{\n\
              let @values: [u8; 3] = [1, 2, 3];\n\
              let @g = each_mut(&mut values[..]);\n\
              let a = next(&mut g);\n\
-             match (move a) {{ Option::Some(v) => {{ print_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
+             match (move a) {{ Option::Some(v) => {{ out::write_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
              let @h = move g;\n\
              let b = next(&mut h);\n\
-             match (move b) {{ Option::Some(v) => {{ print_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
+             match (move b) {{ Option::Some(v) => {{ out::write_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
              let c = next(&mut h);\n\
-             match (move c) {{ Option::Some(v) => {{ print_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
+             match (move c) {{ Option::Some(v) => {{ out::write_i64((*v) as i64); *v += 10; }}, Option::None => {{}} }}\n\
              drop h;\n\
-             print_i64((values[0] as i64) + (values[1] as i64) + (values[2] as i64));\n\
+             out::write_i64((values[0] as i64) + (values[1] as i64) + (values[2] as i64));\n\
          }}\n"
     );
     assert_eq!(run("external_lender_move.lang", &text), b"12336");
@@ -587,7 +602,8 @@ fn external_lender_only_frame_moves_between_yields() {
 #[test]
 fn external_lender_box_handle_and_unbox_are_allowed_while_suspended() {
     let text = format!(
-        "{EACH_MUT}\
+        "import /fmt/raw as out;\n\
+         {EACH_MUT}\
          fn main() -> void {{\n\
              let @values: [u8; 3] = [4, 5, 6];\n\
              let @b = boxed(each_mut(&mut values[..]));\n\
@@ -596,7 +612,7 @@ fn external_lender_box_handle_and_unbox_are_allowed_while_suspended() {
              let @c = move b;\n\
              let @d = unbox(move c);\n\
              let e = next(&mut d);\n\
-             match (move e) {{ Option::Some(v) => {{ print_i64((*v) as i64); }}, Option::None => {{}} }}\n\
+             match (move e) {{ Option::Some(v) => {{ out::write_i64((*v) as i64); }}, Option::None => {{}} }}\n\
              drop d;\n\
          }}\n"
     );
@@ -609,20 +625,22 @@ const MIXED: &str = "gen mixed(n: i64) -> i64 {\n\
     if (n > 0) {\n\
         let saved = &mut x;\n\
         yield *saved;\n\
+        drop saved;\n\
     }\n\
 }\n";
 
 #[test]
 fn mixed_generator_moves_in_states_without_a_self_borrow() {
     let text = format!(
-        "{MIXED}\
+        "import /fmt/raw as out;\n\
+         {MIXED}\
          fn main() -> void {{\n\
              let @g = mixed(1);\n\
              let a = next(&mut g);\n\
-             match (move a) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{}} }}\n\
+             match (move a) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{}} }}\n\
              let @h = move g;\n\
              let b = next(&mut h);\n\
-             match (move b) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{}} }}\n\
+             match (move b) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{}} }}\n\
              let c = next(&mut h);\n\
              drop c;\n\
              let @i = move h;\n\
@@ -659,15 +677,16 @@ fn mixed_generator_rejects_a_move_from_the_self_borrowing_yield_state() {
 #[test]
 fn mixed_generator_completion_cleanup_is_observable_once() {
     let text = format!(
-        "{MIXED}\
+        "import /fmt/raw as out;\n\
+         {MIXED}\
          fn main() -> void {{\n\
              let @g = mixed(1);\n\
              let a0 = next(&mut g);\n\
              let a1 = next(&mut g);\n\
              let a2 = next(&mut g);\n\
              let a3 = next(&mut g);\n\
-             match (move a2) {{ Option::Some(v) => {{ print_i64(v + 100); }}, Option::None => {{ print_i64(-1); }} }}\n\
-             match (move a3) {{ Option::Some(v) => {{ print_i64(v + 100); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             match (move a2) {{ Option::Some(v) => {{ out::write_i64(v + 100); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
+             match (move a3) {{ Option::Some(v) => {{ out::write_i64(v + 100); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
              drop a0;\n\
              drop a1;\n\
              let @h = move g;\n\
@@ -739,7 +758,8 @@ fn external_yield_allows_the_suspended_move_while_the_item_is_live() {
 #[test]
 fn external_yield_allows_reentry_after_the_item_is_dropped() {
     let text = format!(
-        "{EACH_MUT}\
+        "import /fmt/raw as out;\n\
+         {EACH_MUT}\
          fn main() -> void {{\n\
              let @values: [u8; 3] = [7, 8, 9];\n\
              let @g = each_mut(&mut values[..]);\n\
@@ -747,7 +767,7 @@ fn external_yield_allows_reentry_after_the_item_is_dropped() {
              drop a;\n\
              let @h = move g;\n\
              let b = next(&mut h);\n\
-             match (move b) {{ Option::Some(v) => {{ print_i64((*v) as i64); }}, Option::None => {{}} }}\n\
+             match (move b) {{ Option::Some(v) => {{ out::write_i64((*v) as i64); }}, Option::None => {{}} }}\n\
              drop h;\n\
          }}\n"
     );
@@ -756,7 +776,8 @@ fn external_yield_allows_reentry_after_the_item_is_dropped() {
 
 #[test]
 fn early_return_before_a_later_yield_completes_once() {
-    let text = "import /unwrap;\ngen early(stop: bool) -> i64 {\n\
+    let text = "import /fmt/raw as out;\n\
+        import /unwrap;\ngen early(stop: bool) -> i64 {\n\
         if (stop) { return; }\n\
         yield 5;\n\
     }\n\
@@ -764,8 +785,8 @@ fn early_return_before_a_later_yield_completes_once() {
         let @g = early(true);\n\
         let a = next(&mut g);\n\
         let b = next(&mut g);\n\
-        print_i64((move a).unwrap_or(-1));\n\
-        print_i64((move b).unwrap_or(-1));\n\
+        out::write_i64((move a).unwrap_or(-1));\n\
+        out::write_i64((move b).unwrap_or(-1));\n\
         let @h = move g;\n\
         drop h;\n\
     }\n";

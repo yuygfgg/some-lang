@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /sqlite as db;
 import ./query as sql;
 import /unwrap;
@@ -14,5 +15,5 @@ fn read(wanted: i64) -> Result<i64, db::SqliteError> {
 }
 
 fn main() -> void {
-    print_i64(read(2).unwrap());
+    out::write_i64(read(2).unwrap());
 }

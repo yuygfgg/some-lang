@@ -275,14 +275,15 @@ fn equivalent_literal_calls_reuse_the_same_context() {
     let checked = program::checked(
         "literal_calls.lang",
         r#"
+        import /fmt/raw as out;
         fn choose(a: &[u8], b: &[u8]) -> &[u8] {
             if (len(a) == 0) { b } else { a }
         }
         fn main() -> void {
             let kept = choose("a", "b");
-            print(choose("c", "d"));
-            print(choose("", "e"));
-            print(kept);
+            out::write_bytes(choose("c", "d"));
+            out::write_bytes(choose("", "e"));
+            out::write_bytes(kept);
         }
         "#,
     );

@@ -196,6 +196,7 @@ fn outstanding_group_loan_prevents_recombination() {
              let (@a, @b) = split_rows(matrix_rows(&mut m), 1);\n\
              let cell = element_mut(&mut a, 0, 0);\n\
              let @whole = combine(move a, move b);\n\
+             *cell = 7;\n\
              abort();\n\
          }}\n"
     );

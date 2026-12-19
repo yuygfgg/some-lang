@@ -56,15 +56,16 @@ def generate(args) -> Path:
             else:
                 value = left * index * right
             total += value
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let @s: i64 = 0;
     let @i: i64 = 0;
     while (i < {count}) {{
         s += ({left} * i {op} {right});
         i += 1;
     }}
-    print_i64(s);
-    print("\\n");
+    out::write_i64(s);
+    out::write_bytes("\\n");
 }}
 """.format(count=count, left=left, op=op, right=right)
         emit("arith_%d" % k, source, "%d\n" % total)
@@ -74,6 +75,7 @@ def generate(args) -> Path:
         pushes = [rng.randint(-9, 9) for _ in range(rng.randint(0, 4))]
         values = list(initial)
         lines = [
+            "import /fmt/raw as out;",
             "fn main() -> void {",
             "    let @a: Array<i64> = [" + ", ".join(map(str, initial)) + "];",
         ]
@@ -88,12 +90,12 @@ def generate(args) -> Path:
         reads = [rng.randrange(len(values)) for _ in range(min(3, len(values)))]
         expected = []
         if removed is not None:
-            lines.append('    print_i64(r); print(" ");')
+            lines.append('    out::write_i64(r); out::write_bytes(" ");')
             expected.append(str(removed))
         for index in reads:
-            lines.append('    print_i64(a[%d]); print(" ");' % index)
+            lines.append('    out::write_i64(a[%d]); out::write_bytes(" ");' % index)
             expected.append(str(values[index]))
-        lines.append('    print_i64(len(&a[..]) as i64); print("\\n");')
+        lines.append('    out::write_i64(len(&a[..]) as i64); out::write_bytes("\\n");')
         expected.append(str(len(values)))
         lines.append("}")
         emit("array_%d" % k, "\n".join(lines), " ".join(expected) + "\n")
@@ -103,12 +105,13 @@ def generate(args) -> Path:
         values = [rng.randint(-9, 9) for _ in range(count)]
         low = rng.randint(0, count - 1)
         high = rng.randint(low + 1, count)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let @a: [i64; {count}] = [{values}];
     let @s: i64 = 0;
     for (v in &a[{low}..{high}]) {{ s += *v; }}
     a[{low}] = {first}+10;
-    print_i64(s); print(" "); print_i64(a[{low}]); print("\\n");
+    out::write_i64(s); out::write_bytes(" "); out::write_i64(a[{low}]); out::write_bytes("\\n");
 }}
 """.format(
             count=count,
@@ -126,7 +129,8 @@ def generate(args) -> Path:
     def matching(k: int) -> None:
         x = rng.randint(0, 5)
         y = rng.randint(0, 5)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let t = ({x}, {y});
     let r = match (t) {{
         (0, _) => 100,
@@ -134,7 +138,7 @@ def generate(args) -> Path:
         (2, b) => b + 10,
         (a, b) => a * b,
     }};
-    print_i64(r); print("\\n");
+    out::write_i64(r); out::write_bytes("\\n");
 }}
 """.format(x=x, y=y)
         if x == 0:
@@ -151,13 +155,14 @@ def generate(args) -> Path:
         value = rng.randint(-5, 5)
         present = rng.random() < 0.5
         source_value = "Option::Some(%d)" % value if present else "Option::None"
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let o: Option<i64> = {source_value};
     match (o) {{
-        Option::Some(x) => {{ print_i64(x * 2); }},
-        Option::None => {{ print_i64(-1); }},
+        Option::Some(x) => {{ out::write_i64(x * 2); }},
+        Option::None => {{ out::write_i64(-1); }},
     }}
-    print("\\n");
+    out::write_bytes("\\n");
 }}
 """.format(source_value=source_value)
         emit("opt_%d" % k, source, "%d\n" % ((value * 2) if present else -1))
@@ -168,12 +173,13 @@ def generate(args) -> Path:
         use_ok = rng.random() < 0.5
         argument = "true" if use_ok else "false"
         expected = value + increment if use_ok else -1
-        source = """enum E {{ Bad }}
+        source = """import /fmt/raw as out;
+enum E {{ Bad }}
 fn get(ok: bool) -> Result<i64, E> {{ if (ok) {{ Result::Ok({value}) }} else {{ Result::Err(E::Bad) }} }}
 fn add(ok: bool) -> Result<i64, E> {{ let v = get(ok)?; Result::Ok(v + {increment}) }}
 fn main() -> void {{
-    match (add({argument})) {{ Result::Ok(v) => {{ print_i64(v); }}, Result::Err(e) => {{ drop e; print_i64(-1); }} }}
-    print("\\n");
+    match (add({argument})) {{ Result::Ok(v) => {{ out::write_i64(v); }}, Result::Err(e) => {{ drop e; out::write_i64(-1); }} }}
+    out::write_bytes("\\n");
 }}
 """.format(value=value, increment=increment, argument=argument)
         emit("res_%d" % k, source, "%d\n" % expected)
@@ -184,16 +190,17 @@ fn main() -> void {{
         increment = rng.randint(1, 4)
         times = rng.randint(1, 5)
         argument = rng.randint(0, 9)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let offset = {base};
     let add = |v: i64| v + offset;
     let @next = || with (count = {count}) {{
         count += {increment};
         count
     }};
-    print_i64(add({argument})); print(" ");
-    let @i=0; while (i < {times}) {{ print_i64(next()); print(" "); i += 1; }}
-    print("\\n");
+    out::write_i64(add({argument})); out::write_bytes(" ");
+    let @i=0; while (i < {times}) {{ out::write_i64(next()); out::write_bytes(" "); i += 1; }}
+    out::write_bytes("\\n");
 }}
 """.format(
             base=base, count=count, increment=increment, times=times, argument=argument
@@ -206,7 +213,8 @@ fn main() -> void {{
         start = rng.randint(0, 9)
         count = rng.randint(0, 6)
         step = rng.randint(1, 4)
-        source = """gen counter(start: i64, n: i64) -> i64 {{
+        source = """import /fmt/raw as out;
+gen counter(start: i64, n: i64) -> i64 {{
     let @i: i64 = 0;
     let @v: i64 = start;
     while (i < n) {{
@@ -217,8 +225,8 @@ fn main() -> void {{
 }}
 fn main() -> void {{
     let @g = counter({start}, {count});
-    for (v in &mut g) {{ print_i64(v); print(" "); }}
-    print("\\n");
+    for (v in &mut g) {{ out::write_i64(v); out::write_bytes(" "); }}
+    out::write_bytes("\\n");
 }}
 """.format(start=start, count=count, step=step)
         outputs = [str(start + step * index) for index in range(count)]
@@ -228,21 +236,23 @@ fn main() -> void {{
     def boxed(k: int) -> None:
         value = rng.randint(-9, 9)
         delta = rng.randint(-5, 5)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let @b = boxed({value});
     *b += {delta};
     let p = unbox(move b);
-    print_i64(p); print("\\n");
+    out::write_i64(p); out::write_bytes("\\n");
 }}
 """.format(value=value, delta=delta)
         emit("box_%d" % k, source, "%d\n" % (value + delta))
 
     def parse(k: int) -> None:
         value = rng.randint(-1000, 1000)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let r = parse_i64("{value}");
-    match (r) {{ Result::Ok(x) => {{ print_i64(x); }}, Result::Err(e) => {{ drop e; print_i64(-999); }} }}
-    print("\\n");
+    match (r) {{ Result::Ok(x) => {{ out::write_i64(x); }}, Result::Err(e) => {{ drop e; out::write_i64(-999); }} }}
+    out::write_bytes("\\n");
 }}
 """.format(value=value)
         emit("parse_%d" % k, source, "%d\n" % value)
@@ -254,14 +264,15 @@ fn main() -> void {{
         row = rng.randrange(rows)
         column = rng.randrange(columns)
         increment = rng.randint(1, 9)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let @m = matrix_from_values({rows}, {columns}, [{values}]);
     let @view = matrix_rows(&mut m);
-    print_i64(row_count(&view) as i64); print(" ");
-    print_i64(column_count(&view) as i64); print(" ");
+    out::write_i64(row_count(&view) as i64); out::write_bytes(" ");
+    out::write_i64(column_count(&view) as i64); out::write_bytes(" ");
     let cell = element_mut(&mut view, {row}, {column});
     *cell += {increment};
-    print_i64(*cell); print("\\n");
+    out::write_i64(*cell); out::write_bytes("\\n");
     drop cell;
 }}
 """.format(
@@ -282,17 +293,18 @@ fn main() -> void {{
         count = rng.randint(2, 8)
         values = [rng.randint(-9, 9) for _ in range(count)]
         index = rng.randint(0, count)
-        source = """fn main() -> void {{
+        source = """import /fmt/raw as out;
+fn main() -> void {{
     let @a: [i64; {count}] = [{values}];
     let whole = &mut a[..];
     let (l, r) = split_at(move whole, {index});
-    print_i64(len(&(*l)[..]) as i64); print(" ");
-    print_i64(len(&(*r)[..]) as i64); print(" ");
+    out::write_i64(len(&(*l)[..]) as i64); out::write_bytes(" ");
+    out::write_i64(len(&(*r)[..]) as i64); out::write_bytes(" ");
     match (recombine_slices(move l, move r)) {{
-        Result::Ok(@j) => {{ print_i64((*j)[{last}]); drop j; }},
-        Result::Err((x, y)) => {{ drop x; drop y; print_i64(-1); }},
+        Result::Ok(@j) => {{ out::write_i64((*j)[{last}]); drop j; }},
+        Result::Err((x, y)) => {{ drop x; drop y; out::write_i64(-1); }},
     }}
-    print("\\n");
+    out::write_bytes("\\n");
 }}
 """.format(
             count=count,

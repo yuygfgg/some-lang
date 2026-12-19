@@ -42,14 +42,15 @@ fn output(text: &str) -> Vec<u8> {
 #[test]
 fn cas_observes_old_values_on_both_paths() {
     let source = r#"
+import /fmt/raw as out;
 import /unwrap;
 fn main() -> void {
     let x: Atomic<i64> = atomic(2);
-    print_i64(atomic_exchange(&x, 3));
-    print_i64(atomic_compare_exchange(&x, 3, 8).unwrap());
-    print_i64(atomic_compare_exchange(&x, 3, 9).unwrap_err());
-    print_i64(atomic_fetch_sub(&x, 1));
-    print_i64(atomic_load(&x));
+    out::write_i64(atomic_exchange(&x, 3));
+    out::write_i64(atomic_compare_exchange(&x, 3, 8).unwrap());
+    out::write_i64(atomic_compare_exchange(&x, 3, 9).unwrap_err());
+    out::write_i64(atomic_fetch_sub(&x, 1));
+    out::write_i64(atomic_load(&x));
     let flag = atomic(false);
     atomic_store(&flag, true);
     if (!atomic_load(&flag)) { abort(); }
@@ -68,6 +69,7 @@ fn fetch_arithmetic_aborts_on_signed_overflow_and_unsigned_underflow() {
 #[test]
 fn publish_makes_the_updated_payload_available_to_another_handle() {
     let src = r#"
+import /fmt/raw as out;
 import /unwrap;
 fn main() -> void {
     let first = shared(4);
@@ -81,7 +83,7 @@ fn main() -> void {
     publish(move writer);
     release(move first);
     let @reader = try_claim(&other).unwrap();
-    { let p = claim_mut(&mut reader); print_i64(*p); }
+    { let p = claim_mut(&mut reader); out::write_i64(*p); }
     release(move other);
     publish(move reader);
 }"#;
@@ -95,12 +97,13 @@ fn a_self_borrowing_frame_can_be_published_and_resumed_in_place() {
         let @claim = try_claim(&group).unwrap();
         {
             let frame = claim_mut(&mut claim);
-            print_i64(next(&mut *frame).unwrap());
+            out::write_i64(next(&mut *frame).unwrap());
         }
         publish(move claim);
     }"#;
     let source = format!(
         r#"
+import /fmt/raw as out;
 import /unwrap;
 gen counter() -> i64 {{
     let @cell: i64 = 8;
@@ -122,6 +125,7 @@ fn main() -> void {{
 #[test]
 fn a_live_yielded_loan_blocks_publication() {
     let src = r#"
+import /fmt/raw as out;
 import /unwrap;
 gen scratch() -> &mut i64 {
     let @cell: i64 = 8;
@@ -139,7 +143,7 @@ fn main() -> void {
         }
     };
     publish(move claim);
-    print_i64(*item);
+    out::write_i64(*item);
 }"#;
     let program = compile_source("yield.lang", src).unwrap();
     let main = program.body_of[&program.entry_main().unwrap().def_id];
@@ -162,13 +166,14 @@ fn main() -> void {
 #[test]
 fn parent_and_child_increment_the_same_cell() {
     let src = r#"
+import /fmt/raw as out;
 fn main() -> void {
     let count: Atomic<i64> = atomic(0);
     let task = spawn(|| with (p = &count) atomic_fetch_add(p, 1));
     let first = atomic_fetch_add(&count, 1);
     let second = join(move task);
-    print_i64(first + second);
-    print_i64(atomic_load(&count));
+    out::write_i64(first + second);
+    out::write_i64(atomic_load(&count));
 }"#;
     assert_eq!(output(src), b"12");
 
@@ -331,6 +336,7 @@ fn trial() -> i64 {
 #[test]
 fn a_generic_claim_can_lend_an_array_field_to_an_update_callback() {
     let source = r#"
+import /fmt/raw as out;
 import /unwrap;
 struct Map<K, V> { entries: Array<(K, V)>; }
 
@@ -362,7 +368,7 @@ fn main() -> void {
             *v += 1;
             *v
         }).unwrap();
-        print_i64(count);
+        out::write_i64(count);
     }
 }
 "#;

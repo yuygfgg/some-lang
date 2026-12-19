@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crate::analysis::limits::{AnalysisLimits, LimitKind};
 use crate::analysis::prepare::{
-    prepare_body_shape_with_constants, PrepareError, PreparedBodyShapeTable, RoleAllocator,
+    prepare_body_layout, PrepareError, PreparedBodyShapeTable, RoleAllocator,
 };
 use crate::analysis::solver::{analyze_program_with_constants, AnalysisFailure, ProgramAnalysis};
 use crate::analysis::specialization::{
@@ -628,12 +628,12 @@ fn analyze_root(
         )]);
     }
 
-    check_specializations(
+    let specializations = check_specializations(
         program,
         body_id,
         SpecializationLimits::from_analysis(limits),
     )?;
-    let mut prepared = prepare_program(program)?;
+    let mut prepared = prepare_program(program, &specializations)?;
     let bodies: BTreeMap<BodyId, TypedBody> = program
         .bodies
         .iter()
@@ -715,6 +715,7 @@ fn analyze_root(
     };
     if analysis.bad {
         let mut failures = BTreeMap::new();
+        let mut witnesses = BTreeMap::new();
         for (_, data) in analysis.contexts.iter() {
             let owner = bodies.get(&data.key().body);
             for (point, reason) in &data.bad_reasons {
@@ -766,6 +767,13 @@ fn analyze_root(
                         continue;
                     }
                 }
+                if let Some(body) = owner {
+                    witnesses.entry((span, reason.code)).or_insert((
+                        body,
+                        *point,
+                        reason.origin.map(|(site, _)| site),
+                    ));
+                }
                 failures
                     .entry((span, reason.code, reason.message.as_str(), reason.note))
                     .or_insert_with(BTreeSet::new)
@@ -803,6 +811,19 @@ fn analyze_root(
                 }
                 if let Some(note) = note {
                     diagnostic = diagnostic.with_note(note);
+                }
+                if let Some((body, point, origin)) = witnesses.remove(&(span, code)) {
+                    if let Some(note) = crate::mir::symbolic::counterexample(
+                        body,
+                        &types,
+                        &program.constants,
+                        &program.cleanup_sets,
+                        &program.sources,
+                        point,
+                        (code, origin),
+                    ) {
+                        diagnostic = diagnostic.with_note(note);
+                    }
                 }
                 diagnostic
             })
@@ -978,6 +999,7 @@ fn preparation_diagnostics(program: &CompiledProgram, error: PreparationError) -
 
 pub(crate) fn prepare_program(
     program: &CompiledProgram,
+    specializations: &SpecializationTable,
 ) -> Result<PreparedBodyShapeTable, Vec<Diagnostic>> {
     let mut allocator = RoleAllocator::new();
     let mut prepared = PreparedBodyShapeTable::new();
@@ -995,13 +1017,23 @@ pub(crate) fn prepare_program(
     }
     let bodies: BTreeMap<BodyId, &TypedBody> =
         program.bodies.iter().map(|body| (body.id, body)).collect();
+    let proofs = crate::mir::symbolic::ProofSession::default();
+    // Keep a layout for every imported body. Only run optional index
+    // queries for reachable specializations. A foreign callback can enter
+    // a body outside the ordinary call graph, so include all bodies then.
+    let has_callbacks = prepared
+        .foreign_callbacks
+        .iter()
+        .any(|&id| specializations.states(id).is_some());
     for body in bodies.into_values() {
-        match prepare_body_shape_with_constants(
+        let refine = has_callbacks || specializations.states(body.id).is_some();
+        match prepare_body_layout(
             body,
             &program.types,
             &program.definitions,
             Some(&program.constants),
             &mut allocator,
+            refine.then_some(&proofs),
         ) {
             Ok(shape) => {
                 prepared.insert(shape);

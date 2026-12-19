@@ -18,11 +18,7 @@ use some_lang::runtime::{
 use some_lang::types::RefMode;
 
 fn main_body(program: &CompiledProgram) -> BodyId {
-    let main = program
-        .definitions
-        .value("main")
-        .expect("main declaration")
-        .def_id;
+    let main = program.entry_main().expect("main declaration").def_id;
     *program.body_of.get(&main).expect("main body")
 }
 
@@ -93,16 +89,17 @@ fn references(values: &[ObservedValue]) -> Vec<RefObs> {
         .collect()
 }
 
-const SPLIT_USES: &str = "fn main() -> void {\n\
+const SPLIT_USES: &str = "import /fmt/raw as out;\n\
+fn main() -> void {\n\
     let @a: [i64; 3] = [10, 20, 30];\n\
     let (head, tail) = split_at(&mut a[..], 1);\n\
-    print_i64(len(&*head) as i64);\n\
-    print_i64(len(&*tail) as i64);\n\
-    print_i64((*head)[0]);\n\
-    print_i64((*tail)[0]);\n\
-    print_i64((*tail)[1]);\n\
+    out::write_i64(len(&*head) as i64);\n\
+    out::write_i64(len(&*tail) as i64);\n\
+    out::write_i64((*head)[0]);\n\
+    out::write_i64((*tail)[0]);\n\
+    out::write_i64((*tail)[1]);\n\
     drop head;\n\
-    print_i64(len(&*tail) as i64);\n\
+    out::write_i64(len(&*tail) as i64);\n\
     drop tail;\n\
 }\n";
 
@@ -114,16 +111,18 @@ fn split_at_prefix_and_suffix_have_exact_lengths_contents_and_independent_use() 
 
 #[test]
 fn split_at_zero_and_len_keep_empty_half_metadata() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+    fn inspect(full: &mut [i64], empty: &mut [i64]) -> never { abort() }\n\
+    fn main() -> void {\n\
         let @a: [i64; 3] = [1, 2, 3];\n\
         let (empty, all) = split_at(&mut a[..], 0);\n\
-        print_i64(len(&*empty) as i64);\n\
-        print_i64(len(&*all) as i64);\n\
+        out::write_i64(len(&*empty) as i64);\n\
+        out::write_i64(len(&*all) as i64);\n\
         drop empty;\n\
         let (all2, empty2) = split_at(move all, 3);\n\
-        print_i64(len(&*all2) as i64);\n\
-        print_i64(len(&*empty2) as i64);\n\
-        abort();\n\
+        out::write_i64(len(&*all2) as i64);\n\
+        out::write_i64(len(&*empty2) as i64);\n\
+        inspect(move all2, move empty2);\n\
     }\n";
     let (outcome, observed) = run_checked("slice_split_edges.lang", source);
     assert_eq!(aborted(&outcome), AbortReasonKind::SourceAbort);
@@ -153,14 +152,15 @@ fn split_at_zero_and_len_keep_empty_half_metadata() {
 
 #[test]
 fn dropping_one_half_then_the_other_restores_source_reborrow() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+    fn main() -> void {\n\
         let @a: [i64; 3] = [1, 2, 3];\n\
         let (head, tail) = split_at(&mut a[..], 1);\n\
         drop head;\n\
-        print_i64(len(&*tail) as i64);\n\
+        out::write_i64(len(&*tail) as i64);\n\
         drop tail;\n\
         let again = &mut a[..];\n\
-        print_i64(len(&*again) as i64);\n\
+        out::write_i64(len(&*again) as i64);\n\
         drop again;\n\
     }\n";
     let (outcome, _) = run_checked("slice_split_reborrow.lang", source);
@@ -169,13 +169,14 @@ fn dropping_one_half_then_the_other_restores_source_reborrow() {
 
 #[test]
 fn both_half_borrows_are_allowed_but_source_reborrow_and_move_are_rejected() {
-    let disjoint = "fn main() -> void {\n\
+    let disjoint = "import /fmt/raw as out;\n\
+    fn main() -> void {\n\
         let @a: [i64; 3] = [1, 2, 3];\n\
         let (head, tail) = split_at(&mut a[..], 1);\n\
         let h = &mut *head;\n\
         let t = &mut *tail;\n\
-        print_i64(len(&*h) as i64);\n\
-        print_i64(len(&*t) as i64);\n\
+        out::write_i64(len(&*h) as i64);\n\
+        out::write_i64(len(&*t) as i64);\n\
         drop h;\n\
         drop t;\n\
         drop head;\n\
@@ -246,7 +247,8 @@ fn both_half_borrows_are_allowed_but_source_reborrow_and_move_are_rejected() {
         (1, "tail", "head"),
     ] {
         let prefix = format!(
-            "fn main() -> void {{
+            "import /fmt/raw as out;
+        fn main() -> void {{
             let @a: Array<i64> = [1, 2, 3];
             let (head, tail) = split_at(&mut a[..], {boundary});
             drop {released};
@@ -258,8 +260,9 @@ fn both_half_borrows_are_allowed_but_source_reborrow_and_move_are_rejected() {
             &AnalysisLimits::default()
         )
         .is_err());
-        let valid =
-            format!("{prefix} print_i64(len(&*{surviving}) as i64); drop {surviving}; drop b; }}");
+        let valid = format!(
+            "{prefix} out::write_i64(len(&*{surviving}) as i64); drop {surviving}; drop b; }}"
+        );
         let expected: &[u8] = if boundary == 1 { b"2" } else { b"0" };
         assert_eq!(
             returned_output(&run_checked("released_split_half.lang", &valid).0),

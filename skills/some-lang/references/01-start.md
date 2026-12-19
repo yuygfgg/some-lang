@@ -6,7 +6,7 @@ The program is built in three steps. First compute the contribution of a single 
 
 ## 1.1 Preparing the Compiler
 
-If `some-lang` is already installed, create `main.lang` in an empty directory and start with the next section. Building the compiler from source requires Rust and Cargo. With rustup, you can select the toolchain from the repository's `rust-toolchain.toml`. Run the following commands in the repository root.
+If `some-lang` is already installed, create `main.lang` in an empty directory and start with the next section. Building the compiler from source requires Rust, Cargo, the Z3 development library (4.13.3 or later) and `pkg-config`. See [Toolchain](../../../docs/cli.md#toolchain) for installation details. With rustup, you can select the toolchain from the repository's `rust-toolchain.toml`. Run the following commands in the repository root.
 
 | Need | Command in the repository root |
 | --- | --- |
@@ -29,8 +29,10 @@ cd "$practice"
 Save the following program as `main.lang`. It produces the same output as `print("Hello, world!")` in Python.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
-    print("Hello, world!\n");
+    @(fmt::println) { "Hello, world!" };
 }
 ```
 
@@ -50,9 +52,9 @@ some-lang build main.lang -o hello
 Hello, world!
 ```
 
-The program starts executing at the `main` function. The keyword `fn` introduces a function definition; the empty parentheses after the function name indicate that it takes no arguments, and `void` after the arrow indicates that it returns no computed result. The function body is written in braces and here contains a single call to `print`.
+The program starts in `main`. The keyword `fn` introduces a function. The empty parentheses mean that `main` takes no arguments. The return type `void` means that the function returns no computed result. Braces enclose the function body.
 
-Python's `print` adds a newline by default. some-lang's `print` writes the bytes passed to it verbatim, so the string ends with a newline character `\n`. If `print` is called twice in succession and the first string does not end with a newline, both outputs appear on the same line.
+`import /fmt as fmt;` makes the [formatting module](../../../std/fmt/README.md) available under the name `fmt`. The compiler expands `@(fmt::println) { "Hello, world!" }` into code that writes the text and a newline. You can put a value or an expression between the braces.
 
 With the native backend enabled, `build` can also produce a standalone executable. Both `run` and `build` check the source first. Because compile-time transformations and their C dependencies may execute during checking, verify that the source and dependencies are trusted before compiling.
 
@@ -73,6 +75,8 @@ def contribution(x):
 The corresponding some-lang program follows. Save it as a new `main.lang`; after running it, you will see the sum of the two calls.
 
 ```some-lang
+import /fmt as fmt;
+
 fn contribution(x: i64) -> i64 {
     if (x >= 0) { x } else { 0 }
 }
@@ -80,8 +84,7 @@ fn contribution(x: i64) -> i64 {
 fn main() -> void {
     let good = contribution(12);
     let bad = contribution(-2);
-    print_i64(good + bad);
-    print("\n");
+    @(fmt::println) { good + bad };
 }
 ```
 
@@ -106,7 +109,7 @@ In some-lang, if the final expression of a block has no semicolon, its value is 
 
 Change `{ x }` to `{ x; }` and run `some-lang check main.lang`. The compiler rejects `x;` because the statement leaves an integer unused. An expression statement must produce `void` or diverge. To discard a value deliberately, write `let _ = x;`. That block now produces `void`, so the other branch must also produce `void` or diverge.
 
-`print_i64` writes an integer in decimal, and `print` writes bytes. Both terminate the program if output fails. Chapter 7 explains how to handle recoverable output errors.
+Here `@(fmt::println)` writes the sum in decimal. A write error terminates the program. [Chapter 7](07-io.md) explains how to handle write errors.
 
 ## 1.4 Iterating over an Array and Accumulating
 
@@ -123,6 +126,8 @@ In some-lang, a variable declared with ordinary `let` cannot be reassigned. The 
 Writing the loop as a function lets the caller specify the array range to summarize.
 
 ```some-lang
+import /fmt as fmt;
+
 fn contribution(x: i64) -> i64 {
     if (x >= 0) { x } else { 0 }
 }
@@ -137,10 +142,8 @@ fn total(xs: &[i64]) -> i64 {
 
 fn main() -> void {
     let readings = [12, -2, 7, 0, 9];
-    print_i64(total(&readings[..]));
-    print("\n");
-    print_i64(total(&[]));
-    print("\n");
+    @(fmt::println) { total(&readings[..]) };
+    @(fmt::println) { total(&[]) };
 }
 ```
 
@@ -168,6 +171,8 @@ The second call passes an empty slice, so the loop body never executes and the f
 Computing the average also requires the number of valid readings. In the table above, -2 and 0 both contribute 0 to the sum, but only the latter should count. `contribution`'s return value can no longer distinguish these cases, so the decision to count must be based on the original reading.
 
 ```some-lang
+import /fmt as fmt;
+
 fn summarize(xs: &[i64]) -> (usize, i64) {
     let @count: usize = 0;
     let @sum = 0;
@@ -182,10 +187,7 @@ fn summarize(xs: &[i64]) -> (usize, i64) {
 
 fn main() -> void {
     let (n, total) = summarize(&[12, -2, 7, 0, 9]);
-    print_i64(n as i64);
-    print(" ");
-    print_i64(total);
-    print("\n");
+    @(fmt::println) { "{} {}", n, total };
 }
 ```
 
@@ -195,7 +197,7 @@ fn main() -> void {
 
 `(count, sum)` combines two values into a **tuple**. The return type `(usize, i64)` specifies the type of each component. At the call site, `let (n, total)` destructures the tuple in the same order, binding the first component to `n` and the second to `total`.
 
-The count, like an array length, uses the non-negative integer type `usize`. Because `print_i64` accepts `i64`, it must be converted explicitly with `as i64` before printing.
+The count, like an array length, has type `usize`. The first `{}` in the format string displays `n`. The second displays `total`. The space between them appears in the output. The formatter supports both `usize` and `i64` directly.
 
 The statistics function is now complete. The following sections use several independent examples to further illustrate loops, scopes, and numeric operations.
 
@@ -204,6 +206,8 @@ The statistics function is now complete. The following sections use several inde
 The following two functions compute the sum of the first n non-negative integers using a loop and recursion, respectively. The `continue` in the loop demonstrates how to skip the rest of the current iteration. Since adding zero does not change the sum, the loop could also start at 1.
 
 ```some-lang
+import /fmt as fmt;
+
 fn series(n: i64) -> i64 {
     let @s = 0;
     for (i in 0..n) {
@@ -225,8 +229,7 @@ fn main() -> void {
         if (n == 5) { break; }
         n += 1;
     }
-    print_i64(series(n));
-    print("\n");
+    @(fmt::println) { series(n) };
 }
 ```
 
@@ -247,19 +250,21 @@ Functions can recurse directly or mutually; definition order does not affect cal
 Braces delimit the scope of local variables. An inner block can declare a variable with the same name as one in the outer scope. After entering the inner variable's scope, the name refers to the new variable; after leaving it, the name refers to the outer variable.
 
 ```some-lang
+import /fmt as fmt;
+
 fn main() -> void {
     let n = 3;
     {
         let n = n + 1;
-        print_i64(n);
+        @(fmt::println) { n };
     }
-    print_i64(n);
-    print("\n");
+    @(fmt::println) { n };
 }
 ```
 
 ```output
-43
+4
+3
 ```
 
 In the inner `let n = n + 1;`, the `n` on the right still refers to the outer variable. After initialization, the inner `n` is 4 while the outer value remains 3. This is called **shadowing**.
@@ -291,6 +296,8 @@ Suppose we adjust a reading by 2 before computing its contribution. We can write
 A **receiver selector** after the return type gives a function a name for dot calls and specifies which parameter receives the expression before the dot. The selector name can differ from the function name. Here `trace` prints each argument as it is evaluated.
 
 ```some-lang
+import /fmt as fmt;
+
 fn contribution(x: i64) -> i64 = .amount {
     if (x >= 0) { x } else { 0 }
 }
@@ -300,20 +307,20 @@ fn adjust(by: i64, reading: i64) -> i64 = reading.shift {
 }
 
 fn trace(x: i64) -> i64 {
-    print_i64(x);
-    print(" ");
+    @(fmt::println) { x };
     x
 }
 
 fn main() -> void {
     let amount = trace(7).shift(trace(2)).amount();
-    print_i64(amount);
-    print("\n");
+    @(fmt::println) { amount };
 }
 ```
 
 ```output
-2 7 9
+2
+7
+9
 ```
 
 | Declaration suffix | Dot call | Ordinary call |

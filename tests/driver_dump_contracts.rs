@@ -164,8 +164,9 @@ fn source_error_with_unsupported_result_is_a_rejection() {
 #[test]
 fn abort_notice_span_is_remapped_to_the_callers_source_map() {
     let source = TempSource::new(
-        "fn main() -> void {\n\
-             print(\"before\\n\");\n\
+        "import /fmt as fmt;\n\
+         fn main() -> void {\n\
+             @(fmt::println) { \"before\" };\n\
              abort();\n\
          }\n",
     );
@@ -186,7 +187,7 @@ fn abort_notice_span_is_remapped_to_the_callers_source_map() {
     );
     let rendered = outcome.render(&sources);
     assert!(
-        rendered.contains(&format!("{path}:3:1")),
+        rendered.contains(&format!("{path}:4:1")),
         "abort must render the caller's file and line, got:\n{rendered}"
     );
     assert!(

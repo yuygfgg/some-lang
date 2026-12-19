@@ -456,6 +456,7 @@ fn an_empty_callable_array_has_no_live_capture_beyond_its_layout() {
     use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 
     let source = r#"
+import /fmt/raw as out;
 fn compose(@steps: Array<fn(i64) -> i64>) -> fn(i64) -> i64 {
     if (len(&steps[..]) == 0) { push(&mut steps, |x| x); }
     |n: i64| with (steps = move steps) {
@@ -466,14 +467,14 @@ fn compose(@steps: Array<fn(i64) -> i64>) -> fn(i64) -> i64 {
 }
 fn main() -> void {
     let @identity = compose([]);
-    print_i64(identity(42));
+    out::write_i64(identity(42));
     let @offset = 7;
     let @add = compose([|x| with (p = &offset) x + *p]);
-    print_i64(add(35));
+    out::write_i64(add(35));
 }
 "#;
     assert_eq!(program::run("compose.lang", source), b"4242");
-    let invalid = source.replace("print_i64(add", "offset = 8; print_i64(add");
+    let invalid = source.replace("out::write_i64(add", "offset = 8; out::write_i64(add");
     let errors = program::capability_rejection("compose_borrow.lang", &invalid);
     let write = invalid.find("offset = 8").unwrap();
     assert!(
@@ -488,13 +489,14 @@ fn main() -> void {
 #[test]
 fn erased_array_dispatch_keeps_the_field_path_and_environment() {
     let source = r#"
+import /fmt/raw as out;
 struct Commands { read: fn() -> i64; reset: fn() -> i64; add: fn(i64) -> i64; }
 struct Row { commands: Commands; }
 fn invoke(@rows: Array<Row>) -> void {
     for (i in 0..len(&rows[..])) {
-        print_i64(rows[i].commands.read());
-        print_i64(rows[i].commands.read());
-        print_i64(rows[i].commands.add(1));
+        out::write_i64(rows[i].commands.read());
+        out::write_i64(rows[i].commands.read());
+        out::write_i64(rows[i].commands.add(1));
     }
 }
 fn first() -> Row {
@@ -519,13 +521,14 @@ fn main() -> void {
 #[test]
 fn dynamic_selection_uses_only_the_requested_field_of_each_element() {
     let source = r#"
+import /fmt/raw as out;
 struct Row { read: fn() -> i64; other: fn(i64) -> i64; }
 fn main() -> void {
     let @rows = [
         Row { read: || 1, other: |n| n+1 },
         Row { read: || 2, other: |n| n+2 },
     ];
-    for (i in 0..len(&rows[..])) { print_i64(rows[i].read()); }
+    for (i in 0..len(&rows[..])) { out::write_i64(rows[i].read()); }
 }
 "#;
     assert_eq!(program::run("local_handlers.lang", source), b"12");
@@ -534,6 +537,7 @@ fn main() -> void {
 #[test]
 fn element_summaries_follow_push_without_blocking_independent_writes() {
     let source = r#"
+import /fmt/raw as out;
 struct Row { f: fn() -> i64; count: i64; }
 fn invoke(@rows: Array<Row>, i: usize) -> i64 {
     rows[i].count = 32;
@@ -546,8 +550,8 @@ fn direct(@fs: Array<fn() -> i64>, i: usize) -> i64 {
 fn main() -> void {
     let @rows = [Row { f: || 1, count: 0 }];
     push(&mut rows, Row { f: || 10, count: 0 });
-    print_i64(invoke(move rows, 1));
-    print_i64(direct([|| 1, || 2], 0));
+    out::write_i64(invoke(move rows, 1));
+    out::write_i64(direct([|| 1, || 2], 0));
 }
 "#;
     assert_eq!(program::run("pushed_handlers.lang", source), b"425");
@@ -556,23 +560,25 @@ fn main() -> void {
 #[test]
 fn moved_array_preserves_exclusive_captures() {
     let source = r#"
+import /fmt/raw as out;
 struct Row { read: fn() -> i64; }
 fn invoke(@rows: Array<Row>) -> i64 { rows[0].read() }
 fn main() -> void {
     let @x = 10;
     let rows = [Row { read: || with (p = &mut x) { *p += 1; *p } }];
-    print_i64(invoke(move rows));
-    print_i64(x);
+    out::write_i64(invoke(move rows));
+    out::write_i64(x);
 }
 "#;
     assert_eq!(program::run("borrowed_handler.lang", source), b"1111");
-    let bad = source.replace("print_i64(invoke", "x = 2; print_i64(invoke");
+    let bad = source.replace("out::write_i64(invoke", "x = 2; out::write_i64(invoke");
     program::capability_rejection("borrowed_handler_write.lang", &bad);
 }
 
 #[test]
 fn extracting_a_record_recovers_the_selected_fields_and_captures() {
     let source = r#"
+import /fmt/raw as out;
 struct Row { f: fn() -> i64; g: fn(i64) -> i64; }
 fn make(n: i64) -> Row {
     Row { f: || with (x = n) { x += 1; x }, g: |k| k + 1 }
@@ -581,7 +587,7 @@ fn take(@rows: Array<Row>, i: usize) -> i64 {
     let @row = move rows[i];
     row.f() + row.g(0) + row.f()
 }
-fn main() -> void { print_i64(take([make(1), make(19)], 1)); }
+fn main() -> void { out::write_i64(take([make(1), make(19)], 1)); }
 "#;
     assert_eq!(program::run("moved_record.lang", source), b"42");
     let moved = source.replace("row.g(0)", "rows[i].g(0)");
@@ -591,6 +597,7 @@ fn main() -> void { print_i64(take([make(1), make(19)], 1)); }
 #[test]
 fn a_partial_or_replaced_callback_cannot_reuse_its_previous_state() {
     let template = r#"
+import /fmt/raw as out;
 struct Row { f: fn() -> i64; }
 fn once(n: i64) -> Row {
     let b = boxed(n);
@@ -601,7 +608,7 @@ fn replace_member(xs: &mut Array<Row>) -> void { let r = once(3); (*xs)[1].f = m
 fn replace_view(xs: &mut [Row]) -> void { let r = once(3); xs[1].f = move r.f; }
 fn replace_array(xs: &mut Array<Row>) -> void { *xs = [once(3), once(4)]; }
 fn test(@rows: Array<Row>, i: usize) -> i64 { BODY }
-fn main() -> void { print_i64(test([once(1), once(2)], 1)); }
+fn main() -> void { out::write_i64(test([once(1), once(2)], 1)); }
 "#;
     for body in [
         "rows[i].f() + rows[i].f()",

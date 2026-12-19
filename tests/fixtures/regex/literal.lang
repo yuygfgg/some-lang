@@ -1,3 +1,5 @@
+import /fmt as fmt;
+import /fmt/raw as out;
 import /regex as expr;
 import /unwrap;
 import /string as __regex_0;
@@ -7,9 +9,9 @@ import /utf8 as __code_1;
 fn verify(p: &expr::Pattern, input: &[u8]) -> Result<void, expr::Error> {
     if (p.expr::group_count() != 2 || __code_1::width(input, 0) != 4) { abort(); }
     let m = expr::search(p, input)?.unwrap();
-    print(m.expr::whole());
-    print(" ");
-    print(m.expr::named("词").unwrap());
+    out::write_bytes(m.expr::whole());
+    out::write_bytes(" ");
+    out::write_bytes(m.expr::named("词").unwrap());
     match ((m.expr::span(1), m.expr::byte_span(1))) {
         (Option::Some((2, 4)), Option::Some((5, 11))) => {},
         _ => abort(),
@@ -21,9 +23,8 @@ fn verify(p: &expr::Pattern, input: &[u8]) -> Result<void, expr::Error> {
         _ => abort(),
     }
     let expanded = m.expr::expand(r#"\g<n>/\1"#)?;
-    print(" ");
-    print(&expanded[..]);
-    print("\n");
+    out::write_bytes(" ");
+    @(fmt::println) { &expanded[..] };
     Result::Ok(())
 }
 
@@ -50,6 +51,6 @@ fn test() -> Result<void, expr::Error> {
 fn main() -> void {
     match (test()) {
         Result::Ok(()) => {},
-        Result::Err(e) => { print(e.message); abort(); },
+        Result::Err(e) => { out::write_bytes(e.message); abort(); },
     }
 }

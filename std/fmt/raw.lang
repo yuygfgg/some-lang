@@ -1,0 +1,14 @@
+// Exact standard output for byte protocols and decimal fields without a newline.
+import ./digits as digits;
+import /io/bytes as io;
+import /unwrap;
+
+export fn write_bytes(text: &[u8]) -> void {
+    io::stdout_write_all(text).unwrap();
+}
+
+export fn write_i64(value: i64) -> void {
+    let @buf: [u8; 20] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let start = digits::signed(value, &mut buf[..]);
+    write_bytes(&buf[start..]);
+}

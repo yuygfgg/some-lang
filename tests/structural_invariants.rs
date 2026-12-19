@@ -204,10 +204,11 @@ fn finalized_mir_has_one_terminator_per_block_and_real_spans() {
 
 #[test]
 fn repeated_mir_dump_is_byte_identical() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
                       let @x: i64 = 1;\n\
                       let @y: i64 = x + 2;\n\
-                      if (y > 1) { print_i64(y); }\n\
+                      if (y > 1) { out::write_i64(y); }\n\
                   }\n";
 
     let first = dump(&compile("deterministic.lang", source));
@@ -264,9 +265,10 @@ fn capability_failure_is_an_ordinary_rejection() {
 
 #[test]
 fn small_accepted_program_checks_runs_and_emits_exact_output() {
-    let source = "fn main() -> void {\n\
-                      print(\"audit\\n\");\n\
-                      print_i64(-7);\n\
+    let source = "import /fmt/raw as out;\n\
+                  fn main() -> void {\n\
+                      out::write_bytes(\"audit\\n\");\n\
+                      out::write_i64(-7);\n\
                   }\n";
 
     let checked = check_main(compile("run.lang", source), &AnalysisLimits::default())

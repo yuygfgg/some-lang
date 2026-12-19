@@ -1,3 +1,5 @@
+import /fmt/raw as out;
+
 fn main() -> void {
-    print("line1\nline2\ttab\\slash\"quote\r");
+    out::write_bytes("line1\nline2\ttab\\slash\"quote\r");
 }

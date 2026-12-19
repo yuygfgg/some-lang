@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import ../../examples/web_notes/app as app;
 import ../../examples/web_notes/secure as secure;
 import ../../examples/web_notes/server as server;
@@ -38,5 +39,5 @@ fn main() -> void {
     let @eof: [u8; 1] = [0];
     if (tls::read(&mut stream, &mut eof[..]).unwrap() != 0) { abort(); }
     join(move peer).unwrap();
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

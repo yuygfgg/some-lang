@@ -59,7 +59,8 @@ pub(super) fn verify(context: &VerifyContext<'_>, body: &TypedBody, issues: &mut
     }
 }
 
-/// Overwrite cleanup does not compute any part of the cursor.
+/// Cleanup of an unrelated binding on a branch edge does not change the
+/// cursor. The loop's owner, index and bound are all private temporaries.
 fn operations(body: &TypedBody, id: BlockId) -> Option<Vec<&Op>> {
     Some(
         body.block(id)?
@@ -70,6 +71,20 @@ fn operations(body: &TypedBody, id: BlockId) -> Option<Vec<&Op>> {
                     reason: CleanupReason::AssignmentOverwrite,
                     ..
                 } => None,
+                Op::Drop {
+                    target,
+                    reason: CleanupReason::LastUse,
+                } if body.place(target).is_some_and(|p| {
+                    matches!(
+                        p.projections.as_slice(),
+                        [] | [Projection::Field(_) | Projection::TupleField(_)]
+                    ) && body.local(p.base).is_some_and(|d| {
+                        matches!(d.role, LocalRole::Binding | LocalRole::Parameter)
+                    })
+                }) =>
+                {
+                    None
+                }
                 _ => Some(&op.kind),
             })
             .collect(),

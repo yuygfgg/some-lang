@@ -44,17 +44,19 @@ fn closure_match_result_is_not_an_annotated_never_sink() {
     );
     rejects(
         "fix3_never_match_annotation.lang",
-        "fn value() -> i64 { 41 }\n\
+        "import /fmt/raw as out;\n\
+         fn value() -> i64 { 41 }\n\
          fn main() -> void {\n\
              let x: never = match (true) { true => value(), false => abort() };\n\
-             print_i64(1);\n\
-             print(\"\\n\");\n\
+             out::write_i64(1);\n\
+             out::write_bytes(\"\\n\");\n\
          }\n",
     );
     run_main(
         "fix3_never_match_one_diverging_arm.lang",
-        "fn f() -> i64 { match (true) { true => 7, false => abort() } }\n\
-         fn main() -> void { print_i64(f()); print(\"\\n\"); }\n",
+        "import /fmt/raw as out;\n\
+         fn f() -> i64 { match (true) { true => 7, false => abort() } }\n\
+         fn main() -> void { out::write_i64(f()); out::write_bytes(\"\\n\"); }\n",
     );
 }
 
@@ -81,12 +83,13 @@ fn vacancy_contracts_survive_closure_locals_returns_and_generics() {
     );
     rejects(
         "fix3_vac_return_widen.lang",
-        "enum E { Bad }\n\
+        "import /fmt/raw as out;\n\
+         enum E { Bad }\n\
          fn vac(vacant p: &mut i64) -> Result<void, E> { Result::Err(E::Bad) }\n\
          fn drop_vacancy(f: fn(vacant &mut i64) -> Result<void, E>) -> fn(&mut i64) -> Result<void, E> {\n\
              return f;\n\
          }\n\
-         fn main() -> void { print_i64(1); print(\"\\n\"); }\n",
+         fn main() -> void { out::write_i64(1); out::write_bytes(\"\\n\"); }\n",
     );
     rejects(
         "fix3_vac_generic_wrap.lang",
@@ -139,13 +142,14 @@ fn vacancy_contracts_survive_closure_locals_returns_and_generics() {
 fn matching_vacancy_contracts_still_accept() {
     run_main(
         "fix3_vac_direct_marker.lang",
-        "enum E { Bad }\n\
+        "import /fmt/raw as out;\n\
+         enum E { Bad }\n\
          fn main() -> void {\n\
              let f: fn(vacant &mut i64) -> Result<void, E> =\n\
                  |vacant p: &mut i64| { *p += 1; Result::Ok(()) };\n\
              let @x: i64 = 1;\n\
              match (f(vacant &mut x)) {\n\
-                 Result::Ok(()) => { print_i64(x); },\n\
+                 Result::Ok(()) => { out::write_i64(x); },\n\
                  Result::Err(e) => { drop e; },\n\
              }\n\
          }\n",

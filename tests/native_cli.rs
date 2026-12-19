@@ -54,8 +54,9 @@ fn symlinked_shim_resolves_headers_relative_to_its_input_path() {
     fs::write(dir.path().join("config.h"), "#define VALUE 17\n").unwrap();
     fs::write(
         dir.path().join("main.lang"),
-        r#"extern "C" fn configured() -> i32 model { model_unknown() }
-           fn main() -> void { print_i64(unsafe { configured() } as i64); }"#,
+        r#"import /fmt/raw as out;
+           extern "C" fn configured() -> i32 model { model_unknown() }
+           fn main() -> void { out::write_i64(unsafe { configured() } as i64); }"#,
     )
     .unwrap();
     success(build(dir.path(), &["main.lang", "--c-shim", "shim.c"]));
@@ -130,13 +131,14 @@ fn returned_records_and_field_borrows_keep_their_storage_identity() {
     fs::write(
         dir.path().join("main.lang"),
         r#"
+        import /fmt/raw as out;
         struct Point { x: i64; y: i64; }
         fn point(n: i64) -> Point { Point { x: n, y: n + 1 } }
         fn field(p: &mut Point) -> &mut i64 { &mut (*p).y }
         fn main() -> void {
             let @p = point(4);
             { let r = field(&mut p); *r += 3; }
-            print_i64(p.y);
+            out::write_i64(p.y);
         }
     "#,
     )
@@ -155,7 +157,7 @@ fn llvm_dump_uses_the_checked_multifile_program() {
     fs::write(dir.join("lib.lang"), "export fn value() -> i64 { 42 }").unwrap();
     fs::write(
         dir.join("main.lang"),
-        "import ./lib as lib; fn main() -> void { print_i64(lib::value()); }",
+        "import /fmt/raw as out; import ./lib as lib; fn main() -> void { out::write_i64(lib::value()); }",
     )
     .unwrap();
     success(build(dir, &["main.lang", "--emit-llvm", "-g"]));
@@ -183,7 +185,11 @@ fn llvm_dump_uses_the_checked_multifile_program() {
 fn failed_check_or_link_preserves_the_executable() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    fs::write(dir.join("main.lang"), "fn main() -> void { print_i64(5); }").unwrap();
+    fs::write(
+        dir.join("main.lang"),
+        "import /fmt/raw as out; fn main() -> void { out::write_i64(5); }",
+    )
+    .unwrap();
     success(build(dir, &["main.lang"]));
     let exe = dir.join("main");
     let binary = fs::read(&exe).unwrap();
@@ -217,7 +223,7 @@ fn debug_rebuild_preserves_imported_source_lines() {
     for value in [17, 29] {
         fs::write(
             dir.join("lib.lang"),
-            format!("export fn show() -> void {{\n    print_i64({value});\n}}"),
+            format!("import /fmt/raw as out; export fn show() -> void {{\n    out::write_i64({value});\n}}"),
         )
         .unwrap();
         success(build(dir, &["main.lang", "-g", "-o", "sample"]));
@@ -315,7 +321,7 @@ fn standalone_executable_prints_checked_abort_frames_in_call_order() {
     .unwrap();
     fs::write(
         dir.join("main.lang"),
-        "import ./math as math;\nfn main() -> void {\n    print_i64(math::divide(0));\n}\n",
+        "import ./math as math;\nfn main() -> void {\n    let ans = math::divide(0);\n}\n",
     )
     .unwrap();
     let install = tempfile::tempdir().unwrap();
@@ -349,17 +355,27 @@ fn backtrace_reaches_main_across_recursive_task_stack_segments() {
     let dir = temp.path();
     fs::write(
         dir.join("main.lang"),
-        "fn walk(n: i64) -> void {\n    if (n == 0) { abort(); }\n    walk(n - 1);\n    print_i64(n);\n}\nfn main() -> void {\n    walk(160);\n}\n",
-    ).unwrap();
+        "import /fmt as fmt;
+fn walk(n: i64) -> void {
+    if (n == 0) { abort(); }
+    walk(n - 1);
+    @(fmt::println) { n };
+}
+fn main() -> void {
+    walk(160);
+}
+",
+    )
+    .unwrap();
     for level in ["-O0", "-O2"] {
         success(build(dir, &["main.lang", level]));
         let result = Command::new(dir.join("main")).output().unwrap();
         assert_eq!(result.status.code(), Some(3));
         let trace = String::from_utf8(result.stderr).unwrap();
-        assert!(trace.contains("  0: walk\n"), "{trace}");
-        assert_eq!(trace.matches("main.lang:3:5\n").count(), 160, "{trace}");
-        assert!(trace.contains("  161: main\n"), "{trace}");
-        assert!(trace.ends_with("main.lang:7:5\n"), "{trace}");
+        assert!(trace.contains("  0: main.lang::walk\n"), "{trace}");
+        assert_eq!(trace.matches("main.lang:4:5\n").count(), 160, "{trace}");
+        assert!(trace.contains("  161: main.lang::main\n"), "{trace}");
+        assert!(trace.ends_with("main.lang:8:5\n"), "{trace}");
     }
 }
 

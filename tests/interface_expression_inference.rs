@@ -15,6 +15,7 @@ fn run(source: &str, expected: &[u8]) {
 fn unit_variants_infer_selector_receivers_without_a_binding_annotation() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn variants(x: &T) -> usize = .variants;
         enum Flag { Only }
         enum Choice<T> { Empty, Item(T) }
@@ -24,9 +25,9 @@ fn unit_variants_infer_selector_receivers_without_a_binding_annotation() {
             let f = Flag::Only;
             let empty = Choice::Empty::<i64>;
             let item = Choice::Item(3);
-            print_i64(f.variants() as i64);
-            print_i64(empty.variants() as i64);
-            print_i64(item.variants() as i64);
+            out::write_i64(f.variants() as i64);
+            out::write_i64(empty.variants() as i64);
+            out::write_i64(item.variants() as i64);
         }
         "#,
         b"122",
@@ -37,6 +38,7 @@ fn unit_variants_infer_selector_receivers_without_a_binding_annotation() {
 fn receiver_selectors_can_infer_enum_arguments_from_the_rest_of_the_call() {
     run(
         r#"
+        import /fmt/raw as out;
         enum Choice<T> { Empty, Item(T) }
         fn choose<T>(x: Choice<T>, fallback: T) -> T = .or_value {
             match (move x) {
@@ -45,8 +47,8 @@ fn receiver_selectors_can_infer_enum_arguments_from_the_rest_of_the_call() {
             }
         }
         fn main() -> void {
-            print_i64(Choice::Empty.or_value(7));
-            print_i64(Choice::Item(8).or_value(3));
+            out::write_i64(Choice::Empty.or_value(7));
+            out::write_i64(Choice::Item(8).or_value(3));
         }
         "#,
         b"78",
@@ -57,12 +59,13 @@ fn receiver_selectors_can_infer_enum_arguments_from_the_rest_of_the_call() {
 fn ordinary_record_literals_keep_contextual_type_inference() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn measure(x: &T) -> i64;
         struct Pair<T> { x: T; }
         fn main() -> void {
             let pair = Pair { x: 1 };
             let byte: u8 = pair.x;
-            print_i64(byte as i64);
+            out::write_i64(byte as i64);
         }
         "#,
         b"1",
@@ -73,6 +76,7 @@ fn ordinary_record_literals_keep_contextual_type_inference() {
 fn try_uses_the_expected_payload_and_enclosing_error_for_interface_selection() {
     run(
         r#"
+        import /fmt/raw as out;
         struct Cursor {}
         struct Row { n: i64; present: bool; }
         interface<C, T, E> fn read(c: &C) -> Result<T, E> = .read;
@@ -91,7 +95,7 @@ fn try_uses_the_expected_payload_and_enclosing_error_for_interface_selection() {
         fn main() -> void {
             let cursor = Cursor {};
             match (record(&cursor)) {
-                Result::Ok(row) => { if (row.present) { print_i64(row.n); } },
+                Result::Ok(row) => { if (row.present) { out::write_i64(row.n); } },
                 _ => abort(),
             }
         }
@@ -104,6 +108,7 @@ fn try_uses_the_expected_payload_and_enclosing_error_for_interface_selection() {
 fn try_keeps_the_error_constraint_when_the_payload_is_unknown_or_bottom() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<C, T, E> fn read(c: &C) -> Result<T, E>;
         impl read<i64, bool>(c: &i64) { Result::Ok(*c) }
         impl read<never, i64>(c: &i64) { Result::Err(*c) }
@@ -123,10 +128,10 @@ fn try_keeps_the_error_constraint_when_the_payload_is_unknown_or_bottom() {
         }
         fn main() -> void {
             let n = 7;
-            match (inferred(&n)) { Result::Ok(v) => print_i64(v), _ => abort(), }
-            match (never_ok(&n)) { Result::Err(e) => print_i64(e), _ => abort(), }
+            match (inferred(&n)) { Result::Ok(v) => out::write_i64(v), _ => abort(), }
+            match (never_ok(&n)) { Result::Err(e) => out::write_i64(e), _ => abort(), }
             let f = || { let value: i64 = read(&n)?; Result::Ok(value) };
-            match (f()) { Result::Ok(v) => print_i64(v), _ => abort(), }
+            match (f()) { Result::Ok(v) => out::write_i64(v), _ => abort(), }
         }
         "#,
         b"777",
@@ -156,6 +161,7 @@ fn try_does_not_choose_an_interface_impl_with_a_different_error() {
 fn loop_items_preserve_sequence_borrows_and_owned_values() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn measure(x: &T) -> i64;
         impl measure(x: &i64) { *x }
         interface<T> fn bump(x: &mut T) -> void;
@@ -165,8 +171,8 @@ fn loop_items_preserve_sequence_borrows_and_owned_values() {
         fn main() -> void {
             let @ns: [i64; 2] = [2, 4];
             for (x in &mut ns[..]) { bump(move x); }
-            for (x in &ns[..]) { print_i64(measure(x)); }
-            for (x in move ns) { print_i64(consume(x)); }
+            for (x in &ns[..]) { out::write_i64(measure(x)); }
+            for (x in move ns) { out::write_i64(consume(x)); }
         }
         "#,
         b"3535",
@@ -177,6 +183,7 @@ fn loop_items_preserve_sequence_borrows_and_owned_values() {
 fn diverging_branches_do_not_determine_interface_receivers() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn measure(x: &T) -> i64;
         impl measure(x: &i64) { *x }
         fn main() -> void {
@@ -185,10 +192,10 @@ fn diverging_branches_do_not_determine_interface_receivers() {
             let b = if (true) { &n } else { abort() };
             let c = match (false) { true => abort(), false => &n };
             let d = match (true) { true => &n, false => abort() };
-            print_i64(measure(a));
-            print_i64(measure(b));
-            print_i64(measure(c));
-            print_i64(measure(d));
+            out::write_i64(measure(a));
+            out::write_i64(measure(b));
+            out::write_i64(measure(c));
+            out::write_i64(measure(d));
         }
         "#,
         b"7777",
@@ -199,6 +206,7 @@ fn diverging_branches_do_not_determine_interface_receivers() {
 fn branch_blocks_handle_return_and_discarded_diverging_expressions() {
     run(
         r#"
+        import /fmt/raw as out;
         interface<T> fn measure(x: &T) -> i64;
         impl measure(x: &i64) { *x }
         interface<T> fn tag(x: T) -> i64;
@@ -214,11 +222,11 @@ fn branch_blocks_handle_return_and_discarded_diverging_expressions() {
             let b = match (true) { true => { &n }, false => { return; } };
             let c = if (false) { return; } else { { &n } };
             let d = if (false) { abort() };
-            print_i64(measure(a));
-            print_i64(measure(b));
-            print_i64(measure(c));
-            print_i64(tag(d));
-            print_i64(either_returns(true));
+            out::write_i64(measure(a));
+            out::write_i64(measure(b));
+            out::write_i64(measure(c));
+            out::write_i64(tag(d));
+            out::write_i64(either_returns(true));
         }
         "#,
         b"77783",

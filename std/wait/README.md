@@ -70,6 +70,7 @@ signal. Waiting leaves the event ready and yields no child result.
 **Example — receive a notification and collect the task result**
 
 ```some-lang
+import /fmt as fmt;
 import /wait as w;
 
 fn main() -> void {
@@ -81,8 +82,7 @@ fn main() -> void {
     });
     w::wait(&done);
     let result = join(move child);
-    print_i64(result);
-    print("\n");
+    @(fmt::println) { result };
 }
 ```
 

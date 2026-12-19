@@ -95,4 +95,7 @@ Unless stated otherwise, every complete example containing `main` can be saved a
 
 ## For Coding Assistants
 
+For line output, use `import /fmt as fmt;` and `@(fmt::println) { value };`.
+Use [`/io`](references/07-io.md) when a program must write exact bytes.
+
 Choose the relevant chapters for the task, and use the [quick-reference page](references/quick-reference.md) to verify types, imports, and ownership. When explaining language features, derive design choices from concrete problems and explain whether the original solution still applies when conditions change. When writing programs, specify inputs, outputs, and failure modes. When execution is available and authorized, compile and run the program, correct it based on diagnostics, and verify edge cases. Run compiler commands only on trusted input; `check` and `dump` may also execute compile-time code and C dependencies.

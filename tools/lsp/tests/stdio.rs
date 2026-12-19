@@ -173,12 +173,6 @@ fn external_sdk(root: &Path) -> PathBuf {
         "export fn clone(sdk_input: &i64) -> i64 { *sdk_input }",
     )
     .unwrap();
-    fs::write(
-        sdk.join("prelude/output.lang"),
-        "export fn print_i64(sdk_output: i64) -> void {}",
-    )
-    .unwrap();
-
     sdk
 }
 
@@ -236,13 +230,11 @@ fn startup_requires_an_explicit_complete_standard_library() {
     let sdk = external_sdk(dir.path());
     let mut command = Command::new(SERVER);
     command.arg("--std-root").arg(&sdk);
-    for file in ["clone.lang", "output.lang"] {
-        let path = sdk.join("prelude").join(file);
-        let text = fs::read_to_string(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        rejected(&mut command, file);
-        fs::write(&path, text).unwrap();
-    }
+    let module = sdk.join("prelude/clone.lang");
+    let text = fs::read_to_string(&module).unwrap();
+    fs::remove_file(&module).unwrap();
+    rejected(&mut command, "clone.lang");
+    fs::write(module, text).unwrap();
     fs::write(
         sdk.join("some.toml"),
         "manifest_version = 1\n[package]\nname = 'ordinary'\nkind = 'library'\n",
@@ -263,34 +255,31 @@ fn editor_features_use_the_external_prelude() {
     let items = client.completions(json!({
         "textDocument": {"uri": uri}, "position": {"line": 0, "character": 19}
     }));
-    for (name, parameter) in [("clone", "sdk_input"), ("print_i64", "sdk_output")] {
-        let item = items.iter().find(|item| item["label"] == name).unwrap();
-        assert!(
-            item["detail"].as_str().unwrap().contains(parameter),
-            "{item}"
-        );
+    let item = items.iter().find(|item| item["label"] == "clone").unwrap();
+    assert!(
+        item["detail"].as_str().unwrap().contains("sdk_input"),
+        "{item}"
+    );
+    for name in ["Clone", "print", "print_i64"] {
+        assert!(!items.iter().any(|item| item["label"] == name));
     }
-    assert!(!items.iter().any(|item| item["label"] == "Clone"));
 
     client.change(
         &uri,
         2,
-        "fn main() -> void {\n    let n: i64 = 7;\n    print_i64(clone(&n));\n}",
+        "fn main() -> void {\n    let n: i64 = 7;\n    let _ = clone(&n);\n}",
     );
     assert!(client.diagnostics(&uri, 2).is_empty());
-    for (character, file, parameter) in [
-        (5, "output.lang", "sdk_output"),
-        (15, "clone.lang", "sdk_input"),
-    ] {
-        let at =
-            json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": character}});
-        let hover = client.request("textDocument/hover", at.clone());
-        assert!(hover["contents"].to_string().contains(parameter), "{hover}");
-        let target = client.request("textDocument/definition", at);
-        let location = target.get(0).unwrap_or(&target);
-        let expected = Url::from_file_path(sdk.join("prelude").join(file)).unwrap();
-        assert_eq!(location["uri"], expected.as_str());
-    }
+    let at = json!({"textDocument": {"uri": uri}, "position": {"line": 2, "character": 13}});
+    let hover = client.request("textDocument/hover", at.clone());
+    assert!(
+        hover["contents"].to_string().contains("sdk_input"),
+        "{hover}"
+    );
+    let target = client.request("textDocument/definition", at);
+    let location = target.get(0).unwrap_or(&target);
+    let expected = Url::from_file_path(sdk.join("prelude/clone.lang")).unwrap();
+    assert_eq!(location["uri"], expected.as_str());
 
     // The external clone accepts only integers. The generic SDK clone accepts bool.
     client.change(
@@ -300,6 +289,37 @@ fn editor_features_use_the_external_prelude() {
     );
     let errors = client.diagnostics(&uri, 3);
     assert!(errors.iter().any(|d| d["code"] == "T001"), "{errors:?}");
+    client.shutdown();
+}
+
+#[test]
+fn a_borrow_diagnostic_tracks_the_use_guard_across_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("borrow.lang")).unwrap();
+    let mut client = Client::start(&root);
+    let source = "fn f(n: i64) -> void {
+        let @x = 1;
+        let r = &x;
+        if (n >= 0) { x = 2; }
+        if (n == 7) { let _ = *r; }
+    }
+    fn main() -> void { f(7); }";
+    client.open(&uri, source);
+    let errors = client.diagnostics(&uri, 1);
+    let conflict = errors.iter().find(|d| d["code"] == "C008").unwrap();
+    let message = conflict["message"].as_str().unwrap();
+    assert!(
+        message.contains("possible counterexample") && message.contains("n = 7"),
+        "{message}"
+    );
+    assert_eq!(conflict["range"]["start"]["line"], 3);
+    assert_eq!(
+        conflict["relatedInformation"][0]["location"]["range"]["start"]["line"],
+        2
+    );
+    client.change(&uri, 2, &source.replace("n == 7", "n < 0"));
+    assert!(client.diagnostics(&uri, 2).is_empty());
     client.shutdown();
 }
 
@@ -315,7 +335,7 @@ fn an_edit_clears_ownership_errors_and_updates_language_features() {
     let broken = "fn main() -> void {
         let a = [7];
         let b = move a;
-        print_i64(a[0]);
+        let _ = a[0];
     }";
     client.open(&uri, broken);
     let published = client.diagnostics(&uri, 1);

@@ -212,9 +212,6 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("__mem_replace", IntrinsicKind::MemReplace),
 ];
 
-pub const OUTPUT_NAMES: [&str; 2] = ["print", "print_i64"];
-pub(crate) const OUTPUT_MODULE: &str = "<prelude-output>";
-
 impl IntrinsicKind {
     /// Atomic operations use either the integer subset or the full scalar set.
     pub fn atomic_integers_only(self) -> Option<bool> {

@@ -18,7 +18,7 @@ use crate::analysis::shape::{
     BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
     GeneratorInternalRoles, IndexedReborrow, LoanOriginSite, MatrixGroupRoles, MatrixRoles,
     MemberStep, OwnershipConvention, ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles,
-    StorageOriginSite,
+    StorageOriginSite, ViewStart,
 };
 use crate::ids::{
     AllocationRoleId, BlockId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx,
@@ -421,6 +421,11 @@ impl PreparedBodyShape {
         for ty in builder.shape.field_value_types.values_mut() {
             *ty = types.substitute(*ty, &substitution);
         }
+        for paths in builder.shape.box_dereferences.values_mut() {
+            for ty in paths.values_mut() {
+                *ty = types.substitute(*ty, &substitution);
+            }
+        }
         // A resume matches its frame's constructor by body and concrete
         // type arguments. Substitute the enclosing generics on both sides.
         for resume in builder.shape.resumes.values_mut() {
@@ -623,7 +628,9 @@ fn finish_shape(
             Some(BuiltinType::Claim) => builder.claim_slot(slot),
             Some(BuiltinType::Matrix) => builder.matrix_slot(slot),
             Some(BuiltinType::RowView) => builder.row_view_slot(slot),
-            Some(BuiltinType::Box) => builder.box_slot(slot),
+            Some(BuiltinType::Box) => {
+                builder.box_with_chain(slot, box_chain(types, definitions, ty).collect())
+            }
             _ => builder,
         };
     }
@@ -1733,21 +1740,21 @@ fn environment_element_type(types: &TypeInterner, defs: &Definitions, ty: TypeId
 }
 
 /// Boxes use the handle slot to represent the separately allocated payload.
-pub(super) fn unboxed_type(
-    types: &TypeInterner,
-    definitions: &Definitions,
-    mut ty: TypeId,
-) -> TypeId {
-    while nominal_builtin(types, definitions, ty) == Some(BuiltinType::Box) {
-        let Some(TypeKind::Nominal { arguments, .. }) = types.get(ty) else {
-            break;
-        };
-        let Some(payload) = arguments.first() else {
-            break;
-        };
-        ty = *payload;
-    }
-    ty
+pub(super) fn unboxed_type(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> TypeId {
+    box_chain(types, definitions, ty).last().unwrap_or(ty)
+}
+
+fn box_chain<'a>(
+    types: &'a TypeInterner,
+    definitions: &'a Definitions,
+    ty: TypeId,
+) -> impl Iterator<Item = TypeId> + 'a {
+    std::iter::successors(Some(ty), move |&ty| {
+        if nominal_builtin(types, definitions, ty) != Some(BuiltinType::Box) {
+            return None;
+        }
+        projected_value_type(types, definitions, ty, &Projection::Dereference)
+    })
 }
 
 /// A rigid argument is opaque to the callee. The shape keeps the box handle
@@ -2846,6 +2853,18 @@ pub(crate) fn resolve_place_value_type(
     body: &TypedBody,
     place: &crate::mir::Place,
 ) -> Option<TypeId> {
+    walk_place_type(types, definitions, body, place, |_, _| {})
+}
+
+/// Visit the type before each projection, including the typed capture
+/// payload after the compiler's hidden environment prefix.
+fn walk_place_type(
+    types: &TypeInterner,
+    definitions: &Definitions,
+    body: &TypedBody,
+    place: &Place,
+    mut visit: impl FnMut(usize, TypeId),
+) -> Option<TypeId> {
     let (mut ty, projections) = match body.local(place.base) {
         Some(declaration)
             if declaration.role == LocalRole::Environment && place.projections.len() >= 2 =>
@@ -2861,7 +2880,9 @@ pub(crate) fn resolve_place_value_type(
             &place.projections[..],
         ),
     };
-    for projection in projections {
+    let start = place.projections.len() - projections.len();
+    for (index, projection) in projections.iter().enumerate() {
+        visit(start + index, ty);
         ty = projected_value_type(types, definitions, ty, projection)?;
     }
     Some(ty)
@@ -3527,6 +3548,79 @@ fn parameter_clears_children(
     result
 }
 
+/// Restrict path-specific constants to evaluated indices. A binding can
+/// have different values at two uses, even in a single basic block.
+fn index_candidates(
+    body: &TypedBody,
+    definitions: &Definitions,
+    known: &BTreeMap<LocalId, u64>,
+) -> BTreeSet<LocalId> {
+    let mut candidates = BTreeSet::new();
+    let mut consider = |local| {
+        if body.locals[local].role == LocalRole::Temporary && !known.contains_key(&local) {
+            candidates.insert(local);
+        }
+    };
+    for (_, place) in body.iter_places() {
+        for step in &place.projections {
+            match *step {
+                Projection::Index(i) => consider(i),
+                Projection::Subslice { start, end } => {
+                    start.into_iter().chain(end).for_each(&mut consider);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (_, block) in body.iter_blocks() {
+        let TerminatorKind::Call {
+            target: CallTarget::Intrinsic(id),
+            arguments,
+            ..
+        } = &block.terminator.kind
+        else {
+            continue;
+        };
+        if matches!(
+            definitions.intrinsic(*id).map(|d| d.intrinsic_kind),
+            Some(IntrinsicKind::Remove | IntrinsicKind::SplitAt)
+        ) {
+            if let Some(index) = arguments.get(1).and_then(|arg| arg.operand.as_local()) {
+                consider(index);
+            }
+        }
+    }
+    candidates
+}
+
+/// A slice starts at the lower bound in its source sequence. A reborrow
+/// must add the offset of the source view before its holder can end.
+fn view_start(
+    path: &Place,
+    indices: &BTreeMap<LocalId, u64>,
+    body: &TypedBody,
+    types: &TypeInterner,
+    definitions: &Definitions,
+) -> ViewStart {
+    let (prefix, lower) = match path.projections.split_last() {
+        Some((Projection::Subslice { start, .. }, prefix)) => (prefix, *start),
+        _ => (path.projections.as_slice(), None),
+    };
+    let Some(lower) = lower.map_or(Some(0), |local| indices.get(&local).copied()) else {
+        return ViewStart::Unknown;
+    };
+    if !matches!(prefix.last(), Some(Projection::Dereference)) {
+        return ViewStart::Absolute(lower);
+    }
+    let sequence = Place::new(path.base, prefix.to_vec());
+    match resolve_place_value_type(types, definitions, body, &sequence).and_then(|ty| types.get(ty))
+    {
+        Some(TypeKind::Slice { .. }) => ViewStart::Relative(lower),
+        Some(_) => ViewStart::Absolute(lower),
+        None => ViewStart::Unknown,
+    }
+}
+
 /// Prepare one body shape using a globally shared role allocator.
 ///
 /// Every local receives a fresh slot, storage role, and allocation role. Every
@@ -3554,6 +3648,31 @@ pub fn prepare_body_shape_with_constants(
     constants: Option<&ConstantPool>,
     allocator: &mut RoleAllocator,
 ) -> Result<PreparedBodyShape, PrepareError> {
+    let session = crate::mir::symbolic::ProofSession::default();
+    let layout = prepare_body_layout(
+        body,
+        types,
+        definitions,
+        constants,
+        allocator,
+        Some(&session),
+    )?;
+    if let Some(pool) = constants {
+        layout.shape.prepare_proofs(&session, body, types, pool);
+    }
+    Ok(layout)
+}
+
+/// Reuse the solver across body layouts. A callback can reach a body that
+/// has no direct edge from a specialization root.
+pub(crate) fn prepare_body_layout(
+    body: &TypedBody,
+    types: &TypeInterner,
+    definitions: &Definitions,
+    constants: Option<&ConstantPool>,
+    allocator: &mut RoleAllocator,
+    session: Option<&crate::mir::symbolic::ProofSession>,
+) -> Result<PreparedBodyShape, PrepareError> {
     // The constant pool lives for the entire program. A returned literal
     // from a different body and a locally created one can meet at a join.
     // Share their immutable storage, keeping loan identities body-local.
@@ -3571,6 +3690,7 @@ pub fn prepare_body_shape_with_constants(
     let mut roles = allocator.begin_body();
     let mut builder = ContextShape::builder();
     builder.shape.literal_pool = literals;
+    builder.shape.view_scope = Some(body.id);
     let mut next_group_role = 0_u32;
     let mut local_slots: BTreeMap<LocalId, SlotId> = BTreeMap::new();
     let mut local_types: BTreeMap<SlotId, TypeId> = BTreeMap::new();
@@ -3713,6 +3833,21 @@ pub fn prepare_body_shape_with_constants(
             Scalar::Bool(value) => builder = builder.branch_constant(local, value),
         }
     }
+    let cleanups = build_cleanup_sets(std::iter::once(body), &FrameLayouts::new());
+    if let (Some(pool), Some(session)) = (constants, session) {
+        let indices = crate::mir::symbolic::constant_indices(
+            session,
+            body,
+            types,
+            pool,
+            &cleanups,
+            index_candidates(body, definitions, &constant_indices),
+        );
+        for (local, index) in indices {
+            constant_indices.insert(local, index);
+            builder = builder.constant_local(local, index);
+        }
+    }
     let mut indexed_references = BTreeMap::<_, BTreeSet<_>>::new();
     let edits = prepare_array_edit_lengths(body, types, definitions, &constant_indices);
     let mut lengths_before = BTreeMap::new();
@@ -3826,6 +3961,18 @@ pub fn prepare_body_shape_with_constants(
                 local: path.base,
             });
         };
+        let value_type = walk_place_type(types, definitions, body, path, |index, ty| {
+            if path.projections[index] == Projection::Dereference
+                && nominal_builtin(types, definitions, ty) == Some(BuiltinType::Box)
+            {
+                builder
+                    .shape
+                    .box_dereferences
+                    .entry(path.base)
+                    .or_default()
+                    .insert(path.projections[..index].to_vec(), ty);
+            }
+        });
         // Keep the root capture for the borrow footprint even when the
         // resolved place points deeper into the captured value.
         if let Some(index) = capture_field_prefix_index(path, env_local) {
@@ -3835,7 +3982,7 @@ pub fn prepare_body_shape_with_constants(
                     .and_then(|steps| builder.shape.field_slot(field_slot, &steps))
                     .unwrap_or(field_slot);
                 builder = builder.capture_field(place, slot, index, projected);
-                if let Some(value_type) = resolve_place_value_type(types, definitions, body, path) {
+                if let Some(value_type) = value_type {
                     let copyable =
                         crate::types::properties::is_copyable_shape(definitions, types, value_type);
                     builder = builder
@@ -3875,7 +4022,7 @@ pub fn prepare_body_shape_with_constants(
             .unwrap_or(slot)
         };
         builder = builder.place(place, exact_slot);
-        if let Some(value_type) = resolve_place_value_type(types, definitions, body, path) {
+        if let Some(value_type) = value_type {
             if path.projections == [Projection::Dereference] && is_scalar(value_type) {
                 builder.shape.scalar_dereferences.insert(place);
             }
@@ -3998,13 +4145,14 @@ pub fn prepare_body_shape_with_constants(
                 builder.shape.indexed_reborrows.insert(
                     loan,
                     IndexedReborrow {
-                        view: target,
                         member,
                         holder,
                         independent: false,
                     },
                 );
             }
+            let start = view_start(path, &constant_indices, body, types, definitions);
+            builder.shape.view_starts.insert(loan, start);
             builder = builder.borrow(point, borrow_roles, *mode);
             borrow_origins.insert(point, origin);
         }
@@ -4058,6 +4206,19 @@ pub fn prepare_body_shape_with_constants(
                 roles.alloc_loan_role()?,
                 roles.alloc_allocation_role()?,
             );
+            let boundary = arguments
+                .get(1)
+                .and_then(|arg| arg.operand.as_local())
+                .and_then(|local| constant_indices.get(&local))
+                .map_or(ViewStart::Unknown, |&n| ViewStart::Relative(n));
+            builder
+                .shape
+                .view_starts
+                .insert(roles.prefix_loan, ViewStart::Relative(0));
+            builder
+                .shape
+                .view_starts
+                .insert(roles.suffix_loan, boundary);
             builder = builder.split_at_roles(point, roles);
             if let Some(slot) = body
                 .place(*destination)
@@ -4210,14 +4371,10 @@ pub fn prepare_body_shape_with_constants(
         }
     }
     let parameter_clears_children = parameter_clears_children(body, definitions, &parameter_slots);
-    let cleanups = build_cleanup_sets(std::iter::once(body), &FrameLayouts::new());
     let (moves, yield_sequence) = constants
         .map(|constants| super::guarded_moves::prove(body, constants, &cleanups, &constant_indices))
         .unwrap_or_default();
     builder.shape.guarded_moves = moves;
-    builder.shape.safe_arithmetic = constants
-        .map(|pool| super::integer_ranges::prove(body, types, pool, &cleanups))
-        .unwrap_or_default();
     if body.kind == BodyKind::Function {
         builder.shape.scalar_locals = body
             .iter_locals()

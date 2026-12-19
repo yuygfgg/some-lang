@@ -101,19 +101,16 @@ fn missing_intrinsic_definitions_are_not_classified_by_allocation_order() {
 fn name_to_id_helpers_build_the_explicit_registry() {
     let program = empty_program();
     let len = intrinsic_id(&program.definitions, "len");
-    let print_i64 = intrinsic_id(&program.definitions, "abort");
+    let abort = intrinsic_id(&program.definitions, "abort");
 
     let registry = intrinsic_registry(&program.definitions, &["len", "abort"]);
     assert_eq!(registry.len(), 2);
     assert_eq!(registry.get(&len), Some(&IntrinsicKind::Len));
-    assert_eq!(registry.get(&print_i64), Some(&IntrinsicKind::Abort));
+    assert_eq!(registry.get(&abort), Some(&IntrinsicKind::Abort));
 
     let runtime = build_runtime_program(&program);
     assert_eq!(runtime.intrinsic_kind(len), Some(IntrinsicKind::Len));
-    assert_eq!(
-        runtime.intrinsic_kind(print_i64),
-        Some(IntrinsicKind::Abort)
-    );
+    assert_eq!(runtime.intrinsic_kind(abort), Some(IntrinsicKind::Abort));
 }
 
 #[test]

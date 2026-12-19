@@ -68,6 +68,7 @@ symmetric and transitive.
 **Example — identify devices by number and keep the first label**
 
 ```some-lang
+import /fmt as fmt;
 import /collections as c;
 import /unwrap;
 
@@ -86,12 +87,7 @@ fn main() -> void {
     let _ = m.c::insert(first, 3);
     let old = m.c::insert(second, 8).unwrap();
     let (stored, latest) = m.c::remove_entry(Number { id: 5 }).unwrap();
-    print_i64(stored.label);
-    print(" ");
-    print_i64(old);
-    print(" ");
-    print_i64(latest);
-    print("\n");
+    @(fmt::println) { "{} {} {}", stored.label, old, latest };
 }
 ```
 
@@ -130,6 +126,7 @@ at most one class of equal keys.
 **Example — own a string key and query it with a byte slice**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /string as str;
 import /unwrap;
@@ -139,8 +136,7 @@ fn main() -> void {
     let key = str::from("north").unwrap();
     let _ = m.insert(move key, 5);
     *m.get_mut("north").unwrap() += 1;
-    print_i64(m.remove("north").unwrap());
-    print("\n");
+    @(fmt::println) { m.remove("north").unwrap() };
 }
 ```
 
@@ -151,6 +147,7 @@ fn main() -> void {
 **Example — borrow a key until the map leaves scope**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -159,12 +156,10 @@ fn main() -> void {
     {
         let @counts = map::<&[u8], i64>();
         let _ = counts.insert(&data[..], 3);
-        print_i64(*counts.get("abc").unwrap());
-        print("\n");
+        @(fmt::println) { *counts.get("abc").unwrap() };
     }
     data[0] = 100;
-    print(&data[..]);
-    print("\n");
+    @(fmt::println) { &data[..] };
 }
 ```
 
@@ -343,6 +338,7 @@ arrays and starts with the initial index size.
 **Example — update a boxed value and transfer ownership to the caller**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -351,14 +347,11 @@ fn main() -> void {
     let key: i64 = 7;
     let _ = m.insert(key, boxed(3));
     { let p = m.get_mut(&key).unwrap(); **p += 4; }
-    print_i64(**m.get(&key).unwrap());
-    print(" ");
+    let updated = **m.get(&key).unwrap();
     let previous = m.insert(key, boxed(10)).unwrap();
-    print_i64(unbox(move previous));
-    print(" ");
-    print_i64(unbox(m.remove(&key).unwrap()));
+    let removed = m.remove(&key).unwrap();
     if (m.contains(&key) || !m.is_empty()) { abort(); }
-    print("\n");
+    @(fmt::println) { "{} {} {}", updated, unbox(move previous), unbox(move removed) };
 }
 ```
 
@@ -421,6 +414,7 @@ End each item borrow before calling `next` again or dropping the generator.
 **Example — load duplicate keys and update the surviving values**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -430,10 +424,7 @@ fn main() -> void {
         let @values = m.values_mut();
         for (v in &mut values) { *v += 1; }
     }
-    print_i64(*m.get(1).unwrap());
-    print(" ");
-    print_i64(*m.get(2).unwrap());
-    print("\n");
+    @(fmt::println) { "{} {}", *m.get(1).unwrap(), *m.get(2).unwrap() };
 }
 ```
 
@@ -456,6 +447,7 @@ entry. Dropping the generator releases all entries still in the frame.
 **Example — compute a sum, then consume the map**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 
 fn main() -> void {
@@ -467,12 +459,10 @@ fn main() -> void {
         let @entries = m.iter();
         for ((k, v) in &mut entries) { total += *k * *v; }
     }
-    print_i64(total);
-    print(" ");
+    let weighted_sum = total;
     let @owned = (move m).into_iter();
     for ((k, v) in &mut owned) { total -= k * v; }
-    print_i64(total);
-    print("\n");
+    @(fmt::println) { "{} {}", weighted_sum, total };
 }
 ```
 
@@ -624,22 +614,20 @@ generator releases all remaining members.
 **Example — count distinct IDs and retrieve one member**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
 fn main() -> void {
     let @s = set_from([5, 8, 5]);
     let _ = s.insert(9);
-    print_i64(s.len() as i64);
-    print(" ");
+    let count = s.len();
     let key: i64 = 8;
-    print_i64(s.take(&key).unwrap());
-    print(" ");
+    let removed = s.take(&key).unwrap();
     let @sum: i64 = 0;
     let @items = (move s).into_iter();
     for (id in &mut items) { sum += id; }
-    print_i64(sum);
-    print("\n");
+    @(fmt::println) { "{} {} {}", count, removed, sum };
 }
 ```
 

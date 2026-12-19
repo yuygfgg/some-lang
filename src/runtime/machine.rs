@@ -2580,10 +2580,14 @@ impl<'a> Machine<'a> {
             restoration,
         )?;
         self.record_loan_site(loan, LoanOutput::Borrow);
-        if source.sequence.is_none()
-            && matches!(self.storage.value(source.cell), Ok(RuntimeValue::Array(_)))
+        if source.sequence.is_some()
+            || matches!(self.storage.value(source.cell), Ok(RuntimeValue::Array(_)))
+            || matches!(
+                self.types.get(source.ty),
+                Some(TypeKind::InlineArray { .. })
+            )
         {
-            self.loans.mark_array_handle(loan);
+            self.loans.mark_sequence(loan);
         }
         let mut lifetimes = region.allocations;
         if !lifetimes.contains(&target_allocation) {
@@ -5665,6 +5669,7 @@ impl<'a> Machine<'a> {
                 holder,
                 Vec::new(),
             )?;
+            self.loans.mark_sequence(loan);
             let mut lifetimes = BTreeSet::new();
             for cell in &target_cells {
                 if let Some(entry) = self.storage.cell(*cell) {
@@ -6567,8 +6572,7 @@ impl<'a> Machine<'a> {
     ///
     /// A byte string constant is one cell holding `RuntimeValue::Bytes`. A
     /// `&[u8]` view over an owned `Array`, an inline array, or another slice is
-    /// a sequence reference whose element cells each hold one `u8`. Both forms
-    /// are the same source-level byte sequence to `print` and `parse_i64`.
+    /// a sequence reference whose element cells each hold one `u8`.
     fn reference_byte_sequence(
         &self,
         reference: &ReferenceValue,

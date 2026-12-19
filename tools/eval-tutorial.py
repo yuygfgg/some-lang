@@ -235,9 +235,12 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="some-eval-"))
     print(root, flush=True)
     with tempfile.TemporaryDirectory() as tmp:
-        test = run_program(Path(tmp), 'fn main() -> void { print("ok"); }',
-                           [{"name": "test.c", "source": "int test(void) { return 0; }"}])
-        if test.get("exit") != 0 or test["stdout"] != "ok":
+        test = run_program(
+            Path(tmp),
+            'import /fmt as fmt; fn main() -> void { @(fmt::println) { "ok" }; }',
+            [{"name": "test.c", "source": "int test(void) { return 0; }"}],
+        )
+        if test.get("exit") != 0 or test["stdout"] != "ok\n":
             raise RuntimeError(test)
     for n in numbers:
         print("starting", n, flush=True)

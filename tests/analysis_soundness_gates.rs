@@ -94,16 +94,50 @@ fn a_borrowed_boolean_only_prunes_a_branch_when_all_targets_agree() {
 }
 
 #[test]
+fn an_unordered_float_leaves_both_ordered_comparisons_false() {
+    let source = "import /fmt/raw as out;
+    fn main() -> void {
+        let n: f64 = 0.0 / 0.0;
+        let @x: i64;
+        let positive = n > 0.0;
+        if (positive) { x = 1; }
+        if (!positive) { x = 2; }
+        out::write_i64(x);
+    }";
+    assert_eq!(accepts_and_runs("negated_test.lang", source), b"2");
+    let errors = rejects("missing_nan.lang", &source.replace("!positive", "n <= 0.0"));
+    assert_eq!(errors[0].code.code(), "C004");
+}
+
+#[test]
+fn mutually_exclusive_task_initializers_supply_exactly_one_handle() {
+    let source = "import /fmt/raw as out;
+    fn work(n: i64) -> void {
+        let @pending: Task<i64>;
+        if (n > 1) { pending = spawn(|| 1); }
+        if (n <= 1) { pending = spawn(|| 2); }
+        out::write_i64(join(move pending));
+    }
+    fn main() -> void { work(2); work(0); }";
+    assert_eq!(accepts_and_runs("one_task.lang", source), b"12");
+    for (condition, code) in [("n <= 2", "C014"), ("n < 0", "C004")] {
+        let errors = rejects("task_count.lang", &source.replace("n <= 1", condition));
+        assert_eq!(errors[0].code.code(), code, "{condition}: {errors:?}");
+    }
+}
+
+#[test]
 fn mutable_parameters_are_not_global_constants() {
     rejects(
         "soundness_f1_mutable_bool_param.lang",
-        "struct S { a: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct S { a: i64; }\n\
          fn f(@flag: bool, @cond: bool, @s: S) -> i64 {\n\
              if (cond) { flag = true; }\n\
              if (flag) { let x = move s.a; 1 }\n\
              else { let x = move s.a; let y = move s.a; 2 }\n\
          }\n\
-         fn main() -> void { let s = S { a: 1 }; print_i64(f(false, false, move s)); }\n",
+         fn main() -> void { let s = S { a: 1 }; out::write_i64(f(false, false, move s)); }\n",
     );
 
     rejects(
@@ -122,14 +156,15 @@ fn mutable_parameters_are_not_global_constants() {
 
     rejects(
         "soundness_f1_uninitialized_binding.lang",
-        "struct S { a: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct S { a: i64; }\n\
          fn f(@cond: bool, @s: S) -> i64 {\n\
              let @flag: bool;\n\
              if (cond) { flag = true; }\n\
              if (flag) { let x = move s.a; 1 }\n\
              else { let x = move s.a; let y = move s.a; 2 }\n\
          }\n\
-         fn main() -> void { let s = S { a: 1 }; print_i64(f(false, move s)); }\n",
+         fn main() -> void { let s = S { a: 1 }; out::write_i64(f(false, move s)); }\n",
     );
 }
 
@@ -207,12 +242,13 @@ fn exclusive_helper_mutations_replace_descendant_facts() {
 
     accepts_and_runs(
         "soundness_f2_field_update.lang",
-        "struct P { x: i64; y: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct P { x: i64; y: i64; }\n\
          fn set_x(p: &mut P, value: i64) -> void { (*p).x = value; }\n\
          fn main() -> void {\n\
              let @p = P { x: 1, y: 2 };\n\
              set_x(&mut p, 5);\n\
-             print_i64(p.x + p.y);\n\
+             out::write_i64(p.x + p.y);\n\
          }\n",
     );
 }
@@ -259,7 +295,8 @@ fn recombination_requires_a_source_instance_witness() {
     assert_eq!(
         accepts_and_runs(
             "soundness_f3_same_source_recombine.lang",
-            "fn join_row_parts<T>(a: RowView<T>, b: RowView<T>) -> RowView<T> {\n\
+            "import /fmt/raw as out;\n\
+             fn join_row_parts<T>(a: RowView<T>, b: RowView<T>) -> RowView<T> {\n\
                  recombine_rows(move a, move b)\n\
              }\n\
              fn main() -> void {\n\
@@ -267,7 +304,7 @@ fn recombination_requires_a_source_instance_witness() {
                  let v = matrix_rows(&mut m);\n\
                  let (a, b) = split_rows(move v, 2);\n\
                  let @whole = join_row_parts(move a, move b);\n\
-                 print_i64(row_count(&whole) as i64);\n\
+                 out::write_i64(row_count(&whole) as i64);\n\
                  drop whole;\n\
              }\n",
         ),
@@ -397,23 +434,25 @@ fn accepted_valid_programs_never_reach_a_resource_violation() {
     for (name, source, expected) in [
         (
             "soundness_valid_array.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @a: Array<i64> = [1, 2];\n\
                  push(&mut a, 3);\n\
                  let x = remove(&mut a, 1);\n\
-                 print_i64(x);\n\
+                 out::write_i64(x);\n\
                  drop a;\n\
              }\n",
             &b"2"[..],
         ),
         (
             "soundness_valid_split_recombine.lang",
-            "fn main() -> void {\n\
+            "import /fmt/raw as out;\n\
+             fn main() -> void {\n\
                  let @m: Matrix<i64> = matrix_from_values(4, 1, [1, 2, 3, 4]);\n\
                  let v = matrix_rows(&mut m);\n\
                  let (a, b) = split_rows(move v, 2);\n\
                  let @whole = recombine_rows(move a, move b);\n\
-                 print_i64(row_count(&whole) as i64);\n\
+                 out::write_i64(row_count(&whole) as i64);\n\
                  drop whole;\n\
              }\n",
             &b"4"[..],

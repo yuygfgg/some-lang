@@ -82,6 +82,7 @@ combination of `ascii` with `unicode`.
 **Example — redact matching keys using two flags**
 
 ```some-lang
+import /fmt as fmt;
 import /regex as re;
 
 fn redact(pattern: &[u8], text: &[u8]) -> Result<Array<u8>, re::Error> {
@@ -91,11 +92,9 @@ fn redact(pattern: &[u8], text: &[u8]) -> Result<Array<u8>, re::Error> {
 
 fn main() -> void {
     match (redact(r#"(key|token)=\w+"#, "KEY=red mode=test token=blue")) {
-        Result::Ok(data) => { print(&data[..]); print("\n"); },
+        Result::Ok(data) => { @(fmt::println) { &data[..] }; },
         Result::Err(e) => {
-            print(e.message);
-            print(" at byte ");
-            print_i64(e.offset as i64);
+            @(fmt::println) { "{} at byte {}", e.message, e.offset };
         },
     }
 }
@@ -170,14 +169,15 @@ Check a fixed Unicode pattern during compilation.
 **Example — extract named captures from Unicode text**
 
 ```some-lang
+import /fmt as fmt;
 import /regex as re;
 
 fn extract(text: &[u8]) -> Result<void, re::Error> {
     let p = @(re::literal) r#"(?P<key>\w+)=(?P<value>\d+)"#;
     let @it = p.re::finditer(text)?;
     for (m in &mut it) {
-        let line = m.re::expand(r#"\g<key> -> \g<value>\n"#)?;
-        print(&line[..]);
+        let line = m.re::expand(r#"\g<key> -> \g<value>"#)?;
+        @(fmt::println) { &line[..] };
     }
     Result::Ok(())
 }
@@ -185,7 +185,7 @@ fn extract(text: &[u8]) -> Result<void, re::Error> {
 fn main() -> void {
     match (extract("items=12, café=３")) {
         Result::Ok(()) => {},
-        Result::Err(e) => print(e.message),
+        Result::Err(e) => { @(fmt::println) { e.message }; },
     }
 }
 ```
@@ -461,6 +461,7 @@ performs the searches.
 **Example — sum the first two amounts with [`/iter`](../iter/README.md)**
 
 ```some-lang
+import /fmt as fmt;
 import /regex as re;
 import /iter;
 import /unwrap;
@@ -476,8 +477,8 @@ fn subtotal(text: &[u8]) -> Result<i64, re::Error> {
 
 fn main() -> void {
     match (subtotal("food 19, drinks 23, tax 5")) {
-        Result::Ok(n) => { print_i64(n); print("\n"); },
-        Result::Err(e) => print(e.message),
+        Result::Ok(n) => { @(fmt::println) { n }; },
+        Result::Err(e) => { @(fmt::println) { e.message }; },
     }
 }
 ```

@@ -101,6 +101,7 @@ fn coverage(name: &str, text: &str) -> usize {
 #[test]
 fn selected_function_matches_the_runtime_after_return_move_and_replacement() {
     let source = r#"
+        import /fmt/raw as out;
         fn inc(x: i64) -> i64 { x + 1 }
         fn dec(x: i64) -> i64 { x - 1 }
         fn choose(test: bool) -> fn(i64) -> i64 {
@@ -109,9 +110,9 @@ fn selected_function_matches_the_runtime_after_return_move_and_replacement() {
         fn main() -> void {
             let f = choose(true);
             let @g = move f;
-            print_i64(g(1));
+            out::write_i64(g(1));
             g = inc;
-            print_i64(g(2));
+            out::write_i64(g(2));
             drop g;
         }
     "#;
@@ -174,6 +175,67 @@ fn boxed_tuple_fields_are_observed_through_the_payload() {
 }
 
 #[test]
+fn restoring_an_element_keeps_the_array_borrowed_until_the_reference_ends() {
+    for ty in ["Array<i64>", "[i64; 2]"] {
+        coverage(
+            "restore_element.lang",
+            &format!(
+                "import /fmt/raw as out;
+                fn main() -> void {{
+                    let @a: {ty} = [1, 2];
+                    let p = &mut a[0];
+                    let old = move *p;
+                    *p = move old;
+                    out::write_i64(a[0]);
+                }}"
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_vacant_box_payload_preserves_the_handle_but_refutes_full() {
+    for (owner, payload) in [
+        ("boxed(1)", "*x"),
+        ("boxed(boxed(1))", "**x"),
+        ("(boxed(1), 2)", "*x.0"),
+        ("[boxed(1), boxed(2)]", "*x[0]"),
+    ] {
+        coverage(
+            "refill_box.lang",
+            &format!(
+                "fn main() -> void {{
+                    let @x = {owner};
+                    let old = move {payload};
+                    {payload} = move old;
+                }}"
+            ),
+        );
+    }
+    let checked = checked(
+        "empty_box.lang",
+        "fn main() -> void { let @x = boxed(1); let old = move *x; *x = move old; }",
+    );
+    let mut observed = false;
+    let outcome =
+        execute_checked_with_observer(&checked, ExecutionLimits::unlimited(), |machine, _| {
+            let observation = observe(machine, &checked.report.bodies_prepared);
+            for fact in observation.must.iter() {
+                let MustFact::Vacant(slot) = *fact else {
+                    continue;
+                };
+                if observation.must.contains(&MustFact::owns(slot)) {
+                    assert!(!observation.must.contains(&MustFact::full(slot)));
+                    assert!(!observation.must.contains(&MustFact::can_read(slot)));
+                    observed = true;
+                }
+            }
+        });
+    assert!(matches!(outcome, ExecutionOutcome::Returned { .. }));
+    assert!(observed, "missing owned box with a vacant payload");
+}
+
+#[test]
 fn moving_an_array_element_preserves_ownership_of_the_handle() {
     coverage(
         "array_hole.lang",
@@ -225,6 +287,47 @@ fn reborrows_distinguish_an_array_loan_from_a_single_element_loan() {
             ),
         );
     }
+}
+
+#[test]
+fn last_use_of_a_copied_reborrow_matches_both_branch_edges() {
+    let source = r#"
+        import /fmt/raw as out;
+        fn choose() -> bool {
+            match (parse_i64("1")) { Result::Ok(_) => true, Result::Err(_) => false, }
+        }
+        fn main() -> void {
+            let @n = 1;
+            let parent = &mut n;
+            let child = &*parent;
+            let copy = child;
+            if (choose()) {
+                out::write_i64(*copy);
+                n = 2;
+            } else {
+                n = 3;
+            }
+            out::write_i64(n);
+        }
+    "#;
+    coverage("last_read.lang", source);
+    coverage("unused_copy.lang", &source.replace("\"1\"", "\"bad\""));
+}
+
+#[test]
+fn last_use_releases_each_iteration_before_the_backedge() {
+    coverage(
+        "loop_borrow.lang",
+        "fn main() -> void {
+            let @n = 0;
+            for (i in 0..3) {
+                let r = &mut n;
+                *r += i;
+                n += 1;
+            }
+            if (n != 6) { abort(); }
+        }",
+    );
 }
 
 #[test]
@@ -300,11 +403,12 @@ fn replacing_through_an_exclusive_reference_preserves_its_loan() {
 fn replacing_a_nested_element_selected_by_a_dynamic_row_tracks_its_vacancy() {
     coverage(
         "dynamic_row_overwrite.lang",
-        "fn index(i: usize) -> usize { i }
+        "import /fmt/raw as out;
+        fn index(i: usize) -> usize { i }
         fn main() -> void {
             let @a: [[i64; 2]; 2] = [[1, 2], [3, 4]];
             a[index(1)][0] = 7;
-            print_i64(a[1][0]);
+            out::write_i64(a[1][0]);
         }",
     );
 }
@@ -313,11 +417,12 @@ fn replacing_a_nested_element_selected_by_a_dynamic_row_tracks_its_vacancy() {
 fn a_returned_array_handle_survives_the_drop_before_a_nested_write() {
     coverage(
         "returned_array_overwrite.lang",
-        "fn rows() -> Array<Array<i64>> { [[1], [2, 3]] }
+        "import /fmt/raw as out;
+         fn rows() -> Array<Array<i64>> { [[1], [2, 3]] }
          fn main() -> void {
              let @a = rows();
              a[1][0] = 7;
-             print_i64(a[1][0]);
+             out::write_i64(a[1][0]);
          }",
     );
 }
@@ -370,10 +475,11 @@ fn returned_split_views_keep_their_matrix_loan_through_recombination() {
 fn captured_values_match_analysis_before_and_after_a_closure_call() {
     coverage(
         "closure_capture.lang",
-        "fn main() -> void {
+        "import /fmt/raw as out;
+    fn main() -> void {
         let x: i64 = 3;
         let f = |v: i64| v + x;
-        print_i64(f(4));
+        out::write_i64(f(4));
     }",
     );
 }
@@ -614,6 +720,84 @@ fn selection_must_name_a_reachable_partition() {
         report.mismatches[0].kind,
         MismatchKind::PartitionMissing { .. }
     ));
+}
+
+#[test]
+fn complementary_conditions_select_one_complete_history_per_execution() {
+    let checked = checked(
+        "complementary.lang",
+        "import /fmt/raw as out;
+        fn example(n: i64) -> void {
+            let @x: i64;
+            if (n > 1) { x = 1; }
+            if (n <= 1) { x = 2; }
+            out::write_i64(x);
+        }
+        fn main() -> void { example(2); example(0); }",
+    );
+    let body = program::body_id(&checked.program, "example");
+    let report = &checked.report;
+    let mut histories = BTreeSet::new();
+    let outcome =
+        execute_checked_with_observer(&checked, ExecutionLimits::unlimited(), |machine, _| {
+            let [caller, frame] = machine.activations() else {
+                return;
+            };
+            if frame.body != body {
+                return;
+            }
+            let (_, waiter) = report
+                .analysis
+                .waiters
+                .iter()
+                .find(|(_, w)| w.caller == report.root && w.call_point == caller.point)
+                .expect("example call");
+            let context = report.analysis.contexts.get(waiter.callee).unwrap();
+            let state = context.nodes.get(&frame.point).expect("reached point");
+            let observation = observe(machine, &report.bodies_prepared);
+            let check = check_observation(&observation, state);
+            assert!(check.is_ok(), "{:?}: {:?}", frame.point, check.mismatches);
+            if state.entry_count() > 1 {
+                histories.extend(state.entries().keys().cloned());
+            }
+        });
+    assert!(matches!(outcome, ExecutionOutcome::Returned { output, .. } if output == b"12"));
+    assert_eq!(histories.len(), 2);
+
+    // Only the first history has the loan. It also requires a full target.
+    // Joining the may and must sets would lose the second requirement.
+    let first = histories.first().unwrap();
+    let second = histories.last().unwrap();
+    assert_eq!(first.labels(), second.labels());
+    let loan = MayFact::live_loan(LoanRoleId::from_u32(0));
+    let full = MustFact::full(SlotId::from_u32(1));
+    let state = AbstractState::from_entries([
+        (
+            first.clone(),
+            BaseState::reachable(BTreeSet::from([loan]), BTreeSet::from([full])),
+        ),
+        (
+            second.clone(),
+            BaseState::reachable(BTreeSet::new(), BTreeSet::new()),
+        ),
+    ]);
+    let mut observation = ConcreteObservation {
+        labels: first.labels().to_vec(),
+        ..Default::default()
+    };
+    let check = check_observation(&observation, &state);
+    assert!(check.is_ok(), "{check:?}");
+    assert_eq!(&check.selected, second);
+
+    observation.may.insert(loan);
+    let check = check_observation(&observation, &state);
+    assert_eq!(check.may_mismatch_count(), 1, "{check:?}");
+    assert_eq!(check.must_mismatch_count(), 1, "{check:?}");
+
+    observation.must.insert(full);
+    let check = check_observation(&observation, &state);
+    assert!(check.is_ok(), "{check:?}");
+    assert_eq!(&check.selected, first);
 }
 
 #[test]

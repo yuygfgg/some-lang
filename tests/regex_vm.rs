@@ -10,6 +10,7 @@ fn match_order_lastindex_and_group_spans() {
     let checked = program::checked(
         "match.lang",
         r##"
+        import /fmt/raw as out;
         import /regex as re;
         import /unwrap;
 
@@ -18,20 +19,20 @@ fn match_order_lastindex_and_group_spans() {
         // Each match prints [lastindex span(0) span(1) ...]. A dash is
         // distinct from a participating group whose capture is empty.
         fn show(m: &re::Match) -> void {
-            print("[");
-            print_i64(re::lastindex(m).unwrap_or(0) as i64);
+            out::write_bytes("[");
+            out::write_i64(re::lastindex(m).unwrap_or(0) as i64);
             for (g in 0..re::group_count(re::pattern(m))+1) {
-                print(" ");
+                out::write_bytes(" ");
                 match (re::span(m, g)) {
                     Option::Some((a, b)) => {
-                        print_i64(a as i64);
-                        print(":");
-                        print_i64(b as i64);
+                        out::write_i64(a as i64);
+                        out::write_bytes(":");
+                        out::write_i64(b as i64);
                     },
-                    Option::None => print("-"),
+                    Option::None => out::write_bytes("-"),
                 }
             }
-            print("]");
+            out::write_bytes("]");
         }
 
         fn inspect(pattern: &[u8], text: &[u8], bytes: bool, mode: Mode,
@@ -54,8 +55,8 @@ fn match_order_lastindex_and_group_spans() {
                     }
                 },
             }
-            if (!found) { print("-"); }
-            print("\n");
+            if (!found) { out::write_bytes("-"); }
+            out::write_bytes("\n");
             Result::Ok(())
         }
 

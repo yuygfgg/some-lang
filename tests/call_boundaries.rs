@@ -64,18 +64,19 @@ fn has_capability(diagnostics: &[Diagnostic], code: CapabilityCode) -> bool {
 #[test]
 fn a_shared_subslice_keeps_its_absolute_range_across_calls() {
     let source = r#"
+import /fmt/raw as out;
 fn first(s: &[i64]) -> i64 { s[0] }
 fn relay(s: &[i64]) -> i64 { first(s) }
 fn main() -> void {
     let @a: Array<i64> = [1, 2, 3];
     drop a[0];
-    print_i64(relay(&a[1..3]));
+    out::write_i64(relay(&a[1..3]));
 }
 "#;
     accepts("subslice_forward.lang", source);
     let hole = source.replace(
-        "print_i64(relay(&a[1..3]));",
-        "print_i64(relay(&a[1..3])); print_i64(a[0]);",
+        "out::write_i64(relay(&a[1..3]));",
+        "out::write_i64(relay(&a[1..3])); out::write_i64(a[0]);",
     );
     assert!(has_capability(
         &rejects("subslice_owner_hole.lang", &hole),
@@ -88,14 +89,15 @@ fn an_owned_array_passes_each_reference_to_its_index_and_releases_unused_ones() 
     accepts(
         "array_reference_arguments.lang",
         r#"
+import /fmt/raw as out;
 fn write(a: Array<&mut i64>) -> void { *a[1] = 7; }
 fn main() -> void {
     let @x = 1;
     let @y = 2;
     let a: Array<&mut i64> = [&mut x, &mut y];
     write(move a);
-    print_i64(x);
-    print_i64(y);
+    out::write_i64(x);
+    out::write_i64(y);
 }
 "#,
     );
@@ -585,6 +587,7 @@ fn read_and_set_execute_with_the_expected_numeric_results() {
 #[test]
 fn simultaneous_accessor_results_keep_their_own_lenders() {
     let source = r#"
+        import /fmt/raw as out;
         struct Owner { data: Array<u8>; }
         fn bytes(x: &Owner) -> &[u8] { &(*x).data[..] }
         fn main() -> void {
@@ -592,16 +595,19 @@ fn simultaneous_accessor_results_keep_their_own_lenders() {
             let b = Owner { data: [66] };
             let first = bytes(&a);
             let second = bytes(&b);
-            print(second);
+            out::write_bytes(second);
             drop second;
             drop b;
-            print(first);
+            out::write_bytes(first);
         }"#;
     assert_eq!(program::run("two_views.lang", source), b"BA");
     for change in ["drop a;", "clear(&mut a.data);"] {
         program::capability_rejection(
             "live_view.lang",
-            &source.replace("print(first);", &format!("{change} print(first);")),
+            &source.replace(
+                "out::write_bytes(first);",
+                &format!("{change} out::write_bytes(first);"),
+            ),
         );
     }
 }
@@ -609,6 +615,7 @@ fn simultaneous_accessor_results_keep_their_own_lenders() {
 #[test]
 fn a_selected_shared_argument_keeps_every_possible_owner_borrowed() {
     let source = r#"
+        import /fmt/raw as out;
         struct Owner { data: Array<u8>; }
         fn bytes(x: &Owner) -> &[u8] { &(*x).data[..] }
         fn select(xs: &[&Owner], i: usize) -> &[u8] { bytes(xs[i]) }
@@ -616,7 +623,7 @@ fn a_selected_shared_argument_keeps_every_possible_owner_borrowed() {
             let @a = Owner { data: [65] };
             let @b = Owner { data: [66] };
             let view = select(&[&a, &b], 1);
-            print(view);
+            out::write_bytes(view);
         }"#;
     assert_eq!(program::run("select_view.lang", source), b"B");
     for change in [
@@ -627,7 +634,10 @@ fn a_selected_shared_argument_keeps_every_possible_owner_borrowed() {
     ] {
         program::capability_rejection(
             "selected_owner.lang",
-            &source.replace("print(view);", &format!("{change} print(view);")),
+            &source.replace(
+                "out::write_bytes(view);",
+                &format!("{change} out::write_bytes(view);"),
+            ),
         );
     }
 }

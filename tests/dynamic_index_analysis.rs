@@ -58,6 +58,7 @@ fn moving_slice_keys_and_borrowing_them_back_from_an_array() {
     let output = program::run(
         "slice_keys.lang",
         r#"
+        import /fmt/raw as out;
         struct Entry { key: &[u8]; count: i64; }
         fn same(a: &[u8], b: &[u8]) -> bool {
             if (len(a) != len(b)) { return false; }
@@ -80,8 +81,8 @@ fn moving_slice_keys_and_borrowing_them_back_from_an_array() {
             let labels = ["red", "blue", "red"];
             for (label in move labels) { record(&mut rows, label); }
             for (row in &rows[..]) {
-                print((*row).key);
-                print_i64((*row).count);
+                out::write_bytes((*row).key);
+                out::write_i64((*row).count);
             }
         }
     "#,
@@ -94,6 +95,7 @@ fn numeric_reads_check_every_possible_slice_target() {
     let output = program::run(
         "multi_slice_read.lang",
         r#"
+        import /fmt/raw as out;
         fn same(a: &[u8], b: &[u8]) -> bool {
             if (len(a) != len(b)) { return false; }
             for (i in 0..len(a)) {
@@ -106,7 +108,7 @@ fn numeric_reads_check_every_possible_slice_target() {
             let b: Array<u8> = [1, 3];
             let slices = [&a[1..], &b[..]];
             for (s in move slices) {
-                if (same(s, &a[1..])) { print_i64(1); } else { print_i64(0); }
+                if (same(s, &a[1..])) { out::write_i64(1); } else { out::write_i64(0); }
             }
         }
     "#,
@@ -122,7 +124,7 @@ fn multi_target_reads_do_not_allow_writes_or_release_the_selected_loan() {
              let s = slices[len(&a[..])];
              drop slices;
              b[0] = 5;
-             print_i64(s[0] as i64);",
+             out::write_i64(s[0] as i64);",
             CapabilityCode::ConflictingBorrow,
         ),
         (
@@ -135,6 +137,7 @@ fn multi_target_reads_do_not_allow_writes_or_release_the_selected_loan() {
             "multi_slice_write.lang",
             &format!(
                 r#"
+                import /fmt/raw as out;
                 fn main() -> void {{
                     let @a: Array<u8> = [3];
                     let @b: Array<u8> = [7];
@@ -169,6 +172,7 @@ fn references_extracted_from_a_family_still_protect_their_targets() {
             "retained_element.lang",
             &format!(
                 r#"
+                import /fmt/raw as out;
                 fn index() -> usize {{ 1 }}
                 fn main() -> void {{
                     let @x = 1;
@@ -176,7 +180,7 @@ fn references_extracted_from_a_family_still_protect_their_targets() {
                     let a = [&x, &y];
                     {extract}
                     {write}
-                    print_i64(*saved);
+                    out::write_i64(*saved);
                 }}
                 "#
             ),
@@ -195,6 +199,7 @@ fn moving_a_grown_array_to_an_immutable_binding_keeps_appended_variants_reachabl
     let diagnostics = rejected(
         "grown_array_variant.lang",
         r#"
+        import /fmt/raw as out;
         enum Choice { First(i64), Other(i64) }
         fn inspect(items: &[Choice]) -> void {
             let @x = 0;
@@ -205,7 +210,7 @@ fn moving_a_grown_array_to_an_immutable_binding_keeps_appended_variants_reachabl
                     Choice::Other(v) => { x += v; },
                 }
             }
-            print_i64(*p);
+            out::write_i64(*p);
         }
         fn main() -> void {
             let @items = [Choice::First(1)];
@@ -228,13 +233,14 @@ fn unrelated_calls_preserve_the_length_of_a_borrowed_array() {
     accepted(
         "unrelated_call.lang",
         r#"
+        import /fmt/raw as out;
         fn fill(other: &mut Array<i64>) -> void { push(other, 42); }
         fn visit(items: &mut Array<i64>, other: &mut Array<i64>) -> void {
             let @value = 0;
             let loan = &value;
             fill(other);
             for (item in &(*items)[..]) { value += *item; }
-            print_i64(*loan);
+            out::write_i64(*loan);
         }
         fn main() -> void {
             let @items = array::<i64>();
@@ -263,6 +269,7 @@ fn writes_invalidate_an_empty_array_before_iteration() {
             "array_now_nonempty.lang",
             &format!(
                 r#"
+                import /fmt/raw as out;
                 fn fill(a: &mut Array<i64>) -> void {{ push(a, 3); }}
                 gen add(a: &mut Array<i64>) -> i64 {{ push(a, 3); yield 1; }}
                 fn main() -> void {{
@@ -271,7 +278,7 @@ fn writes_invalidate_an_empty_array_before_iteration() {
                     let @x = 1;
                     let p = &x;
                     for (i in &a[..]) {{ x += *i; }}
-                    print_i64(*p);
+                    out::write_i64(*p);
                 }}
                 "#
             ),
@@ -317,6 +324,7 @@ fn a_written_member_becomes_available_at_the_same_dynamic_index() {
     let program = checked(
         "dynamic_repair.lang",
         r#"
+        import /fmt/raw as out;
         struct Record { members: [i64; 3]; }
         fn index() -> usize { 1 }
         fn main() -> void {
@@ -326,7 +334,7 @@ fn a_written_member_becomes_available_at_the_same_dynamic_index() {
             let @a: Array<i64> = [1, 2, 3];
             let old = move a[i];
             a[i] = old + r.members[i];
-            print_i64(a[i]);
+            out::write_i64(a[i]);
         }
     "#,
     );
@@ -335,6 +343,7 @@ fn a_written_member_becomes_available_at_the_same_dynamic_index() {
     rejected(
         "different_dynamic_repair.lang",
         r#"
+        import /fmt/raw as out;
         fn index(n: usize) -> usize { n }
         fn main() -> void {
             let @a: Array<i64> = [1, 2];
@@ -342,7 +351,7 @@ fn a_written_member_becomes_available_at_the_same_dynamic_index() {
             let j = index(1);
             let old = move a[i];
             a[j] = old;
-            print_i64(a[i]);
+            out::write_i64(a[i]);
         }
     "#,
     );
@@ -353,12 +362,13 @@ fn moving_a_prepared_element_does_not_consume_an_appended_element() {
     let checked = checked(
         "append_then_move.lang",
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let @a: Array<i64> = [1];
             push(&mut a, 2);
             let x = move a[0];
             let y = move a[1];
-            print_i64(x + y);
+            out::write_i64(x + y);
         }
     "#,
     );
@@ -580,12 +590,13 @@ fn push_and_remove_do_not_reset_the_same_unknown_index_vacancy() {
 
 #[test]
 fn push_keeps_distinct_constant_element_access_usable() {
-    let source = "fn main() -> void {\n\
+    let source = "import /fmt/raw as out;\n\
+         fn main() -> void {\n\
              let @a: Array<i64> = [1, 2, 3];\n\
              let moved = move a[1];\n\
              push(&mut a, 4);\n\
              let kept: i64 = a[0];\n\
-             print_i64(moved + kept);\n\
+             out::write_i64(moved + kept);\n\
          }\n";
     accepted("dynamic_index_push_distinct_constant.lang", source);
 }
@@ -608,6 +619,7 @@ fn mutating_an_array_field_makes_subsequent_element_access_reachable() {
                 "filled_field.lang",
                 &format!(
                     r#"
+                    import /fmt/raw as out;
                     import /mem;
                     struct Bag {{ data: Array<i64>; }}
                     fn fill(b: &mut Bag) -> void {{ push(&mut (*b).data, 3); }}
@@ -618,7 +630,7 @@ fn mutating_an_array_field_makes_subsequent_element_access_reachable() {
                         let @x = 1;
                         let p = &x;
                         {read}
-                        print_i64(*p);
+                        out::write_i64(*p);
                     }}
                     "#,
                 ),

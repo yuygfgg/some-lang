@@ -118,7 +118,7 @@ fn apply(value: i64, flag: bool, bytes: &[u8]) -> i64 {
         drop reffed;
     }
     update_vacant(vacant &mut pending);
-    print(text);
+    print_bytes(text);
     print_bytes(bytes);
     result
 }

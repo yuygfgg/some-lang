@@ -42,6 +42,7 @@ An `Err` occupies its original position. The other children continue to run.
 **Example — collect results from two different closures**
 
 ```some-lang
+import /fmt as fmt;
 import /task as task;
 
 fn main() -> void {
@@ -52,10 +53,7 @@ fn main() -> void {
         push(&mut children, spawn(|| with (n = i as i64) n * n));
     }
     let values = task::join_all(move children);
-    print_i64(values[0]);
-    print(" ");
-    print_i64(values[3]);
-    print("\n");
+    @(fmt::println) { "{} {}", values[0], values[3] };
 }
 ```
 
@@ -71,6 +69,7 @@ loop can leave the remaining handles unjoined. The checker rejects that early re
 **Example — report a parse error after all children finish**
 
 ```some-lang
+import /fmt as fmt;
 import /task as task;
 
 fn total() -> Result<i64, ParseError> {
@@ -87,10 +86,9 @@ fn total() -> Result<i64, ParseError> {
 
 fn main() -> void {
     match (total()) {
-        Result::Ok(n) => { print_i64(n); },
-        Result::Err(_) => { print("bad number"); },
+        Result::Ok(n) => { @(fmt::println) { n }; },
+        Result::Err(_) => { @(fmt::println) { "bad number" }; },
     }
-    print("\n");
 }
 ```
 
@@ -132,6 +130,7 @@ error from each child.
 **Example — share a counter with a variable number of children**
 
 ```some-lang
+import /fmt as fmt;
 import /task as task;
 
 fn main() -> void {
@@ -143,8 +142,7 @@ fn main() -> void {
             });
         }
     });
-    print_i64(atomic_load(&total));
-    print("\n");
+    @(fmt::println) { atomic_load(&total) };
 }
 ```
 
@@ -160,6 +158,7 @@ The parent can inspect shared results after `scope` returns, even on the error p
 **Example — observe the child's update after the callback returns an error**
 
 ```some-lang
+import /fmt as fmt;
 import /task as task;
 
 fn main() -> void {
@@ -172,7 +171,7 @@ fn main() -> void {
     match (result) {
         Result::Ok(_) => { abort(); },
         Result::Err(_) => {
-            if (atomic_load(&done)) { print("child finished\n"); }
+            if (atomic_load(&done)) { @(fmt::println) { "child finished" }; }
         },
     }
 }

@@ -42,11 +42,12 @@ See [`SOME_WORKERS`](../../docs/cli.md#environment-variables).
 **Example — check the process and host**
 
 ```some-lang
+import /fmt as fmt;
 import /os as os;
 
 fn main() -> void {
     if (os::pid() > 0 && os::cpu_count() > 0 && len(os::name()) > 0) {
-        print("ready\n");
+        @(fmt::println) { "ready" };
     }
 }
 ```

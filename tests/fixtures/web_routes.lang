@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import ../../examples/web_notes/web as web;
 import /http as http;
 import /string as str;
@@ -50,5 +51,5 @@ fn main() -> void {
     check("POST", "/items", "application/json; charset=utf-8", "9", 201, "10", "");
     check("POST", "/items", "application/json", "bad", 400, "", "");
     check("POST", "/items", "text/plain", "9", 415, "", "");
-    print("ok\n");
+    @(fmt::println) { "ok" };
 }

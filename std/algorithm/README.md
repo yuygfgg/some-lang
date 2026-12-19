@@ -55,19 +55,22 @@ An empty or one-element slice stays unchanged.
 **Example — move the first item to the end, then reverse**
 
 ```some-lang
+import /fmt as fmt;
 import /algorithm as alg;
 
 fn main() -> void {
     let @xs = [1, 2, 3, 4];
     alg::swap(&mut xs[..], 0, 3);
     alg::reverse(&mut xs[..]);
-    for (x in &xs[..]) { print_i64(*x); }
-    print("\n");
+    for (x in &xs[..]) { @(fmt::println) { *x }; }
 }
 ```
 
 ```output
-1324
+1
+3
+2
+4
 ```
 
 ### `sort_by`
@@ -93,18 +96,21 @@ uses `O(n log n)` comparisons and `O(log n)` stack space.
 **Example — sort descending with repeated keys**
 
 ```some-lang
+import /fmt as fmt;
 import /algorithm as alg;
 
 fn main() -> void {
     let @values = [2, 7, 2, 5];
     alg::sort_by(&mut values[..], |x, y| *x > *y);
-    for (x in &values[..]) { print_i64(*x); }
-    print("\n");
+    for (x in &values[..]) { @(fmt::println) { *x }; }
 }
 ```
 
 ```output
-7522
+7
+5
+2
+2
 ```
 
 ## Search
@@ -129,6 +135,7 @@ the order. The position can equal the slice length.
 **Example — locate the first duplicate**
 
 ```some-lang
+import /fmt as fmt;
 import /algorithm as alg;
 import /unwrap;
 
@@ -139,8 +146,7 @@ fn main() -> void {
     alg::sort_by(&mut xs[..], less);
     let key = 3;
     let i = alg::binary_search_by(&xs[..], &key, less).unwrap();
-    print_i64(i as i64);
-    print("\n");
+    @(fmt::println) { i };
 }
 ```
 
@@ -177,6 +183,7 @@ for an empty slice.
 **Example — measure a range without sorting**
 
 ```some-lang
+import /fmt as fmt;
 import /algorithm as alg;
 import /unwrap;
 
@@ -184,8 +191,7 @@ fn main() -> void {
     let samples = [7, 1, 9];
     let min = alg::min_by(&samples[..], |x, y| *x < *y).unwrap();
     let max = alg::max_by(&samples[..], |x, y| *x < *y).unwrap();
-    print_i64(*max - *min);
-    print("\n");
+    @(fmt::println) { *max - *min };
 }
 ```
 

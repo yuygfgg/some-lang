@@ -25,6 +25,7 @@ fn destructor_instantiation_must_be_finite() {
 #[test]
 fn a_destructor_write_can_enable_a_branch_with_a_loan_conflict() {
     let source = "
+        import /fmt/raw as out;
         struct Guard { flag: &mut bool; }
         drop(g: &mut Guard) { *(*g).flag = true; }
         fn main() -> void {
@@ -35,7 +36,7 @@ fn a_destructor_write_can_enable_a_branch_with_a_loan_conflict() {
                 let @x: i64 = 1;
                 let p = &mut x;
                 x = 3;
-                print_i64(*p);
+                out::write_i64(*p);
             }
         }";
     let program = compile_source("effect.lang", source).unwrap();
@@ -52,6 +53,7 @@ fn a_destructor_write_can_enable_a_branch_with_a_loan_conflict() {
 #[test]
 fn a_helper_write_through_a_reference_field_updates_the_callers_boolean() {
     let source = "
+        import /fmt/raw as out;
         struct Guard { flag: &mut bool; }
         fn change(g: &mut Guard) -> void { *(*g).flag = true; }
         fn main() -> void {
@@ -63,7 +65,7 @@ fn a_helper_write_through_a_reference_field_updates_the_callers_boolean() {
                 let @x: i64 = 1;
                 let p = &mut x;
                 x = 3;
-                print_i64(*p);
+                out::write_i64(*p);
             }
         }";
     let program = compile_source("helper.lang", source).unwrap();

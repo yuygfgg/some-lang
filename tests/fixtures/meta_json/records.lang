@@ -1,3 +1,4 @@
+import /fmt as fmt;
 import /string;
 import /json as j;
 import /unwrap;
@@ -18,8 +19,7 @@ fn check(data: &[u8], expected: i64) -> void {
         Result::Ok(item) => {
             if (expected != 0) { abort(); }
             let out = item.j::to_json().unwrap();
-            print(out.as_bytes());
-            print("\n");
+            @(fmt::println) { out.as_bytes() };
         },
         Result::Err(e) => {
             let code = match (e.kind) {

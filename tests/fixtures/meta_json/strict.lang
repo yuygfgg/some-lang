@@ -1,3 +1,4 @@
+import /fmt/raw as out;
 import /json as j;
 import /unwrap;
 
@@ -17,13 +18,13 @@ struct Empty {}
 fn test() -> Result<void, j::Error> {
     let r = j::parse::<Reply>(r#"{"a\"b\\c":65535}"#)?;
     let bytes = j::to_vec(&r)?;
-    print(&bytes[..]);
+    out::write_bytes(&bytes[..]);
     let err = j::parse::<Reply>(r#" { "other": null }"#).unwrap_err();
     if (err.offset != 3) { abort(); }
     match (err.kind) { j::Kind::UnknownField => {}, _ => abort(), }
     let e = j::parse::<Empty>(r#"{"extra":[false]}"#)?;
     let b = j::to_vec(&e)?;
-    print(&b[..]);
+    out::write_bytes(&b[..]);
     Result::Ok(())
 }
 fn main() -> void {

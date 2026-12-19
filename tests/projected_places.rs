@@ -54,12 +54,13 @@ fn assert_i64(program: &CompiledProgram, ty: some_lang::ids::TypeId) {
 
 #[test]
 fn dereferenced_exclusive_i64_place_is_copyable() {
-    let text = "fn read(r: &mut i64) -> i64 {\n\
+    let text = "import /fmt/raw as out;\n\
+                fn read(r: &mut i64) -> i64 {\n\
                     *r\n\
                 }\n\
                 fn main() -> void {\n\
                     let @x: i64 = 7;\n\
-                    print_i64(read(&mut x));\n\
+                    out::write_i64(read(&mut x));\n\
                 }\n";
     let program = compile("projected_deref_i64.lang", text);
     let prepared = prepare_all(&program);
@@ -292,7 +293,8 @@ fn nested_dereference_and_tuple_fields_resolve_from_the_target_type() {
 
 #[test]
 fn boxed_resume_loop_copies_or_moves_yielded_i64() {
-    let text = "gen counter(n: i64) -> i64 {\n\
+    let text = "import /fmt/raw as out;\n\
+                gen counter(n: i64) -> i64 {\n\
                     let @i: i64 = 0;\n\
                     while (i < n) {\n\
                         yield i;\n\
@@ -310,7 +312,7 @@ fn boxed_resume_loop_copies_or_moves_yielded_i64() {
                     }\n\
                     let done = unbox(move g);\n\
                     drop done;\n\
-                    print_i64(sum);\n\
+                    out::write_i64(sum);\n\
                 }\n";
     let program = compile("projected_resume_value_loop.lang", text);
     assert_eq!(run_output(program), b"3");
@@ -318,7 +320,8 @@ fn boxed_resume_loop_copies_or_moves_yielded_i64() {
 
 #[test]
 fn boxed_resume_loop_reads_yielded_exclusive_i64_pointee() {
-    let text = "gen scratch(start: i64, count: usize) -> &mut i64 {\n\
+    let text = "import /fmt/raw as out;\n\
+                gen scratch(start: i64, count: usize) -> &mut i64 {\n\
                     let @scratch: [i64; 1] = [start];\n\
                     let saved = &mut scratch;\n\
                     let @index: usize = 0;\n\
@@ -334,7 +337,7 @@ fn boxed_resume_loop_reads_yielded_exclusive_i64_pointee() {
                     let @source = boxed(scratch(1, 3));\n\
                     while (true) {\n\
                         match (next(&mut *source)) {\n\
-                            Option::Some(item) => { print_i64(*item); },\n\
+                            Option::Some(item) => { out::write_i64(*item); },\n\
                             Option::None => { break; },\n\
                         }\n\
                     }\n\

@@ -9,9 +9,10 @@ mod native;
 #[test]
 fn implicit_cleanup_uses_the_interface_implementation_for_each_owner() {
     let source = r#"
+        import /fmt/raw as out;
         interface<T> fn bye(value: &T) -> void;
-        impl bye(value: &i64) { print_i64(*value); }
-        impl bye(value: &bool) { if (*value) { print("y"); } }
+        impl bye(value: &i64) { out::write_i64(*value); }
+        impl bye(value: &bool) { if (*value) { out::write_bytes("y"); } }
         struct Guard<T> { value: T; }
         drop<T:bye>(g: &mut Guard<T>) { bye(&(*g).value); }
         struct Owner<T> { guard: Guard<T>; }

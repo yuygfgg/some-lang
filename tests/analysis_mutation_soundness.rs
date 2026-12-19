@@ -50,13 +50,14 @@ fn mutable_parameter_is_not_a_global_constant() {
     // globally constant. The second branch moves s.a twice if accepted.
     rejects(
         "audit_f1_mutable_bool_param.lang",
-        "struct S { a: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct S { a: i64; }\n\
          fn f(@flag: bool, @cond: bool, @s: S) -> i64 {\n\
              if (cond) { flag = true; }\n\
              if (flag) { let x = move s.a; 1 }\n\
              else { let x = move s.a; let y = move s.a; 2 }\n\
          }\n\
-         fn main() -> void { let s = S { a: 1 }; print_i64(f(false, false, move s)); }\n",
+         fn main() -> void { let s = S { a: 1 }; out::write_i64(f(false, false, move s)); }\n",
     );
 
     // A parameter used as an index may be reassigned on one path; the other
@@ -87,6 +88,7 @@ fn replacing_an_enum_through_an_alias_discards_the_old_payload_evidence() {
     ] {
         let source = format!(
             r#"
+            import /fmt/raw as out;
             enum E {{ Value(i64), Empty }}
             struct Reset {{ p: &mut E; }}
             drop(s: &mut Reset) {{ *(*s).p = E::Empty; }}
@@ -98,7 +100,7 @@ fn replacing_an_enum_through_an_alias_discards_the_old_payload_evidence() {
                 let x = 7;
                 let r = &x;
                 match (e) {{ E::Empty => {{ drop x; }}, _ => {{}}, }}
-                print_i64(*r);
+                out::write_i64(*r);
             }}
             "#
         );
@@ -106,7 +108,7 @@ fn replacing_an_enum_through_an_alias_discards_the_old_payload_evidence() {
         assert_eq!(
             accepts_and_runs(
                 "read_enum.lang",
-                &source.replace("drop x;", "print(\"E\");")
+                &source.replace("drop x;", "out::write_bytes(\"E\");")
             ),
             b"E7"
         );
@@ -116,6 +118,7 @@ fn replacing_an_enum_through_an_alias_discards_the_old_payload_evidence() {
 #[test]
 fn resume_updates_external_conditions_and_preserves_possible_reference_holders() {
     let source = r#"
+        import /fmt/raw as out;
         enum Value { Empty, Held(&i64) }
         gen set(slot: &mut Value, changed: &mut bool, x: &i64) -> i64 {
             if (*x > 0) { *slot = Value::Held(x); }
@@ -129,14 +132,14 @@ fn resume_updates_external_conditions_and_preserves_possible_reference_holders()
             let @g = set(&mut slot, &mut changed, &x);
             let _ = next(&mut g);
             drop g;
-            if (changed) { print("Y"); }
+            if (changed) { out::write_bytes("Y"); }
         }
     "#;
     assert_eq!(accepts_and_runs("resumed.lang", source), b"Y");
     for check in ["drop x;", "if (changed) { drop x; }"] {
         rejects(
             "installed_reference.lang",
-            &source.replace("if (changed) { print(\"Y\"); }", check),
+            &source.replace("if (changed) { out::write_bytes(\"Y\"); }", check),
         );
     }
 }
@@ -169,6 +172,7 @@ fn changing_container_elements_invalidates_prior_tag_and_payload_evidence() {
     ] {
         let source = format!(
             r#"
+            import /fmt/raw as out;
             fn empty(p: &mut Option<&i64>) -> void {{ *p = Option::None; }}
             fn test(i: usize) -> void {{
                 let n = 7;
@@ -179,7 +183,7 @@ fn changing_container_elements_invalidates_prior_tag_and_payload_evidence() {
                 for (v in &a[..]) {{
                     match (*v) {{ {bad} => {{ drop h; }}, _ => {{}}, }}
                 }}
-                print_i64(*held);
+                out::write_i64(*held);
             }}
             fn main() -> void {{ test(1); }}
             "#
@@ -188,7 +192,7 @@ fn changing_container_elements_invalidates_prior_tag_and_payload_evidence() {
         assert_eq!(
             accepts_and_runs(
                 "read_array.lang",
-                &source.replace("drop h;", "print(\"!\");")
+                &source.replace("drop h;", "out::write_bytes(\"!\");")
             ),
             b"!4"
         );
@@ -196,6 +200,7 @@ fn changing_container_elements_invalidates_prior_tag_and_payload_evidence() {
     rejects(
         "changed_box.lang",
         r#"
+        import /fmt/raw as out;
         fn main() -> void {
             let n = 3;
             let @b: Box<Option<&i64>> = boxed(Option::None);
@@ -203,7 +208,7 @@ fn changing_container_elements_invalidates_prior_tag_and_payload_evidence() {
             let h = 4;
             let r = &h;
             match (*b) { Option::Some(_) => { drop h; }, Option::None => {}, }
-            print_i64(*r);
+            out::write_i64(*r);
         }
         "#,
     );
@@ -259,12 +264,13 @@ fn exclusive_helper_mutation_replaces_caller_element_facts() {
     // usable: child replacement is precise, not blanket invalidation.
     accepts_and_runs(
         "audit_f2_helper_field_update.lang",
-        "struct P { x: i64; y: i64; }\n\
+        "import /fmt/raw as out;\n\
+         struct P { x: i64; y: i64; }\n\
          fn set_x(p: &mut P, value: i64) -> void { (*p).x = value; }\n\
          fn main() -> void {\n\
              let @p = P { x: 1, y: 2 };\n\
              set_x(&mut p, 5);\n\
-             print_i64(p.x + p.y);\n\
+             out::write_i64(p.x + p.y);\n\
          }\n",
     );
 }
@@ -292,7 +298,8 @@ fn recombination_requires_a_source_instance_witness() {
     assert_eq!(
         accepts_and_runs(
             "audit_f3_same_source_recombine.lang",
-            "fn join_row_parts<T>(a: RowView<T>, b: RowView<T>) -> RowView<T> {\n\
+            "import /fmt/raw as out;\n\
+             fn join_row_parts<T>(a: RowView<T>, b: RowView<T>) -> RowView<T> {\n\
                  recombine_rows(move a, move b)\n\
              }\n\
              fn main() -> void {\n\
@@ -300,7 +307,7 @@ fn recombination_requires_a_source_instance_witness() {
                  let v = matrix_rows(&mut m);\n\
                  let (a, b) = split_rows(move v, 2);\n\
                  let @whole = join_row_parts(move a, move b);\n\
-                 print_i64(row_count(&whole) as i64);\n\
+                 out::write_i64(row_count(&whole) as i64);\n\
                  drop whole;\n\
              }\n",
         ),
@@ -386,14 +393,15 @@ fn generic_generator_instantiations_do_not_share_suspensions() {
     assert_eq!(
         accepts_and_runs(
             "audit_f5_generic_generator.lang",
-            "gen identity<T>(value: T) -> T { yield move value; }\n\
+            "import /fmt/raw as out;\n\
+             gen identity<T>(value: T) -> T { yield move value; }\n\
              fn use_i64() -> void {\n\
                  let @g = identity(7);\n\
-                 match (next(&mut g)) { Option::Some(v) => { print_i64(v); }, Option::None => { print_i64(-1); } }\n\
+                 match (next(&mut g)) { Option::Some(v) => { out::write_i64(v); }, Option::None => { out::write_i64(-1); } }\n\
              }\n\
              fn use_bool() -> void {\n\
                  let @g = identity(true);\n\
-                 match (next(&mut g)) { Option::Some(v) => { if (v) { print_i64(1); } else { print_i64(0); } }, Option::None => { print_i64(-1); } }\n\
+                 match (next(&mut g)) { Option::Some(v) => { if (v) { out::write_i64(1); } else { out::write_i64(0); } }, Option::None => { out::write_i64(-1); } }\n\
              }\n\
              fn main() -> void { use_i64(); use_bool(); }\n",
         ),

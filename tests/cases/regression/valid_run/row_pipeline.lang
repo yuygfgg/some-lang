@@ -1,3 +1,5 @@
+import /fmt/raw as out;
+
 // Intended positive case. The companion document defines the prelude contracts.
 
 enum RowGroup {
@@ -46,9 +48,9 @@ fn expect(condition: bool) -> void {
 }
 
 fn print_line(label: &[u8], value: i64) -> void {
-    print(label);
-    print_i64(value);
-    print("\n");
+    out::write_bytes(label);
+    out::write_i64(value);
+    out::write_bytes("\n");
 }
 
 gen counter(start: i64, count: usize) -> &mut i64 {
@@ -438,7 +440,7 @@ fn main() -> void {
         },
         Result::Err(error) => {
             drop error;
-            print("configuration error\n");
+            out::write_bytes("configuration error\n");
             abort();
         },
     }

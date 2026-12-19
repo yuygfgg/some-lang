@@ -1,3 +1,5 @@
+import /fmt as fmt;
+import /fmt/raw as out;
 import /regex as re;
 import /unwrap;
 import /string as str;
@@ -25,10 +27,10 @@ fn captures() -> Result<void, re::Error> {
     let vals = second.re::groups();
     if (len(&dict[..]) != 2 || len(&vals[..]) != 2) { abort(); }
     for ((name, part) in move dict) {
-        print(name);
-        print("=");
-        print(part.unwrap());
-        print("\n");
+        out::write_bytes(name);
+        out::write_bytes("=");
+        out::write_bytes(part.unwrap());
+        out::write_bytes("\n");
     }
     if (!str::equal(first.re::subject(), "猫=３ beta")) { abort(); }
     match ((first.re::start(2), first.re::end(2), first.re::pattern().re::groupname(2))) {
@@ -53,8 +55,7 @@ fn formats() -> Result<void, re::Error> {
     let (s, count) = p.re::subn(r#"\g<word>:\2\377"#, text, 0)?;
     if (count != 2 || !str::equal(&s[..], "a:ÿ a:bÿ")) { abort(); }
     let marked = re::sub_with(&p, |m| { [re::whole(m)[0], 33] }, text)?;
-    print(&marked[..]);
-    print("\n");
+    @(fmt::println) { &marked[..] };
     // Callback output is literal. A count of one leaves the second match alone.
     let (once, n) = p.re::subn_with(|m| { [92, 49] }, text, 1)?;
     if (n != 1 || !str::equal(&once[..], r#"\1 ab"#)) { abort(); }
@@ -82,18 +83,18 @@ fn collections() -> Result<void, re::Error> {
     drop p; // The result slices require only the subject.
     if (len(&all[..]) != 3) { abort(); }
     for (row in move all) {
-        print("[");
-        for (s in move row) { print(s); print(","); }
-        print("]");
+        out::write_bytes("[");
+        for (s in move row) { out::write_bytes(s); out::write_bytes(","); }
+        out::write_bytes("]");
     }
-    print("\n");
+    out::write_bytes("\n");
     for (part in move parts) {
         match (part) {
-            Option::None => print("-"),
-            Option::Some(s) => { print("["); print(s); print("]"); },
+            Option::None => out::write_bytes("-"),
+            Option::Some(s) => { out::write_bytes("["); out::write_bytes(s); out::write_bytes("]"); },
         }
     }
-    print("\n");
+    out::write_bytes("\n");
     Result::Ok(())
 }
 
@@ -106,6 +107,6 @@ fn test() -> Result<void, re::Error> {
 fn main() -> void {
     match (test()) {
         Result::Ok(()) => {},
-        Result::Err(e) => { print(e.message); abort(); },
+        Result::Err(e) => { out::write_bytes(e.message); abort(); },
     }
 }

@@ -146,6 +146,7 @@ An empty deque returns `None`.
 **Example — serve the oldest job or move an urgent job to the front**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -154,15 +155,15 @@ fn main() -> void {
     jobs.push_back(4);
     jobs.push_back(5);
     jobs.push_front(9);
-    print_i64(jobs.pop_front().unwrap());
-    print_i64(jobs.pop_front().unwrap());
-    print_i64(jobs.pop_back().unwrap());
-    print("\n");
+    let urgent = jobs.pop_front().unwrap();
+    let oldest = jobs.pop_front().unwrap();
+    let last = jobs.pop_back().unwrap();
+    @(fmt::println) { "{} {} {}", urgent, oldest, last };
 }
 ```
 
 ```output
-945
+9 4 5
 ```
 
 ## Borrow deque items
@@ -242,6 +243,7 @@ Borrow an item for writing by its logical index.
 **Example — edit an item after the front moves**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -250,12 +252,10 @@ fn main() -> void {
     let _ = q.pop_front();
     q.push_back(40);
     *q.get_mut(1).unwrap() += 2;
-    print_i64(*q.front().unwrap());
-    print(" ");
-    print_i64(*q.get(1).unwrap());
-    print(" ");
-    print_i64(*q.back().unwrap());
-    print("\n");
+    let front = q.front().unwrap();
+    let middle = q.get(1).unwrap();
+    let back = q.back().unwrap();
+    @(fmt::println) { "{} {} {}", *front, *middle, *back };
 }
 ```
 
@@ -306,6 +306,7 @@ caller. Dropping the iterator cleans up the remaining items.
 **Example — update and then consume noncopyable items**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 
 fn main() -> void {
@@ -315,13 +316,14 @@ fn main() -> void {
         for (p in &mut items) { **p += 1; }
     }
     let @owners = (move q).into_iter();
-    for (item in &mut owners) { print_i64(unbox(move item)); }
-    print("\n");
+    for (item in &mut owners) { @(fmt::println) { unbox(move item) }; }
 }
 ```
 
 ```output
-234
+2
+3
+4
 ```
 
 ## Create a priority queue
@@ -453,6 +455,7 @@ An empty heap returns `None`.
 **Example — process the earliest deadline first**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /unwrap;
 
@@ -461,11 +464,9 @@ fn main() -> void {
     deadlines.push(30);
     deadlines.push(10);
     deadlines.push(20);
-    print_i64(*deadlines.peek().unwrap());
-    print("\n");
+    @(fmt::println) { *deadlines.peek().unwrap() };
     while (!deadlines.is_empty()) {
-        print_i64(deadlines.pop().unwrap());
-        print("\n");
+        @(fmt::println) { deadlines.pop().unwrap() };
     }
 }
 ```
@@ -484,6 +485,7 @@ locks the queue. The comparator captures `largest_first` when the parent
 creates the heap. Both tasks use that ordering.
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 import /sync;
 import /unwrap;
@@ -500,10 +502,8 @@ fn main() -> void {
     });
     join(move worker);
     let @guard = queue.lock();
-    print_i64((*guard.value()).pop().unwrap());
-    print("\n");
-    print_i64((*guard.value()).pop().unwrap());
-    print("\n");
+    @(fmt::println) { (*guard.value()).pop().unwrap() };
+    @(fmt::println) { (*guard.value()).pop().unwrap() };
 }
 ```
 
@@ -543,6 +543,7 @@ Dropping the iterator cleans up the remaining items and comparator.
 **Example — total the scores and then consume them in descending order**
 
 ```some-lang
+import /fmt as fmt;
 import /collections;
 
 fn main() -> void {
@@ -551,18 +552,19 @@ fn main() -> void {
         let @view = scores.iter();
         let @sum: i64 = 0;
         for (item in &mut view) { sum += *item; }
-        print_i64(sum);
-        print("\n");
+        @(fmt::println) { sum };
     }
     let @ranked = (move scores).into_iter();
-    for (score in &mut ranked) { print_i64(score); }
-    print("\n");
+    for (score in &mut ranked) { @(fmt::println) { score }; }
 }
 ```
 
 ```output
 14
-5531
+5
+5
+3
+1
 ```
 
 [Quick lookup](#quick-lookup) · [Collections](README.md)

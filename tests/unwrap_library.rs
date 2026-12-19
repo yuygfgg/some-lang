@@ -8,13 +8,14 @@ fn defaults_can_supply_the_missing_success_type() {
     let checked = program::checked(
         "inferred.lang",
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         fn main() -> void {
-            print_i64(Option::None.unwrap_or(7));
-            print_i64(Option::None.unwrap_or_else(|| 9));
-            print_i64(Result::Err(1).unwrap_or(2));
-            print_i64(Result::Err(1).unwrap_or_else(|e| e + 4));
-            print_i64(result_unwrap(parse_i64("6")));
+            out::write_i64(Option::None.unwrap_or(7));
+            out::write_i64(Option::None.unwrap_or_else(|| 9));
+            out::write_i64(Result::Err(1).unwrap_or(2));
+            out::write_i64(Result::Err(1).unwrap_or_else(|e| e + 4));
+            out::write_i64(result_unwrap(parse_i64("6")));
         }
         "#,
     );
@@ -26,9 +27,10 @@ fn fallbacks_are_eager_for_values_and_lazy_for_callbacks() {
     let checked = program::checked(
         "fallbacks.lang",
         r#"
+        import /fmt/raw as out;
         import /unwrap;
 
-        fn fallback() -> i64 { print("fallback\n"); 9 }
+        fn fallback() -> i64 { out::write_bytes("fallback\n"); 9 }
 
         fn main() -> void {
             let some = Option::Some(1);
@@ -56,9 +58,10 @@ fn consuming_receivers_transfer_payloads_and_clean_up_unused_values() {
     let checked = program::checked(
         "owners.lang",
         r#"
+        import /fmt/raw as out;
         import /unwrap;
         struct Guard { id: i64; }
-        drop(g: &mut Guard) { print_i64((*g).id); }
+        drop(g: &mut Guard) { out::write_i64((*g).id); }
         fn make(id: i64) -> Guard { Guard { id: id } }
         fn success() -> Result<void, Guard> { Result::Ok(()) }
 
@@ -93,6 +96,7 @@ fn qualified_methods_preserve_borrows() {
     let checked = program::checked(
         "borrow.lang",
         r#"
+        import /fmt/raw as out;
         import /unwrap as u;
         fn first(xs: &[i64]) -> Option<&i64> {
             if (len(xs) == 0) { Option::None } else { Option::Some(&xs[0]) }
@@ -100,7 +104,7 @@ fn qualified_methods_preserve_borrows() {
         fn main() -> void {
             let values = [42];
             let n = first(&values[..]).u::unwrap();
-            print_i64(*n);
+            out::write_i64(*n);
         }
         "#,
     );

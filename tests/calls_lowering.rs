@@ -61,8 +61,11 @@ fn byte_slice_functions_require_the_same_borrow_for_direct_and_indirect_calls() 
 }
 
 #[test]
-fn production_print_accepts_an_owned_byte_sequence() {
-    let errors = diagnostics("fn main() -> void { let a: [u8; 1] = [65]; print(a); }");
+fn raw_output_requires_an_explicit_byte_slice() {
+    let source =
+        "import /fmt/raw as out; fn main() -> void { let a: [u8; 1] = [65]; out::write_bytes(a); }";
+    assert!(has_message(&diagnostics(source), "mismatch"));
+    let errors = diagnostics(&source.replace("write_bytes(a)", "write_bytes(&a[..])"));
     assert!(errors.is_empty(), "{errors:?}");
 }
 

@@ -332,18 +332,15 @@ impl Report {
         });
     }
 
-    /// Reuse modules from this check. The compiler loads output functions on
-    /// demand, but completion needs their declarations before the first call.
+    /// Reuse parsed modules when possible. Index the prelude even during recovery.
     fn index_prelude(
         &mut self,
         sdk: &sdk::Sdk,
         interfaces: Vec<PathBuf>,
         buffers: &BTreeMap<PathBuf, String>,
     ) {
-        for member in [sdk::CLONE, sdk::OUTPUT] {
-            if let Some(id) = self.index_file(&sdk.prelude(member), buffers, parser::parse_source) {
-                self.prelude.push(id);
-            }
+        if let Some(id) = self.index_file(&sdk.prelude(sdk::CLONE), buffers, parser::parse_source) {
+            self.prelude.push(id);
         }
         for path in interfaces {
             if let Some(id) = self.index_file(&path, buffers, parser::parse_prelude) {

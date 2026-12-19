@@ -1,17 +1,19 @@
+import /fmt/raw as out;
+
 fn main() -> void {
     let @values: Array<i64> = array::<i64>();
     push(&mut values, 1);
     push(&mut values, 2);
     push(&mut values, 3);
     let count = len(&values[..]);
-    print_i64(count as i64);
-    print(" ");
-    print_i64(values[1]);
-    print(" ");
-    print_i64(remove(&mut values, 0));
-    print(" ");
-    print_i64(len(&values[..]) as i64);
+    out::write_i64(count as i64);
+    out::write_bytes(" ");
+    out::write_i64(values[1]);
+    out::write_bytes(" ");
+    out::write_i64(remove(&mut values, 0));
+    out::write_bytes(" ");
+    out::write_i64(len(&values[..]) as i64);
     clear(&mut values);
-    print(" ");
-    print_i64(len(&values[..]) as i64);
+    out::write_bytes(" ");
+    out::write_i64(len(&values[..]) as i64);
 }

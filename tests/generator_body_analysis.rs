@@ -293,6 +293,7 @@ fn scratch_self_borrow_blocks_movement_but_completion_allows_it() {
         let @scratch: [i64; 1] = [0];\n\
         let saved = &mut scratch;\n\
         yield &mut (*saved)[0];\n\
+        drop saved;\n\
     }\n\
     fn main() -> void {\n\
         let @g = scratch_mut();\n\
@@ -396,14 +397,15 @@ fn generator_body_analysis_is_deterministic() {
 #[test]
 fn counter_body_still_runs() {
     let text = format!(
-        "{COUNTER}\
+        "import /fmt/raw as out;\n\
+         {COUNTER}\
          fn main() -> void {{\n\
              let @g = counter(3);\n\
              let a0 = next(&mut g);\n\
              let a1 = next(&mut g);\n\
              let a2 = next(&mut g);\n\
              let a3 = next(&mut g);\n\
-             match (move a3) {{ Option::Some(v) => {{ print_i64(v); }}, Option::None => {{ print_i64(-1); }} }}\n\
+             match (move a3) {{ Option::Some(v) => {{ out::write_i64(v); }}, Option::None => {{ out::write_i64(-1); }} }}\n\
              drop a0;\n\
              drop a1;\n\
              drop a2;\n\
