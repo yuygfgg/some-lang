@@ -84,7 +84,7 @@ When designing request and response protocols, consider message length, connecti
 2. `serve` and `exchange` each own one end of the connection. If either function returns early because of an error, the file descriptor it holds is released when its scope ends. If an outer scope still retains the stream, the peer may continue waiting. `Fd` borrows the stream, so a function cannot return a descriptor obtained from a local stream.
 3. The parent saves the client's returned `Result` first and propagates the error only after the server task ends. Each connection in the example handles only one message. For several connections, move each accepted stream into a child. Collect the handles with `task::join_all` or use [`task::scope`](../../../std/task/README.md#scope) to wait for the group.
 
-`net::address(ip, port)` accepts numeric IPv4 or IPv6 addresses and a `u16` port number. Endpoint information can be inspected through `net::port(&bound)`, `net::peer_addr(&stream)?`, or `net::write_ip(&addr, dst)?`. To handle errors during close, call `net::close(move socket)` explicitly.
+`net::address(ip, port)` accepts numeric IPv4 or IPv6 addresses and a `u16` port number. For a host name, use [`net::resolve`](../../../std/net/README.md#resolve) to obtain candidate addresses or [`net::connect_host`](../../../std/net/README.md#connect_host) to try them in order. Name lookup occupies the calling worker. Endpoint information can be inspected through `net::port(&bound)`, `net::peer_addr(&stream)?`, or `net::write_ip(&addr, dst)?`. To handle errors during close, call `net::close(move socket)` explicitly.
 
 ### UDP Datagram Boundaries
 

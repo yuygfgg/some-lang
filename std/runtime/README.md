@@ -13,6 +13,13 @@ The [module loader](../../src/driver/modules.rs) checks `task_abi.lang`
 against the compiler's bundled source before enabling private runtime
 linkage. Rebuild the compiler after editing these declarations.
 
+Both backends submit file requests through [io_wait.c](../../src/native/io_wait.c).
+The [file worker](../../src/native/io_async.c) handles file positioning,
+size queries, truncation and synchronization. The same source provides
+the ordinary C bindings for [`/time`](../time/README.md). Elapsed time
+and I/O deadlines share a monotonic clock. Unix timestamps use the
+system wall clock.
+
 For a change to a wait operation, check the [interpreter host](../../src/runtime/host/host.c)
 and the [native implementation](../../src/native/io_wait.c). Both use
 the [event and selector implementation](../../src/native/events.c).

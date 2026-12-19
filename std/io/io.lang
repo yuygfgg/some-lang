@@ -1,5 +1,6 @@
 import ../runtime/task_abi as task;
 import ./bytes as bytes;
+import /bytes as data;
 export import ./error;
 
 export struct Deadline { private when: u64; }
@@ -74,10 +75,43 @@ fn close_file(file: &mut File) -> i32 {
 
 drop(file: &mut File) { let _ = close_file(file); }
 
-export fn close(@file: File) -> Result<void, IoError> {
-    let code = close_file(&mut file);
+fn status(code: i32) -> Result<void, IoError> {
     if (code < 0) { return Result::Err(IoError::Os(-code)); }
     Result::Ok(())
+}
+
+export fn close(@file: File) -> Result<void, IoError> { status(close_file(&mut file)) }
+
+export enum SeekFrom { Start(i64), Current(i64), End(i64) }
+
+fn file_offset(code: i64) -> Result<i64, IoError> {
+    if (code < 0) { return Result::Err(IoError::Os((-code) as i32)); }
+    Result::Ok(code)
+}
+
+export fn seek(file: &File, from: SeekFrom) -> Result<i64, IoError> {
+    let (offset, origin) = match (from) {
+        SeekFrom::Start(n) => (n, 0),
+        SeekFrom::Current(n) => (n, 1),
+        SeekFrom::End(n) => (n, 2),
+    };
+    file_offset(unsafe { task::sl_std_fd_seek((*file).raw, offset, origin as i32) })
+}
+
+export fn position(file: &File) -> Result<i64, IoError> {
+    seek(file, SeekFrom::Current(0))
+}
+
+export fn length(file: &File) -> Result<i64, IoError> {
+    file_offset(unsafe { task::sl_std_fd_length((*file).raw) })
+}
+
+export fn set_len(file: &File, length: i64) -> Result<void, IoError> {
+    status(unsafe { task::sl_std_fd_set_len((*file).raw, length) })
+}
+
+export fn sync_all(file: &File) -> Result<void, IoError> {
+    status(unsafe { task::sl_std_fd_sync_all((*file).raw) })
 }
 
 // A short read leaves the rest of dst intact. A terminal timeout can return zero.
@@ -123,17 +157,13 @@ export fn copy(src: Fd, dst: Fd, buffer: &mut [u8]) -> Result<usize, IoError> {
 
 export fn read_to_end(fd: Fd, buffer: &mut [u8]) -> Result<Array<u8>, IoError> {
     if (len(&*buffer) == 0) { return Result::Err(IoError::EmptyBuffer); }
-    let @data = array::<u8>();
+    let @out = array::<u8>();
     while (true) {
         let n = read(fd, &mut *buffer)?;
         if (n == 0) { break; }
-        let @i: usize = 0;
-        while (i < n) {
-            push(&mut data, buffer[i]);
-            i += 1;
-        }
+        data::append(&mut out, &buffer[..n]);
     }
-    Result::Ok(move data)
+    Result::Ok(move out)
 }
 
 export fn read_file(path: &[u8], buffer: &mut [u8]) -> Result<Array<u8>, IoError> {
@@ -147,4 +177,90 @@ export fn write_file(path: &[u8], data: &[u8]) -> Result<void, IoError> {
     let file = create(path)?;
     write_all(descriptor(&file), data)?;
     close(move file)
+}
+
+// Both cursors borrow the descriptor and an exclusive workspace.
+// The live bytes always occupy buffer[begin..end].
+export struct BufReader {
+    private fd: Fd;
+    private buffer: &mut [u8];
+    private begin: usize;
+    private end: usize;
+}
+
+export fn buf_reader(fd: Fd, buffer: &mut [u8]) -> Result<BufReader, IoError> {
+    if (len(&*buffer) == 0) { return Result::Err(IoError::EmptyBuffer); }
+    Result::Ok(BufReader { fd: fd, buffer: move buffer, begin: 0, end: 0 })
+}
+
+fn fill(reader: &mut BufReader) -> Result<bool, IoError> {
+    if ((*reader).begin < (*reader).end) { return Result::Ok(true); }
+    let n = read((*reader).fd, &mut *(*reader).buffer)?;
+    (*reader).begin = 0;
+    (*reader).end = n;
+    Result::Ok(n != 0)
+}
+
+export fn read_buffered(reader: &mut BufReader, dst: &mut [u8]) -> Result<usize, IoError> {
+    if (len(&*dst) == 0) { return Result::Ok(0); }
+    if (!fill(&mut *reader)?) { return Result::Ok(0); }
+    let available = (*reader).end - (*reader).begin;
+    let n = if (available < len(&*dst)) { available } else { len(&*dst) };
+    for (i in 0..n) { dst[i] = (*reader).buffer[(*reader).begin + i]; }
+    (*reader).begin += n;
+    Result::Ok(n)
+}
+
+export fn read_line(reader: &mut BufReader) -> Result<Option<Array<u8>>, IoError> {
+    let @line = array::<u8>();
+    while (fill(&mut *reader)?) {
+        let pending = &(*reader).buffer[(*reader).begin..(*reader).end];
+        match (data::find(pending, "\n")) {
+            Option::Some(index) => {
+                data::append(&mut line, &pending[..index]);
+                (*reader).begin += index + 1;
+                let n = len(&line[..]);
+                if (n > 0 && line[n - 1] == 13) { let _ = remove(&mut line, n - 1); }
+                return Result::Ok(Option::Some(move line));
+            },
+            Option::None => {
+                data::append(&mut line, pending);
+                (*reader).begin = (*reader).end;
+            },
+        }
+    }
+    if (len(&line[..]) == 0) { return Result::Ok(Option::None); }
+    Result::Ok(Option::Some(move line))
+}
+
+export struct BufWriter {
+    private fd: Fd;
+    private buffer: &mut [u8];
+    private begin: usize;
+    private end: usize;
+}
+
+export fn buf_writer(fd: Fd, buffer: &mut [u8]) -> Result<BufWriter, IoError> {
+    if (len(&*buffer) == 0) { return Result::Err(IoError::EmptyBuffer); }
+    Result::Ok(BufWriter { fd: fd, buffer: move buffer, begin: 0, end: 0 })
+}
+
+export fn flush(writer: &mut BufWriter) -> Result<void, IoError> {
+    while ((*writer).begin < (*writer).end) {
+        let n = write((*writer).fd, &(*writer).buffer[(*writer).begin..(*writer).end])?;
+        if (n == 0) { return Result::Err(IoError::WriteZero); }
+        (*writer).begin += n;
+    }
+    (*writer).begin = 0;
+    (*writer).end = 0;
+    Result::Ok(())
+}
+
+export fn write_buffered(writer: &mut BufWriter, src: &[u8]) -> Result<void, IoError> {
+    for (b in src) {
+        if ((*writer).end == len(&*(*writer).buffer)) { flush(&mut *writer)?; }
+        (*writer).buffer[(*writer).end] = *b;
+        (*writer).end += 1;
+    }
+    Result::Ok(())
 }

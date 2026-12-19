@@ -589,3 +589,46 @@ fn push_keeps_distinct_constant_element_access_usable() {
          }\n";
     accepted("dynamic_index_push_distinct_constant.lang", source);
 }
+
+#[test]
+fn mutating_an_array_field_makes_subsequent_element_access_reachable() {
+    for write in [
+        "fill(&mut bag);",
+        "let b = &mut bag; (*b).data = [3]; drop b;",
+        "let old = replace(&mut bag, Bag { data: [3] });",
+        "let @g = add(&mut bag); let _ = g.next(); drop g;",
+        "let t = spawn(|| with (b = &mut bag) fill(&mut *b)); join(move t);",
+    ] {
+        for read in [
+            "let item = &bag.data[0]; x += *item;",
+            "let item = move bag.data[0]; x += item;",
+            "for (item in &bag.data[..]) { x += *item; }",
+        ] {
+            let errors = rejected(
+                "filled_field.lang",
+                &format!(
+                    r#"
+                    import /mem;
+                    struct Bag {{ data: Array<i64>; }}
+                    fn fill(b: &mut Bag) -> void {{ push(&mut (*b).data, 3); }}
+                    gen add(b: &mut Bag) -> i64 {{ fill(b); yield 1; }}
+                    fn main() -> void {{
+                        let @bag = Bag {{ data: array::<i64>() }};
+                        {write}
+                        let @x = 1;
+                        let p = &x;
+                        {read}
+                        print_i64(*p);
+                    }}
+                    "#,
+                ),
+            );
+            assert!(
+                errors.iter().any(|d| {
+                    d.code == DiagnosticCode::Capability(CapabilityCode::ConflictingBorrow)
+                }),
+                "{write} {read} {errors:?}"
+            );
+        }
+    }
+}

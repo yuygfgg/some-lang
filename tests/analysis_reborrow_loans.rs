@@ -160,6 +160,19 @@ fn main() -> void {
 fn parent_access_is_suspended_by_a_live_child_reborrow() {
     for (name, source) in [
         (
+            "child_parent_move.lang",
+            "fn take<T>(x: &mut T) -> void {
+                 let child = &*x;
+                 let value = move *x;
+                 drop child;
+                 *x = move value;
+             }
+             fn main() -> void {
+                 let @x = boxed(1);
+                 take(&mut x);
+             }",
+        ),
+        (
             "child_parent_read.lang",
             "fn main() -> void {\n\
                  let @x: i64 = 1;\n\

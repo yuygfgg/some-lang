@@ -5,7 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum sl_io_kind { SL_IO_READ, SL_IO_WRITE, SL_IO_OPEN, SL_IO_CLOSE, SL_IO_READABLE, SL_IO_WRITABLE };
+enum sl_io_kind {
+    SL_IO_READ, SL_IO_WRITE, SL_IO_OPEN, SL_IO_CLOSE, SL_IO_READABLE, SL_IO_WRITABLE,
+    SL_IO_SEEK, SL_IO_LENGTH, SL_IO_TRUNCATE, SL_IO_SYNC
+};
 
 // Distinct from a negative OS errno, including ETIMEDOUT from the peer.
 #define SL_IO_TIMED_OUT INT32_MIN
@@ -20,6 +23,8 @@ typedef struct sl_io_request {
     int fd;
     void *bytes;
     size_t size;
+    int64_t offset;
+    int whence;
     uint64_t deadline; /* Absolute monotonic nanoseconds, zero for no deadline. */
     int64_t result;
 #ifdef __linux__

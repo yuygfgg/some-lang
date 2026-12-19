@@ -365,3 +365,58 @@ fn boundary_exit_preserves_caller_target_siblings() {
         ),
     );
 }
+
+#[test]
+fn each_dereference_uses_the_reference_that_lends_its_target() {
+    let source = r#"
+        struct Pair { left: Box<i64>; right: Box<i64>; }
+        fn update(p: &mut &mut Pair) -> void {
+            let old = move (**p).left;
+            (**p).left = boxed(7);
+            print_i64(*old);
+        }
+        fn main() -> void {
+            let @pair = Pair { left: boxed(4), right: boxed(2) };
+            let @inner = &mut pair;
+            update(&mut inner);
+            drop inner;
+            print_i64(*pair.left);
+            print_i64(*pair.right);
+        }
+    "#;
+    assert_eq!(program::run("nested_ref.lang", source), b"472");
+    rejected(
+        "unrestored_field.lang",
+        &source.replace("(**p).left = boxed(7);", ""),
+    );
+}
+
+#[test]
+fn a_loan_at_either_level_suspends_conflicting_access() {
+    let source = |body: &str| {
+        format!(
+            "fn main() -> void {{
+            let @n: i64 = 41;
+            let @inner = &mut n;
+            let outer = &mut inner;
+            {body}
+        }}"
+        )
+    };
+    assert_eq!(
+        program::run(
+            "reborrow.lang",
+            &source("let child = &mut **outer; *child += 1; drop child; print_i64(**outer);")
+        ),
+        b"42"
+    );
+    for body in [
+        "*inner = 0; print_i64(**outer);",
+        "let child = &mut *outer; print_i64(**outer); **child += 1;",
+        "let child = &*outer; **outer = 0; print_i64(**child);",
+        "let child = &mut **outer; **outer = 0; print_i64(*child);",
+        "let child = &**outer; **outer = 0; print_i64(*child);",
+    ] {
+        rejected("suspended_ref.lang", &source(body));
+    }
+}

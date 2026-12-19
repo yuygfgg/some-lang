@@ -14,6 +14,7 @@ shows both endpoints on a single loopback connection.
 | Topic | Reference |
 | --- | --- |
 | [IP addresses](#ip-addresses) | [`SocketAddr`](#socketaddr-struct) · [`address`](#address) · [`port`](#port) · [`write_ip`](#write_ip) · [`local_addr`](#local_addr) · [`peer_addr`](#peer_addr) |
+| [Resolve a host name](#resolve-a-host-name) | [`resolve`](#resolve) · [`ResolveError`](#resolveerror-enum) · [`connect_host`](#connect_host) · [`ConnectError`](#connecterror-enum) |
 | [TCP streams](#tcp-streams) | [`TcpListener`](#tcplistener-struct) · [`TcpStream`](#tcpstream-struct) · [`listen`](#listen) · [`connect`](#connect) · [`connect_until`](#connect_until) · [`accept`](#accept) · [`accept_until`](#accept_until) · [`descriptor`](#descriptor) · [`shutdown_write`](#shutdown_write) |
 | [UDP datagrams](#udp-datagrams) | [`UdpSocket`](#udpsocket-struct) · [`Datagram`](#datagram-struct) · [`udp_bind`](#udp_bind) · [`send_to`](#send_to) · [`recv_from`](#recv_from) |
 | [Socket cleanup](#socket-cleanup) | [`close`](#close) |
@@ -25,13 +26,14 @@ shows both endpoints on a single loopback connection.
 | Call | Address returned | When to use it |
 | --- | --- | --- |
 | [`address`](#address) | The IP and port supplied by the caller | Before binding or connecting |
+| [`resolve`](#resolve) | All addresses for a host name and port | Before trying candidates individually |
 | [`local_addr`](#local_addr) | The address the OS assigned locally | After binding with port zero |
 | [`peer_addr`](#peer_addr) | The remote TCP endpoint | After `accept` or `connect` |
 | [`recv_from`](#recv_from) | The UDP sender in `packet.peer` | When replying to a packet |
 
 ### `SocketAddr` struct
 
-An IPv4 or IPv6 address with a port. Obtain one from `address`, a socket query or
+An IPv4 or IPv6 address with a port. Obtain one from `address`, `resolve`, a socket query or
 `Datagram.peer`. The value is independent of the socket.
 
 ### `address`
@@ -127,6 +129,116 @@ Read the other endpoint of a TCP connection.
 `Datagram.peer` instead.
 
 **Errors** — `Os(code)` if the peer query fails.
+
+## Resolve a host name
+
+### `ResolveError` enum
+
+Classify a failed system name lookup.
+
+`enum ResolveError { InvalidName, NotFound, Temporary, Failed, Os(i32) }`
+
+**Variants**
+- `InvalidName` — The input is empty, contains a zero byte or does not
+  fit in the resolver's `NI_MAXHOST` buffer.
+- `NotFound` — The resolver found no usable IPv4 or IPv6 address.
+- `Temporary` — The system reported a temporary lookup failure.
+- `Failed` — Another resolver failure occurred.
+- `Os(i32)` — A system error with a positive errno.
+
+### `resolve`
+
+Resolve a host name or numeric IP to an ordered list of socket addresses.
+
+`fn resolve(host: &[u8], port: u16) -> Result<Array<SocketAddr>, ResolveError>`
+
+**Args**
+- `host` — A host name or numeric IPv4 or IPv6 address. Omit brackets,
+  port, scheme and terminating zero.
+- `port` — Port in host order to attach to each address.
+
+**Returns** — A nonempty owned array of IPv4 and IPv6 addresses in the
+order returned by the system resolver. The resolver uses the machine's
+name service configuration, which can include local host files and DNS.
+
+**Errors** — [`ResolveError`](#resolveerror-enum) for invalid input, a
+missing name or a system failure. Lookup blocks the calling worker.
+An I/O deadline or a cancellation request cannot interrupt the lookup.
+Use [`address`](#address) to accept only numeric input.
+
+**Example — check the port on all local addresses**
+
+```some-lang
+import /net as net;
+import /unwrap;
+
+fn main() -> void {
+    let results = net::resolve("localhost", 8080).unwrap();
+    for (addr in &results[..]) {
+        if (net::port(addr) != 8080) { abort(); }
+    }
+    print("resolved\n");
+}
+```
+
+```output
+resolved
+```
+
+### `ConnectError` enum
+
+Identify the phase that failed when connecting by name.
+
+`enum ConnectError { Resolve(ResolveError), Connect(io::IoError) }`
+
+**Variants**
+- `Resolve(ResolveError)` — Address lookup failed before any connection attempt.
+- `Connect(io::IoError)` — All addresses failed. The payload is the last connection error.
+
+### `connect_host`
+
+Resolve a host and connect to the first address that accepts a TCP connection.
+
+`fn connect_host(host: &[u8], port: u16) -> Result<TcpStream, ConnectError>`
+
+**Args**
+- `host` — The host name or numeric IP accepted by [`resolve`](#resolve).
+- `port` — Remote TCP port in host order.
+
+**Returns** — One owned TCP stream. The call tries candidates in order
+and closes each failed socket before the next attempt. The lookup blocks
+the worker. A pending TCP connection can park the task. To limit the
+connection attempts, call [`connect_until`](#connect_until) on the
+results of `resolve` with a shared deadline.
+
+**Errors** — [`ConnectError`](#connecterror-enum) if lookup fails or no
+candidate accepts the connection.
+
+**Example — connect by name to a local listener**
+
+```some-lang
+import /io as io;
+import /net as net;
+import /unwrap;
+
+fn main() -> void {
+    let addr = net::address("127.0.0.1", 0).unwrap();
+    let listener = net::listen(&addr).unwrap();
+    let local = net::local_addr(&listener).unwrap();
+    let client = net::connect_host("localhost", net::port(&local)).unwrap();
+    let server = net::accept(&listener).unwrap();
+    io::write_all(net::descriptor(&client), "ok\n").unwrap();
+    let @buf: [u8; 3] = [0, 0, 0];
+    io::read_exact(net::descriptor(&server), &mut buf[..]).unwrap();
+    print(&buf[..]);
+}
+```
+
+```output
+ok
+```
+
+[Quick lookup](#quick-lookup)
 
 ## TCP streams
 

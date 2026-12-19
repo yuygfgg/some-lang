@@ -1,0 +1,129 @@
+import ./raw as c;
+
+export interface<T> fn abs(x: T) -> T;
+impl abs(x: f32) { unsafe { c::some_math_fabsf(x) } }
+impl abs(x: f64) { unsafe { c::some_math_fabs(x) } }
+
+export interface<T> fn min(x: T, y: T) -> T;
+impl min(x: f32, y: f32) { unsafe { c::some_math_fminf(x, y) } }
+impl min(x: f64, y: f64) { unsafe { c::some_math_fmin(x, y) } }
+
+export interface<T> fn max(x: T, y: T) -> T;
+impl max(x: f32, y: f32) { unsafe { c::some_math_fmaxf(x, y) } }
+impl max(x: f64, y: f64) { unsafe { c::some_math_fmax(x, y) } }
+
+export interface<T> fn sqrt(x: T) -> T;
+impl sqrt(x: f32) { unsafe { c::some_math_sqrtf(x) } }
+impl sqrt(x: f64) { unsafe { c::some_math_sqrt(x) } }
+
+export interface<T> fn cbrt(x: T) -> T;
+impl cbrt(x: f32) { unsafe { c::some_math_cbrtf(x) } }
+impl cbrt(x: f64) { unsafe { c::some_math_cbrt(x) } }
+
+export interface<T> fn hypot(x: T, y: T) -> T;
+impl hypot(x: f32, y: f32) { unsafe { c::some_math_hypotf(x, y) } }
+impl hypot(x: f64, y: f64) { unsafe { c::some_math_hypot(x, y) } }
+
+export interface<T> fn pow(x: T, y: T) -> T;
+impl pow(x: f32, y: f32) { unsafe { c::some_math_powf(x, y) } }
+impl pow(x: f64, y: f64) { unsafe { c::some_math_pow(x, y) } }
+
+export interface<T> fn exp(x: T) -> T;
+impl exp(x: f32) { unsafe { c::some_math_expf(x) } }
+impl exp(x: f64) { unsafe { c::some_math_exp(x) } }
+
+export interface<T> fn exp2(x: T) -> T;
+impl exp2(x: f32) { unsafe { c::some_math_exp2f(x) } }
+impl exp2(x: f64) { unsafe { c::some_math_exp2(x) } }
+
+export interface<T> fn ln(x: T) -> T;
+impl ln(x: f32) { unsafe { c::some_math_logf(x) } }
+impl ln(x: f64) { unsafe { c::some_math_log(x) } }
+
+export interface<T> fn log2(x: T) -> T;
+impl log2(x: f32) { unsafe { c::some_math_log2f(x) } }
+impl log2(x: f64) { unsafe { c::some_math_log2(x) } }
+
+export interface<T> fn log10(x: T) -> T;
+impl log10(x: f32) { unsafe { c::some_math_log10f(x) } }
+impl log10(x: f64) { unsafe { c::some_math_log10(x) } }
+
+export interface<T> fn sin(x: T) -> T;
+impl sin(x: f32) { unsafe { c::some_math_sinf(x) } }
+impl sin(x: f64) { unsafe { c::some_math_sin(x) } }
+
+export interface<T> fn cos(x: T) -> T;
+impl cos(x: f32) { unsafe { c::some_math_cosf(x) } }
+impl cos(x: f64) { unsafe { c::some_math_cos(x) } }
+
+export interface<T> fn tan(x: T) -> T;
+impl tan(x: f32) { unsafe { c::some_math_tanf(x) } }
+impl tan(x: f64) { unsafe { c::some_math_tan(x) } }
+
+export interface<T> fn asin(x: T) -> T;
+impl asin(x: f32) { unsafe { c::some_math_asinf(x) } }
+impl asin(x: f64) { unsafe { c::some_math_asin(x) } }
+
+export interface<T> fn acos(x: T) -> T;
+impl acos(x: f32) { unsafe { c::some_math_acosf(x) } }
+impl acos(x: f64) { unsafe { c::some_math_acos(x) } }
+
+export interface<T> fn atan(x: T) -> T;
+impl atan(x: f32) { unsafe { c::some_math_atanf(x) } }
+impl atan(x: f64) { unsafe { c::some_math_atan(x) } }
+
+export interface<T> fn atan2(y: T, x: T) -> T;
+impl atan2(y: f32, x: f32) { unsafe { c::some_math_atan2f(y, x) } }
+impl atan2(y: f64, x: f64) { unsafe { c::some_math_atan2(y, x) } }
+
+export interface<T> fn floor(x: T) -> T;
+impl floor(x: f32) { unsafe { c::some_math_floorf(x) } }
+impl floor(x: f64) { unsafe { c::some_math_floor(x) } }
+
+export interface<T> fn ceil(x: T) -> T;
+impl ceil(x: f32) { unsafe { c::some_math_ceilf(x) } }
+impl ceil(x: f64) { unsafe { c::some_math_ceil(x) } }
+
+export interface<T> fn round(x: T) -> T;
+impl round(x: f32) { unsafe { c::some_math_roundf(x) } }
+impl round(x: f64) { unsafe { c::some_math_round(x) } }
+
+export interface<T> fn trunc(x: T) -> T;
+impl trunc(x: f32) { unsafe { c::some_math_truncf(x) } }
+impl trunc(x: f64) { unsafe { c::some_math_trunc(x) } }
+
+export interface<T> fn is_nan(x: T) -> bool;
+impl is_nan(x: f32) { unsafe { c::some_math_isnanf(x) } }
+impl is_nan(x: f64) { unsafe { c::some_math_isnan(x) } }
+
+export interface<T> fn is_finite(x: T) -> bool;
+impl is_finite(x: f32) { unsafe { c::some_math_isfinitef(x) } }
+impl is_finite(x: f64) { unsafe { c::some_math_isfinite(x) } }
+
+export interface<T> fn is_infinite(x: T) -> bool;
+impl is_infinite(x: f32) { unsafe { c::some_math_isinff(x) } }
+impl is_infinite(x: f64) { unsafe { c::some_math_isinf(x) } }
+
+export interface<T> fn signbit(x: T) -> bool;
+impl signbit(x: f32) { unsafe { c::some_math_signbitf(x) } }
+impl signbit(x: f64) { unsafe { c::some_math_signbit(x) } }
+
+export interface<T> fn clamp(x: T, low: T, high: T) -> T;
+impl clamp(x: f32, low: f32, high: f32) {
+    if (!(low <= high)) { abort(); }
+    if (x < low) { return low; }
+    if (x > high) { return high; }
+    x
+}
+impl clamp(x: f64, low: f64, high: f64) {
+    if (!(low <= high)) { abort(); }
+    if (x < low) { return low; }
+    if (x > high) { return high; }
+    x
+}
+
+export fn pi() -> f64 { 3.141592653589793 }
+export fn tau() -> f64 { 6.283185307179586 }
+export fn e() -> f64 { 2.718281828459045 }
+export fn infinity() -> f64 { bit_cast::<u64, f64>(0x7ff0000000000000) }
+export fn nan() -> f64 { bit_cast::<u64, f64>(0x7ff8000000000000) }

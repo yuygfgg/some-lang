@@ -129,7 +129,7 @@ fn main() -> void {
 }
 
 #[test]
-fn unsupported_indirect_call_points_into_the_callee() {
+fn an_indirect_call_follows_the_borrowed_array_to_its_callback() {
     let source = TempSource::new(
         "fn invoke(fs: &mut [fn() -> void]) -> void {
     fs[0]();
@@ -138,6 +138,32 @@ fn main() -> void {
     let @fs: [fn() -> void; 1] = [|| print(\"ok\")];
     invoke(&mut fs[..]);
 }",
+    );
+    let mut sources = SourceMap::new();
+    let outcome = run_cli(
+        ["run".to_owned(), source.display()].into_iter(),
+        &mut sources,
+    );
+    assert_eq!(outcome.code, EXIT_SUCCESS, "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.output, b"ok");
+}
+
+#[test]
+fn unsupported_indirect_call_points_into_the_callee() {
+    // No publication supplies an implementation for this array. The
+    // length is unknown inside invoke.
+    let source = TempSource::new(
+        r#"import /unwrap;
+fn invoke(fs: &mut [fn() -> void]) -> void {
+    fs[0]();
+}
+fn main() -> void {
+    let fs = array::<fn() -> void>();
+    let handle = shared(move fs);
+    let @owner = try_claim(&handle).unwrap();
+    invoke(&mut (*claim_mut(&mut owner))[..]);
+    publish(move owner);
+}"#,
     );
     let mut sources = SourceMap::new();
     let outcome = run_cli(

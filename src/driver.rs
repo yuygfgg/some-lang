@@ -11,6 +11,7 @@
 //! [`execute_checked`] runs that result with the concrete interpreter.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 
@@ -72,7 +73,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
-    "       some-lang run [file] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
+    "       some-lang run [file] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib] [-- args...]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang --help\n",
@@ -525,6 +526,7 @@ fn compile_loaded(
         ));
     }
 
+    crate::analysis::prepare::intern_field_types(&mut types, &definitions);
     let def_name = definitions
         .values()
         .filter_map(|value| {
@@ -1163,6 +1165,7 @@ pub fn execute_checked_with_inputs(
         limits,
         inputs,
         Execution::Run {
+            args: &[],
             capture_output: true,
             checks: true,
         },
@@ -1190,6 +1193,7 @@ type ExecutionObserver<'a> = dyn FnMut(&Machine<'_>, Option<&ExecutionOutcome>) 
 
 enum Execution<'a> {
     Run {
+        args: &'a [OsString],
         capture_output: bool,
         checks: bool,
     },
@@ -1235,12 +1239,14 @@ fn execute_checked_with_location(
     #[cfg(unix)]
     let host_access = match &execution {
         Execution::Expand { host, .. } => *host,
-        _ => crate::runtime::host::Access::Inherit,
+        Execution::Run { args, .. } => crate::runtime::host::Access::Inherit(args),
+        Execution::Observe(_) => crate::runtime::host::Access::Inherit(&[]),
     };
     let mut machine = match execution {
         Execution::Run {
             capture_output: capture,
             checks,
+            ..
         } => {
             capture_output = capture;
             Machine::for_checked_program(&runtime, limits, checks)
@@ -1596,14 +1602,14 @@ impl CliOutcome {
 #[derive(Debug)]
 pub struct SomeLangDriver<'a> {
     sources: &'a mut SourceMap,
-    args: Vec<String>,
+    args: Vec<OsString>,
 }
 
 impl<'a> SomeLangDriver<'a> {
     pub fn new(sources: &'a mut SourceMap, args: impl IntoIterator<Item = String>) -> Self {
         Self {
             sources,
-            args: args.into_iter().collect(),
+            args: args.into_iter().map(OsString::from).collect(),
         }
     }
 
@@ -1613,7 +1619,29 @@ impl<'a> SomeLangDriver<'a> {
 
     fn run_with_output(self, capture_output: bool) -> CliOutcome {
         let SomeLangDriver { sources, args } = self;
-        let mut invocation = match cli::Invocation::parse(&args) {
+        // Compiler options use UTF-8. Pass the program arguments through unchanged.
+        let mut parts = args.splitn(2, |arg| arg == "--");
+        let mut options = Vec::new();
+        for arg in parts.next().unwrap_or_default() {
+            let Some(text) = arg.to_str() else {
+                return CliOutcome::command_error(Diagnostic::new(
+                    DiagnosticCode::Internal(InternalCode::Io),
+                    format!("argument is not valid UTF-8: {arg:?}"),
+                    Span::synthetic(),
+                ));
+            };
+            options.push(text);
+        }
+        let program_args = parts.next();
+        let mut invocation = match cli::Invocation::parse(&options) {
+            Ok(Some(invocation))
+                if program_args.is_some() && !matches!(invocation.command, cli::Command::Run) =>
+            {
+                return CliOutcome::usage_error("only run accepts program arguments after '--'");
+            }
+            Ok(None) if program_args.is_some() => {
+                return CliOutcome::usage_error("unexpected '--'")
+            }
             Ok(Some(invocation)) => invocation,
             Ok(None) => return CliOutcome::help(),
             Err(message) => return CliOutcome::usage_error(message),
@@ -1656,6 +1684,7 @@ impl<'a> SomeLangDriver<'a> {
                 ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
                 &invocation.link,
                 Execution::Run {
+                    args: program_args.unwrap_or_default(),
                     capture_output,
                     checks: invocation.run_checks,
                 },
@@ -2034,29 +2063,14 @@ pub fn run_cli(args: impl Iterator<Item = String>, sources: &mut SourceMap) -> C
 
 /// Run the CLI over operating-system arguments without panicking on non-UTF-8.
 ///
-/// Source files and modes are UTF-8 by definition in the frozen CLI contract.
-/// An unrepresentable argument is reported as a structured I/O/usage failure
-/// (exit 2) rather than being lossily converted or causing `env::args` to panic.
-pub fn run_cli_os(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-    sources: &mut SourceMap,
-) -> CliOutcome {
-    let mut utf8 = Vec::new();
-    for argument in args {
-        match argument.into_string() {
-            Ok(argument) => utf8.push(argument),
-            Err(argument) => {
-                let mut outcome = CliOutcome::command_error(Diagnostic::new(
-                    DiagnosticCode::Internal(InternalCode::Io),
-                    format!("argument is not valid UTF-8: {argument:?}"),
-                    Span::synthetic(),
-                ));
-                emit_cli_output(&mut outcome);
-                return outcome;
-            }
-        }
+/// The compiler requires UTF-8 options. Arguments after the run separator
+/// keep their original bytes.
+pub fn run_cli_os(args: impl IntoIterator<Item = OsString>, sources: &mut SourceMap) -> CliOutcome {
+    let mut outcome = SomeLangDriver {
+        sources,
+        args: args.into_iter().collect(),
     }
-    let mut outcome = SomeLangDriver::new(sources, utf8).run_with_output(false);
+    .run_with_output(false);
     emit_cli_output(&mut outcome);
     outcome
 }
@@ -2117,9 +2131,7 @@ mod tests {
 
     #[test]
     fn interpreter_checks_are_independent_for_expansion_and_run() {
-        let parse = |args: &[&str]| {
-            cli::Invocation::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-        };
+        let parse = |args: &[&str]| cli::Invocation::parse(args);
         let defaults = parse(&["run"]).unwrap().unwrap();
         assert!(!defaults.meta_checks && defaults.run_checks);
         let both = parse(&["run", "--meta-checks"]).unwrap().unwrap();

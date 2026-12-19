@@ -27,3 +27,80 @@ export fn fold<I: Iterator<Item = _>, A>(@source: I, @acc: A, @combine: fn(A, It
     }
     move acc
 }
+
+export struct Items<T> { private data: &[T]; private index: usize; }
+
+export fn items<T>(data: &[T]) -> Items<T> = .items {
+    Items { data: data, index: 0 }
+}
+
+impl<T> next<&T>(it: &mut Items<T>) {
+    let data = (*it).data;
+    let i = (*it).index;
+    if (i == len(data)) { return Option::None; }
+    (*it).index += 1;
+    Option::Some(&data[i])
+}
+
+export gen filter<I: Iterator<Item = _>>(@source: I, @keep: fn(&Item) -> bool) -> Item = .filter {
+    for (item in &mut source) {
+        if (keep(&item)) { yield move item; }
+    }
+}
+
+export gen skip<I: Iterator<Item = _>>(@source: I, @count: usize) -> Item = .skip {
+    for (item in &mut source) {
+        if (count != 0) { count -= 1; }
+        else { yield move item; }
+    }
+}
+
+export gen enumerate<I: Iterator<Item = _>>(@source: I) -> (usize, Item) = .enumerate {
+    let @i: usize = 0;
+    for (item in &mut source) {
+        yield (i, move item);
+        i += 1;
+    }
+}
+
+export gen zip<A, B, I: Iterator<A>, J: Iterator<B>>(@left: I, @right: J) -> (A, B) = .zip {
+    for (a in &mut left) {
+        match (next(&mut right)) {
+            Option::Some(b) => { yield (move a, move b); },
+            Option::None => { break; },
+        }
+    }
+}
+
+export fn find<I: Iterator<Item = _>>(@source: I, @test: fn(&Item) -> bool) -> Option<Item> = .find {
+    for (item in &mut source) {
+        if (test(&item)) { return Option::Some(move item); }
+    }
+    Option::None
+}
+
+export fn any<I: Iterator<Item = _>>(@source: I, @test: fn(Item) -> bool) -> bool = .any {
+    for (item in &mut source) {
+        if (test(move item)) { return true; }
+    }
+    false
+}
+
+export fn all<I: Iterator<Item = _>>(@source: I, @test: fn(Item) -> bool) -> bool = .all {
+    for (item in &mut source) {
+        if (!test(move item)) { return false; }
+    }
+    true
+}
+
+export fn count<I: Iterator<Item = _>>(@source: I) -> usize = .count {
+    let @n: usize = 0;
+    for (item in &mut source) { n += 1; }
+    n
+}
+
+export fn collect<I: Iterator<Item = _>>(@source: I) -> Array<Item> = .collect {
+    let @out = array::<Item>();
+    for (item in &mut source) { push(&mut out, move item); }
+    move out
+}

@@ -1,0 +1,192 @@
+export import ./hash;
+import ../num/wrapping as wrapping;
+
+// Entries remain dense. Slots hold a one-based entry index or zero for empty.
+// Doubling the index never moves the keys or calls user code.
+struct Entry<K, V> { code: u64; key: K; value: V; }
+
+export struct Map<K, V> {
+    private entries: Array<Entry<K, V>>;
+    private slots: Array<usize>;
+}
+
+export fn map<K: Key, V>() -> Map<K, V> {
+    Map { entries: array::<Entry<K, V>>(), slots: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+export fn map_from<K: Key, V>(items: Array<(K, V)>) -> Map<K, V> {
+    let @m = map::<K, V>();
+    for ((k, v) in move items) { let _ = map_insert(&mut m, move k, move v); }
+    move m
+}
+
+export fn map_len<K, V>(m: &Map<K, V>) -> usize = .len { len(&(*m).entries[..]) }
+
+export fn map_is_empty<K, V>(m: &Map<K, V>) -> bool = .is_empty { map_len(m) == 0 }
+
+export fn map_clear<K: Key, V>(m: &mut Map<K, V>) -> void = .clear {
+    *m = map::<K, V>();
+}
+
+// The slot count is a power of two. The mask is one less than the count.
+fn home(code: u64, mask: usize) -> usize { (code & (mask as u64)) as usize }
+
+fn distance(start: usize, slot: usize, mask: usize) -> usize {
+    (slot + (mask + 1 - start)) & mask
+}
+
+// The first empty slot terminates every unsuccessful search.
+fn probe<K, V, Q: Lookup<K>>(m: &Map<K, V>, code: u64, query: Q) -> usize {
+    let mask = len(&(*m).slots[..]) - 1;
+    let @i = home(code, mask);
+    while ((*m).slots[i] != 0) {
+        let e = &(*m).entries[(*m).slots[i] - 1];
+        if ((*e).code == code && key_matches(query, &(*e).key)) { break; }
+        i = (i + 1) & mask;
+    }
+    i
+}
+
+fn lookup<K, V, Q: Lookup<K>>(m: &Map<K, V>, query: Q) -> usize {
+    (*m).slots[probe(m, wrapping::mix_u64(hash(&query)), query)]
+}
+
+export fn map_contains<K, V, Q: Lookup<K>>(m: &Map<K, V>, query: Q) -> bool = .contains {
+    lookup(m, query) != 0
+}
+
+export fn map_get<K, V, Q: Lookup<K>>(m: &Map<K, V>, query: Q) -> Option<&V> = .get {
+    let index = lookup(m, query);
+    if (index == 0) { return Option::None; }
+    Option::Some(&(*m).entries[index - 1].value)
+}
+
+fn value_at_mut<K, V>(m: &mut Map<K, V>, i: usize) -> &mut V {
+    &mut (*m).entries[i].value
+}
+
+export fn map_get_mut<K, V, Q: Lookup<K>>(m: &mut Map<K, V>, query: Q) -> Option<&mut V> = .get_mut {
+    let index = lookup(&*m, query);
+    if (index == 0) { return Option::None; }
+    Option::Some(value_at_mut(m, index - 1))
+}
+
+fn place(slots: &mut [usize], code: u64, index: usize) -> void {
+    let mask = len(&*slots) - 1;
+    let @i = home(code, mask);
+    while (slots[i] != 0) { i = (i + 1) & mask; }
+    slots[i] = index;
+}
+
+fn reindex<K, V>(entries: &[Entry<K, V>], size: usize) -> Array<usize> {
+    let @slots = array::<usize>();
+    for (i in 0..size) { push(&mut slots, 0); }
+    for (i in 0..len(entries)) {
+        place(&mut slots[..], entries[i].code, i + 1);
+    }
+    move slots
+}
+
+// Move the complete entry so the returned value keeps its own borrows.
+fn replace_value<K, V>(entries: &mut Array<Entry<K, V>>, i: usize, value: V) -> V {
+    let @entry = move entries[i];
+    let old = move entry.value;
+    entry.value = move value;
+    entries[i] = move entry;
+    move old
+}
+
+export fn map_insert<K: Key, V>(m: &mut Map<K, V>, key: K, value: V) -> Option<V> = .insert {
+    let code = wrapping::mix_u64(hash(&key));
+    let slot = probe(&*m, code, &key);
+    let index = (*m).slots[slot];
+    if (index != 0) {
+        return Option::Some(replace_value(&mut (*m).entries, index - 1, move value));
+    }
+    let n = map_len(&*m);
+    let size = len(&(*m).slots[..]);
+    if (n >= size - size / 4) {
+        (*m).slots = reindex(&(*m).entries[..], size * 2);
+        place(&mut (*m).slots[..], code, n + 1);
+    } else {
+        (*m).slots[slot] = n + 1;
+    }
+    push(&mut (*m).entries, Entry { code: code, key: move key, value: move value });
+    Option::None
+}
+
+fn code_at<K, V>(m: &Map<K, V>, index: usize) -> u64 {
+    let entry = &(*m).entries[index - 1];
+    (*entry).code
+}
+
+// Move an entry back only if its search would otherwise stop at the gap.
+fn close_gap<K, V>(m: &mut Map<K, V>, @gap: usize) -> void {
+    let mask = len(&(*m).slots[..]) - 1;
+    let @i = (gap + 1) & mask;
+    while ((*m).slots[i] != 0) {
+        let index = (*m).slots[i];
+        let start = home(code_at(&*m, index), mask);
+        if (distance(start, gap, mask) < distance(start, i, mask)) {
+            (*m).slots[gap] = index;
+            gap = i;
+        }
+        i = (i + 1) & mask;
+    }
+    (*m).slots[gap] = 0;
+}
+
+fn swap_remove<K, V>(entries: &mut Array<Entry<K, V>>, index: usize) -> Entry<K, V> {
+    let n = len(&(*entries)[..]);
+    let tail = remove(entries, n - 1);
+    if (index == n) { return move tail; }
+    let i = index - 1;
+    let old = move entries[i];
+    entries[i] = move tail;
+    move old
+}
+
+export fn map_remove_entry<K, V, Q: Lookup<K>>(m: &mut Map<K, V>, query: Q) -> Option<(K, V)> = .remove_entry {
+    let slot = probe(&*m, wrapping::mix_u64(hash(&query)), query);
+    let index = (*m).slots[slot];
+    if (index == 0) { return Option::None; }
+    // Close the probe gap while every slot still names its original key.
+    // Then redirect the tail's slot to the entry that swap_remove will fill.
+    close_gap(m, slot);
+    let n = map_len(&*m);
+    if (index != n) {
+        let mask = len(&(*m).slots[..]) - 1;
+        let @tail = home(code_at(&*m, n), mask);
+        while ((*m).slots[tail] != n) { tail = (tail + 1) & mask; }
+        (*m).slots[tail] = index;
+    }
+    let old = swap_remove(&mut (*m).entries, index);
+    Option::Some((move old.key, move old.value))
+}
+
+export fn map_remove<K, V, Q: Lookup<K>>(m: &mut Map<K, V>, query: Q) -> Option<V> = .remove {
+    match (map_remove_entry(m, query)) {
+        Option::Some((k, v)) => Option::Some(move v),
+        Option::None => Option::None,
+    }
+}
+
+export gen map_iter<K, V>(m: &Map<K, V>) -> (&K, &V) = .iter {
+    for (e in &(*m).entries[..]) { yield (&(*e).key, &(*e).value); }
+}
+
+export gen map_keys<K, V>(m: &Map<K, V>) -> &K = .keys {
+    for (e in &(*m).entries[..]) { yield &(*e).key; }
+}
+
+export gen map_values<K, V>(m: &Map<K, V>) -> &V = .values {
+    for (e in &(*m).entries[..]) { yield &(*e).value; }
+}
+
+export gen map_values_mut<K, V>(m: &mut Map<K, V>) -> &mut V = .values_mut {
+    for (i in 0..map_len(&*m)) { yield value_at_mut(m, i); }
+}
+
+export gen map_into_iter<K, V>(m: Map<K, V>) -> (K, V) = .into_iter {
+    for (e in move m.entries) { yield (move e.key, move e.value); }
+}

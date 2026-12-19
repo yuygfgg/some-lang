@@ -1,0 +1,52 @@
+import ./map as maps;
+
+export struct Set<T> { private items: maps::Map<T, void>; }
+
+export fn set<T: maps::Key>() -> Set<T> { Set { items: maps::map::<T, void>() } }
+
+export fn set_from<T: maps::Key>(members: Array<T>) -> Set<T> {
+    let @s = set::<T>();
+    for (k in move members) { let _ = set_insert(&mut s, move k); }
+    move s
+}
+
+export fn set_len<T>(s: &Set<T>) -> usize = .len { maps::map_len(&(*s).items) }
+
+export fn set_is_empty<T>(s: &Set<T>) -> bool = .is_empty { set_len(s) == 0 }
+
+export fn set_clear<T: maps::Key>(s: &mut Set<T>) -> void = .clear { maps::map_clear(&mut (*s).items); }
+
+export fn set_contains<T, Q: maps::Lookup<T>>(s: &Set<T>, query: Q) -> bool = .contains {
+    maps::map_contains(&(*s).items, query)
+}
+
+export fn set_insert<T: maps::Key>(s: &mut Set<T>, key: T) -> bool = .insert {
+    match (maps::map_insert(&mut (*s).items, move key, ())) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+export fn set_take<T, Q: maps::Lookup<T>>(s: &mut Set<T>, query: Q) -> Option<T> = .take {
+    match (maps::map_remove_entry(&mut (*s).items, query)) {
+        Option::Some((k, _)) => Option::Some(move k),
+        Option::None => Option::None,
+    }
+}
+
+export fn set_remove<T, Q: maps::Lookup<T>>(s: &mut Set<T>, query: Q) -> bool = .remove {
+    match (set_take(s, query)) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+export gen set_iter<T>(s: &Set<T>) -> &T = .iter {
+    let @it = maps::map_keys(&(*s).items);
+    for (k in &mut it) { yield k; }
+}
+
+export gen set_into_iter<T>(s: Set<T>) -> T = .into_iter {
+    let @it = maps::map_into_iter(move s.items);
+    for ((k, _) in &mut it) { yield move k; }
+}

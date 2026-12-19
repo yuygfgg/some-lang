@@ -1,4 +1,5 @@
-import /fmt/decimal as decimal;
+import /ascii as ascii;
+import /bytes as bytes;
 
 export struct Header { name: Array<u8>; value: Array<u8>; }
 
@@ -25,26 +26,12 @@ export enum Error {
     UnexpectedEof, InvalidRead, AllocationFailed,
 }
 
-fn copy_bytes(bytes: &[u8]) -> Array<u8> {
-    let @out = array::<u8>();
-    decimal::bytes(&mut out, bytes);
-    move out
-}
-
 export fn header(name: &[u8], value: &[u8]) -> Header {
-    Header { name: copy_bytes(name), value: copy_bytes(value) }
-}
-
-fn lower(b: u8) -> u8 {
-    if (b >= 65 && b <= 90) { b + 32 } else { b }
+    Header { name: bytes::copy(name), value: bytes::copy(value) }
 }
 
 export fn equal_ascii(a: &[u8], b: &[u8]) -> bool {
-    if (len(a) != len(b)) { return false; }
-    for (i in 0..len(a)) {
-        if (lower(a[i]) != lower(b[i])) { return false; }
-    }
-    true
+    ascii::equal_ignore_case(a, b)
 }
 
 export fn find(headers: &[Header], name: &[u8]) -> Option<&[u8]> {

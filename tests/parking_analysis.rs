@@ -9,7 +9,7 @@ fn checked(source: &str) -> CheckedProgram {
 }
 
 fn body(program: &CheckedProgram, name: &str) -> BodyId {
-    program.program.body_of[&program.program.definitions.value(name).unwrap().def_id]
+    program.program.body_of[&program.program.entry_value(name).unwrap().def_id]
 }
 
 fn direct_sites(program: &CheckedProgram, caller: BodyId, target: BodyId) -> Vec<CallSiteId> {
@@ -241,4 +241,29 @@ fn implicit_cleanup_and_erased_container_elements_propagate_parking() {
         assert_eq!(sites.len(), 1);
         assert!(!program.report.analysis.no_park_calls()[&main].contains(&sites[0]));
     }
+}
+
+#[test]
+fn a_new_publication_revisits_earlier_claims_before_classifying_parking() {
+    let source = r#"
+        import /unwrap;
+        struct Action { call: fn() -> i64; }
+        fn fast() -> i64 { 3 }
+        fn slow() -> i64 { join(spawn(|| 5)) }
+        fn visit(p: &mut Action) -> i64 { (*p).call() }
+        fn main() -> void {
+            let f = shared(Action { call: fast });
+            for (i in 0..2) {
+                let @c = try_claim(&f).unwrap();
+                print_i64(visit(claim_mut(&mut c)));
+                (*claim_mut(&mut c)).call = slow;
+                publish(move c);
+            }
+        }
+    "#;
+    assert!(callback_effects(source).contains(&true));
+    assert_eq!(
+        callback_effects(&source.replace("= slow;", "= fast;")),
+        BTreeSet::from([false])
+    );
 }

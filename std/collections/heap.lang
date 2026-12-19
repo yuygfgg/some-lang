@@ -1,0 +1,83 @@
+import /algorithm as alg;
+
+// A child never precedes its parent. Only a shared borrow exposes an item.
+export struct BinaryHeap<T> {
+    private data: Array<T>;
+    private before: fn(&T, &T) -> bool;
+}
+
+export fn heap<T>(before: fn(&T, &T) -> bool) -> BinaryHeap<T> {
+    BinaryHeap { data: array::<T>(), before: move before }
+}
+
+export fn heap_len<T>(h: &BinaryHeap<T>) -> usize = .len { len(&(*h).data[..]) }
+
+export fn heap_is_empty<T>(h: &BinaryHeap<T>) -> bool = .is_empty { heap_len(h) == 0 }
+
+export fn heap_clear<T>(h: &mut BinaryHeap<T>) -> void = .clear {
+    clear(&mut (*h).data);
+}
+
+export fn heap_peek<T>(h: &BinaryHeap<T>) -> Option<&T> = .peek {
+    if (heap_is_empty(h)) { return Option::None; }
+    Option::Some(&(*h).data[0])
+}
+
+fn precedes<T>(h: &mut BinaryHeap<T>, a: usize, b: usize) -> bool {
+    (*h).before(&(*h).data[a], &(*h).data[b])
+}
+
+fn sift_down<T: alg::swap>(h: &mut BinaryHeap<T>, @root: usize) -> void {
+    let n = heap_len(&*h);
+    while (root < n / 2) {
+        let @child = root * 2 + 1;
+        if (child + 1 < n && precedes(h, child + 1, child)) { child += 1; }
+        if (!precedes(h, child, root)) { break; }
+        alg::swap(&mut (*h).data[..], root, child);
+        root = child;
+    }
+}
+
+export fn heap_from<T: alg::swap>(data: Array<T>, before: fn(&T, &T) -> bool) -> BinaryHeap<T> {
+    let @h = BinaryHeap { data: move data, before: move before };
+    // Every leaf already satisfies the heap invariant.
+    let @parent = heap_len(&h) / 2;
+    while (parent > 0) {
+        parent -= 1;
+        sift_down(&mut h, parent);
+    }
+    move h
+}
+
+export fn heap_push<T: alg::swap>(h: &mut BinaryHeap<T>, item: T) -> void = .push {
+    let @child = heap_len(&*h);
+    push(&mut (*h).data, move item);
+    while (child > 0) {
+        let parent = (child - 1) / 2;
+        if (!precedes(h, child, parent)) { break; }
+        alg::swap(&mut (*h).data[..], child, parent);
+        child = parent;
+    }
+}
+
+export fn heap_pop<T: alg::swap>(h: &mut BinaryHeap<T>) -> Option<T> = .pop {
+    let n = heap_len(&*h);
+    if (n == 0) { return Option::None; }
+    if (n > 1) { alg::swap(&mut (*h).data[..], 0, n - 1); }
+    let first = remove(&mut (*h).data, n - 1);
+    sift_down(h, 0);
+    Option::Some(move first)
+}
+
+export gen heap_iter<T>(h: &BinaryHeap<T>) -> &T = .iter {
+    for (item in &(*h).data[..]) { yield item; }
+}
+
+export gen heap_into_iter<T: alg::swap>(@h: BinaryHeap<T>) -> T = .into_iter {
+    while (true) {
+        match (heap_pop(&mut h)) {
+            Option::Some(item) => { yield move item; },
+            Option::None => { break; },
+        }
+    }
+}

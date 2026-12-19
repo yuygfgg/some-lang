@@ -1,3 +1,5 @@
+import /ascii as ascii;
+import /bytes as bytes;
 import /string as str;
 
 // All offsets are byte indices. A cursor always refers to the original input,
@@ -14,7 +16,7 @@ export fn position(c: &Cursor) -> usize { (*c).pos }
 export fn error(c: &Cursor, kind: Kind) -> Error { Error { kind: kind, offset: (*c).pos } }
 
 export fn write(out: &mut Array<u8>, data: &[u8]) -> void {
-    for (i in 0..len(data)) { push(out, data[i]); }
+    bytes::append(out, data);
 }
 
 // Zero is never legal as an unescaped input byte.
@@ -76,11 +78,9 @@ export fn more(c: &mut Cursor, close: &[u8], first: bool) -> Result<bool, Error>
     Result::Ok(true)
 }
 
-fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
-
 fn digits(c: &mut Cursor) -> Result<void, Error> {
-    if (!digit(peek(*c))) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
-    while (digit(peek(*c))) { (*c).pos += 1; }
+    if (!ascii::is_digit(peek(*c))) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
+    while (ascii::is_digit(peek(*c))) { (*c).pos += 1; }
     Result::Ok(())
 }
 
@@ -92,7 +92,7 @@ export fn number(c: &mut Cursor, integer: bool) -> Result<&[u8], Error> {
     if (peek(*c) == 45) { (*c).pos += 1; }
     if (peek(*c) == 48) {
         (*c).pos += 1;
-        if (digit(peek(*c))) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
+        if (ascii::is_digit(peek(*c))) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
     } else { digits(&mut *c)?; }
     if (peek(*c) == 46) {
         if (integer) { return Result::Err(error(&*c, Kind::InvalidNumber)); }
@@ -150,10 +150,11 @@ fn hex4(c: &mut Cursor) -> Result<u32, Error> {
     let @value: u32 = 0;
     for (i in 0..4) {
         let b = peek(*c);
-        let d = if (digit(b)) { b - 48 }
-            else if (b >= 65 && b <= 70) { b - 55 }
-            else if (b >= 97 && b <= 102) { b - 87 }
-            else { return Result::Err(error(&*c, Kind::InvalidString)); };
+        let d = match (ascii::digit_value(b)) {
+            Option::Some(n) => n,
+            Option::None => { return Result::Err(error(&*c, Kind::InvalidString)); },
+        };
+        if (d >= 16) { return Result::Err(error(&*c, Kind::InvalidString)); }
         value = value * 16 + (d as u32);
         (*c).pos += 1;
     }

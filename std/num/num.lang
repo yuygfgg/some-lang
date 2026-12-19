@@ -1,0 +1,136 @@
+import /algorithm as algorithm;
+import /ascii as ascii;
+import ./decimal as floats;
+export import ./error;
+
+export interface<T> fn from_decimal(text: &[u8]) -> Result<T, Error>;
+export interface<T> fn from_radix(text: &[u8], radix: u8) -> Result<T, Error>;
+export interface<T> fn limits() -> (T, T);
+export interface<T> fn format_radix(value: T, radix: u8) -> Result<Array<u8>, Error>;
+
+export fn parse<T: from_decimal>(text: &[u8]) -> Result<T, Error> { from_decimal(text) }
+export fn parse_radix<T: from_radix>(text: &[u8], radix: u8) -> Result<T, Error> {
+    from_radix(text, radix)
+}
+
+impl<T: from_radix> from_decimal(text: &[u8]) -> Result<T, Error> { from_radix(text, 10) }
+impl from_decimal(text: &[u8]) -> Result<f32, Error> {
+    let bits = floats::float_bits(text, 23, 8)? as u32;
+    Result::Ok(bit_cast(bits))
+}
+impl from_decimal(text: &[u8]) -> Result<f64, Error> {
+    let bits = floats::float_bits(text, 52, 11)?;
+    Result::Ok(bit_cast(bits))
+}
+
+fn magnitude(text: &[u8], radix: u8, signed: bool, max: u64) -> Result<(bool, u64), Error> {
+    if (radix < 2 || radix > 36) { return Result::Err(Error::InvalidRadix); }
+    if (len(text) == 0) { return Result::Err(Error::Invalid); }
+    let negative = text[0] == 45;
+    if (negative && !signed) { return Result::Err(Error::Invalid); }
+    let start: usize = if (negative || text[0] == 43) { 1 } else { 0 };
+    if (start == len(text)) { return Result::Err(Error::Invalid); }
+
+    let limit = if (negative) { max + 1 } else { max };
+    let base = radix as u64;
+    let @value: u64 = 0;
+    for (b in &text[start..]) {
+        let digit = match (ascii::digit_value(*b)) {
+            Option::Some(n) => n as u64,
+            Option::None => { return Result::Err(Error::Invalid); },
+        };
+        if (digit >= base) { return Result::Err(Error::Invalid); }
+        if (value > (limit - digit) / base) { return Result::Err(Error::OutOfRange); }
+        value = value * base + digit;
+    }
+    Result::Ok((negative, value))
+}
+
+fn signed(text: &[u8], radix: u8, max: u64) -> Result<i64, Error> {
+    let (negative, n) = magnitude(text, radix, true, max)?;
+    // The magnitude of the most negative integer is one larger than its maximum.
+    if (negative && n > 0) { return Result::Ok(-((n - 1) as i64) - 1); }
+    Result::Ok(n as i64)
+}
+
+fn unsigned(text: &[u8], radix: u8, max: u64) -> Result<u64, Error> {
+    let (_, n) = magnitude(text, radix, false, max)?;
+    Result::Ok(n)
+}
+
+fn render(@n: u64, negative: bool, radix: u8) -> Result<Array<u8>, Error> {
+    if (radix < 2 || radix > 36) { return Result::Err(Error::InvalidRadix); }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let base = radix as u64;
+    let @out = array::<u8>();
+    while (true) {
+        push(&mut out, digits[(n % base) as usize]);
+        n = n / base;
+        if (n == 0) { break; }
+    }
+    if (negative) { push(&mut out, 45); }
+    algorithm::reverse(&mut out[..]);
+    Result::Ok(move out)
+}
+
+fn render_signed(value: i64, radix: u8) -> Result<Array<u8>, Error> {
+    if (value < 0) { return render(((-(value + 1)) as u64) + 1, true, radix); }
+    render(value as u64, false, radix)
+}
+
+impl limits() -> (i8, i8) { (-128, 127) }
+impl from_radix(text: &[u8], radix: u8) -> Result<i8, Error> {
+    Result::Ok(signed(text, radix, 127)? as i8)
+}
+impl format_radix(value: i8, radix: u8) { render_signed(value as i64, radix) }
+
+impl limits() -> (i16, i16) { (-32768, 32767) }
+impl from_radix(text: &[u8], radix: u8) -> Result<i16, Error> {
+    Result::Ok(signed(text, radix, 32767)? as i16)
+}
+impl format_radix(value: i16, radix: u8) { render_signed(value as i64, radix) }
+
+impl limits() -> (i32, i32) { (-2147483648, 2147483647) }
+impl from_radix(text: &[u8], radix: u8) -> Result<i32, Error> {
+    Result::Ok(signed(text, radix, 2147483647)? as i32)
+}
+impl format_radix(value: i32, radix: u8) { render_signed(value as i64, radix) }
+
+impl limits() -> (i64, i64) { (-9223372036854775808, 9223372036854775807) }
+impl from_radix(text: &[u8], radix: u8) -> Result<i64, Error> {
+    Result::Ok(signed(text, radix, 9223372036854775807)? as i64)
+}
+impl format_radix(value: i64, radix: u8) { render_signed(value as i64, radix) }
+
+impl limits() -> (u8, u8) { (0, 255) }
+impl from_radix(text: &[u8], radix: u8) -> Result<u8, Error> {
+    Result::Ok(unsigned(text, radix, 255)? as u8)
+}
+impl format_radix(value: u8, radix: u8) { render(value as u64, false, radix) }
+
+impl limits() -> (u16, u16) { (0, 65535) }
+impl from_radix(text: &[u8], radix: u8) -> Result<u16, Error> {
+    Result::Ok(unsigned(text, radix, 65535)? as u16)
+}
+impl format_radix(value: u16, radix: u8) { render(value as u64, false, radix) }
+
+impl limits() -> (u32, u32) { (0, 4294967295) }
+impl from_radix(text: &[u8], radix: u8) -> Result<u32, Error> {
+    Result::Ok(unsigned(text, radix, 4294967295)? as u32)
+}
+impl format_radix(value: u32, radix: u8) { render(value as u64, false, radix) }
+
+impl limits() -> (u64, u64) { (0, 18446744073709551615) }
+impl from_radix(text: &[u8], radix: u8) -> Result<u64, Error> {
+    Result::Ok(unsigned(text, radix, 18446744073709551615)? as u64)
+}
+impl format_radix(value: u64, radix: u8) { render(value as u64, false, radix) }
+
+impl limits() -> (usize, usize) { (0, 18446744073709551615) }
+impl from_radix(text: &[u8], radix: u8) -> Result<usize, Error> {
+    Result::Ok(unsigned(text, radix, 18446744073709551615)? as usize)
+}
+impl format_radix(value: usize, radix: u8) { render(value as u64, false, radix) }
+
+impl limits() -> (f32, f32) { (-3.4028234663852886e38, 3.4028234663852886e38) }
+impl limits() -> (f64, f64) { (-1.7976931348623157e308, 1.7976931348623157e308) }

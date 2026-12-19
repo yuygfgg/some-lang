@@ -1,0 +1,21 @@
+extern "C" fn some_time_unix_ms() -> i64 no_park no_affinity model { model_unknown::<i64>() }
+extern "C" fn some_time_monotonic_ns() -> u64 no_park no_affinity model { model_unknown::<u64>() }
+
+export fn unix_ms() -> i64 { unsafe { some_time_unix_ms() } }
+
+export fn unix_seconds() -> i64 {
+    let ms = unix_ms();
+    if (ms % 1000 < 0) { return ms / 1000 - 1; }
+    ms / 1000
+}
+
+export struct Instant { private nanos: u64; }
+
+export fn now() -> Instant {
+    Instant { nanos: unsafe { some_time_monotonic_ns() } }
+}
+
+export fn elapsed_ns(start: Instant) -> u64 {
+    let end = now();
+    end.nanos - start.nanos
+}

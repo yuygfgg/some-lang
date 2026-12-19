@@ -1,0 +1,25 @@
+export fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+export fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+export fn is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+export fn is_alpha(b: u8) -> bool { is_lower(b) || is_upper(b) }
+export fn is_alphanumeric(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+export fn is_whitespace(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+export fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+export fn lower(b: u8) -> u8 { if (is_upper(b)) { b + 32 } else { b } }
+export fn upper(b: u8) -> u8 { if (is_lower(b)) { b - 32 } else { b } }
+
+export fn equal_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for (i in 0..len(a)) {
+        if (lower(a[i]) != lower(b[i])) { return false; }
+    }
+    true
+}
+
+export fn digit_value(b: u8) -> Option<u8> {
+    if (is_digit(b)) { return Option::Some(b - 48); }
+    if (is_alpha(b)) { return Option::Some(lower(b) - 97 + 10); }
+    Option::None
+}

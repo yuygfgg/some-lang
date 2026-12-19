@@ -10,24 +10,43 @@ result and failure conditions. For a narrower import, see
 | Module | Common tasks | Direct links |
 | --- | --- | --- |
 | [Built-ins](prelude/builtins/README.md) | Manage values, collections, matrices and tasks without an import | [Arrays](prelude/builtins/README.md#arrays-and-boxes) · [Slices](prelude/builtins/README.md#exclusive-slices) · [Rows](prelude/builtins/README.md#matrix-ownership) · [Tasks](prelude/builtins/README.md#tasks-and-cancellation) · [Atomics](prelude/builtins/README.md#atomic-cells) |
-| [Prelude and `/clone`](prelude/README.md) | Copy values and write simple output | [`clone`](prelude/README.md#clone) · [`print`](prelude/README.md#print) · [`print_i64`](prelude/README.md#print_i64) |
+| [Prelude and `/clone`](prelude/README.md) | Copy views, clone values and write simple output | [`copy`](prelude/README.md#copy) · [`clone`](prelude/README.md#clone) · [`print`](prelude/README.md#print) · [`print_i64`](prelude/README.md#print_i64) |
+| [`/algorithm`](algorithm/README.md) | Search, sort and reverse slices | [`sort_by`](algorithm/README.md#sort_by) · [`binary_search_by`](algorithm/README.md#binary_search_by) · [`reverse`](algorithm/README.md#reverse) |
+| [`/ascii`](ascii/README.md) | Classify and convert ASCII bytes | [`is_alpha`](ascii/README.md#is_alpha) · [`digit_value`](ascii/README.md#digit_value) · [`equal_ignore_case`](ascii/README.md#equal_ignore_case) |
+| [`/bytes`](bytes/README.md) | Copy, compare and encode byte slices | [`copy`](bytes/README.md#copy) · [`append`](bytes/README.md#append) · [`read_be`](bytes/README.md#read_be) · [`write_le`](bytes/README.md#write_le) |
+| [`/collections`](collections/README.md) | Store values by key, membership or priority | [`Map`](collections/maps.md#map-struct) · [`Set`](collections/maps.md#set-struct) · [`Deque`](collections/queues.md#deque-struct) · [`BinaryHeap`](collections/queues.md#binaryheap-struct) |
 | [`/crypto`](crypto/README.md) | Hash bytes and authenticate messages | [`hash`](crypto/README.md#hash) · [`verify_hmac`](crypto/README.md#verify_hmac) · [`hkdf`](crypto/README.md#hkdf) · [`random_bytes`](crypto/README.md#random_bytes) |
+| [`/csv`](csv/README.md) | Read and write CSV records | [`records`](csv/README.md#records) · [`write_record`](csv/README.md#write_record) |
+| [`/encoding/base64`](encoding/README.md) | Encode and decode standard and URL-safe Base64 | [Base64](encoding/README.md#base64) |
+| [`/encoding/hex`](encoding/README.md) | Encode and decode hexadecimal text | [Hexadecimal](encoding/README.md#hexadecimal) |
+| [`/env`](env/README.md) | Read program arguments, variables and the working directory | [`args`](env/README.md#args) · [`var`](env/README.md#var) · [`current_dir`](env/README.md#current_dir) |
 | [`/fmt`](fmt/README.md) | Format values or implement a formatter | [Input forms](fmt/README.md#println) · [`write_fmt`](fmt/README.md#write_fmt) · [`Format`](fmt/README.md#format-interface) |
+| [`/fs`](fs/README.md) | Inspect files and manage directory entries | [`metadata`](fs/README.md#metadata) · [`read_dir`](fs/README.md#read_dir) · [`create_dir_all`](fs/README.md#create_dir_all) · [`copy`](fs/README.md#copy) |
 | [`/http`](http/README.md) | Read and encode HTTP/1.1 messages | [Parsing](http/README.md#parse-one-message) · [Reading](http/README.md#read-from-a-connection) · [Encoding](http/README.md#encode-a-complete-message) · [Chunks](http/README.md#send-data-in-chunks) |
-| [`/io`](io/README.md) | Open files and transfer bytes | [Open modes](io/README.md#open-and-close-files) · [Transfers](io/README.md#transfer-a-slice) · [Deadlines](io/README.md#io-deadlines) · [Errors](io/README.md#ioerror-enum) |
-| [`/iter`](iter/README.md) | Adapt an iterator or consume it | [`map`](iter/README.md#map) · [`take`](iter/README.md#take) · [`fold`](iter/README.md#fold) |
+| [`/io`](io/README.md) | Open files and transfer bytes | [Open modes](io/README.md#open-and-close-files) · [`seek`](io/README.md#seek) · [`read_line`](io/README.md#read_line) · [Transfers](io/README.md#transfer-a-slice) · [Deadlines](io/README.md#io-deadlines) · [Errors](io/README.md#ioerror-enum) |
+| [`/iter`](iter/README.md) | Adapt an iterator or consume it | [`map`](iter/README.md#map) · [`filter`](iter/README.md#filter) · [`collect`](iter/README.md#collect) · [`fold`](iter/README.md#fold) |
 | [`/json`](json/README.md) | Exchange typed JSON | [`parse`](json/README.md#parse) · [`to_string`](json/README.md#to_string) · [`derive`](json/README.md#derive) · [Wire types](json/README.md#wire-representation) |
+| [`/math`](math/README.md) | Compute floating-point functions and classify values | [`sqrt`](math/README.md#sqrt) · [`atan2`](math/README.md#atan2) · [`is_finite`](math/README.md#is_finite) · [`pi`](math/README.md#pi) |
+| [`/mem`](mem/README.md) | Move out a value and leave a replacement | [`replace`](mem/README.md#replace) · [`take`](mem/README.md#take) |
 | [`/meta`](meta/README.md) | Inspect and transform source at compile time | [Quotation](meta/README.md#quote) · [Syntax](meta/README.md#parse-syntax) · [Declarations](meta/README.md#type-declarations) |
-| [`/net`](net/README.md) | Address hosts and exchange data | [Addresses](net/README.md#ip-addresses) · [TCP](net/README.md#tcp-streams) · [UDP](net/README.md#udp-datagrams) |
+| [`/net`](net/README.md) | Resolve hosts and exchange data | [Addresses](net/README.md#ip-addresses) · [`resolve`](net/README.md#resolve) · [TCP](net/README.md#tcp-streams) · [UDP](net/README.md#udp-datagrams) |
+| [`/num`](num/README.md) | Parse numbers and convert integer bases | [`parse`](num/README.md#parse) · [`parse_radix`](num/README.md#parse_radix) · [`format_radix`](num/README.md#format_radix) · [`limits`](num/README.md#limits) |
+| [`/os`](os/README.md) | Inspect the process and operating system | [`pid`](os/README.md#pid) · [`name`](os/README.md#name) · [`cpu_count`](os/README.md#cpu_count) |
+| [`/path`](path/README.md) | Work with path components and normalize paths | [`combine`](path/README.md#combine) · [`parent`](path/README.md#parent) · [`extension`](path/README.md#extension) · [`normalize`](path/README.md#normalize) |
+| [`/random`](random/README.md) | Sample and shuffle with a reproducible generator | [`seed`](random/README.md#seed) · [`range`](random/README.md#range) · [`shuffle`](random/README.md#shuffle) |
 | [`/regex`](regex/README.md) | Search, capture, split and replace | [`literal`](regex/README.md#literal) · [`compile`](regex/README.md#compile) · [Search](regex/README.md#search) · [Captures](regex/README.md#capture-contents) · [Replacement](regex/README.md#replacement) |
 | [`/sql`](sql/README.md) | Create tables, query rows and write data | [Tables](sql/README.md#table) · [Table commands](sql/README.md#table-commands) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
 | [`/sqlite`](sqlite/README.md) | Store rows in a file or memory | [Connections](sqlite/README.md#connections) · [Bindings](sqlite/README.md#bind-values) · [Columns](sqlite/README.md#columns-and-storage-classes) · [Checked SQL](sqlite/checked.md) |
-| [`/string`](string/README.md) | Own UTF-8 text and edit it | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [Comparison](string/README.md#compare-byte-slices) |
+| [`/string`](string/README.md) | Edit UTF-8 text and split byte slices | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [`split`](string/README.md#split) · [Comparison](string/README.md#compare-byte-slices) |
+| [`/sync`](sync/README.md) | Protect a value, limit concurrency and coordinate phases | [`Mutex`](sync/README.md#mutex-struct) · [`Semaphore`](sync/README.md#semaphore-struct) · [`Barrier`](sync/README.md#barrier-struct) |
 | [`/task`](task/README.md) | Collect task results or wait for a group | [Batches](task/README.md#join_all) · [Scopes](task/README.md#scope) |
+| [`/time`](time/README.md) | Read timestamps and measure elapsed time | [`unix_ms`](time/README.md#unix_ms) · [`now`](time/README.md#now) · [`elapsed_ns`](time/README.md#elapsed_ns) |
 | [`/tls`](tls/README.md) | Secure a TCP stream with TLS 1.3 | [Handshake settings](tls/README.md#handshake-settings) · [Connections](tls/README.md#tls-connections) · [Deadlines](tls/README.md#deadlines) · [HTTPS example](../examples/https_digest.lang) |
 | [`/unicode`](unicode/README.md) | Inspect code points and names | [Properties](unicode/README.md#scalar-tests) · [`lookup`](unicode/README.md#lookup) · [Case](unicode/README.md#case-mapping-and-comparison) |
 | [`/unwrap`](unwrap/README.md) | Extract payloads or supply defaults | [`Option`](unwrap/README.md#option-methods) · [`Result`](unwrap/README.md#result-methods) |
+| [`/url`](url/README.md) | Encode URL components and parse query parameters | [`percent_encode`](url/README.md#percent_encode) · [`percent_decode`](url/README.md#percent_decode) · [`parse_query`](url/README.md#parse_query) |
 | [`/utf8`](utf8/README.md) | Decode, validate or encode scalars | [`decode`](utf8/README.md#decode) · [`validate`](utf8/README.md#validate) · [`append_scalar`](utf8/README.md#append_scalar) |
+| [`/uuid`](uuid/README.md) | Generate version 4 UUIDs and convert UUID text | [`new_v4`](uuid/README.md#new_v4) · [`parse`](uuid/README.md#parse) · [`format`](uuid/README.md#format) |
 | [`/wait`](wait/README.md) | Coordinate tasks and deadlines | [Events](wait/README.md#event-lifetime) · [Timers](wait/README.md#timers) · [Selectors](wait/README.md#select-among-events) |
 
 ## Read a signature
@@ -57,6 +76,8 @@ A newly created iterator can take `.take(2)` directly.
 | If you need to… | Choose |
 | --- | --- |
 | Convert text or produce JSON | [`data.to_string()`](string/README.md#from) copies UTF-8. [`value.to_json()`](json/README.md#to_string) serializes a value and escapes string contents. |
+| Share a value between tasks | [`Shared<T>`](prelude/builtins/README.md#shared-struct) requires explicit claims and publication. [`Mutex<T>`](sync/README.md#mutex-struct) adds waiting and automatic release. See [`Rc`, `Arc` and `Shared`](sync/ownership.md). |
+| Store or transform items | [`collections::map`](collections/maps.md#map) creates a hash map. [`iter::map`](iter/README.md#map) transforms each item of a cursor. |
 | Limit a stream of items or a query | [`iter::take`](iter/README.md#take) limits requests to a cursor. [`sql::take`](sql/README.md#take) limits a result page. |
 | Wait for a child or combine rows | [`join`](prelude/builtins/README.md#join) collects a task result. [`(move left).join(move right, on)`](sql/README.md#inner_join) builds an SQL join. |
 | Find a position in UTF-8 text | [`span`](regex/README.md#span) counts Unicode scalars in text mode. [`byte_span`](regex/README.md#byte_span) returns byte indices for slicing. |
@@ -90,6 +111,6 @@ all module examples from the repository root, build the release compiler
 and [set up Botan](../docs/cli.md#botan-for-crypto-and-tls). Then run
 
 ```sh
-python3 tools/test-tutorial.py std/*/README.md std/sqlite/checked.md
-python3 tools/test-tutorial.py --native std/*/README.md std/sqlite/checked.md
+python3 tools/test-tutorial.py std/*/README.md std/collections/{maps,queues}.md std/sync/ownership.md std/sqlite/checked.md
+python3 tools/test-tutorial.py --native std/*/README.md std/collections/{maps,queues}.md std/sync/ownership.md std/sqlite/checked.md
 ```

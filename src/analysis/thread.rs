@@ -43,6 +43,10 @@ impl SharedLoanSummary {
 }
 
 impl Contract {
+    pub(super) fn is_shared_handle(self) -> bool {
+        self.handoff
+    }
+
     fn get(self, access: Marker) -> Option<bool> {
         match access {
             Marker::Send => self.send,

@@ -1,0 +1,87 @@
+import /bytes as bytes;
+import /string as str;
+
+export fn is_absolute(path: &[u8]) -> bool {
+    len(path) != 0 && path[0] == 47
+}
+
+export fn combine(base: &[u8], child: &[u8]) -> Array<u8> {
+    if (len(base) == 0 || is_absolute(child)) { return bytes::copy(child); }
+    let @out = bytes::copy(base);
+    if (len(child) != 0 && !str::ends_with(base, "/")) { push(&mut out, 47); }
+    bytes::append(&mut out, child);
+    move out
+}
+
+fn without_trailing_slashes(path: &[u8]) -> &[u8] {
+    let @n = len(path);
+    while (n > 1 && path[n - 1] == 47) { n -= 1; }
+    &path[..n]
+}
+
+// Return the bounds of the last component after trimming separators.
+fn last(path: &[u8]) -> Option<(usize, usize)> {
+    let end = len(without_trailing_slashes(path));
+    if (end == 0 || path[end - 1] == 47) { return Option::None; }
+    let @i = end;
+    while (i > 0 && path[i - 1] != 47) { i -= 1; }
+    Option::Some((i, end))
+}
+
+export fn parent(path: &[u8]) -> Option<&[u8]> {
+    match (last(path)) {
+        Option::Some((i, _)) => Option::Some(without_trailing_slashes(&path[..i])),
+        Option::None => Option::None,
+    }
+}
+
+export fn file_name(path: &[u8]) -> Option<&[u8]> {
+    match (last(path)) {
+        Option::Some((i, end)) => Option::Some(&path[i..end]),
+        Option::None => Option::None,
+    }
+}
+
+export fn extension(path: &[u8]) -> Option<&[u8]> {
+    match (file_name(path)) {
+        Option::None => Option::None,
+        Option::Some(name) => {
+            if (str::equal(name, "..")) { return Option::None; }
+            let @i = len(name);
+            while (i > 1) {
+                i -= 1;
+                if (name[i] == 46) { return Option::Some(&name[i + 1..]); }
+            }
+            Option::None
+        },
+    }
+}
+
+export fn normalize(path: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    if (is_absolute(path)) { push(&mut out, 47); }
+    let root = len(&out[..]);
+    // Only ordinary names can be removed by a later "..".
+    let @names = array::<usize>();
+    let @components = str::split(path, "/");
+    for (part in &mut components) {
+        if (len(part) == 0 || str::equal(part, ".")) { continue; }
+        let size = len(&out[..]);
+        if (str::equal(part, "..")) {
+            let count = len(&names[..]);
+            if (count != 0) {
+                let offset = remove(&mut names, count - 1);
+                let @end = size;
+                while (end > offset) {
+                    end -= 1;
+                    let _ = remove(&mut out, end);
+                }                continue;
+            }
+            if (root != 0) { continue; }
+        } else { push(&mut names, size); }
+        if (size > root) { push(&mut out, 47); }
+        bytes::append(&mut out, part);
+    }
+    if (len(&out[..]) == 0) { push(&mut out, 46); }
+    move out
+}

@@ -587,25 +587,40 @@ impl Packages {
         self.register(path, sdk, sdk_source)?;
         while let Some((expected, dir, source)) = libraries.pop() {
             let path = source.path(&dir.join(MANIFEST))?;
-            if !self.manifests.contains_key(&path) {
-                let lib = source.load(&path)?;
-                libraries.extend(dependencies(&lib, source));
-                self.register(path.clone(), lib, source)?;
+            if let Some(lib) = self.manifests.get(&path) {
+                lib.package
+                    .check_dependency(&path, source, expected.as_deref())?;
+                continue;
             }
-            let package = &self.manifests[&path].package;
-            let sdk_component =
-                !matches!(source, PackageSource::Local) && package.kind == Kind::Stdlib;
-            if package.kind != Kind::Library && !sdk_component {
-                return Err(format!("{}: expected a library package", path.display()));
-            }
-            if let Some(name) = expected {
-                if name != package.name {
-                    return Err(format!(
-                        "{}: expected package '{name}', found '{}'",
-                        path.display(),
-                        package.name
-                    ));
-                }
+            let lib = source.load(&path)?;
+            // Reject invalid dependency kinds before publishing any exports.
+            lib.package
+                .check_dependency(&path, source, expected.as_deref())?;
+            libraries.extend(dependencies(&lib, source));
+            self.register(path, lib, source)?;
+        }
+        Ok(())
+    }
+}
+
+impl Package {
+    fn check_dependency(
+        &self,
+        path: &Path,
+        source: PackageSource,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        let sdk_component = !matches!(source, PackageSource::Local) && self.kind == Kind::Stdlib;
+        if self.kind != Kind::Library && !sdk_component {
+            return Err(format!("{}: expected a library package", path.display()));
+        }
+        if let Some(name) = expected {
+            if name != self.name {
+                return Err(format!(
+                    "{}: expected package '{name}', found '{}'",
+                    path.display(),
+                    self.name
+                ));
             }
         }
         Ok(())

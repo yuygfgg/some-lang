@@ -498,3 +498,167 @@ fn a_join_keeps_the_exposed_path_to_the_same_loan() {
         "Sync",
     );
 }
+
+#[test]
+fn a_claim_lends_its_fields_only_until_publication() {
+    let program = r#"
+import /unwrap;
+struct Store { data: Array<i64>; }
+fn append(store: &mut Store) -> void { push(&mut (*store).data, 7); }
+fn main() -> void {
+    let owner = shared(Store { data: array::<i64>() });
+    let @c = try_claim(&owner).unwrap();
+    append(claim_mut(&mut c));
+    append(claim_mut(&mut c));
+    publish(move c);
+}
+"#;
+    accepts(program);
+    rejects(
+        &program.replace(
+            "publish(move c);",
+            "let p = claim_mut(&mut c); append(claim_mut(&mut c)); append(move p); publish(move c);",
+        ),
+        "borrow",
+    );
+    rejects(
+        &program.replace(
+            "publish(move c);",
+            "let saved = &(*claim_mut(&mut c)).data[..]; publish(move c); print_i64(saved[0]);",
+        ),
+        "borrow",
+    );
+    rejects(
+        &program.replace(
+            "publish(move c);",
+            "let data = move (*claim_mut(&mut c)).data; publish(move c);",
+        ),
+        "uninitialized",
+    );
+    rejects(
+        &program
+            .replace("store: &mut Store", "store: &Store")
+            .replace("append(claim_mut", "append(&*claim_mut"),
+        "shared",
+    );
+}
+
+#[test]
+fn a_claim_cannot_publish_a_new_external_loan_through_an_array_field() {
+    rejects(
+        r#"
+import /unwrap;
+struct Queue { values: Array<&i64>; }
+fn main() -> void {
+    let group = shared(Queue { values: array::<&i64>() });
+    let other = retain(&group);
+    {
+        let short: i64 = 42;
+        let @claim = try_claim(&group).unwrap();
+        {
+            let queue = claim_mut(&mut claim);
+            push(&mut (*queue).values, &short);
+        }
+        publish(move claim);
+    }
+    release(move other);
+}
+"#,
+        "cannot publish a new reference",
+    );
+}
+
+#[test]
+fn nested_fields_materialized_by_a_generic_caller_reach_the_callback() {
+    accepts(
+        r#"
+import /unwrap;
+struct Inner { values: Array<i64>; }
+struct Outer<T> { inner: T; }
+fn edit<T>(group: &Shared<Outer<T>>, @body: fn(&mut Outer<T>) -> void) -> void {
+    let @claim = try_claim(group).unwrap();
+    body(claim_mut(&mut claim));
+    publish(move claim);
+}
+fn main() -> void {
+    let group = shared(Outer { inner: Inner { values: array::<i64>() } });
+    edit(&group, |state: &mut Outer<Inner>| { push(&mut (*state).inner.values, 3); });
+}
+"#,
+    );
+}
+
+#[test]
+fn an_explicit_guard_retains_the_claim_obligation_and_payload_borrow() {
+    let source = r#"
+import /unwrap;
+struct Guard<T> { private claim: Claim<T>; }
+
+fn value<T>(guard: &mut Guard<T>) -> &mut T = .value {
+    claim_mut(&mut (*guard).claim)
+}
+fn unlock<T>(guard: Guard<T>) -> void = .unlock {
+    publish(move guard.claim);
+}
+fn main() -> void {
+    let group = shared(1);
+    let @g = Guard { claim: try_claim(&group).unwrap() };
+    *g.value() += 1;
+    print_i64(*g.value());
+    (move g).unlock();
+}
+"#;
+    accepts(source);
+    rejects(&source.replace("(move g).unlock();", ""), "publish");
+    rejects(
+        &source.replace(
+            "(move g).unlock();",
+            "let p = g.value(); (move g).unlock(); print_i64(*p);",
+        ),
+        "borrow",
+    );
+}
+
+#[test]
+fn publication_restores_exclusive_referents_and_ends_their_reborrows() {
+    let source = |value: &str, access: &str| {
+        format!(
+            r#"
+        import /unwrap;
+        fn main() -> void {{
+            let @n: i64 = 1;
+            let @inner = &mut n;
+            let store = shared({value});
+            let @c = try_claim(&store).unwrap();
+            let p = claim_mut(&mut c);
+            {access}
+            drop p;
+            publish(move c);
+        }}
+        "#
+        )
+    };
+    accepts(&source(
+        "move inner",
+        "let item = &mut **p; *item = 5; drop item;",
+    ));
+    for (value, access) in [
+        ("move inner", "let item = &mut **p;"),
+        ("move inner", "let item = &**p;"),
+        (
+            "move inner",
+            "let mid = &mut **p; let item = &mut *mid; drop mid;",
+        ),
+        ("&mut inner", "let item = &mut ***p;"),
+    ] {
+        rejects(
+            &source(value, access),
+            "stored exclusive reference is borrowed",
+        );
+    }
+    rejects(
+        &source("move inner", "let old = move **p;"),
+        "restore the value behind",
+    );
+    accepts(&source("&*inner", "let item = &**p;"));
+}

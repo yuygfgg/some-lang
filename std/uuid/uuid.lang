@@ -1,0 +1,47 @@
+import /crypto as crypto;
+import /encoding/hex as hex;
+
+export struct Uuid { bytes: [u8; 16]; }
+
+fn zero() -> Uuid {
+    Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+export fn new_v4() -> Result<Uuid, crypto::Error> {
+    let @id = zero();
+    crypto::fill_random(&mut id.bytes[..])?;
+    id.bytes[6] = (id.bytes[6] & 0x0f) | 0x40;
+    id.bytes[8] = (id.bytes[8] & 0x3f) | 0x80;
+    Result::Ok(id)
+}
+
+fn separator(offset: usize) -> bool {
+    offset == 8 || offset == 13 || offset == 18 || offset == 23
+}
+
+export fn parse(text: &[u8]) -> Result<Uuid, ParseError> {
+    if (len(text) != 36) { return Result::Err(ParseError::Invalid); }
+    let @digits = array::<u8>();
+    for (i in 0..len(text)) {
+        if (separator(i)) {
+            if (text[i] != 45) { return Result::Err(ParseError::Invalid); }
+        } else { push(&mut digits, text[i]); }
+    }
+    let bytes = match (hex::decode(&digits[..])) {
+        Result::Ok(data) => move data,
+        Result::Err(_) => { return Result::Err(ParseError::Invalid); },
+    };
+    let @id = zero();
+    for (i in 0..16) { id.bytes[i] = bytes[i]; }
+    Result::Ok(id)
+}
+
+export fn format(id: &Uuid) -> Array<u8> {
+    let digits = hex::encode(&(*id).bytes[..]);
+    let @out = array::<u8>();
+    for (b in &digits[..]) {
+        if (separator(len(&out[..]))) { push(&mut out, 45); }
+        push(&mut out, *b);
+    }
+    move out
+}

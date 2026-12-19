@@ -505,3 +505,174 @@ fn branch_selected_callable_implementations_dispatch_each_alternative() {
         "each implementation is analyzed in its own context"
     );
 }
+
+#[test]
+fn a_reborrow_of_a_callable_uses_the_parent_grant_only_for_the_selected_value() {
+    let source = r#"
+        fn call(f: &mut fn() -> i64) -> i64 { (*f)() }
+        fn main() -> void {
+            let @f = || with (n = 0) { n += 1; n };
+            let p = &mut f;
+            print_i64(call(&mut *p));
+            print_i64((*p)());
+        }
+    "#;
+    assert_eq!(output_of(source), b"12");
+    assert!(has_capability(
+        &reject(&source.replace("print_i64(call(&mut *p));", "print_i64(f());")),
+        CapabilityCode::ConflictingBorrow,
+    ));
+}
+
+#[test]
+fn a_shared_closure_cannot_lose_a_borrow_or_regain_a_consumed_capture() {
+    let source = r#"
+        import /unwrap;
+        fn main() -> void {
+            let @n: i64 = 0;
+            {
+                let h = shared(|| with (p = &mut n) { *p += 1; *p });
+                let @c = try_claim(&h).unwrap();
+                { let f = claim_mut(&mut c); print_i64((*f)()); }
+                publish(move c);
+            }
+            print_i64(n);
+        }
+    "#;
+    assert_eq!(output_of(source), b"11");
+    assert!(has_capability(
+        &reject(&source.replace("let @c =", "n = 8; let @c =")),
+        CapabilityCode::ConflictingBorrow,
+    ));
+    let consumed = reject(
+        r#"
+        import /unwrap;
+        struct Callback { call: fn() -> i64; }
+        fn main() -> void {
+            let h = shared(Callback { call: || with (item = boxed(3)) unbox(move item) });
+            for (i in 0..2) {
+                let @c = try_claim(&h).unwrap();
+                { let x = claim_mut(&mut c); print_i64((*x).call()); }
+                publish(move c);
+            }
+        }
+        "#,
+    );
+    assert!(
+        consumed
+            .iter()
+            .any(|d| matches!(d.code, DiagnosticCode::Capability(_))),
+        "{consumed:?}"
+    );
+}
+
+#[test]
+fn publishing_a_new_callback_cannot_smuggle_in_an_external_borrow() {
+    let source = r#"
+        import /unwrap;
+        struct Action { run: fn() -> i64; }
+        fn main() -> void {
+            let @n: i64 = 0;
+            let h = shared(Action { run: || 3 });
+            let @owner = try_claim(&h).unwrap();
+            (*claim_mut(&mut owner)).run = || with (p = &mut n) { *p += 1; *p };
+            publish(move owner);
+            n = 7;
+        }
+    "#;
+    let errors = reject(source);
+    assert!(
+        has_capability(&errors, CapabilityCode::InvalidClaim),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_callback_from_a_shared_array_can_change_which_argument_another_group_borrows() {
+    let source = r#"
+        import /unwrap;
+        fn first(a: &i64, b: &i64) -> &i64 { a }
+        fn second(a: &i64, b: &i64) -> &i64 { b }
+        struct Picker { pick: fn(&i64, &i64) -> &i64; }
+        fn main() -> void {
+            let selected = shared(Picker { pick: first });
+            let choices: Array<fn(&i64, &i64) -> &i64> = [second];
+            let pool = shared(move choices);
+            let @items = try_claim(&pool).unwrap();
+            let next = remove(claim_mut(&mut items), 0);
+            publish(move items);
+            let @writer = try_claim(&selected).unwrap();
+            (*claim_mut(&mut writer)).pick = move next;
+            publish(move writer);
+
+            let x: i64 = 1;
+            let @y: i64 = 3;
+            let @reader = try_claim(&selected).unwrap();
+            let item = (*claim_mut(&mut reader)).pick(&x, &y);
+            print_i64(*item);
+            publish(move reader);
+        }
+    "#;
+    assert_eq!(output_of(source), b"3");
+    let invalid = source.replace("print_i64(*item);", "y = 7; print_i64(*item);");
+    assert!(has_capability(
+        &reject(&invalid),
+        CapabilityCode::ConflictingBorrow
+    ));
+}
+
+#[test]
+fn a_borrowed_array_of_records_keeps_the_selected_callback_field() {
+    let source = r#"
+        import /unwrap;
+        struct Action { call: fn() -> i64; }
+        fn main() -> void {
+            let items: Array<Action> = [Action { call: || 3 }, Action { call: || 7 }];
+            let h = shared(move items);
+            let @owner = try_claim(&h).unwrap();
+            { let actions = claim_mut(&mut owner); print_i64(actions[1].call()); }
+            publish(move owner);
+        }
+    "#;
+    assert_eq!(output_of(source), b"7");
+}
+
+#[test]
+fn shared_arrays_and_nested_closures_preserve_capture_state_on_publication() {
+    let array = r#"
+        import /unwrap;
+        fn invoke(fs: &mut [fn() -> i64]) -> void { print_i64(fs[0]()); }
+        fn main() -> void {
+            let fs: Array<fn() -> i64> = [|| with (n = 1) { n += 1; n }];
+            let h = shared(move fs);
+            for (i in 0..3) {
+                let @c = try_claim(&h).unwrap();
+                invoke(&mut (*claim_mut(&mut c))[..]);
+                publish(move c);
+            }
+        }
+    "#;
+    let nested = r#"
+        import /unwrap;
+        fn main() -> void {
+            let inner = || with (n = 1) { n += 1; n };
+            let h = shared(|| with (next = move inner) next());
+            for (i in 0..3) {
+                let @c = try_claim(&h).unwrap();
+                { let p = claim_mut(&mut c); print_i64((*p)()); }
+                publish(move c);
+            }
+        }
+    "#;
+    for source in [array, nested] {
+        assert_eq!(output_of(source), b"234");
+        let once = source.replace(
+            "with (n = 1) { n += 1; n }",
+            "with (n = boxed(1)) unbox(move n)",
+        );
+        assert!(has_capability(
+            &reject(&once),
+            CapabilityCode::UninitializedValue
+        ));
+    }
+}

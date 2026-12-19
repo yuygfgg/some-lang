@@ -212,7 +212,7 @@ The position of `take` determines what is counted. Filtering first and then taki
 | Take over a cursor for lazy transformations | After `import /iter;`, use `(move cursor).map(f)`, `.take(n)`. `map(move cursor, f)` also works |
 | Reduce to one value | `.fold(initial, \|acc, item\| ...)`. A named non-Copy accumulator or callback must transfer ownership |
 
-To read the chain, expand the [receiver selectors](01-start.md#19-receiver-selectors-on-ordinary-functions). The prelude declares the interface operation `next` with `= .next`. The `/iter` module declares two generators with `= .take` and `= .map` and an ordinary function with `= .fold`.
+To read the chain, expand the [receiver selectors](01-start.md#19-receiver-selectors-on-ordinary-functions). The prelude declares the interface operation `next` with `= .next`. This chain uses the `/iter` generators `take` and `map`, then calls `fold`. Each operation declares a selector with the same name.
 
 | Dot call | Ordinary call | What happens to the cursor |
 | --- | --- | --- |
@@ -220,9 +220,33 @@ To read the chain, expand the [receiver selectors](01-start.md#19-receiver-selec
 | `(move odds).take(limit)` | `take(move odds, limit)` | Moves the existing frame into a new one |
 | `take(move odds, limit).map(f)` | `map(take(move odds, limit), f)` | Passes a fresh frame directly into `map` |
 
-All three operations in `/iter` take the source by value. The callback type for `map` is `fn(Item) -> U`. The count for `take` is `usize`. If the initial value of `fold` has type `A`, the callback must have the form `fn(A, Item) -> A`.
+`map`, `take` and `fold` take the source by value. The callback type for `map` is `fn(Item) -> U`. The count for `take` is `usize`. If the initial value of `fold` has type `A`, the callback must have the form `fn(A, Item) -> A`.
 
-Arrays and ranges can be used directly in `for`. To apply the adapters above to them, first use a generator to produce the elements one at a time. The example on the [quick-reference page](quick-reference.md) borrows the input slice. If the caller no longer uses the original array, the generator can also accept `xs: Array<i64>` and execute `yield x;` for each item in `for (x in move xs)`.
+Arrays and ranges work directly in `for`. To use the adapters on a slice,
+call [`items`](../../../std/iter/README.md#items). Each item borrows one
+element. [`filter`](../../../std/iter/README.md#filter) lends each item to
+the predicate. For a slice of `i64`, the predicate receives `&&i64`.
+
+```some-lang
+import /iter;
+
+fn main() -> void {
+    let readings = [8, 7, 6, 5, 4];
+    let odds = items(&readings[..]).filter(|x| **x % 2 == 1).take(2).collect();
+    print_i64(*odds[0] + *odds[1]);
+    print("\n");
+}
+```
+
+```output
+12
+```
+
+[`collect`](../../../std/iter/README.md#collect) owns the resulting array.
+The two references inside it still borrow `readings`. Use `.map(|x| *x)`
+before `.collect()` to store independent integers. For two independent
+iterators, [`zip`](../../../std/iter/README.md#zip) consumes both cursors.
+Section 5.7 shows how to keep access to two lending cursors after a loop.
 
 ## 5.5 Lending Storage From a Generator
 

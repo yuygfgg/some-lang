@@ -461,7 +461,7 @@ fn __invoke() -> void {
             match &self.editor {
                 Some(editor) if editor.meta == MetaMode::Full => Access::Detached(&editor.build),
                 Some(_) => Access::Disabled,
-                None => Access::Inherit,
+                None => Access::Inherit(&[]),
             }
         };
         let (outcome, location) = execute_checked_with_location(

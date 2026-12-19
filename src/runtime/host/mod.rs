@@ -104,7 +104,7 @@ pub(crate) struct Build {
 pub(crate) enum Access<'a> {
     Disabled,
     Detached(&'a Build),
-    Inherit,
+    Inherit(&'a [std::ffi::OsString]),
 }
 
 impl Host {
@@ -148,6 +148,9 @@ impl Host {
             let fds = [input.as_raw_fd(), output.as_raw_fd()];
             cmd.args(fds.map(|n| n.to_string()))
                 .arg(workers.to_string());
+            if let Access::Inherit(args) = access {
+                cmd.args(args);
+            }
             if let Some(stdout) = &stdout {
                 cmd.stdout(stdout.try_clone()?);
             } else if capture_output {
@@ -342,7 +345,7 @@ mod tests {
             &inputs,
             true,
             Some(Instant::now() + Duration::from_secs(10)),
-            Access::Inherit,
+            Access::Inherit(&[]),
         )
         .unwrap()
         .unwrap();

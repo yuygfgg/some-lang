@@ -2,6 +2,9 @@
 export owned interface<T> fn clone(value: &T) -> T = .clone;
 export interface Clone = clone;
 
+// A view can produce an owner of a different type.
+export owned interface<View -> Owned> fn copy(value: View) -> Owned = .copy;
+
 // A callable copy requires positive Copy evidence. Its absence also covers
 // erased representations for which neither Copy nor !Copy can be proved.
 owned interface<T> fn copy_value(value: &T) -> T;
@@ -12,13 +15,21 @@ impl<T: Clone> clone(value: &Box<T>) -> Box<T> {
     boxed(clone(&**value))
 }
 
-impl<T: Clone> clone(value: &Array<T>) -> Array<T> {
+impl<T: Copy> copy<Array<T>>(value: &[T]) {
     let @result = array::<T>();
-    for (item in &value[..]) {
+    for (item in value) { push(&mut result, *item); }
+    move result
+}
+
+impl<T: Clone + !copy_value> copy<Array<T>>(value: &[T]) {
+    let @result = array::<T>();
+    for (item in value) {
         push(&mut result, clone(item));
     }
     move result
 }
+
+impl<T: Clone> clone(value: &Array<T>) -> Array<T> { copy(&value[..]) }
 
 impl<T: Clone + !copy_value> clone(value: &Option<T>) -> Option<T> {
     match (value) {

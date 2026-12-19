@@ -1,0 +1,104 @@
+import /io as io;
+import /unwrap;
+import ./raw as c;
+
+export enum FileKind { File, Directory, Symlink, Other }
+export struct Metadata { kind: FileKind; size: i64; mode: u32; modified: i64; }
+export struct DirEntry { name: Array<u8>; }
+
+fn status(code: i32) -> Result<void, io::IoError> {
+    if (code < 0) { return Result::Err(io::IoError::Os(-code)); }
+    Result::Ok(())
+}
+
+fn file_kind(code: i32) -> FileKind {
+    match (code) {
+        1 => FileKind::File,
+        2 => FileKind::Directory,
+        3 => FileKind::Symlink,
+        _ => FileKind::Other,
+    }
+}
+
+fn stat(path: &[u8], follow: bool) -> Result<Metadata, io::IoError> {
+    let @info: Option<Metadata> = Option::None;
+    let save = |kind: i32, size: i64, mode: u32, modified: i64| with (out = &mut info) {
+        *out = Option::Some(Metadata { kind: file_kind(kind), size: size, mode: mode, modified: modified });
+    };
+    status(unsafe { c::some_fs_metadata(path, follow, move save) })?;
+    Result::Ok(info.unwrap())
+}
+
+export fn metadata(path: &[u8]) -> Result<Metadata, io::IoError> { stat(path, true) }
+export fn symlink_metadata(path: &[u8]) -> Result<Metadata, io::IoError> { stat(path, false) }
+
+export fn exists(path: &[u8]) -> Result<bool, io::IoError> {
+    let code = unsafe { c::some_fs_exists(path) };
+    status(code)?;
+    Result::Ok(code != 0)
+}
+
+export fn create_dir(path: &[u8]) -> Result<void, io::IoError> {
+    status(unsafe { c::some_fs_create_dir(path, false) })
+}
+export fn create_dir_all(path: &[u8]) -> Result<void, io::IoError> {
+    status(unsafe { c::some_fs_create_dir(path, true) })
+}
+export fn remove_file(path: &[u8]) -> Result<void, io::IoError> {
+    status(unsafe { c::some_fs_remove(path, false) })
+}
+export fn remove_dir(path: &[u8]) -> Result<void, io::IoError> {
+    status(unsafe { c::some_fs_remove(path, true) })
+}
+export fn rename(src: &[u8], dst: &[u8]) -> Result<void, io::IoError> {
+    status(unsafe { c::some_fs_rename(src, dst) })
+}
+
+export fn copy(src: &[u8], dst: &[u8], buffer: &mut [u8]) -> Result<usize, io::IoError> {
+    if (len(&*buffer) == 0) { return Result::Err(io::IoError::EmptyBuffer); }
+    let source = io::open_read(src)?;
+    let raw = unsafe { c::some_fs_copy_target(io::raw_fd(&source), dst) };
+    let target = io::acquire(|slot: io::FdSlot| with (fd = raw) unsafe { io::some_fd_store(slot, fd); })?;
+    io::set_len(&target, 0)?;
+    let size = io::copy(io::descriptor(&source), io::descriptor(&target), &mut *buffer)?;
+    io::close(move target)?;
+    io::close(move source)?;
+    Result::Ok(size)
+}
+
+struct Directory { raw: c::Dir; }
+drop(dir: &mut Directory) { unsafe { c::some_fs_close_dir((*dir).raw); } }
+
+fn open_dir(path: &[u8]) -> Result<Directory, io::IoError> {
+    let @handle: Option<c::Dir> = Option::None;
+    let opened = |dir: c::Dir| with (out = &mut handle) { *out = Option::Some(dir); };
+    status(unsafe { c::some_fs_open_dir(path, move opened) })?;
+    Result::Ok(Directory { raw: handle.unwrap() })
+}
+
+fn read_entry(dir: &Directory) -> Result<Option<DirEntry>, io::IoError> {
+    let @entry: Option<DirEntry> = Option::None;
+    let visit = |raw: c::Name, size: usize| with (out = &mut entry) {
+        let @name = array::<u8>();
+        for (i in 0..size) { push(&mut name, 0); }
+        unsafe { c::some_fs_copy_name(raw, &mut name[..]); }
+        *out = Option::Some(DirEntry { name: move name });
+    };
+    status(unsafe { c::some_fs_read_dir((*dir).raw, move visit) })?;
+    Result::Ok(move entry)
+}
+
+export gen read_dir(path: &[u8]) -> Result<DirEntry, io::IoError> {
+    match (open_dir(path)) {
+        Result::Err(e) => { yield Result::Err(e); },
+        Result::Ok(dir) => {
+            while (true) {
+                match (read_entry(&dir)) {
+                    Result::Ok(Option::Some(entry)) => { yield Result::Ok(move entry); },
+                    Result::Ok(Option::None) => { break; },
+                    Result::Err(e) => { yield Result::Err(e); break; },
+                }
+            }
+        },
+    }
+}

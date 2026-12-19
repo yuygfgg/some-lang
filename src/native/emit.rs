@@ -15,7 +15,7 @@ use crate::ids::{BodyId, GenericParamId, LocalId, ProgramPoint, TypeDefId, TypeI
 use crate::mir::{BodyKind, CallTarget, TerminatorKind, TypedBody};
 use crate::types::prelude::IntrinsicKind;
 use crate::types::TypeInterner;
-use llvm::{Abi::*, Ir, Value};
+use llvm::{Abi, Abi::*, Ir, Value};
 use llvm_sys::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -164,7 +164,11 @@ pub(super) fn emit(
     let main = program.entry_main().ok_or("missing main")?;
     let main_id = program.body_of[&main.def_id];
     let entry = module.instance(main_id, Vec::new())?;
-    let f = module.ir.function("main", I32, &[], false);
+    // A closed scalar call graph cannot read program arguments or call the
+    // runtime. Keep its entry free of process setup.
+    let scalar_main = module.scalars.contains_key(&main_id);
+    let params: &[Abi] = if scalar_main { &[] } else { &[I32, Ptr] };
+    let f = module.ir.function("main", I32, params, false);
     module.debug.wrapper(module.ir.builder, f, main_id, checked);
     let block = module.ir.block(f, "entry");
     module.ir.position(block);
@@ -188,11 +192,16 @@ pub(super) fn emit(
     })
     .collect::<Result<Vec<_>>>()?;
     module.ir.call("rt_variant_ids", Void, &ids);
-    if module.scalars.contains_key(&main_id) {
+    if scalar_main {
         let main_body = module.bodies[&main_id];
         let scalar_entry = scalar::declare(&mut module, main_body);
         module.ir.invoke(scalar_entry, &[]);
     } else {
+        let argc = module.ir.param(f, 0);
+        let argv = module.ir.param(f, 1);
+        module
+            .ir
+            .call("sl_init_args", Void, &[argc, argv, module.ir.i32(1)]);
         let out = module.ir.slot(Int(8), 1);
         let null = module.ir.null();
         module

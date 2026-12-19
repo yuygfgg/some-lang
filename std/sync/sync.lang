@@ -1,0 +1,119 @@
+import ./permits as p;
+import /mem;
+import /unwrap;
+import /wait as w;
+
+export struct Semaphore { private pool: p::Pool; }
+export struct Permit { private pool: p::Pool; }
+
+export fn semaphore(limit: usize) -> Semaphore {
+    Semaphore { pool: p::pool(limit) }
+}
+
+impl clone(s: &Semaphore) -> Semaphore {
+    Semaphore { pool: p::retain_pool(&(*s).pool) }
+}
+
+fn permit(s: &Semaphore) -> Permit {
+    Permit { pool: p::retain_pool(&(*s).pool) }
+}
+
+export fn acquire(s: &Semaphore) -> Permit = .acquire {
+    p::acquire(&(*s).pool);
+    permit(s)
+}
+
+export fn try_acquire(s: &Semaphore) -> Option<Permit> = .try_acquire {
+    if (!p::try_acquire(&(*s).pool)) { return Option::None; }
+    Option::Some(permit(s))
+}
+
+drop(permit: &mut Permit) {
+    p::release_one(&(*permit).pool);
+}
+
+export struct Mutex<T> {
+    private state: Shared<T>;
+    private gate: Semaphore;
+}
+
+export struct MutexGuard<T> {
+    private held: Option<Claim<T>>;
+    private permit: Permit;
+}
+
+export fn mutex<T>(value: T) -> Mutex<T> {
+    Mutex { state: shared(move value), gate: semaphore(1) }
+}
+
+impl<T> clone(m: &Mutex<T>) -> Mutex<T> {
+    Mutex { state: retain(&(*m).state), gate: clone(&(*m).gate) }
+}
+
+// The private gate admits one claimant. Every guard publishes before
+// field cleanup returns the permit, so the next claim always succeeds.
+fn guard<T>(m: &Mutex<T>, permit: Permit) -> MutexGuard<T> {
+    let owner = try_claim(&(*m).state).unwrap();
+    MutexGuard { held: Option::Some(move owner), permit: move permit }
+}
+
+export fn lock<T>(m: &Mutex<T>) -> MutexGuard<T> = .lock {
+    guard(m, (*m).gate.acquire())
+}
+
+export fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<T>> = .try_lock {
+    match ((*m).gate.try_acquire()) {
+        Option::Some(permit) => Option::Some(guard(m, move permit)),
+        Option::None => Option::None,
+    }
+}
+
+export fn value<T>(g: &mut MutexGuard<T>) -> &mut T = .value {
+    match (&mut (*g).held) {
+        Option::Some(owner) => claim_mut(move owner),
+        Option::None => abort(),
+    }
+}
+
+drop<T>(g: &mut MutexGuard<T>) {
+    publish((*g).held.take().unwrap());
+}
+
+struct Round {
+    remaining: usize;
+    ready: w::Event;
+}
+
+export struct Barrier {
+    private parties: usize;
+    private round: Mutex<Round>;
+}
+
+export fn barrier(parties: usize) -> Barrier {
+    if (parties == 0) { abort(); }
+    let round = Round { remaining: parties, ready: w::event() };
+    Barrier { parties: parties, round: mutex(move round) }
+}
+
+impl clone(b: &Barrier) -> Barrier {
+    Barrier { parties: (*b).parties, round: clone(&(*b).round) }
+}
+
+export fn barrier_wait(b: &Barrier) -> bool = .wait {
+    if ((*b).parties == 1) { return true; }
+    // Each arrival keeps the event for its own round. A fast task can
+    // enter the next round before the other waiters resume.
+    let (last, ready) = {
+        let @guard = (*b).round.lock();
+        let round = guard.value();
+        if ((*round).remaining == 1) {
+            (*round).remaining = (*b).parties;
+            (true, replace(&mut (*round).ready, w::event()))
+        } else {
+            (*round).remaining -= 1;
+            (false, clone(&(*round).ready))
+        }
+    };
+    if (last) { w::signal(&ready); } else { w::wait(&ready); }
+    last
+}

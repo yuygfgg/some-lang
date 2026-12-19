@@ -25,7 +25,7 @@ pub(super) struct Invocation {
 }
 
 impl Invocation {
-    pub fn parse(args: &[String]) -> Result<Option<Self>, String> {
+    pub fn parse(args: &[&str]) -> Result<Option<Self>, String> {
         let mut command = None;
         let mut selection = Selection::default();
         let mut build = BuildOptions::default();
@@ -34,7 +34,7 @@ impl Invocation {
         let mut run_checks = true;
         let mut file = None;
         let mut output = None;
-        let mut args = args.iter().map(String::as_str);
+        let mut args = args.iter().copied();
         while let Some(arg) = args.next() {
             if matches!(arg, "--help" | "-h") && command.is_none() && args.len() == 0 {
                 return Ok(None);

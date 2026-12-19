@@ -1,0 +1,32 @@
+import /ascii as ascii;
+
+export enum Error { OddLength, InvalidDigit(usize) }
+
+export fn encode(data: &[u8]) -> Array<u8> {
+    let digits = "0123456789abcdef";
+    let @out = array::<u8>();
+    for (b in data) {
+        push(&mut out, digits[(*b >> 4) as usize]);
+        push(&mut out, digits[(*b & 15) as usize]);
+    }
+    move out
+}
+
+fn digit(b: u8, offset: usize) -> Result<u8, Error> {
+    match (ascii::digit_value(b)) {
+        Option::Some(d) => { if (d < 16) { return Result::Ok(d); } },
+        Option::None => {},
+    }
+    Result::Err(Error::InvalidDigit(offset))
+}
+
+export fn decode(text: &[u8]) -> Result<Array<u8>, Error> {
+    if (len(text) % 2 != 0) { return Result::Err(Error::OddLength); }
+    let @out = array::<u8>();
+    for (i in 0..(len(text) / 2)) {
+        let hi = digit(text[2 * i], 2 * i)?;
+        let lo = digit(text[2 * i + 1], 2 * i + 1)?;
+        push(&mut out, (hi << 4) | lo);
+    }
+    Result::Ok(move out)
+}

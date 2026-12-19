@@ -1,0 +1,148 @@
+import /bytes as bytes;
+import /fs as fs;
+import /io as io;
+import /net as net;
+import /time as time;
+import /unwrap;
+import /wait as wait;
+
+fn expect(ok: bool) -> void { if (!ok) { abort(); } }
+
+fn offsets() -> void {
+    let f = io::create("edited").unwrap();
+    let fd = io::descriptor(&f);
+    io::write_all(fd, "abcd").unwrap();
+    expect(io::seek(&f, io::SeekFrom::Start(4294967301)).unwrap() == 4294967301);
+    expect(io::length(&f).unwrap() == 4);
+    expect(io::seek(&f, io::SeekFrom::End(-1)).unwrap() == 3);
+    expect(io::seek(&f, io::SeekFrom::Current(-1)).unwrap() == 2);
+    io::write_all(fd, "XYZ").unwrap();
+    io::set_len(&f, 4).unwrap();
+    expect(io::position(&f).unwrap() == 5);
+    io::set_len(&f, 5).unwrap();
+    let _ = io::set_len(&f, -1).unwrap_err();
+    let _ = io::seek(&f, io::SeekFrom::Start(-1)).unwrap_err();
+    expect(io::length(&f).unwrap() == 5);
+    io::sync_all(&f).unwrap();
+    let input = io::open_read("edited").unwrap();
+    let _ = io::set_len(&input, 1).unwrap_err();
+}
+
+fn buffered() -> void {
+    let @buf: [u8; 2] = [0, 0];
+    let output = io::create("lines").unwrap();
+    let _ = io::buf_writer(io::descriptor(&output), &mut buf[..0]).unwrap_err();
+    {
+        let @w = io::buf_writer(io::descriptor(&output), &mut buf[..]).unwrap();
+        io::write_buffered(&mut w, "a").unwrap();
+        expect(io::position(&output).unwrap() == 0);
+        io::write_buffered(&mut w, "bc\r\n\n012345\nlast\r").unwrap();
+        io::flush(&mut w).unwrap();
+        io::flush(&mut w).unwrap();
+    }
+    io::close(move output).unwrap();
+    let input = io::open_read("lines").unwrap();
+    let _ = io::buf_reader(io::descriptor(&input), &mut buf[..0]).unwrap_err();
+    let @reader = io::buf_reader(io::descriptor(&input), &mut buf[..]).unwrap();
+    let @dst: [u8; 1] = [0];
+    expect(io::read_buffered(&mut reader, &mut dst[..0]).unwrap() == 0);
+    expect(io::read_buffered(&mut reader, &mut dst[..]).unwrap() == 1 && dst[0] == 97);
+    let lines = ["bc", "", "012345", "last\r"];
+    for (line in &lines[..]) {
+        let got = io::read_line(&mut reader).unwrap().unwrap();
+        expect(bytes::equal(&got[..], *line));
+    }
+    match (io::read_line(&mut reader).unwrap()) { Option::None => {}, _ => abort(), }
+    expect(io::read_buffered(&mut reader, &mut dst[..]).unwrap() == 0);
+}
+
+fn files() -> void {
+    let meta = fs::metadata("link").unwrap();
+    expect(meta.size == 8 && meta.modified > 0 && meta.mode <= 4095);
+    match (meta.kind) { fs::FileKind::File => {}, _ => abort(), }
+    let link = fs::symlink_metadata("link").unwrap();
+    match (link.kind) { fs::FileKind::Symlink => {}, _ => abort(), }
+    expect(!fs::exists("dangling").unwrap());
+    let invalid: [u8; 2] = [46, 0];
+    let _ = fs::exists(&invalid[..]).unwrap_err();
+    let _ = fs::create_dir_all("original/no").unwrap_err();
+    fs::create_dir("nested").unwrap();
+    let _ = fs::create_dir("nested").unwrap_err();
+    fs::create_dir_all("nested//a/b/").unwrap();
+    fs::create_dir_all("nested/a/b").unwrap();
+    let dir = fs::metadata("nested/a").unwrap();
+    match (dir.kind) { fs::FileKind::Directory => {}, _ => abort(), }
+    let @buf: [u8; 3] = [0, 0, 0];
+    let target = "nested/a/b/target";
+    let _ = fs::copy("original", target, &mut buf[..0]).unwrap_err();
+    expect(!fs::exists(target).unwrap());
+    let _ = fs::copy("original", "alias", &mut buf[..]).unwrap_err();
+    let _ = fs::copy("original", "link", &mut buf[..]).unwrap_err();
+    io::write_file(target, "longer than eight bytes").unwrap();
+    expect(fs::copy("original", target, &mut buf[..]).unwrap() == 8);
+    let copied = io::read_file(target, &mut buf[..]).unwrap();
+    expect(bytes::equal(&copied[..], "abcdefgh"));
+    let _ = fs::remove_dir("nested/a/b").unwrap_err();
+    let @missing = fs::read_dir("absent");
+    let _ = next(&mut missing).unwrap().unwrap_err();
+    match (next(&mut missing)) { Option::None => {}, _ => abort(), }
+    {
+        let @entries = fs::read_dir("nested/a/b");
+        let entry = next(&mut entries).unwrap().unwrap();
+        drop entries;
+        expect(bytes::equal(&entry.name[..], "target"));
+    }
+    let renamed = "nested/a/b/renamed";
+    fs::rename(target, renamed).unwrap();
+    {
+        let @entries = fs::read_dir("nested/a/b");
+        let entry = next(&mut entries).unwrap().unwrap();
+        expect(bytes::equal(&entry.name[..], "renamed"));
+        match (next(&mut entries)) { Option::None => {}, _ => abort(), }
+    }
+    fs::remove_file(renamed).unwrap();
+    fs::remove_dir("nested/a/b").unwrap();
+    fs::remove_dir("nested/a").unwrap();
+    fs::remove_dir("nested").unwrap();
+}
+
+fn hosts() -> void {
+    let invalid: [u8; 4] = [58, 58, 49, 0];
+    match (net::resolve(&invalid[..], 1)) {
+        Result::Err(net::ResolveError::InvalidName) => {}, _ => abort(),
+    }
+    match (net::connect_host("", 1)) {
+        Result::Err(net::ConnectError::Resolve(net::ResolveError::InvalidName)) => {}, _ => abort(),
+    }
+    let v6 = net::resolve("::1", 65535).unwrap();
+    expect(len(&v6[..]) > 0 && net::port(&v6[0]) == 65535);
+    let candidates = net::resolve("localhost", 1234).unwrap();
+    expect(len(&candidates[..]) > 0);
+    for (addr in &candidates[..]) { expect(net::port(addr) == 1234); }
+    let addr = net::address("127.0.0.1", 0).unwrap();
+    let listener = net::listen(&addr).unwrap();
+    let bound = net::local_addr(&listener).unwrap();
+    let port = net::port(&bound);
+    let client = net::connect_host("localhost", port).unwrap();
+    let server = net::accept(&listener).unwrap();
+    let peer = net::peer_addr(&client).unwrap();
+    expect(net::port(&peer) == port);
+    net::close(move listener).unwrap();
+    match (net::connect_host("127.0.0.1", port)) {
+        Result::Err(net::ConnectError::Connect(io::IoError::Os(n))) => { expect(n > 0); },
+        _ => abort(),
+    }
+}
+
+fn main() -> void {
+    let start = time::now();
+    expect(time::unix_seconds() > 0 && time::unix_ms() > 1000000000000);
+    wait::sleep_ms(1);
+    let elapsed = time::elapsed_ns(start);
+    expect(elapsed > 0 && time::elapsed_ns(start) >= elapsed);
+    offsets();
+    buffered();
+    files();
+    hosts();
+    print("ok\n");
+}

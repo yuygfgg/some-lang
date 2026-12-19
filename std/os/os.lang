@@ -1,0 +1,9 @@
+extern "C" fn some_os_pid() -> u32 no_park no_affinity model { model_unknown::<u32>() }
+extern "C" fn some_os_cpu_count() -> usize no_park no_affinity model { model_unknown::<usize>() }
+extern "C" fn some_os_is_darwin() -> bool no_park no_affinity model { model_unknown::<bool>() }
+
+export fn pid() -> u32 { unsafe { some_os_pid() } }
+export fn cpu_count() -> usize { unsafe { some_os_cpu_count() } }
+export fn name() -> &[u8] {
+    if (unsafe { some_os_is_darwin() }) { "darwin" } else { "linux" }
+}

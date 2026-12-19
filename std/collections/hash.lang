@@ -1,0 +1,55 @@
+import ../num/wrapping as wrapping;
+import /bytes as bytes;
+import /string as str;
+
+// Equal keys must have equal hashes throughout their membership.
+export owned interface<K> fn hash(key: &K) -> u64;
+export owned interface<K> fn key_eq(a: &K, b: &K) -> bool;
+export interface Key = hash + key_eq;
+
+// A lookup may use a borrowed representation with the same hash as the key.
+export owned interface<Q, K> fn key_matches(query: Q, stored: &K) -> bool;
+export interface Lookup<K> = Copy + hash + key_matches<K>;
+
+impl<K: Key> hash(query: &&K) { hash(*query) }
+impl<K: Key> key_matches(query: &K, stored: &K) { key_eq(stored, query) }
+impl<K: Key + Copy> key_matches(query: K, stored: &K) { key_eq(stored, &query) }
+impl key_matches(query: &[u8], stored: &Array<u8>) { bytes::equal(&(*stored)[..], query) }
+impl key_matches(query: &[u8], stored: &str::String) { bytes::equal(str::as_bytes(stored), query) }
+
+impl hash(key: &i8) { bit_cast(*key as i64) }
+impl hash(key: &i16) { bit_cast(*key as i64) }
+impl hash(key: &i32) { bit_cast(*key as i64) }
+impl hash(key: &i64) { bit_cast(*key) }
+impl hash(key: &u8) { *key as u64 }
+impl hash(key: &u16) { *key as u64 }
+impl hash(key: &u32) { *key as u64 }
+impl hash(key: &u64) { *key }
+impl hash(key: &usize) { *key as u64 }
+impl hash(key: &bool) { if (*key) { 1 } else { 0 } }
+
+impl key_eq(a: &i8, b: &i8) { *a == *b }
+impl key_eq(a: &i16, b: &i16) { *a == *b }
+impl key_eq(a: &i32, b: &i32) { *a == *b }
+impl key_eq(a: &i64, b: &i64) { *a == *b }
+impl key_eq(a: &u8, b: &u8) { *a == *b }
+impl key_eq(a: &u16, b: &u16) { *a == *b }
+impl key_eq(a: &u32, b: &u32) { *a == *b }
+impl key_eq(a: &u64, b: &u64) { *a == *b }
+impl key_eq(a: &usize, b: &usize) { *a == *b }
+impl key_eq(a: &bool, b: &bool) { *a == *b }
+
+// FNV-1a over the entire byte sequence, including embedded zero bytes.
+fn hash_bytes(data: &[u8]) -> u64 {
+    let @h: u64 = 0xcbf29ce484222325;
+    for (b in data) { h = wrapping::mul_u64(h ^ (*b as u64), 0x100000001b3); }
+    h
+}
+
+impl hash(key: &&[u8]) { hash_bytes(*key) }
+impl hash(key: &Array<u8>) { hash_bytes(&(*key)[..]) }
+impl hash(key: &str::String) { hash_bytes(str::as_bytes(key)) }
+
+impl key_eq(a: &&[u8], b: &&[u8]) { bytes::equal(*a, *b) }
+impl key_eq(a: &Array<u8>, b: &Array<u8>) { bytes::equal(&(*a)[..], &(*b)[..]) }
+impl key_eq(a: &str::String, b: &str::String) { bytes::equal(str::as_bytes(a), str::as_bytes(b)) }

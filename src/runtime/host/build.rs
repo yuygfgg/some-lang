@@ -96,6 +96,8 @@ pub(crate) fn compile(
         ("some_lang_ffi.h", adapters.header.as_str()),
         ("host.h", include_str!("host.h")),
         ("host.c", include_str!("host.c")),
+        ("process.h", include_str!("../../native/process.h")),
+        ("process.c", include_str!("../../native/process.c")),
         ("some_event.h", include_str!("../../native/some_event.h")),
         ("events.h", include_str!("../../native/events.h")),
         ("events.c", include_str!("../../native/events.c")),
@@ -110,6 +112,7 @@ pub(crate) fn compile(
     let sources = [
         "adapters.c",
         "host.c",
+        "process.c",
         "events.c",
         "io_wait.c",
         "io.c",

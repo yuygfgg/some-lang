@@ -1290,15 +1290,19 @@ impl<'a> Machine<'a> {
         let mut sequence: Option<SequenceRef> = None;
 
         for projection in &place.projections {
-            match projection {
-                Projection::Field(_)
-                | Projection::TupleField(_)
-                | Projection::Index(_)
-                | Projection::IndexCursor(_)
-                | Projection::Subslice { .. } => {
-                    self.ensure_aggregate_skeleton(cell, &authority)?;
-                }
-                Projection::VariantPayload(_, _) | Projection::Dereference => {}
+            // A slice already names the element cells. Its representative
+            // cell may be vacant between an overwrite drop and its store.
+            if sequence.is_none()
+                && matches!(
+                    projection,
+                    Projection::Field(_)
+                        | Projection::TupleField(_)
+                        | Projection::Index(_)
+                        | Projection::IndexCursor(_)
+                        | Projection::Subslice { .. }
+                )
+            {
+                self.ensure_aggregate_skeleton(cell, &authority)?;
             }
             let next = match projection {
                 Projection::Field(field) => match self.storage.value(cell)? {
@@ -4248,6 +4252,16 @@ impl<'a> Machine<'a> {
 
         self.ensure_vacant(destination)
             .map_err(|error| attach_resource_point(error, span))?;
+        // A caller's array loan covers the old elements, including any
+        // separately allocated payloads. Detach the affected suffix before
+        // moving the selected value into the result.
+        if self.resource_checks {
+            let detached = snapshot.elements[position..]
+                .iter()
+                .flat_map(|cell| self.storage.access_footprint(*cell))
+                .collect();
+            self.shrink_authorized_targets(&taken.authority, &detached, &relocation);
+        }
         let removed =
             self.take_and_relocate(snapshot.elements[position], destination.allocation)?;
         let old_length = snapshot.elements.len();
@@ -4267,6 +4281,10 @@ impl<'a> Machine<'a> {
         }
         self.array_handle_mut(taken.target_cell)?.elements.pop();
         self.storage.release_cell(snapshot.elements[old_length - 1]);
+        if position < old_length - 1 {
+            // Shifted aggregates have fresh component cells.
+            self.extend_authorized_targets(taken.target_cell, &taken.authority);
+        }
         let new_length = (old_length - 1) as u64;
         self.trace.push(TraceEvent::Relocation {
             cells: relocation.iter().copied().collect(),
@@ -5553,9 +5571,7 @@ impl<'a> Machine<'a> {
         output: LoanOutput,
     ) -> ExecResult<ReferenceValue> {
         let handle_cell = if cells.is_empty() {
-            // An empty half keeps a stable descriptor cell but owns no element
-            // cells. A fresh handle avoids overlapping either sibling's range;
-            // the source element addresses still pin relocation.
+            // An empty half has a descriptor outside its sibling's range.
             let handle = self
                 .storage
                 .allocate_cell(taken.target_allocation, element_ty, true)?;
@@ -5617,14 +5633,11 @@ impl<'a> Machine<'a> {
                 address_requirements.extend(self.storage.inline_footprint(*cell));
             }
             if cells.is_empty() {
+                // The live parent keeps the source storage in place.
+                // The empty view itself pins only its descriptor, so it
+                // cannot block a move through the nonempty sibling.
                 target_cells.insert(target_cell);
-                if source.cells.is_empty() {
-                    address_requirements.insert(target_cell);
-                } else {
-                    for cell in &source.cells {
-                        address_requirements.extend(self.storage.inline_footprint(*cell));
-                    }
-                }
+                address_requirements.insert(target_cell);
             }
             if split.is_none() {
                 self.loans
@@ -7406,8 +7419,22 @@ impl<'a> Machine<'a> {
             .flat_map(|cell| self.storage.cells_in_tree(*cell))
             .collect();
         let internal = self.storage.region_row_view_dependency_holders(&cells);
-        live.find(|entry| !internal.contains(&entry.holder))
-            .map(|entry| entry.loan)
+        live.find(|entry| {
+            if internal.contains(&entry.holder) {
+                return false;
+            }
+            // Shared references to external data survive completion. A
+            // shared child of an exclusive input still suspends that input.
+            let grants = self.loans.ancestor_closure(&BTreeSet::from([entry.loan]));
+            grants.iter().any(|&id| {
+                self.loans.get(id).is_none_or(|loan| {
+                    loan.mode == RefMode::Exclusive
+                        || loan.target.intersects(&cells)
+                        || !loan.address_requirements.is_disjoint(&cells)
+                })
+            })
+        })
+        .map(|entry| entry.loan)
     }
 
     fn collect_cell_loans(

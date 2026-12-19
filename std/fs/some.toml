@@ -1,0 +1,13 @@
+manifest_version = 1
+
+[package]
+name = "fs"
+kind = "stdlib"
+
+[some.exports]
+"/fs" = "fs.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_fs"
+when = { os = ["darwin", "linux"] }

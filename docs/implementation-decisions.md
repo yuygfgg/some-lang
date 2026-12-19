@@ -489,6 +489,13 @@ as described below.
   element requires a more precise storage location and is rejected.
   A missing implementation still produces `I003`. A moved callable or a
   consumed capture produces a capability diagnostic.
+- A [shared payload](semantics.md#67-in-place-package-handoff) can receive
+  a replacement callback through any retained handle. The checker groups
+  publications by payload type and by the original allocation site and
+  callback bindings. Repeated allocations at one site can share a summary.
+  A claim inherits the handle's external loans as a set. When several
+  lenders are possible, the checker can reject an operation that requires
+  one definite target.
 - Vacancy forwarding through an ordinary reference is accepted only when the
   enclosing function explicitly repairs the component before the ordinary loan
   ends. Forwarding through `?` without repair is rejected. This is a local

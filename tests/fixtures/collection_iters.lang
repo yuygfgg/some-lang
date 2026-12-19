@@ -1,0 +1,65 @@
+import /collections;
+import /unwrap;
+
+fn expect(ok: bool) -> void { if (!ok) { abort(); } }
+
+fn maps() -> void {
+    let @m = map::<i64, Box<i64>>();
+    for (i in 1..10) { let _ = m.insert(i, boxed(i * 3)); }
+    let @sum: i64 = 0;
+    {
+        let @keys = m.keys();
+        for (k in &mut keys) { sum += *k; }
+    }
+    expect(sum == 45);
+    {
+        let @values = m.values();
+        for (v in &mut values) { sum += **v; }
+    }
+    expect(sum == 180);
+    let @pairs = (move m).into_iter();
+    for ((k, v) in &mut pairs) { sum -= k + unbox(move v); }
+    expect(sum == 0);
+}
+
+fn sets() -> void {
+    let @s = set::<i64>();
+    expect(s.is_empty());
+    for (i in 0..18) { expect(s.insert(i)); }
+    expect(!s.insert(5));
+    expect(s.remove(5));
+    expect(!s.remove(5));
+    expect(s.take(7).unwrap() == 7);
+    expect(!s.contains(5) && s.len() == 16);
+    let @sum: i64 = 0;
+    {
+        let @it = s.iter();
+        for (item in &mut it) { sum += *item; }
+    }
+    expect(sum == 141);
+    s.clear();
+    expect(s.is_empty());
+    expect(s.insert(42));
+    let @items = (move s).into_iter();
+    expect(items.next().unwrap() == 42);
+    match (items.next()) { Option::Some(_) => abort(), Option::None => {}, }
+}
+
+fn from_arrays() -> void {
+    let @m = map_from([(1, boxed(5)), (2, boxed(6)), (1, boxed(7))]);
+    {
+        let @it = m.values_mut();
+        for (v in &mut it) { **v += 1; }
+    }
+    expect(**m.get(1).unwrap() == 8);
+    expect(**m.get(2).unwrap() == 7);
+    let s = set_from([5, 8, 5]);
+    expect(s.len() == 2 && s.contains(8));
+}
+
+fn main() -> void {
+    from_arrays();
+    maps();
+    sets();
+    print("ok\n");
+}

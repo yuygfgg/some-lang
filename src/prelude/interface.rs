@@ -27,6 +27,7 @@ builtin_files! {
     "prelude/builtins/slices.lang",
     "prelude/builtins/concurrency.lang",
     "prelude/builtins/ffi.lang",
+    "prelude/builtins/memory.lang",
 }
 
 /// Built-in declarations with byte ranges into [`SOURCE`].

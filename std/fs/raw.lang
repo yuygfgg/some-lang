@@ -1,0 +1,26 @@
+export extern "C" fn some_fs_metadata(path: &[u8], follow: bool, save: fn(i32, i64, u32, i64) -> void) -> i32 no_park no_affinity model {
+    if (model_unknown::<bool>()) {
+        save(model_unknown::<i32>(), model_unknown::<i64>(), model_unknown::<u32>(), model_unknown::<i64>());
+    }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_fs_exists(path: &[u8]) -> i32 no_park no_affinity model { model_unknown::<i32>() }
+export extern "C" fn some_fs_create_dir(path: &[u8], parents: bool) -> i32 no_park no_affinity model { model_unknown::<i32>() }
+export extern "C" fn some_fs_remove(path: &[u8], directory: bool) -> i32 no_park no_affinity model { model_unknown::<i32>() }
+export extern "C" fn some_fs_rename(src: &[u8], dst: &[u8]) -> i32 no_park no_affinity model { model_unknown::<i32>() }
+export extern "C" fn some_fs_copy_target(fd: i32, dst: &[u8]) -> i32 no_park no_affinity model { model_unknown::<i32>() }
+
+export extern "C" type Dir;
+export extern "C" type Name;
+export extern "C" fn some_fs_open_dir(path: &[u8], opened: fn(Dir) -> void) -> i32 no_park no_affinity model {
+    if (model_unknown::<bool>()) { opened(model_unknown::<Dir>()); }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_fs_read_dir(dir: Dir, visit: fn(Name, usize) -> void) -> i32 no_park no_affinity model {
+    if (model_unknown::<bool>()) { visit(model_unknown::<Name>(), model_unknown::<usize>()); }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_fs_copy_name(name: Name, dst: &mut [u8]) -> void no_park no_affinity model {
+    for (i in 0..len(&*dst)) { dst[i] = model_unknown::<u8>(); }
+}
+export extern "C" fn some_fs_close_dir(dir: Dir) -> void no_park no_affinity model {}

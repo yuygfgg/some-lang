@@ -1,21 +1,65 @@
 # Iterator adapters with `/iter`
 
-Use `import /iter;` for these adapters. All three take ownership of the
-source. To keep the cursor, call [`next(&mut source)`](../prelude/builtins/README.md#next).
-Wrap an array or range in a generator to supply iterator items.
+Use `import /iter;` to advance a slice cursor, compose lazy adapters or
+consume a sequence. Adapters own their sources. To keep a cursor, call
+[`next(&mut source)`](../prelude/builtins/README.md#next) directly.
 
 ## Quick lookup
 
 | Topic | Reference |
 | --- | --- |
-| [Lazy adapters](#lazy-adapters) | [`map`](#map) · [`take`](#take) |
-| [Reduction](#reduction) | [`fold`](#fold) |
+| [Slice cursors](#slice-cursors) | [`Items`](#items-struct) · [`items`](#items) |
+| [Lazy adapters](#lazy-adapters) | [`map`](#map) · [`take`](#take) · [`filter`](#filter) · [`skip`](#skip) · [`enumerate`](#enumerate) · [`zip`](#zip) |
+| [Early exit](#early-exit) | [`find`](#find) · [`any`](#any) · [`all`](#all) |
+| [Reduction](#reduction) | [`fold`](#fold) · [`count`](#count) · [`collect`](#collect) |
 
-[Combine all three adapters](#fold) · [Standard library](../README.md) · [Closures, generators and iterators](../../skills/some-lang/references/05-iteration.md)
+[Sum two squares](#fold) · [Standard library](../README.md) · [Closures, generators and iterators](../../skills/some-lang/references/05-iteration.md)
+
+## Slice cursors
+
+### `Items` struct
+
+Advance through shared references to the elements of one slice.
+
+`struct Items<T> { private data: &[T]; private index: usize; }`
+
+**Fields** — The input slice and next index are private. Create the cursor
+with `items`. Its [`next`](../prelude/builtins/README.md#next) operation
+returns `Option<&T>`.
+
+### `items`
+
+Start a read-only cursor at the first element of a slice.
+
+`fn items<T>(data: &[T]) -> Items<T> = .items`
+
+**Args**
+- `data` — Input slice. Use `&xs[..]` for an array.
+
+**Returns** — A cursor that borrows the slice. Each item borrows its
+element directly. Keep the array alive while using either the cursor or
+the items.
+
+**Example — sum a slice without moving the array**
+
+```some-lang
+import /iter;
+
+fn main() -> void {
+    let xs = [1, 4, 5];
+    let total = items(&xs[..]).fold(0, |acc, x| acc + *x);
+    print_i64(total);
+    print("\n");
+}
+```
+
+```output
+10
+```
 
 ## Lazy adapters
 
-Creating either adapter stores the inputs in a generator frame. The first request for an
+Creating an adapter stores the inputs in a generator frame. The first request for an
 item starts the body. A frame keeps any borrows held by its inputs.
 
 ### `map`
@@ -55,6 +99,161 @@ whichever comes first. A zero limit makes no call to `next`.
 
 **Boundary** — Taking two items from a longer source makes two successful requests. The
 adapter does not probe for a third.
+
+### `filter`
+
+Yield only the items accepted by a predicate.
+
+`gen filter<I: Iterator<Item = _>>(@source: I, @keep: fn(&Item) -> bool) -> Item = .filter`
+
+**Args**
+- `source` — Iterator to own.
+- `keep` — Callback that borrows each item. If `Item` is `&T`, the callback
+  receives `&&T`.
+
+**Yields** — Each accepted item by value. Rejected items are dropped.
+
+### `skip`
+
+Discard an initial number of items.
+
+`gen skip<I: Iterator<Item = _>>(@source: I, @count: usize) -> Item = .skip`
+
+**Args**
+- `source` — Iterator to own.
+- `count` — Number of items to skip from the current position.
+
+**Yields** — Each remaining item. Skipping zero preserves all items.
+A shorter source produces no items.
+
+**Example — skip a header and keep positive values**
+
+```some-lang
+import /iter;
+
+fn main() -> void {
+    let xs = [99, 2, -1, 5];
+    let kept = items(&xs[..]).skip(1).filter(|n| **n > 0).map(|n| *n).collect();
+    for (n in &kept[..]) { print_i64(*n); }
+    print("\n");
+}
+```
+
+```output
+25
+```
+
+### `enumerate`
+
+Add a zero-based index to each item.
+
+`gen enumerate<I: Iterator<Item = _>>(@source: I) -> (usize, Item) = .enumerate`
+
+**Args**
+- `source` — Iterator to own.
+
+**Yields** — `(index, item)` in source order. Each new adapter starts at zero.
+
+### `zip`
+
+Combine corresponding items until either iterator ends.
+
+`gen zip<A, B, I: Iterator<A>, J: Iterator<B>>(@left: I, @right: J) -> (A, B) = .zip`
+
+**Args**
+- `left` — First iterator to own.
+- `right` — Second iterator to own.
+
+**Yields** — Pairs in input order. Each request advances `left` first.
+If `right` ends first, the adapter consumes and drops one unmatched left
+item. Dropping the adapter releases both iterators.
+
+**Example — pair labels with readings**
+
+```some-lang
+import /iter;
+
+fn main() -> void {
+    let names = ["A", "B"];
+    let values = [3, 7, 9];
+    let @pairs = items(&names[..]).zip(items(&values[..])).enumerate();
+    for (entry in &mut pairs) {
+        let (i, pair) = entry;
+        let (name, value) = pair;
+        print_i64(i as i64);
+        print(*name);
+        print_i64(*value);
+        print("\n");
+    }
+}
+```
+
+```output
+0A3
+1B7
+```
+
+## Early exit
+
+Each operation takes ownership of its iterator. It drops the remaining
+state when it returns.
+
+### `find`
+
+Take the first matching item.
+
+`fn find<I: Iterator<Item = _>>(@source: I, @test: fn(&Item) -> bool) -> Option<Item> = .find`
+
+**Args**
+- `source` — Iterator to search.
+- `test` — Predicate that borrows each candidate.
+
+**Returns** — `Some(item)` by value on the first match or `None` after
+exhausting the source.
+
+### `any`
+
+Check whether at least one item passes a test.
+
+`fn any<I: Iterator<Item = _>>(@source: I, @test: fn(Item) -> bool) -> bool = .any`
+
+**Args**
+- `source` — Iterator to search.
+- `test` — Callback that consumes each tested item.
+
+**Returns** — `true` on the first success. An empty input returns `false`.
+
+### `all`
+
+Check whether every item passes a test.
+
+`fn all<I: Iterator<Item = _>>(@source: I, @test: fn(Item) -> bool) -> bool = .all`
+
+**Args**
+- `source` — Iterator to search.
+- `test` — Callback that consumes each tested item.
+
+**Returns** — `false` on the first failure. An empty input returns `true`.
+
+**Example — check a batch and find the first negative reading**
+
+```some-lang
+import /iter;
+import /unwrap;
+
+fn main() -> void {
+    let xs = [2, -3, 0];
+    if (items(&xs[..]).any(|n| *n < 0) && !items(&xs[..]).all(|n| *n >= 0)) {
+        let bad = items(&xs[..]).find(|n| **n < 0).unwrap();
+        print_i64(*bad);
+        print("\n");
+    }
+}
+```
+
+```output
+-3
+```
 
 ## Reduction
 
@@ -106,5 +305,53 @@ fn main() -> void {
 
 The generator skips `-1`. The callback squares 3 and 4.
 The `take` adapter never requests 8.
+
+### `count`
+
+Consume the iterator and count its items.
+
+`fn count<I: Iterator<Item = _>>(@source: I) -> usize = .count`
+
+**Args**
+- `source` — Finite iterator to consume.
+
+**Returns** — The number of remaining items. An empty iterator returns zero.
+
+### `collect`
+
+Move the remaining items into a new array.
+
+`fn collect<I: Iterator<Item = _>>(@source: I) -> Array<Item> = .collect`
+
+**Args**
+- `source` — Finite iterator whose items can remain live across calls to `next`.
+
+**Returns** — An array in source order, empty if the source is exhausted.
+The array owns its elements. References still borrow their original data.
+
+**Lifetime** — Shared references into a shared input can survive the
+next request. Keep the input alive and unchanged while using the array.
+A generator that lends its own reusable storage or reborrows exclusive
+access cannot advance while that loan remains live. Map each such item
+to an independent value before collecting.
+
+**Example — keep borrowed fields and count lines**
+
+```some-lang
+import /iter;
+import /string as s;
+
+fn main() -> void {
+    let fields = s::split("a,,b", ",").filter(|f| len(*f) != 0).collect();
+    print(fields[1]);
+    print(" ");
+    print_i64(s::lines("a\nb\n").count() as i64);
+    print("\n");
+}
+```
+
+```output
+b 2
+```
 
 [Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Closures, generators and iterators](../../skills/some-lang/references/05-iteration.md)

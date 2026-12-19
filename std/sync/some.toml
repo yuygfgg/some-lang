@@ -1,0 +1,13 @@
+manifest_version = 1
+
+[package]
+name = "sync"
+kind = "stdlib"
+
+[some.exports]
+"/sync" = "sync.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_sync"
+when = { os = ["darwin", "linux"] }

@@ -382,6 +382,12 @@ each reachable return must satisfy the initialization postconditions from Sectio
 These are mandatory checks, including when they depend on a generic operation
 summary. Inference cannot turn an ordinary `&mut T` parameter into `vacant`.
 
+For `p: &mut &mut T`, the outer reference grants access to the inner
+reference. The inner reference grants access to `T`. Each access must
+respect active borrows at both levels. A function that moves a field
+out of `**p` must restore that field before returning. The same rule
+applies to an exclusive reference stored in a borrowed record.
+
 ### 4.2 Summary Operations
 
 The vocabulary describes storage operations, resource transitions, and analysis
@@ -638,19 +644,19 @@ compile time.
 
 ### 5.1 Replacement
 
-The source signature remains:
+The [`/mem` module](../std/mem/README.md) exports this operation.
 
 ```text
-fn replace<T>(slot: &mut T, replacement: T) -> T;
+fn replace<T>(slot: &mut T, incoming: T) -> T;
 ```
 
-Its essential flow is:
+The caller evaluates both arguments before the transfer. The compiler lowers
+the operation to two consecutive moves through one exclusive reference.
 
 ```text
-F_replace(slot, replacement, environment) {
+F_replace(slot, incoming, environment) {
     old = MoveOut(*slot, environment);
-    incoming = MoveOut(replacement, environment);
-    Store(*slot, incoming, environment);
+    Store(*slot, MoveOut(incoming, environment), environment);
     return old;
 }
 ```
@@ -660,13 +666,16 @@ After a successful call:
 ```text
 Cap(result) = K_old
 Cap(*slot) = K_new
-replacement is consumed
+incoming is consumed
 *slot is initialized
 ```
 
-This example uses primitive moves and stores with no user callback between
-extraction and restoration. It does not promise a machine-level atomic operation.
-The caller's exclusive control prevents conflicting access to the temporary hole.
+No callback, cleanup, branch or suspension can occur between the moves.
+Exclusive access prevents other code from observing a vacant slot. This
+guarantee permits replacement of a field of a complete value with a
+destructor, including inside the destructor. The active receiver itself
+cannot move. A plain field move, explicit field drop or `vacant` parameter
+cannot use this exception. The transfer provides no inter-thread synchronization.
 
 The summary retains both move checks. Replacing an integer with another integer
 has empty stored borrow terms, so those terms add no internal borrow restriction.
@@ -680,7 +689,8 @@ rejects the call. Both values can have the same ordinary generator type.
 
 The exported move operation supplies the call-site obligation.
 
-The same model permits a callback between extraction and restoration:
+For an ordinary target that permits a separate move, a helper can call a
+callback between extraction and restoration.
 
 ```text
 fn update<T>(slot: &mut T, @f: fn(T) -> T) -> void {
@@ -1220,6 +1230,11 @@ It also requires every outward loan to have ended or to be accounted for by that
 contract. Publication cannot discard a child loan or advertise unrestricted
 authority while another execution still holds it.
 
+In particular, a claim can contain an exclusive reference to storage
+outside the group. The claimant must restore the referenced value and
+end reborrows of that value before calling `publish`. Dropping the
+intermediate reference does not end a reborrow held by another binding.
+
 Publication makes preceding payload writes visible to a subsequent successful
 claim of that package. Atomic selection of the claimant and this visibility rule
 are part of the runtime handoff contract. Static separation alone cannot establish
@@ -1229,6 +1244,24 @@ After publication, the former claimant loses direct access and facts that depend
 on its exclusive control. A later claim receives the state allowed by the protocol,
 not a cached snapshot from a prior claim. Shared facts retained without control
 must be stable under every transition admitted by the protocol.
+
+A callback in a shared payload can change when another claimant publishes a
+replacement. The checker collects the possible implementations at creation
+and publication. It tracks each callback by its field path in the payload
+and by its position in each enclosing closure. When an array loses its
+indices, the checker combines the possible implementations for each field
+across all elements. If a publication adds an implementation, the checker
+revisits earlier claims before it classifies borrowing and parking at each
+call.
+
+The checker can narrow this set when all paths identify the same group
+origin. A retained handle keeps that origin. If a join or an indexed access
+loses the origin, the checker includes publications for all possible groups
+of that payload type. A capture must be initialized in every implementation
+that uses it. An implementation with fewer captures contributes no vacancy
+for the extra fields. A call that consumes a capture must restore it before
+another call can use it. A borrowed capture keeps the lender borrowed while
+a handle or an active claim retains the dependency.
 
 Internal mutability uses this controlled access to an in-place package. A queue
 can publish a package for another execution. Mutual exclusion returns it to the
@@ -1637,6 +1670,14 @@ A yielded reference keeps its target alive. A reference into frame storage can
 prevent relocation of the frame. A loan on caller-owned storage can outlive a
 move of the frame when no dependency requires its old address. The checker
 also tracks references retained inside the suspended frame.
+
+A shared reference to caller-owned storage can survive another resume,
+completion or destruction of the generator when its entire grant chain
+is shared. The caller must keep the source alive and unchanged for the
+lifetime of each reference. This also applies to a slice that a generator
+returns from a shared input. A shared reborrow through an exclusive input
+still blocks re-entry. A reference to storage owned by the frame or a
+nested generator also blocks re-entry until the caller releases the item.
 
 ### 8.2 Dynamic Dispatch with Retained Capability Flow
 

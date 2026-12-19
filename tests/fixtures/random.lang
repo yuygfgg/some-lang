@@ -1,0 +1,49 @@
+import /random as r;
+import /unwrap;
+
+fn main() -> void {
+    // Reference outputs for SplitMix64 followed by xoshiro256++ 1.0.
+    let @rng = r::seed(42);
+    let @mixed = rng;
+    if (r::next_u64(&mut rng) != 15021278609987233951) { abort(); }
+    if (r::next_u32(&mut mixed) != 3497413967) { abort(); }
+    if (r::next_u64(&mut mixed) != 5881210131331364753) { abort(); }
+    if (r::range(&mut mixed, 1, 7).unwrap() != 1) { abort(); }
+    let @max = r::seed(0xffffffffffffffff);
+    if (r::next_u64(&mut max) != 6254647548650071986) { abort(); }
+    let @wrap = r::seed(7046029254386353131);
+    if (r::next_u64(&mut wrap) != 10106082660461011502) { abort(); }
+
+    // This range rejects six draws before the first acceptable sample.
+    let @retries = r::seed(0);
+    if (r::range(&mut retries, 0, 0x8000000000000001).unwrap() != 6590051340644581997) { abort(); }
+    if (r::next_u64(&mut retries) != 15596884590815070553) { abort(); }
+    let @power = r::seed(42);
+    if (r::range(&mut power, 16, 24).unwrap() != 23) { abort(); }
+    let @fraction = r::seed(42);
+    if (r::unit(&mut fraction) * 9007199254740992.0 != 7334608696282829.0) { abort(); }
+
+    let @a = r::seed(0);
+    let @b = r::seed(0);
+    match (r::range(&mut a, 5, 5)) { Option::None => {}, _ => abort(), }
+    match (r::range(&mut a, 5, 4)) { Option::None => {}, _ => abort(), }
+    if (r::next_u64(&mut a) != r::next_u64(&mut b)) { abort(); }
+    for (i in 0..32) {
+        if (r::range(&mut a, 4, 5).unwrap() != 4) { abort(); }
+        let n = r::range(&mut a, 0, 0x8000000000000001).unwrap();
+        if (n >= 0x8000000000000001) { abort(); }
+        let x = r::unit(&mut a);
+        if (x < 0.0 || x >= 1.0) { abort(); }
+    }
+    let @deck = [0, 1, 2, 3, 4, 5, 6, 7];
+    r::shuffle(&mut a, &mut deck[..0]);
+    r::shuffle(&mut a, &mut deck[..1]);
+    r::shuffle(&mut a, &mut deck[..]);
+    let @seen: u32 = 0;
+    for (card in &deck[..]) { seen = seen | (1 << (*card as u32)); }
+    if (seen != 255) { abort(); }
+    let @owned = [boxed(4), boxed(1), boxed(1)];
+    r::shuffle(&mut a, &mut owned[..]);
+    if (*owned[0] + *owned[1] + *owned[2] != 6) { abort(); }
+    print("ok\n");
+}

@@ -1,0 +1,2 @@
+// The compiler lowers this operation to two consecutive moves for /mem.
+fn __mem_replace<T>(slot: &mut T, incoming: T) -> T;

@@ -1,0 +1,57 @@
+import /wait as w;
+
+extern "C" type RawPool;
+extern "C" fn some_sync_pool_new(limit: usize) -> RawPool no_park no_affinity model {
+    model_unknown::<RawPool>()
+}
+extern "C" fn some_sync_pool_retain(pool: RawPool) -> RawPool no_park no_affinity model { pool }
+extern "C" fn some_sync_pool_drop(pool: RawPool) -> void no_park no_affinity model {}
+extern "C" fn some_sync_try_acquire(pool: RawPool) -> bool no_park no_affinity model {
+    model_unknown::<bool>()
+}
+extern "C" fn some_sync_enqueue(pool: RawPool, ready: w::Handle) -> bool no_park no_affinity model {
+    model_unknown::<bool>()
+}
+extern "C" fn some_sync_release(pool: RawPool) -> void no_park no_affinity model {}
+
+// The C pool protects the count and queue together. Handles own independent
+// references and can be dropped on any worker.
+export struct Pool { private handle: RawPool; }
+unsafe impl Send for Pool;
+unsafe impl Sync for Pool;
+
+export fn pool(limit: usize) -> Pool {
+    if (limit == 0) { abort(); }
+    let raw = unsafe { some_sync_pool_new(limit) };
+    if (ffi_is_null(raw)) { abort(); }
+    Pool { handle: raw }
+}
+
+export fn retain_pool(pool: &Pool) -> Pool {
+    Pool { handle: unsafe { some_sync_pool_retain((*pool).handle) } }
+}
+
+drop(pool: &mut Pool) {
+    unsafe { some_sync_pool_drop((*pool).handle); }
+}
+
+export fn try_acquire(pool: &Pool) -> bool {
+    unsafe { some_sync_try_acquire((*pool).handle) }
+}
+
+export fn acquire(pool: &Pool) -> void {
+    if (try_acquire(pool)) { return; }
+    let ready = w::event();
+    let raw = (*pool).handle;
+    w::with_event_handle(&ready, |event: w::Handle| {
+        let ok = unsafe { some_sync_enqueue(raw, event) };
+        if (!ok) { abort(); }
+    });
+    // The signal transfers a permit. It stays ready even if release
+    // ran before this task reached the wait.
+    w::wait(&ready);
+}
+
+export fn release_one(pool: &Pool) -> void {
+    unsafe { some_sync_release((*pool).handle); }
+}

@@ -1,7 +1,8 @@
-// Parse an already validated decimal as an exact ratio. Little-endian
+// Parse a decimal as an exact ratio. Little-endian
 // base-2^32 words keep every multiply and carry within a u64. Both source
 // precisions round once, including at a subnormal boundary.
-import ./scan as s;
+import /ascii as ascii;
+import ./error;
 
 fn scale(a: &mut Array<u32>, factor: u64, add: u64) -> void {
     let @carry = add;
@@ -67,28 +68,37 @@ fn subtract(a: &mut Array<u32>, b: &[u32]) -> void {
 // A decimal midpoint between adjacent binary64 values has fewer than
 // 800 significant digits (at most 54 binary bits times 5^1075). Beyond
 // that prefix a single sticky bit distinguishes a tie from a round up.
-fn coefficient(token: &[u8]) -> (Array<u32>, i64, i64, bool) {
+fn coefficient(token: &[u8]) -> Result<(Array<u32>, i64, i64, bool), Error> {
     let @a: Array<u32> = [0];
     let @count: i64 = 0;
     let @power: i64 = 0;
     let @sticky = false;
     let @fraction = false;
-    let @i: usize = if (token[0] == 45) { 1 } else { 0 };
+    let @seen_digit = false;
+    let @i: usize = if (token[0] == 45 || token[0] == 43) { 1 } else { 0 };
     while (i < len(token)) {
         let b = token[i];
         i += 1;
-        if (b == 46) { fraction = true; continue; }
+        if (b == 46 && !fraction) { fraction = true; continue; }
         if (b == 69 || b == 101) {
+            if (i == len(token)) { return Result::Err(Error::Invalid); }
             let negative = token[i] == 45;
             if (negative || token[i] == 43) { i += 1; }
+            if (i == len(token)) { return Result::Err(Error::Invalid); }
             let @e: i64 = 0;
-            while (i < len(token) && e <= (len(token) as i64) + 400) {
-                e = e * 10 + ((token[i] - 48) as i64);
+            // Keep validating digits after the exponent saturates.
+            while (i < len(token)) {
+                if (!ascii::is_digit(token[i])) { return Result::Err(Error::Invalid); }
+                if (e <= (len(token) as i64) + 400) {
+                    e = e * 10 + ((token[i] - 48) as i64);
+                }
                 i += 1;
             }
             if (negative) { power -= e; } else { power += e; }
             break;
         }
+        if (!ascii::is_digit(b)) { return Result::Err(Error::Invalid); }
+        seen_digit = true;
         if (fraction) { power -= 1; }
         if (count == 0 && b == 48) { continue; }
         if (count == 800) {
@@ -99,17 +109,16 @@ fn coefficient(token: &[u8]) -> (Array<u32>, i64, i64, bool) {
             count += 1;
         }
     }
-    (move a, count, power, sticky)
+    if (!seen_digit) { return Result::Err(Error::Invalid); }
+    Result::Ok((move a, count, power, sticky))
 }
 
-export fn float_bits(c: &mut s::Cursor, fraction: u64, exponent: u64) -> Result<u64, s::Error> {
-    s::space(c);
-    let range = s::error(&*c, s::Kind::OutOfRange);
-    let token = s::number(c, false)?;
+export fn float_bits(token: &[u8], fraction: u64, exponent: u64) -> Result<u64, Error> {
+    if (len(token) == 0) { return Result::Err(Error::Invalid); }
     let sign: u64 = if (token[0] == 45) { 1 << (fraction + exponent) } else { 0 };
-    let (@a, count, power, sticky) = coefficient(token);
+    let (@a, count, power, sticky) = coefficient(token)?;
     if (count == 0 || count + power < -323) { return Result::Ok(sign); }
-    if (count + power > 309) { return Result::Err(range); }
+    if (count + power > 309) { return Result::Err(Error::OutOfRange); }
 
     // For short decimals both operands are exactly representable. A single
     // target-precision multiply or divide gives the correctly rounded result.
@@ -142,7 +151,7 @@ export fn float_bits(c: &mut s::Cursor, fraction: u64, exponent: u64) -> Result<
     let @e = power + diff;
     if (compare(&a[..], &b[..]) < 0) { scale(&mut a, 2, 0); e -= 1; }
     let bias = ((1 << (exponent - 1)) - 1) as i64;
-    if (e > bias) { return Result::Err(range); }
+    if (e > bias) { return Result::Err(Error::OutOfRange); }
     let @digits = 1 + (fraction as i64);
     if (e < 1 - bias) { digits -= 1 - bias - e; e = 1 - bias; }
     if (digits < 0) { return Result::Ok(sign); }
@@ -156,6 +165,6 @@ export fn float_bits(c: &mut s::Cursor, fraction: u64, exponent: u64) -> Result<
     let cmp = compare(&a[..], &b[..]);
     if (cmp > 0 || (cmp == 0 && (sticky || q % 2 != 0))) { q += 1; }
     let magnitude = (((e + bias - 1) as u64) << fraction) + q;
-    if (magnitude >= (((1 << exponent) - 1) << fraction)) { return Result::Err(range); }
+    if (magnitude >= (((1 << exponent) - 1) << fraction)) { return Result::Err(Error::OutOfRange); }
     Result::Ok(sign | magnitude)
 }

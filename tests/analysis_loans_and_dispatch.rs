@@ -179,6 +179,7 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("release", IntrinsicKind::SharedRelease),
         ("model_unknown", IntrinsicKind::ModelUnknown),
         ("__meta_exchange", IntrinsicKind::HostExchange),
+        ("__mem_replace", IntrinsicKind::MemReplace),
         ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ];
     assert_eq!(prelude.intrinsics.len(), expected.len());

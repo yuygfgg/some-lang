@@ -19,7 +19,7 @@ use crate::support::Arena;
 use crate::types::{FloatType, IntType, ParameterContract, RefMode, TypeKind};
 
 use super::frames::FrameLayouts;
-use super::place::{Operand, Place};
+use super::place::{Operand, Place, Projection};
 
 /// What kind of executable body this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -171,6 +171,40 @@ impl Operation {
     /// Construct a source-located operation.
     pub const fn new(source: SourceRef, kind: OperationKind) -> Self {
         Self { source, kind }
+    }
+
+    /// A replacement evacuates *slot to a fresh result and immediately
+    /// refills *slot from a distinct, already evaluated local. The two
+    /// moves share one place ID. No call, cleanup or branch can intervene.
+    pub(crate) fn starts_replacement(&self, next: &Self, places: &Arena<PlaceId, Place>) -> bool {
+        let OperationKind::Move {
+            source: slot,
+            destination: result,
+        } = self.kind
+        else {
+            return false;
+        };
+        let OperationKind::Move {
+            source: value,
+            destination,
+        } = next.kind
+        else {
+            return false;
+        };
+        if slot != destination {
+            return false;
+        }
+        let (Some(target), Some(value), Some(result)) =
+            (places.get(slot), places.get(value), places.get(result))
+        else {
+            return false;
+        };
+        target.projections == [Projection::Dereference]
+            && value.is_direct()
+            && result.is_direct()
+            && value.base != result.base
+            && value.base != target.base
+            && result.base != target.base
     }
 }
 

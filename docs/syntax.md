@@ -262,11 +262,15 @@ references at explicit drop or scope exit; it does not require last-use inferenc
 A complete value with a declared destructor first runs its destructor with an
 exclusive reference to its original storage. Normal return starts recursive
 cleanup of the owned fields. A source abort terminates the process immediately.
-Explicit drop, replacement of a live value, and normal scope exit use this
+Explicit drop, assignment over a live value, and normal scope exit use this
 same sequence. The receiver must stay live and in place during its destructor.
-Such a value can move as a whole. It cannot copy implicitly or lose a field
-through a partial move after construction. A partially constructed value
-cleans its initialized fields without invoking the outer destructor.
+
+A complete value with a destructor can move as a whole. It cannot copy
+implicitly or lose a field through a partial move. To retrieve a field,
+use [`mem::replace`](../std/mem/README.md#replace). The operation transfers
+the old field to the caller and installs the new field before control returns.
+A partially constructed value cleans its initialized fields without invoking
+the outer destructor.
 
 ## 4. Expressions and Blocks
 

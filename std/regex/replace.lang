@@ -1,3 +1,4 @@
+import /bytes as bytes;
 import ./pattern;
 import ./parse_scan as scan;
 import /unwrap;
@@ -19,10 +20,6 @@ export fn escape(data: &[u8]) -> Array<u8> {
         push(&mut out, *b);
     }
     move out
-}
-
-fn append(out: &mut Array<u8>, data: &[u8]) -> void {
-    for (b in data) { push(out, *b); }
 }
 
 enum Part { Text(usize, usize), Byte(u8), Group(usize) }
@@ -108,14 +105,14 @@ fn template(p: &Pattern, data: &[u8]) -> Result<Array<Part>, Error> {
 fn write(out: &mut Array<u8>, m: &Match, data: &[u8], parts: &[Part]) -> void {
     for (part in parts) {
         match (*part) {
-            Part::Text(a, b) => append(out, &data[a..b]),
+            Part::Text(a, b) => bytes::append(out, &data[a..b]),
             Part::Byte(b) => {
                 // Octal escapes denote a character in a text template and
                 // one raw byte in a bytes template.
                 if (b < 128 || is_bytes(pattern(m))) { push(out, b); }
                 else { let _ = utf8::append_scalar(out, b as u32); }
             },
-            Part::Group(id) => append(out, group(m, id).unwrap_or("")),
+            Part::Group(id) => bytes::append(out, group(m, id).unwrap_or("")),
         }
     }
 }
@@ -135,13 +132,13 @@ fn replace(p: &Pattern, text: &[u8], count: usize,
     let @it = finditer(p, text)?;
     for (m in &mut it) {
         let (a, b) = byte_span(&m, 0).unwrap();
-        append(&mut out, &text[last..a]);
+        bytes::append(&mut out, &text[last..a]);
         emit(&m, &mut out)?;
         last = b;
         n += 1;
         if (n == count) { break; }
     }
-    append(&mut out, &text[last..]);
+    bytes::append(&mut out, &text[last..]);
     Result::Ok((move out, n))
 }
 
@@ -166,7 +163,7 @@ export fn subn_with(p: &Pattern, replacement: fn(&Match) -> Array<u8>, text: &[u
     replace(p, text, count, |m, out| with (f = move replacement) {
         let value = f(m);
         if (!bytes) { validate(&value[..])?; }
-        append(out, &value[..]);
+        bytes::append(out, &value[..]);
         Result::Ok(())
     })
 }

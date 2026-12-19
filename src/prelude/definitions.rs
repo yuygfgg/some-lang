@@ -153,6 +153,8 @@ pub enum IntrinsicKind {
     ModelUnknown,
     /// Exchange a shared request for an independent, owned reply at expansion time.
     HostExchange,
+    /// Move an owned value into an exclusive target and return its old value.
+    MemReplace,
     /// A registered intrinsic without an analysis-specific kind yet.
     Other,
 }
@@ -207,6 +209,7 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ("model_unknown", IntrinsicKind::ModelUnknown),
     ("__meta_exchange", IntrinsicKind::HostExchange),
+    ("__mem_replace", IntrinsicKind::MemReplace),
 ];
 
 pub const OUTPUT_NAMES: [&str; 2] = ["print", "print_i64"];

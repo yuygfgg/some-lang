@@ -327,3 +327,44 @@ fn trial() -> i64 {
         assert_eq!(bits, expected, "schedule {order:?}");
     }
 }
+
+#[test]
+fn a_generic_claim_can_lend_an_array_field_to_an_update_callback() {
+    let source = r#"
+import /unwrap;
+struct Map<K, V> { entries: Array<(K, V)>; }
+
+fn get_or_insert_with<V>(m: &mut Map<i64, V>, key: i64, @init: fn() -> V) -> &mut V {
+    let n = len(&(*m).entries[..]);
+    for (i in 0..n) {
+        if ((*m).entries[i].0 == key) { return &mut (*m).entries[i].1; }
+    }
+    push(&mut (*m).entries, (key, init()));
+    &mut (*m).entries[n].1
+}
+
+fn try_with<T, R>(s: &Shared<T>, @f: fn(&mut T) -> R) -> Option<R> {
+    match (try_claim(s)) {
+        Option::None => Option::None,
+        Option::Some(@c) => {
+            let result = f(claim_mut(&mut c));
+            publish(move c);
+            Option::Some(move result)
+        },
+    }
+}
+
+fn main() -> void {
+    let group = shared(Map { entries: array::<(i64, i64)>() });
+    for (i in 0..3) {
+        let count = try_with(&group, |items: &mut Map<i64, i64>| {
+            let v = get_or_insert_with(&mut *items, 7, || 0);
+            *v += 1;
+            *v
+        }).unwrap();
+        print_i64(count);
+    }
+}
+"#;
+    assert_eq!(output(source), b"123");
+}

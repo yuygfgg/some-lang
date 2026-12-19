@@ -772,6 +772,9 @@ pub(crate) fn call_failure(
             }
             return reason;
         }
+        BorrowedCallable { loan } => {
+            return borrow_conflict(shape, body, loan, Access::Borrow(RefMode::Exclusive));
+        }
         MissingFull { slot } => (slot, Code::UninitializedValue),
         MissingAuthority { slot } => (slot, Code::InvalidTransfer),
         MissingReferenceTarget { slot } | MissingRead { slot } | MissingWrite { slot } => {

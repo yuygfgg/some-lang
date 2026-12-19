@@ -1,3 +1,4 @@
+import /bytes as buf;
 import /utf8 as utf8;
 import /unwrap;
 export import ./kinds;
@@ -22,16 +23,6 @@ export struct Error {
     private end: usize;
 }
 
-fn extend(out: &mut Array<u8>, data: &[u8]) -> void {
-    for (i in 0..len(data)) { push(out, data[i]); }
-}
-
-fn copy_bytes(data: &[u8]) -> Array<u8> {
-    let @out = array::<u8>();
-    extend(&mut out, data);
-    move out
-}
-
 export fn bytes(f: &Fragment) -> &[u8] { &(*f).data[..] }
 export fn into_bytes(f: Fragment) -> Array<u8> { move f.data }
 
@@ -40,13 +31,13 @@ export fn from_bytes(data: Array<u8>) -> Fragment {
     Fragment { data: move data, origins: array::<Origin>() }
 }
 
-export fn text(data: &[u8]) -> Fragment { from_bytes(copy_bytes(data)) }
+export fn text(data: &[u8]) -> Fragment { from_bytes(buf::copy(data)) }
 
 export fn slice(f: &Fragment, start: usize, end: usize) -> Fragment {
     let all = bytes(f);
     if ((start < len(all) && (all[start] & 192) == 128) ||
         (end < len(all) && (all[end] & 192) == 128)) { abort(); }
-    let data = copy_bytes(&all[start..end]);
+    let data = buf::copy(&all[start..end]);
     let @origins = array::<Origin>();
     let source = &(*f).origins[..];
     for (i in 0..len(source)) {
@@ -69,12 +60,12 @@ export interface<T> fn emit(out: &mut Fragment, part: T) -> void;
 
 impl emit(out: &mut Fragment, part: &[u8]) {
     utf8::validate(part).unwrap();
-    extend(&mut (*out).data, part);
+    buf::append(&mut (*out).data, part);
 }
 
 impl emit(out: &mut Fragment, part: &Fragment) {
     let offset = len(bytes(&*out));
-    extend(&mut (*out).data, bytes(part));
+    buf::append(&mut (*out).data, bytes(part));
     for (o in &(*part).origins[..]) {
         push(&mut (*out).origins, Origin {
             start: offset + (*o).start, end: offset + (*o).end, input_offset: (*o).input_offset
@@ -95,12 +86,12 @@ export fn emit_string(out: &mut Fragment, data: &[u8]) -> void {
     for (i in 0..len(data)) {
         let b = data[i];
         match (b) {
-            0 => extend(&mut (*out).data, "\\0"),
-            9 => extend(&mut (*out).data, "\\t"),
-            10 => extend(&mut (*out).data, "\\n"),
-            13 => extend(&mut (*out).data, "\\r"),
-            34 => extend(&mut (*out).data, "\\\""),
-            92 => extend(&mut (*out).data, "\\\\"),
+            0 => buf::append(&mut (*out).data, "\\0"),
+            9 => buf::append(&mut (*out).data, "\\t"),
+            10 => buf::append(&mut (*out).data, "\\n"),
+            13 => buf::append(&mut (*out).data, "\\r"),
+            34 => buf::append(&mut (*out).data, "\\\""),
+            92 => buf::append(&mut (*out).data, "\\\\"),
             _ => push(&mut (*out).data, b),
         }
     }
@@ -118,7 +109,7 @@ export fn append(items: Array<Fragment>) -> Result<Expansion, Error> {
 export fn keep() -> Result<Expansion, Error> { append(array::<Fragment>()) }
 
 export fn error(message: &[u8]) -> Error {
-    Error { message: copy_bytes(message), start: 0, end: 0 }
+    Error { message: buf::copy(message), start: 0, end: 0 }
 }
 
 // Select the first overlapping region for the primary diagnostic.
@@ -131,7 +122,7 @@ fn located(f: &Fragment, start: usize, end: usize, message: &[u8]) -> Error {
         let right = if (end < o.end) { end } else { o.end };
         if (left < right) {
             let offset = o.input_offset + (left - o.start);
-            return Error { message: copy_bytes(message), start: offset, end: offset + (right - left) };
+            return Error { message: buf::copy(message), start: offset, end: offset + (right - left) };
         }
     }
     error(message)
@@ -157,7 +148,7 @@ fn read_pos(data: &[u8], i: usize) -> usize {
 
 fn request(code: u8, data: &[u8]) -> Array<u8> {
     let @out: Array<u8> = [code];
-    extend(&mut out, data);
+    buf::append(&mut out, data);
     __meta_exchange(&out[..])
 }
 
@@ -171,7 +162,7 @@ fn send_error(code: u8, err: Error) -> void {
     let @out: Array<u8> = [code];
     write_pos(&mut out, err.start);
     write_pos(&mut out, err.end);
-    extend(&mut out, &err.message[..]);
+    buf::append(&mut out, &err.message[..]);
     let _ = __meta_exchange(&out[..]);
 }
 
@@ -297,7 +288,7 @@ export fn input() -> Fragment {
 
 fn write_fragment(out: &mut Array<u8>, f: &Fragment) -> void {
     write_pos(out, len(bytes(f)));
-    extend(out, bytes(f));
+    buf::append(out, bytes(f));
     let source = &(*f).origins[..];
     write_pos(out, len(source));
     for (i in 0..len(source)) {

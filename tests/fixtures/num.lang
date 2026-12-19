@@ -1,0 +1,64 @@
+import /bytes as bytes;
+import /num as n;
+import /unwrap;
+
+fn check_invalid(text: &[u8]) -> void {
+    match (n::parse::<f64>(text).unwrap_err()) {
+        n::Error::Invalid => {},
+        _ => abort(),
+    }
+}
+
+fn main() -> void {
+    let limits: (i64, i64) = n::limits();
+    if (limits.0 != -9223372036854775808 || limits.1 != 9223372036854775807) { abort(); }
+    if (n::parse::<i8>("-128").unwrap() != -128 || n::parse::<u8>("255").unwrap() != 255) { abort(); }
+    if (n::parse::<i16>("-32768").unwrap() != -32768 || n::parse::<u16>("65535").unwrap() != 65535) { abort(); }
+    if (n::parse::<i32>("-2147483648").unwrap() != -2147483648) { abort(); }
+    if (n::parse::<u32>("4294967295").unwrap() != 4294967295) { abort(); }
+    if (n::parse::<usize>("+0042").unwrap() != 42) { abort(); }
+    let max = n::parse::<u64>("18446744073709551615").unwrap();
+    if (max != 0xffffffffffffffff) { abort(); }
+    let _ = n::parse::<u8>("-0").unwrap_err();
+    let _ = n::parse::<i8>("128").unwrap_err();
+    let _ = n::parse::<i8>("-129").unwrap_err();
+    let _ = n::parse::<i64>("9223372036854775808").unwrap_err();
+    let _ = n::parse::<i64>("-9223372036854775809").unwrap_err();
+    match (n::parse::<u64>("18446744073709551616").unwrap_err()) {
+        n::Error::OutOfRange => {},
+        _ => abort(),
+    }
+    for (base in 2..37) {
+        let signed = n::format_radix(limits.0, base as u8).unwrap();
+        let unsigned = n::format_radix(max, base as u8).unwrap();
+        if (n::parse_radix::<i64>(&signed[..], base as u8).unwrap() != limits.0) { abort(); }
+        if (n::parse_radix::<u64>(&unsigned[..], base as u8).unwrap() != max) { abort(); }
+    }
+    if (n::parse_radix::<i16>("-Af", 16).unwrap() != -175) { abort(); }
+    let rendered = n::format_radix(35, 36).unwrap();
+    if (!bytes::equal(&rendered[..], "z")) { abort(); }
+    let _ = n::parse_radix::<i8>("2", 2).unwrap_err();
+    let _ = n::parse_radix::<i8>("+", 10).unwrap_err();
+    let _ = n::parse_radix::<i8>("0x1", 16).unwrap_err();
+    let _ = n::parse_radix::<i8>("1", 1).unwrap_err();
+    let _ = n::format_radix(1, 37).unwrap_err();
+
+    check_invalid("");
+    check_invalid(" ");
+    check_invalid("1.0 ");
+    check_invalid("1.2.3");
+    check_invalid(".");
+    check_invalid("-.");
+    check_invalid("e1");
+    check_invalid("1e+");
+    check_invalid("1E-123456789XYZ");
+    check_invalid("NaN");
+    if (n::parse::<f64>("+.25e+2").unwrap() != 25.0) { abort(); }
+    if (n::parse::<f32>("1.").unwrap() != 1.0) { abort(); }
+    if (n::parse::<f32>("16777217").unwrap() != 16777216.0) { abort(); }
+    if (bit_cast::<f32, u32>(n::parse::<f32>("-1e-999").unwrap()) != 0x80000000) { abort(); }
+    if (bit_cast::<f64, u64>(n::parse::<f64>("5e-324").unwrap()) != 1) { abort(); }
+    let _ = n::parse::<f32>("3.402824e38").unwrap_err();
+    let _ = n::parse::<f64>("1e309").unwrap_err();
+    print("ok\n");
+}

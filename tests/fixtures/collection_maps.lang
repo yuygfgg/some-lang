@@ -1,0 +1,97 @@
+import /collections;
+import /unwrap;
+
+fn expect(ok: bool) -> void { if (!ok) { abort(); } }
+
+// This hash starts three slots before the end for sizes 8 through 64.
+// The cluster crosses slot zero before each growth.
+struct Collision { id: i64; }
+impl hash(k: &Collision) { 16 }
+impl key_eq(a: &Collision, b: &Collision) { (*a).id == (*b).id }
+
+fn collisions() -> void {
+    let @m = map::<Collision, Box<i64>>();
+    let absent = Collision { id: -1 };
+    expect(m.is_empty());
+    expect(!m.contains(absent));
+    match (m.remove(absent)) { Option::Some(_) => abort(), Option::None => {}, }
+
+    for (i in 0..24) {
+        let k = Collision { id: i };
+        match (m.insert(k, boxed(i))) { Option::Some(_) => abort(), Option::None => {}, }
+    }
+    expect(!m.contains(absent));
+    expect(m.len() == 24);
+
+    for (i in 0..8) {
+        let k = Collision { id: i * 3 };
+        expect(unbox(m.remove(&k).unwrap()) == i * 3);
+        expect(!m.contains(k));
+    }
+    for (i in 0..24) {
+        let k = Collision { id: i };
+        if (i % 3 == 0) {
+            let _ = m.insert(k, boxed(i * 2));
+        } else {
+            expect(**m.get(k).unwrap() == i);
+            **m.get_mut(k).unwrap() += i;
+        }
+    }
+    let @sum: i64 = 0;
+    {
+        let @it = m.iter();
+        for ((key, value) in &mut it) {
+            expect((*key).id * 2 == **value);
+            sum += **value;
+        }
+    }
+    expect(sum == 552);
+    for (i in 0..24) {
+        let k = Collision { id: 23 - i };
+        let (stored, value) = m.remove_entry(k).unwrap();
+        expect(stored.id == k.id && *value == k.id * 2);
+    }
+    expect(m.is_empty());
+}
+
+// Compare mixed operations against a direct-address table. Values are
+// positive, so zero can represent absence in the reference table.
+fn mixed() -> void {
+    let @m = map::<i64, i64>();
+    let @reference = array::<i64>();
+    for (i in 0..31) { push(&mut reference, 0); }
+    let @state: i64 = 73;
+    let @count: usize = 0;
+    for (i in 1..201) {
+        state = (state * 25173 + 13849) % 65536;
+        let key = state % 31;
+        let old = reference[key as usize];
+        if (state % 4 == 0) {
+            expect(m.remove(key).unwrap_or(0) == old);
+            reference[key as usize] = 0;
+            if (old != 0) { count -= 1; }
+        } else {
+            expect(m.insert(key, i).unwrap_or(0) == old);
+            reference[key as usize] = i;
+            if (old == 0) { count += 1; }
+        }
+        expect(m.len() == count);
+    }
+    for (i in 0..31) {
+        let key: i64 = i;
+        match (m.get(key)) {
+            Option::Some(value) => expect(*value == reference[i as usize]),
+            Option::None => expect(reference[i as usize] == 0),
+        }
+    }
+    m.clear();
+    expect(m.is_empty());
+    let _ = m.insert(-1, 7);
+    expect(*m.get(-1).unwrap() == 7);
+}
+
+fn main() -> void {
+    collisions();
+    mixed();
+    print("ok\n");
+}

@@ -190,6 +190,16 @@ impl VariantObservation {
     }
 }
 
+/// Initialization of a selected array element can change independently
+/// of the rest of the array. Its reference still pins the original storage.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct IndexedReborrow {
+    pub view: SlotId,
+    pub holder: SlotId,
+    pub member: SlotId,
+    pub independent: bool,
+}
+
 /// The reserved loan roles created by one prepared `Borrow` point.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BorrowRoles {
@@ -808,13 +818,16 @@ pub struct ContextShape {
     literal_loans: BTreeSet<LoanRoleId>,
     /// Exact lengths of inline arrays and handles proven to keep their length.
     pub(super) fixed_array_lengths: BTreeMap<SlotId, u64>,
-    pub(super) construction_locals: BTreeSet<LocalId>,
+    /// Records with a user destructor, including records nested in other values.
+    pub(super) destructor_records: BTreeMap<SlotId, TypeId>,
     pub(super) drop_access: BTreeMap<PlaceId, DropAccess>,
     /// A proven sequence of repeated suspension sites for a finite generator.
     pub(super) yield_sequence: Option<Vec<FrameStateId>>,
     /// Addressable roles of other bodies. Local instantiated types take precedence.
     foreign_schema: Option<std::sync::Arc<ContextShape>>,
     pub(super) array_payload_borrows: BTreeMap<LoanRoleId, Option<u64>>,
+    pub(super) indexed_reborrows: BTreeMap<LoanRoleId, IndexedReborrow>,
+    pub(super) independent_result: bool,
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
     pub(super) guarded_moves: BTreeSet<ProgramPoint>,
     pub(super) safe_arithmetic: BTreeSet<ProgramPoint>,
@@ -856,7 +869,7 @@ pub struct ContextShape {
     env_parameter: Option<SlotId>,
     generator_internal: Option<GeneratorInternalRoles>,
     generator_frame: Option<GeneratorFrameSchema>,
-    resumes: BTreeMap<ProgramPoint, ResumeRoles>,
+    pub(super) resumes: BTreeMap<ProgramPoint, ResumeRoles>,
     matrix_roles: BTreeMap<ProgramPoint, MatrixRoles>,
     intrinsic_kinds: BTreeMap<ProgramPoint, IntrinsicKind>,
     array_edit_lengths: BTreeMap<ProgramPoint, u64>,
@@ -1095,9 +1108,14 @@ impl ContextShape {
 
     /// A dynamic index erases the element number, not the field selector
     /// following it. Keep each selected closure paired with its environment.
-    pub(super) fn indexed_callables(&self, id: PlaceId, place: &Place) -> Option<Vec<SlotId>> {
+    /// The borrow can resolve to an array behind a view in another body.
+    pub(super) fn indexed_callables(
+        &self,
+        id: PlaceId,
+        place: &Place,
+        array: SlotId,
+    ) -> Option<Vec<SlotId>> {
         let (_, path) = self.indexed_field_path(id, place)?;
-        let array = self.element_place(id)?.base;
         if path.is_empty() {
             return None;
         }
@@ -1382,6 +1400,30 @@ impl ContextShape {
 
     pub(crate) fn share_foreign_schema(&mut self, schema: std::sync::Arc<ContextShape>) {
         self.foreign_schema = Some(schema);
+    }
+
+    /// A generic caller can acquire concrete fields after the common schema
+    /// was built. Preserve those roles when a callee borrows the aggregate.
+    pub(super) fn import_borrowed_layouts(
+        &mut self,
+        caller: &ContextShape,
+        targets: impl IntoIterator<Item = SlotId>,
+    ) {
+        fn differs(callee: &ContextShape, caller: &ContextShape, slot: SlotId) -> bool {
+            let children = caller.field_children(slot);
+            let captures = caller.env_field_slots(slot);
+            children != callee.field_children(slot)
+                || captures != callee.env_field_slots(slot)
+                || children
+                    .iter()
+                    .chain(captures)
+                    .any(|&child| differs(callee, caller, child))
+        }
+        if targets.into_iter().any(|target| {
+            caller.field_path(target) != self.field_path(target) || differs(self, caller, target)
+        }) {
+            self.merge_foreign_field_schema(caller);
+        }
     }
 
     pub(super) fn is_boolean_slot(&self, slot: SlotId) -> bool {

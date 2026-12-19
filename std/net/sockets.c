@@ -39,31 +39,69 @@ static int unpack(address *out, const uint8_t *src, size_t size) {
     return 0;
 }
 
-int32_t some_net_address(const uint8_t *host, size_t length, uint16_t port,
-                         uint8_t *out, size_t size) {
+// Positive results classify resolver failures. Negative results are errno.
+enum { INVALID_NAME = 1, NOT_FOUND, TEMPORARY, FAILED };
+
+static int lookup(const uint8_t *host, size_t length, int flags, struct addrinfo **list) {
     char text[NI_MAXHOST];
-    if (size != sizeof(address) || length == 0 || length >= sizeof(text) ||
-        memchr(host, 0, length)) return -EINVAL;
+    if (length == 0 || length >= sizeof(text) || memchr(host, 0, length)) return INVALID_NAME;
     memcpy(text, host, length);
     text[length] = 0;
-    struct addrinfo hints = { .ai_flags = AI_NUMERICHOST, .ai_socktype = SOCK_STREAM };
-    struct addrinfo *list;
-    int rc = getaddrinfo(text, NULL, &hints, &list);
-    if (rc) return rc == EAI_SYSTEM ? -errno : rc == EAI_MEMORY ? -ENOMEM : -EINVAL;
-    address addr = {0};
-    if (list->ai_family == AF_INET && list->ai_addrlen == sizeof(addr.v4)) {
-        memcpy(&addr.v4, list->ai_addr, sizeof(addr.v4));
-        addr.v4.sin_port = htons(port);
-    } else if (list->ai_family == AF_INET6 && list->ai_addrlen == sizeof(addr.v6)) {
-        memcpy(&addr.v6, list->ai_addr, sizeof(addr.v6));
-        addr.v6.sin6_port = htons(port);
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_flags = flags, .ai_socktype = SOCK_STREAM };
+    int rc = getaddrinfo(text, NULL, &hints, list);
+    if (!rc) return 0;
+    if (rc == EAI_SYSTEM) return errno ? -errno : FAILED;
+    if (rc == EAI_MEMORY) return -ENOMEM;
+    if (rc == EAI_NONAME) return NOT_FOUND;
+#ifdef EAI_NODATA
+    if (rc == EAI_NODATA) return NOT_FOUND;
+#endif
+    return rc == EAI_AGAIN ? TEMPORARY : FAILED;
+}
+
+static bool make_address(address *addr, const struct addrinfo *item, uint16_t port) {
+    if (item->ai_family == AF_INET && item->ai_addrlen == sizeof(addr->v4)) {
+        memcpy(&addr->v4, item->ai_addr, sizeof(addr->v4));
+        addr->v4.sin_port = htons(port);
+    } else if (item->ai_family == AF_INET6 && item->ai_addrlen == sizeof(addr->v6)) {
+        memcpy(&addr->v6, item->ai_addr, sizeof(addr->v6));
+        addr->v6.sin6_port = htons(port);
     } else {
-        freeaddrinfo(list);
-        return -EAFNOSUPPORT;
+        return false;
     }
+    return true;
+}
+
+int32_t some_net_address(const uint8_t *host, size_t length, uint16_t port,
+                         uint8_t *out, size_t size) {
+    if (size != sizeof(address)) return -EINVAL;
+    struct addrinfo *list;
+    int rc = lookup(host, length, AI_NUMERICHOST, &list);
+    if (rc) return rc < 0 ? rc : -EINVAL;
+    address addr = {0};
+    bool valid = make_address(&addr, list, port);
     freeaddrinfo(list);
+    if (!valid) return -EAFNOSUPPORT;
     memcpy(out, &addr, size);
     return 0;
+}
+
+int32_t some_net_resolve(const uint8_t *host, size_t length, uint16_t port,
+                         void (*visit)(void *, void *), void *context) {
+    struct addrinfo *list;
+    int rc = lookup(host, length, 0, &list);
+    if (rc) return rc;
+    for (struct addrinfo *item = list; item; item = item->ai_next) {
+        address addr = {0};
+        if (make_address(&addr, item, port)) visit(context, &addr);
+    }
+    freeaddrinfo(list);
+    return 0;
+}
+
+// The address is valid only during the synchronous visit.
+void some_net_copy_address(void *addr, uint8_t *out, size_t size) {
+    if (size == sizeof(address)) memcpy(out, addr, size);
 }
 
 int32_t some_net_port(const uint8_t *src, size_t size) {

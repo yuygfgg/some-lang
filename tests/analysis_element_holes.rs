@@ -345,3 +345,87 @@ fn borrowing_an_owned_payload_through_an_array_element_pins_the_array() {
         );
     }
 }
+
+#[test]
+fn independent_moves_through_disjoint_views_restore_both_elements() {
+    let source = r#"
+        fn exchange<T>(a: &mut T, b: &mut T) -> void {
+            let x = move *a;
+            let y = move *b;
+            *a = move y;
+            *b = move x;
+        }
+        fn rearrange<T>(xs: &mut [T], split: usize, index: usize) -> void {
+            let (left, right) = split_at(xs, split);
+            exchange(&mut left[index], &mut right[0]);
+        }
+        fn main() -> void {
+            let @xs = [boxed(1), boxed(2), boxed(2)];
+            rearrange(&mut xs[..], 2, 0);
+            print_i64(*xs[0]); print_i64(*xs[1]); print_i64(*xs[2]);
+        }"#;
+    assert_eq!(accepts_and_runs("disjoint_owners.lang", source), b"221");
+    let inline = source.replace("let @xs =", "let @xs: [Box<i64>; 3] =");
+    assert_eq!(accepts_and_runs("disjoint_inline.lang", &inline), b"221");
+    let generic = format!("struct Wrapped<T> {{ value: T; }}\n{source}")
+        .replace("boxed(1)", "Wrapped { value: boxed(1) }")
+        .replace("boxed(2)", "Wrapped { value: boxed(2) }")
+        .replace("*xs[0]", "*xs[0].value")
+        .replace("*xs[1]", "*xs[1].value")
+        .replace("*xs[2]", "*xs[2].value");
+    assert_eq!(accepts_and_runs("disjoint_record.lang", &generic), b"221");
+
+    for (from, to) in [
+        ("&mut right[0]", "&mut left[index]"),
+        ("let x = move *a;", "let r = &*a; let x = move *a; drop r;"),
+        ("let y = move *b;", "let y = move *a;"),
+        ("*b = move x;", "drop x;"),
+        ("*b = move x;", "*a = move x;"),
+        ("*a = move y;", "let alias = &*a; *a = move y;"),
+        ("rearrange(&mut", "let missing = move xs[1]; rearrange(&mut"),
+    ] {
+        rejects("invalid_disjoint_move.lang", &source.replace(from, to));
+    }
+}
+
+#[test]
+fn disjoint_elements_keep_nested_loans_and_task_obligations() {
+    let source = r#"
+        fn exchange<T>(a: &mut T, b: &mut T) -> void {
+            let x = move *a;
+            let y = move *b;
+            *a = move y;
+            *b = move x;
+        }
+        fn main() -> void {
+            let n = 1;
+            let @xs = ITEMS;
+            let (left, right) = split_at(&mut xs[..], 1);
+            exchange(&mut left[0], &mut right[0]);
+            drop left; drop right;
+            drop n; drop xs;
+        }"#;
+    for items in ["[boxed(&n), boxed(&n)]", "[spawn(|| 1), spawn(|| 2)]"] {
+        rejects("dependent_elements.lang", &source.replace("ITEMS", items));
+    }
+
+    // Even an empty array can gain a loan during the call.
+    rejects(
+        "new_element_loan.lang",
+        r#"
+        fn replace(a: &mut Array<&i64>, b: &mut Array<&i64>, n: &i64) -> void {
+            let x = move *a;
+            let y = move *b;
+            *a = move y;
+            *b = [n];
+        }
+        fn main() -> void {
+            let @xs = [array::<&i64>(), array::<&i64>()];
+            let n = 2;
+            let (left, right) = split_at(&mut xs[..], 1);
+            replace(&mut left[0], &mut right[0], &n);
+            drop left; drop right;
+            drop n; drop xs;
+        }"#,
+    );
+}

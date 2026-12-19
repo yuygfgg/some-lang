@@ -1,0 +1,72 @@
+import /ascii as ascii;
+
+export enum Error { InvalidLength, InvalidByte(usize), NonZeroPaddingBits }
+
+fn alphabet(url: bool) -> &[u8] {
+    if (url) { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" }
+    else { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+}
+
+// After each input byte, keep only the unconsumed low bits.
+fn encode_bytes(data: &[u8], url: bool) -> Array<u8> {
+    let digits = alphabet(url);
+    let @out = array::<u8>();
+    let @pending: u16 = 0;
+    let @bits: u16 = 0;
+    for (b in data) {
+        pending = (pending << 8) | (*b as u16);
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            push(&mut out, digits[(pending >> bits) as usize]);
+            pending = pending & ((1 << bits) - 1);
+        }
+    }
+    if (bits > 0) { push(&mut out, digits[(pending << (6 - bits)) as usize]); }
+    if (!url) {
+        while (len(&out[..]) % 4 != 0) { push(&mut out, 61); }
+    }
+    move out
+}
+
+fn digit(b: u8, digits: &[u8], offset: usize) -> Result<u16, Error> {
+    if (ascii::is_upper(b)) { return Result::Ok((b - 65) as u16); }
+    if (ascii::is_lower(b)) { return Result::Ok((b - 97 + 26) as u16); }
+    if (ascii::is_digit(b)) { return Result::Ok((b - 48 + 52) as u16); }
+    if (b == digits[62]) { return Result::Ok(62); }
+    if (b == digits[63]) { return Result::Ok(63); }
+    Result::Err(Error::InvalidByte(offset))
+}
+
+fn decode_bytes(text: &[u8], url: bool) -> Result<Array<u8>, Error> {
+    let @end = len(text);
+    if (!url) {
+        if (end % 4 != 0) { return Result::Err(Error::InvalidLength); }
+        for (i in 0..2) {
+            if (end == 0 || text[end - 1] != 61) { break; }
+            end -= 1;
+        }
+    }
+    if (end % 4 == 1) { return Result::Err(Error::InvalidLength); }
+
+    let digits = alphabet(url);
+    let @out = array::<u8>();
+    let @pending: u16 = 0;
+    let @bits: u16 = 0;
+    for (i in 0..end) {
+        pending = (pending << 6) | digit(text[i], digits, i)?;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            push(&mut out, (pending >> bits) as u8);
+            pending = pending & ((1 << bits) - 1);
+        }
+    }
+    if (pending != 0) { return Result::Err(Error::NonZeroPaddingBits); }
+    Result::Ok(move out)
+}
+
+export fn encode(data: &[u8]) -> Array<u8> { encode_bytes(data, false) }
+export fn decode(text: &[u8]) -> Result<Array<u8>, Error> { decode_bytes(text, false) }
+export fn encode_url(data: &[u8]) -> Array<u8> { encode_bytes(data, true) }
+export fn decode_url(text: &[u8]) -> Result<Array<u8>, Error> { decode_bytes(text, true) }

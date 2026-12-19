@@ -1,3 +1,5 @@
+import /ascii as ascii;
+import /bytes as bytes;
 export import ./utf8;
 
 // Only this module can construct or mutate an owned UTF-8 string.
@@ -24,16 +26,12 @@ export fn byte_len(s: &String) -> usize = .byte_len { len(as_bytes(s)) }
 
 export fn push_str(s: &mut String, data: &[u8]) -> Result<void, Utf8Error> = .push_str {
     validate(data)?;
-    for (i in 0..len(data)) { push(&mut (*s).bytes, data[i]); }
+    bytes::append(&mut (*s).bytes, data);
     Result::Ok(())
 }
 
 export fn equal(a: &[u8], b: &[u8]) -> bool {
-    if (len(a) != len(b)) { return false; }
-    for (i in 0..len(a)) {
-        if (a[i] != b[i]) { return false; }
-    }
-    true
+    bytes::equal(a, b)
 }
 
 export fn starts_with(data: &[u8], prefix: &[u8]) -> bool {
@@ -42,4 +40,80 @@ export fn starts_with(data: &[u8], prefix: &[u8]) -> bool {
 
 export fn ends_with(data: &[u8], suffix: &[u8]) -> bool {
     len(suffix) <= len(data) && equal(&data[len(data)-len(suffix)..], suffix)
+}
+
+export fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
+    bytes::find(data, needle)
+}
+
+export fn trim(data: &[u8]) -> &[u8] {
+    let @start: usize = 0;
+    let @end = len(data);
+    while (start < end && ascii::is_whitespace(data[start])) { start += 1; }
+    while (start < end && ascii::is_whitespace(data[end - 1])) { end -= 1; }
+    &data[start..end]
+}
+
+export fn split_once(data: &[u8], sep: &[u8]) -> Option<(&[u8], &[u8])> {
+    if (len(sep) == 0) { return Option::None; }
+    match (find(data, sep)) {
+        Option::Some(i) => Option::Some((&data[..i], &data[i + len(sep)..])),
+        Option::None => Option::None,
+    }
+}
+
+// The cursor only lends bytes from the original input. A caller can keep
+// earlier fields while advancing or dropping the cursor.
+export struct Split {
+    private data: &[u8];
+    private sep: &[u8];
+    private lines: bool;
+    private done: bool;
+}
+
+export fn split(data: &[u8], sep: &[u8]) -> Split {
+    Split { data: data, sep: sep, lines: false, done: false }
+}
+
+export fn lines(data: &[u8]) -> Split {
+    Split { data: data, sep: "\n", lines: true, done: false }
+}
+
+impl next<&[u8]>(it: &mut Split) {
+    let data = (*it).data;
+    if ((*it).done || ((*it).lines && len(data) == 0)) { return Option::None; }
+    match (split_once(data, (*it).sep)) {
+        Option::None => {
+            (*it).done = true;
+            Option::Some(data)
+        },
+        Option::Some((head, tail)) => {
+            (*it).data = tail;
+            if ((*it).lines && ends_with(head, "\r")) {
+                return Option::Some(&head[..len(head) - 1]);
+            }
+            Option::Some(head)
+        },
+    }
+}
+
+export fn replace(data: &[u8], old: &[u8], new: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    let @first = true;
+    let @parts = split(data, old);
+    for (part in &mut parts) {
+        if (!first) { bytes::append(&mut out, new); }
+        bytes::append(&mut out, part);
+        first = false;
+    }
+    move out
+}
+
+export fn join_with(parts: &[&[u8]], sep: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    for (i in 0..len(parts)) {
+        if (i != 0) { bytes::append(&mut out, sep); }
+        bytes::append(&mut out, parts[i]);
+    }
+    move out
 }

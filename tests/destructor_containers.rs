@@ -47,6 +47,29 @@ fn run(program: &str, output: &[u8]) {
 }
 
 #[test]
+fn checking_field_construction_does_not_run_the_destructor_early() {
+    run(
+        r#"
+        struct Pair { a: Token; b: Token; }
+        drop(p: &mut Pair) { print("P"); }
+        fn main() -> void {
+            {
+                let @partial: Pair;
+                partial.a.id = 1;
+            }
+            let @complete: Pair;
+            complete.a.id = 2;
+            complete.b.id = 3;
+            let owner = boxed(move complete);
+            print("|");
+            drop owner;
+        }
+        "#,
+        b"1|P23",
+    );
+}
+
+#[test]
 fn shared_payload_lives_until_its_last_handle_is_released() {
     run(
         "fn main() -> void {

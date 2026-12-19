@@ -6,6 +6,8 @@ export struct TcpListener { private fd: io::File; }
 export struct TcpStream { private fd: io::File; }
 export struct UdpSocket { private fd: io::File; }
 export struct Datagram { size: usize; peer: SocketAddr; }
+export enum ResolveError { InvalidName, NotFound, Temporary, Failed, Os(i32) }
+export enum ConnectError { Resolve(ResolveError), Connect(io::IoError) }
 
 fn empty_address() -> SocketAddr {
     SocketAddr { storage: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
@@ -30,6 +32,44 @@ export fn address(ip: &[u8], port: u16) -> Result<SocketAddr, io::IoError> {
     status(unsafe { c::some_net_address(ip, port, &mut addr.storage[..]) })?;
     Result::Ok(move addr)
 }
+
+export fn resolve(host: &[u8], port: u16) -> Result<Array<SocketAddr>, ResolveError> {
+    let @addresses = array::<SocketAddr>();
+    let code = unsafe {
+        c::some_net_resolve(host, port, |raw: c::Address| with (out = &mut addresses) {
+            let @addr = empty_address();
+            unsafe { c::some_net_copy_address(raw, &mut addr.storage[..]); }
+            push(&mut *out, move addr);
+        })
+    };
+    if (code < 0) { return Result::Err(ResolveError::Os(-code)); }
+    match (code) {
+        0 => {
+            if (len(&addresses[..]) == 0) { return Result::Err(ResolveError::NotFound); }
+            Result::Ok(move addresses)
+        },
+        1 => Result::Err(ResolveError::InvalidName),
+        2 => Result::Err(ResolveError::NotFound),
+        3 => Result::Err(ResolveError::Temporary),
+        _ => Result::Err(ResolveError::Failed),
+    }
+}
+
+export fn connect_host(host: &[u8], port: u16) -> Result<TcpStream, ConnectError> {
+    let addresses = match (resolve(host, port)) {
+        Result::Ok(items) => move items,
+        Result::Err(e) => { return Result::Err(ConnectError::Resolve(e)); },
+    };
+    let @last = ConnectError::Resolve(ResolveError::NotFound);
+    for (addr in &addresses[..]) {
+        match (connect(addr)) {
+            Result::Ok(stream) => { return Result::Ok(move stream); },
+            Result::Err(e) => { last = ConnectError::Connect(e); },
+        }
+    }
+    Result::Err(last)
+}
+
 export fn port(addr: &SocketAddr) -> u16 {
     unsafe { c::some_net_port(&(*addr).storage[..]) as u16 }
 }

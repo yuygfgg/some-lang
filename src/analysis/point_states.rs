@@ -202,7 +202,11 @@ impl PointStates {
         let op = &body.operation_at(point)?.kind;
         let mut locals = Vec::new();
         match op {
-            OperationKind::StorageLive(local) if !shape.construction_locals.contains(local) => {
+            OperationKind::StorageLive(local) => {
+                let slot = shape.direct_local_slot(*local)?;
+                if shape.destructor_records.contains_key(&slot) {
+                    return None;
+                }
                 locals.push(Some(*local));
             }
             OperationKind::StorageDead(local)

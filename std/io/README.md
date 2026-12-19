@@ -1,5 +1,6 @@
 # Files and byte streams with `/io`
 
+Use `import /io as io;` for files and byte streams.
 Use `io::stdin()`, `io::stdout()` and `io::stderr()` for the standard
 streams. Use `File` to own a descriptor and `Fd` to borrow one.
 
@@ -10,12 +11,15 @@ streams. Use `File` to own a descriptor and `Fd` to borrow one.
 | [Descriptors and failures](#descriptors-and-failures) | [`Fd`](#fd-struct) · [`File`](#file-struct) · [`IoError`](#ioerror-enum) · [`stdin`](#stdin) · [`stdout`](#stdout) · [`stderr`](#stderr) |
 | [I/O deadlines](#io-deadlines) | [`Deadline`](#deadline-struct) · [`deadline_after_ms`](#deadline_after_ms) · [`no_deadline`](#no_deadline) · [`expired`](#expired) · [`with_deadline`](#with_deadline) |
 | [Open and close files](#open-and-close-files) | [`open_read`](#open_read) · [`create`](#create) · [`append`](#append) · [`descriptor`](#descriptor) · [`close`](#close) |
+| [File position and length](#file-position-and-length) | [`SeekFrom`](#seekfrom-enum) · [`seek`](#seek) · [`position`](#position) · [`length`](#length) · [`set_len`](#set_len) · [`sync_all`](#sync_all) |
+| [Buffered input](#buffered-transfers) | [`BufReader`](#bufreader-struct) · [`buf_reader`](#buf_reader) · [`read_buffered`](#read_buffered) · [`read_line`](#read_line) |
+| [Buffered output](#bufwriter-struct) | [`BufWriter`](#bufwriter-struct) · [`buf_writer`](#buf_writer) · [`write_buffered`](#write_buffered) · [`flush`](#flush) |
 | [Transfer a slice](#transfer-a-slice) | [`read`](#read) · [`read_exact`](#read_exact) · [`write`](#write) · [`write_all`](#write_all) |
 | [Whole streams and paths](#whole-streams-and-paths) | [`copy`](#copy) · [`read_to_end`](#read_to_end) · [`read_file`](#read_file) · [`write_file`](#write_file) |
 | [Readiness and native descriptors](#readiness-and-native-descriptors) | [`wait_readable`](#wait_readable) · [`wait_writable`](#wait_writable) · [`FdSlot`](#fdslot-type) · [`acquire`](#acquire) · [`some_fd_store`](#some_fd_store) · [`raw_fd`](#raw_fd) |
 | [Byte helpers](#byte-helpers) | [`some_async_fd_write`](#some_async_fd_write) · [`count`](#count) · [`stdout_write_all`](#stdout_write_all) · [`write_all_with`](#write_all_with) |
 
-[Copy standard input](#copy) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
+[Copy standard input](#copy) · [Files and directories](../fs/README.md) · [Standard library](../README.md) · [Input, output and pipelines](../../skills/some-lang/references/07-io.md)
 
 ## Descriptors and failures
 
@@ -216,6 +220,296 @@ Close a file explicitly and report the result.
 **Returns** — `Ok(())` once closed. The owner cannot be reused.
 
 **Errors** — `Os(code)` on close failure. Cleanup does not retry this close.
+
+[Quick lookup](#quick-lookup)
+
+## File position and length
+
+These operations borrow an open [`File`](#file-struct). The runtime
+submits each operation to a file worker and can park the caller until
+completion. The operations have no I/O deadline. A cancellation request
+does not interrupt a pending system call.
+
+### `SeekFrom` enum
+
+Choose a reference point and a signed offset in bytes.
+
+`enum SeekFrom { Start(i64), Current(i64), End(i64) }`
+
+**Variants**
+- `Start(i64)` — Offset from the start. Use a nonnegative value.
+- `Current(i64)` — Offset from the current position.
+- `End(i64)` — Offset from the end. Use a negative value to move back into the file.
+
+### `seek`
+
+Set the position for subsequent transfers.
+
+`fn seek(file: &File, from: SeekFrom) -> Result<i64, IoError>`
+
+**Args**
+- `file` — An open seekable file.
+- `from` — A [`SeekFrom`](#seekfrom-enum) reference point and byte offset.
+
+**Returns** — The new byte position from the start. All views of the
+file share the position. Seeking past the end does not extend the file.
+In append mode each write still goes to the end.
+
+**Errors** — `Os(code)` for a negative final position, an offset outside
+the supported range or a descriptor that does not support seeking.
+
+### `position`
+
+Read the current file position.
+
+`fn position(file: &File) -> Result<i64, IoError>`
+
+**Args**
+- `file` — An open seekable file.
+
+**Returns** — The current byte offset from the start.
+
+**Errors** — Same as [`seek`](#seek) with `SeekFrom::Current(0)`.
+
+### `length`
+
+Read a file's size without moving its position.
+
+`fn length(file: &File) -> Result<i64, IoError>`
+
+**Args**
+- `file` — An open file.
+
+**Returns** — The byte length for a regular file. Other file types
+report the OS value of `st_size`.
+
+**Errors** — `Os(code)` if the OS cannot read the attributes.
+
+### `set_len`
+
+Truncate or extend an open file.
+
+`fn set_len(file: &File, length: i64) -> Result<void, IoError>`
+
+**Args**
+- `file` — A writable regular file.
+- `length` — New length in bytes, at least zero.
+
+**Effect** — Discards bytes beyond a shorter length. New bytes read as
+zero after extension. The current position stays unchanged, even if it
+is now past the end.
+
+**Errors** — `Os(code)` for an invalid length, a read-only descriptor
+or a failed resize.
+
+### `sync_all`
+
+Request a filesystem sync for an open file.
+
+`fn sync_all(file: &File) -> Result<void, IoError>`
+
+**Args**
+- `file` — The file to sync. Call [`flush`](#flush) first if a buffered
+  writer holds pending output.
+
+**Effect** — Waits for the system `fsync` call to finish. This call
+does not sync the parent directory.
+
+**Errors** — `Os(code)` if the filesystem reports a failure or the
+descriptor does not support this operation.
+
+**Example — replace a suffix and truncate the file**
+
+Run this example in an empty directory. It creates or replaces `record`.
+
+```some-lang
+import /io as io;
+import /unwrap;
+
+fn main() -> void {
+    let file = io::create("record").unwrap();
+    let fd = io::descriptor(&file);
+    io::write_all(fd, "old data").unwrap();
+    let _ = io::seek(&file, io::SeekFrom::Start(4)).unwrap();
+    io::write_all(fd, "id").unwrap();
+    io::set_len(&file, io::position(&file).unwrap()).unwrap();
+    io::sync_all(&file).unwrap();
+    print_i64(io::length(&file).unwrap());
+    print("\n");
+}
+```
+
+```output
+6
+```
+
+[Quick lookup](#quick-lookup)
+
+## Buffered transfers
+
+A reader or writer retains the descriptor and an exclusive borrow of the
+workspace. Keep the file open until the buffer owner goes out of scope.
+Do not interleave direct transfers or seeks with buffered operations on
+the same descriptor. A read can fetch extra bytes. A write can leave
+bytes in memory. The descriptor's [deadline](#with_deadline) applies
+when an operation accesses the descriptor.
+
+### `BufReader` struct
+
+A cursor over unread input in a caller-supplied workspace.
+Dropping the cursor discards any unread bytes it fetched.
+
+### `buf_reader`
+
+Start a buffered reader.
+
+`fn buf_reader(fd: Fd, buffer: &mut [u8]) -> Result<BufReader, IoError>`
+
+**Args**
+- `fd` — A readable descriptor view.
+- `buffer` — A nonempty workspace for input.
+
+**Returns** — A reader with an empty buffer. The first read fills it.
+
+**Errors** — `EmptyBuffer` for a zero-length workspace.
+
+### `read_buffered`
+
+Copy available bytes from a reader.
+
+`fn read_buffered(reader: &mut BufReader, dst: &mut [u8]) -> Result<usize, IoError>`
+
+**Args**
+- `reader` — The cursor to advance.
+- `dst` — The output slice. An empty slice skips the read.
+
+**Returns** — The number of bytes copied to the start of `dst`. This
+call refills the buffer at most once. A short read can leave more bytes
+in the stream. Zero for a nonempty destination means the underlying
+read returned zero.
+
+**Errors** — A [`read`](#read) error when refilling the buffer.
+
+### `read_line`
+
+Read one line as owned bytes.
+
+`fn read_line(reader: &mut BufReader) -> Result<Option<Array<u8>>, IoError>`
+
+**Args**
+- `reader` — The cursor to advance through the next LF or end of input.
+
+**Returns** — `Some(line)` without the LF or CRLF terminator. An empty
+line gives `Some` with zero bytes. A final unterminated line keeps all
+remaining bytes, including a final CR. `None` means the stream ended
+before a new line started. A long line can allocate more than the
+workspace size. Use [`read_buffered`](#read_buffered) to bound memory.
+
+**Errors** — A [`read`](#read) error discards the partial line.
+The cursor cannot replay bytes already consumed.
+
+**Example — handle a line split across refills**
+
+```some-lang
+import /io as io;
+import /unwrap;
+
+fn main() -> void {
+    let @buf: [u8; 2] = [0, 0];
+    let @reader = io::buf_reader(io::stdin(), &mut buf[..]).unwrap();
+    let @initial: [u8; 1] = [0];
+    let n = io::read_buffered(&mut reader, &mut initial[..]).unwrap();
+    print(&initial[..n]);
+    while (true) {
+        match (io::read_line(&mut reader).unwrap()) {
+            Option::Some(line) => { print(&line[..]); print("\n"); },
+            Option::None => { break; },
+        }
+    }
+}
+```
+
+```stdin
+alpha
+beta
+```
+
+```output
+alpha
+beta
+```
+
+### `BufWriter` struct
+
+A cursor over output pending in a caller-supplied workspace.
+Call [`flush`](#flush) before dropping the writer. Drop discards pending
+bytes without writing them.
+
+### `buf_writer`
+
+Start a buffered writer.
+
+`fn buf_writer(fd: Fd, buffer: &mut [u8]) -> Result<BufWriter, IoError>`
+
+**Args**
+- `fd` — A writable descriptor view.
+- `buffer` — A nonempty workspace for output.
+
+**Returns** — A writer with no pending bytes.
+
+**Errors** — `EmptyBuffer` for a zero-length workspace.
+
+### `write_buffered`
+
+Accept a slice into a writer and flush when space runs out.
+
+`fn write_buffered(writer: &mut BufWriter, src: &[u8]) -> Result<void, IoError>`
+
+**Args**
+- `writer` — The cursor to advance.
+- `src` — Bytes to transfer. The call borrows them only until return.
+
+**Effect** — Accepts the full slice on success. The last buffer can
+remain pending even when full.
+
+**Errors** — A [`flush`](#flush) error can leave part of `src` written,
+part buffered and part unprocessed. Repeating the full input can
+duplicate bytes.
+
+### `flush`
+
+Transfer all pending bytes to the underlying descriptor.
+
+`fn flush(writer: &mut BufWriter) -> Result<void, IoError>`
+
+**Args**
+- `writer` — The cursor to drain.
+
+**Effect** — Repeats short writes until the buffer is empty. Use
+[`sync_all`](#sync_all) to request a filesystem sync.
+
+**Errors** — A [`write`](#write) error or `WriteZero` if the transfer
+stops making progress. The buffer retains only the pending suffix.
+Retrying `flush` resumes there.
+
+**Example — combine several small writes**
+
+```some-lang
+import /io as io;
+import /unwrap;
+
+fn main() -> void {
+    let @buf: [u8; 4] = [0, 0, 0, 0];
+    let @writer = io::buf_writer(io::stdout(), &mut buf[..]).unwrap();
+    io::write_buffered(&mut writer, "a=").unwrap();
+    io::write_buffered(&mut writer, "42\n").unwrap();
+    io::flush(&mut writer).unwrap();
+}
+```
+
+```output
+a=42
+```
 
 [Quick lookup](#quick-lookup)
 

@@ -6,6 +6,10 @@ export extern "C" fn sl_std_deadline_after_ms(delay: u32) -> u64 no_park model {
 export extern "C" fn sl_std_deadline_expired(deadline: u64) -> bool no_park model { model_unknown::<bool>() }
 export extern "C" fn sl_std_fd_open(path: &[u8], mode: i32) -> i32 model { model_unknown::<i32>() }
 export extern "C" fn sl_std_fd_close(fd: i32) -> i32 model { model_unknown::<i32>() }
+export extern "C" fn sl_std_fd_seek(fd: i32, offset: i64, from: i32) -> i64 model { model_unknown::<i64>() }
+export extern "C" fn sl_std_fd_length(fd: i32) -> i64 model { model_unknown::<i64>() }
+export extern "C" fn sl_std_fd_set_len(fd: i32, length: i64) -> i32 model { model_unknown::<i32>() }
+export extern "C" fn sl_std_fd_sync_all(fd: i32) -> i32 model { model_unknown::<i32>() }
 export extern "C" fn sl_std_fd_read(fd: i32, dst: &mut [u8], deadline: u64) -> i64 model {
     let @n: usize = 0;
     while (n < len(&*dst)) {

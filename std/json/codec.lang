@@ -2,7 +2,7 @@ import /string as str;
 export import ./scan;
 import /fmt/decimal as decimal;
 import /fmt/float as floats;
-import ./number as num;
+import /num as num;
 
 export interface<T> fn encode(v: &T, out: &mut Array<u8>) -> Result<void, Error>;
 export interface<T> fn decode(c: &mut Cursor) -> Result<T, Error>;
@@ -79,39 +79,15 @@ impl encode(v: &f32, out: &mut Array<u8>) {
     floating(out, bits as u64, 23, 8)
 }
 impl encode(v: &f64, out: &mut Array<u8>) { floating(out, bit_cast(*v), 52, 11) }
-impl decode(c: &mut Cursor) -> Result<f32, Error> {
-    let bits = num::float_bits(c, 23, 8)? as u32;
-    Result::Ok(bit_cast(bits))
-}
-impl decode(c: &mut Cursor) -> Result<f64, Error> {
-    let bits = num::float_bits(c, 52, 11)?;
-    Result::Ok(bit_cast(bits))
-}
 
-fn read_signed(c: &mut Cursor, min: i64, max: i64) -> Result<i64, Error> {
+// The JSON scanner enforces the wire syntax before target-type conversion.
+fn read_number<T: num::from_decimal>(c: &mut Cursor, integer: bool) -> Result<T, Error> {
     space(&mut *c);
     let range = error(&*c, Kind::OutOfRange);
-    match (parse_i64(number(c, true)?)) {
-        Result::Ok(n) => {
-            if (n < min || n > max) { return Result::Err(range); }
-            Result::Ok(n)
-        },
+    match (num::parse::<T>(number(c, integer)?)) {
+        Result::Ok(n) => Result::Ok(move n),
         Result::Err(_) => Result::Err(range),
     }
-}
-
-fn read_unsigned(c: &mut Cursor, max: u64) -> Result<u64, Error> {
-    space(&mut *c);
-    let range = error(&*c, Kind::OutOfRange);
-    let token = number(c, true)?;
-    if (token[0] == 45) { return Result::Err(range); }
-    let @n: u64 = 0;
-    for (b in token) {
-        let digit = (*b - 48) as u64;
-        if (n > (max - digit) / 10) { return Result::Err(range); }
-        n = n * 10 + digit;
-    }
-    Result::Ok(n)
 }
 
 impl encode(v: &i8, out: &mut Array<u8>) { signed(*v as i64, out) }
@@ -124,15 +100,17 @@ impl encode(v: &u32, out: &mut Array<u8>) { unsigned(*v as u64, out) }
 impl encode(v: &u64, out: &mut Array<u8>) { unsigned(*v, out) }
 impl encode(v: &usize, out: &mut Array<u8>) { unsigned(*v as u64, out) }
 
-impl decode(c: &mut Cursor) -> Result<i8, Error> { Result::Ok(read_signed(c, -128, 127)? as i8) }
-impl decode(c: &mut Cursor) -> Result<i16, Error> { Result::Ok(read_signed(c, -32768, 32767)? as i16) }
-impl decode(c: &mut Cursor) -> Result<i32, Error> { Result::Ok(read_signed(c, -2147483648, 2147483647)? as i32) }
-impl decode(c: &mut Cursor) -> Result<i64, Error> { read_signed(c, -9223372036854775808, 9223372036854775807) }
-impl decode(c: &mut Cursor) -> Result<u8, Error> { Result::Ok(read_unsigned(c, 255)? as u8) }
-impl decode(c: &mut Cursor) -> Result<u16, Error> { Result::Ok(read_unsigned(c, 65535)? as u16) }
-impl decode(c: &mut Cursor) -> Result<u32, Error> { Result::Ok(read_unsigned(c, 4294967295)? as u32) }
-impl decode(c: &mut Cursor) -> Result<u64, Error> { read_unsigned(c, 18446744073709551615) }
-impl decode(c: &mut Cursor) -> Result<usize, Error> { Result::Ok(read_unsigned(c, 18446744073709551615)? as usize) }
+impl decode(c: &mut Cursor) -> Result<i8, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<i16, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<i32, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<i64, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<u8, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<u16, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<u32, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<u64, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<usize, Error> { read_number(c, true) }
+impl decode(c: &mut Cursor) -> Result<f32, Error> { read_number(c, false) }
+impl decode(c: &mut Cursor) -> Result<f64, Error> { read_number(c, false) }
 
 impl<T: encode> encode(v: &Option<T>, out: &mut Array<u8>) {
     match (v) {

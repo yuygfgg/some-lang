@@ -331,18 +331,14 @@ The same analysis follows references stored in updated arguments and closure cap
 
 ## 2.9 Replacing the Value an Exclusive Reference Points To
 
-`replace` moves the old value out, writes a new value in, and returns the old value to the caller. The following example uses it to replace an array stored in a `Box`. Moving the `Box` itself only moves the handle that owns the storage, whereas moving `*p` extracts the value from that storage.
+[`mem::replace`](../../../std/mem/README.md#replace) writes a new value into an initialized location and returns the previous value. The caller supplies the replacement before the operation moves the old value. Neither value runs its destructor during the transfer.
 
 ```some-lang
-fn replace<T>(slot: &mut T, next: T) -> T {
-    let old = move *slot;
-    *slot = move next;
-    move old
-}
+import /mem as mem;
 
 fn main() -> void {
     let @p = boxed([1, 2]);
-    let old = replace(&mut *p, [9]);
+    let old = mem::replace(&mut *p, [9]);
     let now = unbox(move p);
     print_i64(old[1] + now[0]);
     print("\n");
@@ -353,7 +349,7 @@ fn main() -> void {
 11
 ```
 
-`p` owns a `Box` that stores an array. In the call `replace(&mut *p, [9])`, the parameter `slot` points to this array. The first statement moves the old array `[1, 2]` into `old`, leaving the location that `slot` points to temporarily vacant. The second statement writes the new array `[9]` into that location, and the final expression returns the old array to the caller. The final sum is the old array's second element, 2, plus the new array's first element, 9.
+The box keeps its allocation. The call returns the array `[1, 2]` and stores `[9]` in the box. The final sum uses the second element of the old array and the first element of the new array.
 
 An ordinary `&mut T` allows a function to move the pointed-to value out temporarily. Every normal return, including `Err`, must leave a complete value there. The caller can rely on initialization even though the contents have changed. If `T` itself holds references, the old dependencies travel with the result and the incoming ones go into `*slot`.
 
@@ -394,7 +390,11 @@ fn main() -> void {
 
 Early return and explicit `drop` each run cleanup once, while the move itself does not. A top-level `drop` is declared in the same module as the struct or enum, at most one per type, with a single `&mut` parameter and no return type. A generic destructor can be written as `drop<T>(v: &mut Guard<T>) { ... }` to cover all instantiations.
 
-A complete object first runs its destructor body in place and then cleans up its fields. Fields of a complete object cannot be moved out individually, and the destructor receiver cannot be moved. A partially initialized object cleans up only the members that are ready. To report release errors, provide a separate explicit close function returning a `Result`. `abort()` terminates immediately without running destructors.
+A complete object first runs its destructor body in place and then cleans up its fields. A partially initialized object cleans up only the members that are ready.
+
+For a type with a destructor, a plain move or explicit drop of a field would leave an incomplete object. Use `mem::replace(&mut object.field, move next)` to retrieve the field. For an option, [`mem::take`](../../../std/mem/README.md#take) leaves `Option::None` in the field. The checker rejects moving or replacing the active destructor receiver itself.
+
+To report release errors, provide a separate explicit close function returning a `Result`. `abort()` terminates immediately without running destructors.
 
 ## 2.11 Exercise: Choose Parameter Types for Image-Processing Functions
 

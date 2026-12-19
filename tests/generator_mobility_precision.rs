@@ -52,22 +52,90 @@ fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
         }
     "#;
     assert_eq!(run("shared_yield.lang", source), b"3");
-    for (drop, origin) in [("drop g;", "&(*xs)[0]"), ("drop xs;", "&xs")] {
-        let changed = source.replace(
-            "print_i64(*child)",
-            &format!("{{ {drop} print_i64(*child); }}"),
+    // The external array owns the elements, so dropping the generator
+    // cannot invalidate the yielded shared reference.
+    let early = source.replace("print_i64(*child)", "{ drop g; print_i64(*child); }");
+    assert_eq!(run("drop_source_cursor.lang", &early), b"3");
+
+    let changed = source.replace("print_i64(*child)", "{ drop xs; print_i64(*child); }");
+    let program = compile("destroy_lender.lang", &changed);
+    let errors = analyze_main(&program, &AnalysisLimits::default()).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(
+        error.code,
+        DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)
+    );
+    assert_eq!(
+        program.sources.span_text(error.related[0].span),
+        Some("&xs")
+    );
+}
+
+#[test]
+fn collected_shared_subslices_outlive_the_frame_and_retain_the_input() {
+    let source = r#"
+        import /iter;
+        gen parts(xs: &[u8]) -> &[u8] { yield &xs[..1]; yield &xs[1..]; }
+        fn main() -> void {
+            let @data: Array<u8> = [65, 66];
+            let fields = parts(&data[..]).collect();
+            print(fields[0]);
+            print(fields[1]);
+            drop fields;
+            data[0] = 42;
+        }
+    "#;
+    assert_eq!(run("retained_subslices.lang", source), b"AB");
+    for operation in ["drop data;", "data[0] = 42;"] {
+        let invalid = source.replace("drop fields;\n            data[0] = 42;", operation);
+        let errors = reject("invalidate_collected_input.lang", &invalid);
+        let start = invalid.find(operation).unwrap();
+        let span = start..start + operation.len();
+        assert!(
+            errors
+                .iter()
+                .any(|e| span.contains(&(e.primary.start as usize))),
+            "{errors:?}"
         );
-        let program = compile("destroy_lender.lang", &changed);
-        let errors = analyze_main(&program, &AnalysisLimits::default()).unwrap_err();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        let error = &errors[0];
-        assert_eq!(
-            error.code,
-            DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)
+    }
+}
+
+#[test]
+fn shared_yields_keep_frame_storage_and_exclusive_ancestors_protected() {
+    for (definition, constructor) in [
+        ("gen g() -> &i64 { let x = 7; yield &x; }", "g()"),
+        (
+            "gen g(xs: Array<u8>) -> &[u8] { yield &xs[..]; }",
+            "g([1, 2])",
+        ),
+        (
+            "gen g(xs: &mut [u8]) -> &[u8] { yield &xs[..]; xs[0] = 1; }",
+            "g(&mut data[..])",
+        ),
+        (
+            "gen inner() -> &i64 { let x = 7; yield &x; }
+             gen g() -> &i64 { let @it = inner(); for (x in &mut it) { yield x; } }",
+            "g()",
+        ),
+    ] {
+        let source = format!(
+            "{definition}
+             fn main() -> void {{
+                 let @data: Array<u8> = [1, 2];
+                 let @it = {constructor};
+                 let first = it.next();
+                 let second = it.next();
+                 drop first;
+             }}"
         );
-        assert_eq!(
-            program.sources.span_text(error.related[0].span),
-            Some(origin)
+        let errors = reject("blocked_shared_resume.lang", &source);
+        assert!(
+            errors.iter().any(|e| {
+                e.code == DiagnosticCode::Capability(CapabilityCode::GeneratorBorrow)
+                    && e.primary.start as usize == source.rfind("it.next()").unwrap()
+            }),
+            "{errors:?}"
         );
     }
 }

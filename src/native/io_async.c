@@ -14,24 +14,34 @@
 #include <time.h>
 #include <unistd.h>
 
-static uint64_t uptime_ns(void) {
+static struct timespec read_clock(clockid_t clock) {
+    struct timespec value;
+    if (clock_gettime(clock, &value) != 0) abort();
+    return value;
+}
+
+int64_t some_time_unix_ms(void) {
+    struct timespec now = read_clock(CLOCK_REALTIME);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+uint64_t some_time_monotonic_ns(void) {
 #ifdef __APPLE__
     // Use the same clock as dispatch_time(DISPATCH_TIME_NOW, ...).
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();
+    struct timespec now = read_clock(CLOCK_MONOTONIC);
     return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 #endif
 }
 
 uint64_t sl_std_deadline_after_ms(uint32_t delay) {
-    uint64_t deadline = uptime_ns() + (uint64_t)delay * 1000000;
+    uint64_t deadline = some_time_monotonic_ns() + (uint64_t)delay * 1000000;
     return deadline ? deadline : 1;
 }
 
 uint64_t sl_io_remaining_ns(uint64_t deadline) {
-    uint64_t now = uptime_ns();
+    uint64_t now = some_time_monotonic_ns();
     return deadline > now ? deadline - now : 0;
 }
 
@@ -55,6 +65,25 @@ void sl_io_file_operation(void *context) {
     case SL_IO_CLOSE: result = some_fd_close(r->fd); break;
     case SL_IO_READ:  result = some_fd_read(r->fd, r->bytes, r->size); break;
     case SL_IO_WRITE: result = some_fd_write(r->fd, r->bytes, r->size); break;
+    case SL_IO_SEEK: {
+        off_t pos = lseek(r->fd, r->offset, r->whence);
+        result = pos == (off_t)-1 ? -errno : pos;
+        break;
+    }
+    case SL_IO_LENGTH: {
+        struct stat st;
+        result = fstat(r->fd, &st) < 0 ? -errno : st.st_size;
+        break;
+    }
+    case SL_IO_TRUNCATE:
+    case SL_IO_SYNC: {
+        int rc;
+        do {
+            rc = r->kind == SL_IO_SYNC ? fsync(r->fd) : ftruncate(r->fd, r->offset);
+        } while (rc < 0 && errno == EINTR);
+        result = rc < 0 ? -errno : 0;
+        break;
+    }
     case SL_IO_READABLE:
     case SL_IO_WRITABLE: {
         struct pollfd fd = { .fd = r->fd, .events = r->kind == SL_IO_READABLE ? POLLIN : POLLOUT };
@@ -112,7 +141,16 @@ enum sl_io_dispatch sl_io_begin(sl_io_request *r, bool *socket) {
     }
     // A blocking open may need a FIFO peer still in the submission queue.
     if (r->kind == SL_IO_OPEN) return SL_IO_PEER;
-    if (r->kind == SL_IO_CLOSE) return SL_IO_FILE;
+    switch (r->kind) {
+    case SL_IO_CLOSE:
+    case SL_IO_SEEK:
+    case SL_IO_LENGTH:
+    case SL_IO_TRUNCATE:
+    case SL_IO_SYNC:
+        return SL_IO_FILE;
+    default:
+        break;
+    }
     struct stat st;
     if (fstat(r->fd, &st) < 0) {
         sl_io_complete(r, -errno);

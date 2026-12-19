@@ -169,6 +169,8 @@ fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Resul
     for file in [
         "stack_runtime.h",
         "scheduler.h",
+        "process.h",
+        "process.c",
         "events.h",
         "events.c",
         "some_event.h",

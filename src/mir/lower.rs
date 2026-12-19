@@ -5266,6 +5266,34 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             declared_result_term
         };
 
+        if intrinsic_kind == Some(IntrinsicKind::MemReplace) {
+            // Both arguments are already evaluated. Use one place for both
+            // accesses so no user operation can observe the vacant target.
+            let reference = arguments[0]
+                .operand
+                .as_local()
+                .expect("materialized reference");
+            let incoming = arguments[1].operand.as_local().expect("materialized value");
+            let base = self.direct_place(reference);
+            let slot = self.project_place(base, Projection::Dereference);
+            let value = self.direct_place(incoming);
+            let (local, result) = self.new_temp(result_term.clone(), call.span);
+            for (source, destination) in [(slot, result), (value, slot)] {
+                self.builder.emit_concrete(
+                    call.span,
+                    OperationKind::Move {
+                        source,
+                        destination,
+                    },
+                );
+            }
+            self.emit_drop(reference, CleanupReason::Temporary, call.span);
+            return Value {
+                operand: Operand::Local(local),
+                ty: result_term,
+            };
+        }
+
         let point = self.builder.current_terminator_point();
         let continuation = self.builder.alloc_block(call.span);
         let site = CallSiteId::from_u32(self.next_call_site);

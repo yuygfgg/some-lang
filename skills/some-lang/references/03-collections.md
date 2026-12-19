@@ -239,4 +239,50 @@ When comparing and printing, use `&(*row).key[..]` to borrow the bytes in the re
 
 **Exercise** Change `equal` to determine whether one byte string is a prefix of another. The empty prefix matches every input, and a prefix longer than the input returns `false` directly. When comparing, the loop bound should be the prefix length.
 
+### Using a library collection
+
+The frequency table above scans every entry until it finds the key.
+For a larger table, use `Map<Array<u8>, i64>` from `/collections`.
+The map owns each key. It can look up a word with a borrowed byte slice.
+
+**Example — reuse a buffer after recording a word**
+
+The first call stores a copy of `red`. The next line changes the buffer
+to `bed`. A lookup for `red` still finds the original entry. `get_mut`
+returns a [matching count or `None`](04-results.md). Only the `None`
+branch needs to copy the word.
+
+```some-lang
+import /collections;
+import /unwrap;
+
+fn record(counts: &mut Map<Array<u8>, i64>, word: &[u8]) -> void {
+    match ((*counts).get_mut(word)) {
+        Option::Some(n) => { *n += 1; },
+        Option::None => { let _ = (*counts).insert(copy(word), 1); },
+    }
+}
+
+fn main() -> void {
+    let @counts = map::<Array<u8>, i64>();
+    let @buffer = copy("red");
+    record(&mut counts, &buffer[..]);
+    buffer[0] = "b"[0];
+    record(&mut counts, &buffer[..]);
+    record(&mut counts, "red");
+    print_i64(*counts.get("red").unwrap());
+    print(" ");
+    print_i64(*counts.get("bed").unwrap());
+    print("\n");
+}
+```
+
+```output
+2 1
+```
+
+See `std/collections/maps.md` for text keys and borrowed queries. Use
+`Set<T>` to keep distinct items. Use `Deque<T>` for a queue or
+`BinaryHeap<T>` to process items by priority.
+
 [Previous chapter](02-ownership.md) · [Next chapter · Data Types and Error Handling](04-results.md) · [Contents](../SKILL.md)

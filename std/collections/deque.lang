@@ -1,0 +1,140 @@
+// The live slots form a circular run of count entries starting at head.
+export struct Deque<T> {
+    private slots: Array<Option<T>>;
+    private head: usize;
+    private count: usize;
+}
+
+export fn deque<T>() -> Deque<T> {
+    Deque { slots: array::<Option<T>>(), head: 0, count: 0 }
+}
+
+export fn deque_from<T>(items: Array<T>) -> Deque<T> {
+    let @slots = array::<Option<T>>();
+    for (item in move items) { push(&mut slots, Option::Some(move item)); }
+    let count = len(&slots[..]);
+    Deque { slots: move slots, head: 0, count: count }
+}
+
+export fn deque_len<T>(q: &Deque<T>) -> usize = .len { (*q).count }
+
+export fn deque_is_empty<T>(q: &Deque<T>) -> bool = .is_empty { (*q).count == 0 }
+
+export fn deque_clear<T>(q: &mut Deque<T>) -> void = .clear {
+    clear(&mut (*q).slots);
+    (*q).head = 0;
+    (*q).count = 0;
+}
+
+fn physical<T>(q: &Deque<T>, i: usize) -> usize {
+    let tail = len(&(*q).slots[..]) - (*q).head;
+    if (i < tail) { (*q).head + i } else { i - tail }
+}
+
+// Keep the array length fixed and transfer the item's loans to the caller.
+fn take_slot<T>(slots: &mut Array<Option<T>>, index: usize) -> Option<T> {
+    let item = move slots[index];
+    slots[index] = Option::None;
+    move item
+}
+
+fn make_room<T>(q: &mut Deque<T>) -> void {
+    let n = len(&(*q).slots[..]);
+    if ((*q).count < n) { return; }
+    // Double the ring. Move the wrapped prefix behind the old tail.
+    for (i in 0..(*q).head) {
+        let item = take_slot(&mut (*q).slots, i);
+        push(&mut (*q).slots, move item);
+    }
+    let extra: usize = if (n == 0) { 4 } else { n };
+    for (i in (*q).head..extra) { push(&mut (*q).slots, Option::None); }
+}
+
+export fn deque_push_front<T>(q: &mut Deque<T>, item: T) -> void = .push_front {
+    make_room(q);
+    let first = if ((*q).head == 0) { len(&(*q).slots[..]) } else { (*q).head };
+    (*q).head = first - 1;
+    (*q).slots[(*q).head] = Option::Some(move item);
+    (*q).count += 1;
+}
+
+export fn deque_push_back<T>(q: &mut Deque<T>, item: T) -> void = .push_back {
+    make_room(q);
+    let end = physical(&*q, (*q).count);
+    (*q).slots[end] = Option::Some(move item);
+    (*q).count += 1;
+}
+
+export fn deque_pop_front<T>(q: &mut Deque<T>) -> Option<T> = .pop_front {
+    if ((*q).count == 0) { return Option::None; }
+    let first = (*q).head;
+    (*q).head = physical(&*q, 1);
+    (*q).count -= 1;
+    take_slot(&mut (*q).slots, first)
+}
+
+export fn deque_pop_back<T>(q: &mut Deque<T>) -> Option<T> = .pop_back {
+    if ((*q).count == 0) { return Option::None; }
+    (*q).count -= 1;
+    let last = physical(&*q, (*q).count);
+    take_slot(&mut (*q).slots, last)
+}
+
+export fn deque_get<T>(q: &Deque<T>, i: usize) -> Option<&T> = .get {
+    if (i >= (*q).count) { return Option::None; }
+    match (&(*q).slots[physical(q, i)]) {
+        Option::Some(item) => Option::Some(item),
+        Option::None => abort(),
+    }
+}
+
+export fn deque_get_mut<T>(q: &mut Deque<T>, i: usize) -> Option<&mut T> = .get_mut {
+    if (i >= (*q).count) { return Option::None; }
+    let slot = physical(&*q, i);
+    match (&mut (*q).slots[slot]) {
+        Option::Some(item) => Option::Some(move item),
+        Option::None => abort(),
+    }
+}
+
+export fn deque_front<T>(q: &Deque<T>) -> Option<&T> = .front { deque_get(q, 0) }
+
+export fn deque_front_mut<T>(q: &mut Deque<T>) -> Option<&mut T> = .front_mut { deque_get_mut(q, 0) }
+
+export fn deque_back<T>(q: &Deque<T>) -> Option<&T> = .back {
+    if ((*q).count == 0) { return Option::None; }
+    deque_get(q, (*q).count - 1)
+}
+
+export fn deque_back_mut<T>(q: &mut Deque<T>) -> Option<&mut T> = .back_mut {
+    if ((*q).count == 0) { return Option::None; }
+    let i = (*q).count - 1;
+    deque_get_mut(q, i)
+}
+
+export gen deque_iter<T>(q: &Deque<T>) -> &T = .iter {
+    for (i in 0..(*q).count) {
+        match (deque_get(q, i)) {
+            Option::Some(item) => { yield item; },
+            Option::None => abort(),
+        }
+    }
+}
+
+export gen deque_iter_mut<T>(q: &mut Deque<T>) -> &mut T = .iter_mut {
+    for (i in 0..(*q).count) {
+        match (deque_get_mut(q, i)) {
+            Option::Some(item) => { yield move item; },
+            Option::None => abort(),
+        }
+    }
+}
+
+export gen deque_into_iter<T>(@q: Deque<T>) -> T = .into_iter {
+    while (true) {
+        match (deque_pop_front(&mut q)) {
+            Option::Some(item) => { yield move item; },
+            Option::None => { break; },
+        }
+    }
+}

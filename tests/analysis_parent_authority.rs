@@ -429,3 +429,50 @@ fn a_reborrow_can_outlive_the_descriptor_but_keeps_the_referent_alive() {
         b"7"
     );
 }
+
+#[test]
+fn the_implicit_callable_borrow_excludes_a_live_reader_of_the_enclosing_value() {
+    let source = r#"
+        struct Counter { next: fn() -> i64; limit: i64; }
+        fn work(c: &mut Counter) -> void {
+            let reader = &*c;
+            print_i64((*c).next());
+            print_i64((*reader).limit);
+        }
+        fn main() -> void {
+            let @c = Counter { next: || with (n = 0) { n += 1; n }, limit: 5 };
+            work(&mut c);
+        }
+    "#;
+    rejects("borrowed_callback.lang", source);
+    assert!(matches!(
+        run_without_check("borrowed_callback.lang", source),
+        ExecutionOutcome::ResourceViolation { .. }
+    ));
+    let disjoint = source
+        .replace("&*c;", "&(*c).limit;")
+        .replace("(*reader).limit", "*reader");
+    assert_eq!(accepts_and_runs("sibling.lang", &disjoint), b"15");
+}
+
+#[test]
+fn split_at_on_an_array_field_preserves_disjoint_reborrows() {
+    let source = r#"
+        struct Buffer { data: Array<Box<i64>>; }
+        fn work(b: &mut Buffer) -> void {
+            let (left, right) = split_at(&mut (*b).data[..], 1);
+            let x = &mut left[0];
+            let y = &mut right[0];
+            **x += 1;
+            **y += 2;
+        }
+        fn main() -> void {
+            let @b = Buffer { data: [boxed(3), boxed(5)] };
+            work(&mut b);
+            print_i64(*b.data[0]);
+            print_i64(*b.data[1]);
+        }
+    "#;
+    assert_eq!(accepts_and_runs("split_field.lang", source), b"47");
+    rejects("overlap.lang", &source.replace("right[0]", "left[0]"));
+}

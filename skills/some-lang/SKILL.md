@@ -48,24 +48,43 @@ If the device sends data continuously through a pipe, the scope of the statistic
 
 | Module | Purpose |
 | --- | --- |
+| `/algorithm` | Search, sort and reverse slices |
+| `/ascii` | Classify and convert ASCII bytes |
+| `/bytes` | Copy, compare and encode byte slices |
 | `/clone` | Cloning values and owned containers |
+| `/collections` | Hash maps, sets, double-ended queues and binary heaps |
 | `/crypto` | Hashing byte sequences, authenticating messages and generating random bytes |
+| `/csv` | Read and write CSV records |
+| `/encoding/base64` | Encode and decode standard and URL-safe Base64 |
+| `/encoding/hex` | Encode and decode hexadecimal text |
+| `/env` | Read program arguments, variables and the working directory |
 | `/fmt` | Formatted output |
+| `/fs` | Inspect files and manage directory entries |
 | `/http` | Reading and encoding HTTP/1.1 requests and responses |
-| `/io` | Files and byte streams |
-| `/iter` | Iterator adapters |
+| `/io` | File positioning, buffered I/O and byte streams |
+| `/iter` | Slice cursors, iterator adapters and consumers |
 | `/json` | Typed JSON encoding and decoding |
+| `/math` | Compute floating-point functions and classify values |
+| `/mem` | Replace an initialized value or take an option's payload |
 | `/meta` | Compile-time source transformations |
-| `/net` | TCP and UDP sockets |
+| `/net` | Host name resolution, TCP and UDP sockets |
+| `/num` | Parse numbers and convert integer bases |
+| `/os` | Inspect the process and operating system |
+| `/path` | Work with path components and normalize paths |
+| `/random` | Sample and shuffle with a reproducible generator |
 | `/regex` | CPython-style regular expressions for text and bytes, including compile-time literals |
 | `/sql` | Typed queries, joins, aggregates and result cursors |
 | `/sqlite` | SQLite connections, prepared statements and transactions |
-| `/string` | Owned UTF-8 text |
+| `/string` | Owned UTF-8 text and byte-slice operations |
+| `/sync` | Protect values with guards, limit concurrent work and wait at barriers |
 | `/task` | Collecting task results and waiting for scoped children |
+| `/time` | Read timestamps and measure elapsed time |
 | `/tls` | Establishing authenticated TLS 1.3 connections over TCP |
 | `/unicode` | Character properties, case comparisons and character names |
 | `/unwrap` | Extracting values from `Option` and `Result` or choosing defaults |
+| `/url` | Encode URL components and parse query parameters |
 | `/utf8` | UTF-8 validation, decoding and encoding |
+| `/uuid` | Generate version 4 UUIDs and convert UUID text |
 | `/wait` | Events, timers and selectors |
 
 For APIs and runnable examples, read the module README in the some-lang source tree. Start at `std/README.md` or open `std/<module>/README.md` directly. The guide for `/clone` is in `std/prelude/README.md`. These paths are relative to the compiler repository, even when the skill is installed separately.

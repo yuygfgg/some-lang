@@ -1,4 +1,5 @@
 // The SQLite adapter keeps SQLite storage classes and result codes out of /sql.
+import /bytes as bytes;
 import /sql/core as sql;
 import /string as str;
 import ./database as db;
@@ -46,18 +47,12 @@ impl sql::pagination(db: &SQLite, out: &mut Array<u8>, limit: Option<usize>, off
 
 // Copy borrowed data when constructing a query. The caller can then move
 // the query across a function boundary or change the original buffer.
-fn copy_bytes(data: &[u8]) -> Array<u8> {
-    let @bytes = array::<u8>();
-    for (b in data) { push(&mut bytes, *b); }
-    move bytes
-}
-
 export interface<T> fn argument(x: T) -> db::Value;
 impl argument(x: db::Value) { move x }
 impl argument(x: i64) { db::Value::Integer(x) }
 impl argument(x: f64) { db::Value::Float(x) }
 impl argument(x: bool) { db::Value::Integer(if (x) { 1 } else { 0 }) }
-impl argument(x: &[u8]) { db::Value::Text(copy_bytes(x)) }
+impl argument(x: &[u8]) { db::Value::Text(bytes::copy(x)) }
 impl argument(x: &str::String) { argument(str::as_bytes(x)) }
 impl argument(x: str::String) { db::Value::Text(str::into_bytes(move x)) }
 impl argument(x: &Array<u8>) { db::Value::Blob(clone(x)) }
@@ -70,7 +65,7 @@ impl<T: argument> argument(x: Option<T>) {
 }
 
 export fn statement<T>(text: &[u8], params: Array<db::Value>) -> sql::Command<SQLite, T> {
-    sql::Command::<SQLite, T> { text: copy_bytes(text), params: move params }
+    sql::Command::<SQLite, T> { text: bytes::copy(text), params: move params }
 }
 
 fn prepare_bound<T>(cmd: sql::Command<SQLite, T>, conn: &db::Connection) -> Result<db::Statement, db::SqliteError> {

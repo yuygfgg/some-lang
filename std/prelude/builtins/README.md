@@ -774,6 +774,11 @@ fn main() -> void {
 
 ## Shared storage and claims
 
+Use a [mutex](../../sync/README.md#mutex-struct) to wait for exclusive
+access and publish changes on scope exit. See [shared ownership for Rust
+users](../../sync/ownership.md) for the differences between `Rc`, `Arc`
+and `Shared`.
+
 ### `Shared` struct
 
 An owning lifetime handle for a payload of type `T`. Several tasks can retain the same
@@ -847,6 +852,12 @@ Make the payload available to the next claimant.
 
 **Effect** — Ends exclusivity and makes completed updates visible. This discharges the
 obligation created by successful acquisition.
+
+**Failure** — The checker rejects publication if the payload lacks `Send`, a field is
+missing or a caller still borrows the payload. The `Send` check also applies when
+one task holds all handles. If the payload contains an exclusive reference, restore the
+referenced value and end any reborrows before publication. Dropping the last
+`Shared<T>` handle leaves an active claim in control until `publish` consumes it.
 
 ### `release`
 

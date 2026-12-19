@@ -1,0 +1,16 @@
+// Multiplication modulo 2^64 on targets with checked integer arithmetic.
+export fn mul_u64(x: u64, y: u64) -> u64 {
+    let mask: u64 = 0xffffffff;
+    let lo = (x & mask) * (y & mask);
+    // The high halves of the cross products lie beyond bit 63.
+    let hi = (lo >> 32) + (((x >> 32) * (y & mask)) & mask)
+        + (((y >> 32) * (x & mask)) & mask);
+    ((hi & mask) << 32) | (lo & mask)
+}
+
+// The SplitMix64 finalizer mixes high bits into the low bits of a table index.
+export fn mix_u64(value: u64) -> u64 {
+    let x = mul_u64(value ^ (value >> 30), 0xbf58476d1ce4e5b9);
+    let y = mul_u64(x ^ (x >> 27), 0x94d049bb133111eb);
+    y ^ (y >> 31)
+}

@@ -12,6 +12,8 @@ to decode individual scalars.
 | [Inspect or modify a string](#inspect-or-modify-a-string) | [`as_bytes`](#as_bytes) · [`byte_len`](#byte_len) · [`into_bytes`](#into_bytes) · [`push_str`](#push_str) |
 | UTF-8 re-exports | [`Utf8Error`](../utf8/README.md#utf8error-struct) · [`width`](../utf8/README.md#width) · [`validate`](../utf8/README.md#validate) · [`append_scalar`](../utf8/README.md#append_scalar) |
 | [Compare byte slices](#compare-byte-slices) | [`equal`](#equal) · [`starts_with`](#starts_with) · [`ends_with`](#ends_with) |
+| [Search and split](#search-and-split) | [`find`](#find) · [`trim`](#trim) · [`split_once`](#split_once) · [`Split`](#split-struct) · [`split`](#split) · [`lines`](#lines) |
+| [Build byte arrays](#build-byte-arrays) | [`replace`](#replace) · [`join_with`](#join_with) |
 
 [Clone and format](#byte_len) · [Append a greeting](#push_str) · [Standard library](../README.md) · [Arrays, slices and text](../../skills/some-lang/references/03-collections.md)
 
@@ -223,5 +225,175 @@ Test the end of a slice.
 
 **Returns** — `true` if `data` ends with `suffix`. An empty suffix always matches. A longer
 suffix always fails.
+
+## Search and split
+
+These functions work with arbitrary bytes. They preserve any UTF-8 boundaries
+that the input and separator share. Use [`/utf8`](../utf8/README.md) to
+validate a field if a separator can split a multi-byte sequence.
+
+### `find`
+
+Return the first byte offset of a match.
+
+`fn find(data: &[u8], needle: &[u8]) -> Option<usize>`
+
+**Args**
+- `data` — Bytes to search.
+- `needle` — Contiguous bytes to locate.
+
+**Returns** — `Some(i)` with the zero-based byte index or `None` for no match.
+An empty needle matches at zero. See [`bytes::find`](../bytes/README.md#find).
+
+### `trim`
+
+Borrow the region between the first and last non-whitespace bytes.
+
+`fn trim(data: &[u8]) -> &[u8]`
+
+**Args**
+- `data` — Bytes to inspect.
+
+**Returns** — A subslice without leading or trailing
+[ASCII whitespace](../ascii/README.md#is_whitespace). An input consisting
+only of whitespace gives an empty slice.
+
+### `split_once`
+
+Borrow the parts before and after the first separator.
+
+`fn split_once(data: &[u8], sep: &[u8]) -> Option<(&[u8], &[u8])>`
+
+**Args**
+- `data` — Bytes to inspect.
+- `sep` — Exact separator bytes.
+
+**Returns** — `Some((head, tail))` excluding the separator. Either slice
+can be empty. An empty or absent separator gives `None`.
+
+**Example — extract a setting**
+
+```some-lang
+import /string as s;
+import /unwrap;
+
+fn main() -> void {
+    let setting = " key = a=b ";
+    let (key, value) = s::split_once(setting, "=").unwrap();
+    print(s::trim(key));
+    print(" ");
+    print(s::trim(value));
+    print("\n");
+}
+```
+
+```output
+key a=b
+```
+
+### `Split` struct
+
+Advance through borrowed fields with [`next`](../prelude/builtins/README.md#next).
+
+`struct Split { private data: &[u8]; private sep: &[u8]; private lines: bool; private done: bool; }`
+
+**Fields** — The cursor keeps the remaining input, separator, line mode
+and completion flag private. Use `split` or `lines` to construct one.
+
+**Lifetime** — The cursor borrows the input and separator. Each field
+borrows the input directly. You can keep multiple fields after dropping
+the cursor. The input must outlive those fields.
+
+### `split`
+
+Iterate over fields between non-overlapping occurrences of a separator.
+
+`fn split(data: &[u8], sep: &[u8]) -> Split`
+
+**Args**
+- `data` — Bytes to split.
+- `sep` — Literal separator, possibly multiple bytes.
+
+**Returns** — A cursor that preserves empty fields at either end and
+between adjacent separators. An empty separator gives one field containing
+the entire input. Empty input gives one empty field.
+
+### `lines`
+
+Iterate over lines delimited by LF or CRLF.
+
+`fn lines(data: &[u8]) -> Split`
+
+**Args**
+- `data` — Complete input, including any final unterminated line.
+
+**Returns** — A cursor that strips each line ending and preserves lone CR
+bytes. Empty input yields no lines. A final terminator adds no extra line.
+
+**Example — read names from two lines**
+
+```some-lang
+import /string as s;
+
+fn main() -> void {
+    let @rows = s::lines("Ada\r\nLin\n");
+    for (line in &mut rows) {
+        print(line);
+        print("\n");
+    }
+}
+```
+
+```output
+Ada
+Lin
+```
+
+## Build byte arrays
+
+### `replace`
+
+Replace each non-overlapping match from left to right.
+
+`fn replace(data: &[u8], old: &[u8], new: &[u8]) -> Array<u8>`
+
+**Args**
+- `data` — Source bytes.
+- `old` — Sequence to replace.
+- `new` — Replacement bytes. Use an empty slice to remove matches.
+
+**Returns** — An independent array. An empty `old` leaves the contents unchanged.
+
+### `join_with`
+
+Copy fields into one array with a separator between successive fields.
+
+`fn join_with(parts: &[&[u8]], sep: &[u8]) -> Array<u8>`
+
+**Args**
+- `parts` — Ordered field slices.
+- `sep` — Bytes to insert, possibly empty.
+
+**Returns** — A new array. No fields give an empty array. Empty fields
+still count when inserting separators.
+
+**Example — preserve a missing middle field**
+
+```some-lang
+import /string as s;
+import /iter;
+
+fn main() -> void {
+    let parts = s::split("one,,three", ",").collect();
+    let row = s::join_with(&parts[..], "|");
+    let filled = s::replace(&row[..], "||", "|two|");
+    print(&filled[..]);
+    print("\n");
+}
+```
+
+```output
+one|two|three
+```
 
 [Quick lookup](#quick-lookup) · [Standard library](../README.md) · [Arrays, slices and text](../../skills/some-lang/references/03-collections.md)

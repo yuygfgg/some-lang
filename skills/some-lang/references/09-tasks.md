@@ -306,6 +306,55 @@ fn main() -> void {
 
 Computing an average requires reading a count and a total together. Suppose the initial state is one measurement with a total of 12. After adding reading 7, the new average should be 9.5. If the two fields are stored in separate atomic integers, a writer might have just updated the count to 2 when a reader reads the not-yet-updated total of 12 and computes an average of 6. Although each read is individually valid, the combined data does not belong to the same set of measurements.
 
+### Waiting for a guard
+
+A `Mutex<Stats>` gives each task a turn. A clone keeps the same data and
+lock alive. The guard publishes both fields and unlocks the mutex when
+`record` returns. This also works on an early return through `?`.
+
+```some-lang
+import /sync;
+
+struct Stats { n: i64; total: i64; }
+
+fn record(stats: &Mutex<Stats>, value: i64) -> void {
+    let @guard = stats.lock();
+    let p = guard.value();
+    (*p).n += 1;
+    (*p).total += value;
+}
+
+fn main() -> void {
+    let stats = mutex(Stats { n: 0, total: 0 });
+    let child = spawn(|| with (peer = stats.clone()) record(&peer, 12));
+    record(&stats, 7);
+    join(move child);
+    let @guard = stats.lock();
+    let p = guard.value();
+    print_i64((*p).n);
+    print(" ");
+    print_i64((*p).total);
+    print("\n");
+}
+```
+
+```output
+2 19
+```
+
+Either task can acquire the lock first. Both release the lock before the
+parent reads the pair. A task that already holds a guard must release it
+before waiting for another task that needs the same lock. Use
+`stats.try_lock()` to return `None` immediately when the lock is busy.
+
+Use `semaphore(n)` to limit a group to `n` concurrent operations. Each
+successful acquisition returns a permit that releases its place on drop.
+Use `barrier(n)` when all `n` tasks must finish one phase before any task
+can start the next. See `std/sync/README.md` for runnable examples and
+`std/sync/ownership.md` for a comparison with Rust's `Rc` and `Arc`.
+
+### Publishing an explicit claim
+
 The two fields of `Stats` must therefore be treated as a unit when reading and writing. Multiple tasks can each hold a `Shared<Stats>` handle. Before accessing the contents, a task calls `try_claim` to attempt to obtain exclusive access. On success, the returned `Claim` is held by that task until it calls `publish` to publish the update. During that period, other tasks cannot obtain a `Claim` and therefore cannot read a half-updated state.
 
 In the following program, the child records 12 first and the parent records 7 afterward. Both updates use the same `add` function.
@@ -351,6 +400,47 @@ fn main() -> void {
 The parent calls `add` only after `join(move t)` returns, when the child has already published its update. If the parent's `add` were moved before `join`, the two operations could race. When `try_claim` returns `None`, `add` returns `false`, and that reading has not yet been included in the statistics. The caller can retry later or coordinate update order through events.
 
 `retain(&group)` or `clone(&group)` only extends the storage's lifetime. As long as `T` satisfies `Send`, tasks holding `Shared<T>` can take turns accessing the data exclusively. The example uses an inner block to limit the borrow of `p`, ensuring that it ends before `publish(move c)`. After obtaining a `Claim`, every normal exit path must call `publish`. If another task also needs this data, waiting for it to finish while holding the `Claim` may deadlock. Handles can be released with `release` or cleaned up automatically by the system.
+
+### Lending existing storage
+
+The shared slot can hold an exclusive reference to an existing value.
+The parent in this example keeps the integer in a local variable. The
+child receives access to the integer through the claim.
+
+```some-lang
+import /unwrap;
+
+fn increment(store: &Shared<&mut i64>) -> void {
+    let @owner = try_claim(store).unwrap();
+    {
+        let p = claim_mut(&mut owner);
+        **p += 1;
+    }
+    publish(move owner);
+}
+
+fn main() -> void {
+    let @count: i64 = 0;
+    {
+        let store = shared(&mut count);
+        let worker = spawn(|| with (s = &store) increment(s));
+        join(move worker);
+        increment(&store);
+    }
+    print_i64(count);
+    print("\n");
+}
+```
+
+```output
+2
+```
+
+`p` has type `&mut &mut i64`. The first dereference reaches the stored
+reference. The second reaches the integer. End both the borrow of the
+claim and any reborrows of the integer before publication. The parent
+can use `count` directly after the last handle and claim leave scope.
+Acquiring a claim on an unrelated slot grants no access to `count`.
 
 ## 9.7 Dividing Work in the Statistics Program
 

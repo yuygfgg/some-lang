@@ -15,9 +15,29 @@ impl ProgramSolver<'_> {
         after: &AbstractState,
     ) -> Result<(), AnalysisFailure> {
         let body = &self.bodies[&body_id];
-        if let OperationKind::Construct { destination, .. } = body.operation_at(point).unwrap().kind
-        {
-            self.check_destructor_at(body, shape, destination, after, None)?;
+        match body.operation_at(point).unwrap().kind {
+            OperationKind::Construct { destination, .. } => {
+                self.check_destructor_at(body, shape, destination, after, None)?;
+            }
+            // Lowering writes a field with Move. The last write can complete
+            // several enclosing records without a Construct instruction.
+            OperationKind::Move { destination, .. } => {
+                let field = shape.place_slot(destination);
+                let mut parent = field.and_then(|slot| shape.field_parent(slot));
+                while let Some(slot) = parent {
+                    if let Some(&ty) = shape.destructor_records.get(&slot) {
+                        self.apply_value_destructors(
+                            body_id,
+                            shape,
+                            vec![(slot, ty)],
+                            after.clone(),
+                            None,
+                        )?;
+                    }
+                    parent = shape.field_parent(slot);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -34,32 +54,6 @@ impl ProgramSolver<'_> {
         let mut targets = Vec::new();
         match &body.operation_at(point).unwrap().kind {
             OperationKind::Drop { target, .. } => targets.push(*target),
-            OperationKind::Cleanup { set, .. } => {
-                if let Some(set) = self.prepared.cleanup_set(*set) {
-                    let mut output = AbstractState::new();
-                    for (key, base) in state.iter() {
-                        let Some(may) = base.may() else {
-                            continue;
-                        };
-                        let mut partition = AbstractState::single(key.clone(), base.clone());
-                        // The normal cleanup transfer diagnoses unorderable sets.
-                        if let Ok(ordered) = crate::analysis::ordered_cleanup_roots(shape, set, may)
-                        {
-                            for place in ordered {
-                                partition = self.check_destructor_at(
-                                    body,
-                                    shape,
-                                    place,
-                                    &partition,
-                                    Some((context, point)),
-                                )?;
-                            }
-                        }
-                        output = output.join(&partition);
-                    }
-                    return Ok(output);
-                }
-            }
             OperationKind::Store { destination, .. } => {
                 targets.extend(
                     body.iter_places()
@@ -78,7 +72,7 @@ impl ProgramSolver<'_> {
         Ok(state)
     }
 
-    fn check_destructor_at(
+    pub(super) fn check_destructor_at(
         &mut self,
         caller: &TypedBody,
         shape: &ContextShape,
@@ -153,10 +147,17 @@ impl ProgramSolver<'_> {
                 }
                 current = next;
             }
+            // A box uniquely owns its payload. The handle slot carries the
+            // payload fields unless the layout stops at a recursive edge.
+            let receiver = if shape.is_box_slot(slot) && !shape.field_children(slot).is_empty() {
+                super::super::prepare::unboxed_type(self.types, self.definitions, ty)
+            } else {
+                ty
+            };
             if let Some(TypeKind::Nominal {
                 definition,
                 arguments,
-            }) = self.types.get(ty)
+            }) = self.types.get(receiver)
             {
                 if let Some(&destructor) = self.prepared.destructors.get(definition) {
                     let arguments = arguments.clone();
@@ -256,11 +257,7 @@ impl ProgramSolver<'_> {
         caller_state: &BaseState,
     ) -> Result<ContextId, AnalysisFailure> {
         let mut shape = self.shape_for_body(hook, arguments)?;
-        // A generic receiver can acquire concrete inline fields after
-        // the shared program schema was prepared.
-        if shape.field_children(target) != caller.field_children(target) {
-            shape.merge_foreign_field_schema(caller);
-        }
+        shape.import_borrowed_layouts(caller, [target]);
         let parameter = self.prepared.get(hook).unwrap().parameter_slots[0];
         let BaseState::Reachable { may, must } = caller_state else {
             unreachable!("reachable receiver")

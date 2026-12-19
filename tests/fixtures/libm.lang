@@ -1,0 +1,42 @@
+import /math as m;
+
+fn close(x: f64, y: f64) -> void {
+    if (!(m::abs(x - y) < 1e-12)) { abort(); }
+}
+
+fn main() -> void {
+    let four: f32 = 4.0;
+    let two: f32 = m::sqrt(four);
+    if (two != 2.0 || m::pow(two, 2.0) != four) { abort(); }
+    if (!m::is_nan(m::sqrt(-four)) || !m::is_infinite(m::ln(four - four))) { abort(); }
+    if (!m::is_finite(m::max(four, two)) || !m::signbit(-four)) { abort(); }
+    if (m::clamp(four, 0.0, 3.0) != 3.0 || m::min(-two, four) != -two) { abort(); }
+
+    close(m::sqrt(81.0), 9.0);
+    close(m::cbrt(-8.0), -2.0);
+    close(m::hypot(3.0, 4.0), 5.0);
+    close(m::pow(2.0, 3.0), 8.0);
+    close(m::exp(1.0), m::e());
+    close(m::exp2(2.0), 4.0);
+    close(m::ln(m::e()), 1.0);
+    close(m::log2(8.0), 3.0);
+    close(m::log10(100.0), 2.0);
+    close(m::sin(m::pi() / 2.0), 1.0);
+    close(m::cos(m::tau()), 1.0);
+    close(m::tan(m::pi() / 4.0), 1.0);
+    close(m::asin(1.0), m::pi() / 2.0);
+    close(m::acos(-1.0), m::pi());
+    close(m::atan(1.0), m::pi() / 4.0);
+    close(m::atan2(1.0, -1.0), 3.0 * m::pi() / 4.0);
+    close(m::floor(-1.1), -2.0);
+    close(m::ceil(-1.1), -1.0);
+    close(m::trunc(-1.9), -1.0);
+    close(m::round(-1.5), -2.0);
+    close(m::round(1.5), 2.0);
+    if (!m::signbit(-0.0) || m::signbit(m::abs(-0.0))) { abort(); }
+    if (!m::is_infinite(m::infinity()) || m::is_finite(m::nan())) { abort(); }
+    if (!m::is_nan(m::clamp(m::nan(), -1.0, 1.0))) { abort(); }
+    close(m::min(m::nan(), 1.0), 1.0);
+    close(m::max(2.0, m::nan()), 2.0);
+    print("ok\n");
+}

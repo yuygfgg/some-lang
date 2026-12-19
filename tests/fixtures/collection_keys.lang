@@ -1,0 +1,76 @@
+import /collections as c;
+import /string as str;
+import /unwrap;
+
+fn expect(ok: bool) -> void { if (!ok) { abort(); } }
+
+struct Item { id: i64; label: Box<i64>; }
+impl c::hash(x: &Item) { c::hash(&(*x).id) }
+impl c::key_eq(a: &Item, b: &Item) { (*a).id == (*b).id }
+
+struct Id { n: i64; }
+impl c::hash(x: &Id) { c::hash(&(*x).n) }
+impl c::key_matches(q: Id, stored: &Item) { q.n == (*stored).id }
+
+fn representatives() -> void {
+    let @m = c::map::<Item, Box<i64>>();
+    let _ = m.c::insert(Item { id: 5, label: boxed(1) }, boxed(7));
+    let old = m.c::insert(Item { id: 5, label: boxed(2) }, boxed(9)).unwrap();
+    expect(m.c::len() == 1 && *old == 7);
+    let q = Id { n: 5 };
+    expect(**m.c::get(q).unwrap() == 9);
+    let (key, value) = m.c::remove_entry(q).unwrap();
+    expect(*key.label == 1 && *value == 9);
+    let @s = c::set::<Item>();
+    expect(s.c::insert(move key));
+    expect(!s.c::insert(Item { id: 5, label: boxed(3) }));
+    let stored = s.c::take(q).unwrap();
+    expect(*stored.label == 1);
+    expect(!s.c::remove(q));
+}
+
+fn byte_keys() -> void {
+    let @m = c::map::<str::String, i64>();
+    let _ = m.c::insert(str::from("north").unwrap(), 9);
+    let _ = m.c::insert(str::from("").unwrap(), 1);
+    expect(!m.c::contains("North"));
+    expect(*m.c::get("").unwrap() == 1);
+    let found = {
+        let lookup = str::from("north").unwrap();
+        m.c::get(&lookup).unwrap()
+    };
+    expect(*found == 9);
+    drop found;
+    *m.c::get_mut("north").unwrap() += 2;
+    expect(m.c::remove("north").unwrap() == 11);
+
+    let @set = c::set::<Array<u8>>();
+    let item: Array<u8> = [255, 0, 65];
+    expect(set.c::insert(move item));
+    let bytes: [u8; 3] = [255, 0, 65];
+    expect(set.c::contains(&bytes[..]));
+    expect(!set.c::contains(&bytes[..2]));
+    let data = set.c::take(&bytes[..]).unwrap();
+    expect(len(&data[..]) == 3 && data[2] == 65);
+    expect(set.c::is_empty());
+}
+
+fn numbers() -> void {
+    let @m = c::map::<i64, u64>();
+    let max: u64 = 18446744073709551615;
+    let min: i64 = -9223372036854775808;
+    let _ = m.c::insert(min, max);
+    let _ = m.c::insert(9223372036854775807, 0);
+    expect(*m.c::get(&min).unwrap() == max);
+    expect(m.c::remove(9223372036854775807).unwrap() == 0);
+    let @u = c::map::<u64, bool>();
+    let _ = u.c::insert(max, true);
+    expect(*u.c::get(max).unwrap());
+}
+
+fn main() -> void {
+    representatives();
+    byte_keys();
+    numbers();
+    print("ok\n");
+}

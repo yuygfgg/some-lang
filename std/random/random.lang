@@ -1,0 +1,83 @@
+import /algorithm as algorithm;
+import ../num/wrapping as wrapping;
+
+// xoshiro256++ 1.0 by David Blackman and Sebastiano Vigna.
+// See https://prng.di.unimi.it/xoshiro256plusplus.c for the state transition.
+export struct Random { private a: u64; private b: u64; private c: u64; private d: u64; }
+
+// Ordinary integer arithmetic is checked. The generator works modulo 2^64.
+fn wrapping_add(x: u64, y: u64) -> u64 {
+    let room = 0xffffffffffffffff - x;
+    if (y > room) { y - room - 1 } else { x + y }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = wrapping_add(*state, 0x9e3779b97f4a7c15);
+    wrapping::mix_u64(*state)
+}
+
+export fn seed(value: u64) -> Random {
+    let @state = value;
+    Random {
+        a: splitmix64(&mut state), b: splitmix64(&mut state),
+        c: splitmix64(&mut state), d: splitmix64(&mut state),
+    }
+}
+
+fn wrapping_shl(x: u64, shift: u64) -> u64 {
+    let mask: u64 = 0xffffffffffffffff >> shift;
+    (x & mask) << shift
+}
+
+fn rotate(x: u64, shift: u64) -> u64 {
+    wrapping_shl(x, shift) | (x >> (64 - shift))
+}
+
+export fn next_u64(rng: &mut Random) -> u64 {
+    let s = *rng;
+    let result = wrapping_add(rotate(wrapping_add(s.a, s.d), 23), s.a);
+    let c = s.c ^ s.a;
+    let d = s.d ^ s.b;
+    *rng = Random {
+        a: s.a ^ d,
+        b: s.b ^ c,
+        c: c ^ wrapping_shl(s.b, 17),
+        d: rotate(d, 45),
+    };
+    result
+}
+
+export fn next_u32(rng: &mut Random) -> u32 {
+    (next_u64(move rng) >> 32) as u32
+}
+
+export fn unit(rng: &mut Random) -> f64 {
+    ((next_u64(&mut *rng) >> 11) as f64) / 9007199254740992.0
+}
+
+fn below(rng: &mut Random, bound: u64) -> u64 {
+    let mask = bound - 1;
+    if ((bound & mask) == 0) { return next_u64(move rng) & mask; }
+    // Reject the first 2^64 mod bound samples. Subtract one full interval
+    // before taking the remainder so the dividend fits in u64.
+    let threshold = (0xffffffffffffffff - mask) % bound;
+    while (true) {
+        let x = next_u64(&mut *rng);
+        if (x >= threshold) { return x % bound; }
+    }
+    abort()
+}
+
+export fn range(rng: &mut Random, low: u64, high: u64) -> Option<u64> {
+    if (low >= high) { return Option::None; }
+    Option::Some(low + below(&mut *rng, high - low))
+}
+
+export fn shuffle<T: algorithm::swap>(rng: &mut Random, data: &mut [T]) -> void {
+    let @end = len(&*data);
+    while (end > 1) {
+        let index = below(&mut *rng, end as u64) as usize;
+        end -= 1;
+        algorithm::swap(&mut *data, index, end);
+    }
+}

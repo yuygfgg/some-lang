@@ -1106,7 +1106,10 @@ fn insert_overwrite_clears(
                 .zip(places.get(destination))
                 .is_some_and(|(source, destination)| source == destination)
         });
-        if !same_place {
+        let refills = result
+            .last()
+            .is_some_and(|previous| previous.starts_replacement(&operation, places));
+        if !same_place && !refills {
             result.push(Operation::new(
                 operation.source,
                 OperationKind::Drop {

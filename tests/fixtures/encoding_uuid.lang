@@ -1,0 +1,59 @@
+import /bytes as bytes;
+import /encoding/base64 as b64;
+import /encoding/hex as hex;
+import /uuid as uuid;
+import /unwrap;
+
+fn vector(data: &[u8], standard: &[u8], url: &[u8]) -> void {
+    let a = b64::encode(data);
+    let b = b64::encode_url(data);
+    if (!bytes::equal(&a[..], standard) || !bytes::equal(&b[..], url)) { abort(); }
+    let raw = b64::decode(standard).unwrap();
+    let restored = b64::decode_url(url).unwrap();
+    if (!bytes::equal(&raw[..], data) || !bytes::equal(&restored[..], data)) { abort(); }
+}
+
+fn main() -> void {
+    vector("", "", "");
+    vector("f", "Zg==", "Zg");
+    vector("fo", "Zm8=", "Zm8");
+    vector("foo", "Zm9v", "Zm9v");
+    vector("foobar", "Zm9vYmFy", "Zm9vYmFy");
+    vector(&[251, 255], "+/8=", "-_8");
+    vector(&[0, 0, 0], "AAAA", "AAAA");
+    let _ = b64::decode("Zg").unwrap_err();
+    let _ = b64::decode("Zg=A").unwrap_err();
+    let _ = b64::decode("Zm 8").unwrap_err();
+    let _ = b64::decode("A===").unwrap_err();
+    let _ = b64::decode("-_8=").unwrap_err();
+    let _ = b64::decode_url("Zg==").unwrap_err();
+    let _ = b64::decode_url("+/8").unwrap_err();
+    let _ = b64::decode_url("A").unwrap_err();
+    let _ = b64::decode_url("Zm9").unwrap_err();
+    match (b64::decode("Zh==").unwrap_err()) {
+        b64::Error::NonZeroPaddingBits => {},
+        _ => abort(),
+    }
+    let binary = hex::decode("00aFfF").unwrap();
+    if (!bytes::equal(&binary[..], &[0, 175, 255])) { abort(); }
+    let text = hex::encode(&binary[..]);
+    if (!bytes::equal(&text[..], "00afff")) { abort(); }
+    let _ = hex::decode("abc").unwrap_err();
+    match (hex::decode("12g4").unwrap_err()) {
+        hex::Error::InvalidDigit(offset) => { if (offset != 2) { abort(); } },
+        _ => abort(),
+    }
+
+    let id = uuid::parse("00112233-4455-4677-8899-AABBCCDDEEFF").unwrap();
+    let normalized = uuid::format(&id);
+    if (!bytes::equal(&normalized[..], "00112233-4455-4677-8899-aabbccddeeff")) { abort(); }
+    let _ = uuid::parse("").unwrap_err();
+    let _ = uuid::parse("00112233_4455-4677-8899-aabbccddeeff").unwrap_err();
+    let _ = uuid::parse("00112233-4455-4677-8899-aabbccddeefg").unwrap_err();
+    let fresh = uuid::new_v4().unwrap();
+    if ((fresh.bytes[6] >> 4) != 4 || (fresh.bytes[8] >> 6) != 2) { abort(); }
+    let printed = uuid::format(&fresh);
+    let again = uuid::parse(&printed[..]).unwrap();
+    if (!bytes::equal(&again.bytes[..], &fresh.bytes[..])) { abort(); }
+    print("ok\n");
+}

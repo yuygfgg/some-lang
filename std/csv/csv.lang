@@ -1,0 +1,84 @@
+import /bytes as bytes;
+
+export enum Error { UnexpectedQuote(usize), UnclosedQuote(usize), AfterQuote(usize) }
+
+fn delimiter(b: u8) -> bool { b == 44 || b == 10 || b == 13 }
+
+fn quoted(data: &[u8], pos: &mut usize) -> Result<Array<u8>, Error> {
+    let start = *pos;
+    *pos += 1;
+    let @field = array::<u8>();
+    while (*pos < len(data)) {
+        let b = data[*pos];
+        *pos += 1;
+        if (b == 34) {
+            if (*pos == len(data) || delimiter(data[*pos])) { return Result::Ok(move field); }
+            if (data[*pos] != 34) { return Result::Err(Error::AfterQuote(*pos)); }
+            *pos += 1;
+        }
+        push(&mut field, b);
+    }
+    Result::Err(Error::UnclosedQuote(start))
+}
+
+fn field(data: &[u8], pos: &mut usize) -> Result<Array<u8>, Error> {
+    if (*pos < len(data) && data[*pos] == 34) { return quoted(data, pos); }
+    let start = *pos;
+    while (*pos < len(data) && !delimiter(data[*pos])) {
+        if (data[*pos] == 34) { return Result::Err(Error::UnexpectedQuote(*pos)); }
+        *pos += 1;
+    }
+    Result::Ok(bytes::copy(&data[start..*pos]))
+}
+
+fn record(data: &[u8], pos: &mut usize) -> Result<Array<Array<u8>>, Error> {
+    let @row = array::<Array<u8>>();
+    while (true) {
+        push(&mut row, field(data, &mut *pos)?);
+        if (*pos == len(data)) { break; }
+        let b = data[*pos];
+        *pos += 1;
+        if (b == 44) { continue; }
+        if (b == 13 && *pos < len(data) && data[*pos] == 10) { *pos += 1; }
+        break;
+    }
+    Result::Ok(move row)
+}
+
+export gen records(data: &[u8]) -> Result<Array<Array<u8>>, Error> {
+    let @pos: usize = 0;
+    while (pos < len(data)) {
+        match (record(data, &mut pos)) {
+            Result::Ok(row) => { yield Result::Ok(move row); },
+            Result::Err(e) => { yield Result::Err(e); break; },
+        }
+    }
+}
+
+fn needs_quotes(data: &[u8]) -> bool {
+    for (b in data) {
+        if (*b == 34 || delimiter(*b)) { return true; }
+    }
+    false
+}
+
+fn write_field(out: &mut Array<u8>, data: &[u8]) -> void {
+    if (!needs_quotes(data)) {
+        bytes::append(out, data);
+        return;
+    }
+    push(out, 34);
+    for (b in data) {
+        if (*b == 34) { push(out, 34); }
+        push(out, *b);
+    }
+    push(out, 34);
+}
+
+export fn write_record(out: &mut Array<u8>, fields: &[&[u8]]) -> void {
+    for (i in 0..len(fields)) {
+        if (i != 0) { push(out, 44); }
+        write_field(&mut *out, fields[i]);
+    }
+    bytes::append(out, "\r\n");
+}

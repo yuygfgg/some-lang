@@ -1,4 +1,5 @@
 use some_lang::analysis::AnalysisLimits;
+use some_lang::diagnostic::{CapabilityCode, DiagnosticCode};
 use some_lang::driver::{check_main, compile_source};
 #[path = "support/native.rs"]
 mod native;
@@ -10,6 +11,70 @@ fn generic_callbacks_across_two_yields_preserve_frame_drop_order() {
     let checked = check_main(program, &AnalysisLimits::default()).unwrap();
     let expected = b"12|a34|a5b6|a17b29c..";
     native::expect(&checked, &[false, true], 0, expected);
+}
+
+const NESTED_GENERATORS: &str = r#"
+    gen values<T>(items: Array<T>) -> T {
+        for (item in move items) { yield move item; }
+    }
+    gen relay<T>(items: Array<T>) -> T {
+        let @source = values(move items);
+        for (item in &mut source) { yield move item; }
+    }
+"#;
+
+#[test]
+fn nested_generator_resumes_keep_the_yield_and_completion_paths_reachable() {
+    let source = [
+        NESTED_GENERATORS,
+        r#"
+        gen wrapped<T>(item: T) -> Box<T> {
+            let @source = values([boxed(move item)]);
+            for (owner in &mut source) { yield move owner; }
+        }
+        fn main() -> void {
+            let @numbers = relay([3, 7]);
+            for (n in &mut numbers) { print_i64(n); }
+            let @owners = relay([boxed(4), boxed(8)]);
+            for (owner in &mut owners) { print_i64(unbox(move owner)); }
+            let @boxes = wrapped(6);
+            for (owner in &mut boxes) { print_i64(unbox(move owner)); }
+            let @empty = relay(array::<i64>());
+            for (item in &mut empty) { abort(); }
+            print("!");
+        }
+        "#,
+    ]
+    .concat();
+    let program = compile_source("nested_generators.lang", &source).unwrap();
+    let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+    native::expect(&checked, &[false, true], 0, b"37486!");
+}
+
+#[test]
+fn nested_generator_resumes_check_both_sides_of_loop_exit() {
+    for tail in [
+        "for (n in &mut it) { print_i64(*dead); }",
+        "for (n in &mut it) {} print_i64(*dead);",
+    ] {
+        let source = format!(
+            "{NESTED_GENERATORS}
+             fn main() -> void {{
+                 let @it = relay([1]);
+                 let dead = boxed(3);
+                 drop dead;
+                 {tail}
+             }}"
+        );
+        let program = compile_source("resume_after_drop.lang", &source).unwrap();
+        let errors = check_main(program, &AnalysisLimits::default())
+            .expect_err("the loop body and continuation are both reachable");
+        assert!(
+            errors.iter().any(|error| error.code
+                == DiagnosticCode::Capability(CapabilityCode::UseAfterDrop)),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]

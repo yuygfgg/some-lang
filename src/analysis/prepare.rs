@@ -16,8 +16,9 @@ use crate::analysis::partitions::ObservationLabel;
 use crate::analysis::query::ExitObligation;
 use crate::analysis::shape::{
     BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
-    GeneratorInternalRoles, LoanOriginSite, MatrixGroupRoles, MatrixRoles, MemberStep,
-    OwnershipConvention, ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles, StorageOriginSite,
+    GeneratorInternalRoles, IndexedReborrow, LoanOriginSite, MatrixGroupRoles, MatrixRoles,
+    MemberStep, OwnershipConvention, ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles,
+    StorageOriginSite,
 };
 use crate::ids::{
     AllocationRoleId, BlockId, BodyId, BoundaryPortId, DomainPortId, GenericParamId, Idx,
@@ -420,6 +421,13 @@ impl PreparedBodyShape {
         for ty in builder.shape.field_value_types.values_mut() {
             *ty = types.substitute(*ty, &substitution);
         }
+        // A resume matches its frame's constructor by body and concrete
+        // type arguments. Substitute the enclosing generics on both sides.
+        for resume in builder.shape.resumes.values_mut() {
+            for ty in &mut resume.type_arguments {
+                *ty = types.substitute(*ty, &substitution);
+            }
+        }
         let mut layout_types: BTreeMap<_, _> = self
             .local_types
             .iter()
@@ -495,8 +503,68 @@ impl PreparedBodyShape {
             )?;
         }
         roles.finish();
-        Ok(finish_shape(builder, &layout_types, definitions, types))
+        Ok(finish_shape(
+            builder,
+            &layout_types,
+            self.return_slot,
+            definitions,
+            types,
+        ))
     }
+}
+
+/// A projected member has a value slot but no field layout. Check the type
+/// as well as the live facts: an empty container can acquire a reference or
+/// task during the call. Such a value needs the original aggregate layout.
+fn independent_member(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> bool {
+    use crate::types::TypeDefKind;
+    let mut pending = vec![ty];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match types.get(ty) {
+            Some(TypeKind::Bool | TypeKind::Integer(_) | TypeKind::Float(_) | TypeKind::Void) => {}
+            Some(TypeKind::InlineArray { element, .. }) => pending.push(*element),
+            Some(TypeKind::Tuple(fields)) => pending.extend(fields),
+            Some(TypeKind::Nominal {
+                definition,
+                arguments,
+            }) => {
+                let Some(def) = definitions.type_def(*definition) else {
+                    return false;
+                };
+                match &def.kind {
+                    TypeDefKind::Builtin(BuiltinType::Box | BuiltinType::Array) => {
+                        pending.extend(arguments);
+                        continue;
+                    }
+                    TypeDefKind::Struct { .. } | TypeDefKind::Enum { .. } => {}
+                    _ => return false,
+                }
+                let bindings = definition_substitution(def, arguments);
+                let fields = def
+                    .fields()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|field| field.ty);
+                let payloads = def
+                    .variants()
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|v| v.payload.iter().copied());
+                for field in fields.chain(payloads) {
+                    let Some(concrete) = substitute_shape_type(types, field, &bindings) else {
+                        return false;
+                    };
+                    pending.push(concrete);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Apply the same type properties to locals, structural fields and captures
@@ -504,10 +572,34 @@ impl PreparedBodyShape {
 fn finish_shape(
     mut builder: ContextShapeBuilder,
     slot_types: &BTreeMap<SlotId, TypeId>,
+    return_slot: SlotId,
     definitions: &Definitions,
     types: &TypeInterner,
 ) -> ContextShape {
+    builder.shape.independent_result = slot_types
+        .get(&return_slot)
+        .is_some_and(|&ty| independent_member(types, definitions, ty));
+    for projection in builder.shape.indexed_reborrows.values_mut() {
+        projection.independent = match slot_types
+            .get(&projection.holder)
+            .and_then(|&ty| types.get(ty))
+        {
+            Some(TypeKind::Reference { target, .. }) => {
+                independent_member(types, definitions, *target)
+            }
+            _ => false,
+        };
+    }
     for (&slot, &ty) in slot_types {
+        if let Some(TypeKind::Nominal { definition, .. }) = types.get(ty) {
+            if definitions.destructor(*definition).is_some()
+                && definitions
+                    .type_def(*definition)
+                    .is_some_and(|def| def.fields().is_some())
+            {
+                builder.shape.destructor_records.insert(slot, ty);
+            }
+        }
         let copyable = crate::types::properties::is_copyable_shape(definitions, types, ty);
         let convention =
             if reference_mode(types, ty).is_some() || builder.shape.env_parameter() == Some(slot) {
@@ -1620,7 +1712,11 @@ const MAX_FIELD_DEPTH: usize = 32;
 /// Direct function/closure values have environment fields. A sequence of
 /// callable elements also needs those fields on its aggregate base so a dynamic
 /// index selection can conservatively expose every element's captures.
-fn env_bearing_value_type(types: &TypeInterner, definitions: &Definitions, ty: TypeId) -> bool {
+pub(super) fn env_bearing_value_type(
+    types: &TypeInterner,
+    definitions: &Definitions,
+    ty: TypeId,
+) -> bool {
     let ty = environment_element_type(types, definitions, ty);
     matches!(
         types.get(ty),
@@ -1632,12 +1728,12 @@ fn env_bearing_value_type(types: &TypeInterner, definitions: &Definitions, ty: T
 /// array. Use the element for layout selection and keep the original type
 /// on the capture slot.
 fn environment_element_type(types: &TypeInterner, defs: &Definitions, ty: TypeId) -> TypeId {
-    let payload = environment_payload_type(types, defs, ty);
+    let payload = unboxed_type(types, defs, ty);
     sequence_element_type(types, defs, payload).unwrap_or(payload)
 }
 
 /// Boxes use the handle slot to represent the separately allocated payload.
-fn environment_payload_type(
+pub(super) fn unboxed_type(
     types: &TypeInterner,
     definitions: &Definitions,
     mut ty: TypeId,
@@ -1662,7 +1758,7 @@ pub(super) fn direct_argument_shape(
     definitions: &Definitions,
     ty: TypeId,
 ) -> TypeId {
-    let payload = environment_payload_type(types, definitions, ty);
+    let payload = unboxed_type(types, definitions, ty);
     if payload == ty {
         return ty;
     }
@@ -3032,7 +3128,7 @@ fn substitute_shape_type(
     if substituted == original {
         Some(ty)
     } else {
-        find_interned_type(types, &substituted)
+        types.id_of(&substituted)
     }
 }
 
@@ -3072,11 +3168,65 @@ fn contains_substituted_parameter(
     }
 }
 
-fn find_interned_type(types: &TypeInterner, kind: &TypeKind) -> Option<TypeId> {
-    (0..types.len()).find_map(|raw| {
-        let ty = TypeId::from_raw(raw as u64);
-        (types.get(ty) == Some(kind)).then_some(ty)
-    })
+/// Materialize the fields of generic values before the immutable layout
+/// pass. A caller can own a wrapper without ever naming its private fields.
+/// Follow new instantiations only and stop at recursive declarations.
+pub(crate) fn intern_field_types(types: &mut TypeInterner, definitions: &Definitions) {
+    fn expand(
+        types: &mut TypeInterner,
+        definitions: &Definitions,
+        ty: TypeId,
+        path: &mut BTreeSet<crate::ids::TypeDefId>,
+    ) {
+        let Some(TypeKind::Nominal {
+            definition,
+            arguments,
+        }) = types.get(ty)
+        else {
+            return;
+        };
+        let id = *definition;
+        let Some(record) = definitions.type_def(id) else {
+            return;
+        };
+        if arguments.is_empty()
+            || record.builtin().is_some()
+            || path.len() == MAX_FIELD_DEPTH
+            || !path.insert(id)
+        {
+            return;
+        }
+
+        let substitution = TypeSubstitution::from_pairs(
+            record
+                .generics
+                .iter()
+                .map(|p| p.id)
+                .zip(arguments.iter().copied()),
+        );
+        let start = types.len();
+        let fields = record
+            .fields()
+            .unwrap_or_default()
+            .iter()
+            .map(|field| field.ty);
+        let payloads = record
+            .variants()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|v| v.payload.iter().copied());
+        for field in fields.chain(payloads) {
+            types.substitute(field, &substitution);
+        }
+        for raw in start..types.len() {
+            expand(types, definitions, TypeId::from_raw(raw as u64), path);
+        }
+        path.remove(&id);
+    }
+    let mut path = BTreeSet::new();
+    for raw in 0..types.len() {
+        expand(types, definitions, TypeId::from_raw(raw as u64), &mut path);
+    }
 }
 
 fn generator_frame_body(
@@ -3439,13 +3589,6 @@ pub fn prepare_body_shape_with_constants(
         let allocation = roles.alloc_allocation_role()?;
         local_slots.insert(local, slot);
         local_types.insert(slot, declaration.ty);
-        if declaration.role == LocalRole::Binding
-            && matches!(types.get(declaration.ty),
-            Some(TypeKind::Nominal { definition, .. }) if definitions.destructor(*definition).is_some()
-            && definitions.type_def(*definition).is_some_and(|def| def.fields().is_some()))
-        {
-            builder.shape.construction_locals.insert(local);
-        }
         if types.get(declaration.ty) == Some(&TypeKind::Bool) {
             builder.shape.boolean_slots.insert(slot);
         }
@@ -3687,10 +3830,6 @@ pub fn prepare_body_shape_with_constants(
         // resolved place points deeper into the captured value.
         if let Some(index) = capture_field_prefix_index(path, env_local) {
             if let Some(field_slot) = builder.shape.env_field_slot(slot, index) {
-                if path.projections.len() == 2 {
-                    builder = builder.capture_field(place, slot, index, field_slot);
-                    continue;
-                }
                 let payload = Place::new(path.base, path.projections[2..].to_vec());
                 let projected = structural_prefix_steps(&payload, &constant_indices)
                     .and_then(|steps| builder.shape.field_slot(field_slot, &steps))
@@ -3799,7 +3938,12 @@ pub fn prepare_body_shape_with_constants(
                 }
                 continue;
             }
-            let OperationKind::Borrow { source, mode, .. } = &operation.kind else {
+            let OperationKind::Borrow {
+                source,
+                mode,
+                destination,
+            } = &operation.kind
+            else {
                 continue;
             };
             let Some(path) = body.place(*source) else {
@@ -3844,6 +3988,22 @@ pub fn prepare_body_shape_with_constants(
             let mut borrow_roles = BorrowRoles::new(loan, allocation, vec![storage]);
             if let Some(field) = aggregate_field_index(path) {
                 borrow_roles = borrow_roles.with_field(field);
+            }
+            if *mode == RefMode::Exclusive
+                && matches!(path.projections.last(), Some(Projection::Index(_)))
+            {
+                let member = roles.alloc_slot()?;
+                let holder = shape.place_slot(*destination).ok_or_else(missing)?;
+                builder = builder.slot_footprint(member, []);
+                builder.shape.indexed_reborrows.insert(
+                    loan,
+                    IndexedReborrow {
+                        view: target,
+                        member,
+                        holder,
+                        independent: false,
+                    },
+                );
             }
             builder = builder.borrow(point, borrow_roles, *mode);
             borrow_origins.insert(point, origin);
@@ -4068,7 +4228,7 @@ pub fn prepare_body_shape_with_constants(
     builder = builder
         .parameter_clears_children(parameter_clears_children)
         .cleanup_sets(cleanups);
-    let mut shape = finish_shape(builder, &local_types, definitions, types);
+    let mut shape = finish_shape(builder, &local_types, return_slot, definitions, types);
     shape.selected_row_loans = selected_row_loans;
     shape.array_payload_borrows = shape
         .borrows()

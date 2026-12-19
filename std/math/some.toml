@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+name = "math"
+kind = "stdlib"
+
+[some.exports]
+"/math" = "math.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "some_math"

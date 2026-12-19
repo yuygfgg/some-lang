@@ -2,6 +2,7 @@
 // active it services nested calls on that very thread. Private waits use a
 // separate thread and release the logical worker until their result is ready.
 #include "host.h"
+#include "process.h"
 #include "events.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -177,8 +178,9 @@ void sl_std_event_wait(void *event) { (void)wait_for(event, 0); }
 int64_t sl_std_selector_wait(void *selector) { return wait_for(selector, 1); }
 
 int main(int argc, char **argv) {
-    if (argc != 4)
+    if (argc < 4)
         return 4;
+    sl_init_args(argc, argv, 4);
     input = atoi(argv[1]);
     output = atoi(argv[2]);
     if (fcntl(input, F_SETFD, FD_CLOEXEC) || fcntl(output, F_SETFD, FD_CLOEXEC))

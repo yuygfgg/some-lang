@@ -1,3 +1,11 @@
+export extern "C" type Address;
+export extern "C" fn some_net_resolve(host: &[u8], port: u16, @visit: fn(Address) -> void) -> i32 no_park no_affinity model {
+    while (model_unknown::<bool>()) { visit(model_unknown::<Address>()); }
+    model_unknown::<i32>()
+}
+export extern "C" fn some_net_copy_address(addr: Address, out: &mut [u8]) -> void no_park no_affinity model {
+    for (i in 0..len(&*out)) { out[i] = model_unknown::<u8>(); }
+}
 export extern "C" fn some_net_address(ip: &[u8], port: u16, out: &mut [u8]) -> i32 no_park no_affinity model {
     for (i in 0..len(&*out)) { out[i] = model_unknown::<u8>(); }
     model_unknown::<i32>()

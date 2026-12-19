@@ -1,0 +1,44 @@
+import /collections;
+import /sync;
+import /unwrap;
+
+fn record(counts: &Mutex<Map<i64, i64>>, events: &Mutex<Deque<Box<i64>>>) -> void {
+    for (n in 0..12) {
+        let id = n as i64;
+        {
+            let @guard = counts.lock();
+            let table = guard.value();
+            match ((*table).get_mut(id)) {
+                Option::Some(count) => { *count += 1; },
+                Option::None => { let _ = (*table).insert(id, 1); },
+            }
+        }
+        let @guard = events.lock();
+        (*guard.value()).push_back(boxed(id));
+    }
+}
+
+fn main() -> void {
+    let counts = mutex(map::<i64, i64>());
+    let events = mutex(deque::<Box<i64>>());
+    let @group = task_group();
+    for (worker in 0..4) {
+        spawn_in(&mut group, || with (c = counts.clone(), q = events.clone()) {
+            record(&c, &q);
+        });
+    }
+    join_group(move group);
+
+    let @reader = counts.try_lock().unwrap();
+    let @queue = events.try_lock().unwrap();
+    let @total = 0;
+    while (!(*queue.value()).is_empty()) {
+        let id = unbox((*queue.value()).pop_front().unwrap());
+        let count = *(*reader.value()).get(id).unwrap();
+        if (count != 4) { abort(); }
+        total += id;
+    }
+    print_i64((*reader.value()).len() as i64);
+    print(" ");
+    print_i64(total);
+}

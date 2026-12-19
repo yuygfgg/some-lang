@@ -696,6 +696,11 @@ pub enum MustFact {
     /// again. It is compatible with `Full`/`Owns`; a completed frame is still a
     /// present owned value that can be moved or destroyed.
     FrameCompleted(SlotId),
+    /// Every path gives this shared handle or claim the same allocation origin.
+    SharedOrigin(SlotId, crate::ids::GroupOriginId),
+    /// Every implementation that has this capture supplies its value.
+    /// This does not guarantee the capture exists in all implementations.
+    CaptureReady(SlotId),
     /// A slot owns its resource.
     Owns(SlotId),
     /// A slot controls a package.
@@ -812,6 +817,8 @@ impl fmt::Display for MustFact {
             MustFact::Vacant(slot) => write!(f, "Vacant({slot})"),
             MustFact::FieldFull(slot) => write!(f, "FieldFull({slot})"),
             MustFact::FieldVacant(slot) => write!(f, "FieldVacant({slot})"),
+            MustFact::CaptureReady(slot) => write!(f, "CaptureReady({slot})"),
+            MustFact::SharedOrigin(slot, group) => write!(f, "SharedOrigin({slot}, {group})"),
             MustFact::FrameCompleted(slot) => write!(f, "FrameCompleted({slot})"),
             MustFact::Owns(slot) => write!(f, "Owns({slot})"),
             MustFact::ControlsPackage(slot) => write!(f, "ControlsPackage({slot})"),

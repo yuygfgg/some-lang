@@ -67,6 +67,9 @@ pub struct CallMapping {
     pub callee_local_allocations: BTreeSet<AllocationRoleId>,
     /// Caller target slots reachable through incoming loans.
     pub shared_targets: BTreeSet<SlotId>,
+    /// Isolated element slots mapped to the incoming exclusive loan and its
+    /// enclosing array. The caller keeps the array's original storage roles.
+    pub projected_members: BTreeMap<SlotId, (LoanRoleId, SlotId)>,
     /// Nonzero or unknown view offsets by caller target. Omitted targets use zero.
     pub target_offsets: BTreeMap<SlotId, Option<u64>>,
     /// Absolute ranges of shared slice loans carried into this activation.
@@ -219,6 +222,7 @@ impl Default for CallMapping {
             callee_local_loans: BTreeSet::new(),
             callee_local_allocations: BTreeSet::new(),
             shared_targets: BTreeSet::new(),
+            projected_members: BTreeMap::new(),
             target_offsets: BTreeMap::new(),
             shared_slices: BTreeMap::new(),
             partial_shared_views: BTreeSet::new(),
@@ -393,6 +397,8 @@ pub enum CallBoundaryFeature {
     UnsupportedCallableEnvironment,
     /// The callable environment reference targets more than one value.
     AmbiguousCallableTarget,
+    /// A live access path outside the invocation still borrows its receiver.
+    BorrowedCallable { loan: LoanRoleId },
     /// The call point is not a `Call` terminator or is otherwise unusable.
     UnsupportedCallPoint,
     /// The caller state has no reachable partition at the call.
@@ -449,6 +455,9 @@ impl fmt::Display for CallBoundaryFeature {
             }
             CallBoundaryFeature::AmbiguousCallableTarget => {
                 f.write_str("callable environment reference targets multiple values")
+            }
+            CallBoundaryFeature::BorrowedCallable { .. } => {
+                f.write_str("cannot call a function while its environment is borrowed")
             }
             CallBoundaryFeature::UnsupportedCallPoint => {
                 f.write_str("program point does not name a supported call terminator")
@@ -521,6 +530,8 @@ fn must_roles(fact: &MustFact) -> impl Iterator<Item = Role> {
         | MustFact::Vacant(slot)
         | MustFact::FieldFull(slot)
         | MustFact::FieldVacant(slot)
+        | MustFact::CaptureReady(slot)
+        | MustFact::SharedOrigin(slot, _)
         | MustFact::FrameCompleted(slot)
         | MustFact::Owns(slot)
         | MustFact::ControlsPackage(slot)
@@ -999,6 +1010,8 @@ impl ValueMap {
             MustFact::Vacant(slot) => MustFact::vacant(rename_slot(slot)),
             MustFact::FieldFull(slot) => MustFact::field_full(rename_slot(slot)),
             MustFact::FieldVacant(slot) => MustFact::field_vacant(rename_slot(slot)),
+            MustFact::CaptureReady(slot) => MustFact::CaptureReady(rename_slot(slot)),
+            MustFact::SharedOrigin(slot, id) => MustFact::SharedOrigin(rename_slot(slot), id),
             MustFact::FrameCompleted(slot) => MustFact::frame_completed(rename_slot(slot)),
             MustFact::Owns(slot) => MustFact::owns(rename_slot(slot)),
             MustFact::ControlsPackage(slot) => MustFact::controls_package(rename_slot(slot)),
@@ -1423,6 +1436,144 @@ fn suspend_shared_holders(
     !hidden.is_empty()
 }
 
+/// An indexed reborrow pins an entire array but transfers one element. An
+/// unknown index cannot select a particular field's dependencies or holes.
+/// Only project an array whose members have no such facts to distribute.
+fn member_projections(
+    shape: &ContextShape,
+    base: &BaseState,
+    root: SlotId,
+    parameters: &[SlotId],
+) -> Option<BTreeMap<SlotId, (LoanRoleId, SlotId)>> {
+    let (may, must) = (base.may()?, base.must()?);
+    if !must.contains(&MustFact::full(root)) && !must.contains(&MustFact::field_full(root)) {
+        return None;
+    }
+    let members = super::transfer::subtree_slots(shape, root);
+    let inside = |role| matches!(role, Role::Slot(slot) if members.contains(&slot));
+    if may.iter().any(|fact| {
+        !matches!(fact, MayFact::Targets(_, slot) if *slot == root) && may_roles(fact).any(inside)
+    }) || must.iter().any(|fact| {
+        !matches!(
+            fact,
+            MustFact::Full(_)
+                | MustFact::FieldFull(_)
+                | MustFact::Owns(_)
+                | MustFact::ControlsPackage(_)
+                | MustFact::CanRead(_)
+                | MustFact::CanWrite(_)
+        ) && must_roles(fact).any(inside)
+    }) {
+        return None;
+    }
+
+    let unique_grant = |holder| {
+        let grants = super::transfer::loans_held_by(may, holder);
+        grants.first().copied().filter(|_| grants.len() == 1)
+    };
+    let mut views = BTreeSet::new();
+    let mut result = BTreeMap::new();
+    for &parameter in parameters {
+        let grant = unique_grant(parameter)?;
+        let projection = shape.indexed_reborrows.get(&grant)?;
+        let (view, member) = (projection.view, projection.member);
+        let reserved = |role| matches!(role, Role::Slot(s) if s == member);
+        // The original view must still supply this exact grant. Merely
+        // having different parent loans does not prove disjointness.
+        if parameters.len() > 1 {
+            let parent = unique_grant(view)?;
+            if !may.contains(&MayFact::parent(grant, parent))
+                || may.iter().any(
+                    |fact| matches!(fact, MayFact::Parent(child, p) if *child == grant && *p != parent),
+                ) {
+                return None;
+            }
+        }
+        if !projection.independent
+            || super::transfer::loan_targets(may, &[grant]) != BTreeSet::from([root])
+            || views
+                .iter()
+                .any(|&other| !must.contains(&MustFact::separate(view, other)))
+            || must.iter().any(|fact| must_roles(fact).any(reserved))
+            || may.iter().any(|fact| may_roles(fact).any(reserved))
+        {
+            return None;
+        }
+        views.insert(view);
+        result.insert(member, (grant, root));
+    }
+    Some(result)
+}
+
+/// Give each proven disjoint member its own initialization state. Keep
+/// address and lifetime requirements on the original grants. Every caller
+/// partition must agree on the grant-to-slot mapping used for the return.
+fn project_disjoint_members(
+    entry: &mut AbstractState,
+    caller: &ContextShape,
+    parameters: &[(SlotId, SlotId)],
+    targets: &[BTreeSet<SlotId>],
+) -> BTreeMap<SlotId, (LoanRoleId, SlotId)> {
+    let mut projected = BTreeMap::new();
+    if caller.indexed_reborrows.is_empty() {
+        return projected;
+    }
+    let mut groups = BTreeMap::<SlotId, Vec<SlotId>>::new();
+    for ((_, parameter), roots) in parameters.iter().zip(targets) {
+        for root in roots {
+            groups.entry(*root).or_default().push(*parameter);
+        }
+    }
+    for (root, group) in groups {
+        if !(caller.is_owned_array_slot(root) || caller.fixed_array_length(root).is_some()) {
+            continue;
+        }
+        let mut plans = entry
+            .iter()
+            .map(|(_, base)| member_projections(caller, base, root, &group));
+        let Some(Some(plan)) = plans.next() else {
+            continue;
+        };
+        if plans.all(|other| other.as_ref() == Some(&plan)) {
+            projected.extend(plan);
+        }
+    }
+    if !projected.is_empty() {
+        for key in entry.entries().keys().cloned().collect::<Vec<_>>() {
+            if let Some(BaseState::Reachable { may, must }) = entry.get_mut(&key) {
+                for (&member, &(loan, root)) in &projected {
+                    may.remove(&MayFact::targets(loan, root));
+                    may.insert(MayFact::targets(loan, member));
+                    must.insert(MustFact::full(member));
+                    must.insert(MustFact::owns(member));
+                }
+            }
+        }
+    }
+    projected
+}
+
+/// Projected values must be restored and free of untracked dependencies on
+/// every exit. Only the original loan may continue to name the member.
+pub(super) fn unrestored_member(exit: &AbstractState, mapping: &CallMapping) -> Option<SlotId> {
+    for (&member, &(grant, root)) in &mapping.projected_members {
+        for (_, base) in exit.iter() {
+            let BaseState::Reachable { may, must } = base else {
+                continue;
+            };
+            if !must.contains(&MustFact::full(member))
+                || may.iter().any(|fact| {
+                    *fact != MayFact::targets(grant, member)
+                        && may_roles(fact).any(|role| matches!(role, Role::Slot(s) if s == member))
+                })
+            {
+                return Some(root);
+            }
+        }
+    }
+    None
+}
+
 /// Enter a direct call and produce the callee entry state plus its inverse map.
 ///
 /// The caller state is transformed partition by partition. Every argument's
@@ -1723,6 +1874,20 @@ pub fn enter_call_with_suspended(
                 })
                 .flat_map(|field| reference_targets(caller_state, field))
                 .collect();
+        }
+
+        // Check indirect referents on return too. A vacancy annotation
+        // applies only to the direct target of the parameter.
+        if reference_mode == Some(RefMode::Exclusive) {
+            for (_, base) in caller_state.iter() {
+                let Some(may) = base.may() else { continue };
+                let loans = super::transfer::loans_held_by(may, argument_slot);
+                let access = super::transfer::exclusive_access(caller_shape, may, &loans);
+                for target in access.targets.into_keys().filter(|s| !targets.contains(s)) {
+                    shared_targets.insert(target);
+                    ordinary_targets.insert(target);
+                }
+            }
         }
 
         parameter_pairs.push((argument_slot, parameter));
@@ -2077,6 +2242,18 @@ pub fn enter_call_with_suspended(
             }
         }
     }
+    // A result that can borrow an element needs the original address,
+    // even for a reborrow of a field within that element.
+    let projected_members = if callee.shape.independent_result {
+        project_disjoint_members(
+            &mut callee_entry,
+            caller_shape,
+            &parameter_pairs,
+            &argument_targets,
+        )
+    } else {
+        BTreeMap::new()
+    };
     callee_entry.normalize();
     target_offsets.retain(|_, offset| *offset != Some(0));
     Ok((
@@ -2099,6 +2276,7 @@ pub fn enter_call_with_suspended(
             callee_local_loans: callee_loans,
             callee_local_allocations: callee_allocations,
             shared_targets,
+            projected_members,
             target_offsets,
             shared_slices,
             partial_shared_views,
@@ -2131,50 +2309,50 @@ pub fn enter_callable_call_with_suspended(
     arguments: &[CallArgument],
     type_args: &[TypeId],
 ) -> Result<(AbstractState, AbstractState, CallMapping, SlotId), CallBoundaryError> {
+    let environment = callable_environment(
+        caller_state,
+        caller_shape,
+        body,
+        point,
+        callable_place,
+        arguments,
+    )?;
     enter_selected_callable(
         caller_state,
         caller_shape,
         callee,
         body,
         point,
-        callable_place,
+        environment,
         None,
         arguments,
         type_args,
     )
 }
 
-/// An index can borrow the whole array while the dispatched closure lives
-/// in one of its element fields. Validate the grant before narrowing it.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn enter_selected_callable(
+#[derive(Clone, Copy)]
+pub(super) struct CallableEnvironment {
+    holder: SlotId,
+    pub(super) target: SlotId,
+}
+
+/// Both dispatch and environment transfer must use the callable behind
+/// the hidden borrow. A reference holder can have a different slot.
+pub(super) fn callable_environment(
     caller_state: &AbstractState,
     caller_shape: &ContextShape,
-    callee: &PreparedBodyShape,
     body: &TypedBody,
     point: ProgramPoint,
     callable_place: PlaceId,
-    selected: Option<SlotId>,
     arguments: &[CallArgument],
-    type_args: &[TypeId],
-) -> Result<(AbstractState, AbstractState, CallMapping, SlotId), CallBoundaryError> {
+) -> Result<CallableEnvironment, CallBoundaryError> {
     let span = span_at(body, point);
-    if arguments.is_empty() || arguments.len() != callee.parameter_slots.len() + 1 {
-        return Err(CallBoundaryError::new(
-            span,
-            CallBoundaryFeature::ArityMismatch {
-                expected: callee.parameter_slots.len() + 1,
-                found: arguments.len(),
-            },
-        ));
-    }
-    let environment = &arguments[0];
-    if environment.convention != ArgumentConvention::CallableEnvironment {
-        return Err(CallBoundaryError::new(
-            span,
-            CallBoundaryFeature::UnsupportedCallableEnvironment,
-        ));
-    }
+    let environment = arguments
+        .first()
+        .filter(|arg| arg.convention == ArgumentConvention::CallableEnvironment)
+        .ok_or_else(|| {
+            CallBoundaryError::new(span, CallBoundaryFeature::UnsupportedCallableEnvironment)
+        })?;
     let environment_local = match environment.operand {
         Operand::Local(local) => local,
         Operand::Constant(constant) => {
@@ -2198,28 +2376,19 @@ pub(super) fn enter_selected_callable(
             )
         })?;
     let targets = reference_targets(caller_state, environment_slot);
-    let callable_slot = match targets.len() {
-        0 => {
-            let place = body.place(callable_place).ok_or_else(|| {
+    let target = match targets.len() {
+        0 => body
+            .place(callable_place)
+            .and_then(|place| caller_shape.slot_for_place(callable_place, place))
+            .ok_or_else(|| {
                 CallBoundaryError::new(
                     span,
                     CallBoundaryFeature::UnknownPlace {
                         place: callable_place,
                     },
                 )
-            })?;
-            caller_shape
-                .slot_for_place(callable_place, place)
-                .ok_or_else(|| {
-                    CallBoundaryError::new(
-                        span,
-                        CallBoundaryFeature::UnknownPlace {
-                            place: callable_place,
-                        },
-                    )
-                })?
-        }
-        1 => targets.into_iter().next().unwrap_or(environment_slot),
+            })?,
+        1 => *targets.first().unwrap(),
         _ => {
             return Err(CallBoundaryError::new(
                 span,
@@ -2227,9 +2396,37 @@ pub(super) fn enter_selected_callable(
             ))
         }
     };
-    if selected.is_some()
-        && caller_shape.element_place(callable_place).map(|e| e.base) != Some(callable_slot)
-    {
+    Ok(CallableEnvironment {
+        holder: environment_slot,
+        target,
+    })
+}
+
+/// An index can borrow the whole array while the dispatched closure lives
+/// in one of its element fields. Validate the grant before narrowing it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enter_selected_callable(
+    caller_state: &AbstractState,
+    caller_shape: &ContextShape,
+    callee: &PreparedBodyShape,
+    body: &TypedBody,
+    point: ProgramPoint,
+    environment: CallableEnvironment,
+    selected: Option<SlotId>,
+    arguments: &[CallArgument],
+    type_args: &[TypeId],
+) -> Result<(AbstractState, AbstractState, CallMapping, SlotId), CallBoundaryError> {
+    let span = span_at(body, point);
+    if arguments.is_empty() || arguments.len() != callee.parameter_slots.len() + 1 {
+        return Err(CallBoundaryError::new(
+            span,
+            CallBoundaryFeature::ArityMismatch {
+                expected: callee.parameter_slots.len() + 1,
+                found: arguments.len(),
+            },
+        ));
+    }
+    if selected.is_some_and(|slot| !caller_shape.is_in_storage_subtree(slot, environment.target)) {
         return Err(CallBoundaryError::new(
             span,
             CallBoundaryFeature::AmbiguousCallableTarget,
@@ -2241,8 +2438,8 @@ pub(super) fn enter_selected_callable(
         callee,
         body,
         point,
-        selected.unwrap_or(callable_slot),
-        Some(environment_slot),
+        selected.unwrap_or(environment.target),
+        Some(environment.holder),
         &arguments[1..],
         type_args,
     )
@@ -2266,52 +2463,29 @@ pub(super) fn enter_environment_call(
         CallBoundaryError::new(span, CallBoundaryFeature::UnsupportedCallableEnvironment)
     })?;
 
-    // A callable call forms an exclusive environment borrow. If another live
-    // environment borrow already targets the same callable (for example a
-    // nested `f(f(x))` whose lowering keeps both hidden borrows alive), the
-    // concrete machine rejects the second borrow. Do not accept a program that
-    // can only reach a runtime access conflict.
-    let captured_fields = caller_shape.env_field_slots(callable_slot);
-    let has_captured_state = caller_state.iter().any(|(_, base)| {
-        let Some(must) = base.must() else {
-            return false;
-        };
-        captured_fields.iter().any(|field| {
-            must.contains(&MustFact::full(*field)) || must.contains(&MustFact::field_full(*field))
-        })
-    });
-    let conflicting_environment_loan = !has_captured_state
-        && caller_state.iter().any(|(_, base)| {
-            let Some(may) = base.may() else {
-                return false;
+    // Only the hidden environment loan and its ancestors authorize this
+    // call. Calling through &mut f must not conflict with its own parent.
+    for (_, base) in caller_state.iter() {
+        let Some(may) = base.may() else { continue };
+        let mut grants = environment_holder
+            .map(|holder| super::transfer::loans_held_by(may, holder))
+            .unwrap_or_default();
+        super::transfer::include_parent_loans(may, &mut grants);
+        for fact in may {
+            let MayFact::Targets(loan, target) = *fact else {
+                continue;
             };
-            let live: BTreeSet<LoanRoleId> = may
-                .iter()
-                .filter_map(|fact| match fact {
-                    MayFact::LiveLoan(loan) => Some(*loan),
-                    _ => None,
-                })
-                .collect();
-            may.iter().any(|fact| match fact {
-                MayFact::HeldBy(loan, holder, _) => {
-                    live.contains(loan)
-                        && Some(*holder) != environment_holder
-                        && may.iter().any(|target| {
-                            matches!(
-                                target,
-                                MayFact::Targets(candidate, slot)
-                                    if candidate == loan && *slot == callable_slot
-                            )
-                        })
-                }
-                _ => false,
-            })
-        });
-    if conflicting_environment_loan {
-        return Err(CallBoundaryError::new(
-            span,
-            CallBoundaryFeature::AmbiguousCallableTarget,
-        ));
+            if !grants.contains(&loan)
+                && may.contains(&MayFact::live_loan(loan))
+                && (caller_shape.is_in_storage_subtree(callable_slot, target)
+                    || caller_shape.is_in_storage_subtree(target, callable_slot))
+            {
+                return Err(CallBoundaryError::new(
+                    span,
+                    CallBoundaryFeature::BorrowedCallable { loan },
+                ));
+            }
+        }
     }
 
     let (mut callee_entry, mut caller_suspended, mut mapping) = enter_call_with_suspended(
@@ -2388,9 +2562,13 @@ pub(super) fn enter_environment_call(
         // not part of the capture package passed to the closure body; leaving
         // it in the callee entry would make the exit think the callee retained
         // the loan and keep the callable borrowed forever.
+        // The environment borrow can be a reborrow through a reference
+        // to the callable. Its ancestors stay suspended in the caller.
+        let mut grants = environment_loans.clone();
+        super::transfer::include_parent_loans(&component.may, &mut grants);
         component
             .may
-            .retain(|fact| !fact_mentions_loans(fact, &environment_loans));
+            .retain(|fact| !fact_mentions_loans(fact, &grants));
         let renamed = values.rename(caller_shape, &callee.shape, component);
         insert_component(&mut callee_entry, key, &renamed);
         // A callable's capture fields are initialized by construction. The
@@ -2399,7 +2577,8 @@ pub(super) fn enter_environment_call(
         // the caller proves them present. A genuinely vacant capture has no
         // such fact and remains unavailable to the callee.
         if let Some(BaseState::Reachable {
-            must: caller_must, ..
+            may: caller_may,
+            must: caller_must,
         }) = caller_state.get(key)
         {
             for (caller_field, callee_field) in caller_fields
@@ -2407,9 +2586,7 @@ pub(super) fn enter_environment_call(
                 .copied()
                 .zip(callee_fields.iter().copied())
             {
-                let present = caller_must.contains(&MustFact::full(caller_field))
-                    || caller_must.contains(&MustFact::field_full(caller_field));
-                if !present {
+                if !super::transfer::capture_ready(caller_may, caller_must, caller_field) {
                     continue;
                 }
                 if let Some(BaseState::Reachable { must, .. }) = callee_entry.get_mut(key) {
@@ -2720,10 +2897,8 @@ fn loan_retained_outside(base: &BaseState, loan: LoanRoleId, removed: &BTreeSet<
     let BaseState::Reachable { may, .. } = base else {
         return false;
     };
-    may.iter().any(|fact| match fact {
-        MayFact::HeldBy(candidate, holder, _) => *candidate == loan && !removed.contains(holder),
-        MayFact::Targets(candidate, _) => *candidate == loan && false,
-        _ => false,
+    may.iter().any(|fact| {
+        matches!(fact, MayFact::HeldBy(candidate, holder, _) if *candidate == loan && !removed.contains(holder))
     })
 }
 
@@ -2732,17 +2907,9 @@ fn state_holds_loan(
     loan: LoanRoleId,
     excluded_holders: &BTreeSet<SlotId>,
 ) -> bool {
-    state.iter().any(|(_, base)| {
-        base.may().is_some_and(|may| {
-            may.iter().any(|fact| {
-                matches!(
-                    fact,
-                    MayFact::HeldBy(candidate, holder, _)
-                        if *candidate == loan && !excluded_holders.contains(holder)
-                )
-            })
-        })
-    })
+    state
+        .iter()
+        .any(|(_, base)| loan_retained_outside(base, loan, excluded_holders))
 }
 
 /// Apply a callee exit to one suspended caller.
@@ -3051,17 +3218,30 @@ pub fn apply_exit_labeled(
         }
     }
     let translated;
-    let callee_exit = if mapping.entry_loan_aliases.is_empty() {
+    let needs_translation =
+        !mapping.entry_loan_aliases.is_empty() || !mapping.projected_members.is_empty();
+    let callee_exit = if !needs_translation {
         callee_exit
     } else {
+        let restore = |fact| {
+            let fact = rename_loan(fact, &mapping.entry_loan_aliases);
+            if let MayFact::Targets(loan, member) = fact {
+                if let Some(&(_, root)) = mapping.projected_members.get(&member) {
+                    return MayFact::targets(loan, root);
+                }
+            }
+            fact
+        };
+        let projected = |role| matches!(role, Role::Slot(slot) if mapping.projected_members.contains_key(&slot));
         let mut state = AbstractState::new();
         for (key, base) in callee_exit.iter() {
             let base = match base {
                 BaseState::Reachable { may, must } => BaseState::reachable(
-                    may.iter()
-                        .map(|f| rename_loan(*f, &mapping.entry_loan_aliases))
+                    may.iter().copied().map(restore).collect(),
+                    must.iter()
+                        .copied()
+                        .filter(|f| !must_roles(f).any(projected))
                         .collect(),
-                    must.clone(),
                 ),
                 BaseState::Unreachable => BaseState::Unreachable,
             };
@@ -3146,9 +3326,18 @@ pub fn apply_exit_labeled(
     }
     let mut returned_targets: BTreeSet<SlotId> = BTreeSet::new();
     for (_, base) in result.iter().chain(callee_exit.iter()) {
-        let BaseState::Reachable { may, .. } = base else {
+        let BaseState::Reachable { may, must } = base else {
             continue;
         };
+        // A callee can replace a handle that holds no loans. Transfer
+        // the slot even if only the old handle had a known origin.
+        for fact in must {
+            if let MustFact::SharedOrigin(slot, _) = fact {
+                if target_slots.contains(slot) && !callee_removed.contains(slot) {
+                    returned_targets.insert(*slot);
+                }
+            }
+        }
         for fact in may {
             if let MayFact::Targets(loan, target) = fact {
                 if retained_loans.contains(loan) {
@@ -3177,10 +3366,20 @@ pub fn apply_exit_labeled(
             continue;
         };
         for fact in may {
-            if let MayFact::Targets(loan, target) = fact {
-                if ended.contains(loan) {
-                    ended_targets.entry(*loan).or_default().insert(*target);
+            match *fact {
+                MayFact::Targets(loan, target) if ended.contains(&loan) => {
+                    ended_targets.entry(loan).or_default().insert(target);
                 }
+                // Moving a resource out can leave an empty variant. Import
+                // its former holder to remove the stale obligation or loan.
+                // Ending a loan already removes every holder of that loan.
+                MayFact::HeldBy(loan, ..) if ended.contains(&loan) => {}
+                MayFact::HeldBy(_, holder, _) | MayFact::Outstanding(holder, _)
+                    if target_slots.contains(&holder) && !callee_removed.contains(&holder) =>
+                {
+                    returned_targets.insert(holder);
+                }
+                _ => {}
             }
         }
     }
@@ -3332,7 +3531,29 @@ pub fn apply_exit_labeled(
             caller_suspended.get(&key).and_then(BaseState::may),
             result.get_mut(&key),
         ) {
+            // A retained Shared handle continues to own its payload loans
+            // when a child releases a clone. A replaced reference or a
+            // completed task does not retain the previous lender.
+            let retained_handles: BTreeSet<_> = after
+                .may()
+                .into_iter()
+                .flatten()
+                .filter_map(|fact| {
+                    let MayFact::HeldBy(loan, holder, _) = *fact else {
+                        return None;
+                    };
+                    (retained_loans.contains(&loan)
+                        && !remove_slots.contains(&holder)
+                        && caller_shape.thread_contract(holder).is_shared_handle()
+                        && original.contains(fact))
+                    .then_some(loan)
+                })
+                .collect();
             for fact in original {
+                if matches!(fact, MayFact::Targets(loan, _) | MayFact::NeedsAddress(loan, _) | MayFact::NeedsLifetime(loan, _) if retained_handles.contains(loan))
+                {
+                    after.insert_may(*fact);
+                }
                 if fact_mentions_loans(fact, &mapping.suspended_ancestors)
                     && !matches!(fact, MayFact::Parent(child, _) if ended.contains(child))
                 {

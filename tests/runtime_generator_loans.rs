@@ -136,3 +136,33 @@ fn live_yielded_exclusive_item_still_blocks_resume() {
         other => panic!("expected a resource violation, got {other:?}"),
     }
 }
+
+#[test]
+fn a_shared_result_can_still_depend_on_frame_storage_or_exclusive_access() {
+    for (definition, constructor) in [
+        ("gen g() -> &i64 { let x = 9; yield &x; }", "g()"),
+        (
+            "gen g(xs: &mut [u8]) -> &[u8] { yield &xs[..]; xs[0] = 0; }",
+            "g(&mut data[..])",
+        ),
+    ] {
+        let source = format!(
+            "{definition}
+             fn main() -> void {{
+                 let @data: Array<u8> = [1, 2];
+                 let @it = {constructor};
+                 let saved = it.next();
+                 let second = it.next();
+                 drop saved;
+             }}"
+        );
+        let outcome = run("live_shared_item.lang", &source);
+        match outcome {
+            ExecutionOutcome::ResourceViolation { violation, .. } => {
+                assert_eq!(violation.kind, ResourceErrorKind::ExternalSurvivor);
+                assert!(violation.message.contains("generator resume is blocked"));
+            }
+            other => panic!("expected the runtime resume guard, got {other:?}"),
+        }
+    }
+}

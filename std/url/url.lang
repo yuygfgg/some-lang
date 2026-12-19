@@ -1,0 +1,93 @@
+import /ascii as ascii;
+import /string as str;
+
+export struct Error { offset: usize; }
+export struct Param { name: Array<u8>; value: Array<u8>; }
+
+fn encode(out: &mut Array<u8>, data: &[u8]) -> void {
+    let digits = "0123456789ABCDEF";
+    for (item in data) {
+        let b = *item;
+        if (ascii::is_alphanumeric(b) || b == 45 || b == 46 || b == 95 || b == 126) {
+            push(out, b);
+        } else {
+            push(out, 37);
+            push(out, digits[(b >> 4) as usize]);
+            push(out, digits[(b & 15) as usize]);
+        }
+    }
+}
+
+export fn percent_encode(data: &[u8]) -> Array<u8> {
+    let @out = array::<u8>();
+    encode(&mut out, data);
+    move out
+}
+
+fn digit(b: u8, error: Error) -> Result<u8, Error> {
+    match (ascii::digit_value(b)) {
+        Option::Some(n) => {
+            if (n < 16) { return Result::Ok(n); }
+            Result::Err(error)
+        },
+        Option::None => Result::Err(error),
+    }
+}
+
+fn decode(data: &[u8], base: usize, query: bool) -> Result<Array<u8>, Error> {
+    let @out = array::<u8>();
+    let @i: usize = 0;
+    while (i < len(data)) {
+        let b = data[i];
+        if (b == 37) {
+            let error = Error { offset: base + i };
+            if (len(data) - i < 3) { return Result::Err(error); }
+            let high = digit(data[i + 1], error)?;
+            let low = digit(data[i + 2], error)?;
+            push(&mut out, high * 16 + low);
+            i += 3;
+        } else {
+            push(&mut out, if (query && b == 43) { 32 } else { b });
+            i += 1;
+        }
+    }
+    Result::Ok(move out)
+}
+
+export fn percent_decode(data: &[u8]) -> Result<Array<u8>, Error> {
+    decode(data, 0, false)
+}
+
+// Separate parameters before decoding so escaped delimiters stay in the field.
+export fn parse_query(data: &[u8]) -> Result<Array<Param>, Error> {
+    let @out = array::<Param>();
+    let @start: usize = 0;
+    while (start < len(data)) {
+        let @end = start;
+        while (end < len(data) && data[end] != 38) { end += 1; }
+        if (end != start) {
+            let (name, value) = match (str::split_once(&data[start..end], "=")) {
+                Option::Some(pair) => pair,
+                Option::None => (&data[start..end], &data[end..end]),
+            };
+            push(&mut out, Param {
+                name: decode(name, start, true)?,
+                value: decode(value, end - len(value), true)?,
+            });
+        }
+        if (end == len(data)) { break; }
+        start = end + 1;
+    }
+    Result::Ok(move out)
+}
+
+export fn encode_query(params: &[Param]) -> Array<u8> {
+    let @out = array::<u8>();
+    for (i in 0..len(params)) {
+        if (i != 0) { push(&mut out, 38); }
+        encode(&mut out, &params[i].name[..]);
+        push(&mut out, 61);
+        encode(&mut out, &params[i].value[..]);
+    }
+    move out
+}

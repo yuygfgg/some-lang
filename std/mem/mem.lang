@@ -1,0 +1,7 @@
+export fn replace<T>(slot: &mut T, incoming: T) -> T {
+    __mem_replace(slot, move incoming)
+}
+
+export fn take<T>(slot: &mut Option<T>) -> Option<T> = .take {
+    replace(slot, Option::None)
+}

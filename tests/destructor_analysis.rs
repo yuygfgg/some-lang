@@ -33,6 +33,36 @@ fn moving_or_dropping_an_owned_field_would_leave_a_partial_receiver() {
 }
 
 #[test]
+fn completing_a_record_field_by_field_checks_its_hook_before_storage_erases_the_fields() {
+    for cleanup in [
+        "drop r;",
+        "let owner = boxed(move r); drop owner;",
+        "let owner = shared(move r); release(move owner);",
+        "let @items = array::<R>(); push(&mut items, move r); clear(&mut items);",
+    ] {
+        rejected(
+            &format!(
+                "struct R {{ n: i64; }}
+                 drop(r: &mut R) {{ let n = move (*r).n; print_i64((*r).n); }}
+                 fn main() -> void {{ let @r: R; r.n = 42; {cleanup} }}"
+            ),
+            "field of a value with a destructor",
+        );
+    }
+}
+
+#[test]
+fn completing_a_nested_record_checks_its_hook_before_the_outer_record_is_complete() {
+    rejected(
+        "struct Inner { n: i64; }
+         drop(r: &mut Inner) { let n = move (*r).n; print_i64((*r).n); }
+         struct Outer { inner: Inner; missing: i64; }
+         fn main() -> void { let @o: Outer; o.inner.n = 42; }",
+        "field of a value with a destructor",
+    );
+}
+
+#[test]
 fn generic_callee_cannot_vacate_a_borrowed_destructor_field_even_if_it_repairs_it() {
     rejected(
         "struct G { payload: Box<i64>; } drop(g: &mut G) {}

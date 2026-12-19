@@ -30,6 +30,7 @@ before running Cargo.
 
 Packages that use [CMake targets](../skills/some-lang/references/10-ffi.md#106-configuring-a-shim-in-a-project)
 require CMake 3.20 or later and a C/C++ toolchain. This includes
+[`/fs`](../std/fs/README.md), [`/math`](../std/math/README.md), [`/uuid`](../std/uuid/README.md),
 [`/net`](../std/net/README.md), [`/sqlite`](../std/sqlite/README.md),
 [`/http`](../std/http/README.md), [`/crypto`](../std/crypto/README.md)
 and [`/tls`](../std/tls/README.md).
@@ -40,7 +41,8 @@ loads shared libraries from the package build.
 
 Both `run` and `build` use the same C++20 bindings. CMake locates Botan
 through its installed package configuration. Use one Botan installation
-for both modules. The SDK includes [llhttp](../std/http/vendor/README.vendor.md)
+for both modules. [`/uuid`](../std/uuid/README.md) uses the same
+installation through `/crypto`. The SDK includes [llhttp](../std/http/vendor/README.vendor.md)
 for HTTP. Programs that only import `/http` or `/net` do not need Botan.
 
 For a small static build, install Ninja and Python 3. Run these commands
@@ -106,6 +108,21 @@ See [modules, manifests, and dependencies](../skills/some-lang/references/12-pro
 For [C bindings](../skills/some-lang/references/10-ffi.md), all four commands
 accept `--c-shim FILE`, `-I DIR`, `-L DIR`, and `-l LIB`. The compiler
 resolves these paths from the working directory.
+
+## Program arguments
+
+For `run`, put compiler options before `--`. Put program arguments after it.
+A native executable accepts the program arguments directly.
+
+```sh
+some-lang run main.lang -- input.txt "two words" --verbose
+some-lang build main.lang -o app
+./app input.txt "two words" --verbose
+```
+
+Both invocations give [`env::args()`](../std/env/README.md#args) the same
+three arguments. The program receives the original bytes, including empty
+arguments. Compiler options and source paths must be valid UTF-8.
 
 ## Native build options
 
