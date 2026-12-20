@@ -2,6 +2,8 @@
 //! Lean retains the parser and elaborator state. Rust resolves each request
 //! without a source export, a second compiler process or a callback.
 
+pub(crate) mod templates;
+
 use super::abi::{self, list, nat, string, Owned};
 use super::capture;
 use super::modules;
@@ -34,7 +36,15 @@ pub(crate) fn verify(
     program: &mut CompiledProgram,
     report: &AnalysisReport,
 ) -> Result<(), Vec<Diagnostic>> {
-    let entry = report
+    let entry = proof_entry(program, report)?;
+    verify_files(program, Some(entry)).map(|_| ())
+}
+
+pub(crate) fn proof_entry(
+    program: &CompiledProgram,
+    report: &AnalysisReport,
+) -> Result<BodyId, Vec<Diagnostic>> {
+    Ok(report
         .analysis
         .contexts
         .get(report.root)
@@ -46,8 +56,7 @@ pub(crate) fn verify(
             )
         })?
         .key()
-        .body;
-    verify_files(program, Some(entry)).map(|_| ())
+        .body)
 }
 
 /// A library has no executable calling context. Require independent proofs
@@ -56,10 +65,7 @@ pub(super) fn verify_library(program: &mut CompiledProgram) -> Result<String, Ve
     verify_files(program, None)
 }
 
-fn verify_files(
-    program: &mut CompiledProgram,
-    entry: Option<BodyId>,
-) -> Result<String, Vec<Diagnostic>> {
+fn assertion_files(program: &CompiledProgram) -> BTreeMap<PathBuf, Sites> {
     let mut files = BTreeMap::<PathBuf, Sites>::new();
     for body in &program.bodies {
         for (_, block) in body.iter_blocks() {
@@ -76,6 +82,14 @@ fn verify_files(
             }
         }
     }
+    files
+}
+
+fn verify_files(
+    program: &mut CompiledProgram,
+    entry: Option<BodyId>,
+) -> Result<String, Vec<Diagnostic>> {
+    let mut files = assertion_files(program);
     let sdk = program.sdk.clone();
     let mut packages = BTreeSet::new();
     for (id, source) in program.source_modules() {
@@ -117,7 +131,11 @@ fn verify_files(
                 .unwrap_or_default();
             failure(
                 ProofCode::Missing,
-                format!("{obligation}'{}': {err}", path.display()),
+                format!(
+                    "{obligation}'{}': {err}\nGenerate a template with `some-lang proof init {}`.",
+                    path.display(),
+                    path.with_extension("lang").display()
+                ),
                 span,
             )
         })?;
@@ -131,7 +149,7 @@ fn verify_files(
                 &text,
                 "SomeLangProof",
                 Some(program),
-                bindings,
+                bindings.values,
                 None,
                 imports,
             )
@@ -195,13 +213,21 @@ fn function_image(
 /// Use universal input quantification for self-contained functions. An
 /// assertion that can inspect a caller, task or resource uses the actual
 /// executable graph and the target body index of each concrete instance.
+#[derive(Default)]
+struct Bindings {
+    values: Vec<Owned<abi::Binding>>,
+    // The frontend binds the sites in this same order, including each
+    // concrete instance of a generic source assertion.
+    locations: Vec<Span>,
+}
+
 fn assertion_bindings(
     program: &CompiledProgram,
     entry: Option<BodyId>,
     sites: &Sites,
-) -> Result<Vec<Owned<abi::Binding>>, String> {
+) -> Result<Bindings, String> {
     if sites.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Bindings::default());
     }
 
     // Interface elaboration can emit a generic template and several
@@ -270,7 +296,7 @@ fn assertion_bindings(
 
     // Resolve collisions across the entire file, including different
     // interface implementations and multiple instances of one body.
-    let mut bindings = Vec::new();
+    let mut bindings = Bindings::default();
     for (name, group) in groups {
         let multiple = group.len() > 1;
         for (i, instance) in group.into_iter().enumerate() {
@@ -279,7 +305,10 @@ fn assertion_bindings(
             } else {
                 name.clone()
             };
-            bindings.push(instance.bind(&symbol));
+            bindings
+                .locations
+                .extend(instance.markers.values().copied());
+            bindings.values.push(instance.bind(&symbol));
         }
     }
     Ok(bindings)
@@ -380,10 +409,8 @@ pub(super) fn elaborate(
     output: Option<&Path>,
     imports: modules::Imports<'_>,
 ) -> Result<Elaboration, String> {
-    let mut requested_mir = false;
     let mut inputs = modules::Inputs::default();
-    let mut loaded = BTreeMap::new();
-    let mut state = abi::start_file(
+    let state = abi::start_file(
         string(&path.to_string_lossy()),
         string(source),
         string(module),
@@ -391,12 +418,36 @@ pub(super) fn elaborate(
         imports.paths,
     )
     .result()?;
+    let requested_mir = !abi::request_selector(state.share()).text().is_empty();
+    let state = resolve_requests(
+        state,
+        path,
+        current,
+        imports.sdk,
+        output.is_some().then_some(&mut inputs),
+    )?;
+    let dest = output.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+    let messages = abi::finish_file(state, string(&dest)).result()?.text();
+    Ok(Elaboration {
+        messages,
+        requested_mir,
+        inputs,
+    })
+}
+
+fn resolve_requests(
+    mut state: Owned<abi::Session>,
+    path: &Path,
+    current: Option<&CompiledProgram>,
+    sdk: &Sdk,
+    mut inputs: Option<&mut modules::Inputs>,
+) -> Result<Owned<abi::Session>, String> {
+    let mut loaded = BTreeMap::new();
     loop {
         let selector = abi::request_selector(state.share()).text();
         if selector.is_empty() {
             break;
         }
-        requested_mir = true;
         let file = abi::request_file(state.share()).text();
         let program = if file.is_empty() {
             current.ok_or("no some-lang module is associated with this proof")?
@@ -408,12 +459,12 @@ pub(super) fn elaborate(
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     let (file, entry) = e.key();
-                    let program = load_with_sdk(file, entry, imports.sdk)?;
+                    let program = load_with_sdk(file, entry, sdk)?;
                     e.insert(program)
                 }
             }
         };
-        if output.is_some() {
+        if let Some(inputs) = inputs.as_deref_mut() {
             inputs.record(program)?;
         }
         // A local selector belongs to the source next to this proof. An
@@ -432,11 +483,5 @@ pub(super) fn elaborate(
         };
         state = abi::bind_file(state, image.value).result()?;
     }
-    let dest = output.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
-    let messages = abi::finish_file(state, string(&dest)).result()?.text();
-    Ok(Elaboration {
-        messages,
-        requested_mir,
-        inputs,
-    })
+    Ok(state)
 }

@@ -70,6 +70,8 @@ import SomeLang.Std
 open SomeLang SomeLang.Proof SomeLang.Std.Algorithm
 open scoped SomeLang.ByteUpdates
 
+-- main.lang:3:1
+-- fn mirror(data: &mut [u8]) -> void
 some_lang mirror function "mirror"
 
 theorem mirror_correct (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
@@ -130,7 +132,7 @@ compiled proof modules.
 ```sh
 some-lang check --std
 cd lean
-LEAN_NUM_THREADS=1 lake env leanchecker SomeLang.Std
+lake env leanchecker SomeLang.Std
 ```
 
 The test suite checks transitive theorem dependencies, contract types,

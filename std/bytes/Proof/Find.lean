@@ -5,6 +5,8 @@ import SomeLang.Std.Bytes.Equal
 namespace SomeLang.Std.Bytes
 open SomeLang.Proof
 
+-- ../bytes.lang:24:8
+-- fn find(data: &[u8], needle: &[u8]) -> Option<usize>
 some_lang findBytes function "find"
 
 -- A candidate index must leave room for the entire needle.

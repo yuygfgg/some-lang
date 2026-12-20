@@ -8,9 +8,14 @@ namespace SomeLang.Std.Algorithm.BinarySearch
 
 open SomeLang.Proof
 
+-- search.lang:3:8
+-- fn locate(data: &[u8], key: u8) -> Result<usize, usize>
 some_lang locate from "search.lang" function "locate"
 
+-- ../algorithm.lang:155:8
+-- fn binary_search_by<T>(data: &[T], key: &T, @less: fn(&T, &T) -> bool) -> Result<usize, usize>
 def search : Program := {locate with entry := locate.functions.binary_search_by}
+
 def less : Program := {locate with entry := locate.functions.closure0}
 
 def compareBytes : Value :=

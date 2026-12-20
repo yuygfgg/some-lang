@@ -13,9 +13,16 @@ namespace SomeLang.Std.Algorithm
 open SomeLang.Proof
 open scoped SomeLang.ByteUpdates
 
+-- reverse.lang:3:8
+-- fn reverse_bytes(data: &mut [u8]) -> void
 some_lang reverseBytes from "reverse.lang" function "reverse_bytes"
 
+-- ../algorithm.lang:27:8
+-- fn reverse<T: swap>(data: &mut [T]) -> void
 def reverse : Program := {reverseBytes with entry := reverseBytes.functions.reverse}
+
+-- ../algorithm.lang:4:1
+-- impl<T: Copy> swap(data: &mut [T], i: usize, j: usize)
 def swap : Program := {reverseBytes with entry := reverseBytes.functions.swap}
 
 def swapAt (xs : List UInt8) (i j : Nat) : List UInt8 :=

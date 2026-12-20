@@ -8,6 +8,8 @@ namespace SomeLang.Std.Bytes
 open SomeLang.Proof SomeLang.ByteArrays
 open Machine (nextCapacity)
 
+-- ../bytes.lang:3:8
+-- fn append(out: &mut Array<u8>, data: &[u8]) -> void
 some_lang appendBytes function "append"
 
 /-- Capacity after pushing `count` elements, starting with `base` occupied cells. -/

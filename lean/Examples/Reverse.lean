@@ -6,6 +6,8 @@ namespace SomeLang.Examples.Reverse
 open SomeLang.Proof SomeLang.Std.Algorithm
 open scoped SomeLang.ByteUpdates
 
+-- reverse.lang:3:1
+-- fn reverse_window(data: &mut [u8], start: usize, stop: usize) -> void
 some_lang window from "reverse.lang" function "reverse_window"
 
 /-- Reverse the half-open range from start to stop. -/

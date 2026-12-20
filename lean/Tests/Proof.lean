@@ -65,6 +65,9 @@ example (s : Slot) : ([s].set 0 .dead)[1]? = none := by cbv
 theorem spin_safe : Safe spin [] (fun _ => False) := by
   mir_vcg (Plan.loop 1 (fun _ : Unit => []) (fun _ => True))
 
+example : Safe spin [] (fun _ => False) := by
+  some_auto (Plan.loop 1 (fun _ : Unit => []) (fun _ => True))
+
 example : ¬Returns spin [] .unit := by
   intro h
   obtain ⟨k, stop⟩ := h.execute
@@ -106,6 +109,31 @@ private def alwaysAbort : Program where
   bodies := [voidBody [⟨[], .abort⟩]]
 
 example : Aborts alwaysAbort [] .sourceAbort := by mir_vcg
+example : Aborts alwaysAbort [] .sourceAbort := by some_auto
+
+example : Total alwaysAbort [] (fun _ => True) := by some_auto
+
+section
+-- A local normal form can hide transitivity from arithmetic solvers.
+private def earlier (a b : Int) : Prop := a < b
+@[local simp] private theorem asEarlier (a b : Int) : a < b ↔ earlier a b := Iff.rfl
+
+example (a b c : Int) (ab : a < b) (bc : b < c) :
+    Total alwaysAbort [] (fun _ => a < c) := by
+  fail_if_success (mir_vcg; done)
+  some_auto
+
+-- If neither attempt closes the goal, continue from the simplified state.
+private def gap (a b : Int) : Prop := 2 * a < 2 * b
+
+example (a b c : Int) (ab : a < b) (bc : gap b c) :
+    Total alwaysAbort [] (fun _ => a < c) := by
+  some_auto
+  guard_hyp ab :ₛ earlier a b
+  unfold earlier at ab
+  unfold gap at bc
+  omega
+end
 
 example : ¬Returns alwaysAbort [] .unit := by
   intro h
@@ -142,6 +170,16 @@ private theorem inc_full (n : Int) (h : n = 9223372036854775807) :
 
 private theorem isolated : Returns {bodies := [inc], entry := 0}
     [.int .i64 3] (.int .i64 4) := by mir_vcg
+
+example : Returns call [] (.int .i64 4) := by some_auto
+example : Returns call [] (.int .i64 4) := by some_auto using [isolated]
+
+private def afterCall : Plan Unit :=
+  Plan.loop 1 (fun _ => []) (fun _ => True)
+
+example : afterCall.entry call [] (fun _ => True) := by some_auto using [inc_correct]
+example : (Plan.loop 0 (fun _ : Unit => []) (fun _ => True)).transition
+    alwaysAbort (fun _ => True) () := by some_auto
 
 private theorem requiresProof (_pre : False) : Returns {bodies := [inc], entry := 0}
     [.int .i64 3] (.int .i64 4) := isolated
@@ -239,6 +277,10 @@ private theorem grows (x : Int) (hx : IntTy.i64.inRange x) (room : x < 922337203
 example (x : Int) (hx : IntTy.i64.inRange x) (room : x < 9223372036854775807) :
     ∃ y, x < y ∧ Returns checkedCall [.int .i64 x] (.int .i64 y) := by
   mir_vcg using [grows]
+
+example (x : Int) (hx : IntTy.i64.inRange x) (room : x < 9223372036854775807) :
+    ∃ y, x < y ∧ Returns checkedCall [.int .i64 x] (.int .i64 y) := by
+  some_auto using [grows]
 
 example (x : Int) (hx : IntTy.i64.inRange x) (room : x < 9223372036854775807) :
     Returns checkedCall [.int .i64 x] (.int .i64 (x + 1)) := by

@@ -9,15 +9,44 @@ including non-ASCII inputs.
 namespace SomeLang.Std.Ascii
 open SomeLang.Proof
 
+-- ../ascii.lang:1:8
+-- fn is_digit(b: u8) -> bool
 some_lang isDigit function "is_digit"
+
+-- ../ascii.lang:2:8
+-- fn is_lower(b: u8) -> bool
 some_lang isLower function "is_lower"
+
+-- ../ascii.lang:3:8
+-- fn is_upper(b: u8) -> bool
 some_lang isUpper function "is_upper"
+
+-- ../ascii.lang:4:8
+-- fn is_alpha(b: u8) -> bool
 some_lang isAlpha function "is_alpha"
+
+-- ../ascii.lang:5:8
+-- fn is_alphanumeric(b: u8) -> bool
 some_lang isAlphanumeric function "is_alphanumeric"
+
+-- ../ascii.lang:6:8
+-- fn is_whitespace(b: u8) -> bool
 some_lang isWhitespace function "is_whitespace"
+
+-- ../ascii.lang:7:8
+-- fn is_hex_digit(b: u8) -> bool
 some_lang isHexDigit function "is_hex_digit"
+
+-- ../ascii.lang:10:8
+-- fn lower(b: u8) -> u8
 some_lang lower function "lower"
+
+-- ../ascii.lang:11:8
+-- fn upper(b: u8) -> u8
 some_lang upper function "upper"
+
+-- ../ascii.lang:21:8
+-- fn digit_value(b: u8) -> Option<u8>
 some_lang digitValue function "digit_value"
 
 def toLower (x : Int) : Int := if 65 ≤ x ∧ x ≤ 90 then x + 32 else x

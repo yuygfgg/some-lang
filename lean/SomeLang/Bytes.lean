@@ -17,6 +17,11 @@ attribute [scoped cbv_opaque] Fields.bytes byteAt
   have := UInt8.toNat_lt (xs[i]?.getD 0)
   omega
 
+theorem byteAt_bounds (xs : List UInt8) (i : Nat) :
+    0 ≤ byteAt xs i ∧ byteAt xs i ≤ 255 := byteAt_inRange xs i
+
+grind_pattern byteAt_bounds => byteAt xs i
+
 @[simp] theorem Fields.bytes_valid (xs : List UInt8) : (Fields.bytes xs).valid := by
   apply Fields.ofList_valid
   intro v hv
@@ -24,6 +29,28 @@ attribute [scoped cbv_opaque] Fields.bytes byteAt
   simp [Value.valid]
   have := UInt8.toNat_lt byte
   omega
+
+/-- A fully initialized byte slice can be quantified as a list of bytes.
+Use validity for the numeric bounds and layout for the type of each cell. -/
+theorem Fields.exists_bytes {fs : Fields} {layouts : List Layout} (valid : fs.valid)
+    (shape : fs.matchesLayout (List.replicate fs.length (.int .u8)) layouts false = true) :
+    ∃ xs, fs = Fields.bytes xs := by
+  cases fs with
+  | nil => exact ⟨[], rfl⟩
+  | vacant => contradiction
+  | present v rest =>
+    simp only [Fields.length, List.replicate_succ, Fields.matchesLayout, Bool.and_eq_true,
+      decide_eq_true_eq] at shape
+    obtain ⟨xs, rfl⟩ := Fields.exists_bytes (fs := rest) valid.2 shape.2
+    have ty := shape.1.1
+    have layout := shape.1.2
+    cases v <;> try contradiction
+    case int t n =>
+      cases show t = .u8 from Ty.int.inj ty
+      have range := (IntTy.inRange_u8 n).mp valid.1
+      refine ⟨UInt8.ofNatLT n.toNat (show n.toNat < 256 by omega) :: xs, ?_⟩
+      change Fields.present (.int .u8 n) _ = Fields.present (.int .u8 n.toNat) (Fields.bytes xs)
+      rw [Int.toNat_of_nonneg range.1]
 
 @[simp] theorem Fields.bytes_length (xs : List UInt8) :
     (Fields.bytes xs).length = xs.length := by

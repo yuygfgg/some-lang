@@ -12,14 +12,21 @@ Use trusted sources. A Lean file can run commands on the build machine.
 
 ## What the tactic proves
 
-`mir_assert` is a tactic elaborator for two specific MIR propositions.
+The generated theorem starts with `by some_auto`. The target selects
+`mir_assert` for assertions, `mir_vcg` for contracts or `mir_vcg_phase`
+for a plan entry or transition. Both sequential MIR verification conditions
+and ordinary Lean goals use `omega` and `grind`. If a simplified MIR
+condition remains open after [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search),
+`some_auto` retries the original condition without `simp_all`.
+Runtime assertions use a separate bounded schedule check.
+
 Inspect the generated goal with `#print f.assertion0`. Its type selects
-the proof rule.
+the assertion rule.
 
 - For `Proof.AssertionHolds`, the tactic applies `AssertionHolds.ofInputs`
-  to quantify over the parameter types. It applies `AssertionAt.straight`
-  or `AssertionAt.loop`, reduces the interpreter between cutpoints and
-  splits symbolic branches. Unresolved verification conditions remain as
+  to quantify over the parameter types. It selects `AssertionAt.straight`,
+  `AssertionAt.pruned` or `AssertionAt.loop`. It reduces the interpreter
+  between cutpoints and splits symbolic branches. Unresolved conditions remain as
   Lean goals. The [manual proof](../skills/some-lang/references/15-proofs.md#152-the-sequential-proposition)
   uses the same rules without the tactic.
 - For `Runtime.AssertionHoldsAt`, the tactic applies
@@ -47,21 +54,28 @@ fn main() -> void {
 }
 ```
 
-Run `some-lang check main.lang`. Without a proof file, the compiler reports
-`P001` at the assertion. Save the proof as `main.lean` next to `main.lang`.
+Run `some-lang proof init main.lang` to create `main.lean`. The compiler
+uses the same MIR and names for the template and the verification step.
+Without a proof file, `some-lang check main.lang` reports `P001`.
 
 ```lean main.lean
 import SomeLang
 
 some_lang assertions
 
-open SomeLang.Proof
+open SomeLang SomeLang.Proof
 
+-- main.lang:3:5
+-- proof_assert(value + 1 > value)
+-- fn successor(value: u8) -> u8
+-- Cover all admissible inputs to this function.
+-- Prove AssertionHolds successor 0
 theorem successor.assertion0_proof : successor.assertion0 := by
-  mir_assert
+  some_auto
 ```
 
-The program exits without output.
+Run `some-lang check main.lang` to check the generated proof. The program
+exits without output.
 
 ```output
 ```
@@ -84,6 +98,9 @@ proposition `successor.assertion0`. Its theorem must have the name
 `successor.assertion0_proof`. Each function numbers its sites from zero.
 An additional premise changes the proposition. The compiler rejects a
 missing theorem, a different type, an unfinished proof or an extra axiom.
+After adding an assertion, use `some-lang proof add main.lang` to append
+its theorem. See [proof templates](cli.md#proof-templates) for project
+entries and declaration status.
 If Lean already defines a name such as `id`, the compiler places the program
 at `id.program` and keeps `id.assertion0` as the proposition.
 
@@ -103,10 +120,15 @@ establishes that the counter is 1. The right operand never runs.
 
 ### Choose a proof method
 
-Use `mir_assert` for a straight-line proof. For a loop, open
-`AssertionHolds.ofInputs` and supply an invariant at the loop header.
-See the [counting program](../lean/Tests/assertions/loop.lang) and
-[its invariant](../lean/Tests/assertions/loop.lean).
+Try `some_auto` first. It can prove the [counting program](../lean/Tests/assertions/loop.lang)
+with the [generated proof](../lean/Tests/assertions/loop.lean). For a single
+integer counter, Lean checks a candidate invariant at entry and on each
+back edge. A loop after the last possible visit can also pass without an
+invariant if Lean proves that control cannot return to the assertion.
+
+To supply a plan, apply `AssertionHolds.ofInputs`, introduce the parameters
+and use `mir_assert plan`. See [cutpoints and invariants](../skills/some-lang/references/15-proofs.md#154-cutpoints-and-invariants).
+
 The [sequential proposition](../lean/SomeLang/Proof/Assertion/Trace.lean)
 quantifies over all legal entries and all reachable visits. It applies to
 ordinary non-generic functions whose entire graph passes the sequential
@@ -162,6 +184,8 @@ import SomeLang
 
 open SomeLang SomeLang.Proof
 
+-- main.lang:1:1
+-- fn larger(x: i64, y: i64) -> i64
 some_lang larger function "larger"
 
 theorem larger_correct (x y : Int) (hx : IntTy.i64.inRange x)

@@ -10,9 +10,20 @@ namespace SomeLang.Examples.Reuse
 open SomeLang.Proof SomeLang.Std
 open scoped SomeLang.Std.Ascii SomeLang.Std.Bytes
 
+-- reuse.lang:5:1
+-- fn matches(a: &[u8], b: &[u8], ignore_case: bool) -> bool
 some_lang compareText from "reuse.lang" function "matches"
+
+-- reuse.lang:10:1
+-- fn flip(data: &mut [u8], value: u8) -> (u8, bool)
 some_lang flip from "reuse.lang" function "flip"
+
+-- reuse.lang:15:1
+-- fn exchange(data: &mut [u8], i: usize, j: usize) -> void
 some_lang exchange from "reuse.lang" function "exchange"
+
+-- reuse.lang:19:1
+-- fn find_text(data: &[u8], needle: &[u8]) -> Option<usize>
 some_lang findText from "reuse.lang" function "find_text"
 
 theorem matches_correct (a b : List UInt8) (ignoreCase : Bool)

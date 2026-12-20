@@ -8,8 +8,16 @@ namespace SomeLang.Std.Bytes
 open SomeLang.Proof
 open scoped SomeLang.ByteUpdates
 
+-- ../bytes.lang:50:1
+-- fn write(dst: &mut [u8], @value: u64, little: bool) -> bool
 some_lang write function "write"
+
+-- ../bytes.lang:62:8
+-- fn write_le(dst: &mut [u8], value: u64) -> bool
 some_lang writeLe function "write_le"
+
+-- ../bytes.lang:63:8
+-- fn write_be(dst: &mut [u8], value: u64) -> bool
 some_lang writeBe function "write_be"
 
 /-- Return n base-256 digits, starting with the least significant one. -/

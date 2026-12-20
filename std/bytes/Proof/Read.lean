@@ -8,8 +8,16 @@ namespace SomeLang.Std.Bytes
 
 open SomeLang.Proof
 
+-- ../bytes.lang:36:1
+-- fn read(data: &[u8], little: bool) -> Option<u64>
 some_lang read function "read"
+
+-- ../bytes.lang:47:8
+-- fn read_le(data: &[u8]) -> Option<u64>
 some_lang readLe function "read_le"
+
+-- ../bytes.lang:48:8
+-- fn read_be(data: &[u8]) -> Option<u64>
 some_lang readBe function "read_be"
 
 /-- The byte at position i has weight 256 ^ i. -/
@@ -83,11 +91,6 @@ private theorem appendDigit {xs : List UInt8} {i : Nat} (h : i < xs.length) :
   rw [List.take_succ_eq_append_getElem h, List.reverse_append]
   simp [valueLE, byteAt, h]
 
-private theorem byteBound (xs : List UInt8) (i : Nat) :
-    0 ≤ byteAt xs i ∧ byteAt xs i < 256 := by
-  have := IntTy.inRange_u8 _ |>.mp (byteAt_inRange xs i)
-  omega
-
 private theorem shiftBound (xs : List UInt8) (little : Bool) {i : Nat} (h : i < 8) :
     0 ≤ (processed little xs i).shiftLeft 8 ∧
       (processed little xs i).shiftLeft 8 ≤ 18446744073709551615 := by
@@ -101,7 +104,7 @@ private theorem readStep {xs : List UInt8} {little : Bool} {i : Int}
     merge ((processed little xs i.toNat).shiftLeft 8)
       (byteAt xs (if little then (xs.length - 1 - i : Int).toNat else i.toNat)) =
       processed little xs (i + 1).toNat := by
-  rw [mergeDigit (processed_lt xs little (by omega)) (byteBound _ _),
+  rw [mergeDigit (processed_lt xs little (by omega)) (by grind),
     show (i + 1).toNat = i.toNat + 1 by omega]
   cases little with
   | false => exact (appendDigit (by omega : i.toNat < xs.length)).symm
@@ -132,17 +135,13 @@ theorem read_correct (xs : List UInt8) (little : Bool) (size : IntTy.usize.inRan
   · have tooLarge : ¬xs.length ≤ 8 := by omega
     simp [readSpec, tooLarge, read.resultLayout, read.tags.Option.None]
   · exact ⟨List.length_pos_iff.mpr (by assumption), by omega, rfl⟩
-  -- Index, widening cast, and shift for each traversal direction.
+  -- Update the accumulator and prove the shift bound in each direction.
   · exact ⟨Int.add_one_le_iff.mpr (by grind),
       readStep (xs := xs) (i := i) (little := true) (by grind) (by grind) (by omega)⟩
-  · have := byteBound xs (xs.length - 1 - i : Int).toNat
-    omega
   · have := shiftBound xs true (by omega : i.toNat < 8)
     omega
   · exact ⟨Int.add_one_le_iff.mpr (by grind),
       readStep (xs := xs) (i := i) (little := false) (by grind) (by grind) (by omega)⟩
-  · have := byteBound xs i.toNat
-    omega
   · have := shiftBound xs false (by omega : i.toNat < 8)
     omega
   · have len : 0 < xs.length ∧ xs.length ≤ 8 := by omega

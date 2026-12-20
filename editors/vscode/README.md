@@ -16,7 +16,7 @@ Use VS Code 1.100 or later, Node.js 22 or later, npm, and the repository's
 [compiler toolchains](../../docs/cli.md#toolchain). Run these commands from the repository root.
 
 ```sh
-cargo build --release --locked -p some-lang-lsp
+cargo build --release --locked -p some-lang -p some-lang-lsp
 cd editors/vscode
 npm ci
 npm run package
@@ -44,12 +44,27 @@ that runs the extension. Use absolute paths to existing files and directories.
 | Setting | Value |
 | --- | --- |
 | `some-lang.server.path` | Absolute path to the executable file. The extension does not search `PATH`. |
+| `some-lang.compiler.path` | Optional absolute path to the compiler. The default is `some-lang` next to `some-lang-lsp`. |
 | `some-lang.server.stdRoot` | Absolute path to the standard library directory that contains a readable `some.toml`. |
 | `some-lang.server.meta` | Select which source transformations the server can run. The default is `interpreted`. |
 
-The extension restarts the server when you change a setting. After a
+The extension restarts the server when you change a server setting. After a
 rebuild, run **some-lang: Restart Language Server** in the Command Palette.
 Open **Output** and select **some-lang** to read startup errors.
+
+## Generate Lean proofs
+
+1. Save the source file and its companion Lean file, if present.
+2. Place the cursor on a line with `proof_assert`.
+3. Select **Create or Update Lean Proofs** from **Quick Fix**.
+4. Review the proof file in the adjacent editor.
+5. Run `some-lang check main.lang` for the source file.
+
+The same command is available in the Command Palette. It runs
+[`some-lang proof add`](../../docs/cli.md#proof-templates) on the saved
+file. Use the CLI for project entries. The compiler can run source
+transformations, native build commands and Lean code independently of the
+server's editing mode. Use this command only in a trusted project.
 
 ## Check a project
 

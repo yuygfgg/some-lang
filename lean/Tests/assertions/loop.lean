@@ -4,9 +4,13 @@ some_lang assertions
 
 open SomeLang SomeLang.Proof
 
-theorem count.assertion0_proof : AssertionHolds count 0 := by
-  refine AssertionHolds.ofInputs ?_
-  intro n hn
-  mir_assert (Plan.named count.loop0
-    (fun i => [(count.locals.n, .int .i64 n), (count.locals.i, .int .i64 i)])
-    (fun i => 0 ≤ i ∧ i ≤ max n 0))
+-- loop.lang:4:9
+-- proof_assert(0 <= i && i < n)
+-- fn count(n: i64) -> i64
+-- Cover all admissible inputs to this function.
+-- Prove AssertionHolds count 0
+-- count.loop0 at line 3, column 12
+-- count.locals.n : i64 (slot 0)
+-- count.locals.i : i64 (slot 3)
+theorem count.assertion0_proof : count.assertion0 := by
+  some_auto

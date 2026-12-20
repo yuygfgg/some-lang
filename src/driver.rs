@@ -74,6 +74,7 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang check [file.lean | --std | --proofs] [--std-root DIR]\n",
+    "       some-lang proof init|add|list|show [file.lang] [project options]\n",
     "       some-lang run [file] [--interpreter rust|lean] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib] [-- args...]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
@@ -101,6 +102,7 @@ pub struct CompiledProgram {
     pub body_of: BTreeMap<DefId, BodyId>,
     pub def_name: BTreeMap<DefId, String>,
     module_prefixes: BTreeMap<FileId, String>,
+    pub(crate) entry_modules: BTreeSet<FileId>,
     function_names: BTreeMap<BodyId, Span>,
     pub file: FileId,
 }
@@ -562,6 +564,11 @@ fn compile_loaded(
     let sdk = packages.sdk.clone();
     let package_inputs = packages.into_build_inputs(&owners);
     let file = parsed.span.file;
+    let entry_modules = prefixes
+        .keys()
+        .copied()
+        .filter(|id| owners.same_package(file, *id))
+        .collect();
     // Interface elaboration can clone a body under several internal symbols.
     // All clones retain the declaration span. Record the written identifier
     // before elaboration also adds witnesses and dispatch helpers.
@@ -699,6 +706,7 @@ fn compile_loaded(
         body_of,
         def_name,
         module_prefixes: prefixes,
+        entry_modules,
         function_names,
         file,
     })
@@ -1947,6 +1955,37 @@ impl<'a> SomeLangDriver<'a> {
         if let Command::Dump(mode) = invocation.command {
             return run_dump_command(mode, &input.source, compiled);
         }
+        if let Command::Proof(action) = invocation.command {
+            let result =
+                compiled
+                    .map_err(CompileFailure::into_diagnostics)
+                    .and_then(|mut program| {
+                        // Templates need the analyzed MIR even before a proof file exists.
+                        // Only check_root can grant permission to execute this program.
+                        let entry =
+                            if program.entry_main().is_some() || input.project_output.is_some() {
+                                let report = check_in_place(
+                                    &mut program,
+                                    &AnalysisLimits::default(),
+                                    Root::Target,
+                                )?;
+                                Some(crate::lean::proof_entry(&program, &report)?)
+                            } else {
+                                normalize_calls(&mut program)?;
+                                None
+                            };
+                        crate::lean::templates(
+                            &mut program,
+                            entry,
+                            action,
+                            input.project_output.is_some(),
+                        )
+                    });
+            return match result {
+                Ok(text) => CliOutcome::success(text.into_bytes()),
+                Err(errors) => rejected(errors),
+            };
+        }
         let checked = match compiled
             .map_err(CompileFailure::into_diagnostics)
             .and_then(|program| check_main(program, &AnalysisLimits::default()))
@@ -2026,7 +2065,7 @@ impl<'a> SomeLangDriver<'a> {
                     Err(message) => build_error(message),
                 }
             }
-            Command::Dump(_) => unreachable!(),
+            Command::Dump(_) | Command::Proof(_) => unreachable!(),
         }
     }
 }

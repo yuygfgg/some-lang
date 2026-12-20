@@ -10,6 +10,8 @@ namespace SomeLang.Std.Ascii
 
 open SomeLang.Proof
 
+-- ../ascii.lang:13:8
+-- fn equal_ignore_case(a: &[u8], b: &[u8]) -> bool
 some_lang equalCase function "equal_ignore_case"
 
 def normalized (a : List UInt8) : List Int :=

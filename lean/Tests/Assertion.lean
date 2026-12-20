@@ -20,6 +20,9 @@ example : AssertionHolds scalar 0 := by mir_assert
 private def scalar.assertion0 := AssertionHolds scalar 0
 
 example : scalar.assertion0 := by mir_assert
+example : scalar.assertion0 := by some_auto
+example (x y : Int) (h : x ≤ y) : x < y + 1 := by some_auto
+example {α β : Type} (f : α → β) (x y : α) (h : x = y) : f x = f y := by some_auto
 
 example : ¬AssertionHolds scalar 1 := by
   intro h
@@ -71,6 +74,29 @@ example : AssertionHolds loop 0 := by
   refine AssertionHolds.ofInputs ?_
   intro n hn
   mir_assert (Plan.loop 1 (fun i => [.int .i64 n, .int .i64 i]) (fun i => 0 ≤ i ∧ i ≤ max n 0))
+
+-- A closed suffix can diverge. A back edge to the site or a call
+-- that can reenter the function prevents the same cut.
+private def suffix (term : Term) : Program where
+  entry := 0
+  bodies := [{
+    locals := [⟨.unit, .returnValue⟩]
+    entry := 0
+    returnLocal := 0
+    blocks := [
+      ⟨[.proofStart 0, .proofAssert 0 (.constant (.bool true))], .goto 1⟩,
+      ⟨[], .goto 2⟩, ⟨[], term⟩]
+  }]
+
+example : AssertionHolds (suffix (.goto 1)) 0 := by
+  refine AssertionHolds.ofInputs ?_
+  apply AssertionAt.pruned [1, 2] (by rfl)
+  cbv
+
+example : Assertion.exitBlocks (suffix (.goto 1)) 0 = [1, 2] := by decide +kernel
+example : Assertion.exitBlocks (suffix (.goto 0)) 0 = [] := by decide +kernel
+example : Assertion.closedRegion (suffix (.call 0 [] 0 1)) 0 [1, 2] = false := by decide +kernel
+example : Assertion.closedRegion (suffix (.invoke 0 [0] [] 0 1)) 0 [1, 2] = false := by decide +kernel
 
 private def check (ops : List Op) (endTerm : Term) : Program where
   entry := 0
@@ -158,6 +184,7 @@ private def proof (value : Bool) : Program where
   }]
 
 example : Runtime.AssertionHolds (proof true) 0 := by mir_assert
+example : Runtime.AssertionHoldsAt (proof true) 0 0 := by some_auto
 
 example : Runtime.AssertionHoldsAt (proof true) 0 0 := by
   fail_if_success mir_assert fuel 2

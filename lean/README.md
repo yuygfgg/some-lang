@@ -29,6 +29,13 @@ execute code on the build machine.
 
 ## Write a proof
 
+Run `some-lang proof init main.lang` to generate a companion file for
+the assertions in a new module. Use `some-lang proof add main.lang`
+after adding sites. Run `some-lang check main.lang` to verify the generated
+`by some_auto` proofs. The same tactic accepts a loop plan or a list
+of callee contracts. See [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search).
+See [proof templates](../docs/cli.md#proof-templates) for project entries.
+
 Start with [Chapter 15](../skills/some-lang/references/15-proofs.md).
 Use the [proof guide](../docs/lean-mir.md) for the exact propositions and
 the limits of each proof method.
@@ -55,7 +62,7 @@ and [floating point](Examples/Floating.lean).
 3. Run **Tasks: Run Task** from the Command Palette.
 4. Select **some-lang: Build Lean proofs and check examples**.
 5. Open [the loop proof](Tests/assertions/loop.lean).
-6. Hover over `count.loop0` to inspect the cutpoint.
+6. Hover over `count.assertion0` to inspect the generated proposition.
 
 The [root Lake project](../lakefile.lean) and the
 [compiler package](lakefile.lean) use the same library. This makes
@@ -64,6 +71,8 @@ If a window was open before you built the library, run **Restart Server**
 from the Lean 4 commands in the Command Palette.
 
 After a source change, run **some-lang: Check current source or proof**.
+To append missing theorems, run **some-lang: Create or update Lean proofs**
+with the saved `.lang` file active.
 For an assertion file, put `some_lang assertions` after `import SomeLang`.
 The compiler makes the generated propositions available to the editor
 before it checks your first theorem. Restart the Lean file to reload them.
@@ -92,7 +101,7 @@ For an independent kernel replay after the proof build, run these commands.
 
 ```sh
 cd lean
-LEAN_NUM_THREADS=1 lake env leanchecker SomeLang SomeLang.Std Examples
+lake env leanchecker SomeLang SomeLang.Std Examples
 ```
 
 ## Build files
@@ -100,4 +109,10 @@ LEAN_NUM_THREADS=1 lake env leanchecker SomeLang SomeLang.Std Examples
 Cargo builds the interpreter and proof frontend with Lake. Lake stores its
 objects in `.lake/build`. The compiler also puts checked proof modules there.
 Keep that directory and the Lean toolchain available to the compiler.
-Cargo asks Lake to use one thread by default to limit peak memory.
+Lake inherits `LEAN_NUM_THREADS` from the build environment.
+
+The [Lake project](lakefile.lean) fetches [lean-crush](https://github.com/AD1024/lean-crush)
+at a fixed Git revision into `.lake/build/crush`. The
+[Lean 4.37 patch](crush-4.37.patch) updates the bit-vector expression
+type and the class lookup API. Lake links Crush into the host library.
+The default SMT backend uses the `z3` executable on `PATH`.

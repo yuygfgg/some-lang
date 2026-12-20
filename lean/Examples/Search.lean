@@ -10,6 +10,8 @@ single-byte search agrees with List.idxOf?.
 namespace SomeLang.Examples.Search
 open SomeLang SomeLang.Proof
 
+-- search.lang:3:1
+-- fn first_byte(data: &[u8], target: u8) -> Option<usize>
 some_lang firstByte from "search.lang" function "first_byte"
 
 /-- Encode Lean's first occurrence with the result layout of first_byte. -/

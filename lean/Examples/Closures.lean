@@ -9,8 +9,16 @@ The counter also writes its environment back between the two calls.
 namespace SomeLang.Examples.Closures
 open SomeLang.Proof
 
+-- closures.lang:6:1
+-- fn offset(n: i64, bias: i64) -> i64
 some_lang offset from "closures.lang" function "offset"
+
+-- closures.lang:11:1
+-- fn counter(start: i64) -> i64
 some_lang counter from "closures.lang" function "counter"
+
+-- closures.lang:34:1
+-- fn adjusted(n: i64, bias: i64, subtract: bool, enabled: bool) -> i64
 some_lang adjusted from "closures.lang" function "adjusted"
 
 /-- A result outside the signed range must cause an arithmetic abort.

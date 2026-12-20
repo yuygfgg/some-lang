@@ -47,7 +47,7 @@ fn main() -> void {
 
 ## Common Forms
 
-- **[Proofs](15-proofs.md)** Write `proof_assert(condition);` to require a proof of a Boolean expression. For the first assertion in `f`, prove `f.assertion0_proof : f.assertion0` in the adjacent Lean file. Each visit evaluates the expression once, including its effects.
+- **[Proofs](15-proofs.md)** Write `proof_assert(condition);` to require a proof of a Boolean expression. Each visit evaluates the expression once, including its effects. Run `some-lang proof add main.lang` to generate missing theorems. Run `some-lang check main.lang` to verify them.
 - **Data types** Use `struct` for fixed fields, `enum` for mutually exclusive states, `Option<T>` for values that may be absent, and `Result<T, E>` when the reason for failure must be explained. Pattern matching must cover every branch, as in `match (value) { Option::Some(x) => x, Option::None => 0, }`. Ordinary `?` propagates only a `Result` with exactly the same error type. The result of a business function can be matched in `main`.
 - **Using results** Expression statements must produce `void` or diverge. Write `let _ = f();` to discard a value explicitly. Use `let _ = f()?;` to propagate an error and discard only the success value. After `import /unwrap;`, use `.unwrap()` to abort on failure, `.unwrap_or(default)` for an eager fallback or `.unwrap_or_else(callback)` for a lazy fallback.
 - **[Operators](07-operators.md)** Use `L: add<R, O = _>` to name the result of `left + right`. Comparisons borrow both operands. Use `T: PartialOrd` to compare values of the same type, including floats. A named infix call such as ``a `dot` b`` calls `dot(a, b)`. Only Boolean `&&` and `||` short-circuit.

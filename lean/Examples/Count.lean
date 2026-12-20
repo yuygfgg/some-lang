@@ -10,10 +10,24 @@ namespace SomeLang.Examples.Count
 
 open SomeLang.Proof
 
+-- count.lang:1:1
+-- fn count(n: i64) -> i64
 some_lang count from "count.lang" function "count"
+
+-- count.lang:9:1
+-- fn count_twice(n: i64) -> i64
 some_lang countTwice from "count.lang" function "count_twice"
+
+-- count.lang:14:1
+-- fn drain(n: i64) -> i64
 some_lang drain from "count.lang" function "drain"
+
+-- count.lang:22:1
+-- fn recursive(n: i64) -> i64
 some_lang recursive from "count.lang" function "recursive"
+
+-- count.lang:27:1
+-- fn nested(n: i64) -> i64
 some_lang nested from "count.lang" function "nested"
 
 def counting (n : Int) : Plan Int :=

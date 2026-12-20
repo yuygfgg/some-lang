@@ -1,4 +1,5 @@
 import SomeLang.Host.Frontend
+import SomeLang.Host.Templates
 import SomeLang.Host.Compare
 import SomeLang
 import SomeLang.Runtime

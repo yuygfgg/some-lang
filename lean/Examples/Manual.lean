@@ -9,6 +9,8 @@ The checked body has 7 steps before the callee, 9 in the callee and
 
 namespace SomeLang.Examples.Manual
 
+-- manual.lang:3:1
+-- fn keep(x: i64) -> i64
 some_lang keep from "manual.lang" function "keep"
 
 theorem keep_correct (n : Int) (fits : IntTy.i64.inRange n) :

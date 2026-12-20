@@ -9,9 +9,20 @@ the missing cell before using it. Other record fields keep their values.
 namespace SomeLang.Examples.Vacancy
 open SomeLang.Proof
 
+-- vacancy.lang:3:1
+-- fn replace(vacant target: &mut i64, fail: bool) -> Result<i64, i64>
 some_lang replaceCell from "vacancy.lang" function "replace"
+
+-- vacancy.lang:10:1
+-- fn repair(n: i64, fail: bool) -> i64
 some_lang repair from "vacancy.lang" function "repair"
+
+-- vacancy.lang:19:1
+-- fn consume(vacant item: &mut Pair) -> Result<void, i64>
 some_lang consume from "vacancy.lang" function "consume"
+
+-- vacancy.lang:24:1
+-- fn repair_field(n: i64, other: i64) -> i64
 some_lang repairField from "vacancy.lang" function "repair_field"
 
 -- On success the cell contains zero. On failure the old value is the

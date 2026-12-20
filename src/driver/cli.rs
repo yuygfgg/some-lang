@@ -34,6 +34,7 @@ pub(super) enum Interpreter {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Check,
+    Proof(crate::lean::ProofAction),
     Run,
     Build,
     Dump(DumpMode),
@@ -109,6 +110,18 @@ impl Invocation {
                         "check" => Command::Check,
                         "run" => Command::Run,
                         "build" => Command::Build,
+                        "proof" => {
+                            use crate::lean::ProofAction;
+                            Command::Proof(match value()? {
+                                "init" => ProofAction::Init,
+                                "add" => ProofAction::Add,
+                                "list" => ProofAction::List,
+                                "show" => ProofAction::Show,
+                                other => return Err(format!(
+                                    "unknown proof action '{other}', expected init, add, list, or show"
+                                )),
+                            })
+                        }
                         "dump" => {
                             let mode = value()?;
                             Command::Dump(DumpMode::parse(mode).ok_or_else(|| {

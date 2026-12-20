@@ -1,6 +1,7 @@
 import { commands, ExtensionContext, window, workspace } from "vscode";
 import { LanguageClient, LanguageClientOptions } from "vscode-languageclient/node";
 import { registerExpansions } from "./expansion";
+import { registerProofs } from "./proofs";
 import { serverOptions } from "./server";
 
 let client: LanguageClient | undefined;
@@ -50,6 +51,7 @@ export function activate(context: ExtensionContext) {
         return pending;
     }
 
+    registerProofs(context);
     registerExpansions(context, async () => {
         await pending;
         return client;

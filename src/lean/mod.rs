@@ -12,7 +12,8 @@ mod modules;
 mod proof;
 
 pub(crate) use modules::{check_proofs, Check};
-pub(crate) use proof::verify;
+pub(crate) use proof::templates::{templates, ProofAction};
+pub(crate) use proof::{proof_entry, verify};
 
 use crate::driver::{build_runtime_program, CheckedProgram};
 use crate::ids::{BlockId, Span};

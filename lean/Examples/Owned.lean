@@ -10,9 +10,20 @@ namespace SomeLang.Examples.Owned
 
 open SomeLang.Proof
 
+-- owned.lang:29:1
+-- fn unwrapped(n: i64) -> i64
 some_lang unwrapped from "owned.lang" function "unwrapped"
+
+-- owned.lang:44:1
+-- fn move_box(n: i64) -> i64
 some_lang moveBox from "owned.lang" function "move_box"
+
+-- owned.lang:35:1
+-- fn transfer(n: i64) -> i64
 some_lang transfer from "owned.lang" function "transfer"
+
+-- owned.lang:21:1
+-- fn mutate(xs: &mut Array<i64>) -> i64
 some_lang mutate from "owned.lang" function "mutate"
 
 theorem unwrapped_correct (x : Int) (hx : IntTy.i64.inRange x)

@@ -61,6 +61,7 @@ pub enum VariantName {}
 pub enum Capture {}
 pub enum Binding {}
 pub enum Session {}
+pub enum Templates {}
 pub struct IoResult<T>(PhantomData<T>);
 
 pub type List<T> = Owned<Vec<T>>;
@@ -295,6 +296,11 @@ constructors! {
     proof_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>) -> Binding;
     import_artifact(module: Owned<String>, path: Owned<String>) -> (String, String);
     start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
+    start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
+    source_note(location: Owned<String>, source: Owned<String>) -> (String, String);
+    templates(session: Owned<Session>, notes: List<(String, String)>, listing: u8, write: u8) -> IoResult<Templates>;
+    template_text(templates: Owned<Templates>) -> String;
+    template_notices(templates: Owned<Templates>) -> String;
     request_file(file: Owned<Session>) -> String;
     request_entry(file: Owned<Session>) -> String;
     request_selector(file: Owned<Session>) -> String;

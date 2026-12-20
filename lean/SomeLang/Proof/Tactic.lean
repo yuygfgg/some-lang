@@ -219,10 +219,11 @@ def verifyEntry (name : Name) (rules : Rules) (goal : MVarId) : TacticM (List MV
       if info.name == ``Start then return false
       canUnfoldDefault cfg info) (evalTacticAt introEntry goal)
     | throwError "cannot initialize the MIR entry"
-  let shapes ← evalTacticAt (← `(tactic| simp <;> cbv <;> (try simp) <;> try omega)) shape
+  let shapes ← VCG.solve shape (← `(tactic|
+    simp [*] <;> cbv <;> (try simp) <;> try omega))
   for h in shapes do appendTagSuffix h (.mkSimple "argument layout")
-  let inputs ← evalTacticAt (← `(tactic|
-    simp [Value.valid, Fields.valid, Fields.ofList] at * <;> try omega)) valid
+  let inputs ← VCG.solve valid (← `(tactic|
+    simp [Value.valid, Fields.valid, Fields.ofList, *] at * <;> try omega))
   for h in inputs do appendTagSuffix h (.mkSimple "argument values")
   return shapes ++ inputs ++ (← verifySegment name rules start)
 

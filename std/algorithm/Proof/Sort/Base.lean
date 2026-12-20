@@ -6,11 +6,22 @@ namespace SomeLang.Std.Algorithm.Sort
 
 open SomeLang.Proof
 
+-- ../sort.lang:3:8
+-- fn order(data: &mut [u8]) -> void
 some_lang order from "../sort.lang" function "order"
 
+-- ../../algorithm.lang:124:8
+-- fn sort_by<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> void
 def sortBy : Program := {order with entry := order.functions.sort_by}
+
+-- ../../algorithm.lang:58:1
+-- fn partition_runs<T: swap>(data: &mut [T], @lo: usize, @hi: usize, @depth: usize, small: usize, @less: fn(&T, &T) -> bool) -> fn(&T, &T) -> bool
 def partitionRuns : Program := {order with entry := order.functions.partition_runs}
+
+-- ../../algorithm.lang:32:1
+-- fn heap_sort<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> fn(&T, &T) -> bool
 def heapSort : Program := {order with entry := order.functions.heap_sort}
+
 def less : Program := {order with entry := order.functions.closure0}
 
 def compareBytes : Value :=

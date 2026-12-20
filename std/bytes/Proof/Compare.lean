@@ -7,6 +7,8 @@ import SomeLang.Bytes
 namespace SomeLang.Std.Bytes
 open SomeLang.Proof
 
+-- ../bytes.lang:15:8
+-- fn compare(a: &[u8], b: &[u8]) -> i32
 some_lang compareBytes function "compare"
 
 /-- Encode the three comparison results as signed integers. -/

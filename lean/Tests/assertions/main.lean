@@ -2,7 +2,12 @@ import SomeLang
 
 some_lang assertions
 
-open SomeLang.Proof
+open SomeLang SomeLang.Proof
 
+-- main.lang:3:5
+-- proof_assert(values[0] + values[1] == values[2])
+-- fn main() -> void
+-- Cover all admissible inputs to this function.
+-- Prove AssertionHolds main 0
 theorem main.assertion0_proof : main.assertion0 := by
-  mir_assert
+  some_auto

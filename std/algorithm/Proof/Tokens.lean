@@ -9,6 +9,8 @@ disjoint views returned by split_at. The wrapper exposes their payloads.
 namespace SomeLang.Std.Algorithm.Tokens
 open SomeLang.Proof
 
+-- swap.lang:7:8
+-- fn swap_tokens(a: i64, b: i64, i: usize, j: usize) -> (i64, i64)
 some_lang swapTokens from "swap.lang" function "swap_tokens"
 
 -- The noncopyable specialization reborrows two disjoint cells. The
@@ -19,6 +21,8 @@ def token (x : Int) : Value :=
 def pair (x y : Int) : Value :=
   .aggregate swapTokens.resultLayout none (.ofList [.int .i64 x, .int .i64 y])
 
+-- ../algorithm.lang:10:1
+-- fn exchange<T>(left: &mut T, right: &mut T) -> void
 theorem exchange_correct (x y : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y) :
     Returns {swapTokens with entry := swapTokens.functions.exchange}
       [.unique (token x), .unique (token y)] .unit [.present (token y), .present (token x)] := by

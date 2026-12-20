@@ -10,11 +10,28 @@ namespace SomeLang.Examples.Arrays
 
 open SomeLang.Proof
 
+-- arrays.lang:1:1
+-- fn write_pair(first: i64, second: i64, i: usize, value: i64) -> i64
 some_lang writePair from "arrays.lang" function "write_pair"
+
+-- arrays.lang:7:1
+-- fn tail_or_first(first: i64, second: i64, third: i64, i: usize) -> i64
 some_lang tailOrFirst from "arrays.lang" function "tail_or_first"
+
+-- arrays.lang:13:1
+-- fn increment(slot: &mut i64) -> void
 some_lang increment from "arrays.lang" function "increment"
+
+-- arrays.lang:17:1
+-- fn increment_first(first: i64, second: i64) -> [i64; 2]
 some_lang incrementFirst from "arrays.lang" function "increment_first"
+
+-- arrays.lang:23:1
+-- fn count_into(slot: &mut i64, n: i64) -> void
 some_lang countInto from "arrays.lang" function "count_into"
+
+-- arrays.lang:32:1
+-- fn clear_middle(x: i64, y: i64, z: i64) -> [i64; 3]
 some_lang clearMiddle from "arrays.lang" function "clear_middle"
 
 theorem writePair_correct (x y i v : Int) (hx : IntTy.i64.inRange x)

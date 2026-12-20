@@ -1,10 +1,19 @@
 const assert = require("node:assert/strict");
 const { join, resolve } = require("node:path");
 const { test } = require("node:test");
-const { serverOptions } = require("../dist/test/server");
+const { serverOptions, proofOptions } = require("../dist/test/server");
 
 const sdk = resolve(__dirname, "../../../std");
 const executable = process.execPath;
+
+test("passes the source as one argument to the configured proof generator", async () => {
+    const source = resolve("some project", "name with spaces.lang");
+    assert.deepEqual(await proofOptions(executable, "", sdk, source), {
+        command: executable, args: ["proof", "add", source, "--std-root", sdk],
+    });
+    await assert.rejects(proofOptions("some-lang", executable, sdk, source), /compiler\.path/);
+    await assert.rejects(proofOptions(executable, "", "", source), /server\.stdRoot/);
+});
 
 test("reports both missing paths in one settings message", async () => {
     await assert.rejects(serverOptions("", "", "off"), /User Settings.*server\.path.*server\.stdRoot/);

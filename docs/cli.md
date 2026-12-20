@@ -14,8 +14,9 @@ some-lang --help
 ## Toolchain
 
 Cargo uses the [pinned Rust toolchain](../rust-toolchain.toml).
-Install [Elan](https://github.com/leanprover/elan) and a C compiler.
+Install [Elan](https://github.com/leanprover/elan), Git and a C compiler.
 Cargo runs Lake in [lean/](../lean/) with the [pinned Lean version](../lean/lean-toolchain).
+The first build fetches a pinned revision of [lean-crush](https://github.com/AD1024/lean-crush).
 Keep the Lean toolchain and `lean/.lake/build` available to the compiler.
 Generated executables have no Lean dependency.
 
@@ -28,6 +29,11 @@ Install `pkg-config` and check that `pkg-config --modversion z3` reports the
 installed version. If Z3 is in a custom prefix, add the directory that
 contains `z3.pc` to `PKG_CONFIG_PATH`. The compiler uses Z3 during analysis.
 Generated programs have no Z3 dependency from these checks.
+
+For the SMT step of `some_auto`, install the Z3 executable on `PATH`.
+Check that `z3 --version` reports 4.15.4 or later. The compiler can
+use the earlier proof strategies without the executable. An unresolved
+proof still blocks compilation. See [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search).
 
 The native backend needs LLVM 23.1 development files, LLVM command-line
 tools, and Clang 23. Put `llvm-config` and Clang on `PATH`, or set
@@ -87,6 +93,7 @@ must also be available when the program runs.
 | `some-lang run examples/println.lang` | Check the program and execute it in the Rust interpreter. |
 | `some-lang run --interpreter lean lean/Tests/assertions/main.lang` | Check the program and execute pure MIR in the embedded Lean interpreter. |
 | `some-lang check lean/Examples/Count.lean` | Check the named Lean file with the compiler's MIR bindings. |
+| `some-lang proof show lean/Tests/assertions/loop.lang` | Preview a [Lean proof template](#proof-templates) for each assertion in the file. |
 | `some-lang check --std` | Check the standard library contracts and build reusable Lean modules. |
 | `some-lang check --proofs` | Check the standard library, proof examples and Lean tests. |
 | `some-lang build examples/println.lang -o app` | Check the program and write a native executable. |
@@ -124,6 +131,38 @@ Use `--meta-checks` to enable runtime ownership checks during expansion.
 The Rust interpreter checks the target program by default. With `run`,
 `--no-run-checks` skips those runtime ownership checks. Proof obligations,
 bounds checks, arithmetic checks, and instruction limits still apply.
+
+## Proof templates
+
+| Command | Effect |
+| --- | --- |
+| `some-lang proof init main.lang` | Create `main.lean`. Refuse to overwrite an existing file. |
+| `some-lang proof add main.lang` | Append missing theorems. Create the file if it does not exist. |
+| `some-lang proof list main.lang` | List source positions, declaration status and theorem names. |
+| `some-lang proof show main.lang` | Print a fresh template to standard output. Ignore the current proof file. |
+
+With a source path, these commands select one file. With a project entry,
+they select the modules in the entry package that the program loads.
+Dependencies keep their own proof files. Use the project entry for a
+generic function that needs a concrete caller.
+
+```sh
+some-lang proof list --manifest-path some.toml --entry app
+some-lang proof add --manifest-path some.toml --entry app
+some-lang check --manifest-path some.toml --entry app
+```
+
+Each new theorem starts with `by some_auto`. The generator skips files
+without assertion sites and preserves existing declarations. If a site
+moves, review the matching theorem and its comments.
+The `list` and `add` commands elaborate existing Lean files. Run these
+commands only in trusted projects.
+
+`missing` means the file lacks a declaration. `conflict` means the name has
+the wrong type or declaration kind. `unfinished` marks a theorem with an
+incomplete proof term. `declared` indicates a matching declaration.
+Run `some-lang check` to verify proofs and audit their dependencies.
+See [program proofs](lean-mir.md#require-a-proof) for an example.
 
 ## Files and projects
 

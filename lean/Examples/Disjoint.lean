@@ -10,6 +10,8 @@ Returning the whole array also checks that both loans have ended.
 namespace SomeLang.Examples.Disjoint
 open SomeLang.Proof
 
+-- disjoint.lang:1:1
+-- fn swap_ends(a: i64, b: i64, c: i64) -> [i64; 3]
 some_lang swapEnds from "disjoint.lang" function "swap_ends"
 
 def triple (x y z : Int) : Value :=

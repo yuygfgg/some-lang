@@ -127,6 +127,8 @@ fn proof_compiler_id() -> std::io::Result<()> {
             "lean/SomeLang",
             &[
                 "lean/lean-toolchain",
+                "lean/lakefile.lean",
+                "lean/crush-4.37.patch",
                 "lean/SomeLang.lean",
                 "lean/ffi/abi.c",
             ][..],
@@ -159,6 +161,7 @@ fn build_lean() -> Result<(), String> {
         "lean-toolchain",
         "lakefile.lean",
         "lake-manifest.json",
+        "crush-4.37.patch",
         "ffi/abi.c",
         "SomeLang.lean",
         "SomeLang",
@@ -176,10 +179,6 @@ fn build_lean() -> Result<(), String> {
     }
     let status = Command::new("lake")
         .current_dir(&project)
-        .env(
-            "LEAN_NUM_THREADS",
-            env::var_os("LEAN_NUM_THREADS").unwrap_or_else(|| "1".into()),
-        )
         .args(["build", "SomeLang:shared"])
         .status()
         .map_err(|e| format!("cannot build the Lean runtime: {e}"))?;

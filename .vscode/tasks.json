@@ -3,12 +3,21 @@
     "options": {
         "cwd": "${workspaceFolder}",
         "env": {
-            "LEAN_NUM_THREADS": "1",
             "CARGO_PROFILE_DEV_DEBUG": "0",
             "CARGO_INCREMENTAL": "0"
         }
     },
     "tasks": [
+        {
+            "label": "some-lang: Create or update Lean proofs",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "run", "--locked", "--no-default-features", "--bin", "some-lang",
+                "--", "proof", "add", "${file}"
+            ],
+            "problemMatcher": []
+        },
         {
             "label": "some-lang: Check current source or proof",
             "type": "process",

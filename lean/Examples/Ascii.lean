@@ -5,6 +5,8 @@ import SomeLang.Std.Ascii.Scalar
 namespace SomeLang.Examples.Ascii
 open SomeLang.Proof SomeLang.Std.Ascii
 
+-- ascii.lang:3:1
+-- fn canonical(b: u8) -> u8
 some_lang canonical from "ascii.lang" function "canonical"
 
 theorem canonical_correct (x : Int) (hx : IntTy.u8.inRange x) :

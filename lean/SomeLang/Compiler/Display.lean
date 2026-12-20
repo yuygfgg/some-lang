@@ -8,23 +8,25 @@ namespace SomeLang.Compiler
 def BodyInfo.localName? (b : BodyInfo) (slot : Nat) : Option String :=
   (b.bindings.find? (·.2 == slot)).map Prod.fst
 
-namespace Capture
-
-def typeName (c : Capture) : Ty → String
+def typeLabel (layouts : List LayoutInfo) : Ty → String
   | .int .usize => "usize"
   | .int t => (if t.signed then "i" else "u") ++ toString t.width
   | .float t => s!"f{t.width}"
   | .bool => "bool"
   | .unit => "void"
   | .never => "never"
-  | .aggregate i => (c.layoutInfo[i]?.map (·.description)).getD s!"layout {i}"
-  | .buffer t => s!"[{c.typeName t}]"
-  | .array t => s!"Array<{c.typeName t}>"
-  | .boxed t => s!"Box<{c.typeName t}>"
-  | .shared t => s!"&{c.typeName t}"
-  | .exclusive t => s!"&mut {c.typeName t}"
-  | .sharedSlice t => s!"&[{c.typeName t}]"
-  | .exclusiveSlice t => s!"&mut [{c.typeName t}]"
+  | .aggregate i => (layouts[i]?.map (·.description)).getD s!"layout {i}"
+  | .buffer t => s!"[{typeLabel layouts t}]"
+  | .array t => s!"Array<{typeLabel layouts t}>"
+  | .boxed t => s!"Box<{typeLabel layouts t}>"
+  | .shared t => s!"&{typeLabel layouts t}"
+  | .exclusive t => s!"&mut {typeLabel layouts t}"
+  | .sharedSlice t => s!"&[{typeLabel layouts t}]"
+  | .exclusiveSlice t => s!"&mut [{typeLabel layouts t}]"
+
+namespace Capture
+
+def typeName (c : Capture) : Ty → String := typeLabel c.layoutInfo
 
 private def floatText (ty : FloatTy) (x : Nat) : String :=
   let text := match ty with
@@ -70,21 +72,22 @@ mutual
     | .vacant rest => "_" :: c.members rest
 end
 
-private def signature (c : Capture) (b : Body) (info : BodyInfo) : String :=
-  let args := b.locals.zipIdx.filterMap fun (d, i) => do
+def signature (layouts : List LayoutInfo) (locals : List Local) (resultSlot : Nat)
+    (info : BodyInfo) : String :=
+  let args := locals.zipIdx.filterMap fun (d, i) => do
     guard d.role.isParameter
     let marker := match d.role with
       | .vacantParameter _ => "vacant "
       | _ => ""
     let name := (info.localName? i).getD s!"slot{i}"
-    return s!"{marker}{name}: {c.typeName d.ty}"
-  let result := (b.locals[b.returnLocal]?.map (fun d => c.typeName d.ty)).getD "?"
+    return s!"{marker}{name}: {typeLabel layouts d.ty}"
+  let result := (locals[resultSlot]?.map (fun d => typeLabel layouts d.ty)).getD "?"
   s!"fn {info.name}{showMembers args "(" ")"} -> {result}"
 
 def inspect (c : Capture) : String := Id.run do
   let mut lines := #[]
   for ((b, info), i) in (c.program.bodies.zip c.sources).zipIdx do
-    lines := lines.push s!"body {i}  {c.signature b info}"
+    lines := lines.push s!"body {i}  {signature c.layoutInfo b.locals b.returnLocal info}"
     if let some (layout, tag) := c.environment? i then
       let loc := (info.locals.head?.map toString).getD ""
       lines := lines.push s!"  environment  layout {layout}  tag {tag}  {loc}"

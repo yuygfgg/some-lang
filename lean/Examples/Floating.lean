@@ -8,11 +8,28 @@ import SomeLang.Proof
 namespace SomeLang.Examples.Floating
 open SomeLang.Proof
 
+-- floating.lang:1:1
+-- fn raw(x: f64) -> u64
 some_lang raw from "floating.lang" function "raw"
+
+-- floating.lang:19:1
+-- fn negate_twice(x: f64) -> f64
 some_lang negateTwice from "floating.lang" function "negate_twice"
+
+-- floating.lang:17:1
+-- fn restore_i16(x: i16) -> i16
 some_lang restore from "floating.lang" function "restore_i16"
+
+-- floating.lang:9:1
+-- fn truncate(x: f64) -> i64
 some_lang truncate from "floating.lang" function "truncate"
+
+-- floating.lang:21:1
+-- fn widen_then_narrow(x: f32) -> f32
 some_lang widen from "floating.lang" function "widen_then_narrow"
+
+-- floating.lang:15:1
+-- fn quotient_f64(x: f64, y: f64) -> f64
 some_lang quotient from "floating.lang" function "quotient_f64"
 
 attribute [local cbv_opaque] FloatTy.ofInt FloatTy.trunc? FloatTy.neg FloatTy.toBits FloatTy.cast

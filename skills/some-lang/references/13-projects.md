@@ -244,7 +244,7 @@ to `report(false)` to see C004 with `ready = false`.
 | C012 | Release the yielded item, including an `Option` or pair that holds it, before resuming. A [self-borrow](05-iteration.md#55-lending-storage-from-a-generator) can still block moving or unboxing the frame |
 | C013 | Verify the source, disjointness, and complete coverage of matrix groups |
 | C014 to C017 | Whether every path joins or publishes, whether cross-thread guarantees hold, and whether fields of a destructor-bearing object were moved out |
-| P001 | Add the missing Lean file next to the module that contains `proof_assert`. |
+| P001 | Run `some-lang proof init main.lang` to [create the missing proof file](15-proofs.md#generate-a-proof-file). |
 | P002, P003 | Check the [generated proposition](../../../docs/lean-mir.md), theorem type, proof dependencies and source paths. |
 | R, I | Check resource limits, commands, files, toolchains, unsupported features, or internal errors. Keep a minimal reproduction and the full diagnostic |
 

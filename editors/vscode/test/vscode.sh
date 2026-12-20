@@ -7,7 +7,10 @@ profile="$(mktemp -d)"
 trap 'rm -r "$profile"' EXIT
 export SOME_LANG_TEST_DIR="$profile"
 
-cargo build --locked -p some-lang-lsp --target-dir ../../target
+cargo build --locked --no-default-features -p some-lang-lsp -p some-lang --target-dir ../../target
+# Check the transformation libraries before starting the editor's diagnostic timer.
+printf '%s\n' 'import /meta as m; import /string as str; fn main() -> void {}' > "$profile/prepare.lang"
+../../target/debug/some-lang check "$profile/prepare.lang" --std-root "$(cd ../../std && pwd)"
 mkdir -p "$profile/user/User"
 node > "$profile/user/User/settings.json" <<'JS'
 const { resolve } = require("node:path");

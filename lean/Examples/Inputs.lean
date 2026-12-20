@@ -6,10 +6,24 @@ import SomeLang.Proof
 namespace SomeLang.Examples.Inputs
 open SomeLang.Proof
 
+-- inputs.lang:4:1
+-- fn choose(item: Option<Item<i64>>, fallback: (i64, i64)) -> i64
 some_lang chooseItem from "inputs.lang" function "choose"
+
+-- inputs.lang:11:1
+-- fn update(row: &mut Item<i64>, items: &[Item<i64>]) -> i64
 some_lang update from "inputs.lang" function "update"
+
+-- inputs.lang:16:1
+-- fn sum(bundle: Bundle) -> i64
 some_lang sum from "inputs.lang" function "sum"
+
+-- inputs.lang:20:1
+-- fn grow(items: &mut Array<Item<i64>>, item: Item<i64>) -> usize
 some_lang grow from "inputs.lang" function "grow"
+
+-- inputs.lang:25:1
+-- fn parse_tag(text: &[u8]) -> Result<i64, ParseError>
 some_lang parseTag from "inputs.lang" function "parse_tag"
 
 def item (layout : Nat) (x : Int) : Value :=

@@ -6,13 +6,36 @@ import SomeLang.Proof
 namespace SomeLang.Examples.Nested
 open SomeLang.Proof
 
+-- nested.lang:5:1
+-- fn second_row(n: i64) -> i64
 some_lang secondRow from "nested.lang" function "second_row"
+
+-- nested.lang:14:1
+-- fn deep_value(n: i64) -> i64
 some_lang deepValue from "nested.lang" function "deep_value"
+
+-- nested.lang:20:1
+-- fn take_last(n: i64) -> i64
 some_lang takeLast from "nested.lang" function "take_last"
+
+-- nested.lang:29:1
+-- fn grow_row(n: i64) -> i64
 some_lang growRow from "nested.lang" function "grow_row"
+
+-- nested.lang:35:1
+-- fn clear_row(n: i64) -> i64
 some_lang clearRow from "nested.lang" function "clear_row"
+
+-- nested.lang:41:1
+-- fn move_table(n: i64) -> i64
 some_lang moveTable from "nested.lang" function "move_table"
+
+-- nested.lang:50:1
+-- fn boxed_batch(n: i64) -> i64
 some_lang boxedBatch from "nested.lang" function "boxed_batch"
+
+-- nested.lang:10:1
+-- fn get(rows: &[Array<i64>], i: usize, j: usize) -> i64
 some_lang get from "nested.lang" function "get"
 
 theorem secondRow_correct (x : Int) (hx : IntTy.i64.inRange x) :

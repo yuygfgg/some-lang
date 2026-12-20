@@ -10,8 +10,8 @@ in the Rust or Lean interpreter or compile to native code with LLVM.
 ## Run your first program
 
 Install [Rust](rust-toolchain.toml) with rustup and [Lean](lean-toolchain)
-with [Elan](https://github.com/leanprover/elan). Install Clang, `pkg-config`
-and the [Z3 development library](docs/cli.md#toolchain).
+with [Elan](https://github.com/leanprover/elan). Install Git, Clang,
+`pkg-config` and [Z3 with its development library](docs/cli.md#toolchain).
 
 Run these commands from the repository root.
 

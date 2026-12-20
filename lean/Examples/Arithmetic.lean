@@ -7,11 +7,28 @@ import SomeLang.Proof
 namespace SomeLang.Examples.Arithmetic
 open SomeLang.Proof
 
+-- arithmetic.lang:1:1
+-- fn narrow(x: i64) -> u8
 some_lang narrow from "arithmetic.lang" function "narrow"
+
+-- arithmetic.lang:3:1
+-- fn restore_bits(x: i8) -> i8
 some_lang restoreBits from "arithmetic.lang" function "restore_bits"
+
+-- arithmetic.lang:8:1
+-- fn quotient(x: i8, y: i8) -> i8
 some_lang quotient from "arithmetic.lang" function "quotient"
+
+-- arithmetic.lang:9:1
+-- fn residue(x: i8, y: i8) -> i8
 some_lang residue from "arithmetic.lang" function "residue"
+
+-- arithmetic.lang:10:1
+-- fn shift_left(x: i8, count: i8) -> i8
 some_lang shiftLeft from "arithmetic.lang" function "shift_left"
+
+-- arithmetic.lang:11:1
+-- fn shift_right(x: i8, count: i8) -> i8
 some_lang shiftRight from "arithmetic.lang" function "shift_right"
 
 theorem narrow_ok (x : Int) (h : IntTy.u8.inRange x) :

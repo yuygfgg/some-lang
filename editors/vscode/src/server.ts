@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 async function usableFile(path: string, mode: number, child?: string) {
     if (typeof path !== "string" || !isAbsolute(path)) {
@@ -30,4 +30,15 @@ export async function serverOptions(command: string, stdRoot: string, meta: stri
         throw new Error(`Check User Settings. ${errors.join(" ")}`);
     }
     return { command, args: ["--std-root", stdRoot, "--meta", meta] };
+}
+
+export async function proofOptions(compiler: string, server: string, stdRoot: string, source: string) {
+    const command = compiler || join(dirname(server), "some-lang");
+    if (!await usableFile(command, constants.X_OK)) {
+        throw new Error("Set some-lang.compiler.path to an absolute compiler path in User Settings.");
+    }
+    if (!await usableFile(stdRoot, constants.R_OK, "some.toml")) {
+        throw new Error("Set some-lang.server.stdRoot to the standard library directory in User Settings.");
+    }
+    return { command, args: ["proof", "add", source, "--std-root", stdRoot] };
 }

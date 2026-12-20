@@ -1,4 +1,4 @@
-import SomeLang.Proof.Assertion.Trace
+import SomeLang.Proof.Assertion.Region
 import SomeLang.Proof.Plan
 
 /-!
@@ -20,7 +20,7 @@ private inductive Checked (p : Program) (site : Nat) (cut : State → Prop) : St
 variable {p : Program} {site n : Nat} {cut : State → Prop} {s : State}
 
 private theorem Checked.visits (start : Checked p site cut s)
-    (back : ∀ t, cut t → Checked p site cut t) : Visits p site s := by
+    (back : ∀ t, cut t → Checked p site cut t ∨ Visits p site t) : Visits p site s := by
   intro t reachable
   obtain ⟨k, path⟩ := reachable_iff.mp reachable
   clear reachable
@@ -32,7 +32,11 @@ private theorem Checked.visits (start : Checked p site cut s)
     rw [run_succ] at path
     cases start with
     | stop _ done => rw [done, run_stopped] at path; contradiction
-    | boundary _ advance reached => rw [advance] at path; exact ih (back _ reached) path
+    | boundary _ advance reached =>
+      rw [advance] at path
+      rcases back _ reached with checked | safe
+      · exact ih checked path
+      · exact safe _ (reachable_iff.mpr ⟨k, path⟩)
     | more _ advance rest => rw [advance] at path; exact ih rest path
 
 -- The outer option reports an invalid boundary. The inner option records
@@ -156,6 +160,13 @@ theorem straight (entry : Start p args (scan p site [] (fun _ => False) (allowan
   refine ⟨entry.map fun _ vc => (scan_sound vc).1.visits ?_⟩
   exact fun _ h => False.elim h
 
+/-- Stop at a closed region only after the current visit has finished. -/
+theorem pruned (region : List Nat) (closed : closedRegion p site region = true)
+    (entry : Start p args (scan p site region (fun t => atCut p region t = true)
+      (allowance p) none)) : AssertionAt p site args := by
+  refine ⟨entry.map fun _ vc => (scan_sound vc).1.visits ?_⟩
+  exact fun _ atExit => .inr (visits_of_closed closed atExit)
+
 theorem loop {α : Type} (plan : Plan α) {p : Program} {site : Nat} {args : List Value}
     (entry : Start p args (scan p site plan.blocks (fun t => ∃ x, plan.holds p x t)
       (allowance p) none))
@@ -165,7 +176,7 @@ theorem loop {α : Type} (plan : Plan α) {p : Program} {site : Nat} {args : Lis
     AssertionAt p site args := by
   refine ⟨entry.map fun _ vc => (scan_sound vc).1.visits ?_⟩
   rintro t ⟨x, eq, _, valid⟩
-  exact eq.symm ▸ (scan_sound (back x t valid)).1
+  exact .inl (eq.symm ▸ (scan_sound (back x t valid)).1)
 
 end AssertionAt
 end SomeLang.Proof

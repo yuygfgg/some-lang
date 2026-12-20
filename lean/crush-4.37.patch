@@ -1,0 +1,22 @@
+diff --git a/Crush/Solver/KernelCheck.lean b/Crush/Solver/KernelCheck.lean
+index 0429914..444e2ff 100644
+--- a/Crush/Solver/KernelCheck.lean
++++ b/Crush/Solver/KernelCheck.lean
+@@ -170,5 +170,5 @@ private def isBvReflectionDataType (name : Name) : Bool :=
+   name == ``Nat || name == ``Bool || name == ``Eq ||
+     name == ``Std.Tactic.BVDecide.BVExpr || name == ``Std.Tactic.BVDecide.BVPred ||
+-    name == ``Std.Tactic.BVDecide.BoolExpr || name == ``Std.Tactic.BVDecide.BVBinOp ||
++    name == ``Std.Tactic.BVDecide.BVLogicalExpr || name == ``Std.Tactic.BVDecide.BVBinOp ||
+     name == ``Std.Tactic.BVDecide.BVUnOp || name == ``Std.Tactic.BVDecide.BVBinPred ||
+     name == ``Std.Tactic.BVDecide.Gate
+diff --git a/Crush/Translation/Instantiate.lean b/Crush/Translation/Instantiate.lean
+index bc82052..e7bec03 100644
+--- a/Crush/Translation/Instantiate.lean
++++ b/Crush/Translation/Instantiate.lean
+@@ -70,5 +70,5 @@ private structure OccurrenceStore where
+ 
+ private def isClassType (ty : Expr) : Sym.SymM Bool :=
+-  return (Sym.isClass? (← getEnv) ty).isSome
++  return (← Sym.isClass? ty).isSome
+ 
+ /-- Binder domains handled by the simply-typed higher-order encoding. A

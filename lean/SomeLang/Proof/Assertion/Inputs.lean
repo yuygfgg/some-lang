@@ -1,4 +1,5 @@
 import SomeLang.Proof.Assertion.Segment
+import SomeLang.Bytes
 
 /-!
 Quantify over the declared inputs of a MIR body. The proof connects these
@@ -104,14 +105,21 @@ private theorem inputTypes {p : Program} {args : List Value} {s : State}
     exact ⟨unstage declared, fun v hv =>
       ⟨of_decide_eq_true (List.all_eq_true.mp valid v hv), List.all_eq_true.mp shapes v hv⟩⟩
 
--- Scalars have natural Lean binders. For other values keep every
--- admissible layout and let the proof choose its own representation.
+-- Byte lists expose the symbolic read and length rules from SomeLang.Bytes.
+private def forSlice (layouts : List Layout) (t : Ty) (wrap : Fields → Value)
+    (post : Value → Prop) : Prop :=
+  if t = .int .u8 then ∀ xs, post (wrap (.bytes xs))
+  else ∀ fs : Fields, fs.valid → (wrap fs).matchesLayout layouts false = true → post (wrap fs)
+
+-- Expose the constructors determined by the source type.
 private def forPlain (layouts : List Layout) (ty : Ty) (post : Value → Prop) : Prop :=
   match ty with
   | .int t => ∀ n : Int, t.inRange n → post (.int t n)
   | .float t => ∀ bits : Nat, bits < 2 ^ t.width → post (.float t bits)
   | .bool => ∀ flag : Bool, post (.bool flag)
   | .unit => post .unit
+  | .sharedSlice t => forSlice layouts t (.frozenSlice t) post
+  | .exclusiveSlice t => forSlice layouts t (.uniqueSlice t) post
   | t => ∀ v, v.ty = t → v.valid → v.matchesLayout layouts false = true → post v
 
 private def forValue (layouts : List Layout) (ty : Ty) (post : Value → Prop) : Prop :=
@@ -134,6 +142,14 @@ private theorem plain {layouts : List Layout} {post : Value → Prop} {v : Value
   | float t n => exact h n valid
   | bool b => exact h b
   | unit => exact h
+  | frozenSlice t fs | uniqueSlice t fs =>
+    by_cases byte : t = .int .u8
+    · subst t
+      obtain ⟨xs, rfl⟩ := Fields.exists_bytes (fs := fs) (layouts := layouts) valid
+        (Bool.and_eq_true_iff.mp shape).2
+      exact h xs
+    · simp only [Value.ty, forPlain, forSlice, ite_eq_right byte] at h
+      exact h fs valid shape
   | borrowed => contradiction
   | _ => exact h _ rfl valid shape
 

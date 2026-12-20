@@ -7,6 +7,8 @@ import SomeLang.Bytes
 namespace SomeLang.Std.Bytes
 open SomeLang.Proof
 
+-- ../bytes.lang:7:8
+-- fn equal(a: &[u8], b: &[u8]) -> bool
 some_lang equalBytes function "equal"
 
 -- Byte equality does not use any aggregate layout. Its contract also

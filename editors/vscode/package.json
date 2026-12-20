@@ -47,6 +47,11 @@
     ],
     "commands": [
       {
+        "command": "some-lang.addProofs",
+        "category": "some-lang",
+        "title": "Create or Update Lean Proofs"
+      },
+      {
         "command": "some-lang.restartServer",
         "category": "some-lang",
         "title": "Restart Language Server"
@@ -64,6 +69,10 @@
     ],
     "menus": {
       "commandPalette": [
+        {
+          "command": "some-lang.addProofs",
+          "when": "editorLangId == some-lang && resourceScheme == file"
+        },
         {
           "command": "some-lang.showExpansion",
           "when": "editorLangId == some-lang && resourceScheme == file"
@@ -94,6 +103,12 @@
     "configuration": {
       "title": "some-lang",
       "properties": {
+        "some-lang.compiler.path": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Absolute path to the some-lang compiler for proof generation. By default the extension uses some-lang next to the language server."
+        },
         "some-lang.server.path": {
           "type": "string",
           "scope": "machine",

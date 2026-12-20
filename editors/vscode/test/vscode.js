@@ -138,6 +138,27 @@ async function checkRouteInputs() {
     assert.ok(found, "Expected a separate semantic token for the route handler");
 }
 
+async function checkProofAction() {
+    const folder = process.env.SOME_LANG_TEST_DIR;
+    const file = path.join(folder, "proof example.lang");
+    const proof = path.join(folder, "proof example.lean");
+    fs.writeFileSync(file, "fn main() -> void { proof_assert(true); }\n");
+    const doc = await vscode.workspace.openTextDocument(file);
+    await vscode.window.showTextDocument(doc);
+    const at = doc.positionAt(doc.getText().indexOf("proof_assert"));
+    const actions = await vscode.commands.executeCommand(
+        "vscode.executeCodeActionProvider", doc.uri, new vscode.Range(at, at), "quickfix",
+    );
+    const fix = actions.find(a => a.command?.command === "some-lang.addProofs");
+    assert.ok(fix, "Expected the proof template Quick Fix");
+    await vscode.commands.executeCommand(fix.command.command, ...fix.command.arguments);
+    const text = fs.readFileSync(proof, "utf8");
+    assert.match(text, /theorem main\.assertion0_proof : main\.assertion0 := by\n  some_auto/);
+    assert.ok(vscode.window.visibleTextEditors.some(e => e.document.getText() === text));
+    await vscode.commands.executeCommand("some-lang.addProofs", doc.uri);
+    assert.equal(fs.readFileSync(proof, "utf8"), text);
+}
+
 exports.run = async function run() {
     const file = path.join(process.env.SOME_LANG_TEST_DIR, "main.lang");
     fs.writeFileSync(file, source);
@@ -202,5 +223,6 @@ exports.run = async function run() {
     await expectError(uri, false);
     await followBuiltin(matrix, "RowLayout", "types.lang");
     await checkRouteInputs();
+    await checkProofAction();
     console.log("some-lang VS Code integration passed");
 };

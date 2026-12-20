@@ -47,6 +47,10 @@ private def independent : Ty → Bool
 structure Goal where
   name : Name
   proposition : Expr
+  label : Name
+  program : Name
+  binding : Binding
+  site : Nat
 
 structure Session where
   input : Parser.InputContext
@@ -55,6 +59,7 @@ structure Session where
   pending : Option Compiler.Request
   goals : List Goal
   requested : Bool
+  inspecting : Bool
 
 private def checkMessages (log : MessageLog) : IO Unit := do
   if log.hasErrors then
@@ -96,10 +101,10 @@ private def bindAssertions (bindings : List Binding) : Command.CommandElabM (Lis
           name := goal, levelParams := [], type := mkSort .zero
           value := proposition, hints := .abbrev, safety := .safe
         }
-      goals := ⟨Name.str symbol s!"assertion{site}_proof", proposition⟩ :: goals
+      goals := ⟨Name.str symbol s!"assertion{site}_proof", proposition, goal, name, b, site⟩ :: goals
   return goals.reverse
 
-private partial def advance : FrontendM (Option Compiler.Request) := do
+private partial def advance (inspecting : Bool) : FrontendM (Option Compiler.Request) := do
   updateCmdPos
   let cs ← getCommandState
   let scope := cs.scopes.head!
@@ -112,18 +117,31 @@ private partial def advance : FrontendM (Option Compiler.Request) := do
   setMessages messages
   if let some req := Compiler.request? scope.currNamespace cmd then
     return some req
+  if inspecting then
+    if cmd.isOfKind ``Parser.Command.exit then
+      throw <| IO.userError "cannot inspect declarations beyond #exit"
+    if let `(command| some_lang assertions) := cmd then
+      -- Remember the editor command without writing a cache during proof list.
+      modify fun state => { state with commands := state.commands.push cmd }
+      return ← advance inspecting
   elabCommandAtFrontend cmd
   -- Lean resets the log for each top-level command. Join the command's
   -- subtasks before accepting its result, including discarded examples.
   let done ← getCommandState
   let tree := Language.SnapshotTree.mk { diagnostics := .empty } done.snapshotTasks
   let current := tree.getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) done.messages
+  -- Keep an unfinished theorem visible to proof add. A syntax error or
+  -- failure to install the declaration still stops inspection.
+  if inspecting && current.hasErrors && done.env.constants.map₂.toList.any
+      (fun (n, d) => d.isTheorem && !cs.env.contains n) then
+    setCommandState { done with messages, snapshotTasks := #[], codeQualityEntryTasks := #[] }
+    return ← advance inspecting
   checkMessages current
   let log := current.toArray.foldl
     (fun log m => if m.isSilent then log else log.add m) messages
   setCommandState { done with messages := log, snapshotTasks := #[], codeQualityEntryTasks := #[] }
   if Parser.isTerminalCommand cmd then return none
-  advance
+  advance inspecting
 
 -- An import that executes initializers must keep its compacted regions
 -- alive. Share the toolchain import graph between files. Add each file's
@@ -160,8 +178,8 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
     messages (some header)
   return (env, messages)
 
-@[export sl_start_file] def startFile (file source modName : String) (bindings : List Binding)
-    (artifacts : List (String × String)) : IO Session := do
+private def start (file source modName : String) (bindings : List Binding)
+    (artifacts : List (String × String)) (inspecting : Bool) : IO Session := do
   let input := Parser.mkInputContext source file
   let (header, ps, messages) ← Parser.parseHeader input
   checkMessages messages
@@ -178,9 +196,17 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
     -- Keep the exact declarations installed by the driver. Replay the
     -- user's code against these declarations after elaboration.
     let initial := (← getCommandState).env.toKernelEnv
-    return (goals, initial, ← advance)
+    return (goals, initial, ← advance inspecting)
   let ((goals, initial, pending), state) ← (action.run ⟨input⟩).run state
-  return ⟨input, initial, state, pending, goals, pending.isSome⟩
+  return ⟨input, initial, state, pending, goals, pending.isSome, inspecting⟩
+
+@[export sl_start_file] def startFile (file source modName : String) (bindings : List Binding)
+    (artifacts : List (String × String)) : IO Session :=
+  start file source modName bindings artifacts false
+
+@[export sl_start_templates] def startTemplates (file source modName : String) (bindings : List Binding)
+    (artifacts : List (String × String)) : IO Session :=
+  start file source modName bindings artifacts true
 
 @[export sl_request_file] def requestFile (s : Session) :=
   (s.pending.map (·.file)).getD ""
@@ -193,7 +219,7 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
   let some req := s.pending | throw <| IO.userError "unexpected MIR binding"
   let action : FrontendM _ := do
     discard <| runCommandElabM (register req.name data)
-    advance
+    advance s.inspecting
   let (pending, state) ← (action.run ⟨s.input⟩).run s.state
   return { s with state, pending }
 
@@ -201,7 +227,7 @@ private def audit (goals : List Goal) : Command.CommandElabM Unit := Command.lif
   let env ← getEnv
   for goal in goals do
     let some info := env.constants.map₂.find? goal.name
-      | throwError "missing theorem {goal.name} : {goal.proposition}"
+      | throwError "missing theorem {goal.name} : {goal.proposition}\nUse `some-lang proof add` on the source or project entry."
     unless info.isTheorem && info.levelParams.isEmpty do
       throwError "expected a theorem {goal.name} : {goal.proposition}"
     let .ok true := Kernel.isDefEq env {} info.type goal.proposition
@@ -216,6 +242,7 @@ private def audit (goals : List Goal) : Command.CommandElabM Unit := Command.lif
         throwError "unfinished declaration {name} uses sorry"
 
 @[export sl_finish_file] def finishFile (s : Session) (output : String) : IO String := do
+  if s.inspecting then throw <| IO.userError "cannot verify a template inspection"
   if s.pending.isSome then throw <| IO.userError "unresolved MIR binding"
   let cs := s.state.commandState
   checkMessages cs.messages

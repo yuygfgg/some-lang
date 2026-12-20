@@ -11,7 +11,12 @@ namespace SomeLang.Examples.Parse
 
 open SomeLang SomeLang.Proof
 
+-- parse.lang:1:1
+-- fn parse_or(text: &[u8], fallback: i64) -> i64
 some_lang parseOr from "parse.lang" function "parse_or"
+
+-- parse.lang:8:1
+-- fn sum_decimal(left: &[u8], right: &[u8]) -> Result<i64, ParseError>
 some_lang sumDecimal from "parse.lang" function "sum_decimal"
 
 theorem parseOr_correct (text : List UInt8) (fallback : Int)

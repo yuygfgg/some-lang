@@ -11,7 +11,12 @@ namespace SomeLang.Examples.Variants
 
 open SomeLang.Proof
 
+-- variants.lang:4:1
+-- fn apply_update(current: i64, proposed: i64) -> i64
 some_lang applyUpdate from "variants.lang" function "apply_update"
+
+-- variants.lang:14:1
+-- fn minimum(x: i64, y: i64) -> i64
 some_lang minimum from "variants.lang" function "minimum"
 
 theorem applyUpdate_correct (current proposed : Int)
