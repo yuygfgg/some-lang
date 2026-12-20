@@ -133,16 +133,26 @@ impl CallMapping {
 
     fn import_captures(&mut self, shape: &ContextShape, may: &BTreeSet<MayFact>) {
         for &fact in may {
-            if let MayFact::LiveLoan(loan) = fact {
-                self.shared_loans.insert(loan);
-            }
-            if let MayFact::Targets(loan, target) = fact {
-                if let Some(mode) = shape.loan_mode(loan) {
+            match fact {
+                // A captured reborrow can reach a parent loan whose holder
+                // stayed in the spawning task. Keep that holder's target
+                // when the child releases the reborrow.
+                MayFact::Parent(_, parent) if !super::transfer::loan_has_holder(may, parent) => {
+                    self.suspended_ancestors.insert(parent);
+                }
+                MayFact::LiveLoan(loan) => {
+                    self.shared_loans.insert(loan);
+                }
+                MayFact::Targets(loan, target) => {
+                    let Some(mode) = shape.loan_mode(loan) else {
+                        continue;
+                    };
                     self.shared_loan_modes.insert(loan, mode);
                     if mode == RefMode::Exclusive {
                         self.shared_targets.insert(target);
                     }
                 }
+                _ => {}
             }
         }
     }

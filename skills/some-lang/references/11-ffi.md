@@ -352,4 +352,4 @@ option `--c-shim` still compiles its input as C.
 
 **Exercise** Change `mark` to overwrite the last byte, keeping the empty-slice test. Modify both the C implementation and the model so that, after confirming the length is non-zero, both write to index `n - 1`. Use `[66, 66]` as the initial data; the expected output is `BA`.
 
-[Previous chapter](10-tasks.md) · [Next chapter · Metaprogramming](12-meta.md) · [Contents](../SKILL.md)
+[Previous chapter](10a-sharing.md) · [Next chapter · Metaprogramming](12-meta.md) · [Contents](../SKILL.md)

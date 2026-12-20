@@ -1,21 +1,144 @@
-# Mutexes, semaphores and barriers with `/sync`
+# Shared values, mutexes, semaphores and barriers with `/sync`
 
-Use `import /sync;` to protect a value with a mutex, limit concurrent
-work with a semaphore or coordinate phases of work with a barrier.
-Leaving a guard's scope releases the lock or permit, including on an
-early return through `?`. Use `drop` to release it earlier.
+Use `import /sync;` to try one operation on a shared value, wait for a
+mutex, limit concurrent work or coordinate phases of work.
+[Sharing Data Between Tasks](../../skills/some-lang/references/10a-sharing.md)
+explains when to borrow data, clone a shared handle or wait for a mutex.
 
 ## Quick lookup
 
 | Topic | Reference |
 | --- | --- |
+| [Try one operation](#try-one-operation) | [`try_with`](#try_with) · [`try_with_mut`](#try_with_mut) |
 | [Protect a value](#protect-a-value) | [`Mutex<T>`](#mutex-struct) · [`mutex`](#mutex) · [`clone`](#clone-a-mutex) |
 | [Access a locked value](#access-a-locked-value) | [`MutexGuard<T>`](#mutexguard-struct) · [`lock`](#lock) · [`try_lock`](#try_lock) · [`value`](#value) |
 | [Limit concurrent work](#limit-concurrent-work) | [`Semaphore`](#semaphore-struct) · [`semaphore`](#semaphore) · [`clone`](#clone-a-semaphore) · [`Permit`](#permit-struct) · [`acquire`](#acquire) · [`try_acquire`](#try_acquire) |
 | [Coordinate phases](#coordinate-phases) | [`Barrier`](#barrier-struct) · [`barrier`](#barrier) · [`clone`](#clone-a-barrier) · [`barrier_wait`](#barrier_wait) |
 | [Waiting and cancellation](#waiting-and-cancellation) | [Task scheduling](../../skills/some-lang/references/10-tasks.md#108-runtime-scheduling) · [Cancellation requests](../prelude/builtins/README.md#request_cancel) |
 
-[Ownership for Rust users](ownership.md) · [Shared storage and claims](../prelude/builtins/README.md#shared-storage-and-claims) · [Task scopes](../task/README.md#scope) · [Standard library](../README.md)
+[For Rust users](../../skills/some-lang/references/10a-sharing.md#10a5-for-rust-users) · [Shared storage and claims](../prelude/builtins/README.md#shared-storage-and-claims) · [Task scopes](../task/README.md#scope) · [Standard library](../README.md)
+
+## Try one operation
+
+Both methods try to acquire one exclusive [claim](../prelude/builtins/README.md#claim-struct).
+They consume the callback even when the value is busy. Only acquisition
+is nonblocking. The callback can wait, but waiting for a task that needs
+the same claim can deadlock.
+
+The method publishes the value before returning the callback result.
+Publication requires `T: Send`. A result can own data or borrow independent
+storage. The checker rejects a reference into the claimed value that
+survives the callback, including one saved in a capture.
+
+### `try_with`
+
+Read a shared value if it is available.
+
+`fn try_with<T, R>(h: &Shared<T>, @body: fn(&T) -> R) -> Option<R> = .try_with`
+
+**Method** — `h.try_with(body)`.
+
+**Args**
+- `h` — Handle to the shared value.
+- `body` — Callback that receives a read-only reference to the value.
+
+**Returns** — `Some(result)` after one call to `body`. An active claim
+on the same value causes the method to return `None` without calling
+`body`. This includes a claim held by another call to `try_with`.
+
+**Example — read the length without copying the array**
+
+```some-lang
+import /fmt as fmt;
+import /sync;
+import /unwrap;
+
+fn main() -> void {
+    let samples = shared([12, 7]);
+    let count = samples.try_with(|xs| len(&(*xs)[..])).unwrap();
+    @(fmt::println) { count };
+}
+```
+
+```output
+2
+```
+
+### `try_with_mut`
+
+Update a shared value if it is available.
+
+`fn try_with_mut<T, R>(h: &Shared<T>, @body: fn(&mut T) -> R) -> Option<R> = .try_with_mut`
+
+**Method** — `h.try_with_mut(body)`.
+
+**Args**
+- `h` — Handle to the shared value.
+- `body` — Callback that receives an exclusive reference to the value.
+  Leave the value fully initialized on every normal return.
+
+**Returns** — `Some(result)` after one call to `body`. If the value is
+busy, returns `None` without calling `body`.
+
+**Errors** — If `body` returns `Err(e)`, the method returns `Some(Err(e))`.
+Changes made before the error remain visible to the next caller.
+
+**Example — lend a view to a child before appending the sum**
+
+The child reads a slice under the parent's claim. The parent joins the
+child before `push` can move the array buffer. The last use of the slice
+has passed, so the parent can use `xs` again.
+
+```some-lang
+import /fmt as fmt;
+import /sync;
+import /unwrap;
+
+fn main() -> void {
+    let h = shared([10, 5]);
+    let peer = h.clone();
+    h.try_with_mut(|xs| {
+        let view = &(*xs)[..];
+        let child = spawn(|| with (p = view) p[0]);
+        let local = view[1];
+        let total = join(move child) + local;
+        push(xs, total);
+    }).unwrap();
+    let current = peer.try_with(|xs| (*xs)[2]).unwrap();
+    @(fmt::println) { current };
+}
+```
+
+```output
+15
+```
+
+**Example — distinguish a failed update from a busy value**
+
+```some-lang
+import /fmt as fmt;
+import /sync;
+import /unwrap;
+
+fn count_attempt(n: &mut i64) -> Result<void, i64> {
+    *n += 1;
+    Result::Err(7)
+}
+
+fn main() -> void {
+    let attempts = shared(0);
+    match (attempts.try_with_mut(count_attempt)) {
+        Option::None => { @(fmt::println) { "busy" }; },
+        Option::Some(result) => { @(fmt::println) { result.unwrap_err() }; },
+    }
+    @(fmt::println) { attempts.try_with(|n| *n).unwrap() };
+}
+```
+
+```output
+7
+1
+```
 
 ## Protect a value
 

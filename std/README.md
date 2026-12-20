@@ -39,7 +39,7 @@ result and failure conditions. For a narrower import, see
 | [`/sql`](sql/README.md) | Create tables, query rows and write data | [Tables](sql/README.md#table) · [Table commands](sql/README.md#table-commands) · [Queries](sql/README.md#build-a-query) · [Aggregation](sql/README.md#aggregation) · [Execution](sql/README.md#commands-and-execution) |
 | [`/sqlite`](sqlite/README.md) | Store rows in a file or memory | [Connections](sqlite/README.md#connections) · [Bindings](sqlite/README.md#bind-values) · [Columns](sqlite/README.md#columns-and-storage-classes) · [Checked SQL](sqlite/checked.md) |
 | [`/string`](string/README.md) | Edit UTF-8 text and split byte slices | [Construction](string/README.md#construct-owned-text) · [`push_str`](string/README.md#push_str) · [`split`](string/README.md#split) · [Comparison](string/README.md#compare-byte-slices) |
-| [`/sync`](sync/README.md) | Protect a value, limit concurrency and coordinate phases | [`Mutex`](sync/README.md#mutex-struct) · [`Semaphore`](sync/README.md#semaphore-struct) · [`Barrier`](sync/README.md#barrier-struct) |
+| [`/sync`](sync/README.md) | Protect a value, limit concurrency and coordinate phases | [`Shared`](sync/README.md#try-one-operation) · [`Mutex`](sync/README.md#mutex-struct) · [`Semaphore`](sync/README.md#semaphore-struct) · [`Barrier`](sync/README.md#barrier-struct) |
 | [`/task`](task/README.md) | Collect task results or wait for a group | [Batches](task/README.md#join_all) · [Scopes](task/README.md#scope) |
 | [`/time`](time/README.md) | Read timestamps and measure elapsed time | [`unix_ms`](time/README.md#unix_ms) · [`now`](time/README.md#now) · [`elapsed_ns`](time/README.md#elapsed_ns) |
 | [`/tls`](tls/README.md) | Secure a TCP stream with TLS 1.3 | [Handshake settings](tls/README.md#handshake-settings) · [Connections](tls/README.md#tls-connections) · [Deadlines](tls/README.md#deadlines) · [HTTPS example](../examples/https_digest.lang) |
@@ -77,7 +77,7 @@ A newly created iterator can take `.take(2)` directly.
 | If you need to… | Choose |
 | --- | --- |
 | Convert text or produce JSON | [`data.to_string()`](string/README.md#from) copies UTF-8. [`value.to_json()`](json/README.md#to_string) serializes a value and escapes string contents. |
-| Share a value between tasks | [`Shared<T>`](prelude/builtins/README.md#shared-struct) requires explicit claims and publication. [`Mutex<T>`](sync/README.md#mutex-struct) adds waiting and automatic release. See [`Rc`, `Arc` and `Shared`](sync/ownership.md). |
+| Share a value between tasks | [Lend `&T`](../skills/some-lang/references/10a-sharing.md#10a1-reading-in-parallel) for concurrent reads. Use [`Shared<T>`](sync/README.md#try-one-operation) to try once or [`Mutex<T>`](sync/README.md#mutex-struct) to wait for a turn. |
 | Store or transform items | [`collections::map`](collections/maps.md#map) creates a hash map. [`iter::map`](iter/README.md#map) transforms each item of a cursor. |
 | Limit a stream of items or a query | [`iter::take`](iter/README.md#take) limits requests to a cursor. [`sql::take`](sql/README.md#take) limits a result page. |
 | Wait for a child or combine rows | [`join`](prelude/builtins/README.md#join) collects a task result. [`(move left).join(move right, on)`](sql/README.md#inner_join) builds an SQL join. |

@@ -73,6 +73,40 @@ fn copies_moves_and_returned_reborrows_preserve_other_holders() {
 }
 
 #[test]
+fn joining_a_reader_preserves_the_parents_exclusive_reference() {
+    let source = r#"
+        import /fmt/raw as out;
+        fn main() -> void {
+            let @n = 4;
+            let writer = &mut n;
+            let view = &*writer;
+            let child = spawn(|| with (p = view) *p);
+            let local = *view;
+            let other = join(move child);
+            *writer = local + other;
+            out::write_i64(n);
+        }
+    "#;
+    returns(source, b"8");
+    rejects(
+        "before_join.lang",
+        &source.replace("let other =", "*writer = 0; let other ="),
+    );
+    rejects(
+        "surviving_copy.lang",
+        &source.replace("out::write_i64(n);", "out::write_i64(*view);"),
+    );
+    let returned = source
+        .replace("view) *p", "view) p")
+        .replace("local + other", "local + *other");
+    returns(&returned, b"8");
+    rejects(
+        "joined_reference.lang",
+        &returned.replace("out::write_i64(n);", "out::write_i64(*other);"),
+    );
+}
+
+#[test]
 fn each_reassignment_starts_a_new_lifetime() {
     let source = r#"
         import /fmt/raw as out;

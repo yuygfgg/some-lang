@@ -174,7 +174,7 @@ Variables, fields, array elements, and dereference expressions can all denote lo
 
 Numbers, booleans, `()`, function items, and shared references are copied implicitly. An ordinary aggregate whose members are all copyable and which has no custom destructor is usually copyable as well. For `Array`, `Box`, exclusive references, generator frames, and types with destructors, choose borrowing, moving, or explicit cloning according to the use case.
 
-Both `clone(&x)` and `x.clone()` explicitly invoke the clone operation; whether the result shares storage with the original depends on the type's implementation. `Array` clones each element, `Box` clones its contents into a separate allocation, and `Shared` in Chapter 10 creates a new handle to the same data.
+Both `clone(&x)` and `x.clone()` call the type's clone operation. `Array` clones each element. `Box` clones its contents into a separate allocation. Cloning a [`Shared` handle](10a-sharing.md#10a2-returning-two-handles-to-one-array) creates another owner of the same storage.
 
 `Copy` types also support cloning by default. For credentials that may be used only once, `impl !Copy for Permit;` can disable implicit copying while restricting how credentials are created and cloned.
 

@@ -13214,9 +13214,9 @@ fn live_loan_needs_address_except(
 
 /// Whether a live loan still has a holder. A stale live marker left after its
 /// last holder was consumed cannot pin any address.
-fn loan_has_holder(may: &MaySet, loan: LoanRoleId) -> bool {
-    may.iter()
-        .any(|fact| matches!(fact, MayFact::HeldBy(candidate, _, _) if *candidate == loan))
+pub(super) fn loan_has_holder(may: &MaySet, loan: LoanRoleId) -> bool {
+    let first = MayFact::held_by(loan, SlotId::from_u32(0));
+    matches!(may.range(first..).next(), Some(MayFact::HeldBy(id, ..)) if *id == loan)
 }
 
 fn holder_inside(

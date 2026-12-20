@@ -354,104 +354,68 @@ the parent writes the line. A task that already holds a guard must release it
 before waiting for another task that needs the same lock. Use
 `stats.try_lock()` to return `None` immediately when the lock is busy.
 
-Use `semaphore(n)` to limit a group to `n` concurrent operations. Each
-successful acquisition returns a permit that releases its place on drop.
-Use `barrier(n)` when all `n` tasks must finish one phase before any task
-can start the next. See `std/sync/README.md` for runnable examples and
-`std/sync/ownership.md` for a comparison with Rust's `Rc` and `Arc`.
+Use [`semaphore(n)`](../../../std/sync/README.md#semaphore) to limit a
+group to `n` concurrent operations. Each successful acquisition returns
+a permit that releases its place on drop.
+Use [`barrier(n)`](../../../std/sync/README.md#barrier) when all `n` tasks
+must finish one phase before any task can start the next.
 
-### Publishing an explicit claim
+### Trying one operation without waiting
 
-The two fields of `Stats` must therefore be treated as a unit when reading and writing. Multiple tasks can each hold a `Shared<Stats>` handle. Before accessing the contents, a task calls `try_claim` to attempt to obtain exclusive access. On success, the returned `Claim` is held by that task until it calls `publish` to publish the update. During that period, other tasks cannot obtain a `Claim` and therefore cannot read a half-updated state.
-
-In the following program, the child records 12 first and the parent records 7 afterward. Both updates use the same `add` function.
+If a task can skip or defer an update, use a `Shared<Stats>` handle.
+`try_with_mut` tries to acquire exclusive access once. On success it
+passes `&mut Stats` to the callback, publishes the value and returns
+`Some(result)`. If the value is busy, it skips the callback and returns
+`None`. A read through `try_with` follows the same rule and passes
+`&Stats` to the callback.
 
 ```some-lang
 import /fmt as fmt;
+import /sync;
 import /unwrap;
 
 struct Stats { n: i64; total: i64; }
 
-fn add(g: &Shared<Stats>, x: i64) -> bool {
-    match (try_claim(g)) {
-        Option::None => false,
-        Option::Some(@c) => {
-            {
-                let p = claim_mut(&mut c);
-                (*p).n += 1;
-                (*p).total += x;
-            }
-            publish(move c);
-            true
-        },
-    }
+fn add(g: &Shared<Stats>, x: i64) -> Option<i64> {
+    g.try_with_mut(|p| {
+        (*p).n += 1;
+        (*p).total += x;
+        (*p).total
+    })
 }
 
 fn main() -> void {
     let group = shared(Stats { n: 0, total: 0 });
-    let t = spawn(|| with (g = retain(&group)) add(&g, 12));
-    if (!join(move t)) { abort(); }
-    if (!add(&group, 7)) { abort(); }
-    let @c = try_claim(&group).unwrap();
-    let total = { let p = claim_mut(&mut c); (*p).total };
-    publish(move c);
-    @(fmt::println) { total };
-    release(move group);
+    let child = spawn(|| with (peer = group.clone()) add(&peer, 12));
+    let first = join(move child).unwrap();
+    let second = add(&group, 7).unwrap();
+    let count = group.try_with(|p| (*p).n).unwrap();
+    @(fmt::println) { "{} {} {}", first, second, count };
 }
 ```
 
 ```output
-19
+12 19 2
 ```
 
-The parent calls `add` only after `join(move t)` returns, when the child has already published its update. If the parent's `add` were moved before `join`, the two operations could race. When `try_claim` returns `None`, `add` returns `false`, and that reading has not yet been included in the statistics. The caller can retry later or coordinate update order through events.
+The child finishes before the parent calls `add`, so both calls succeed.
+Moving the second update above `join` would require handling `None`.
+If both updates must run, use the mutex from the previous example.
 
-`retain(&group)` or `clone(&group)` only extends the storage's lifetime. As long as `T` satisfies `Send`, tasks holding `Shared<T>` can take turns accessing the data exclusively. The example uses an inner block to limit the borrow of `p`, ensuring that it ends before `publish(move c)`. After obtaining a `Claim`, every normal exit path must call `publish`. If another task also needs this data, waiting for it to finish while holding the `Claim` may deadlock. Handles can be released with `release` or cleaned up automatically by the system.
-
-### Lending existing storage
-
-The shared slot can hold an exclusive reference to an existing value.
-The parent in this example keeps the integer in a local variable. The
-child receives access to the integer through the claim.
-
-```some-lang
-import /fmt as fmt;
-import /unwrap;
-
-fn increment(store: &Shared<&mut i64>) -> void {
-    let @owner = try_claim(store).unwrap();
-    {
-        let p = claim_mut(&mut owner);
-        **p += 1;
-    }
-    publish(move owner);
-}
-
-fn main() -> void {
-    let @count: i64 = 0;
-    {
-        let store = shared(&mut count);
-        let worker = spawn(|| with (s = &store) increment(s));
-        join(move worker);
-        increment(&store);
-    }
-    @(fmt::println) { count };
-}
-```
-
-```output
-2
-```
-
-`p` has type `&mut &mut i64`. The first dereference reaches the stored
-reference. The second reaches the integer. End both the borrow of the
-claim and any reborrows of the integer before publication. The parent
-can use `count` directly after the last handle and claim leave scope.
-Acquiring a claim on an unrelated slot grants no access to `count`.
+Even two readers using separate handles must take turns. For concurrent
+reads, keep one owner and [lend each task a slice](10a-sharing.md#10a1-reading-in-parallel).
+[Chapter 10A](10a-sharing.md#10a4-publishing-a-change) shows when a
+reader can see a change and how long a stored reference keeps its target
+borrowed.
 
 ## 10.7 Dividing Work in the Statistics Program
 
-If the average is output only at the end of the program, each task can return a `(count, total)` pair. The parent accumulates the counts and totals separately and performs one division. Two batches may have different numbers of valid readings, so taking the arithmetic mean of two averages is usually incorrect. If progress must be displayed while running, a single counter value can be updated atomically, while multiple fields that must remain consistent can be managed together with `Shared<Stats>`.
+If the program prints the average only at the end, each task can return a `(count, total)` pair. The parent adds the counts and totals separately and divides once. Two batches may have different numbers of valid readings, so averaging their averages can give the wrong result.
+
+For a live progress display, use an atomic counter to track one number.
+If the display needs both the count and the total, use `Mutex<Stats>`
+so that every reading contributes to the same pair. The display can call
+`try_lock` to skip a refresh while a writer holds the lock.
 
 ## 10.8 Runtime Scheduling
 
@@ -521,4 +485,4 @@ SOME_WORKERS=2 SOME_SCHEDULER_STATS=1 ./app
 
 Look for `join_parks=1` on standard error with one worker. With two workers the count can be 0 or 1, depending on whether the child finishes before the parent calls `join`. Both runs use the same compiled code. The counters measure actual suspensions. Printing can also wait for I/O, so `parks = join_parks + event_parks`.
 
-[Previous chapter](09-matrix.md) · [Next chapter · C Interoperability](11-ffi.md) · [Contents](../SKILL.md)
+[Previous chapter](09-matrix.md) · [Next chapter · Sharing Data Between Tasks](10a-sharing.md) · [Contents](../SKILL.md)

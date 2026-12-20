@@ -40,6 +40,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 ## Part III: Concurrency, Interoperability, and Project Development
 
 10. [Asynchronous Waiting and Concurrency](references/10-tasks.md) — Create and await tasks, handle timeouts and cancellation, and coordinate access to shared data.
+    - [10A Sharing Data Between Tasks](references/10a-sharing.md) — Choose between a borrowed slice, a shared handle and a mutex. Trace when another task can read an update.
 11. [C Interoperability](references/11-ffi.md) — Write C shims, pass buffers and callbacks, and manage the lifetime of external resources.
 12. [Metaprogramming](references/12-meta.md) — Use `/meta` to parse source code, traverse syntax trees, and automatically generate implementations for structs.
 13. [Modules, Projects, and Compiler Diagnostics](references/13-projects.md) — Partition modules, configure local dependencies, and locate errors from diagnostics.

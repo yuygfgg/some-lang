@@ -3,6 +3,30 @@ import /mem;
 import /unwrap;
 import /wait as w;
 
+// Both callbacks hold the same exclusive claim. Only the reference passed
+// to the callback differs. The result must survive publication.
+export fn try_with<T, R>(h: &Shared<T>, @body: fn(&T) -> R) -> Option<R> = .try_with {
+    match (try_claim(h)) {
+        Option::None => Option::None,
+        Option::Some(@owner) => {
+            let result = body(&*claim_mut(&mut owner));
+            publish(move owner);
+            Option::Some(move result)
+        },
+    }
+}
+
+export fn try_with_mut<T, R>(h: &Shared<T>, @body: fn(&mut T) -> R) -> Option<R> = .try_with_mut {
+    match (try_claim(h)) {
+        Option::None => Option::None,
+        Option::Some(@owner) => {
+            let result = body(claim_mut(&mut owner));
+            publish(move owner);
+            Option::Some(move result)
+        },
+    }
+}
+
 export struct Semaphore { private pool: p::Pool; }
 export struct Permit { private pool: p::Pool; }
 

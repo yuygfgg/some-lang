@@ -777,10 +777,12 @@ fn main() -> void {
 
 ## Shared storage and claims
 
-Use a [mutex](../../sync/README.md#mutex-struct) to wait for exclusive
-access and publish changes on scope exit. See [shared ownership for Rust
-users](../../sync/ownership.md) for the differences between `Rc`, `Arc`
-and `Shared`.
+For a single operation, import `/sync` and call
+[`h.try_with`](../../sync/README.md#try_with) or
+[`h.try_with_mut`](../../sync/README.md#try_with_mut). Both publish
+automatically. Use a [mutex](../../sync/README.md#mutex-struct) to wait
+for access. [Sharing Data Between Tasks](../../../skills/some-lang/references/10a-sharing.md)
+explains the difference between a borrow, a claim and a handle.
 
 ### `Shared` struct
 
@@ -841,8 +843,9 @@ Borrow the claimed data.
 **Args**
 - `claim` — Exclusive reference to an acquired claim.
 
-**Returns** — An exclusive reference to the payload. Changes persist after publication. End
-the borrow before calling `publish`.
+**Returns** — An exclusive reference to the payload. The borrow can end
+at the last use of the reference and its reborrows. The claim stays active
+until [`publish`](#publish). See the [counter example](../../../skills/some-lang/references/10a-sharing.md#10a4-publishing-a-change).
 
 ### `publish`
 

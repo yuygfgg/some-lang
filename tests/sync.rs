@@ -34,6 +34,115 @@ fn rejects(source: &str, code: &str) {
 }
 
 #[test]
+fn shared_callbacks_exclude_other_handles_only_until_return() {
+    returns(
+        r#"
+        import /fmt/raw as out;
+        import /sync;
+        import /unwrap;
+
+        fn main() -> void {
+            let h = shared(4);
+            let before = h.try_with(|n| with (peer = h.clone()) {
+                let t = spawn(|| with (other = move peer) {
+                    let read = other.try_with(|x| *x);
+                    let write = other.try_with_mut(|x| { *x = 0; true });
+                    if (read.unwrap_or(0) != 0 || write.unwrap_or(false)) { abort(); }
+                });
+                join(move t);
+                *n
+            }).unwrap();
+            out::write_i64(before);
+            out::write_i64(h.try_with_mut(|n| { *n += 1; *n }).unwrap());
+        }
+        "#,
+        b"45",
+    );
+}
+
+#[test]
+fn shared_callbacks_publish_on_error_and_return_owned_results() {
+    returns(
+        r#"
+        import /fmt/raw as out;
+        import /mem as mem;
+        import /sync;
+        import /unwrap;
+
+        struct Data { item: Box<i64>; }
+        impl !Sync for Data;
+        fn fail() -> Result<void, i64> { Result::Err(3) }
+        fn update(d: &mut Data) -> Result<void, i64> {
+            *(*d).item += 2;
+            fail()?;
+            Result::Ok(())
+        }
+
+        fn main() -> void {
+            let h = shared(Data { item: boxed(5) });
+            let child = spawn(|| with (peer = h.clone()) {
+                peer.try_with_mut(update).unwrap().unwrap_err()
+            });
+            out::write_i64(join(move child));
+            let old = h.try_with_mut(|d| mem::replace(&mut (*d).item, boxed(9))).unwrap();
+            out::write_i64(unbox(move old));
+            out::write_i64(h.try_with(|d| *(*d).item).unwrap());
+        }
+        "#,
+        b"379",
+    );
+}
+
+#[test]
+fn shared_callbacks_preserve_borrow_and_publication_checks() {
+    for (operation, code) in [
+        ("let _ = h.try_with(|n| { *n = 0; });", "C001"),
+        ("let _ = h.try_with_mut(|n| move *n);", "C010"),
+        (
+            "let p = h.try_with(|n| n).unwrap(); out::write_i64(*p);",
+            "C008",
+        ),
+        (
+            "let p = h.try_with_mut(|n| move n).unwrap(); *p = 9;",
+            "C008",
+        ),
+        (
+            "let @r = &x;
+             h.try_with(|n| with (dest = &mut r) { *dest = n; }).unwrap();
+             out::write_i64(*r);",
+            "C008",
+        ),
+        (
+            "let slot = shared(&mut x);
+             let p = slot.try_with_mut(|p| &mut **p).unwrap();
+             *p += 1;",
+            "C015",
+        ),
+        (
+            "let local = shared(Local { n: 1 });
+             let _ = local.try_with(|p| (*p).n);",
+            "C016",
+        ),
+    ] {
+        rejects(
+            &format!(
+                "import /fmt/raw as out;
+                 import /sync;
+                 import /unwrap;
+                 struct Local {{ n: i64; }}
+                 impl !Send for Local;
+                 fn main() -> void {{
+                     let @x: i64 = 0;
+                     let h = shared(4);
+                     {operation}
+                 }}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
 fn a_failed_try_lock_leaves_a_unit_mutex_held_by_its_owner() {
     returns(
         r#"
