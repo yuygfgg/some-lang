@@ -161,7 +161,7 @@ impl Proof<'_> {
                 self.take(state, field, place(target));
                 return;
             }
-            CheckPlace(_) => return,
+            ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return,
             StorageLive(local) | StorageDead(local) => {
                 self.take(state, field, &Place::direct(local));
                 return;

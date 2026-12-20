@@ -1,0 +1,7 @@
+fn main() -> void {
+    let @value: i64 = 1;
+    for (i in 0..3000) {
+        value = value * 48271 % 2147483647;
+    }
+    if (value != 965423241) { abort(); }
+}

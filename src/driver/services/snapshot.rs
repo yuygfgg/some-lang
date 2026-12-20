@@ -426,6 +426,18 @@ impl Tree {
             }),
             Block(b) => self.block(role, b),
             UnsafeBlock(b) => self.branch(role, Kind::Unsafe, span, |t| t.block(Role::Body, b)),
+            ProofAssert(condition) => self.branch(role, Kind::Call, span, |t| {
+                let keyword = crate::frontend::token::Keyword::ProofAssert;
+                let name = Span::new(
+                    span.file,
+                    span.start,
+                    span.start + keyword.as_str().len() as u32,
+                );
+                t.branch(Role::Callee, Kind::Path, name, |t| {
+                    t.leaf(Role::Segment, Kind::Name, name)
+                });
+                t.expr(Role::Argument, condition);
+            }),
             If(c) => self.condition(role, c),
             Match(m) => self.branch(role, Kind::Match, span, |t| {
                 t.expr(Role::Scrutinee, &m.operand);

@@ -1,0 +1,12 @@
+struct Tree { children: Array<Tree>; }
+fn children(tree: &Tree) -> usize { len(&(*tree).children[..]) }
+fn growing<T>(x: T) -> void { growing(boxed(move x)); }
+fn start() -> void { growing(1); }
+
+// A recursive layout through a handle still admits finite values.
+fn main() -> void {
+    let leaf = Tree { children: [] };
+    let tree = Tree { children: [move leaf] };
+    if (children(&tree) != 1) { abort(); }
+    if (children(&tree.children[0]) != 0) { abort(); }
+}

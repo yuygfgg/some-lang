@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+name = "proof-fixtures"
+kind = "project"
+
+[project]
+default = "standalone"
+
+[project.entries]
+standalone = "standalone.lang"
+all-bytes = "all_bytes.lang"

@@ -122,7 +122,7 @@ fn lexes_every_operator_with_longest_match() {
 
 #[test]
 fn lexes_reserved_words_and_primitive_types() {
-    let reserved = "as break continue drop dyn else enum extern false fn for gen if impl in interface let match move mut return struct true unsafe vacant while with yield";
+    let reserved = "as break continue drop dyn else enum extern false fn for gen if impl in interface let match move mut proof_assert return struct true unsafe vacant while with yield";
     let (kinds, diagnostics) = lex_kinds(reserved);
     assert!(diagnostics.is_empty());
     let keywords = [
@@ -146,6 +146,7 @@ fn lexes_reserved_words_and_primitive_types() {
         Keyword::Match,
         Keyword::Move,
         Keyword::Mut,
+        Keyword::ProofAssert,
         Keyword::Return,
         Keyword::Struct,
         Keyword::True,
@@ -870,6 +871,7 @@ fn main() -> void {
     let call = id(a);
     let generic_call = id::<Array<Array<i64>>>(a);
     let tryv = id::<i64>(a)?;
+    proof_assert(a < b);
     let paren = (a);
     let bin = a + b * 2 - b / 2 % 3 << 1 >> 1 & 3 ^ 1 | 2;
     let range = 0..a;
@@ -1269,6 +1271,10 @@ fn collect_expr(expr: &Expr, tags: &mut Tags) {
             tags.add("expr.cast");
             collect_expr(&cast.expr, tags);
         }
+        ExprKind::ProofAssert(expr) => {
+            tags.add("expr.proof_assert");
+            collect_expr(expr, tags);
+        }
         ExprKind::Try(expr) => {
             tags.add("expr.try");
             collect_expr(expr, tags);
@@ -1470,6 +1476,7 @@ fn every_ast_node_kind_is_exercised() {
         "expr.slice",
         "expr.generic",
         "expr.cast",
+        "expr.proof_assert",
         "expr.try",
         "expr.paren",
         "expr.invalid",

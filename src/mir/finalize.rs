@@ -1155,7 +1155,9 @@ fn written_place(kind: &OperationKind) -> Option<(PlaceId, Option<PlaceId>)> {
             source,
             destination,
         } => Some((*destination, Some(*source))),
-        OperationKind::StorageLive(_)
+        OperationKind::ProofStart { .. }
+        | OperationKind::ProofAssert { .. }
+        | OperationKind::StorageLive(_)
         | OperationKind::CheckPlace(_)
         | OperationKind::StorageDead(_)
         | OperationKind::Store { .. }

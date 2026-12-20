@@ -1,0 +1,10 @@
+import /meta as m;
+
+fn main() -> void {
+    let @out = m::text("");
+    for (i in 0..32) {
+        m::emit_string(&mut out, "send(\"ok\");\n");
+    }
+    let code = m::bytes(&out);
+    if (len(code) != 544 || code[6] != 92 || code[543] != 34) { abort(); }
+}

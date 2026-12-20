@@ -1,0 +1,11 @@
+fn main() -> void {
+    let total: Atomic<i64> = atomic(0);
+    let @group = task_group();
+    for (i in 0..8) {
+        spawn_in(&mut group, || with (sum = &total) {
+            for (j in 0..128) { let _ = atomic_fetch_add(sum, 1); }
+        });
+    }
+    join_group(move group);
+    if (atomic_load(&total) != 1024) { abort(); }
+}

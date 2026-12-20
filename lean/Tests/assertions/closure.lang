@@ -1,0 +1,10 @@
+fn main() -> void {
+    let @counter = || with (n = 0) {
+        n += 1;
+        proof_assert(n > 0);
+        n
+    };
+    let @positive = |x: i64| { proof_assert(x >= 1); };
+    positive(counter());
+    positive(counter());
+}

@@ -9,7 +9,9 @@
 | Learn some-lang | [Your first program](../skills/some-lang/references/01-start.md) and [ownership and borrowing](../skills/some-lang/references/02-ownership.md) |
 | Find a library operation | [Standard library](../std/README.md) and [built-in declarations](../std/prelude/builtins/README.md) |
 | Build, run, or debug a program | [Command-line reference](cli.md) and [compiler diagnostics](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics) |
-| Configure an editor | [VS Code](../editors/vscode/README.md) or [another LSP client](../tools/lsp/README.md) |
+| Prove a program property in Lean | [Chapter 15](../skills/some-lang/references/15-proofs.md) and [MIR proof guide](lean-mir.md) |
+| Reuse a standard library proof | [Contract index and caller example](../lean/SomeLang/Std/README.md) |
+| Configure an editor | [VS Code](../editors/vscode/README.md), [Lean in VS Code](../lean/README.md#lean-in-vs-code) or [another LSP client](../tools/lsp/README.md) |
 | Generate code at compile time | [Metaprogramming tutorial](../skills/some-lang/references/12-meta.md) and [source transformation reference](meta.md) |
 
 The [tutorial directory](../skills/some-lang/) also works as an agent skill.

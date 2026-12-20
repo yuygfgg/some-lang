@@ -1,0 +1,15 @@
+import ../../std/algorithm/Proof/sort;
+import ../../std/algorithm/Proof/search;
+
+fn main() -> void {
+    let @data: [u8; 6] = [4, 2, 5, 7, 7, 2];
+    order(&mut data[..]);
+    match (locate(&data[..], 2)) {
+        Result::Ok(i) => { if (i != 0) { abort(); } },
+        Result::Err(_) => { abort(); },
+    }
+    match (locate(&data[..], 6)) {
+        Result::Err(i) => { if (i != 4) { abort(); } },
+        Result::Ok(_) => { abort(); },
+    }
+}

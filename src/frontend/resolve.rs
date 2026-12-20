@@ -929,7 +929,9 @@ impl ScopeStack {
             }
             ast::ExprKind::Generic(generic) => self.resolve_expr(&generic.base),
             ast::ExprKind::Cast(cast) => self.resolve_expr(&cast.expr),
-            ast::ExprKind::Try(inner) | ast::ExprKind::Paren(inner) => self.resolve_expr(inner),
+            ast::ExprKind::ProofAssert(inner)
+            | ast::ExprKind::Try(inner)
+            | ast::ExprKind::Paren(inner) => self.resolve_expr(inner),
         }
     }
 

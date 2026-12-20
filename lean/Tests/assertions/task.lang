@@ -1,0 +1,7 @@
+fn joined() -> void {
+    proof_assert(join(spawn(|| true)));
+}
+
+fn main() -> void {
+    joined();
+}

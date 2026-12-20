@@ -444,6 +444,10 @@ pub(crate) struct PackageInputs {
 }
 
 impl PackageInputs {
+    pub(crate) fn manifests(&self) -> impl Iterator<Item = &Path> {
+        self.manifests.iter().map(PathBuf::as_path)
+    }
+
     pub fn targets(&self, target: NativeTarget) -> Vec<&CmakeTarget> {
         self.native.iter().filter(|t| t.matches(target)).collect()
     }
@@ -543,6 +547,12 @@ fn nearest_manifest(directory: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 impl Packages {
+    pub fn proof_sdk(root: Option<&Path>) -> Result<sdk::Sdk, String> {
+        let mut packages = Self::new(sdk::Sdk::compiler(root));
+        packages.load_dependencies(Vec::new())?;
+        Ok(packages.sdk)
+    }
+
     pub fn validate_sdk(root: &Path) -> Result<(), String> {
         let mut packages = Self::new(sdk::Sdk::external(root));
         packages.load_dependencies(Vec::new())?;
@@ -597,6 +607,15 @@ impl Packages {
             libraries.extend(dependencies(&lib, source));
             self.register(path, lib, source)?;
         }
+        // The proof host must use the same resolved exports as source imports,
+        // including the package root and any standard library dependencies.
+        self.sdk.exports = std::sync::Arc::new(
+            self.exports
+                .iter()
+                .filter(|(name, _)| name.starts_with('/'))
+                .map(|(name, path)| (name.clone(), path.clone()))
+                .collect(),
+        );
         Ok(())
     }
 }

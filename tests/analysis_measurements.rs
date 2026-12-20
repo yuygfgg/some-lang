@@ -241,6 +241,8 @@ fn recursion_measurement_is_deterministic() {
 #[test]
 fn array_measurement_is_deterministic() {
     let measured = assert_repeatable("arrays", ARRAYS);
+    // The literal establishes the next insertion position until the push.
+    assert!(measured.dump.contains("AppendPosition("));
     assert_counts(
         "arrays",
         &measured,
@@ -248,7 +250,7 @@ fn array_measurement_is_deterministic() {
             contexts: 1,
             waiters: 0,
             partition_entries: 47,
-            facts: 316,
+            facts: 317,
             processed_items: 45,
         },
     );

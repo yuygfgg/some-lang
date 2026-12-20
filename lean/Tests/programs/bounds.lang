@@ -1,0 +1,6 @@
+fn at(index: usize) -> u8 {
+    let xs: [u8; 2] = [10, 20];
+    xs[index]
+}
+
+fn main() -> void { let _ = at(2); }

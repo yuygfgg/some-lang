@@ -187,10 +187,17 @@ impl Function<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn operation(&mut self, op: &OperationKind) -> Result<()> {
+    pub(super) fn operation(&mut self, operation: &Operation) -> Result<()> {
         use OperationKind::*;
+        let op = &operation.kind;
         match op {
-            StorageLive(_) => {}
+            ProofStart { .. } | StorageLive(_) => {}
+            ProofAssert { condition, .. } => {
+                let bits = self.bits(*condition)?;
+                let valid = Scalar::Bool.decode_bits(&self.module.ir, bits);
+                self.module
+                    .proof_assert(self.func, valid, operation.source.primary);
+            }
             StorageDead(id) => self.drop_value(self.local(*id))?,
             CheckPlace(id) => {
                 self.place(*id)?;

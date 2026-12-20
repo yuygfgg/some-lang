@@ -1,0 +1,67 @@
+// Recursive declarations can increase the parameter depth through a handle.
+// The values below have three distinct, fully materialized instantiations.
+struct Tree<T> {
+    level: i64;
+    observed: &mut i64;
+    children: Array<Tree<Box<T>>>;
+}
+
+drop<T>(tree: &mut Tree<T>) {
+    *(*tree).observed = (*tree).level + (len(&(*tree).children[..]) as i64);
+}
+
+fn nested_tree() -> void {
+    let @a = 0;
+    let @b = 0;
+    let @c = 0;
+    let leaf: Tree<Box<Box<i64>>> = Tree { level: 10, observed: &mut c, children: [] };
+    let middle: Tree<Box<i64>> = Tree { level: 20, observed: &mut b, children: [move leaf] };
+    let root: Tree<i64> = Tree { level: 30, observed: &mut a, children: [move middle] };
+    if (len(&root.children[0].children[..]) != 1) { abort(); }
+    drop root;
+    if (a != 31 || b != 21 || c != 10) { abort(); }
+}
+
+enum Chain<T> { More(T, Box<Chain<Box<T>>>), End }
+
+fn nested_enum() -> void {
+    let last: Chain<Box<Box<i64>>> = Chain::End;
+    let next: Chain<Box<i64>> = Chain::More(boxed(5), boxed(move last));
+    let chain: Chain<i64> = Chain::More(7, boxed(move next));
+    match (move chain) {
+        Chain::More(n, tail) => {
+            if (n != 7) { abort(); }
+            match (unbox(move tail)) {
+                Chain::More(m, end) => {
+                    if (*m != 5) { abort(); }
+                    drop end;
+                },
+                Chain::End => abort(),
+            }
+        },
+        Chain::End => abort(),
+    }
+}
+
+// Mention a foreign type without invoking an external function.
+extern "C" type Raw;
+
+// A zero-length inline array stores no value of its element type.
+struct Empty<T> { entries: [Empty<Box<T>>; 0]; }
+
+fn main() -> void {
+    let no_entries: Empty<i64> = Empty { entries: [] };
+    if (len(&no_entries.entries[..]) != 0) { abort(); }
+    let buffers: Array<[u8; 18446744073709551615]> = [];
+    if (len(&buffers[..]) != 0) { abort(); }
+    let handles: Array<Raw> = [];
+    if (len(&handles[..]) != 0) { abort(); }
+    let ranges: Array<Range<i64>> = [];
+    if (len(&ranges[..]) != 0) { abort(); }
+    let absent: Option<Range<i64>> = Option::None;
+    let empty: Array<never> = [];
+    drop absent;
+    drop empty;
+    nested_tree();
+    nested_enum();
+}

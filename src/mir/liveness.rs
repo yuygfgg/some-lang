@@ -133,6 +133,7 @@ impl Events<'_> {
             }
         });
         match *op {
+            ProofStart { .. } | ProofAssert { .. } => {}
             StorageLive(id) if self.body.locals[id].role == super::LocalRole::Parameter => {
                 self.local(id, Define);
             }

@@ -132,7 +132,7 @@ impl Machine<'_> {
                     let hook = self.hook_at(root.cell);
                     let cell = root.cell;
                     if let Some(hook) = hook {
-                        let mut receiver = self.task_place(cell)?;
+                        let mut receiver = self.root_place(cell)?;
                         // Partial construction only cleans the initialized parts.
                         if receiver
                             .footprint
@@ -227,12 +227,12 @@ impl Machine<'_> {
                 .into())
             }
         };
-        let bindings = self.body_bindings(hook, arguments)?;
+        let bindings = self.program.body_bindings(hook, arguments)?;
         let mut activation = self.make_activation(hook, bindings)?;
         activation.drop_receiver = Some(receiver.cell);
         let cell = activation.locals[parameter.index()];
         self.storage.mark_live(cell)?;
-        self.borrow_place(&receiver, RefMode::Exclusive, &self.task_place(cell)?, span)?;
+        self.borrow_place(&receiver, RefMode::Exclusive, &self.root_place(cell)?, span)?;
         self.trace.push(TraceEvent::Call {
             caller: self.activations[index].id,
             callee: hook,

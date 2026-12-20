@@ -1,11 +1,11 @@
 ---
 name: some-lang
-description: Write, explain, review, and debug some-lang .lang programs and some.toml projects. Suitable for readers coming from Python, Rust, or C++; covers ownership, iterators, concurrency, C FFI shims, and /meta source transformations. Use for idiomatic some-lang code and compiler diagnostics.
+description: Write, explain, review, and debug some-lang .lang programs and some.toml projects. Suitable for readers coming from Python, Rust, or C++; covers ownership, iterators, concurrency, C FFI shims, /meta source transformations, and compiler-checked Lean proofs. Use for idiomatic some-lang code and compiler diagnostics.
 ---
 
 # some-lang Programming
 
-This tutorial is aimed at readers familiar with Python and with some background in Rust or C++. The first eight chapters use statistics over sensor readings as an example to introduce some-lang's types, ownership, and iteration mechanisms. The remaining chapters cover matrices, concurrency, C interoperability, metaprogramming, projects, networking, and databases.
+This tutorial is aimed at readers familiar with Python and with some background in Rust or C++. The first eight chapters use statistics over sensor readings as an example to introduce some-lang's types, ownership, and iteration mechanisms. The remaining chapters cover matrices, concurrency, C interoperability, metaprogramming, projects, networking, databases, and program proofs with Lean.
 
 ## Starting from a Set of Readings
 
@@ -45,6 +45,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 12. [Metaprogramming](references/12-meta.md) — Use `/meta` to parse source code, traverse syntax trees, and automatically generate implementations for structs.
 13. [Modules, Projects, and Compiler Diagnostics](references/13-projects.md) — Partition modules, configure local dependencies, and locate errors from diagnostics.
 14. [Networking and Databases](references/14-services.md) — Transmit readings over TCP, compare message boundaries in TCP and UDP, and store records in SQLite.
+15. [Program Proofs with Lean](references/15-proofs.md) — State a property with `proof_assert`, prove it in Lean, and reuse a standard library theorem.
 
 ## Standard library
 
@@ -94,11 +95,11 @@ For APIs and runnable examples, read the module README in the some-lang source t
 
 ## Running the Examples
 
-Unless stated otherwise, every complete example containing `main` can be saved as `main.lang` and run with `some-lang run main.lang`. Multi-file examples state their filenames. Examples marked "expected failure" illustrate why the compiler rejects a program; use `some-lang check main.lang` to view the diagnostic.
+Unless stated otherwise, every complete example containing `main` can be saved as `main.lang` and run with `some-lang run main.lang`. Multi-file examples state their filenames. Save a named `lean` block next to the matching `.lang` file. Examples marked "expected failure" illustrate why the compiler rejects a program; use `some-lang check main.lang` to view the diagnostic.
 
 ## For Coding Assistants
 
 For line output, use `import /fmt as fmt;` and `@(fmt::println) { value };`.
 Use [`/io`](references/08-io.md) when a program must write exact bytes.
 
-Choose the relevant chapters for the task, and use the [quick-reference page](references/quick-reference.md) to verify types, imports, and ownership. When explaining language features, derive design choices from concrete problems and explain whether the original solution still applies when conditions change. When writing programs, specify inputs, outputs, and failure modes. When execution is available and authorized, compile and run the program, correct it based on diagnostics, and verify edge cases. Run compiler commands only on trusted input; `check` and `dump` may also execute compile-time code and C dependencies.
+Choose the relevant chapters for the task, and use the [quick-reference page](references/quick-reference.md) to verify types, imports, and ownership. When explaining language features, derive design choices from concrete problems and explain whether the original solution still applies when conditions change. When writing programs, specify inputs, outputs, and failure modes. When execution is available and authorized, compile and run the program, correct it based on diagnostics, and verify edge cases. Run compiler commands only on trusted input. Source transformations, C dependencies and Lean commands can execute code on the build machine.

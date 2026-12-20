@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/some-lang"
-BLOCK = re.compile(r"^```(some-lang|c|stdin|output)(?: (\S+))?\n(.*?)^```$", re.M | re.S)
+BLOCK = re.compile(r"^```(some-lang|c|lean|stdin|output)(?: (\S+))?\n(.*?)^```$", re.M | re.S)
 
 
 def examples(page):
@@ -21,6 +21,10 @@ def examples(page):
     start = None
     for block in BLOCK.finditer(text):
         kind, name, body = block.groups()
+        # A named Lean block accompanies the adjacent some-lang source.
+        # Unnamed Lean blocks can show excerpts from a larger proof.
+        if kind == "lean" and name is None:
+            continue
         line = text.count("\n", 0, block.start()) + 1
         where = f"{page.name}:{line}"
         if kind == "stdin":
@@ -36,7 +40,7 @@ def examples(page):
             yield where, {"main.lang": body}, "", "", name[6:]
         else:
             name = name or "main.lang"
-            if name in files or not re.fullmatch(r"[\w-]+\.(lang|c)", name):
+            if name in files or not re.fullmatch(r"[\w-]+\.(lang|lean|c)", name):
                 raise ValueError(f"{where} duplicate or invalid filename {name}")
             start = start or where
             files[name] = body

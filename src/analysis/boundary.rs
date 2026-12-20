@@ -534,6 +534,7 @@ fn must_roles(fact: &MustFact) -> impl Iterator<Item = Role> {
         MustFact::ValidStorage(storage) => [Some(Storage(storage)), None],
         MustFact::Full(slot)
         | MustFact::EmptyArray(slot)
+        | MustFact::AppendPosition(slot, _)
         | MustFact::EmptyArraysAt(slot, _)
         | MustFact::InactivePayload(slot)
         | MustFact::Enrolled(slot, _, _)
@@ -633,7 +634,7 @@ pub(super) fn isolated_scalars(
         return false;
     }
     if slots.iter().any(|&slot| {
-        must.contains(&MustFact::EmptyArray(slot))
+        super::transfer::append_position(must, slot).is_some()
             || (1..shape.array_depth(slot))
                 .any(|d| must.contains(&MustFact::EmptyArraysAt(slot, d)))
             || must.contains(&MustFact::FrameCompleted(slot))
@@ -1014,6 +1015,7 @@ impl ValueMap {
             MustFact::ValidStorage(role) => MustFact::valid_storage(rename_storage(role)),
             MustFact::Full(slot) => MustFact::full(rename_slot(slot)),
             MustFact::EmptyArray(slot) => MustFact::EmptyArray(rename_slot(slot)),
+            MustFact::AppendPosition(slot, i) => MustFact::AppendPosition(rename_slot(slot), i),
             MustFact::EmptyArraysAt(slot, d) => MustFact::EmptyArraysAt(rename_slot(slot), d),
             MustFact::InactivePayload(slot) => MustFact::InactivePayload(rename_slot(slot)),
             MustFact::Enrolled(slot, body, site) => {
@@ -3127,19 +3129,34 @@ fn returned_lender_targets(
                         _ => None,
                     })
                     .collect();
-                let lender_target = if caller_shape.is_owned_array_slot(lender_target) {
-                    callee
-                        .shape
-                        .array_payload_index(*returned)
-                        .flatten()
+                let target = if caller_shape.is_owned_array_slot(lender_target) {
+                    // Keep an element already resolved by an inner call. A
+                    // reborrow of that member can cross several return edges.
+                    caller_shape
+                        .element_slot_index(*returned_target)
+                        .filter(|(owner, _)| *owner == lender_target)
+                        .map(|(_, index)| index)
+                        .or_else(|| {
+                            super::transfer::delegated_array_index(
+                                caller_shape,
+                                may,
+                                *returned,
+                                lender_target,
+                            )
+                        })
                         .and_then(|index| caller_shape.element_child(lender_target, index))
                         .unwrap_or(lender_target)
                 } else {
                     lender_target
                 };
-                retargeted.entry(*returned).or_insert_with(|| {
-                    (*lender, lender_target, storage.clone(), allocations.clone())
-                });
+                let grant = retargeted
+                    .entry(*returned)
+                    .or_insert_with(|| (*lender, target, storage.clone(), allocations.clone()));
+                // A reused callee role can select different members on
+                // different paths. Only a unanimous selection is precise.
+                if grant.1 != target && caller_shape.is_owned_array_slot(lender_target) {
+                    grant.1 = lender_target;
+                }
             }
         }
     }
@@ -3173,7 +3190,7 @@ pub(super) fn forward_shared_returns(
             || shape.loan_origin(parent).is_some()
             || shape.loan_mode(child) != Some(RefMode::Shared)
             || shape.loan_mode(parent) != Some(RefMode::Shared)
-            || shape.array_payload_index(child).flatten().is_some()
+            || shape.array_borrow(child).and_then(|b| b.index).is_some()
             || may.contains(&MayFact::SuspendsExclusive(child))
             || may.contains(&MayFact::SuspendsExclusive(parent))
             || may
@@ -3847,6 +3864,45 @@ fn shifted_children(
     view_children
 }
 
+/// A subscript in the callee uses the start of its view as zero. For
+/// nested arrays, shift the outer position and keep the inner subscript.
+/// If the caller has no slot for the selected row, mark that row incomplete.
+fn caller_member(
+    shape: &ContextShape,
+    offsets: &BTreeMap<SlotId, Option<u64>>,
+    family: SlotId,
+    key: FamilyMemberKey,
+) -> (SlotId, FamilyMemberKey) {
+    let key = key.outside_body();
+    if let Some(&offset) = offsets.get(&family) {
+        return (family, key.shifted(offset));
+    }
+    let mut member = family;
+    while let Some(parent) = shape.field_parent(member) {
+        if let (Some(&offset), Some((_, index))) =
+            (offsets.get(&parent), shape.element_slot_index(member))
+        {
+            let outer = FamilyMemberKey::Constant(index).shifted(offset);
+            if let FamilyMemberKey::Constant(index) = outer {
+                let row = shape.element_child(parent, index);
+                let nested = row.and_then(|slot| {
+                    if member == family {
+                        return Some(slot);
+                    }
+                    let path = shape.relative_field_steps(member, family)?;
+                    shape.field_slot_relative(slot, &path)
+                });
+                if let Some(slot) = nested {
+                    return (slot, key);
+                }
+            }
+            return (parent, outer);
+        }
+        member = parent;
+    }
+    (family, key)
+}
+
 /// A new reborrow can outlive its callee. Translate its snapshot once,
 /// just like a vacancy in the same sequence. A forwarded input already
 /// has the caller's coordinates. A recursive site can have several live
@@ -3894,8 +3950,8 @@ fn translate_view_coordinates(
                 MayFact::ViewOffset(loan, caller, adjusted)
             }
             MayFact::FamilyMemberMoved(slot, key) => {
-                let offset = offsets.get(&slot).copied().unwrap_or(Some(0));
-                MayFact::family_member_moved(slot, key.outside_body().shifted(offset))
+                let (slot, key) = caller_member(caller_shape, offsets, slot, key);
+                MayFact::family_member_moved(slot, key)
             }
             other => other,
         })
@@ -3954,7 +4010,11 @@ fn shared_slice_ranges(
                     Some(local) => shape.constant_local(*local)?,
                     None => 0,
                 };
-                (start, shape.constant_local((*end)?)?)
+                let end = match end {
+                    Some(local) => shape.constant_local(*local)?,
+                    None => shape.fixed_array_length(target)?,
+                };
+                (start, end)
             };
             if !super::transfer::range_excludes_holes(shape, must, may, target, range.0, range.1) {
                 return None;
@@ -3969,6 +4029,30 @@ fn shared_slice_ranges(
     Some(ranges)
 }
 
+/// A callee can reset or extend a caller's array. The next insertion is
+/// precise only when every returning partition agrees on its position.
+fn transport_append_position(
+    exit: &AbstractState,
+    result: &mut AbstractState,
+    shape: &ContextShape,
+    target: SlotId,
+) {
+    if !shape.is_owned_array_slot(target) {
+        return;
+    }
+    let mut exits = exit.iter().filter_map(|(_, base)| base.must());
+    let position = exits
+        .next()
+        .and_then(|must| super::transfer::append_position(must, target))
+        .filter(|&i| exits.all(|must| super::transfer::append_position(must, target) == Some(i)));
+    for base in result.values_mut() {
+        if let BaseState::Reachable { must, .. } = base {
+            super::transfer::forget_append_position(must, target);
+            super::transfer::remember_position(shape, must, target, position);
+        }
+    }
+}
+
 /// Replace caller child/element facts with the callee's post-call subtree
 /// state for one exclusive reference target.
 ///
@@ -3978,8 +4062,7 @@ fn shared_slice_ranges(
 /// identities. The callee entry seeds those descendants as full, so anything
 /// no longer definitely full after the call was moved out or destroyed by the
 /// callee (including a length-changing intrinsic). Such descendants are
-/// conservatively marked vacant rather than falling back to the caller's stale
-/// whole-target `Full` guarantee.
+/// possibly vacant. A missing guarantee does not prove a definite vacancy.
 fn transport_exclusive_target_fields(
     callee_exit: &AbstractState,
     callee: &PreparedBodyShape,
@@ -3989,6 +4072,7 @@ fn transport_exclusive_target_fields(
     caller_root: SlotId,
     clobbers_children: bool,
 ) {
+    transport_append_position(callee_exit, result, caller_shape, caller_root);
     let mut caller_slots: BTreeSet<SlotId> = BTreeSet::new();
     let mut stack = vec![caller_root];
     while let Some(slot) = stack.pop() {
@@ -4020,8 +4104,8 @@ fn transport_exclusive_target_fields(
         }
     }
 
-    // A moved family member or cursor on a mapped callee slot means the callee
-    // changed some element below it. Facts in a callee exit may mention either
+    // A family move or a possible vacancy can change a descendant. Facts in
+    // a callee exit may mention either
     // that mapped callee slot or a caller target slot that crossed the boundary
     // as part of the referent component; both vocabulary domains are
     // authoritative here.
@@ -4035,7 +4119,9 @@ fn transport_exclusive_target_fields(
         };
         for fact in callee_may {
             let changed = match *fact {
-                MayFact::FamilyMemberMoved(slot, _) | MayFact::CursorMemberMoved(slot, _) => slot,
+                MayFact::FamilyMemberMoved(slot, _)
+                | MayFact::CursorMemberMoved(slot, _)
+                | MayFact::FieldInitialization(slot, InitAlternative::Vacant) => slot,
                 _ => continue,
             };
             if caller_slots.contains(&changed) {
@@ -4055,11 +4141,17 @@ fn transport_exclusive_target_fields(
                 || caller_shape.field_base(*slot) == Some(root)
         })
     };
-    // Ordinary field updates that leave no element-family mutation need no
-    // descendant rewrite. Preserve the caller's per-field facts exactly as
-    // before; only a moved family member, cursor, or a length-changing child
-    // clear requires the conservative replacement below.
-    if !clobbers_children && caller_changed.is_empty() {
+    // A second helper can fill a prepared position left vacant by clear.
+    // A definite vacancy can likewise replace an initialized caller field.
+    // Require an explicit guarantee before changing either fact.
+    let changed_presence = || {
+        caller_slots.iter().any(|&slot| {
+            [MustFact::field_full(slot), MustFact::field_vacant(slot)]
+                .into_iter()
+                .any(|fact| exit_guarantees(callee_exit, fact) && !exit_guarantees(result, fact))
+        })
+    };
+    if !clobbers_children && caller_changed.is_empty() && !changed_presence() {
         return;
     }
 
@@ -4070,16 +4162,14 @@ fn transport_exclusive_target_fields(
     let mut unknown_children: BTreeSet<SlotId> = BTreeSet::new();
     let view_children = shifted_children(&mapping.target_offsets, caller_shape);
     for slot in &caller_slots {
-        if view_children.contains(slot) {
-            continue;
-        }
+        let positional = view_children.contains(slot);
         let mapped = caller_to_callee.get(slot).copied();
         // An unmapped child must not silently inherit a stale caller fact.
         // Preserve it only when the nearest mapped ancestor is unchanged: the
         // callee still guarantees that whole field full and recorded no
         // family-level mutation below it. Otherwise the child is
         // conservatively treated as not provably present.
-        if mapped.is_none() {
+        if !positional && mapped.is_none() {
             if *slot == caller_root {
                 continue;
             }
@@ -4108,14 +4198,16 @@ fn transport_exclusive_target_fields(
             fact_keys.insert(callee_slot);
         }
         fact_keys.insert(*slot);
-        if fact_keys
-            .iter()
-            .any(|key| exit_guarantees(callee_exit, MustFact::field_full(*key)))
+        if !positional
+            && fact_keys
+                .iter()
+                .any(|key| exit_guarantees(callee_exit, MustFact::field_full(*key)))
         {
             full.insert(*slot);
-        } else if fact_keys
-            .iter()
-            .any(|key| exit_guarantees(callee_exit, MustFact::field_vacant(*key)))
+        } else if !positional
+            && fact_keys
+                .iter()
+                .any(|key| exit_guarantees(callee_exit, MustFact::field_vacant(*key)))
         {
             vacant.insert(*slot);
         }
@@ -4138,16 +4230,19 @@ fn transport_exclusive_target_fields(
                     _ => continue,
                 };
                 match *fact {
-                    MayFact::FieldInitialization(_, alternative) => {
+                    MayFact::FieldInitialization(_, alternative) if !positional => {
                         may.insert(MayFact::field_initialization(*slot, alternative));
+                        if alternative == InitAlternative::Vacant && !full.contains(slot) {
+                            moved_children.insert(*slot);
+                        }
                     }
                     MayFact::FamilyMemberMoved(_, key) => {
-                        let offset = mapping.target_offsets.get(slot).copied().unwrap_or(Some(0));
-                        let shifted = key.outside_body().shifted(offset);
-                        may.insert(MayFact::family_member_moved(*slot, shifted));
+                        let (family, shifted) =
+                            caller_member(caller_shape, &mapping.target_offsets, *slot, key);
+                        may.insert(MayFact::family_member_moved(family, shifted));
                         match shifted {
                             FamilyMemberKey::Constant(index) => {
-                                if let Some(child) = caller_shape.element_child(*slot, index) {
+                                if let Some(child) = caller_shape.element_child(family, index) {
                                     moved_children.insert(child);
                                 }
                             }
@@ -4156,7 +4251,7 @@ fn transport_exclusive_target_fields(
                             | FamilyMemberKey::Unknown => {
                                 moved_children.extend(
                                     caller_shape.element_slots().iter().filter_map(
-                                        |((base, _), child)| (*base == *slot).then_some(*child),
+                                        |((base, _), child)| (*base == family).then_some(*child),
                                     ),
                                 );
                             }
@@ -4209,47 +4304,49 @@ fn transport_exclusive_target_fields(
     if replaced.is_empty() && may.is_empty() {
         return;
     }
-    let mut may_touched = replaced.clone();
-    may_touched.insert(caller_root);
-    let keys: Vec<_> = result.iter().map(|(key, _)| key.clone()).collect();
-    for key in keys {
-        let Some(base) = result.get_mut(&key) else {
+    for base in result.values_mut() {
+        let BaseState::Reachable {
+            may: alternatives,
+            must,
+        } = base
+        else {
             continue;
         };
-        let stale_may: Vec<MayFact> = base
-            .may()
-            .map(|may| {
-                may.iter()
-                    .copied()
-                    .filter(|fact| match fact {
-                        MayFact::FieldInitialization(slot, _)
-                        | MayFact::FamilyMemberMoved(slot, _)
-                        | MayFact::CursorMemberMoved(slot, _) => may_touched.contains(slot),
-                        _ => false,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for slot in &replaced {
-            base.remove_must(MustFact::field_full(*slot));
-            base.remove_must(MustFact::field_vacant(*slot));
-            base.remove_must(MustFact::can_read(*slot));
-            base.remove_must(MustFact::can_write(*slot));
+        alternatives.retain(|fact| match fact {
+            MayFact::FieldInitialization(slot, _)
+            | MayFact::FamilyMemberMoved(slot, _)
+            | MayFact::CursorMemberMoved(slot, _) => {
+                *slot != caller_root && !replaced.contains(slot)
+            }
+            _ => true,
+        });
+        // Preserve initialized siblings before invalidating the whole
+        // value. A moved family member need not name a unique vacant cell.
+        for &slot in &moved_children {
+            super::transfer::mark_ancestors_partial(caller_shape, alternatives, must, slot);
         }
-        for fact in stale_may {
-            base.remove_may(fact);
-        }
-        for slot in &replaced {
-            if full.contains(slot) && !moved_children.contains(slot) {
-                base.insert_must(MustFact::field_full(*slot));
-                base.insert_must(MustFact::can_read(*slot));
-            } else {
-                base.insert_must(MustFact::field_vacant(*slot));
+        for &slot in &replaced {
+            must.remove(&MustFact::field_full(slot));
+            must.remove(&MustFact::field_vacant(slot));
+            must.remove(&MustFact::can_read(slot));
+            must.remove(&MustFact::can_write(slot));
+            if super::transfer::absent_member(caller_shape, must, slot) {
+                continue;
+            }
+            if full.contains(&slot) && !moved_children.contains(&slot) {
+                must.insert(MustFact::field_full(slot));
+                must.insert(MustFact::can_read(slot));
+            } else if vacant.contains(&slot) {
+                must.insert(MustFact::field_vacant(slot));
+            } else if !moved_children.contains(&slot) {
+                // The cell can be absent after a resize or live on some
+                // paths. Neither case proves that a vacant cell exists.
+                alternatives.insert(MayFact::field_initialization(slot, InitAlternative::Vacant));
+                alternatives.insert(MayFact::field_initialization(slot, InitAlternative::Full));
             }
         }
-        for fact in &may {
-            base.insert_may(*fact);
-        }
+        alternatives.extend(&may);
+        base.normalize();
     }
 }
 

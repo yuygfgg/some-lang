@@ -381,6 +381,11 @@ impl Elaborator {
             ExprKind::Array(parts) => self.array_expr(parts, s, expected, span),
             ExprKind::Record(r) => self.record_expr(r, s, expected, span),
             ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => self.block(b, s, context),
+            ExprKind::ProofAssert(condition) => {
+                let expected = primitive(PrimitiveType::Bool, condition.span);
+                let value = self.expr(condition, s, Some(&expected))?;
+                Ok(Some(discarded_type(value.as_ref(), span)))
+            }
             ExprKind::If(i) => self.if_expr(i, s, context),
             ExprKind::Match(m) => self.match_expr(m, s, context),
             ExprKind::While(w) => self.while_expr(w, s, span),

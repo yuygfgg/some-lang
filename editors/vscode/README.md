@@ -6,10 +6,14 @@ Go to Definition, Go to Implementation, and the document outline.
 The VSIX contains the client and a TextMate grammar. Configure the server
 executable and standard library separately.
 
+For `.lean` files, install the Lean 4 extension and follow
+[Lean in VS Code](../../lean/README.md#lean-in-vs-code). The repository
+provides a Lake workspace and tasks to build proof dependencies.
+
 ## Install from source
 
 Use VS Code 1.100 or later, Node.js 22 or later, npm, and the repository's
-Rust toolchain. Run these commands from the repository root.
+[compiler toolchains](../../docs/cli.md#toolchain). Run these commands from the repository root.
 
 ```sh
 cargo build --release --locked -p some-lang-lsp

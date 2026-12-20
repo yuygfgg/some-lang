@@ -1,0 +1,14 @@
+fn read(xs: [i64; 3], i: usize) -> i64 {
+    xs[i]
+}
+
+fn main() -> void {
+    let @xs: [i64; 3] = [11, 7, 19];
+    let @i: usize = 0;
+    while (i < 3) {
+        xs[i] += 1;
+        i += 1;
+    }
+    if (read(xs, 1) != 8) { abort(); }
+    if (xs[2] != 20) { abort(); }
+}

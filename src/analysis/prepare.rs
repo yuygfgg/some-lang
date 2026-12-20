@@ -15,7 +15,7 @@ use crate::analysis::limits::DEFAULT_MAX_INLINE_ARRAY_ELEMENTS;
 use crate::analysis::partitions::ObservationLabel;
 use crate::analysis::query::ExitObligation;
 use crate::analysis::shape::{
-    BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
+    ArrayBorrow, BorrowRoles, ContextShape, ContextShapeBuilder, FieldStep, GeneratorFrameSchema,
     GeneratorInternalRoles, IndexedReborrow, LoanOriginSite, MatrixGroupRoles, MatrixRoles,
     MemberStep, OwnershipConvention, ResultExit, ResumeRoles, SelectionRecord, SplitAtRoles,
     StorageOriginSite, ViewStart,
@@ -319,6 +319,62 @@ pub struct PreparedBodyShape {
 }
 
 impl PreparedBodyShape {
+    /// Give a standalone function the initialized referents that an ordinary
+    /// call imports from its caller. Referents outlive the entry frame.
+    /// An exclusive argument has its own target. The checker can treat
+    /// shared inputs independently because they permit no writes.
+    pub(super) fn bind_root_inputs(
+        &self,
+        entry: &mut ContextShape,
+        types: &TypeInterner,
+        definitions: &Definitions,
+        allocator: &mut RoleAllocator,
+        schema: &mut std::sync::Arc<ContextShape>,
+    ) -> Result<(), PrepareError> {
+        if self.parameter_modes.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let mut roles = allocator.begin_body();
+        let mut builder = ContextShape::builder();
+        let mut loans = Vec::new();
+        let mut layout = BTreeMap::new();
+        let mut groups = 0;
+        for &holder in &self.parameter_slots {
+            let Some(&TypeKind::Reference { mode, target: ty }) =
+                self.local_types.get(&holder).and_then(|&ty| types.get(ty))
+            else {
+                continue;
+            };
+            let target = roles.alloc_slot()?;
+            let storage = roles.alloc_storage_role()?;
+            let allocation = roles.alloc_allocation_role()?;
+            let loan = roles.alloc_loan_role()?;
+            layout.insert(target, ty);
+            builder = builder
+                .slot_footprint(target, [storage])
+                .storage_allocation(storage, allocation);
+            builder = InlineFields::new(
+                types,
+                definitions,
+                &mut roles,
+                &mut layout,
+                &ArrayLayout::default(),
+                &mut groups,
+            )
+            .allocate(builder, target, target, ty, &[])?;
+            builder.shape.record_loan_mode(loan, mode);
+            let grant = BorrowRoles::new(loan, allocation, vec![storage]);
+            loans.push((holder, target, grant));
+        }
+        roles.finish();
+        let mut inputs = builder.build();
+        inputs.field_value_types.extend(layout);
+        entry.bind_root_inputs(&inputs, loans);
+        std::sync::Arc::make_mut(schema).merge_foreign_field_schema(&inputs);
+        entry.share_foreign_schema(schema.clone());
+        Ok(())
+    }
+
     /// Blocks that can execute for an arbitrary entry to this body.
     /// Only caller-independent constants and aborts can exclude an edge.
     pub(crate) fn possible_blocks(&self, body: &TypedBody) -> BTreeSet<BlockId> {
@@ -418,6 +474,11 @@ impl PreparedBodyShape {
         for element in builder.shape.element_places.values_mut() {
             element.element_type = types.substitute(element.element_type, &substitution);
         }
+        for borrow in builder.shape.array_payload_borrows.values_mut() {
+            borrow.container = borrow
+                .container
+                .map(|ty| types.substitute(ty, &substitution));
+        }
         for ty in builder.shape.field_value_types.values_mut() {
             *ty = types.substitute(*ty, &substitution);
         }
@@ -490,22 +551,15 @@ impl PreparedBodyShape {
             let path = self.shape.field_path(slot);
             let base = path.map_or(slot, |p| p.base);
             let prefix = path.map_or(&[][..], |p| p.steps.as_slice());
-            builder = allocate_field_schema(
+            builder = InlineFields::new(
                 types,
                 definitions,
                 &mut roles,
-                builder,
                 &mut layout_types,
                 &arrays,
-                base,
-                slot,
-                concrete,
-                prefix,
-                prefix.len(),
-                &mut Vec::new(),
-                &mut 0,
                 &mut next_group,
-            )?;
+            )
+            .allocate(builder, base, slot, concrete, prefix)?;
         }
         roles.finish();
         Ok(finish_shape(
@@ -596,6 +650,16 @@ fn finish_shape(
         };
     }
     for (&slot, &ty) in slot_types {
+        if let Some(TypeKind::Reference { target, .. }) = types.get(ty) {
+            if !matches!(types.get(*target), None | Some(TypeKind::Parameter(_)))
+                && !matches!(
+                    nominal_builtin(types, definitions, *target),
+                    Some(BuiltinType::Array | BuiltinType::Box)
+                )
+            {
+                builder.shape.non_handle_references.insert(slot);
+            }
+        }
         if let Some(TypeKind::Nominal { definition, .. }) = types.get(ty) {
             if definitions.destructor(*definition).is_some()
                 && definitions
@@ -1039,7 +1103,9 @@ fn local_write_sources(
                         record(local, LocalWriteSource::Other);
                     }
                 }
-                OperationKind::StorageLive(_)
+                OperationKind::ProofStart { .. }
+                | OperationKind::ProofAssert { .. }
+                | OperationKind::StorageLive(_)
                 | OperationKind::CheckPlace(_)
                 | OperationKind::StorageDead(_)
                 | OperationKind::Drop { .. }
@@ -1228,7 +1294,9 @@ fn analyze_array_lengths(
                         record(local, LengthSource::Other);
                     }
                 }
-                OperationKind::CheckPlace(_) => {}
+                OperationKind::ProofStart { .. }
+                | OperationKind::ProofAssert { .. }
+                | OperationKind::CheckPlace(_) => {}
                 OperationKind::StorageLive(_)
                 | OperationKind::StorageDead(_)
                 | OperationKind::Drop { .. }
@@ -1520,7 +1588,9 @@ fn analyze_array_path_lengths(
                         record(local, PathWrite::Other);
                     }
                 }
-                OperationKind::CheckPlace(_)
+                OperationKind::ProofStart { .. }
+                | OperationKind::ProofAssert { .. }
+                | OperationKind::CheckPlace(_)
                 | OperationKind::StorageLive(_)
                 | OperationKind::StorageDead(_)
                 | OperationKind::Drop { .. }
@@ -2356,241 +2426,250 @@ impl<'a> MemberLayout<'a> {
     }
 }
 
-/// Allocate the finite inline child layout of one aggregate type.
-///
-/// Every declared record field, tuple component, enum variant payload, and
-/// known-length array element gets a deterministic child slot with its own
-/// storage and allocation role. The recursion stops at indirection (references,
-/// boxes, slices), dynamic-length owned arrays, and a generic `Parameter` whose
-/// layout is unknown until a caller instantiates it.
-#[allow(clippy::too_many_arguments)]
-fn allocate_field_schema(
-    types: &TypeInterner,
-    definitions: &Definitions,
-    roles: &mut BodyRoleAllocator<'_>,
-    mut builder: ContextShapeBuilder,
-    local_types: &mut BTreeMap<SlotId, TypeId>,
-    index: &ArrayLayout,
-    base: SlotId,
-    parent: SlotId,
-    parent_type: TypeId,
-    prefix: &[FieldStep],
-    depth: usize,
-    seen_types: &mut Vec<TypeId>,
-    array_elements: &mut u64,
-    next_group_role: &mut u32,
-) -> Result<ContextShapeBuilder, PrepareError> {
-    if depth >= MAX_FIELD_DEPTH {
-        return Ok(builder);
+/// Allocate a finite child layout for one aggregate. Each root has its
+/// own array budget and recursion path. All roots share the role allocator.
+struct InlineFields<'a, 'b> {
+    types: &'a TypeInterner,
+    definitions: &'a Definitions,
+    roles: &'a mut BodyRoleAllocator<'b>,
+    local_types: &'a mut BTreeMap<SlotId, TypeId>,
+    arrays: &'a ArrayLayout,
+    next_group: &'a mut u32,
+    ancestors: Vec<TypeId>,
+    array_elements: u64,
+}
+
+impl<'a, 'b> InlineFields<'a, 'b> {
+    fn new(
+        types: &'a TypeInterner,
+        definitions: &'a Definitions,
+        roles: &'a mut BodyRoleAllocator<'b>,
+        local_types: &'a mut BTreeMap<SlotId, TypeId>,
+        arrays: &'a ArrayLayout,
+        next_group: &'a mut u32,
+    ) -> Self {
+        Self {
+            types,
+            definitions,
+            roles,
+            local_types,
+            arrays,
+            next_group,
+            ancestors: Vec::new(),
+            array_elements: 0,
+        }
     }
-    // A box is an indirection whose payload fields are reached through a
-    // dereference. Model the payload layout directly on the handle slot so
-    // `*box.field` and `*box[index]` resolve to prepared child storage, while
-    // the box's own footprint still names the whole payload subtree. Stop
-    // unwrapping when the payload type is already being laid out on this path:
-    // recursive shapes such as `Box<Expr>` then stay finite instead of
-    // expanding the same nominal type without bound.
-    let mut layout_type = parent_type;
-    while let Some(TypeKind::Nominal {
-        definition,
-        arguments,
-    }) = types.get(layout_type)
-    {
-        if definitions
-            .type_def(*definition)
-            .and_then(|definition| definition.builtin())
-            != Some(BuiltinType::Box)
-        {
-            break;
+
+    fn allocate(
+        &mut self,
+        mut builder: ContextShapeBuilder,
+        base: SlotId,
+        parent: SlotId,
+        parent_type: TypeId,
+        prefix: &[FieldStep],
+    ) -> Result<ContextShapeBuilder, PrepareError> {
+        let types = self.types;
+        let definitions = self.definitions;
+        let index = self.arrays;
+        if prefix.len() >= MAX_FIELD_DEPTH {
+            return Ok(builder);
         }
-        if seen_types.contains(&layout_type) {
-            break;
-        }
-        let Some(payload) = arguments.first().copied() else {
-            break;
-        };
-        if seen_types.contains(&payload) {
-            break;
-        }
-        layout_type = payload;
-    }
-    let mut steps: Vec<(FieldStep, TypeId)> = Vec::new();
-    match types.get(layout_type) {
-        Some(TypeKind::Tuple(elements)) => {
-            for (index, element) in elements.iter().copied().enumerate() {
-                steps.push((
-                    FieldStep::Tuple(u32::try_from(index).unwrap_or(u32::MAX)),
-                    element,
-                ));
-            }
-        }
-        Some(TypeKind::InlineArray { element, length }) => {
-            if parent_type == layout_type {
-                builder.shape.fixed_array_lengths.insert(parent, *length);
-            }
-            *array_elements = array_elements.saturating_add(*length);
-            if *array_elements > DEFAULT_MAX_INLINE_ARRAY_ELEMENTS as u64 {
-                return Err(PrepareError::InlineArrayTooLarge {
-                    length: *array_elements,
-                    limit: DEFAULT_MAX_INLINE_ARRAY_ELEMENTS,
-                });
-            }
-            for index in 0..*length {
-                steps.push((FieldStep::Element(index), *element));
-            }
-        }
-        Some(TypeKind::Nominal {
+        // A box is an indirection whose payload fields are reached through a
+        // dereference. Model the payload layout directly on the handle slot so
+        // `*box.field` and `*box[index]` resolve to prepared child storage, while
+        // the box's own footprint still names the whole payload subtree. Stop
+        // unwrapping when the payload type is already being laid out on this path:
+        // recursive shapes such as `Box<Expr>` then stay finite instead of
+        // expanding the same nominal type without bound.
+        let mut layout_type = parent_type;
+        while let Some(TypeKind::Nominal {
             definition,
             arguments,
-        }) => {
-            let Some(declaration) = definitions.type_def(*definition) else {
-                return Ok(builder);
+        }) = types.get(layout_type)
+        {
+            if definitions
+                .type_def(*definition)
+                .and_then(|definition| definition.builtin())
+                != Some(BuiltinType::Box)
+            {
+                break;
+            }
+            if self.ancestors.contains(&layout_type) {
+                break;
+            }
+            let Some(payload) = arguments.first().copied() else {
+                break;
             };
-            if declaration.builtin() == Some(BuiltinType::Array) {
-                let Some(element) = arguments.first().copied() else {
+            if self.ancestors.contains(&payload) {
+                break;
+            }
+            layout_type = payload;
+        }
+        let mut steps: Vec<(FieldStep, TypeId)> = Vec::new();
+        match types.get(layout_type) {
+            Some(TypeKind::Tuple(elements)) => {
+                for (index, element) in elements.iter().copied().enumerate() {
+                    steps.push((
+                        FieldStep::Tuple(u32::try_from(index).unwrap_or(u32::MAX)),
+                        element,
+                    ));
+                }
+            }
+            Some(TypeKind::InlineArray { element, length }) => {
+                if parent_type == layout_type {
+                    builder.shape.fixed_array_lengths.insert(parent, *length);
+                }
+                self.array_elements = self.array_elements.saturating_add(*length);
+                if self.array_elements > DEFAULT_MAX_INLINE_ARRAY_ELEMENTS as u64 {
+                    return Err(PrepareError::InlineArrayTooLarge {
+                        length: self.array_elements,
+                        limit: DEFAULT_MAX_INLINE_ARRAY_ELEMENTS,
+                    });
+                }
+                for index in 0..*length {
+                    steps.push((FieldStep::Element(index), *element));
+                }
+            }
+            Some(TypeKind::Nominal {
+                definition,
+                arguments,
+            }) => {
+                let Some(declaration) = definitions.type_def(*definition) else {
                     return Ok(builder);
                 };
-                let length = index.array_lengths.get(&parent).copied().or_else(|| {
-                    index
-                        .array_path_lengths
-                        .get(&(base, prefix.to_vec()))
-                        .copied()
-                });
-                if let Some(length) = length {
-                    steps.extend((0..length).map(|index| (FieldStep::Element(index), element)));
-                } else if matches!(
-                    types.get(element),
-                    Some(TypeKind::Reference { .. } | TypeKind::GeneratorFrame { .. })
-                ) {
-                    if let Some(indices) = index.indexed_references.get(&(base, prefix.to_vec())) {
-                        steps.extend(
-                            indices
-                                .iter()
-                                .map(|index| (FieldStep::Element(*index), element)),
-                        );
+                if declaration.builtin() == Some(BuiltinType::Array) {
+                    let Some(element) = arguments.first().copied() else {
+                        return Ok(builder);
+                    };
+                    let length = index.array_lengths.get(&parent).copied().or_else(|| {
+                        index
+                            .array_path_lengths
+                            .get(&(base, prefix.to_vec()))
+                            .copied()
+                    });
+                    if let Some(length) = length {
+                        steps.extend((0..length).map(|index| (FieldStep::Element(index), element)));
+                    } else if matches!(
+                        types.get(element),
+                        Some(TypeKind::Reference { .. } | TypeKind::GeneratorFrame { .. })
+                    ) {
+                        if let Some(indices) =
+                            index.indexed_references.get(&(base, prefix.to_vec()))
+                        {
+                            steps.extend(
+                                indices
+                                    .iter()
+                                    .map(|index| (FieldStep::Element(*index), element)),
+                            );
+                        }
+                    } else {
+                        MemberLayout::allocate(
+                            types,
+                            definitions,
+                            element,
+                            parent,
+                            self.roles,
+                            &mut builder,
+                            self.local_types,
+                        )?;
                     }
-                } else {
-                    MemberLayout::allocate(
-                        types,
-                        definitions,
-                        element,
-                        parent,
-                        roles,
-                        &mut builder,
-                        local_types,
-                    )?;
+                } else if declaration.builtin() == Some(BuiltinType::Claim) {
+                    if let Some(payload) = arguments.first() {
+                        steps.push((FieldStep::Tuple(0), *payload));
+                    }
+                } else if declaration.builtin().is_some() {
+                    return Ok(builder);
                 }
-            } else if declaration.builtin() == Some(BuiltinType::Claim) {
-                if let Some(payload) = arguments.first() {
-                    steps.push((FieldStep::Tuple(0), *payload));
-                }
-            } else if declaration.builtin().is_some() {
-                return Ok(builder);
-            }
-            if let Some(fields) = declaration.fields() {
-                let substitution = definition_substitution(declaration, arguments);
-                for field in fields {
-                    let field_type = substitute_shape_type(types, field.ty, &substitution)
-                        .or_else(|| {
-                            projected_value_type(
-                                types,
-                                definitions,
-                                parent_type,
-                                &Projection::Field(field.id),
-                            )
-                        })
-                        .unwrap_or(field.ty);
-                    steps.push((FieldStep::Field(field.id), field_type));
-                }
-            } else if let Some(variants) = declaration.variants() {
-                let substitution = definition_substitution(declaration, arguments);
-                for variant in variants {
-                    for (index, payload) in variant.payload.iter().copied().enumerate() {
-                        let payload_type = substitute_shape_type(types, payload, &substitution)
+                if let Some(fields) = declaration.fields() {
+                    let substitution = definition_substitution(declaration, arguments);
+                    for field in fields {
+                        let field_type = substitute_shape_type(types, field.ty, &substitution)
                             .or_else(|| {
                                 projected_value_type(
                                     types,
                                     definitions,
                                     parent_type,
-                                    &Projection::VariantPayload(
-                                        variant.id,
-                                        u32::try_from(index).unwrap_or(u32::MAX),
-                                    ),
+                                    &Projection::Field(field.id),
                                 )
                             })
-                            .unwrap_or(payload);
-                        steps.push((
-                            FieldStep::VariantPayload(
-                                variant.id,
-                                u32::try_from(index).unwrap_or(u32::MAX),
-                            ),
-                            payload_type,
-                        ));
+                            .unwrap_or(field.ty);
+                        steps.push((FieldStep::Field(field.id), field_type));
+                    }
+                } else if let Some(variants) = declaration.variants() {
+                    let substitution = definition_substitution(declaration, arguments);
+                    for variant in variants {
+                        for (index, payload) in variant.payload.iter().copied().enumerate() {
+                            let payload_type = substitute_shape_type(types, payload, &substitution)
+                                .or_else(|| {
+                                    projected_value_type(
+                                        types,
+                                        definitions,
+                                        parent_type,
+                                        &Projection::VariantPayload(
+                                            variant.id,
+                                            u32::try_from(index).unwrap_or(u32::MAX),
+                                        ),
+                                    )
+                                })
+                                .unwrap_or(payload);
+                            steps.push((
+                                FieldStep::VariantPayload(
+                                    variant.id,
+                                    u32::try_from(index).unwrap_or(u32::MAX),
+                                ),
+                                payload_type,
+                            ));
+                        }
                     }
                 }
             }
+            _ => return Ok(builder),
         }
-        _ => return Ok(builder),
-    }
 
-    seen_types.push(layout_type);
-    for (step, field_type) in steps {
-        let mut path = prefix.to_vec();
-        path.push(step);
-        let slot = roles.alloc_slot()?;
-        let storage = roles.alloc_storage_role()?;
-        let allocation = roles.alloc_allocation_role()?;
-        local_types.insert(slot, field_type);
-        builder = builder
-            .field(base, path.clone(), slot, Some(field_type))
-            .slot_footprint(slot, [storage])
-            .storage_allocation(storage, allocation);
-        if generator_frame_body(types, definitions, field_type).is_some() {
-            builder = builder.generator_frame_slot(slot);
+        self.ancestors.push(layout_type);
+        for (step, field_type) in steps {
+            let mut path = prefix.to_vec();
+            path.push(step);
+            let slot = self.roles.alloc_slot()?;
+            let storage = self.roles.alloc_storage_role()?;
+            let allocation = self.roles.alloc_allocation_role()?;
+            self.local_types.insert(slot, field_type);
+            builder = builder
+                .field(base, path.clone(), slot, Some(field_type))
+                .slot_footprint(slot, [storage])
+                .storage_allocation(storage, allocation);
+            if generator_frame_body(types, definitions, field_type).is_some() {
+                builder = builder.generator_frame_slot(slot);
+            }
+            // A structural aggregate position that carries a matrix or row view is
+            // its own prepared group. Giving it a group role makes the coverage
+            // vocabulary follow argument/return positions instead of only direct
+            // local bindings, so coverage can cross aggregate boundaries.
+            if matches!(
+                nominal_builtin(types, definitions, field_type),
+                Some(BuiltinType::Matrix | BuiltinType::RowView)
+            ) {
+                let role = alloc_group_role(self.next_group)?;
+                builder = builder.group_role(slot, role);
+            }
+            if let FieldStep::Element(index) = step {
+                builder = builder.element_slot(parent, index, slot);
+            }
+            if env_bearing_value_type(types, definitions, field_type) {
+                let layout = EnvironmentLayout::for_value(
+                    types,
+                    definitions,
+                    field_type,
+                    None,
+                    DEFAULT_ENV_CAPACITY,
+                )?;
+                layout.allocate(slot, self.roles, &mut builder, self.local_types)?;
+            }
+            builder = self.allocate(builder, base, slot, field_type, &path)?;
         }
-        // A structural aggregate position that carries a matrix or row view is
-        // its own prepared group. Giving it a group role makes the coverage
-        // vocabulary follow argument/return positions instead of only direct
-        // local bindings, so coverage can cross aggregate boundaries.
-        if matches!(
-            nominal_builtin(types, definitions, field_type),
-            Some(BuiltinType::Matrix | BuiltinType::RowView)
-        ) {
-            let role = alloc_group_role(next_group_role)?;
-            builder = builder.group_role(slot, role);
-        }
-        if let FieldStep::Element(index) = step {
-            builder = builder.element_slot(parent, index, slot);
-        }
-        if env_bearing_value_type(types, definitions, field_type) {
-            let layout = EnvironmentLayout::for_value(
-                types,
-                definitions,
-                field_type,
-                None,
-                DEFAULT_ENV_CAPACITY,
-            )?;
-            layout.allocate(slot, roles, &mut builder, local_types)?;
-        }
-        builder = allocate_field_schema(
-            types,
-            definitions,
-            roles,
-            builder,
-            local_types,
-            index,
-            base,
-            slot,
-            field_type,
-            &path,
-            depth + 1,
-            seen_types,
-            array_elements,
-            next_group_role,
-        )?;
+        self.ancestors.pop();
+        Ok(builder)
     }
-    seen_types.pop();
-    Ok(builder)
 }
 
 fn aggregate_field_index(place: &crate::mir::Place) -> Option<usize> {
@@ -3803,7 +3882,6 @@ pub(crate) fn prepare_body_layout(
     // nominal struct, tuple, or enum. The recursion is deterministic (local
     // order, then declaration order) and stops at indirection or a generic
     // parameter.
-    let mut seen_field_types: Vec<TypeId> = Vec::new();
     let mut array_lengths = analyze_array_lengths(
         body,
         types,
@@ -3904,22 +3982,15 @@ pub(crate) fn prepare_body_layout(
         indexed_references,
     };
     for (slot, ty) in local_types.clone() {
-        builder = allocate_field_schema(
+        builder = InlineFields::new(
             types,
             definitions,
             &mut roles,
-            builder,
             &mut local_types,
             &arrays,
-            slot,
-            slot,
-            ty,
-            &[],
-            0,
-            &mut seen_field_types,
-            &mut 0,
             &mut next_group_role,
-        )?;
+        )
+        .allocate(builder, slot, slot, ty, &[])?;
     }
 
     let return_slot = return_slot.ok_or(PrepareError::MissingReturnLocal { body: body.id })?;
@@ -4406,7 +4477,13 @@ pub(crate) fn prepare_body_layout(
                         Projection::Index(local) => constant_indices.get(local).copied(),
                         _ => None,
                     };
-                    return Some((roles.loan, index));
+                    return Some((
+                        roles.loan,
+                        ArrayBorrow {
+                            container: Some(ty),
+                            index,
+                        },
+                    ));
                 }
                 ty = projected_value_type(types, definitions, ty, step)?;
             }
@@ -4416,7 +4493,8 @@ pub(crate) fn prepare_body_layout(
             shape
                 .split_at_roles_map()
                 .values()
-                .flat_map(|roles| [(roles.prefix_loan, None), (roles.suffix_loan, None)]),
+                .flat_map(|roles| [roles.prefix_loan, roles.suffix_loan])
+                .map(|loan| (loan, ArrayBorrow::default())),
         )
         .collect();
     shape.yield_sequence = yield_sequence;

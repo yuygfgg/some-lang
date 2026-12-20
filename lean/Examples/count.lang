@@ -1,0 +1,52 @@
+fn count(n: i64) -> i64 {
+    let @i = 0;
+    while (i < n) {
+        i += 1;
+    }
+    i
+}
+
+fn count_twice(n: i64) -> i64 {
+    count(count(n))
+}
+
+// A negative argument never reaches zero.
+fn drain(n: i64) -> i64 {
+    let @i = n;
+    while (i != 0) {
+        if (i > 0) { i -= 1; }
+    }
+    i
+}
+
+fn recursive(n: i64) -> i64 {
+    if (n <= 0) { return 0; }
+    recursive(n - 1) + 1
+}
+
+fn nested(n: i64) -> i64 {
+    let @i = 0;
+    let @j = 0;
+    while (i < n) {
+        while (j < 2) {
+            j += 1;
+        }
+        j = 0;
+        i += 1;
+    }
+    i
+}
+
+fn main() -> void {
+    if (count(-3) != 0) { abort(); }
+    if (count(0) != 0) { abort(); }
+    if (count(3) != 3) { abort(); }
+    if (count_twice(-2) != 0) { abort(); }
+    if (count_twice(2) != 2) { abort(); }
+    if (drain(0) != 0) { abort(); }
+    if (drain(3) != 0) { abort(); }
+    if (recursive(-1) != 0) { abort(); }
+    if (recursive(3) != 3) { abort(); }
+    if (nested(-3) != 0) { abort(); }
+    if (nested(4) != 4) { abort(); }
+}

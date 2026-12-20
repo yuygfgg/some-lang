@@ -55,7 +55,7 @@ fn lower(text: &str) -> Lowered {
         "unexpected parse diagnostics: {:?}",
         parsed.diagnostics
     );
-    let collected = Definitions::collect(&parsed.file);
+    let mut collected = Definitions::collect(&parsed.file);
     assert!(
         collected.diagnostics.is_empty(),
         "unexpected collection diagnostics: {:?}",
@@ -66,7 +66,7 @@ fn lower(text: &str) -> Lowered {
     let mut constants = ConstantPool::new();
     let output = lower_program(
         &parsed.file,
-        &collected.definitions,
+        &mut collected.definitions,
         &mut types,
         &mut signatures,
         &mut constants,

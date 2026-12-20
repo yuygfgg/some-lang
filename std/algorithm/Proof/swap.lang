@@ -1,0 +1,11 @@
+import /algorithm as alg;
+
+// Select the generic implementation that moves both owners.
+struct Token { value: i64; }
+impl !Copy for Token;
+
+export fn swap_tokens(a: i64, b: i64, i: usize, j: usize) -> (i64, i64) {
+    let @items: [Token; 2] = [Token { value: a }, Token { value: b }];
+    alg::swap(&mut items[..], i, j);
+    (items[0].value, items[1].value)
+}

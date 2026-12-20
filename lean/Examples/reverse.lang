@@ -1,0 +1,16 @@
+import ../../std/algorithm/Proof/reverse;
+
+fn reverse_window(data: &mut [u8], start: usize, stop: usize) -> void {
+    reverse_bytes(&mut data[start..stop]);
+}
+
+fn main() -> void {
+    let @data: [u8; 6] = [10, 11, 12, 13, 14, 15];
+    reverse_window(&mut data[..], 1, 4);
+    if (data[0] != 10 || data[1] != 13 || data[2] != 12 ||
+        data[3] != 11 || data[4] != 14 || data[5] != 15) { abort(); }
+    reverse_bytes(&mut data[..]);
+    reverse_bytes(&mut data[..0]);
+    if (data[0] != 15 || data[1] != 14 || data[2] != 11 ||
+        data[3] != 12 || data[4] != 13 || data[5] != 10) { abort(); }
+}

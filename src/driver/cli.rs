@@ -3,7 +3,33 @@
 use super::DumpMode;
 use crate::native::{BuildOptions, LinkInputs};
 use crate::package::Selection;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(super) fn proof_check<'a>(
+    args: &[&'a str],
+) -> Option<(crate::lean::Check<'a>, Option<&'a Path>)> {
+    use crate::lean::Check;
+    let (subject, root) = match args {
+        ["check", subject] => (*subject, None),
+        ["check", subject, "--std-root", root]
+        | ["check", "--std-root", root, subject]
+        | ["--std-root", root, "check", subject] => (*subject, Some(Path::new(*root))),
+        _ => return None,
+    };
+    let check = match subject {
+        "--std" => Check::StandardLibrary,
+        "--proofs" => Check::Suite,
+        path if path.ends_with(".lean") && !path.starts_with('-') => Check::File(Path::new(path)),
+        _ => return None,
+    };
+    Some((check, root))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Interpreter {
+    Rust,
+    Lean,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -22,6 +48,7 @@ pub(super) struct Invocation {
     pub link: LinkInputs,
     pub meta_checks: bool,
     pub run_checks: bool,
+    pub interpreter: Interpreter,
 }
 
 impl Invocation {
@@ -32,6 +59,7 @@ impl Invocation {
         let mut link = LinkInputs::default();
         let mut meta_checks = false;
         let mut run_checks = true;
+        let mut interpreter = None;
         let mut file = None;
         let mut output = None;
         let mut args = args.iter().copied();
@@ -45,6 +73,19 @@ impl Invocation {
             };
             match arg {
                 "--meta-checks" if !meta_checks => meta_checks = true,
+                "--interpreter"
+                    if matches!(command, Some(Command::Run)) && interpreter.is_none() =>
+                {
+                    interpreter = Some(match value()? {
+                        "rust" => Interpreter::Rust,
+                        "lean" => Interpreter::Lean,
+                        name => {
+                            return Err(format!(
+                                "unknown interpreter '{name}', expected rust or lean"
+                            ))
+                        }
+                    });
+                }
                 "--no-run-checks" if matches!(command, Some(Command::Run)) && run_checks => {
                     run_checks = false
                 }
@@ -119,6 +160,7 @@ impl Invocation {
             link,
             meta_checks,
             run_checks,
+            interpreter: interpreter.unwrap_or(Interpreter::Rust),
         }))
     }
 }

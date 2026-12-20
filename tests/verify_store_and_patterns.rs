@@ -11,8 +11,8 @@ mod support;
 use program::checked as accepts;
 use some_lang::diagnostic::Diagnostic;
 use some_lang::driver::compile_source;
-use some_lang::mir::{BodyKind, Operand, Projection};
-use some_lang::types::{IntType, ParameterContract, RefMode};
+use some_lang::mir::{BinaryOp, BodyKind, NumericType, Operand, Projection, UnaryOp};
+use some_lang::types::{FloatType, IntType, ParameterContract, RefMode};
 use support::mir_builder::ProgramBuilder;
 
 fn rejects_without_internal(name: &str, source: &str) -> Vec<Diagnostic> {
@@ -230,7 +230,7 @@ fn binary_operations_check_noninteger_constants() {
         let result = body.binding(boolean, scope);
         let destination = body.direct_place(result);
         body.emit_binary(
-            some_lang::mir::BinaryOp::Eq,
+            BinaryOp::Eq,
             Operand::Local(left),
             Operand::Constant(bytes),
             destination,
@@ -244,6 +244,64 @@ fn binary_operations_check_noninteger_constants() {
             .any(|issue| issue.message.contains("comparison operands are not scalar")),
         "{issues:?}"
     );
+}
+
+#[test]
+fn scalar_operations_require_exact_operand_and_result_types() {
+    let mut builder = ProgramBuilder::new();
+    let void = builder.void_type();
+    let byte = builder.integer_type(IntType::U8);
+    let signed = builder.integer_type(IntType::I8);
+    let wide = builder.integer_type(IntType::U64);
+    let single = builder.float_type(FloatType::F32);
+    let double = builder.float_type(FloatType::F64);
+    let boolean = builder.bool_type();
+    let signature = builder.register_signature(Vec::new(), void, BodyKind::Function);
+    builder.build_body(signature, BodyKind::Function, |body| {
+        let scope = body.root_scope();
+        body.return_local(void, scope);
+        let x = Operand::local(body.binding(byte, scope));
+        let y = Operand::local(body.binding(signed, scope));
+        let z = Operand::local(body.binding(wide, scope));
+        let f = Operand::local(body.binding(single, scope));
+        let d = Operand::local(body.binding(double, scope));
+        let b = Operand::local(body.binding(boolean, scope));
+        let result = body.temporary(byte, scope);
+        let int_dst = body.direct_place(result);
+        let test = body.temporary(boolean, scope);
+        let bool_dst = body.direct_place(test);
+
+        let entry = body.block();
+        body.emit_binary(BinaryOp::Add, x, y, int_dst);
+        body.emit_binary(BinaryOp::Eq, x, z, bool_dst);
+        body.emit_binary(BinaryOp::Lt, f, d, bool_dst);
+        body.emit_binary(BinaryOp::Eq, x, x, int_dst);
+        body.emit_binary(BinaryOp::Sub, x, x, bool_dst);
+        body.emit_unary(UnaryOp::Not, x, bool_dst);
+        body.emit_unary(UnaryOp::Neg, x, int_dst);
+        body.emit_unary(UnaryOp::Plus, x, bool_dst);
+        body.emit_convert(b, NumericType::Integer(IntType::U8), int_dst);
+        body.emit_convert(y, NumericType::Integer(IntType::I8), int_dst);
+        let exit = body.block();
+        body.return_();
+        body.set_current(entry);
+        body.branch(x, exit, exit);
+    });
+    let program = builder.finish();
+    let issues = program.verify();
+    let entry = program.bodies[0].block(program.bodies[0].entry).unwrap();
+    for op in &entry.operations {
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.primary == op.source.primary),
+            "missing diagnostic for {:?}",
+            op.kind
+        );
+    }
+    assert!(issues
+        .iter()
+        .any(|issue| issue.primary == entry.terminator.source.primary));
 }
 
 #[test]

@@ -1,0 +1,30 @@
+fn parse_or(text: &[u8], fallback: i64) -> i64 {
+    match (parse_i64(text)) {
+        Result::Ok(n) => n,
+        Result::Err(_) => fallback,
+    }
+}
+
+fn sum_decimal(left: &[u8], right: &[u8]) -> Result<i64, ParseError> {
+    let x = parse_i64(left)?;
+    let y = parse_i64(right)?;
+    Result::Ok(x + y)
+}
+
+fn main() -> void {
+    if (parse_or("-007", 9) != -7) { abort(); }
+    if (parse_or(" 5", 9) != 9) { abort(); }
+    if (parse_or("9223372036854775808", 9) != 9) { abort(); }
+    match (sum_decimal("-2", "+7")) {
+        Result::Ok(value) => { if (value != 5) { abort(); } },
+        Result::Err(_) => { abort(); },
+    }
+    match (sum_decimal("", "1")) {
+        Result::Ok(_) => { abort(); },
+        Result::Err(ParseError::Invalid) => {},
+    }
+    match (sum_decimal("1", "1_0")) {
+        Result::Ok(_) => { abort(); },
+        Result::Err(ParseError::Invalid) => {},
+    }
+}

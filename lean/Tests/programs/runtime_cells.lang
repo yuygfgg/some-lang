@@ -1,0 +1,131 @@
+// Concrete references across ordinary calls, partial values and destructor calls.
+struct Tick { total: &mut i64; digit: i64; }
+
+drop(t: &mut Tick) {
+    *(*t).total = *(*t).total * 10 + (*t).digit;
+}
+
+struct Wrapped { inner: Tick; }
+
+drop(w: &mut Wrapped) {
+    (*w).inner.digit += 1;
+}
+
+struct Unfinished { first: Tick; missing: Tick; }
+
+drop(p: &mut Unfinished) {
+    abort();
+}
+
+fn relay(x: &mut i64) -> &mut i64 { &mut *x }
+fn first(xs: &mut Array<i64>) -> &mut i64 { relay(&mut xs[0]) }
+
+fn returned(x: i64) -> i64 {
+    let @a: Array<i64> = [x, 3];
+    let element = first(&mut a);
+    let moved = move a;
+    *element += 2;
+    let second = moved[1];
+    drop element;
+    moved[0] + second
+}
+
+fn write_refs(data: Array<&mut i64>) -> void {
+    *data[1] = 7;
+}
+
+fn stored_refs() -> i64 {
+    let @a = 1;
+    let @b = 2;
+    let refs: Array<&mut i64> = [&mut a, &mut b];
+    write_refs(move refs);
+    a * 10 + b
+}
+
+fn capture(x: &mut i64) -> fn(i64) -> i64 {
+    |n: i64| with (p = move x) { *p += n; *p }
+}
+
+fn closure_ref(x: i64) -> i64 {
+    let @n = x;
+    let @add = capture(&mut n);
+    let first = add(2);
+    let second = add(3);
+    drop add;
+    first + second + n
+}
+
+fn split(xs: &mut [i64], n: usize) -> (&mut [i64], &mut [i64]) {
+    split_at(move xs, n)
+}
+
+fn recombine(n: usize) -> i64 {
+    let @a: [i64; 4] = [1, 2, 3, 4];
+    let (l, r) = split(&mut a[..], n);
+    match (recombine_slices(move l, move r)) {
+        Result::Ok(view) => {
+            let (head, tail) = split_at(move view, 1);
+            head[0] += tail[2];
+            drop head;
+            drop tail;
+        },
+        Result::Err((left, right)) => { drop left; drop right; abort(); },
+    }
+    a[0]
+}
+
+fn reverse_pair() -> i64 {
+    let @a: [i64; 3] = [1, 2, 3];
+    let (l, r) = split_at(&mut a[..], 1);
+    match (recombine_slices(move r, move l)) {
+        Result::Ok(view) => { drop view; abort(); },
+        Result::Err((left, right)) => {
+            left[0] += 5;
+            right[0] += 2;
+            drop left;
+            drop right;
+        },
+    }
+    a[0] * 10 + a[1]
+}
+
+fn make_tick(total: &mut i64) -> Tick {
+    *total += 1;
+    Tick { total: move total, digit: 3 }
+}
+
+fn overwrite() -> i64 {
+    let @a = 0;
+    let @b = 0;
+    let @old = Tick { total: &mut a, digit: 1 };
+    old = make_tick(&mut b);
+    drop old;
+    a * 100 + b
+}
+
+fn destructors() -> i64 {
+    let @count = 0;
+    {
+        let w = boxed(Wrapped { inner: Tick { total: &mut count, digit: 1 } });
+    }
+    {
+        let @p: Unfinished;
+        p.first = Tick { total: &mut count, digit: 3 };
+    }
+    let @ticks: Array<Tick> = [Tick { total: &mut count, digit: 4 }];
+    clear(&mut ticks);
+    drop ticks;
+    count
+}
+
+fn main() -> void {
+    if (returned(8) != 13) { abort(); }
+    if (stored_refs() != 17) { abort(); }
+    if (closure_ref(10) != 42) { abort(); }
+    if (recombine(0) != 5) { abort(); }
+    if (recombine(2) != 5) { abort(); }
+    if (recombine(4) != 5) { abort(); }
+    if (reverse_pair() != 37) { abort(); }
+    if (overwrite() != 113) { abort(); }
+    if (destructors() != 234) { abort(); }
+}

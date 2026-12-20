@@ -519,7 +519,7 @@ impl<'a> Binder<'a> {
                 }
             }
             ExprKind::Cast(expr) => self.expr(&mut expr.expr),
-            ExprKind::Try(inner) => self.expr(inner),
+            ExprKind::ProofAssert(inner) | ExprKind::Try(inner) => self.expr(inner),
             ExprKind::Int(_)
             | ExprKind::Float(_)
             | ExprKind::String(_)

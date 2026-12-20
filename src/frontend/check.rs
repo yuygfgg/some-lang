@@ -421,6 +421,10 @@ impl SourceChecker<'_> {
                 self.walk_expr(&cast.expr);
                 Some(Shape::Plain)
             }
+            ExprKind::ProofAssert(condition) => {
+                self.walk_expr(condition);
+                Some(Shape::Plain)
+            }
             ExprKind::Try(inner) => {
                 self.walk_expr(inner);
                 None

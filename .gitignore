@@ -6,3 +6,5 @@
 /web-notes.sqlite3
 /web-notes.sqlite3-*
 .vscode/settings.json
+
+/.lake/

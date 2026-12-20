@@ -1,0 +1,45 @@
+fn apply_twice(@f: fn(i64) -> i64, n: i64) -> i64 {
+    let first = f(n);
+    f(first)
+}
+
+fn offset(n: i64, bias: i64) -> i64 {
+    let adjust = |v: i64| v + bias;
+    apply_twice(move adjust, n)
+}
+
+fn counter(start: i64) -> i64 {
+    let @next = || with (id = start) {
+        id += 1;
+        id
+    };
+    let _ = next();
+    next()
+}
+
+fn identity(n: i64) -> i64 {
+    n
+}
+
+fn choose(bias: i64, subtract: bool, enabled: bool) -> fn(i64) -> i64 {
+    if (!enabled) {
+        identity
+    } else if (subtract) {
+        |v: i64| v - bias
+    } else {
+        |v: i64| v + bias
+    }
+}
+
+fn adjusted(n: i64, bias: i64, subtract: bool, enabled: bool) -> i64 {
+    let adjust = choose(bias, subtract, enabled);
+    apply_twice(move adjust, n)
+}
+
+fn main() -> void {
+    if (offset(10, 2) != 14) { abort(); }
+    if (counter(-2) != 0) { abort(); }
+    if (adjusted(10, 2, false, true) != 14) { abort(); }
+    if (adjusted(10, 2, true, true) != 6) { abort(); }
+    if (adjusted(10, 2, false, false) != 10) { abort(); }
+}

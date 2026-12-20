@@ -34,7 +34,7 @@ pub use lower::{lower_program, LowerOutput, DEFAULT_MAX_LOWER_DEPTH};
 pub use place::*;
 pub use verify::{verify_body, verify_body_result, verify_program, VerifyContext};
 pub use visit::{
-    successors, visit_body_operands, visit_body_operations, visit_body_places,
+    flow_order, successors, visit_body_operands, visit_body_operations, visit_body_places,
     visit_body_terminators, visit_operands, visit_places, visit_terminator_operands,
     visit_terminator_places, OperationRef,
 };

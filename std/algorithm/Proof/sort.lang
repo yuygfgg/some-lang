@@ -1,0 +1,5 @@
+import /algorithm as alg;
+
+export fn order(data: &mut [u8]) -> void {
+    alg::sort_by(move data, |a: &u8, b: &u8| *a < *b);
+}

@@ -331,7 +331,7 @@ impl Collector<'_> {
                     .insert(u.op_span, ast::Operator::Unary(u.op));
                 self.expr(&u.expr);
             }
-            Try(e) | Paren(e) => self.expr(e),
+            ProofAssert(e) | Try(e) | Paren(e) => self.expr(e),
             Int(_) | Float(_) | String(_) | Bool(_) | Path(_) | Invalid => {}
         }
     }

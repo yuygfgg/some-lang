@@ -1,0 +1,59 @@
+fn consume_box(x: i64) -> i64 {
+    let box = boxed(x);
+    let @take = || with (item = move box) { unbox(move item) };
+    take()
+}
+
+fn tick_box(x: i64) -> i64 {
+    let box = boxed(x);
+    let @tick = || with (item = move box) { *item += 1; *item };
+    let _ = tick();
+    tick()
+}
+
+fn grow_rows(first: i64, second: i64) -> i64 {
+    let table: Array<Array<i64>> = [[3], [5]];
+    let @update = |x: i64| with (rows = move table) {
+        push(&mut rows[0], x);
+        let old = remove(&mut rows[0], 0);
+        let current = &mut rows[0][0];
+        *current += old;
+        *current
+    };
+    let _ = update(first);
+    update(second)
+}
+
+fn sum_pair(xs: &[i64]) -> i64 {
+    xs[0] + xs[1]
+}
+
+fn view_row(x: i64) -> i64 {
+    let table: Array<Array<i64>> = [[2, x]];
+    let @read = || with (rows = move table) { sum_pair(&rows[0][..]) };
+    read()
+}
+
+fn apply_twice(@f: fn(i64) -> i64, x: i64) -> i64 {
+    let first = f(x);
+    f(first)
+}
+
+fn increment(x: i64) -> i64 {
+    x + 1
+}
+
+fn mixed(x: i64, bias: i64) -> i64 {
+    let box = boxed(bias);
+    let adjust = |n: i64| with (item = move box) { n + *item };
+    let adjusted = apply_twice(move adjust, x);
+    apply_twice(increment, adjusted)
+}
+
+fn main() -> void {
+    if (consume_box(11) != 11) { abort(); }
+    if (tick_box(11) != 13) { abort(); }
+    if (grow_rows(12, 13) != 28) { abort(); }
+    if (view_row(12) != 14) { abort(); }
+    if (mixed(1, 11) != 25) { abort(); }
+}

@@ -24,6 +24,7 @@ pub enum DiagnosticCode {
     Syntax(SyntaxCode),
     Type(TypeCode),
     Capability(CapabilityCode),
+    Proof(ProofCode),
     ResourceLimit(ResourceLimitCode),
     Internal(InternalCode),
 }
@@ -35,6 +36,7 @@ impl DiagnosticCode {
             DiagnosticCode::Syntax(code) => code.code(),
             DiagnosticCode::Type(code) => code.code(),
             DiagnosticCode::Capability(code) => code.code(),
+            DiagnosticCode::Proof(code) => code.code(),
             DiagnosticCode::ResourceLimit(code) => code.code(),
             DiagnosticCode::Internal(code) => code.code(),
         }
@@ -132,6 +134,23 @@ impl CapabilityCode {
             CapabilityCode::InvalidClaim => "C015",
             CapabilityCode::ThreadSafety => "C016",
             CapabilityCode::DestructorRestriction => "C017",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProofCode {
+    Missing,
+    Invalid,
+    Input,
+}
+
+impl ProofCode {
+    pub const fn code(self) -> &'static str {
+        match self {
+            ProofCode::Missing => "P001",
+            ProofCode::Invalid => "P002",
+            ProofCode::Input => "P003",
         }
     }
 }

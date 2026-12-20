@@ -22,7 +22,7 @@ Reserved words:
 
 ```text
 as break continue drop dyn else enum export extern false fn for gen if impl import in
-interface let match move mut return struct true unsafe vacant while with yield
+interface let match move mut proof_assert return struct true unsafe vacant while with yield
 ```
 
 `private` marks a struct field when it precedes the field name.
@@ -404,6 +404,18 @@ let _ = parse_i64(text)?;  // Propagate an error and discard the integer.
 Standalone `{ ... }` blocks create nested scopes. A block used as an initializer,
 argument, or result follows the ordinary expression rules. No block placement
 restriction depends on line breaks.
+
+### Proof assertions
+
+`proof_assert(expr)` takes one Boolean expression and has type `void`.
+The compiler generates a [Lean proposition](lean-mir.md) for this site.
+Each reachable evaluation must finish with `true` in the same invocation.
+Supply a Lean proof in the file next to the source module. A missing or
+invalid proof prevents execution and native code generation.
+
+An assertion follows the normal evaluation and ownership rules. The
+expression can call functions, move values and update state. Each visit
+evaluates the expression once. Boolean operands still short-circuit.
 
 ## 5. Functions, Calls, and Borrow Contracts
 

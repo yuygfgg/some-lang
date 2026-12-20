@@ -1,0 +1,36 @@
+import /ascii as ascii;
+
+struct Sample { values: [i64; 2]; }
+
+fn read(x: &i64) -> i64 { *x }
+
+fn second(p: &Sample) -> i64 { read(&(*p).values[1]) }
+
+fn recurse(p: &Sample, flag: bool) -> i64 {
+    if (flag) { recurse(p, false) } else { second(p) }
+}
+
+fn at(xs: &[i64], i: usize) -> i64 {
+    read(&xs[i])
+}
+
+fn tail(xs: &[i64]) -> i64 {
+    let copy = xs;
+    at(&copy[1..], 0)
+}
+
+fn first(xs: &[u8]) -> u8 { xs[0] }
+
+fn main() -> void {
+    let xs: [i64; 4] = [11, 22, 33, 44];
+    if (read(&xs[3]) != 44) { abort(); }
+    if (tail(&xs[1..3]) != 33) { abort(); }
+    let sample = Sample { values: [4, 7] };
+    if (recurse(&sample, true) != 7) { abort(); }
+    if (at(&[55, 66], 0) != 55) { abort(); }
+    if (first(&"A\0Z"[1..]) != 0) { abort(); }
+    if (!ascii::equal_ignore_case("Ab3", "aB3")) { abort(); }
+    if (!ascii::equal_ignore_case("", "")) { abort(); }
+    if (ascii::equal_ignore_case("ab", "ac")) { abort(); }
+    if (ascii::equal_ignore_case("ab", "ab0")) { abort(); }
+}

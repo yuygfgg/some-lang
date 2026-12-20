@@ -1,0 +1,11 @@
+fn sum(items: &[i64]) -> i64 {
+    let @total: i64 = 0;
+    for (item in items) { total += *item; }
+    total
+}
+
+fn main() -> void {
+    let @items = array::<i64>();
+    for (i in 0..512) { push(&mut items, i as i64); }
+    if (sum(&items[..]) != 130816) { abort(); }
+}

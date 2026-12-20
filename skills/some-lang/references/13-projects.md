@@ -244,9 +244,11 @@ to `report(false)` to see C004 with `ready = false`.
 | C012 | Release the yielded item, including an `Option` or pair that holds it, before resuming. A [self-borrow](05-iteration.md#55-lending-storage-from-a-generator) can still block moving or unboxing the frame |
 | C013 | Verify the source, disjointness, and complete coverage of matrix groups |
 | C014 to C017 | Whether every path joins or publishes, whether cross-thread guarantees hold, and whether fields of a destructor-bearing object were moved out |
+| P001 | Add the missing Lean file next to the module that contains `proof_assert`. |
+| P002, P003 | Check the [generated proposition](../../../docs/lean-mir.md), theorem type, proof dependencies and source paths. |
 | R, I | Check resource limits, commands, files, toolchains, unsupported features, or internal errors. Keep a minimal reproduction and the full diagnostic |
 
-`run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Static ownership checking, bounds checks, arithmetic errors and the 500,000-instruction limit still apply. When encountering `R004`, first reduce the input size and look for an infinite loop. [Compile-time transformations](12-meta.md#124-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.
+`run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Proofs, static ownership checks, bounds checks, arithmetic errors and the 500,000-instruction limit still apply. When encountering `R004`, first reduce the input size and look for an infinite loop. [Compile-time transformations](12-meta.md#124-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.
 
 Exit code 0 means success, 1 means the source failed checking, 2 means a problem with command usage, I/O, resources, or feature support, 3 means the program terminated, and 4 means an internal compiler error. When a program terminates at run time, check indices, overflow, type conversions, and explicit `abort` calls. Output already written before termination may remain.
 

@@ -220,7 +220,7 @@ impl<'m, 'a> Function<'m, 'a> {
                     op.source.primary,
                     self.module.checked,
                 );
-                self.operation(&op.kind)?;
+                self.operation(op)?;
             }
             self.module.debug.location(
                 self.module.ir.builder,

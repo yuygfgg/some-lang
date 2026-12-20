@@ -12,9 +12,13 @@ the loopback interface. For `--native`, install the [LLVM toolchain](cli.md#tool
 
 ```sh
 cargo build --release --locked
+target/release/some-lang check --std
 python3 tools/test-tutorial.py
 python3 tools/test-tutorial.py --native
 ```
+
+Check the standard library once before starting the timed examples.
+A fresh proof build can exceed the time limit for an individual example.
 
 The default run covers `SKILL.md` and every Markdown file in
 [`references/`](../skills/some-lang/references/), including the quick reference.
@@ -39,6 +43,7 @@ execute code on the host.
 | Markdown fence | What the runner does |
 | --- | --- |
 | `some-lang` | Save the code as `main.lang`. Use `some-lang ops.lang` for a supporting module. |
+| `lean main.lean` | Save the proof beside `main.lang` for the compiler to check. |
 | `c mark.c` | Save the C source beside the program and pass it with `--c-shim`. |
 | `stdin` | Supply the exact input, including the final newline. |
 | `output` | End a successful case and specify its expected standard output. |

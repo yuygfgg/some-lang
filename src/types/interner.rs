@@ -56,7 +56,7 @@ impl CallableSignatures {
 }
 
 /// A deterministic substitution from generic parameters to concrete types.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TypeSubstitution {
     map: BTreeMap<GenericParamId, TypeId>,
 }

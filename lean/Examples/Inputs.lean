@@ -1,0 +1,79 @@
+import SomeLang.Compiler
+import SomeLang.Proof
+
+/-! Use the same composite arguments in a proof and in the Rust comparison. -/
+
+namespace SomeLang.Examples.Inputs
+open SomeLang.Proof
+
+some_lang chooseItem from "inputs.lang" function "choose"
+some_lang update from "inputs.lang" function "update"
+some_lang sum from "inputs.lang" function "sum"
+some_lang grow from "inputs.lang" function "grow"
+some_lang parseTag from "inputs.lang" function "parse_tag"
+
+def item (layout : Nat) (x : Int) : Value :=
+  .aggregate layout none (.ofList [.int .i64 x])
+
+def pair (a b : Int) : Value :=
+  .aggregate chooseItem.locals.fallback.layout none (.ofList [.int .i64 a, .int .i64 b])
+
+def selected (x : Int) : Value :=
+  .aggregate chooseItem.layouts.Option (some chooseItem.tags.Option.Some)
+    (.ofList [item chooseItem.layouts.Item x])
+
+def absent : Value :=
+  .aggregate chooseItem.layouts.Option (some chooseItem.tags.Option.None) .nil
+
+theorem choose_selected (x a b : Int) (hx : IntTy.i64.inRange x)
+    (ha : IntTy.i64.inRange a) (hb : IntTy.i64.inRange b) :
+    Returns chooseItem [selected x, pair a b] (.int .i64 x) := by
+  unfold selected pair item
+  mir_vcg
+
+theorem choose_absent (a b : Int) (ha : IntTy.i64.inRange a) (hb : IntTy.i64.inRange b) :
+    Returns chooseItem [absent, pair a b] (.int .i64 b) := by
+  unfold absent pair
+  mir_vcg
+
+theorem update_correct (x y : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y) :
+    Returns update [.unique (item update.layouts.Item x),
+      .frozenSlice (.aggregate update.layouts.Item) (.ofList [item update.layouts.Item y])]
+      (.int .i64 y) [.present (item update.layouts.Item y)] := by
+  unfold item
+  mir_vcg
+
+theorem update_empty (x : Int) (hx : IntTy.i64.inRange x) :
+    Aborts update [.unique (item update.layouts.Item x),
+      .frozenSlice (.aggregate update.layouts.Item) .nil] .boundsFailure := by
+  unfold item
+  mir_vcg
+
+def bundle (x y : Int) (capacity : Nat) : Value :=
+  .aggregate sum.layouts.Bundle none (.ofList [
+    .array (.int .i64) capacity (.ofList [.int .i64 x]),
+    .boxed (.int .i64) (.ofList [.int .i64 y])])
+
+theorem sum_correct (x y : Int) (capacity : Nat) (hx : IntTy.i64.inRange x)
+    (hy : IntTy.i64.inRange y) (allowed : IntTy.i64.inRange (x + y))
+    (fits : 1 ≤ capacity) (finite : capacity < 2^64) :
+    Returns sum [bundle x y capacity] (.int .i64 (x + y)) := by
+  unfold bundle
+  mir_vcg
+
+def array (capacity : Nat) (values : List Value) : Value :=
+  .array (.aggregate grow.layouts.Item) capacity (.ofList values)
+
+theorem grow_correct (x y : Int) (capacity : Nat) (hx : IntTy.i64.inRange x)
+    (hy : IntTy.i64.inRange y) (fits : 1 ≤ capacity) (finite : capacity < 2^64) :
+    Returns grow [.unique (array capacity [item grow.layouts.Item x]), item grow.layouts.Item y]
+      (.int .usize 2) [.present (array (if capacity = 1 then 2 else capacity)
+        [item grow.layouts.Item x, item grow.layouts.Item y])] := by
+  unfold array item
+  mir_vcg
+
+theorem parse_empty :
+    Aborts parseTag [.bytes []] .boundsFailure := by
+  mir_vcg
+
+end SomeLang.Examples.Inputs

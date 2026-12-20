@@ -1,0 +1,78 @@
+struct Batch<T> { values: Array<T>; serial: i64; }
+
+fn keep<T>(v: T) -> T { move v }
+
+fn second_row(n: i64) -> i64 {
+    let table: Array<Array<i64>> = [[1, 2], [3, n]];
+    table[1][1]
+}
+
+fn get(rows: &[Array<i64>], i: usize, j: usize) -> i64 {
+    rows[i][j]
+}
+
+fn deep_value(n: i64) -> i64 {
+    let both = keep(boxed(boxed(n)));
+    let inner = unbox(move both);
+    unbox(move inner)
+}
+
+fn take_last(n: i64) -> i64 {
+    let @items: Array<Box<i64>> = [boxed(4)];
+    push(&mut items, boxed(n));
+    let first = remove(&mut items, 0);
+    drop first;
+    let last = remove(&mut items, 0);
+    unbox(move last)
+}
+
+fn grow_row(n: i64) -> i64 {
+    let @rows: Array<Array<i64>> = [[1, 2], [3]];
+    push(&mut rows[1], n);
+    rows[1][1]
+}
+
+fn clear_row(n: i64) -> i64 {
+    let @data: Array<Array<i64>> = [[n], [3]];
+    clear(&mut data[1]);
+    data[0][0]
+}
+
+fn move_table(n: i64) -> i64 {
+    let @rows: Array<Array<i64>> = [[1, 2], [3, 4]];
+    let cell = &mut rows[1][1];
+    let moved = move rows;
+    *cell = n;
+    drop cell;
+    moved[1][1]
+}
+
+fn boxed_batch(n: i64) -> i64 {
+    let batch = Batch { values: [3, n], serial: 7 };
+    let held = boxed(move batch);
+    let released = unbox(move held);
+    released.values[1]
+}
+
+fn table_value(data: Array<Array<i64>>) -> i64 {
+    data[1][0]
+}
+
+fn take_box(data: Box<Box<i64>>) -> i64 {
+    let inner = unbox(move data);
+    unbox(move inner)
+}
+
+fn main() -> void {
+    if (second_row(11) != 11) { abort(); }
+    if (deep_value(12) != 12) { abort(); }
+    if (take_last(13) != 13) { abort(); }
+    if (grow_row(14) != 14) { abort(); }
+    if (clear_row(15) != 15) { abort(); }
+    if (move_table(16) != 16) { abort(); }
+    if (boxed_batch(17) != 17) { abort(); }
+    let data: Array<Array<i64>> = [[1, 2], [18]];
+    if (get(&data[..], 1, 0) != 18) { abort(); }
+    if (table_value(move data) != 18) { abort(); }
+    if (take_box(boxed(boxed(19))) != 19) { abort(); }
+}

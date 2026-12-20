@@ -260,6 +260,7 @@ impl Path {
             let ast = match value {
                 Value::Number(n) => Dynamic::from_ast(n),
                 Value::Predicate(b) => Dynamic::from_ast(b),
+                Value::Slice(_) | Value::Split(_) | Value::ArrayLength(_) => continue,
             };
             if !ast.is_const() || !seen.remove(&ast.decl().name()) {
                 continue;

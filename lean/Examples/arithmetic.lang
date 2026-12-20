@@ -1,0 +1,20 @@
+fn narrow(x: i64) -> u8 { x as u8 }
+
+fn restore_bits(x: i8) -> i8 {
+    let bits = bit_cast::<i8, u8>(x);
+    bit_cast::<u8, i8>(bits)
+}
+
+fn quotient(x: i8, y: i8) -> i8 { x / y }
+fn residue(x: i8, y: i8) -> i8 { x % y }
+fn shift_left(x: i8, count: i8) -> i8 { x << count }
+fn shift_right(x: i8, count: i8) -> i8 { x >> count }
+
+fn main() -> void {
+    if (narrow(255) != 255) { abort(); }
+    if (restore_bits(-1) != -1) { abort(); }
+    if (quotient(-7, 2) != -3) { abort(); }
+    if (residue(-7, 2) != -1) { abort(); }
+    if (shift_left(-1, 7) != -128) { abort(); }
+    if (shift_right(-7, 1) != -4) { abort(); }
+}

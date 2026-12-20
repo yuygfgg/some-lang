@@ -1,0 +1,61 @@
+struct Callback<T> { apply: fn(T) -> T; }
+struct Entry<T> { callback: Callback<T>; }
+struct Choices<T> { calls: (fn(T) -> T, fn(T) -> T); }
+enum Failure { Bad }
+
+fn forward<T>(value: T) -> T { move value }
+fn identity(n: i64) -> i64 { n }
+
+// The same closure body can return different types in different instances.
+fn via_closure<T>(value: T) -> T {
+    let read = forward(|| with (item = move value) move item);
+    read()
+}
+
+fn eval<T>(entry: &mut Entry<T>, x: T) -> T {
+    (*entry).callback.apply(move x)
+}
+
+fn second<T>(@choices: Choices<T>, x: T) -> T {
+    choices.calls.1(move x)
+}
+
+// No closure of this signature is constructed anywhere in the program.
+fn optional(value: Option<fn() -> i64>) -> i64 {
+    match (move value) {
+        Option::Some(@f) => f(),
+        Option::None => 42,
+    }
+}
+
+fn main() -> void {
+    let @count = 0;
+    let @a: Entry<i64> = Entry { callback: Callback { apply: |n| with (p = &mut count) {
+        *p += 1;
+        n + *p
+    } } };
+    if (eval(&mut a, 20) + eval(&mut a, 19) != 42) { abort(); }
+    let @b: Entry<bool> = Entry { callback: Callback { apply: |flag| !flag } };
+    if (eval(&mut b, true)) { abort(); }
+    let choices = Choices { calls: (|x: i64| x + 3, |x: i64| x * 3) };
+    if (second(move choices, 14) != optional(Option::None)) { abort(); }
+
+    let answer: u8 = 42;
+    if (via_closure(answer) != 42 || via_closure(false)) { abort(); }
+    let adapted: fn(never) -> i64 = identity;
+    drop adapted;
+
+    let none: fn() -> Option<never> = || Option::None;
+    let one: fn() -> Option<i64> = || Option::Some(1);
+    let widened: fn() -> Option<i64> = move none;
+    match (widened()) { Option::None => {}, Option::Some(_) => abort(), }
+    match (one()) { Option::Some(1) => {}, _ => abort(), }
+
+    let update: fn(vacant &mut i64) -> Result<void, Failure> =
+        |vacant p: &mut i64| { *p += 1; Result::Ok(()) };
+    let @value = 41;
+    match (update(vacant &mut value)) {
+        Result::Ok(()) => { if (value != 42) { abort(); } },
+        Result::Err(err) => { drop err; abort(); },
+    }
+}

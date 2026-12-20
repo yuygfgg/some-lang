@@ -1,0 +1,64 @@
+fn put(x: &mut i64, value: i64) -> void {
+    *x = value;
+}
+
+fn adjust(xs: &mut [i64]) -> void {
+    if (len(&*xs) != 0) { put(&mut xs[0], 7); }
+}
+
+fn tail(xs: &mut [i64]) -> void {
+    adjust(&mut xs[1..]);
+}
+
+fn add(left: &mut [i64], right: &mut [i64]) -> void {
+    let n = len(&*left);
+    for (i in 0..n) {
+        left[i] += right[i];
+        right[i] = 0;
+    }
+}
+
+fn remove_first(xs: &mut [i64]) -> void {
+    drop xs[0];
+}
+
+fn empty_views() -> void {
+    let left: [i64; 3] = [1, 2, 3];
+    let shared = &left[1..1];
+    let item = move left[1];
+    if (len(&*shared) != 0 || item != 2) { abort(); }
+
+    let @middle: [i64; 3] = [1, 2, 3];
+    let (head, rest) = split_at(&mut middle[..], 0);
+    drop rest;
+    middle[1] = 8;
+    if (len(&*head) != 0 || middle[1] != 8) { abort(); }
+
+    let @right: Array<i64> = [1, 2, 3];
+    let view = &mut right[..];
+    let nested = &mut view[..0];
+    right[1] = 8;
+    drop right[0];
+    if (len(&*nested) != 0 || right[1] != 8) { abort(); }
+
+    let @items: Array<i64> = [1, 2, 3];
+    let (first, tail) = split_at(&mut items[..], 3);
+    drop first;
+    let copy = &tail[..];
+    items[1] = 9;
+    if (len(&*copy) != 0 || items[1] != 9) { abort(); }
+}
+
+fn main() -> void {
+    empty_views();
+    let @xs: [i64; 4] = [1, 2, 3, 4];
+    adjust(&mut xs[1..1]);
+    tail(&mut xs[1..4]);
+    if (xs[0] != 1 || xs[1] != 2 || xs[2] != 7 || xs[3] != 4) { abort(); }
+    add(&mut xs[0..2], &mut xs[2..]);
+    if (xs[0] != 8 || xs[1] != 6 || xs[2] != 0 || xs[3] != 0) { abort(); }
+    remove_first(&mut xs[1..3]);
+    if (xs[0] != 8 || xs[2] != 0) { abort(); }
+    xs[1] = 13;
+    if (xs[1] != 13) { abort(); }
+}

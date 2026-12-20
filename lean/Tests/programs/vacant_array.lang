@@ -1,0 +1,15 @@
+enum Empty { NoData }
+fn finish(vacant slot: &mut Array<i64>) -> Result<void, Empty> {
+    let items = move *slot;
+    if (len(&items[..]) == 0) { return Result::Err(Empty::NoData); }
+    *slot = move items;
+    Result::Ok(())
+}
+fn main() -> void {
+    let @batch: Array<i64> = [];
+    match (finish(vacant &mut batch)) {
+        Result::Ok(()) => { abort(); },
+        Result::Err(Empty::NoData) => { batch = [8]; },
+    }
+    if (batch[0] != 8) { abort(); }
+}

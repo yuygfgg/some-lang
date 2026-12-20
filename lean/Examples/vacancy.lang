@@ -1,0 +1,38 @@
+struct Pair { x: i64; y: i64; }
+
+fn replace(vacant target: &mut i64, fail: bool) -> Result<i64, i64> {
+    let old = move *target;
+    if (fail) { return Result::Err(old); }
+    *target = 0;
+    Result::Ok(old)
+}
+
+fn repair(n: i64, fail: bool) -> i64 {
+    let @x = n;
+    match (replace(vacant &mut x, fail)) {
+        Result::Ok(_) => {},
+        Result::Err(old) => { x = old; },
+    }
+    x
+}
+
+fn consume(vacant item: &mut Pair) -> Result<void, i64> {
+    let old = move (*item).x;
+    Result::Err(old)
+}
+
+fn repair_field(n: i64, other: i64) -> i64 {
+    let @pair = Pair { x: n, y: other };
+    match (consume(vacant &mut pair)) {
+        Result::Ok(()) => { abort(); },
+        Result::Err(value) => { pair.x = value; },
+    }
+    if (pair.y != other) { abort(); }
+    pair.x
+}
+
+fn main() -> void {
+    if (repair(9, true) != 9) { abort(); }
+    if (repair(7, false) != 0) { abort(); }
+    if (repair_field(-8, 2) != -8) { abort(); }
+}

@@ -1,0 +1,27 @@
+struct Item<T> { value: T; }
+struct Bundle { values: Array<i64>; extra: Box<i64>; }
+
+fn choose(item: Option<Item<i64>>, fallback: (i64, i64)) -> i64 {
+    match (item) {
+        Option::Some(x) => x.value,
+        Option::None => fallback.1,
+    }
+}
+
+fn update(row: &mut Item<i64>, items: &[Item<i64>]) -> i64 {
+    (*row).value = items[0].value;
+    (*row).value
+}
+
+fn sum(bundle: Bundle) -> i64 {
+    bundle.values[0] + *bundle.extra
+}
+
+fn grow(items: &mut Array<Item<i64>>, item: Item<i64>) -> usize {
+    push(items, move item);
+    len(&items[..])
+}
+
+fn parse_tag(text: &[u8]) -> Result<i64, ParseError> {
+    parse_i64(&text[1..])
+}

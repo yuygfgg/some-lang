@@ -170,7 +170,10 @@ pub fn analysis_failure_notice(diagnostics: &[Diagnostic]) -> &'static str {
     if diagnostics.iter().any(|diagnostic| {
         matches!(
             diagnostic.code,
-            DiagnosticCode::Syntax(_) | DiagnosticCode::Type(_) | DiagnosticCode::Capability(_)
+            DiagnosticCode::Syntax(_)
+                | DiagnosticCode::Type(_)
+                | DiagnosticCode::Capability(_)
+                | DiagnosticCode::Proof(_)
         )
     }) {
         return "analysis rejected\n";

@@ -1,0 +1,28 @@
+import /bytes as bytes;
+
+fn first_byte(data: &[u8], target: u8) -> Option<usize> {
+    let @i: usize = 0;
+    while (i < len(data)) {
+        if (data[i] == target) { return Option::Some(i); }
+        i += 1;
+    }
+    Option::None
+}
+
+fn index_or_end(result: Option<usize>, end: usize) -> usize {
+    match (move result) {
+        Option::Some(i) => i,
+        Option::None => end,
+    }
+}
+
+fn main() -> void {
+    if (index_or_end(first_byte("cacao", 97), 5) != 1) { abort(); }
+    if (index_or_end(first_byte("cacao", 98), 5) != 5) { abort(); }
+    if (index_or_end(first_byte("", 0), 0) != 0) { abort(); }
+    if (index_or_end(bytes::find("cacao", "ca"), 5) != 0) { abort(); }
+    if (index_or_end(bytes::find("cacao", "ac"), 5) != 1) { abort(); }
+    if (index_or_end(bytes::find("cacao", "ab"), 5) != 5) { abort(); }
+    if (index_or_end(bytes::find("cacao", ""), 5) != 0) { abort(); }
+    if (index_or_end(bytes::find("ca", "cacao"), 2) != 2) { abort(); }
+}

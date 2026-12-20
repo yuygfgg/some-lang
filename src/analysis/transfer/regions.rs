@@ -4,7 +4,25 @@
 //! The check confers no rights on the container or on a later operation.
 
 use super::*;
+use crate::analysis::shape::LoanOriginSite;
+use crate::mir::symbolic::RegionSite;
 use crate::mir::{BindingMutability, LocalRole, Place};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Read,
+    Write,
+    Take,
+}
+
+impl From<RefMode> for Access {
+    fn from(mode: RefMode) -> Self {
+        match mode {
+            RefMode::Shared => Self::Read,
+            RefMode::Exclusive => Self::Write,
+        }
+    }
+}
 
 fn interval(shape: &ContextShape, selection: &Projection) -> Option<(u64, u64)> {
     match *selection {
@@ -34,9 +52,31 @@ fn separated(
     (point, id): (ProgramPoint, PlaceId),
     current: &Place,
 ) -> bool {
+    let proved = |site| shape.proofs().disjoint.contains(&(site, point, id));
     let Some((origin, source)) = local_borrow_site(shape, body, loan) else {
-        return false;
+        // Imported loans can name the same point in a different body.
+        // Only trust the output role allocated here for this split.
+        let Some(site) = shape
+            .loan_origin(loan)
+            .and_then(|id| shape.loan_origin_site(id))
+        else {
+            return false;
+        };
+        return match *site {
+            LoanOriginSite::SplitAtPrefix(at) => shape
+                .split_at_roles(at)
+                .is_some_and(|roles| roles.prefix_loan == loan && proved(RegionSite::Prefix(at))),
+            LoanOriginSite::SplitAtSuffix(at) => shape
+                .split_at_roles(at)
+                .is_some_and(|roles| roles.suffix_loan == loan && proved(RegionSite::Suffix(at))),
+            _ => false,
+        };
     };
+    // The point-specific proof compares evaluated bounds in one coordinate
+    // system. A reborrow can have a different local base from its owner.
+    if proved(RegionSite::Borrow(origin)) {
+        return true;
+    }
     let Some(previous) = body.place(source).filter(|p| p.base == current.base) else {
         return false;
     };
@@ -53,9 +93,6 @@ fn separated(
     if prefix != other || !matches!(prefix, [] | [Projection::Dereference]) {
         return false;
     }
-    if shape.proofs().disjoint.contains(&(origin, point, id)) {
-        return true;
-    }
     // A local view can start at a different offset on the next iteration.
     // Only the point-specific proof above rules out intervening back edges.
     if !prefix.is_empty()
@@ -66,7 +103,7 @@ fn separated(
         return false;
     }
     matches!((interval(shape, left), interval(shape, right)),
-        (Some((a, b)), Some((c, d))) if b <= c || d <= a)
+        (Some((a, b)), Some((c, d))) if a == b || c == d || b <= c || d <= a)
 }
 
 pub(super) fn siblings(
@@ -75,14 +112,13 @@ pub(super) fn siblings(
     may: &MaySet,
     site: (ProgramPoint, PlaceId),
     (target, holder): (SlotId, Option<SlotId>),
-    mode: RefMode,
+    access: Access,
 ) -> Option<BTreeSet<LoanRoleId>> {
     let place = body.place(site.1)?;
-    if !matches!(
-        place.projections.last(),
-        Some(Projection::Index(_) | Projection::Subslice { .. })
-    ) {
-        return None;
+    match place.projections.last() {
+        Some(Projection::Index(_)) => {}
+        Some(Projection::Subslice { .. }) if access != Access::Take => {}
+        _ => return None,
     }
     let base = shape.direct_local_slot(place.base)?;
     let (root, parent) = if let Some(holder) = holder {
@@ -105,7 +141,9 @@ pub(super) fn siblings(
         }
         (target, Some(loan))
     } else {
-        if !shape.slot_writable(base)
+        // Taking an owned element leaves a hole. The binding need not be
+        // mutable, but the move must still prove ownership and initialization.
+        if (!shape.slot_writable(base) && access != Access::Take)
             || (target != base
                 && !(shape.is_element_slot(target) && shape.field_parent(target) == Some(base)))
         {
@@ -122,7 +160,7 @@ pub(super) fn siblings(
         if Some(loan) == parent || !may.contains(&MayFact::live_loan(loan)) {
             continue;
         }
-        if mode == RefMode::Shared
+        if access == Access::Read
             && shape.loan_mode(loan) == Some(RefMode::Shared)
             && !may.contains(&MayFact::SuspendsExclusive(loan))
         {
@@ -211,7 +249,7 @@ pub(super) fn permits(
     may: &MaySet,
     site: (ProgramPoint, PlaceId),
     resolved: (SlotId, Option<SlotId>),
-    mode: RefMode,
+    access: impl Into<Access>,
 ) -> bool {
-    siblings(shape, body, may, site, resolved, mode).is_some()
+    siblings(shape, body, may, site, resolved, access.into()).is_some()
 }

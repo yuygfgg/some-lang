@@ -1,0 +1,12 @@
+fn iterate(@f: fn(i64) -> i64) -> i64 {
+    let @value: i64 = 1;
+    for (i in 0..3000) {
+        value = f(value);
+    }
+    value
+}
+
+fn main() -> void {
+    let factor: i64 = 48271;
+    if (iterate(|x| x * factor % 2147483647) != 965423241) { abort(); }
+}

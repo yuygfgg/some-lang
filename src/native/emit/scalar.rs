@@ -140,7 +140,9 @@ pub(super) fn candidates(
                 if block.operations.iter().any(|op| {
                     !matches!(
                         op.kind,
-                        StorageLive(_)
+                        ProofStart { .. }
+                            | ProofAssert { .. }
+                            | StorageLive(_)
                             | StorageDead(_)
                             | CheckPlace(_)
                             | Constant { .. }
@@ -349,7 +351,7 @@ pub(super) fn emit(module: &mut Module<'_>, body: &TypedBody, wrapper: Value) ->
                 op.source.primary,
                 frame.module.checked,
             );
-            frame.operation(&op.kind)?;
+            frame.operation(function, op)?;
         }
         frame.module.debug.location(
             frame.module.ir.builder,
@@ -498,9 +500,16 @@ impl Frame<'_, '_> {
             Operand::Local(id) => Ok(self.load(id)),
         }
     }
-    fn operation(&mut self, op: &OperationKind) -> Result<()> {
+    fn operation(&mut self, function: Value, operation: &Operation) -> Result<()> {
         use OperationKind::*;
-        let (dst, value) = match *op {
+        let (dst, value) = match operation.kind {
+            ProofStart { .. } => return Ok(()),
+            ProofAssert { condition, .. } => {
+                let (_, valid) = self.operand(condition)?;
+                self.module
+                    .proof_assert(function, valid, operation.source.primary);
+                return Ok(());
+            }
             StorageLive(_) | StorageDead(_) | CheckPlace(_) | Drop { .. } | Cleanup { .. } => {
                 return Ok(())
             }

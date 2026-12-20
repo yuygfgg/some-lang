@@ -1460,6 +1460,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return;
         };
         if let PatternLiteral::Bool(value) = literal {
+            let boolean = TypeTerm::Resolved(self.types.bool());
+            self.inference
+                .equalize(source.ty.clone(), boolean, span, ExpectedSource::Contextual);
             let condition = self.copy_for_test(source, span);
             let success = self.pattern_alloc_block(span);
             let (then_block, else_block) = if *value {

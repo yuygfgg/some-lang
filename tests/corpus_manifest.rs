@@ -16,8 +16,8 @@ use std::process::Command;
 use some_lang::analysis::limits::AnalysisLimits;
 use some_lang::diagnostic::{CapabilityCode, Diagnostic, DiagnosticCode, InternalCode, TypeCode};
 use some_lang::driver::{
-    check_main, compile_source, dump_program, execute_checked, CheckedProgram, CompiledProgram,
-    SomeLangDriver, EXIT_SOURCE_ABORT, EXIT_SUCCESS,
+    check_main, compile_source, dump_program, execute_checked, CompiledProgram, SomeLangDriver,
+    EXIT_SOURCE_ABORT, EXIT_SUCCESS,
 };
 use some_lang::dump::DumpMode;
 use some_lang::ids::{BodyId, Span, TypeId};
@@ -103,6 +103,7 @@ enum RejectClass {
     Syntax,
     Type,
     Capability(CapabilityCode),
+    Proof,
     ResourceLimit,
     MissingMain,
     Unsupported,
@@ -1007,8 +1008,7 @@ fn run_valid(
     }
 
     if let Some(compute) = compute {
-        let CheckedProgram { program, .. } = checked;
-        let observed = run_compute(program, compute.function)
+        let observed = run_compute(checked.into_program(), compute.function)
             .map_err(|reason| CaseFailure::new(class, reason))?;
         match (compute.expected, observed) {
             (Computed::I64(expected), ObservedValue::Integer { ty, bits })
@@ -1390,6 +1390,7 @@ fn reject_class(code: DiagnosticCode) -> RejectClass {
         DiagnosticCode::Type(TypeCode::MissingMain) => RejectClass::MissingMain,
         DiagnosticCode::Type(_) => RejectClass::Type,
         DiagnosticCode::Capability(code) => RejectClass::Capability(code),
+        DiagnosticCode::Proof(_) => RejectClass::Proof,
         DiagnosticCode::ResourceLimit(_) => RejectClass::ResourceLimit,
         DiagnosticCode::Internal(InternalCode::NotImplemented) => RejectClass::Unsupported,
         DiagnosticCode::Internal(_) => RejectClass::Internal,

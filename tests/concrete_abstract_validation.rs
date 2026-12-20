@@ -175,6 +175,83 @@ fn boxed_tuple_fields_are_observed_through_the_payload() {
 }
 
 #[test]
+fn an_inline_range_retains_read_permission_after_a_disjoint_element_move() {
+    coverage(
+        "disjoint_inline_range.lang",
+        "fn main() -> void {
+            let @a: [i64; 3] = [1, 2, 3];
+            let head = move a[0];
+            let tail = &a[1..];
+            if (tail[0] != 2) { abort(); }
+            a[0] = head;
+            if (a[0] != 1) { abort(); }
+        }",
+    );
+}
+
+#[test]
+fn an_append_position_matches_the_caller_after_clearing_and_refilling() {
+    coverage(
+        "clear_refill.lang",
+        "fn reset(xs: &mut Array<i64>) -> void {
+            clear(&mut *xs);
+            push(&mut *xs, 3);
+            push(&mut *xs, 7);
+        }
+        fn main() -> void {
+            let @xs: Array<i64> = [1, 2, 3];
+            reset(&mut xs);
+            if (xs[1] != 7) { abort(); }
+        }",
+    );
+}
+
+#[test]
+fn an_array_literal_initializes_only_its_current_prefix() {
+    coverage(
+        "grow_boxes.lang",
+        "fn main() -> void {
+            let @items: Array<Box<i64>> = [boxed(4)];
+            push(&mut items, boxed(5));
+            let first = remove(&mut items, 0);
+            if (unbox(move first) != 4) { abort(); }
+            let last = remove(&mut items, 0);
+            if (unbox(move last) != 5) { abort(); }
+        }",
+    );
+}
+
+#[test]
+fn a_shorter_array_has_no_cells_in_the_old_suffix() {
+    coverage(
+        "short_literal.lang",
+        "fn main() -> void {
+            let @xs: Array<i64> = [1, 2, 3];
+            if (remove(&mut xs, 1) != 2 || xs[1] != 3) { abort(); }
+            push(&mut xs, 4);
+            if (xs[2] != 4) { abort(); }
+        }",
+    );
+    coverage(
+        "short_prefix.lang",
+        "fn reset(xs: &mut Array<i64>) -> void {
+            clear(xs);
+            push(xs, 10);
+            push(xs, 11);
+        }
+        fn main() -> void {
+            let @xs: Array<i64> = [1, 2, 3, 4];
+            reset(&mut xs);
+            for (x in &xs[..]) { if (*x <= 4) { abort(); } }
+            if (remove(&mut xs, 0) != 10 || xs[0] != 11) { abort(); }
+            let @other = move xs;
+            push(&mut other, 13);
+            if (other[1] != 13) { abort(); }
+        }",
+    );
+}
+
+#[test]
 fn restoring_an_element_keeps_the_array_borrowed_until_the_reference_ends() {
     for ty in ["Array<i64>", "[i64; 2]"] {
         coverage(

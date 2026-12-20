@@ -1,0 +1,17 @@
+gen flags() -> bool {
+    yield false;
+    yield true;
+}
+
+fn resume() -> void {
+    let @source = flags();
+    let _ = source.next();
+    proof_assert(match (source.next()) {
+        Option::Some(flag) => flag,
+        Option::None => false,
+    });
+}
+
+fn main() -> void {
+    resume();
+}

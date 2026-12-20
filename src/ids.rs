@@ -235,6 +235,7 @@ define_u32_id!(LocalId);
 define_u32_id!(PlaceId);
 define_u32_id!(ScopeId);
 define_u32_id!(CallSiteId);
+define_u32_id!(ProofSiteId);
 define_u32_id!(ConstantId);
 define_u32_id!(CleanupSetId);
 

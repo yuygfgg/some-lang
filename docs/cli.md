@@ -14,6 +14,11 @@ some-lang --help
 ## Toolchain
 
 Cargo uses the [pinned Rust toolchain](../rust-toolchain.toml).
+Install [Elan](https://github.com/leanprover/elan) and a C compiler.
+Cargo runs Lake in [lean/](../lean/) with the [pinned Lean version](../lean/lean-toolchain).
+Keep the Lean toolchain and `lean/.lake/build` available to the compiler.
+Generated executables have no Lean dependency.
+
 Both builds bundle the standard library. The interpreter-only build
 requires no LLVM installation. The interpreter needs Clang for C bindings,
 including the standard output used by `@(fmt::println)`.
@@ -78,8 +83,12 @@ must also be available when the program runs.
 
 | Command | Result |
 | --- | --- |
-| `some-lang check examples/println.lang` | Check syntax and types, then analyze ownership from `main`. Success produces no output. |
-| `some-lang run examples/println.lang` | Check the program and execute it in the interpreter. |
+| `some-lang check examples/println.lang` | Check syntax, types, ownership and proofs. |
+| `some-lang run examples/println.lang` | Check the program and execute it in the Rust interpreter. |
+| `some-lang run --interpreter lean lean/Tests/assertions/main.lang` | Check the program and execute pure MIR in the embedded Lean interpreter. |
+| `some-lang check lean/Examples/Count.lean` | Check the named Lean file with the compiler's MIR bindings. |
+| `some-lang check --std` | Check the standard library contracts and build reusable Lean modules. |
+| `some-lang check --proofs` | Check the standard library, proof examples and Lean tests. |
 | `some-lang build examples/println.lang -o app` | Check the program and write a native executable. |
 | `some-lang dump expanded examples/rule90.lang` | Show the entry module after expansion, before type checking the generated code. |
 | `some-lang dump mir examples/println.lang` | Show the lowered intermediate representation. |
@@ -96,9 +105,24 @@ the compiler can check the full range of an `i64` parameter even when
 the caller passes the constant `1`.
 See [Checking a possible counterexample](../skills/some-lang/references/13-projects.md#checking-a-possible-counterexample).
 
+Use `--interpreter rust` or `--interpreter lean` with `run`. The Lean interpreter
+supports pure MIR, including generators and tasks. Select Rust for calls to
+external functions, including standard output and access to the argument
+vector. The Lean interpreter starts a parameterless `main` and uses its
+own storage checks. `--no-run-checks` controls the Rust interpreter.
+
+The compiler checks each [proof file](lean-mir.md) next to a loaded source
+module. A missing proof for `proof_assert` stops compilation. An invalid
+proof file also stops compilation when the module contains no assertions.
+The first use of a standard library module with proofs can take several
+minutes. Use `some-lang check --std` to build the checked modules in advance.
+The compiler reuses them on later runs. A custom `--std-root` selects a
+separate cache for that SDK.
+Proof files can execute Lean code on the host. Use trusted projects.
+
 Use `--meta-checks` to enable runtime ownership checks during expansion.
-The interpreter checks the target program by default. With `run`,
-`--no-run-checks` skips those runtime ownership checks. Static checks,
+The Rust interpreter checks the target program by default. With `run`,
+`--no-run-checks` skips those runtime ownership checks. Proof obligations,
 bounds checks, arithmetic checks, and instruction limits still apply.
 
 ## Files and projects

@@ -340,6 +340,18 @@ impl<'a> Module<'a> {
         self.ir.unreachable();
     }
 
+    fn proof_assert(&mut self, function: Value, condition: Value, span: crate::ids::Span) {
+        let pass = self.ir.block(function, "proof.pass");
+        let fail = self.ir.block(function, "proof.fail");
+        self.ir.branch(condition, pass, fail);
+        self.ir.position(fail);
+        self.abort(
+            crate::runtime::AbortReasonKind::ProofAssertion.message(),
+            span,
+        );
+        self.ir.position(pass);
+    }
+
     fn frame_cleanup(&mut self, id: BodyId, step: Value, types: &[TypeId]) -> Result<Value> {
         if let Some((_, f, _)) = self.frame_cleanups.get(&step) {
             return Ok(*f);

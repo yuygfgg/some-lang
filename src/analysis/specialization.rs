@@ -913,7 +913,27 @@ pub(crate) fn unify_subtype(
         | (TypeKind::Internal(_), TypeKind::Internal(_)) => sub == sup,
         (TypeKind::Integer(left), TypeKind::Integer(right)) => left == right,
         (TypeKind::Float(left), TypeKind::Float(right)) => left == right,
-        (TypeKind::Function(left), TypeKind::Function(right)) => left == right,
+        (TypeKind::Function(left), TypeKind::Function(right)) => {
+            if left == right {
+                return true;
+            }
+            let (Some(actual), Some(expected)) = (types.callable(*left), types.callable(*right))
+            else {
+                return false;
+            };
+            // Nested callbacks reverse the direction again at each parameter.
+            // Keep the same generic bindings for their parameters and result.
+            actual.parameters.len() == expected.parameters.len()
+                && actual
+                    .parameters
+                    .iter()
+                    .zip(&expected.parameters)
+                    .all(|(a, e)| {
+                        a.permits_vacancy_on_error == e.permits_vacancy_on_error
+                            && unify_subtype(e.passing_type, a.passing_type, types, bindings)
+                    })
+                && unify_subtype(actual.result, expected.result, types, bindings)
+        }
         (TypeKind::Tuple(left), TypeKind::Tuple(right)) => {
             left.len() == right.len()
                 && left

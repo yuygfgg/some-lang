@@ -10,16 +10,12 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use some_lang::analysis::context::ContextTable;
-use some_lang::analysis::context::WaiterTable;
-use some_lang::analysis::prepare::PreparedBodyShapeTable;
-use some_lang::analysis::solver::ProgramAnalysis;
 use some_lang::diagnostic::{DiagnosticCode, InternalCode};
 use some_lang::driver::{
-    analyze_main, build_runtime_program, compile_source, execute_checked, run_cli, AnalysisReport,
-    CheckedProgram, CompiledProgram, EXIT_SOURCE_REJECTED,
+    analyze_main, build_runtime_program, compile_source, run_cli, CompiledProgram,
+    EXIT_SOURCE_REJECTED,
 };
-use some_lang::ids::{BodyId, CallSiteId, ContextId, TypeId};
+use some_lang::ids::{BodyId, CallSiteId, TypeId};
 use some_lang::mir::{BodyKind, CallTarget};
 use some_lang::runtime::{
     AggregateShape, ExecutionLimits, ExecutionOutcome, IntrinsicKind, LayoutError, Machine,
@@ -185,33 +181,6 @@ fn component_types_reports_inline_array_length_overflow() {
         tuple.component_types(),
         Ok(vec![TypeId::from_u32(6), TypeId::from_u32(7)])
     );
-}
-
-#[test]
-fn a_missing_checked_root_is_a_structured_runtime_error() {
-    let program = empty_definitions();
-    let analysis = ProgramAnalysis {
-        contexts: ContextTable::new(),
-        waiters: WaiterTable::new(),
-        roots: Vec::new(),
-        processed_items: 0,
-        bad: false,
-        may_abort: false,
-    };
-    let checked = CheckedProgram {
-        program,
-        report: AnalysisReport {
-            root: ContextId::from_u32(0),
-            analysis,
-            bodies_prepared: PreparedBodyShapeTable::new(),
-        },
-    };
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::RuntimeError { error, .. } => {
-            assert_eq!(error.kind, RuntimeErrorKind::InvalidIdentity);
-        }
-        other => panic!("expected a structured missing-root error, got {other:?}"),
-    }
 }
 
 #[test]

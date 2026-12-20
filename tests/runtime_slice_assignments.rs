@@ -1,10 +1,31 @@
 //! An empty view retains its source without pinning sibling elements.
 
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/program.rs"]
 pub mod program;
 
 use some_lang::driver::{build_runtime_program, check_main};
 use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, Machine, ResourceErrorKind};
+
+fn rejected_by_both(source: &str, expected: ResourceErrorKind) {
+    let program = program::compile("live_slice.lang", source);
+    let body = program::body_id(&program, "main");
+    let runtime = build_runtime_program(&program);
+    assert!(
+        check_main(program, &Default::default()).is_err(),
+        "{source}"
+    );
+
+    // Exercise concrete loan checks independently of the static rejection.
+    let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
+    let outcome = machine.execute(body);
+    assert!(
+        matches!(&outcome, ExecutionOutcome::ResourceViolation { violation, .. }
+            if violation.kind == expected),
+        "{source}\n{outcome:?}"
+    );
+}
 
 #[test]
 fn overwriting_the_first_record_of_a_view_runs_each_hook_once() {
@@ -130,18 +151,88 @@ fn a_surviving_empty_half_still_blocks_relocation_of_the_inline_source() {
                 out::write_i64(len(&*{empty}) as i64);
             }}"
         );
-        let program = program::compile("live_empty_half.lang", &source);
-        let body = program::body_id(&program, "main");
-        let runtime = build_runtime_program(&program);
-        assert!(check_main(program, &Default::default()).is_err());
+        rejected_by_both(&source, ResourceErrorKind::MoveBlockedByLoan);
+    }
+}
 
-        // Exercise concrete loan checks independently of the static rejection.
-        let mut machine = Machine::new(&runtime, ExecutionLimits::unlimited());
-        let outcome = machine.execute(body);
-        assert!(
-            matches!(&outcome, ExecutionOutcome::ResourceViolation { violation, .. }
-                if violation.kind == ResourceErrorKind::MoveBlockedByLoan),
-            "{source}\n{outcome:?}"
+#[test]
+fn an_empty_range_has_no_element_access_even_when_reborrowed() {
+    for ty in ["[i64; 3]", "Array<i64>"] {
+        let program = format!(
+            "fn main() -> void {{
+                let @xs: {ty} = [1, 2, 3];
+                let view = &xs[1..];
+                let empty = &view[1..1];
+                xs[1] = 9;
+                if (len(empty) != 0) {{ abort(); }}
+                let parent = &mut xs[..];
+                let child = &mut parent[0..0];
+                parent[0] = 7;
+                if (len(&*child) != 0) {{ abort(); }}
+                let left = &mut xs[0..0];
+                let right = &mut xs[0..0];
+                if (len(&*left) + len(&*right) != 0) {{ abort(); }}
+                if (xs[0] != 7 || xs[1] != 9) {{ abort(); }}
+            }}"
         );
+        native::expect(
+            &program::checked("empty_ranges.lang", &program),
+            &[false, true],
+            0,
+            b"",
+        );
+    }
+}
+
+#[test]
+fn a_vacant_element_is_still_part_of_a_nonempty_range() {
+    for end in [1, 2] {
+        let source = format!(
+            "fn main() -> void {{
+                let @xs: Array<i64> = [1, 2, 3];
+                let old = move xs[0];
+                let view = &xs[..{end}];
+                xs[0] = 9;
+                let _ = len(view);
+            }}"
+        );
+        rejected_by_both(&source, ResourceErrorKind::SharedConflict);
+        program::run(
+            "outside_hole.lang",
+            &source.replace("xs[0] = 9", "xs[2] = 9"),
+        );
+    }
+}
+
+#[test]
+fn empty_views_pin_the_source_not_a_movable_array_handle() {
+    for loan in [
+        "let empty = &xs[..0];",
+        "let view = &xs[..]; let empty = &view[..0];",
+    ] {
+        let case = |ty: &str, init: &str, body: &str| {
+            format!("fn main() -> void {{ let @xs: {ty} = {init}; {loan} {body} }}")
+        };
+        let moved = "let moved = move xs; let _ = len(empty);";
+        let inline = case("[i64; 3]", "[1, 2, 3]", moved);
+        rejected_by_both(&inline, ResourceErrorKind::MoveBlockedByLoan);
+        let dynamic = case("Array<i64>", "[1, 2, 3]", moved);
+        program::run("moved_handle.lang", &dynamic);
+        rejected_by_both(
+            &dynamic.replace("let _ = len", "drop moved; let _ = len"),
+            ResourceErrorKind::ExternalSurvivor,
+        );
+        let resize = case(
+            "Array<i64>",
+            "array::<i64>()",
+            "push(&mut xs, 7); let _ = len(empty);",
+        );
+        rejected_by_both(&resize, ResourceErrorKind::MoveBlockedByLoan);
+        let released = case(
+            "Array<i64>",
+            "array::<i64>()",
+            "drop empty; push(&mut xs, 7);",
+        );
+        program::run("released_handle.lang", &released);
     }
 }

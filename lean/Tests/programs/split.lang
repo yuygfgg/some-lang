@@ -1,0 +1,37 @@
+fn fill(xs: &mut [i64], value: i64) -> void {
+    for (x in &mut *xs) { *x = value; }
+}
+
+fn assign(xs: &mut [i64], k: usize) -> void {
+    let (left, right) = split_at(move xs, k);
+    fill(move left, 8);
+    fill(move right, 9);
+}
+
+fn split_tail(k: usize) -> i64 {
+    let @a: [i64; 4] = [1, 2, 3, 4];
+    let pair = split_at(&mut a[1..], k);
+    pair.0[0] += 1;
+    pair.1[0] += 1;
+    pair.0[0] + pair.1[0]
+}
+
+fn endpoints(values: &mut [i64]) -> usize {
+    let (empty, all) = split_at(move values, 0);
+    let n = len(&*all);
+    let (prefix, suffix) = split_at(move all, n);
+    len(&*empty) + len(&*prefix) + len(&*suffix)
+}
+
+fn main() -> void {
+    let @a: [i64; 4] = [1, 2, 3, 4];
+    assign(&mut a[1..], 1);
+    if (a[0] != 1 || a[1] != 8 || a[2] != 9 || a[3] != 9) { abort(); }
+    assign(&mut a[..], 4);
+    if (a[0] != 8 || a[3] != 8) { abort(); }
+    assign(&mut a[..], 0);
+    if (a[0] != 9 || a[3] != 9) { abort(); }
+    if (endpoints(&mut a[2..2]) != 0) { abort(); }
+    if (endpoints(&mut a[..]) != 4) { abort(); }
+    if (split_tail(2) != 8) { abort(); }
+}

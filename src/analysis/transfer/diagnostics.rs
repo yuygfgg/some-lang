@@ -613,12 +613,14 @@ pub(super) fn operation_failure(
                 _ => FailureReason::new(Code::InvalidTransfer, "cannot construct this value because a component cannot be transferred safely"),
             }
         }
-        OperationKind::Unary { .. }
+        OperationKind::ProofAssert { .. }
+        | OperationKind::Unary { .. }
         | OperationKind::Binary { .. }
         | OperationKind::Convert { .. } => {
             FailureReason::new(Code::UninitializedValue, "the operand must be initialized and readable before evaluating this expression")
         }
-        OperationKind::CheckPlace(_)
+        OperationKind::ProofStart { .. }
+        | OperationKind::CheckPlace(_)
         | OperationKind::StorageLive(_)
         | OperationKind::Constant { .. }
         | OperationKind::Cleanup { .. } => FailureReason::new(Code::MissingPermission, "cannot establish live storage for this value"),

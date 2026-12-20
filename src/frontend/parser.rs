@@ -2309,6 +2309,14 @@ impl Parser {
                 }
             }
             TokenKind::LParen => self.parse_tuple_or_paren_expr(start),
+            TokenKind::Keyword(Keyword::ProofAssert) => {
+                self.bump();
+                let condition = self.parse_condition();
+                Expr {
+                    kind: ExprKind::ProofAssert(Box::new(condition)),
+                    span: self.span_from(start.start),
+                }
+            }
             TokenKind::Keyword(Keyword::Unsafe) => {
                 self.bump();
                 let block = self.parse_block();

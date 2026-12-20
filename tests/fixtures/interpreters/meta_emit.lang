@@ -1,0 +1,16 @@
+import /meta as m;
+
+fn main() -> void {
+    let input = m::text("value: i64");
+    let name = m::slice(&input, 0, 5);
+    let @out = m::text("");
+    for (i in 0..16) {
+        m::emit(&mut out, "let ");
+        m::emit(&mut out, &name);
+        m::emit(&mut out, " = ");
+        m::emit(&mut out, &name);
+        m::emit(&mut out, " + 1;\n");
+    }
+    let code = m::bytes(&out);
+    if (len(code) != 368 || code[4] != 118 || code[367] != 10) { abort(); }
+}

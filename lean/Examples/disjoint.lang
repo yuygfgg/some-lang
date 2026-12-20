@@ -1,0 +1,14 @@
+fn swap_ends(a: i64, b: i64, c: i64) -> [i64; 3] {
+    let @xs: [i64; 3] = [a, b, c];
+    let left = &mut xs[..1];
+    let right = &mut xs[1..];
+    let first = left[0];
+    left[0] = right[1];
+    right[1] = first;
+    move xs
+}
+
+fn main() -> void {
+    let result = swap_ends(-2, 5, 8);
+    if (result[0] != 8 || result[1] != 5 || result[2] != -2) { abort(); }
+}

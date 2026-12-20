@@ -103,6 +103,250 @@ fn a_borrow_uses_the_bounds_captured_at_creation() {
 }
 
 #[test]
+fn shared_reborrows_keep_the_original_coordinate_system() {
+    let source = "
+        import /fmt/raw as out;
+        fn edit(@lo: usize, hi: usize) -> void {
+            let @xs: [i64; 5] = [10, 20, 30, 40, 50];
+            let view = &xs[lo..hi];
+            let copy = view;
+            lo += 1;
+            let tail = &copy[1..];
+            let saved = &tail[0];
+            xs[hi] = 9;
+            out::write_i64(*saved);
+        }
+        fn main() -> void { edit(1, 4); }";
+    for program in [source.to_owned(), source.replace("[i64; 5]", "Array<i64>")] {
+        assert_eq!(run("after_tail.lang", &program), b"30");
+        let before = program.replace("xs[hi]", "xs[lo - 1]");
+        assert_eq!(run("before_tail.lang", &before), b"30");
+        rejects("at_tail.lang", &program.replace("xs[hi]", "xs[lo]"));
+        // A copy that outlives the write still protects its complete range.
+        rejects(
+            "live_copy.lang",
+            &before.replace("*saved", "*saved + copy[0]"),
+        );
+        let live_tail = program.replace("*saved", "*saved + tail[1]");
+        assert_eq!(run("live_tail.lang", &live_tail), b"70");
+        rejects(
+            "inside_tail.lang",
+            &live_tail.replace("xs[hi]", "xs[hi - 1]"),
+        );
+    }
+
+    // Proving a disjoint write cannot remove an earlier bounds check.
+    let bad = program::checked(
+        "empty_tail.lang",
+        &source.replace("edit(1, 4)", "edit(3, 4)"),
+    );
+    let (outcome, _) = program::inspect(&bad, |_| ());
+    assert!(
+        matches!(outcome, some_lang::runtime::ExecutionOutcome::Aborted { reason, .. }
+        if reason.kind == some_lang::runtime::AbortReasonKind::BoundsFailure)
+    );
+
+    let aliased = format!(
+        "fn reset(p: &mut usize) -> void {{ *p = 2; }} {}",
+        source
+            .replace("lo += 1;", "reset(&mut lo);")
+            .replace("xs[hi]", "xs[lo]")
+    );
+    rejects("changed_index.lang", &aliased);
+}
+
+#[test]
+fn a_shared_view_cannot_reuse_another_instances_offset() {
+    let joined = "
+        fn edit(flag: bool) -> void {
+            let @xs: [i64; 3] = [1, 2, 3];
+            let view = if (flag) { &xs[..2] } else { &xs[1..] };
+            let saved = &view[1];
+            xs[2] = 9;
+            let _ = *saved;
+        }
+        fn main() -> void { edit(true); edit(false); }";
+    rejects("second_origin.lang", joined);
+    rejects("first_origin.lang", &joined.replace("xs[2]", "xs[1]"));
+    let reassigned = joined.replace(
+        "let view = if (flag) { &xs[..2] } else { &xs[1..] };",
+        "let @view = &xs[..2]; view = &xs[1..];",
+    );
+    rejects("reassigned.lang", &reassigned);
+
+    // On iteration one, the previous instance of the item loan still names xs[0].
+    let repeated = "
+        fn main() -> void {
+            let @xs: [i64; 3] = [1, 2, 3];
+            let @saved = &xs[2];
+            for (i in 0..2) {
+                let view = &xs[i..];
+                let item = &view[0];
+                if (i > 0) { xs[0] = 9; }
+                let _ = *saved;
+                saved = item;
+            }
+        }";
+    rejects("prior_iteration.lang", repeated);
+}
+
+#[test]
+fn empty_views_keep_storage_live_without_borrowing_any_element() {
+    for ty in ["[i64; 3]", "Array<i64>"] {
+        for view in [
+            "let empty = &a[1..1];",
+            "let whole = &mut a[..]; let empty = &mut whole[..0];",
+            "let (empty, rest) = split_at(&mut a[..], 0); drop rest;",
+            "let (rest, empty) = split_at(&mut a[..], 3); drop rest;",
+        ] {
+            let source = |operation: &str| {
+                format!(
+                    "fn main() -> void {{
+                        let @a: {ty} = [1, 2, 3];
+                        {view}
+                        {operation}
+                        if (len(&*empty) != 0) {{ abort(); }}
+                    }}"
+                )
+            };
+            for edit in ["a[1] = 8;", "let _ = move a[1];", "drop a[1];"] {
+                run("empty_view.lang", &source(edit));
+            }
+            rejects("drop_storage.lang", &source("drop a;"));
+            rejects("replace_storage.lang", &source("a = [4, 5, 6];"));
+            if ty == "Array<i64>" {
+                rejects("grow_storage.lang", &source("push(&mut a, 4);"));
+            } else {
+                rejects("move_storage.lang", &source("let moved = move a;"));
+            }
+        }
+    }
+}
+
+#[test]
+fn element_extraction_checks_the_captured_interval_and_keeps_the_hole() {
+    for edit in ["drop a[i];", "let _ = move a[i];"] {
+        let source = format!(
+            "fn take(i: usize) -> void {{
+                let a: [i64; 3] = [1, 2, 3];
+                let view = &a[..i];
+                {edit}
+                if (len(&*view) != i) {{ abort(); }}
+            }}
+            fn main() -> void {{ take(1); }}"
+        );
+        run("outside_view.lang", &source);
+        rejects("overlap.lang", &source.replace("a[..i]", "a[..i + 1]"));
+        rejects(
+            "hole.lang",
+            &source.replace(edit, &format!("{edit} let _ = a[i];")),
+        );
+    }
+}
+
+#[test]
+fn split_loans_keep_the_input_offset_and_original_boundary() {
+    let source = "
+        fn edit(@k: usize) -> void {
+            let @a: [i64; 5] = [1, 2, 3, 4, 5];
+            let (head, tail) = split_at(&mut a[1..4], k);
+            drop tail;
+            k += 1;
+            a[k] = 9;
+            if (head[0] != 2) { abort(); }
+        }
+        fn main() -> void { edit(1); edit(2); }";
+    run("after_head.lang", source);
+    rejects("inside_head.lang", &source.replace("a[k]", "a[k - 1]"));
+    let suffix = source
+        .replace("drop tail", "drop head")
+        .replace("a[k]", "a[k - 1]")
+        .replace("head[0] != 2", "len(&*tail) != 4 - k");
+    run("before_tail.lang", &suffix);
+    rejects("inside_tail.lang", &suffix.replace("a[k - 1]", "a[k]"));
+    rejects(
+        "both_live.lang",
+        &source
+            .replace("drop tail;", "")
+            .replace("head[0]", "head[0] + tail[0]"),
+    );
+}
+
+#[test]
+fn split_outputs_keep_their_regions_until_the_descriptor_changes() {
+    for reborrow in [
+        "let view = &tail[..];",
+        "let view = &*tail;",
+        "let (rest, view) = split_at(move tail, 0); drop rest;",
+    ] {
+        let source = format!(
+            "fn main() -> void {{
+                let @a: Array<i64> = [1, 2, 3];
+                let (first, tail) = split_at(&mut a[..], 3);
+                drop first;
+                {reborrow}
+                a[1] = 9;
+                if (len(&*view) != 0) {{ abort(); }}
+            }}"
+        );
+        run("empty_tail.lang", &source);
+        rejects("live_tail.lang", &source.replace("a[..], 3", "a[..], 1"));
+    }
+
+    let replaced = "
+        fn main() -> void {
+            let @a: Array<i64> = [1, 2, 3];
+            let @pair = split_at(&mut a[..], 0);
+            pair.0 = move pair.1;
+            let whole = move pair.0;
+            let view = &whole[..];
+            if (view[1] != 2) { abort(); }
+        }";
+    run("new_descriptor.lang", replaced);
+    rejects(
+        "stale_descriptor.lang",
+        &replaced.replace("if (", "a[1] = 9; if ("),
+    );
+}
+
+#[test]
+fn a_suffix_cannot_reuse_the_length_of_a_replaced_array() {
+    let source = "
+        fn edit(larger: bool) -> void {
+            let @a: Array<i64> = [1, 2, 3];
+            if (larger) { a = [1, 2, 3, 4]; }
+            let (first, tail) = split_at(&mut a[..], 3);
+            drop first;
+            a[3] = 9;
+            let _ = len(&*tail);
+        }
+        fn main() -> void { edit(true); }";
+    rejects("replaced_array.lang", source);
+    rejects(
+        "grown_array.lang",
+        &source.replace("a = [1, 2, 3, 4];", "push(&mut a, 4);"),
+    );
+}
+
+#[test]
+fn nested_empty_views_do_not_release_the_containing_element() {
+    for view in [
+        "let empty = &rows[0][..0];",
+        "let (empty, rest) = split_at(&mut rows[0][..], 0); drop rest;",
+    ] {
+        let source = format!(
+            "fn main() -> void {{
+                let @rows: [[i64; 2]; 2] = [[1, 2], [3, 4]];
+                {view}
+                rows[0] = [5, 6];
+                if (len(&*empty) != 0) {{ abort(); }}
+            }}"
+        );
+        rejects("replace_row.lang", &source);
+    }
+}
+
+#[test]
 fn disjoint_elements_can_cross_a_call_without_losing_vacancies() {
     let source = r#"
         import /fmt/raw as out;

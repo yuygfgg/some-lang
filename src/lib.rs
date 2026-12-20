@@ -9,6 +9,7 @@ pub mod driver;
 pub mod dump;
 pub mod frontend;
 pub mod ids;
+pub mod lean;
 pub mod mir;
 pub mod native;
 mod package;

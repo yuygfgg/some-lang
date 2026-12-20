@@ -205,6 +205,8 @@ impl std::error::Error for RuntimeError {}
 pub enum AbortReasonKind {
     /// An explicit `Abort` terminator.
     SourceAbort,
+    /// A checked proof assertion evaluated to false.
+    ProofAssertion,
     /// Checked integer arithmetic overflowed.
     ArithmeticOverflow,
     /// Integer division or remainder by zero.
@@ -224,6 +226,7 @@ impl AbortReasonKind {
     pub const fn message(self) -> &'static str {
         match self {
             AbortReasonKind::SourceAbort => "source abort",
+            AbortReasonKind::ProofAssertion => "proof assertion failed",
             AbortReasonKind::ArithmeticOverflow => "integer overflow",
             AbortReasonKind::DivisionByZero => "division by zero",
             AbortReasonKind::InvalidShift => "invalid shift count",

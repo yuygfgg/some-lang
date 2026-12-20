@@ -1,0 +1,60 @@
+struct Batch { data: Array<i64>; }
+struct Cell { item: Box<i64>; }
+
+fn positives(xs: &[i64]) -> Array<i64> {
+    let @out = array::<i64>();
+    for (x in xs) {
+        if (*x > 0) { push(&mut out, *x); }
+    }
+    move out
+}
+
+fn accumulate(xs: &[i64]) -> i64 {
+    let @a = positives(xs);
+    for (x in &mut a[..]) { *x += 1; }
+    let _ = remove(&mut a, 0);
+    let @sum = 0;
+    for (x in move a) { sum += x; }
+    sum
+}
+
+fn mutate(xs: &mut Array<i64>) -> i64 {
+    push(&mut *xs, 2);
+    let head = remove(&mut *xs, 0);
+    clear(&mut *xs);
+    push(&mut *xs, head + 1);
+    head
+}
+
+fn unwrapped(n: i64) -> i64 {
+    let @b = boxed(n);
+    *b += 1;
+    unbox(move b)
+}
+
+fn transfer(n: i64) -> i64 {
+    let @owner = Batch { data: [n, 3, 4] };
+    let slice = &mut owner.data[1..];
+    let next = move owner;
+    slice[0] = 9;
+    drop slice;
+    next.data[0] + next.data[1]
+}
+
+fn move_box(n: i64) -> i64 {
+    let @owner = Cell { item: boxed(n) };
+    let view = &mut *owner.item;
+    let next = move owner;
+    *view += 2;
+    drop view;
+    *next.item
+}
+
+fn main() -> void {
+    if (accumulate(&[12, -2, 7, 0, 9]) != 18) { abort(); }
+    let @items: Array<i64> = [10, 20];
+    if (mutate(&mut items) != 10) { abort(); }
+    if (len(&items[..]) != 1 || items[0] != 11) { abort(); }
+    if (unwrapped(9) != 10) { abort(); }
+    if (transfer(8) != 17 || move_box(2) != 4) { abort(); }
+}

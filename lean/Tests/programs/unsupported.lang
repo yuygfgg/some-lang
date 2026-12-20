@@ -1,0 +1,14 @@
+fn alias(xs: &[i64]) -> &[i64] { xs }
+
+fn maybe(flag: bool) -> i64 {
+    if (flag) {
+        let value: [i64; 2] = [1, 2];
+        let view = alias(&value[..]);
+        view[1]
+    } else { 0 }
+}
+
+fn main() -> void {
+    if (maybe(true) != 2) { abort(); }
+    if (maybe(false) != 0) { abort(); }
+}

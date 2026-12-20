@@ -46,7 +46,7 @@ fn clang_for(config: &Path) -> Result<PathBuf, String> {
 }
 
 // Keep SDK paths relative so manifests, module imports and CMake use the same tree.
-fn sdk_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -55,7 +55,7 @@ fn sdk_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
         let kind = entry.file_type()?;
         if kind.is_dir() && name != OsStr::new("build") {
-            sdk_files(&entry.path(), files)?;
+            collect_files(&entry.path(), files)?;
         } else if kind.is_file() {
             files.push(entry.path());
         }
@@ -83,7 +83,7 @@ fn bundle_std() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=std");
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("std");
     let mut files = Vec::new();
-    sdk_files(&root, &mut files)?;
+    collect_files(&root, &mut files)?;
     files.sort();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut table = format!("{{\nstatic FILES: [(&str, Asset); {}] = [\n", files.len());
@@ -117,8 +117,108 @@ fn bundle_std() -> std::io::Result<()> {
     std::fs::write(out.join("std_files.rs"), table)
 }
 
+// Generated proof modules depend on the compiler that constructs their MIR,
+// the Lean semantics, and the toolchain that reads their object files.
+fn proof_compiler_id() -> std::io::Result<()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    for (kind, dir, extra) in [
+        (
+            "LOGIC",
+            "lean/SomeLang",
+            &[
+                "lean/lean-toolchain",
+                "lean/SomeLang.lean",
+                "lean/ffi/abi.c",
+            ][..],
+        ),
+        ("COMPILER", "src", &["Cargo.lock", "build.rs"][..]),
+    ] {
+        let mut files: Vec<_> = extra.iter().map(PathBuf::from).collect();
+        println!("cargo:rerun-if-changed={dir}");
+        collect_files(Path::new(dir), &mut files)?;
+        files.sort();
+        let mut digest = DefaultHasher::new();
+        for file in files {
+            if file.extension() == Some(OsStr::new("md")) {
+                continue;
+            }
+            file.hash(&mut digest);
+            std::fs::read(file)?.hash(&mut digest);
+        }
+        println!(
+            "cargo:rustc-env=SOME_PROOF_{kind}_ID={:016x}",
+            digest.finish()
+        );
+    }
+    Ok(())
+}
+
+fn build_lean() -> Result<(), String> {
+    let project = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("lean");
+    for file in [
+        "lean-toolchain",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "ffi/abi.c",
+        "SomeLang.lean",
+        "SomeLang",
+    ] {
+        println!("cargo:rerun-if-changed=lean/{file}");
+    }
+    println!("cargo:rerun-if-env-changed=LEAN_NUM_THREADS");
+    let lean = Command::new("lean")
+        .current_dir(&project)
+        .arg("--print-prefix")
+        .output()
+        .map_err(|e| format!("cannot locate Lean: {e}"))?;
+    if !lean.status.success() {
+        return Err(String::from_utf8_lossy(&lean.stderr).into_owned());
+    }
+    let status = Command::new("lake")
+        .current_dir(&project)
+        .env(
+            "LEAN_NUM_THREADS",
+            env::var_os("LEAN_NUM_THREADS").unwrap_or_else(|| "1".into()),
+        )
+        .args(["build", "SomeLang:shared"])
+        .status()
+        .map_err(|e| format!("cannot build the Lean runtime: {e}"))?;
+    if !status.success() {
+        return Err(format!("building the Lean runtime failed with {status}"));
+    }
+    let lib = project.join(".lake/build/lib");
+    // A separate `lake clean` can invalidate an otherwise fresh Cargo build.
+    let runtime = format!(
+        "{}someLang_SomeLang{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    );
+    for file in [
+        runtime.as_str(),
+        "lean/SomeLang.olean",
+        "lean/SomeLang/Host.olean",
+    ] {
+        println!("cargo:rerun-if-changed={}", lib.join(file).display());
+    }
+    println!("cargo::metadata=libdir={}", lib.display());
+    println!(
+        "cargo:rustc-env=SOME_LEAN_MODULES={}",
+        lib.join("lean").display()
+    );
+    println!(
+        "cargo:rustc-env=SOME_LEAN_SYSROOT={}",
+        String::from_utf8_lossy(&lean.stdout).trim()
+    );
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=dylib=someLang_SomeLang");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=build.rs");
+    build_lean()?;
+    proof_compiler_id().map_err(|e| e.to_string())?;
     bundle_std().map_err(|e| format!("cannot bundle standard library: {e}"))?;
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return Ok(());

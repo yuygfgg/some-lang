@@ -1,9 +1,11 @@
 //! SDK selection for one compilation. Only the standalone compiler supplies a
 //! bundle. The editor always resolves modules against its configured directory.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::PackageSource;
 
@@ -60,6 +62,27 @@ impl Bundle {
 pub(crate) struct Sdk {
     pub root: PathBuf,
     pub bundle: Option<&'static Bundle>,
+    pub(super) exports: Arc<BTreeMap<String, PathBuf>>,
+}
+
+impl std::fmt::Debug for Sdk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sdk")
+            .field("root", &self.root)
+            .field("bundled", &self.explicit_root().is_none())
+            .finish()
+    }
+}
+
+/// Check the exact spelling on case-insensitive volumes. Report broken
+/// symbolic links to the reader instead of ignoring a declared input.
+pub(crate) fn adjacent(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Ok(true),
+        Ok(_) => Ok(path.canonicalize()?.file_name() == path.file_name()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 impl Sdk {
@@ -74,6 +97,7 @@ impl Sdk {
         Self {
             root: root.canonicalize().unwrap_or_else(|_| root.to_owned()),
             bundle: None,
+            exports: Default::default(),
         }
     }
 
@@ -86,6 +110,7 @@ impl Sdk {
             None => Self {
                 root: BUILTIN.root.into(),
                 bundle: Some(&BUILTIN),
+                exports: Default::default(),
             },
             Some(root) => {
                 // The CLI also accepts partial SDKs that omit the prelude.
@@ -105,9 +130,49 @@ impl Sdk {
         }
     }
 
+    pub fn explicit_root(&self) -> Option<&Path> {
+        match self.source() {
+            PackageSource::Bundled(_) => None,
+            _ => Some(&self.root),
+        }
+    }
+
+    /// Use one source for a library, its proof and its concrete fixtures.
+    /// A missing member of the bundled SDK must not fall back to the checkout.
+    pub fn bundled(&self, path: &Path) -> Option<&'static Bundle> {
+        self.bundle.filter(|bundle| {
+            let root = Path::new(bundle.root);
+            path.starts_with(root) && (self.root == root || !path.starts_with(&self.root))
+        })
+    }
+
+    pub fn has_file(&self, path: &Path) -> io::Result<bool> {
+        match self.bundled(path) {
+            Some(bundle) => Ok(bundle.contains(path)),
+            None => adjacent(path),
+        }
+    }
+
+    pub fn text(&self, path: &Path) -> io::Result<Cow<'static, str>> {
+        match self.bundled(path) {
+            Some(bundle) => bundle
+                .text(&self.module_path(path)?)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| io::ErrorKind::InvalidData.into()),
+            None => std::fs::read_to_string(path).map(Cow::Owned),
+        }
+    }
+
+    pub fn exports(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.exports
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_path()))
+    }
+
     pub fn prelude(&self, member: &str) -> PathBuf {
         let path = self.root.join(member);
         match self.bundle {
+            Some(bundle) if self.root == Path::new(bundle.root) => path,
             Some(bundle) => path
                 .canonicalize()
                 .unwrap_or_else(|_| Path::new(bundle.root).join(member)),
@@ -116,7 +181,7 @@ impl Sdk {
     }
 
     pub fn module_path(&self, path: &Path) -> io::Result<PathBuf> {
-        if let Some(bundle) = self.bundle {
+        if let Some(bundle) = self.bundled(path) {
             let root = Path::new(bundle.root);
             if let Ok(relative) = path.strip_prefix(root) {
                 let canonical = super::member(root, relative).map_err(io::Error::other)?;

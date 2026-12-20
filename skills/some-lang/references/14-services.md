@@ -334,4 +334,4 @@ its stream after its last response. If the accept loop returns an error,
 the scope waits for the remaining connections. Read and write deadlines
 bound each socket wait.
 
-[Previous chapter](13-projects.md) · [Back to contents](../SKILL.md)
+[Previous chapter](13-projects.md) · [Next chapter · Program Proofs with Lean](15-proofs.md) · [Contents](../SKILL.md)

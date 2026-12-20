@@ -1,0 +1,44 @@
+struct Pair { first: i64; second: i64; }
+
+fn swap(x: &mut i64, y: &mut i64) -> void {
+    let old = move *x;
+    *x = *y;
+    *y = old;
+}
+
+fn put(x: &mut i64, n: i64) -> i64 {
+    let old = move *x;
+    *x = n;
+    old
+}
+
+fn forward(x: &mut i64, n: i64) -> i64 {
+    put(move x, n)
+}
+
+fn first_two(xs: &mut [i64; 3]) -> void {
+    swap(&mut (*xs)[0], &mut (*xs)[1]);
+}
+
+fn rotate(p: &mut Pair) -> void {
+    let second = (*p).second;
+    let old = forward(&mut (*p).first, second);
+    (*p).second = old;
+}
+
+fn main() -> void {
+    let @a = 4;
+    let @b = 9;
+    swap(&mut a, &mut b);
+    if (a != 9 || b != 4) { abort(); }
+    let @xs: [i64; 3] = [a, b, 0];
+    first_two(&mut xs);
+    if (xs[0] != 4 || xs[1] != 9 || xs[2] != 0) { abort(); }
+    let @p = Pair { first: 12, second: 17 };
+    rotate(&mut p);
+    if (p.first != 17 || p.second != 12) { abort(); }
+    let guard = &mut a;
+    let old = put(&mut *guard, b);
+    *guard += 1;
+    if (old != 9 || a != 5) { abort(); }
+}

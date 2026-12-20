@@ -1,0 +1,9 @@
+fn increment(x: i64) -> i64 { x + 1 }
+
+fn twice(x: i64) -> i64 {
+    increment(increment(x))
+}
+
+fn main() -> void {
+    if (twice(40) != 42) { abort(); }
+}

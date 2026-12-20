@@ -8,8 +8,10 @@
 mod destruction;
 #[cfg(unix)]
 mod foreign;
+mod inputs;
 mod services;
 mod tasks;
+pub use inputs::EntryValue;
 pub use services::HostServices;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -296,8 +298,6 @@ pub struct Machine<'a> {
     byte_constants: BTreeMap<ConstantId, ProgramConstant>,
     matrix_locations: BTreeMap<DomainInstanceId, MatrixLocation>,
     source_cell_loans: BTreeMap<LoanInstanceId, SourceCellLoan>,
-    /// Empty split views own a descriptor until their last descendant loan ends.
-    slice_descriptors: BTreeMap<LoanInstanceId, CellId>,
     /// Incoming values held across user calls that destroy a Store destination.
     staged_stores: BTreeMap<ActivationId, RuntimeValue>,
     instructions: u64,
@@ -348,7 +348,6 @@ impl<'a> Machine<'a> {
             byte_constants: BTreeMap::new(),
             matrix_locations: BTreeMap::new(),
             source_cell_loans: BTreeMap::new(),
-            slice_descriptors: BTreeMap::new(),
             staged_stores: BTreeMap::new(),
             instructions: 0,
             observing: false,
@@ -379,7 +378,7 @@ impl<'a> Machine<'a> {
     /// The final activation and storage remain available for inspection until
     /// the next execution. Each execution has its own budget and trace.
     pub fn execute(&mut self, entry: BodyId) -> ExecutionOutcome {
-        self.execute_internal(entry, false, &mut |_| None)
+        self.execute_internal(entry, None, false, &mut |_| None)
     }
 
     /// Execute one body, invoking a read-only boundary hook before every step.
@@ -391,7 +390,7 @@ impl<'a> Machine<'a> {
     where
         F: FnMut(&Machine<'a>),
     {
-        self.execute_internal(entry, true, &mut |machine| {
+        self.execute_internal(entry, None, true, &mut |machine| {
             boundary(machine);
             None
         })
@@ -403,19 +402,22 @@ impl<'a> Machine<'a> {
     where
         F: FnMut(&Machine<'a>) -> Option<ActivationId>,
     {
-        self.execute_internal(entry, true, &mut select)
+        self.execute_internal(entry, None, true, &mut select)
     }
 
     fn execute_internal<F>(
         &mut self,
         entry: BodyId,
+        inputs: Option<&[EntryValue]>,
         observing: bool,
         boundary: &mut F,
     ) -> ExecutionOutcome
     where
         F: FnMut(&Machine<'a>) -> Option<ActivationId>,
     {
-        if self.tasks.current.is_some() {
+        // A cell limit can interrupt the first activation before the root
+        // task starts. Discard that partial frame on the next execution too.
+        if self.next_activation.next_raw() != 0 {
             let mut next = if self.trace.is_enabled() {
                 Self::new(self.program, self.limits)
             } else {
@@ -430,13 +432,15 @@ impl<'a> Machine<'a> {
         self.observing = observing;
         self.storage.max_cells = self.limits.max_cells.unwrap_or(u64::MAX);
         if let Some(limit) = self.limits.max_instructions {
-            if limit == 0 {
+            if limit == 0 && inputs.is_none() {
                 let point = ProgramPoint::new(BlockId::from_u32(0), 0);
                 return self.outcome_incomplete(ExecutionLimit::Instructions, point);
             }
         }
         let activation = match self
+            .program
             .body_bindings(entry, &[])
+            .map_err(InterpreterError::from)
             .and_then(|bindings| self.make_activation(entry, bindings))
         {
             Ok(activation) => activation,
@@ -445,6 +449,11 @@ impl<'a> Machine<'a> {
             }
         };
         self.tasks.start_root(activation.id);
+        if let Some(inputs) = inputs {
+            if let Err(error) = self.install_inputs(&activation, inputs) {
+                return self.outcome_error(error, activation.point);
+            }
+        }
         self.activations.push(activation);
         loop {
             if self.deadline.is_some_and(|end| Instant::now() >= end) {
@@ -576,7 +585,10 @@ impl<'a> Machine<'a> {
     }
 
     fn record_loan_site(&mut self, loan: LoanInstanceId, output: LoanOutput) {
-        let activation = self.activations.last().expect("executing MIR instruction");
+        // Entry inputs receive loans before any MIR point executes.
+        let Some(activation) = self.activations.last() else {
+            return;
+        };
         self.loans
             .set_site(loan, activation.body, activation.point, output);
         if activation.observed_layout != 0 {
@@ -584,33 +596,6 @@ impl<'a> Machine<'a> {
                 .origin_layouts
                 .insert(loan, activation.observed_layout);
         }
-    }
-
-    fn body_bindings(&self, body_id: BodyId, arguments: &[TypeId]) -> ExecResult<TypeSubstitution> {
-        let signature = self
-            .program
-            .body(body_id)
-            .and_then(|body| self.program.signatures.get(body.signature))
-            .ok_or_else(|| {
-                RuntimeError::new(
-                    RuntimeErrorKind::UnknownBody,
-                    format!("missing signature for body {body_id}"),
-                )
-            })?;
-        if signature.generic_params.len() != arguments.len() {
-            return Err(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                format!("wrong type argument count for body {body_id}"),
-            )
-            .into());
-        }
-        Ok(TypeSubstitution::from_pairs(
-            signature
-                .generic_params
-                .iter()
-                .copied()
-                .zip(arguments.iter().copied()),
-        ))
     }
 
     fn has_binding(&self, body: BodyId) -> bool {
@@ -748,6 +733,18 @@ impl<'a> Machine<'a> {
         operation: &Operation,
     ) -> ExecResult<()> {
         match &operation.kind {
+            OperationKind::ProofStart { .. } => Ok(()),
+            OperationKind::ProofAssert { condition, .. } => {
+                if self.operand_bool(index, *condition)? {
+                    Ok(())
+                } else {
+                    let kind = AbortReasonKind::ProofAssertion;
+                    Err(InterpreterError::Abort {
+                        reason: AbortReason::new(kind, kind.message()),
+                        span: operation.source.primary,
+                    })
+                }
+            }
             OperationKind::StorageLive(local) => {
                 let cell = self.local_cell(index, *local)?;
                 self.storage.mark_live(cell)?;
@@ -1050,6 +1047,7 @@ impl<'a> Machine<'a> {
                 .target
                 .cells()
                 .iter()
+                .chain(&loan.address_requirements)
                 .filter_map(|cell| first_root.get(cell).copied())
                 .min();
             let Some(target_root) = target_root else {
@@ -1235,6 +1233,22 @@ impl<'a> Machine<'a> {
                 ))
             })?;
         Ok(cell)
+    }
+
+    fn root_place(&self, cell: CellId) -> ExecResult<PlaceRef> {
+        let entry = self.storage.cell(cell).ok_or_else(|| {
+            RuntimeError::new(RuntimeErrorKind::InvalidIdentity, "root storage is missing")
+        })?;
+        Ok(PlaceRef {
+            ty: entry.ty,
+            cell,
+            allocation: entry.allocation,
+            footprint: self.storage.inline_footprint(cell),
+            authority: BTreeSet::new(),
+            read_only: false,
+            sequence: None,
+            temporary: false,
+        })
     }
 
     fn resolve_place(
@@ -1469,7 +1483,16 @@ impl<'a> Machine<'a> {
                         });
                     }
                     let cells = source.cells[start_position..end_position].to_vec();
-                    let next_cell = cells.first().copied().unwrap_or(source.handle_cell);
+                    let handle_cell = if cells.is_empty() {
+                        self.empty_slice_handle(
+                            &source.source,
+                            source.allocation,
+                            source.element_ty,
+                        )?
+                    } else {
+                        source.handle_cell
+                    };
+                    let next_cell = cells.first().copied().unwrap_or(handle_cell);
                     sequence = Some(SequenceRef {
                         allocation: source.allocation,
                         cells,
@@ -1478,7 +1501,7 @@ impl<'a> Machine<'a> {
                             ..source.source
                         },
                         element_ty: source.element_ty,
-                        handle_cell: source.handle_cell,
+                        handle_cell,
                     });
                     next_cell
                 }
@@ -1519,47 +1542,6 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn layout_bindings(&self, ty: TypeId) -> ExecResult<TypeSubstitution> {
-        let Some(TypeKind::Nominal {
-            definition,
-            arguments,
-        }) = self.types.get(ty)
-        else {
-            return Err(RuntimeError::new(
-                RuntimeErrorKind::InvalidLayout,
-                "expected a nominal aggregate type",
-            )
-            .into());
-        };
-        let parameters = self.program.layouts.parameters(*definition);
-        if parameters.len() != arguments.len() {
-            return Err(RuntimeError::new(
-                RuntimeErrorKind::InvalidLayout,
-                format!("wrong number of layout parameters for {definition}"),
-            )
-            .into());
-        }
-        Ok(TypeSubstitution::from_pairs(
-            parameters.iter().copied().zip(arguments.iter().copied()),
-        ))
-    }
-
-    fn record_shape(
-        &mut self,
-        layout: &super::program::RecordLayout,
-        ty: TypeId,
-    ) -> ExecResult<AggregateShape> {
-        let bindings = self.layout_bindings(ty)?;
-        Ok(AggregateShape::Record {
-            definition: layout.definition,
-            fields: layout
-                .fields
-                .iter()
-                .map(|field| (field.field, self.types.substitute(field.ty, &bindings)))
-                .collect(),
-        })
-    }
-
     /// Materialize a vacant aggregate local's component skeleton on first use.
     ///
     /// Lowering permits component-wise initialization of `let @r: R;` without
@@ -1595,7 +1577,10 @@ impl<'a> Machine<'a> {
                 definition,
                 arguments: _,
             }) => match self.program.layouts.record(*definition) {
-                Some(layout) => self.record_shape(layout, ty)?,
+                Some(_) => self
+                    .program
+                    .layouts
+                    .aggregate_shape(&mut self.types, ty, None)?,
                 None => return Ok(()),
             },
             _ => return Ok(()),
@@ -1713,6 +1698,24 @@ impl<'a> Machine<'a> {
                 format!("subslice projection on non-sequence cell {base} at {span:?}"),
             ))),
         }
+    }
+
+    /// Inline storage moves with its owner. An Array handle can move while
+    /// the backing store stays in place. Neither case borrows an element.
+    fn empty_slice_handle(
+        &mut self,
+        source: &SliceSource,
+        allocation: AllocationId,
+        element: TypeId,
+    ) -> ExecResult<CellId> {
+        if self
+            .storage
+            .cell(source.slot)
+            .is_some_and(|c| c.allocation == allocation)
+        {
+            return Ok(source.slot);
+        }
+        Ok(self.storage.ensure_array_descriptor(allocation, element)?)
     }
 
     fn sequence_element_type(&self, reference: &ReferenceValue) -> ExecResult<TypeId> {
@@ -1916,21 +1919,14 @@ impl<'a> Machine<'a> {
         right: crate::mir::Operand,
         span: Span,
     ) -> ExecResult<RuntimeValue> {
-        if matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) {
-            let left_value = self.operand_numeric(index, left)?;
-            let right_value = self.operand_numeric(index, right)?;
-            return numeric::compare(op, left_value, right_value)
-                .map(RuntimeValue::Bool)
-                .map_err(|error| numeric_abort(error, span));
+        let left = self.operand_numeric(index, left)?;
+        let right = self.operand_numeric(index, right)?;
+        if op.is_comparison() {
+            numeric::compare(op, left, right).map(RuntimeValue::Bool)
+        } else {
+            numeric::binary(op, left, right).map(numeric_to_runtime)
         }
-        let left_value = self.operand_numeric(index, left)?;
-        let right_value = self.operand_numeric(index, right)?;
-        numeric::binary(op, left_value, right_value)
-            .map(numeric_to_runtime)
-            .map_err(|error| numeric_abort(error, span))
+        .map_err(|error| numeric_abort(error, span))
     }
 
     fn convert_value(
@@ -2264,6 +2260,21 @@ impl<'a> Machine<'a> {
         (region, blocked)
     }
 
+    /// Resizing a backing store can invalidate an empty view even when
+    /// the affected range contains no element cells.
+    fn array_relocation_conflicts(
+        &self,
+        allocation: AllocationId,
+        elements: &[CellId],
+    ) -> (BTreeSet<CellId>, Vec<LoanInstanceId>) {
+        self.relocation_conflicts(
+            elements
+                .iter()
+                .copied()
+                .chain(self.storage.array_descriptor(allocation)),
+        )
+    }
+
     fn move_place(
         &mut self,
         source: &PlaceRef,
@@ -2447,17 +2458,9 @@ impl<'a> Machine<'a> {
                     .first()
                     .copied()
                     .unwrap_or(sequence.handle_cell);
-                let target_allocation = if sequence.cells.is_empty() {
-                    self.storage
-                        .cell(sequence.handle_cell)
-                        .map(|entry| entry.allocation)
-                        .unwrap_or(sequence.allocation)
-                } else {
-                    sequence.allocation
-                };
                 (
                     target_cell,
-                    target_allocation,
+                    sequence.allocation,
                     Some(sequence.cells.clone()),
                     Some(sequence.source.clone()),
                     Some(sequence.cells.len() as u64),
@@ -2505,6 +2508,26 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// Borrow each selected place even when its value has moved out. A
+    /// vacant place has no descendants, but still excludes a competing write.
+    /// An empty range pins only the descriptor that identifies its source.
+    fn slice_footprints(
+        &self,
+        cells: &[CellId],
+        descriptor: CellId,
+    ) -> (BTreeSet<CellId>, BTreeSet<CellId>) {
+        let mut access = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        for &cell in cells {
+            access.extend(self.storage.access_footprint(cell));
+            addresses.extend(self.storage.inline_footprint(cell));
+        }
+        if cells.is_empty() {
+            addresses.insert(descriptor);
+        }
+        (access, addresses)
+    }
+
     fn checked_borrow(
         &mut self,
         source: &PlaceRef,
@@ -2515,33 +2538,9 @@ impl<'a> Machine<'a> {
         if mode == RefMode::Exclusive {
             source.require_writable()?;
         }
-        let mut address_requirements = BTreeSet::new();
-        let region = if let Some(sequence) = &source.sequence {
-            let mut target_cells = BTreeSet::new();
-            for cell in &sequence.cells {
-                // A region view may cover a partially moved array. Vacant
-                // member cells stay part of the region and its address
-                // requirements, but only present members contribute an
-                // access footprint; reading or moving a vacant member
-                // through the resulting view still fails at the access
-                // point.
-                if self
-                    .storage
-                    .cell(*cell)
-                    .map(|entry| entry.is_present())
-                    .unwrap_or(false)
-                {
-                    target_cells.extend(self.storage.access_footprint(*cell));
-                }
-                address_requirements.extend(self.storage.inline_footprint(*cell));
-            }
-            if target_cells.is_empty() {
-                // A zero-length sequence still needs a live descriptor and a
-                // non-empty loan target. The handle cell names the view
-                // without requiring any element address.
-                target_cells.insert(sequence.handle_cell);
-            }
-            self.storage.region_for_cells(target_cells)
+        let (region, address_requirements) = if let Some(sequence) = &source.sequence {
+            let (target, addresses) = self.slice_footprints(&sequence.cells, sequence.handle_cell);
+            (self.storage.region_for_cells(target), addresses)
         } else {
             for cell in &source.footprint {
                 self.storage.value(*cell).map_err(|_| {
@@ -2551,8 +2550,10 @@ impl<'a> Machine<'a> {
                     ))
                 })?;
             }
-            address_requirements = source.footprint.clone();
-            self.storage.borrow_region(source.cell)
+            (
+                self.storage.borrow_region(source.cell),
+                source.footprint.clone(),
+            )
         };
         let target_cells = region.cells;
         self.loans
@@ -2604,7 +2605,7 @@ impl<'a> Machine<'a> {
                     source
                         .sequence
                         .as_ref()
-                        .map_or(source.cell, |s| s.handle_cell),
+                        .map_or(source.cell, |s| s.source.slot),
                 )
             });
         self.permissions
@@ -2730,7 +2731,18 @@ impl<'a> Machine<'a> {
                         ),
                     )));
                 }
-                let shape = self.record_shape(layout, destination.ty)?;
+                let shape =
+                    self.program
+                        .layouts
+                        .aggregate_shape(&mut self.types, destination.ty, None)?;
+                if !matches!(&shape, AggregateShape::Record { definition: id, .. } if id == definition)
+                {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::InvalidLayout,
+                        "record does not match its destination",
+                    )
+                    .into());
+                }
                 self.construct_aggregate(shape, fields, index, destination, span)
             }
             AggregateKind::Variant(variant, arity) => {
@@ -2746,15 +2758,11 @@ impl<'a> Machine<'a> {
                         format!("variant {variant} payload arity does not match"),
                     )));
                 }
-                let bindings = self.layout_bindings(destination.ty)?;
-                let shape = AggregateShape::Variant {
-                    variant: *variant,
-                    payload_types: layout
-                        .payload
-                        .iter()
-                        .map(|ty| self.types.substitute(*ty, &bindings))
-                        .collect(),
-                };
+                let shape = self.program.layouts.aggregate_shape(
+                    &mut self.types,
+                    destination.ty,
+                    Some(*variant),
+                )?;
                 self.construct_aggregate(shape, fields, index, destination, span)
             }
             AggregateKind::InlineArray { element, length } => {
@@ -2786,97 +2794,97 @@ impl<'a> Machine<'a> {
                 let payload_ty = self
                     .types
                     .substitute(*payload_ty, &self.activations[index].bindings);
-                let payload_allocation = self
-                    .storage
-                    .allocate_allocation(AllocationKind::BoxPayload, Some(destination.cell))?;
-                let payload_cell =
-                    self.storage
-                        .allocate_cell(payload_allocation, payload_ty, true)?;
-                self.trace.push(TraceEvent::Allocation {
-                    allocation: payload_allocation,
-                    cell: payload_cell,
-                    ty: payload_ty,
-                });
-                let value = self.take_operand_value(index, fields[0], payload_allocation, span)?;
-                if self
-                    .storage
-                    .cell(payload_cell)
-                    .map(|entry| entry.is_present())
-                    .unwrap_or(false)
-                {
-                    return Err(InterpreterError::Resource(ResourceError::new(
-                        ResourceErrorKind::DestinationOccupied,
-                        format!("box payload cell {payload_cell} is initialized twice"),
-                    )));
-                }
-                self.storage
-                    .put(payload_cell, value)
-                    .map_err(InterpreterError::Resource)?;
-                self.storage
-                    .put(
-                        destination.cell,
-                        RuntimeValue::Box(BoxHandle {
-                            allocation: payload_allocation,
-                            payload: payload_cell,
-                            payload_ty,
-                        }),
-                    )
-                    .map_err(InterpreterError::Resource)?;
-                self.trace.push(TraceEvent::CellWrite {
-                    cell: destination.cell,
-                });
-                self.debug_validate()?;
-                Ok(())
+                let handle = self.new_payload(
+                    AllocationKind::BoxPayload,
+                    destination.cell,
+                    payload_ty,
+                    |machine, allocation, _| {
+                        machine.take_operand_value(index, fields[0], allocation, span)
+                    },
+                )?;
+                self.install_simple(destination, RuntimeValue::Box(handle), span)
             }
             AggregateKind::Array { element } => {
                 let element = self
                     .types
                     .substitute(*element, &self.activations[index].bindings);
-                let allocation = self
-                    .storage
-                    .allocate_allocation(AllocationKind::ArrayBacking, Some(destination.cell))?;
-                let mut elements = Vec::with_capacity(fields.len());
-                for field in fields {
-                    let value = self.take_operand_value(index, *field, allocation, span)?;
-                    let cell = self.storage.allocate_cell(allocation, element, true)?;
-                    self.trace.push(TraceEvent::Allocation {
-                        allocation,
-                        cell,
-                        ty: element,
-                    });
-                    self.storage
-                        .put(cell, value)
-                        .map_err(InterpreterError::Resource)?;
-                    elements.push(cell);
-                }
-                let length = elements.len() as u64;
-                self.storage
-                    .put(
-                        destination.cell,
-                        RuntimeValue::Array(ArrayHandle {
-                            allocation,
-                            elements,
-                            element_ty: element,
-                            capacity: length,
-                        }),
-                    )
-                    .map_err(InterpreterError::Resource)?;
-                self.trace.push(TraceEvent::ArrayAllocation {
-                    allocation,
-                    handle: destination.cell,
-                    length,
-                    capacity: length,
-                });
-                self.trace.push(TraceEvent::CellWrite {
-                    cell: destination.cell,
-                });
-                self.debug_validate()?;
-                Ok(())
+                let value = self.array_value(
+                    destination.cell,
+                    element,
+                    fields.len() as u64,
+                    fields,
+                    |machine, allocation, _, field| {
+                        machine.take_operand_value(index, *field, allocation, span)
+                    },
+                )?;
+                self.install_simple(destination, value, span)
             }
             AggregateKind::ClosureEnvironment { body: closure_body } => {
                 self.construct_closure(*closure_body, fields, index, destination, span)
             }
         }
+    }
+
+    /// Allocate each field in its owner's allocation. Pass the new cell
+    /// to the initializer so a nested handle can record its real owner.
+    fn allocate_components<'b, T: 'b>(
+        &mut self,
+        allocation: AllocationId,
+        fields: impl ExactSizeIterator<Item = (TypeId, &'b T)>,
+        mut initialize: impl FnMut(&mut Self, AllocationId, CellId, &T) -> ExecResult<RuntimeValue>,
+    ) -> ExecResult<Vec<CellId>> {
+        self.storage.check_cell_capacity(fields.len())?;
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(fields.len())
+            .map_err(|_| InterpreterError::Limit(ExecutionLimit::Capacity))?;
+        for (ty, field) in fields {
+            let cell = self.storage.allocate_cell(allocation, ty, true)?;
+            self.trace.push(TraceEvent::Allocation {
+                allocation,
+                cell,
+                ty,
+            });
+            let value = initialize(self, allocation, cell, field)?;
+            self.storage.put(cell, value)?;
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
+
+    fn array_value<T>(
+        &mut self,
+        owner: CellId,
+        element: TypeId,
+        capacity: u64,
+        fields: &[T],
+        initialize: impl FnMut(&mut Self, AllocationId, CellId, &T) -> ExecResult<RuntimeValue>,
+    ) -> ExecResult<RuntimeValue> {
+        let length = fields.len() as u64;
+        if capacity < length {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::TypeMismatch,
+                "array capacity is smaller than its length",
+            )
+            .into());
+        }
+        let allocation = self
+            .storage
+            .allocate_allocation(AllocationKind::ArrayBacking, Some(owner))?;
+        let elements =
+            self.allocate_components(allocation, fields.iter().map(|v| (element, v)), initialize)?;
+        self.trace.push(TraceEvent::ArrayAllocation {
+            allocation,
+            handle: owner,
+            length,
+            capacity,
+        });
+        Ok(RuntimeValue::Array(ArrayHandle {
+            allocation,
+            elements,
+            element_ty: element,
+            capacity,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2964,23 +2972,14 @@ impl<'a> Machine<'a> {
                 error.to_string(),
             ))
         })?;
-        let mut components = Vec::with_capacity(types.len());
-        for (field, ty) in fields.iter().zip(types.iter()) {
-            let value = self.take_operand_value(index, *field, destination.allocation, span)?;
-            let cell = self
-                .storage
-                .allocate_cell(destination.allocation, *ty, true)?;
-            self.trace.push(TraceEvent::Allocation {
-                allocation: destination.allocation,
-                cell,
-                ty: *ty,
-            });
-            let value = self.adapt_integer_to_cell(cell, value);
-            self.storage
-                .put(cell, value)
-                .map_err(InterpreterError::Resource)?;
-            components.push(cell);
-        }
+        let components = self.allocate_components(
+            destination.allocation,
+            types.into_iter().zip(fields),
+            |machine, allocation, cell, field| {
+                let value = machine.take_operand_value(index, *field, allocation, span)?;
+                Ok(machine.adapt_integer_to_cell(cell, value))
+            },
+        )?;
         self.storage
             .put(
                 destination.cell,
@@ -3687,32 +3686,13 @@ impl<'a> Machine<'a> {
                             "array construction needs an element type",
                         ))
                     })?;
-                self.ensure_vacant(&destination)
-                    .map_err(|error| attach_resource_point(error, span))?;
-                let allocation = self
-                    .storage
-                    .allocate_allocation(AllocationKind::ArrayBacking, Some(destination.cell))?;
-                self.storage
-                    .put(
-                        destination.cell,
-                        RuntimeValue::Array(ArrayHandle {
-                            allocation,
-                            elements: Vec::new(),
-                            element_ty: element,
-                            capacity: 0,
-                        }),
-                    )
-                    .map_err(InterpreterError::Resource)?;
-                self.trace.push(TraceEvent::ArrayAllocation {
-                    allocation,
-                    handle: destination.cell,
-                    length: 0,
-                    capacity: 0,
-                });
-                self.trace.push(TraceEvent::CellWrite {
-                    cell: destination.cell,
-                });
-                self.debug_validate()?;
+                self.construct(
+                    caller_index,
+                    &AggregateKind::Array { element },
+                    &[],
+                    &destination,
+                    span,
+                )?;
             }
             IntrinsicKind::Len => {
                 let argument = arguments.first().ok_or_else(|| {
@@ -3877,9 +3857,6 @@ impl<'a> Machine<'a> {
     fn revoke_loan(&mut self, loan: LoanInstanceId) {
         self.permissions.revoke(loan);
         self.source_cell_loans.remove(&loan);
-        if let Some(cell) = self.slice_descriptors.remove(&loan) {
-            self.storage.release_cell(cell);
-        }
     }
 
     fn end_reference(&mut self, holder: ValueOccurrenceId, loans: &[LoanInstanceId]) {
@@ -4118,7 +4095,8 @@ impl<'a> Machine<'a> {
     fn grow_array_backing(&mut self, array_cell: CellId) -> ExecResult<AllocationId> {
         let snapshot = self.array_snapshot_at(array_cell)?;
         self.storage.check_cell_capacity(snapshot.elements.len())?;
-        let (relocation, blocked) = self.relocation_conflicts(snapshot.elements.iter().copied());
+        let (relocation, blocked) =
+            self.array_relocation_conflicts(snapshot.allocation, &snapshot.elements);
         if !blocked.is_empty() {
             return Err(InterpreterError::Resource(
                 ResourceError::new(
@@ -4242,7 +4220,7 @@ impl<'a> Machine<'a> {
             });
         }
         let (relocation, blocked) =
-            self.relocation_conflicts(snapshot.elements[position..].iter().copied());
+            self.array_relocation_conflicts(snapshot.allocation, &snapshot.elements[position..]);
         if !blocked.is_empty() {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Resource(
@@ -4334,7 +4312,8 @@ impl<'a> Machine<'a> {
                 return Err(error);
             }
         };
-        let (relocation, blocked) = self.relocation_conflicts(snapshot.elements.iter().copied());
+        let (relocation, blocked) =
+            self.array_relocation_conflicts(snapshot.allocation, &snapshot.elements);
         if !blocked.is_empty() {
             self.end_reference(taken.holder, &taken.loans);
             return Err(InterpreterError::Resource(
@@ -4419,17 +4398,32 @@ impl<'a> Machine<'a> {
         destination: &PlaceRef,
         span: Span,
     ) -> ExecResult<BoxHandle> {
-        let allocation = self
-            .storage
-            .allocate_allocation(kind, Some(destination.cell))?;
+        self.new_payload(
+            kind,
+            destination.cell,
+            payload_ty,
+            |machine, allocation, _| {
+                let value = machine.take_intrinsic_argument(index, argument, span)?;
+                machine.relocate_value(value, allocation)
+            },
+        )
+    }
+
+    fn new_payload(
+        &mut self,
+        kind: AllocationKind,
+        owner: CellId,
+        payload_ty: TypeId,
+        take: impl FnOnce(&mut Self, AllocationId, CellId) -> ExecResult<RuntimeValue>,
+    ) -> ExecResult<BoxHandle> {
+        let allocation = self.storage.allocate_allocation(kind, Some(owner))?;
         let payload_cell = self.storage.allocate_cell(allocation, payload_ty, true)?;
         self.trace.push(TraceEvent::Allocation {
             allocation,
             cell: payload_cell,
             ty: payload_ty,
         });
-        let value = self.take_intrinsic_argument(index, argument, span)?;
-        let value = self.relocate_value(value, allocation)?;
+        let value = take(self, allocation, payload_cell)?;
         self.storage
             .put(payload_cell, value)
             .map_err(InterpreterError::Resource)?;
@@ -4906,7 +4900,7 @@ impl<'a> Machine<'a> {
                 )));
             }
         }
-        let (_, blocked) = self.relocation_conflicts(handle.elements.iter().copied());
+        let (_, blocked) = self.array_relocation_conflicts(handle.allocation, &handle.elements);
         if !blocked.is_empty() {
             return Err(InterpreterError::Resource(
                 ResourceError::new(
@@ -5575,22 +5569,7 @@ impl<'a> Machine<'a> {
         output: LoanOutput,
     ) -> ExecResult<ReferenceValue> {
         let handle_cell = if cells.is_empty() {
-            // An empty half has a descriptor outside its sibling's range.
-            let handle = self
-                .storage
-                .allocate_cell(taken.target_allocation, element_ty, true)?;
-            // The handle is a descriptor, not an element. It still needs a
-            // present value so an empty view can be borrowed and validated.
-            self.storage
-                .put(handle, RuntimeValue::Unit)
-                .map_err(InterpreterError::Resource)?;
-            self.trace.push(TraceEvent::Allocation {
-                allocation: taken.target_allocation,
-                cell: handle,
-                ty: element_ty,
-            });
-            self.trace.push(TraceEvent::CellWrite { cell: handle });
-            handle
+            self.empty_slice_handle(&source, taken.target_allocation, element_ty)?
         } else {
             taken.target_cell
         };
@@ -5607,8 +5586,7 @@ impl<'a> Machine<'a> {
         )
     }
 
-    /// Both split and recombination must retain the parent links, including
-    /// those that keep an empty view's descriptor alive.
+    /// Split and recombination retain the parent authority links.
     fn slice_reference(
         &mut self,
         sequence: SequenceRef,
@@ -5629,20 +5607,8 @@ impl<'a> Machine<'a> {
                 error.to_string(),
             ))
         })?;
-        let mut target_cells = BTreeSet::new();
-        let loan = if self.resource_checks {
-            let mut address_requirements = BTreeSet::new();
-            for cell in &cells {
-                target_cells.extend(self.storage.access_footprint(*cell));
-                address_requirements.extend(self.storage.inline_footprint(*cell));
-            }
-            if cells.is_empty() {
-                // The live parent keeps the source storage in place.
-                // The empty view itself pins only its descriptor, so it
-                // cannot block a move through the nonempty sibling.
-                target_cells.insert(target_cell);
-                address_requirements.insert(target_cell);
-            }
+        let (target_cells, loan) = if self.resource_checks {
+            let (target_cells, address_requirements) = self.slice_footprints(&cells, handle_cell);
             if split.is_none() {
                 self.loans
                     .check_borrow(&target_cells, RefMode::Exclusive, &parents)?;
@@ -5691,15 +5657,14 @@ impl<'a> Machine<'a> {
                 cells: target_cells.iter().copied().collect(),
                 parents: parents.iter().copied().collect(),
             });
-            loan
+            (target_cells, loan)
         } else {
-            self.reference_dependency(target_cell, RefMode::Exclusive, holder, &parents)?
+            let loan =
+                self.reference_dependency(target_cell, RefMode::Exclusive, holder, &parents)?;
+            (BTreeSet::new(), loan)
         };
         if let Some(output) = split {
             self.record_loan_site(loan, output);
-            if cells.is_empty() {
-                self.slice_descriptors.insert(loan, target_cell);
-            }
         }
         Ok(ReferenceValue {
             target: ReferenceTarget::new(target_cell, allocation, target_cells),
@@ -6832,7 +6797,7 @@ impl<'a> Machine<'a> {
         let allocation = self
             .storage
             .allocate_allocation(AllocationKind::Frame, Some(destination_ref.cell))?;
-        let bindings = self.body_bindings(generator_body, type_arguments)?;
+        let bindings = self.program.body_bindings(generator_body, type_arguments)?;
         let mut locals = Vec::new();
         for (local, declaration) in body.iter_locals() {
             let index = local.index();
@@ -7734,8 +7699,10 @@ impl<'a> Machine<'a> {
                 ),
             )));
         }
-        let mut callee =
-            self.make_activation(body_id, self.body_bindings(body_id, &type_arguments)?)?;
+        let mut callee = self.make_activation(
+            body_id,
+            self.program.body_bindings(body_id, &type_arguments)?,
+        )?;
         for ((local, _ty), argument) in parameter_locals.iter().zip(arguments.iter()) {
             let parameter_cell = callee.locals.get(local.index()).copied().ok_or_else(|| {
                 InterpreterError::Runtime(RuntimeError::new(

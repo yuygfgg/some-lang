@@ -1,0 +1,15 @@
+fn bump(x: &mut i64) -> bool {
+    *x += 1;
+    true
+}
+
+fn changed() -> i64 {
+    let @n = 0;
+    proof_assert(bump(&mut n) || bump(&mut n));
+    proof_assert(n == 1);
+    n
+}
+
+fn main() -> void {
+    if (changed() != 1) { abort(); }
+}

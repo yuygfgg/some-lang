@@ -158,6 +158,107 @@ fn owner_handle_moves_keep_stable_payload_loans() {
 }
 
 #[test]
+fn opening_a_box_field_preserves_the_current_access_grant() {
+    for access in ["s.x", "(*record).x"] {
+        let record = if access == "s.x" {
+            ""
+        } else {
+            "let record = &mut s;"
+        };
+        let program = |first: &str, second: &str| {
+            format!(
+                "struct S {{ x: Box<i64>; y: Box<i64>; }}
+             fn main() -> void {{
+                 let @s = S {{ x: boxed(3), y: boxed(5) }};
+                 {record}
+                 let old = {first} *{access};
+                 let other = &mut *{second};
+                 *other = 7;
+                 drop other;
+                 let _ = *old;
+             }}"
+            )
+        };
+        for kind in ["&", "&mut"] {
+            rejects("overlapping_box_field.lang", &program(kind, access));
+            let sibling = access.replace(".x", ".y");
+            accepts_and_runs("separate_box_fields.lang", &program(kind, &sibling));
+        }
+    }
+}
+
+#[test]
+fn field_moves_transfer_payload_loans_to_the_new_owner() {
+    for (kind, initial, payload, selected) in [
+        ("Box<i64>", "boxed(3)", "*s.x", "*moved"),
+        ("Array<i64>", "[3, 4]", "s.x[0]", "moved[0]"),
+    ] {
+        let program = |end: &str| {
+            format!(
+                r#"struct S {{ x: {kind}; n: i64; }}
+fn main() -> void {{
+    let @s = S {{ x: {initial}, n: 2 }};
+    let loan = &mut {payload};
+    let moved = move s.x;
+    s.x = {initial};
+    {end}
+}}"#
+            )
+        };
+        let source = program(&format!(
+            r#"*loan = 7;
+    drop loan;
+    if ({selected} != 7 || {payload} != 3 || s.n != 2) {{ abort(); }}"#
+        ));
+        accepts_and_runs("field_move.lang", &source);
+        for conflict in ["drop moved;", &format!("let _ = {selected};")] {
+            let bad = program(&format!("{conflict} *loan = 7;"));
+            rejects("moved_payload_still_borrowed.lang", &bad);
+            assert!(matches!(
+                run_without_check("moved_payload_still_borrowed.lang", &bad),
+                ExecutionOutcome::ResourceViolation { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn projecting_to_a_handle_still_pins_its_inline_address() {
+    for (kind, initial, read) in [
+        ("Box<i64>", "boxed(3)", "**loan"),
+        ("Array<i64>", "[3, 4]", "(*loan)[0]"),
+    ] {
+        let source = format!(
+            r#"struct S {{ x: {kind}; }}
+fn main() -> void {{
+    let @s = S {{ x: {initial} }};
+    let parent = &mut s;
+    let loan = &(*parent).x;
+    drop parent;
+    let moved = move s;
+    if ({read} != 3) {{ abort(); }}
+}}"#
+        );
+        let indexed = format!(
+            r#"struct S {{ x: {kind}; }}
+fn main() -> void {{
+    let @s: [S; 1] = [S {{ x: {initial} }}];
+    let loan = &s[0].x;
+    let moved = move s[0].x;
+    if ({read} != 3) {{ abort(); }}
+}}"#
+        );
+        for bad in [source, indexed] {
+            rejects("borrowed_handle_move.lang", &bad);
+            assert!(matches!(
+                run_without_check("borrowed_handle_move.lang", &bad),
+                ExecutionOutcome::ResourceViolation { .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn inline_array_moves_still_respect_live_element_loans() {
     let source = "import /fmt/raw as out;\n\
      fn main() -> void {\n\
@@ -212,6 +313,84 @@ fn returned_reborrows_rebase_to_the_surviving_owner() {
         ),
         "the concrete runtime must also reject a parent write while the child loan is live"
     );
+}
+
+#[test]
+fn forwarding_an_array_element_keeps_its_member_and_allocation() {
+    let source = r#"
+fn relay(r: &mut i64) -> &mut i64 { &mut *r }
+fn first(a: &mut Array<i64>) -> &mut i64 { relay(&mut a[0]) }
+fn main() -> void {
+    let @a: Array<i64> = [2, 3];
+    let r = first(&mut a);
+    let moved = move a;
+    *r += 5;
+    let sibling = moved[1];
+    drop r;
+    if (moved[0] + sibling != 10) { abort(); }
+}"#;
+    accepts_and_runs("forward_array_member.lang", source);
+    for conflict in ["let sibling = moved[0];", "drop moved; let sibling = 3;"] {
+        let invalid = source
+            .replace("let sibling = moved[1];", conflict)
+            .replace("if (moved[0] + sibling != 10) { abort(); }", "");
+        rejects("forward_array_conflict.lang", &invalid);
+        assert!(matches!(
+            run_without_check("forward_array_conflict.lang", &invalid),
+            ExecutionOutcome::ResourceViolation { .. }
+        ));
+    }
+    let inline = source.replace("Array<i64>", "[i64; 2]");
+    rejects("forward_inline_member.lang", &inline);
+}
+
+#[test]
+fn dynamic_reborrows_preserve_the_payload_but_not_the_handle_address() {
+    let source = r#"
+fn relay<T>(p: &mut T) -> &mut T { &mut *p }
+fn select(a: &mut Array<i64>, i: usize) -> &mut i64 { relay(&mut a[i]) }
+fn main() -> void {
+    let @a: Array<i64> = [2, 3];
+    let r = select(&mut a, 1);
+    let moved = move a;
+    *r = 5;
+    drop r;
+    if (moved[1] != 5) { abort(); }
+}"#;
+    accepts_and_runs("forward_dynamic_member.lang", source);
+    let pinned = source
+        .replace("select(&mut a, 1)", "relay(&mut a)")
+        .replace("*r = 5", "r[1] = 5");
+    rejects("forward_handle.lang", &pinned);
+    assert!(matches!(
+        run_without_check("forward_handle.lang", &pinned),
+        ExecutionOutcome::ResourceViolation { .. }
+    ));
+}
+
+#[test]
+fn forwarding_a_row_does_not_turn_it_into_a_loan_of_a_row_member() {
+    let source = r#"
+fn relay(row: &mut Array<i64>) -> &mut Array<i64> { &mut *row }
+fn first(a: &mut Array<Array<i64>>) -> &mut Array<i64> { &mut a[0] }
+fn main() -> void {
+    let @a: Array<Array<i64>> = [[1, 2], [3, 4]];
+    let row = first(&mut a);
+    let moved = move a;
+    if (len(&row[..]) != 2) { abort(); }
+    drop row;
+    drop moved;
+}"#;
+    for expr in ["first(&mut a)", "relay(&mut a[0])"] {
+        let valid = source.replace("first(&mut a)", expr);
+        accepts_and_runs("forward_table.lang", &valid);
+        let bad = valid.replace("move a;", "move a[0];");
+        rejects("forward_row.lang", &bad);
+        assert!(matches!(
+            run_without_check("forward_row.lang", &bad),
+            ExecutionOutcome::ResourceViolation { .. }
+        ));
+    }
 }
 
 #[test]

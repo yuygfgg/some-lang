@@ -12,8 +12,8 @@ use std::fmt;
 
 use crate::ids::{
     BlockId, BodyId, CallSiteId, CleanupSetId, ConstantId, FrameStateId, GenericParamId,
-    IdOverflow, IntrinsicId, LocalId, PlaceId, ScopeId, SignatureId, SourceRef, TypeDefId, TypeId,
-    VariantId,
+    IdOverflow, IntrinsicId, LocalId, PlaceId, ProofSiteId, ScopeId, SignatureId, SourceRef,
+    TypeDefId, TypeId, VariantId,
 };
 use crate::support::Arena;
 use crate::types::{FloatType, IntType, ParameterContract, RefMode, TypeKind};
@@ -213,6 +213,14 @@ impl Operation {
 /// There are deliberately no unresolved or draft variants in this type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperationKind {
+    /// Start evaluating a proof assertion. The body-local ID is independent
+    /// of block order and remains stable when cleanup inserts operations.
+    ProofStart { site: ProofSiteId },
+    /// Read the result of the assertion exactly once. A false value stops execution.
+    ProofAssert {
+        site: ProofSiteId,
+        condition: Operand,
+    },
     /// Begin the storage lifetime of a local.
     StorageLive(LocalId),
     /// End the storage lifetime of a local.
@@ -353,6 +361,23 @@ pub enum BinaryOp {
     Gt,
     /// Greater than or equal `>=`.
     Ge,
+}
+
+impl BinaryOp {
+    pub(crate) const fn is_equality(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne)
+    }
+
+    pub(crate) const fn is_comparison(self) -> bool {
+        self.is_equality() || matches!(self, Self::Lt | Self::Le | Self::Gt | Self::Ge)
+    }
+
+    pub(crate) const fn requires_integers(self) -> bool {
+        matches!(
+            self,
+            Self::Remainder | Self::BitAnd | Self::BitXor | Self::BitOr | Self::Shl | Self::Shr
+        )
+    }
 }
 
 /// One concrete primitive numeric type.

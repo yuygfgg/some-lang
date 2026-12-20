@@ -287,6 +287,8 @@ fn finalized_mir_contains_only_concrete_operations() {
                 assert!(matches!(
                     operation.kind,
                     OperationKind::StorageLive(_)
+                        | OperationKind::ProofStart { .. }
+                        | OperationKind::ProofAssert { .. }
                         | OperationKind::CheckPlace(_)
                         | OperationKind::StorageDead(_)
                         | OperationKind::Constant { .. }

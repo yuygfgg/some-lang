@@ -882,7 +882,7 @@ impl RoleInterpretation {
         let Controller::Parent(parent) = machine.permissions().controller(instance)? else {
             return None;
         };
-        let Some((_, _, LoanOutput::Borrow)) = machine.loans().get(instance)?.site else {
+        let Some((body, point, LoanOutput::Borrow)) = machine.loans().get(instance)?.site else {
             return None;
         };
         let slot = self.cell_slot(cell)?;
@@ -892,15 +892,26 @@ impl RoleInterpretation {
             .chain(prepared.activations.values().flatten())
             .map(|body| &body.shape)
             .find(|shape| shape.slot_footprint(slot).is_some())?;
-        // An element reached through a whole-array loan shares the array's
-        // role. A loan of the element itself keeps its own address role.
+        // Reborrowing an element through a slice uses the sequence role.
+        // The slice footprint can omit the handle, even for a full slice.
+        // Reborrowing a reference to the element itself keeps its address.
         let lender = shape
             .element_slot_index(slot)
             .map_or(slot, |(array, _)| array);
+        let body = machine.program().body(body)?;
+        let crate::mir::OperationKind::Borrow { source, .. } = body.operation_at(point)?.kind
+        else {
+            return None;
+        };
+        let indexed = matches!(
+            body.place(source)?.projections.last(),
+            Some(crate::mir::Projection::Index(_) | crate::mir::Projection::IndexCursor(_))
+        );
         let parent = machine.loans().get(parent)?;
-        let slot = if self
-            .slot_root(lender)
-            .is_some_and(|root| parent.target.contains(root))
+        let slot = if indexed
+            || self
+                .slot_root(lender)
+                .is_some_and(|root| parent.target.contains(root))
         {
             lender
         } else {
@@ -1423,6 +1434,9 @@ pub fn observe_parts(
                 if array.elements.is_empty() {
                     observation.must.insert(MustFact::EmptyArray(*slot));
                 }
+                observation
+                    .must
+                    .insert(MustFact::AppendPosition(*slot, array.elements.len() as u64));
             }
             let present = storage.value(content).is_ok();
             let (can_read, can_write) =

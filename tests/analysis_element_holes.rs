@@ -9,6 +9,107 @@
 pub mod program;
 
 use program::{capability_rejection as rejects, run as accepts_and_runs};
+use some_lang::driver::execute_checked;
+use some_lang::runtime::{AbortReasonKind, ExecutionLimits, ExecutionOutcome};
+
+// When the index is dynamic, the runtime checks the current length
+// before reading a member. No old value can survive beyond the new end.
+fn bounds_failure(name: &str, source: &str) {
+    let program = program::checked(name, source);
+    assert!(program.report.analysis.may_abort);
+    match execute_checked(&program, ExecutionLimits::unlimited()) {
+        ExecutionOutcome::Aborted { reason, .. } => {
+            assert_eq!(reason.kind, AbortReasonKind::BoundsFailure)
+        }
+        outcome => panic!("expected a bounds failure for {name}, got {outcome:?}"),
+    }
+}
+
+#[test]
+fn rebuilding_an_array_through_a_parameter_installs_each_new_member() {
+    let source = "
+        import /fmt/raw as out;
+        fn rebuild(xs: &mut Array<i64>, flag: bool) -> void {
+            push(&mut *xs, 2);
+            let head = remove(&mut *xs, 0);
+            clear(&mut *xs);
+            push(&mut *xs, head + 1);
+            if (flag) { push(&mut *xs, 6); } else { push(&mut *xs, 7); }
+            push(&mut *xs, 8);
+        }
+        fn run(flag: bool) -> void {
+            let @xs: Array<i64> = [10, 20, 30];
+            rebuild(&mut xs, flag);
+            out::write_i64(xs[0] + xs[1] + xs[2]);
+        }
+        fn main() -> void { run(true); run(false); }";
+    assert_eq!(accepts_and_runs("rebuild.lang", source), b"2526");
+    let shorter = source.replace("push(&mut *xs, 8);", "");
+    rejects("unfilled.lang", &shorter);
+    let dynamic = shorter.replace("xs[2]", "xs[index(2)]");
+    bounds_failure(
+        "unfilled_dynamic.lang",
+        &format!("fn index(i: usize) -> usize {{ i }} {dynamic}"),
+    );
+}
+
+#[test]
+fn a_prepared_append_position_can_cross_call_boundaries() {
+    let source = "
+        import /fmt/raw as out;
+        fn reset(xs: &mut Array<i64>) -> void { clear(xs); }
+        fn extend(xs: &mut Array<i64>) -> void { push(xs, 8); }
+        fn main() -> void {
+            let @xs: Array<i64> = [1, 2, 3];
+            reset(&mut xs);
+            extend(&mut xs);
+            push(&mut xs, 9);
+            out::write_i64(xs[0] + xs[1]);
+        }";
+    assert_eq!(accepts_and_runs("returned_length.lang", source), b"17");
+    let stopped = source.replace("push(&mut xs, 9);", "");
+    rejects("absent_suffix.lang", &stopped);
+}
+
+#[test]
+fn an_append_cannot_repair_a_previous_or_conditional_hole() {
+    for (edit, index) in [
+        ("drop xs[0]; if (flag) { clear(&mut *xs); }", 0),
+        ("clear(&mut *xs); push(&mut *xs, 8); drop xs[0];", 0),
+        (
+            "clear(&mut *xs); push(&mut *xs, 8); extend(&mut *xs); drop xs[1];",
+            1,
+        ),
+        (
+            "clear(&mut *xs); push(&mut *xs, 8); *xs = [4, 5]; drop xs[1];",
+            1,
+        ),
+        (
+            "clear(&mut *xs); push(&mut *xs, 8); push(&mut *xs, 9);
+          drop xs[1]; let _ = remove(&mut *xs, 0);",
+            0,
+        ),
+    ] {
+        let source = format!(
+            "fn extend(xs: &mut Array<i64>) -> void {{ push(xs, 9); }}
+             fn edit(xs: &mut Array<i64>, flag: bool) -> void {{
+                 {edit}
+                 push(&mut *xs, 10);
+             }}
+             fn run(flag: bool) -> void {{
+                 let @xs: Array<i64> = [1, 2, 3];
+                 edit(&mut xs, flag);
+                 let _ = xs[{index}];
+             }}
+             fn main() -> void {{ run(true); run(false); }}"
+        );
+        let diagnostics = rejects("preserved_hole.lang", &source);
+        assert!(
+            diagnostics.iter().any(|d| d.code.code() == "C007"),
+            "{source}\n{diagnostics:?}"
+        );
+    }
+}
 
 #[test]
 fn writing_through_a_dynamic_outer_index_preserves_other_elements() {

@@ -1,0 +1,29 @@
+struct Pair<T> { left: T; right: T; }
+enum Item<T> { Empty, One(T), Both(Pair<T>) }
+
+fn make(a: i64, b: i64) -> Pair<i64> {
+    let @p: Pair<i64>;
+    p.left = a;
+    p.right = b;
+    move p
+}
+
+fn sum(x: Item<i64>) -> i64 {
+    match (move x) {
+        Item::Empty => 0,
+        Item::One(n) => n,
+        Item::Both(p) => p.left + p.right,
+    }
+}
+
+fn main() -> void {
+    let @x = (make(2, 3), 4);
+    let a = move x.0;
+    let b = move x.1;
+    x.1 = b;
+    x.0 = make(5, 6);
+    if (sum(Item::Both(move a)) != 5) { abort(); }
+    if (sum(Item::One(x.1)) != 4) { abort(); }
+    if (sum(Item::Empty) != 0) { abort(); }
+    if (sum(Item::Both(move x.0)) != 11) { abort(); }
+}

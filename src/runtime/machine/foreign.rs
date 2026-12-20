@@ -269,9 +269,9 @@ impl Machine<'_> {
                 crate::mir::LocalRole::Environment => {
                     self.storage.mark_live(cell)?;
                     self.borrow_place(
-                        &self.task_place(closure)?,
+                        &self.root_place(closure)?,
                         RefMode::Exclusive,
-                        &self.task_place(cell)?,
+                        &self.root_place(cell)?,
                         span,
                     )?;
                 }

@@ -270,7 +270,7 @@ impl DeclaredSignatures {
     /// The value is leaked so the override can be returned with the table's
     /// lifetime without unsafe code; one small record per body is bounded by
     /// the compilation.
-    pub fn register_override(&self, signature: DeclaredSignature) {
+    fn register_override(&self, signature: DeclaredSignature) {
         let id = signature.id;
         let signature: &'static DeclaredSignature = Box::leak(Box::new(signature));
         self.overrides.borrow_mut().insert(id, signature);
@@ -470,7 +470,7 @@ impl Definitions {
     /// implicitly copyable. The closure shape records its written parameters
     /// only; this side table lets property queries follow the environment
     /// field types without threading the lowering body map through them.
-    pub fn set_closure_copyable(&self, body: crate::ids::BodyId, copyable: bool) {
+    pub(crate) fn set_closure_copyable(&self, body: crate::ids::BodyId, copyable: bool) {
         self.closure_copyable.borrow_mut().insert(body, copyable);
     }
 
@@ -480,7 +480,11 @@ impl Definitions {
     }
 
     /// Record the number of prepared environment fields of a closure body.
-    pub fn set_closure_capture_types(&self, body: crate::ids::BodyId, types: Vec<Option<TypeId>>) {
+    pub(crate) fn set_closure_capture_types(
+        &self,
+        body: crate::ids::BodyId,
+        types: Vec<Option<TypeId>>,
+    ) {
         self.closure_capture_types.borrow_mut().insert(body, types);
     }
 
@@ -508,7 +512,7 @@ impl Definitions {
 
     /// Record whether a closure body writes or exclusively borrows a captured
     /// environment field. Calling such a closure requires mutable control.
-    pub fn set_closure_mutates_environment(&self, body: crate::ids::BodyId, mutates: bool) {
+    pub(crate) fn set_closure_mutates_environment(&self, body: crate::ids::BodyId, mutates: bool) {
         self.closure_mutates_environment
             .borrow_mut()
             .insert(body, mutates);
@@ -673,7 +677,7 @@ impl Definitions {
     }
 
     /// Publish the metadata for a signature allocated while lowering a body.
-    pub fn register_runtime_signature(&self, signature: DeclaredSignature) {
+    pub(crate) fn register_runtime_signature(&self, signature: DeclaredSignature) {
         self.signatures.register_override(signature);
     }
 

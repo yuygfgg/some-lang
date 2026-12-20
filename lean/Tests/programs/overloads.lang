@@ -1,0 +1,20 @@
+import /algorithm as alg;
+import /clone as copying;
+
+struct Item { value: i64; }
+impl !Copy for Item;
+
+impl copying::clone(value: &Item) -> Item { Item { value: (*value).value } }
+
+fn clone(value: i64) -> i64 {
+    let item = Item { value: value };
+    copying::clone(&item).value
+}
+
+fn switches() -> bool {
+    let @numbers: [i64; 2] = [0, 1];
+    let @items: [Item; 2] = [Item { value: 10 }, Item { value: 20 }];
+    alg::swap(&mut numbers[..], 0, 1);
+    alg::swap(&mut items[..], 0, 1);
+    numbers[0] == 1 && items[0].value == 20
+}

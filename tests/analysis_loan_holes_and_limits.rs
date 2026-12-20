@@ -412,3 +412,129 @@ fn main() -> void {
 "#;
     accepts("bounded_subslice.lang", source);
 }
+
+#[test]
+fn shared_views_of_partial_inline_arrays_require_only_the_selected_elements() {
+    let source = r#"
+fn first(xs: &[i64]) -> i64 { xs[0] }
+fn main() -> void {
+    let @a: [i64; 3] = [10, 20, 30];
+    let old = move a[0];
+    let view = &a[1..3];
+    if (view[0] != 20 || first(view) != 20) { abort(); }
+}
+"#;
+    program::run("inline_subslice.lang", source);
+    program::run("inline_suffix.lang", &source.replace("1..3", "1.."));
+    rejects("inline_includes_hole.lang", &source.replace("1..3", "0..3"));
+    rejects(
+        "inline_at_hole.lang",
+        &source.replace("move a[0]", "move a[1]"),
+    );
+    rejects(
+        "inline_whole.lang",
+        &source.replace(
+            "let view = &a[1..3];",
+            "let x = move a; let view = &x[1..3];",
+        ),
+    );
+    let unknown = source
+        .replace("fn main()", "fn check(i: usize)")
+        .replace("move a[0]", "move a[i]");
+    rejects(
+        "inline_unknown_hole.lang",
+        &format!("{unknown} fn main() -> void {{ check(1); }}"),
+    );
+    let conditional = source
+        .replace("fn main()", "fn check(flag: bool)")
+        .replace("let old = move a[0];", "if (flag) { drop a[1]; }");
+    rejects(
+        "inline_conditional_hole.lang",
+        &format!("{conditional} fn main() -> void {{ check(true); }}"),
+    );
+}
+
+#[test]
+fn an_exclusive_call_requires_restoration_of_nested_fields() {
+    for action in ["drop (*s)[0].x;", "let old = move (*s)[0].x;"] {
+        let source = format!(
+            "struct Pair {{ x: i64; y: i64; }}
+             fn take(s: &mut [Pair; 2]) -> void {{ {action} }}
+             fn main() -> void {{
+                 let @a: [Pair; 2] = [Pair {{ x: 10, y: 20 }}, Pair {{ x: 30, y: 40 }}];
+                 take(&mut a);
+                 if (a[0].y != 20 || a[1].x != 30) {{ abort(); }}
+             }}"
+        );
+        rejects(
+            "nested_element_vacant.lang",
+            &source.replace("a[0].y", "a[0].x"),
+        );
+        let restored = source.replace(action, &format!("{action} (*s)[0].x = 20;"));
+        program::run(
+            "nested_element_restored.lang",
+            &restored.replace("a[0].y", "a[0].x"),
+        );
+    }
+}
+
+#[test]
+fn dynamic_member_repair_requires_the_same_index_and_field() {
+    let source = r#"
+struct Pair { x: i64; y: i64; }
+fn take(s: &mut [Pair; 2], i: usize) -> void {
+    drop (*s)[i].x;
+    (*s)[i].x = 55;
+}
+fn main() -> void {
+    let @a: [Pair; 2] = [Pair { x: 10, y: 20 }, Pair { x: 30, y: 40 }];
+    take(&mut a, 0);
+    if (a[0].x != 55) { abort(); }
+}
+"#;
+    program::run("same_member_field.lang", source);
+    for other in ["(*s)[i].y", "(*s)[1].x"] {
+        rejects(
+            "different_member_field.lang",
+            &source.replace("(*s)[i].x = 55", &format!("{other} = 55")),
+        );
+    }
+}
+
+#[test]
+fn nested_array_holes_follow_the_outer_slice_offset() {
+    let source = r#"
+struct Pair { x: i64; y: i64; }
+fn drop_field(rows: &mut [[Pair; 2]], i: usize) -> void { drop rows[0][i].x; }
+fn main() -> void {
+    let @rows: [[Pair; 2]; 2] = [
+        [Pair { x: 1, y: 2 }, Pair { x: 3, y: 4 }],
+        [Pair { x: 5, y: 6 }, Pair { x: 7, y: 8 }]
+    ];
+    drop_field(&mut rows[1..], 0);
+    if (rows[0][0].x != 1) { abort(); }
+}
+"#;
+    program::run("nested_prefix.lang", source);
+    rejects(
+        "nested_suffix_hole.lang",
+        &source.replace("rows[0][0].x", "rows[1][0].x"),
+    );
+}
+
+#[test]
+fn dynamic_index_respects_partial_record_fields() {
+    for ty in ["Array<Pair>", "[Pair; 2]"] {
+        let source = format!(
+            "struct Pair {{ x: i64; y: i64; }}
+             fn inspect(i: usize, flag: bool) -> void {{
+                 let @a: {ty} = [Pair {{ x: 10, y: 20 }}, Pair {{ x: 30, y: 40 }}];
+                 if (flag) {{ drop a[0].x; }}
+                 if (a[i].y != 20) {{ abort(); }}
+             }}
+             fn main() -> void {{ inspect(0, true); }}"
+        );
+        program::run("dynamic_sibling.lang", &source);
+        rejects("dynamic_field.lang", &source.replace("a[i].y", "a[i].x"));
+    }
+}

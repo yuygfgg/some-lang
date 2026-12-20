@@ -437,22 +437,6 @@ impl Machine<'_> {
         Ok(true)
     }
 
-    pub(super) fn task_place(&self, cell: CellId) -> ExecResult<PlaceRef> {
-        let entry = self.storage.cell(cell).ok_or_else(|| {
-            RuntimeError::new(RuntimeErrorKind::InvalidIdentity, "task storage is missing")
-        })?;
-        Ok(PlaceRef {
-            ty: entry.ty,
-            cell,
-            allocation: entry.allocation,
-            footprint: self.storage.inline_footprint(cell),
-            authority: BTreeSet::new(),
-            read_only: false,
-            sequence: None,
-            temporary: false,
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_task(
         &mut self,
@@ -513,14 +497,14 @@ impl Machine<'_> {
             .storage
             .allocate_root(self.storage.cell(worker).unwrap().ty)?;
         self.storage.mark_live(environment)?;
-        let owned = self.task_place(environment)?;
-        self.move_place(&self.task_place(worker)?, &owned, span)?;
+        let owned = self.root_place(environment)?;
+        self.move_place(&self.root_place(worker)?, &owned, span)?;
         let environment_parameter = activation.locals[environment_local.index()];
         self.storage.mark_live(environment_parameter)?;
         self.borrow_place(
-            &self.task_place(environment)?,
+            &self.root_place(environment)?,
             RefMode::Exclusive,
-            &self.task_place(environment_parameter)?,
+            &self.root_place(environment_parameter)?,
             span,
         )?;
         let id = activation.id;
@@ -596,7 +580,7 @@ impl Machine<'_> {
             .cell(result)
             .is_some_and(|cell| cell.is_present())
         {
-            self.move_place(&self.task_place(result)?, &destination, span)?;
+            self.move_place(&self.root_place(result)?, &destination, span)?;
         } else {
             self.install_unit_result(&destination, span)?;
         }

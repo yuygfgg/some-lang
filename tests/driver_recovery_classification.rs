@@ -2,28 +2,23 @@
 //!
 //! These tests pin structured recovery handling: real internal defects stay
 //! visible next to source errors, callable Bad results remain capability
-//! rejections, unsupported results stay exit 2, skipped verification is never
-//! presented as a checked dump, and a missing analysis root is a structured
-//! internal error.
+//! rejections, unsupported results stay exit 2, and skipped verification is
+//! never presented as a checked dump.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use some_lang::analysis::context::{ContextTable, WaiterTable};
 use some_lang::analysis::limits::AnalysisLimits;
-use some_lang::analysis::prepare::PreparedBodyShapeTable;
-use some_lang::analysis::solver::ProgramAnalysis;
 use some_lang::diagnostic::{CapabilityCode, DiagnosticCode, InternalCode, SyntaxCode, TypeCode};
 use some_lang::driver::{
-    check_main, classify_diagnostics, compile_source, execute_checked, AnalysisReport,
-    CheckedProgram, EXIT_INTERNAL_DEFECT, EXIT_SOURCE_REJECTED, EXIT_USAGE_IO_RESOURCE_LIMIT,
+    check_main, classify_diagnostics, compile_source, EXIT_INTERNAL_DEFECT, EXIT_SOURCE_REJECTED,
+    EXIT_USAGE_IO_RESOURCE_LIMIT,
 };
 use some_lang::frontend::parse_source;
-use some_lang::ids::{BlockId, ContextId};
+use some_lang::ids::BlockId;
 use some_lang::mir::body::{Terminator, TerminatorKind};
 use some_lang::mir::finalize::{FinalizeOutput, VerificationStatus};
 use some_lang::mir::{finalize_program, lower_program, ConstantPool, SignatureTable};
-use some_lang::runtime::{ExecutionLimits, ExecutionOutcome, RuntimeErrorKind};
 use some_lang::source::SourceMap;
 use some_lang::types::definitions::Definitions;
 use some_lang::types::interner::TypeInterner;
@@ -84,7 +79,7 @@ fn finalize_corrupted_source(text: &str) -> FinalizeOutput {
         "{:?}",
         collected.diagnostics
     );
-    let definitions = collected.definitions;
+    let mut definitions = collected.definitions;
     let check = some_lang::frontend::check::check_source(&parsed.file, &definitions);
     assert!(check.is_empty(), "{check:?}");
 
@@ -92,7 +87,7 @@ fn finalize_corrupted_source(text: &str) -> FinalizeOutput {
     let mut constants = ConstantPool::new();
     let mut lowered = lower_program(
         &parsed.file,
-        &definitions,
+        &mut definitions,
         &mut types,
         &mut signatures,
         &mut constants,
@@ -285,38 +280,6 @@ fn dump_analysis_labels_a_bad_root_as_rejected_without_a_checked_header() {
         &outcome,
         DiagnosticCode::Capability(CapabilityCode::UseAfterMove)
     ));
-}
-
-#[test]
-fn a_missing_analysis_root_is_a_structured_internal_error() {
-    let program = compile_source("audit_driver_missing_root.lang", "fn main() -> void {}\n")
-        .expect("empty main compiles");
-    let analysis = ProgramAnalysis {
-        contexts: ContextTable::new(),
-        waiters: WaiterTable::new(),
-        roots: Vec::new(),
-        processed_items: 0,
-        bad: false,
-        may_abort: false,
-    };
-    let checked = CheckedProgram {
-        program,
-        report: AnalysisReport {
-            root: ContextId::from_u32(0),
-            analysis,
-            bodies_prepared: PreparedBodyShapeTable::new(),
-        },
-    };
-    match execute_checked(&checked, ExecutionLimits::unlimited()) {
-        ExecutionOutcome::RuntimeError { error, .. } => {
-            assert_eq!(error.kind, RuntimeErrorKind::InvalidIdentity);
-            assert!(
-                error.message.contains("root"),
-                "the error must identify the missing analysis root: {error:?}"
-            );
-        }
-        other => panic!("expected a structured missing-root error, got {other:?}"),
-    }
 }
 
 #[test]

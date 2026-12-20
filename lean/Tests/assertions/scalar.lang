@@ -1,0 +1,9 @@
+fn successor(value: u8) -> u8 {
+    if (value == 255) { return value; }
+    proof_assert(value + 1 > value);
+    value + 1
+}
+
+fn main() -> void {
+    if (successor(41) != 42 || successor(255) != 255) { abort(); }
+}

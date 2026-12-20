@@ -1,0 +1,20 @@
+import /meta as m;
+
+fn rename(input: &m::Fragment) -> Result<m::Expansion, m::Error> {
+    let name = m::Span { start: 3, end: 6 };
+    m::replace(m::rewrite(input, name, m::text("add_one")))
+}
+
+fn main() -> void {
+    let input = m::text("fn inc(n: i64) -> i64 { n + 1 }");
+    match (rename(&input)) {
+        Result::Err(_) => abort(),
+        Result::Ok(result) => match (&result.primary) {
+            Option::None => abort(),
+            Option::Some(f) => {
+                let code = m::bytes(f);
+                if (len(code) != 35 || code[3] != 97 || code[10] != 40) { abort(); }
+            },
+        },
+    }
+}

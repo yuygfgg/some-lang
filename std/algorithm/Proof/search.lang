@@ -1,0 +1,5 @@
+import /algorithm as alg;
+
+export fn locate(data: &[u8], key: u8) -> Result<usize, usize> {
+    alg::binary_search_by(data, &key, |a: &u8, b: &u8| *a < *b)
+}

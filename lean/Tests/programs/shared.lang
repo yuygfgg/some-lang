@@ -1,0 +1,32 @@
+fn inspect(a: i64, b: i64) -> i64 {
+    let @xs: [i64; 3] = [a, b, 0];
+    let part = &xs[0..2];
+    let copy = part;
+    let tail = &copy[1..];
+    let saved = &tail[0];
+    xs[2] = a;
+    if (len(copy) != 2 || len(tail) != 1) { abort(); }
+    let n = *saved;
+    xs[1] = xs[2];
+    n
+}
+
+fn folded(a: i64) -> i64 {
+    let xs: [i64; 3] = [a, 2, 3];
+    let @n = 0;
+    for (x in &xs[..]) { n += *x; }
+    n
+}
+
+fn owned(a: i64) -> i64 {
+    let xs: [i64; 3] = [a, 2, 3];
+    let @n = 0;
+    for (x in move xs) { n += x; }
+    n
+}
+
+fn main() -> void {
+    if (inspect(4, 6) != 6) { abort(); }
+    if (folded(4) != 9) { abort(); }
+    if (owned(4) != 9) { abort(); }
+}

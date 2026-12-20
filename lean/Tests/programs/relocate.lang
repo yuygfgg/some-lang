@@ -1,0 +1,53 @@
+fn unwrap_box(b: Box<i64>) -> i64 { unbox(move b) }
+
+fn update_box(b: &mut Box<i64>, value: i64) -> void { *(*b) = value; }
+
+fn nested_slice(n: i64) -> i64 {
+    let @xs: Array<i64> = [n, 2, 3, 4];
+    let outer = &mut xs[1..];
+    let inner = &mut outer[1..];
+    let moved = move xs;
+    inner[0] = n;
+    drop inner;
+    moved[2]
+}
+
+fn borrowed_element(n: i64) -> i64 {
+    let @list: Array<i64> = [2, 4];
+    let el = &mut list[1];
+    let pair = (move list, n);
+    *el = pair.1;
+    pair.0[1]
+}
+
+fn empty(n: i64) -> usize {
+    let a: Array<i64> = [n];
+    let slice = &a[1..];
+    let moved = move a;
+    len(slice) + len(&moved[..])
+}
+
+struct Row { values: Array<i64>; count: i64; }
+
+fn move_enclosing_tuple(n: i64) -> i64 {
+    let @pair = (Row { values: [3, 4], count: 2 }, 9);
+    let row = &mut pair.0;
+    let values = &mut (*row).values;
+    let child = &mut (*values)[0];
+    drop values;
+    drop row;
+    let moved = move pair;
+    *child = n;
+    drop child;
+    moved.0.values[0]
+}
+
+fn main() -> void {
+    let @b = boxed(7);
+    update_box(&mut b, 12);
+    if (unwrap_box(move b) != 12) { abort(); }
+    if (nested_slice(123) != 123) { abort(); }
+    if (borrowed_element(-19) != -19) { abort(); }
+    if (empty(5) != 1) { abort(); }
+    if (move_enclosing_tuple(8) != 8) { abort(); }
+}

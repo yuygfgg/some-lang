@@ -1,0 +1,219 @@
+import /unwrap;
+
+struct Token { drops: &Atomic<i64>; }
+
+drop(t: &mut Token) {
+    // Resource cleanup can park while it waits for another task.
+    let one = spawn(|| 1);
+    let _ = atomic_fetch_add((*t).drops, join(move one));
+}
+
+gen pair(token: Token) -> i64 {
+    yield 40;
+    yield 41;
+    drop token;
+}
+
+gen lending() -> &mut i64 {
+    let @n = 2;
+    let saved = &mut n;
+    yield &mut *saved;
+    *saved += 1;
+    yield &mut *saved;
+}
+
+fn generators() -> void {
+    let drops: Atomic<i64> = atomic(0);
+    let unused = pair(Token { drops: &drops });
+    drop unused;
+    let @pending = pair(Token { drops: &drops });
+    if (pending.next().unwrap() != 40) { abort(); }
+    drop pending;
+    if (atomic_load(&drops) != 2) { abort(); }
+
+    let @first = pair(Token { drops: &drops });
+    if (first.next().unwrap() != 40) { abort(); }
+    let @tail = move first;
+    if (tail.next().unwrap() != 41) { abort(); }
+    if (atomic_load(&drops) != 2) { abort(); }
+    for (i in 0..2) {
+        match (tail.next()) {
+            Option::Some(_) => abort(),
+            Option::None => {},
+        }
+    }
+    if (atomic_load(&drops) != 3) { abort(); }
+
+    let @g = lending();
+    *g.next().unwrap() = 9;
+    if (*g.next().unwrap() != 10) { abort(); }
+}
+
+// One closure site has several concrete signatures, including an owned result.
+fn deferred<T>(value: T) -> fn() -> T {
+    || with (item = move value) move item
+}
+
+fn tasks() -> void {
+    let first = spawn(deferred(boxed(17)));
+    let second = spawn(deferred(25));
+    let nested = spawn(|| deferred(boxed(42)));
+    let @callback = join(move nested);
+    if (unbox(join(move first)) + join(move second) != unbox(callback())) { abort(); }
+
+    let child = spawn(|| [12, 13]);
+    let values = join(move child);
+    if (values[1] != 13) { abort(); }
+    let total: Atomic<i64> = atomic(0);
+    let @group = task_group();
+    for (n in 0..5) {
+        spawn_in(&mut group, || with (p = &total, k = n as i64) {
+            let _ = atomic_fetch_add(p, k);
+        });
+    }
+    join_group(move group);
+    if (atomic_fetch_sub(&total, 1) != 10) { abort(); }
+    if (atomic_exchange(&total, 30) != 9) { abort(); }
+    if (atomic_compare_exchange(&total, 30, 31).unwrap() != 30) { abort(); }
+    if (atomic_compare_exchange(&total, 30, 32).unwrap_err() != 31) { abort(); }
+    if (atomic_load(&total) != 31) { abort(); }
+
+    // Once the child sees the flag, it must also see the cancellation request.
+    let flag = atomic(false);
+    let worker = spawn(|| with (p = &flag) {
+        let @n = 0;
+        while (!atomic_load(p) && n < 8) { n += 1; }
+        !atomic_load(p) || cancel_requested()
+    });
+    request_cancel(&worker);
+    atomic_store(&flag, true);
+    if (!join(move worker) || cancel_requested()) { abort(); }
+    if (!atomic_compare_exchange(&flag, true, false).unwrap()) { abort(); }
+}
+
+fn publication() -> void {
+    let h = shared(10);
+    let peer = retain(&h);
+    let @owner = try_claim(&h).unwrap();
+    *claim_mut(&mut owner) += 5;
+    match (try_claim(&peer)) {
+        Option::Some(unexpected) => { publish(move unexpected); abort(); },
+        Option::None => {},
+    }
+    release(move h);
+    publish(move owner);
+    let @reader = try_claim(&peer).unwrap();
+    if (*claim_mut(&mut reader) != 15) { abort(); }
+    release(move peer);
+    publish(move reader);
+}
+
+gen cells(v: &mut RowView<i64>) -> &mut i64 {
+    let h = row_count(&*v);
+    let w = column_count(&*v);
+    for (i in 0..h) {
+        for (j in 0..w) { yield element_mut(&mut *v, i, j); }
+    }
+}
+
+fn rows() -> void {
+    let @matrix = matrix_from_values(3, 2, [1, 2, 3, 4, 5, 6]);
+    let (@even, rest) = split_rows(matrix_rows(&mut matrix), 0);
+    let (@odd, @pending) = split_rows(move rest, 0);
+    let @i: usize = 0;
+    while (true) {
+        match (take_row(&mut pending)) {
+            Option::Some(row) => {
+                if (i % 2 == 0) { append_rows(&mut even, move row); }
+                else { append_rows(&mut odd, move row); }
+                i += 1;
+            },
+            Option::None => { break; },
+        }
+    }
+    drop pending;
+    let bad = RowLayout { first: 0, count: 1, step: 1 };
+    let original = match (try_row_layout(move even, bad)) {
+        Result::Err((view, LayoutError::IncompleteCoverage)) => move view,
+        _ => abort(),
+    };
+    let stride = RowLayout { first: 0, count: 2, step: 2 };
+    let @compact = try_row_layout(move original, stride).unwrap();
+    {
+        let @items = cells(&mut compact);
+        for (x in &mut items) { *x += 10; }
+    }
+    let @all = recombine_rows(move odd, move compact);
+    if (row_count(&all) != 3 || column_count(&all) != 2) { abort(); }
+    if (*element_mut(&mut all, 0, 0) != 11) { abort(); }
+    if (*element_mut(&mut all, 1, 0) != 3) { abort(); }
+    if (*element_mut(&mut all, 2, 1) != 16) { abort(); }
+}
+
+fn final_owner() -> void {
+    let counter: Atomic<i64> = atomic(0);
+    let first = shared(Token { drops: &counter });
+    let peer = retain(&first);
+    let last = try_claim(&first).unwrap();
+    drop first;
+    release(move peer);
+    if (atomic_load(&counter) != 0) { abort(); }
+    publish(move last);
+    if (atomic_load(&counter) != 1) { abort(); }
+
+    let @group = task_group();
+    let token = Token { drops: &counter };
+    spawn_in(&mut group, || with (guard = move token) {});
+    join_group(move group);
+    if (atomic_load(&counter) != 2) { abort(); }
+}
+
+gen pinned() -> i64 {
+    let @n = 8;
+    let saved = &mut n;
+    yield *saved;
+    *saved += 1;
+    yield *saved;
+}
+
+fn shared_frame() -> void {
+    let group = shared(pinned());
+    for (n in 8..10) {
+        let @owner = try_claim(&group).unwrap();
+        {
+            let frame = claim_mut(&mut owner);
+            if (next(&mut *frame).unwrap() != n) { abort(); }
+        }
+        publish(move owner);
+    }
+    release(move group);
+}
+
+gen halves() -> RowView<i64> {
+    let @matrix = matrix_from_values(2, 1, [1, 2]);
+    let (a, b) = split_rows(matrix_rows(&mut matrix), 1);
+    yield move a;
+    drop b;
+}
+
+fn yielded_view() -> void {
+    let @frame = halves();
+    let @first = next(&mut frame).unwrap();
+    if (*element_mut(&mut first, 0, 0) != 1) { abort(); }
+    drop first;
+    match (next(&mut frame)) {
+        Option::None => {},
+        Option::Some(_) => abort(),
+    }
+}
+
+
+fn main() -> void {
+    final_owner();
+    shared_frame();
+    yielded_view();
+    generators();
+    tasks();
+    publication();
+    rows();
+}

@@ -1,0 +1,92 @@
+import SomeLang.Compiler
+import SomeLang.Proof
+
+/-!
+Verify the byte functions in `/ascii`. The proofs quantify over every byte,
+including non-ASCII inputs.
+-/
+
+namespace SomeLang.Std.Ascii
+open SomeLang.Proof
+
+some_lang isDigit function "is_digit"
+some_lang isLower function "is_lower"
+some_lang isUpper function "is_upper"
+some_lang isAlpha function "is_alpha"
+some_lang isAlphanumeric function "is_alphanumeric"
+some_lang isWhitespace function "is_whitespace"
+some_lang isHexDigit function "is_hex_digit"
+some_lang lower function "lower"
+some_lang upper function "upper"
+some_lang digitValue function "digit_value"
+
+def toLower (x : Int) : Int := if 65 ≤ x ∧ x ≤ 90 then x + 32 else x
+
+def toUpper (x : Int) : Int := if 97 ≤ x ∧ x ≤ 122 then x - 32 else x
+
+-- These scalar functions work with any layout table. The default uses
+-- the standalone capture. The caller of each theorem can supply its own.
+theorem isDigit_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isDigit.layouts) :
+    Returns {isDigit with layouts} [.int .u8 x] (.bool (decide (48 ≤ x ∧ x ≤ 57))) := by mir_vcg
+
+theorem isLower_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isLower.layouts) :
+    Returns {isLower with layouts} [.int .u8 x] (.bool (decide (97 ≤ x ∧ x ≤ 122))) := by mir_vcg
+
+theorem isUpper_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isUpper.layouts) :
+    Returns {isUpper with layouts} [.int .u8 x] (.bool (decide (65 ≤ x ∧ x ≤ 90))) := by mir_vcg
+
+theorem isAlpha_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isAlpha.layouts) :
+    Returns {isAlpha with layouts} [.int .u8 x]
+      (.bool (decide ((65 ≤ x ∧ x ≤ 90) ∨ (97 ≤ x ∧ x ≤ 122)))) := by mir_vcg
+
+theorem isAlphanumeric_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isAlphanumeric.layouts) :
+    Returns {isAlphanumeric with layouts} [.int .u8 x]
+      (.bool (decide ((48 ≤ x ∧ x ≤ 57) ∨ (65 ≤ x ∧ x ≤ 90) ∨ (97 ≤ x ∧ x ≤ 122)))) := by
+  mir_vcg
+
+theorem isWhitespace_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isWhitespace.layouts) :
+    Returns {isWhitespace with layouts} [.int .u8 x] (.bool (decide (x = 32 ∨ (9 ≤ x ∧ x ≤ 13)))) := by mir_vcg
+
+theorem isHexDigit_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := isHexDigit.layouts) :
+    Returns {isHexDigit with layouts} [.int .u8 x]
+      (.bool (decide ((48 ≤ x ∧ x ≤ 57) ∨ (65 ≤ x ∧ x ≤ 70) ∨ (97 ≤ x ∧ x ≤ 102)))) := by
+  mir_vcg
+
+theorem lower_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := lower.layouts) :
+    Returns {lower with layouts} [.int .u8 x] (.int .u8 (toLower x)) := by mir_vcg
+
+theorem upper_correct (x : Int) (hx : IntTy.u8.inRange x)
+    (layouts : List Layout := upper.layouts) :
+    Returns {upper with layouts} [.int .u8 x] (.int .u8 (toUpper x)) := by mir_vcg
+
+theorem lower_idempotent (x : Int) (hx : IntTy.u8.inRange x) :
+    ∃ v, Returns lower [.int .u8 x] v ∧ Returns lower [v] v := by
+  have fits : IntTy.u8.inRange (toLower x) := by grind [IntTy.inRange_u8, toLower]
+  have idem : toLower (toLower x) = toLower x := by grind [toLower]
+  exact ⟨_, lower_correct x hx, by simpa only [idem] using lower_correct (toLower x) fits⟩
+
+def decodedDigit (x : Int) : Option Int :=
+  if 48 ≤ x ∧ x ≤ 57 then some (x - 48)
+  else if 65 ≤ x ∧ x ≤ 90 then some (x - 65 + 10)
+  else if 97 ≤ x ∧ x ≤ 122 then some (x - 97 + 10)
+  else none
+
+/-- Use the return layout and nominal tags resolved by the compiler. -/
+def asOption : Option Int → Value
+  | some x => .aggregate digitValue.resultLayout (some digitValue.tags.Option.Some)
+      (.present (.int .u8 x) .nil)
+  | none => .aggregate digitValue.resultLayout (some digitValue.tags.Option.None) .nil
+
+theorem digitValue_correct (x : Int) (hx : IntTy.u8.inRange x) :
+    Returns digitValue [.int .u8 x] (asOption (decodedDigit x)) := by
+  mir_vcg using [isDigit_correct, isAlpha_correct, lower_correct]
+
+end SomeLang.Std.Ascii

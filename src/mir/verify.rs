@@ -22,17 +22,18 @@ use crate::diagnostic::{Diagnostic, DiagnosticCode, InternalCode};
 use crate::ids::{BlockId, BodyId, LocalId, PlaceId, SourceRef, Span, TypeId};
 use crate::types::definitions::{BuiltinType, Definitions};
 use crate::types::interner::TypeInterner;
-use crate::types::{InternalType, ParameterContract, TypeKind};
+use crate::types::{IntTypeExt, InternalType, ParameterContract, TypeKind};
 
 use super::body::{
-    ArgumentConvention, BodyKind, CallArgument, CallTarget, CleanupSetTable, LocalRole, Operation,
-    OperationKind, Signature, SignatureTable, TerminatorKind, TypedBody,
+    ArgumentConvention, BinaryOp, BodyKind, CallArgument, CallTarget, CleanupSetTable, LocalRole,
+    Operation, OperationKind, Signature, SignatureTable, TerminatorKind, TypedBody, UnaryOp,
 };
 use super::frames::{FrameLayout, FrameLayouts};
 use super::place::{Operand, Place, Projection};
 use super::ConstantPool;
 
 mod cursor;
+mod proof;
 
 /// Read-only verification inputs shared by one or more bodies.
 #[derive(Debug, Clone, Copy)]
@@ -230,6 +231,7 @@ impl<'a> VerifyContext<'a> {
         }
 
         cursor::verify(self, body, issues);
+        proof::verify(body, issues);
         for (_, block) in body.iter_blocks() {
             for operation in &block.operations {
                 self.check_operation(body, operation, bodies, issues);
@@ -484,6 +486,10 @@ impl<'a> VerifyContext<'a> {
     ) {
         let source = operation.source;
         match &operation.kind {
+            OperationKind::ProofStart { .. } => {}
+            OperationKind::ProofAssert { condition, .. } => {
+                self.check_condition(body, *condition, source, "proof assertion", issues);
+            }
             OperationKind::StorageLive(local) | OperationKind::StorageDead(local) => {
                 self.check_local(body, *local, source, issues);
             }
@@ -581,17 +587,44 @@ impl<'a> VerifyContext<'a> {
                 self.check_place_id(body, *destination, source, issues);
             }
             OperationKind::Unary {
+                op,
                 argument,
                 destination,
-                ..
-            }
-            | OperationKind::Convert {
-                argument,
-                destination,
-                ..
             } => {
                 self.check_operand(body, *argument, source, issues);
                 self.check_place_id(body, *destination, source, issues);
+                if let Some(input) = self.operand_kind(body, *argument) {
+                    let valid = match (op, input) {
+                        (UnaryOp::Not, TypeKind::Bool)
+                        | (UnaryOp::BitNot | UnaryOp::Plus, TypeKind::Integer(_))
+                        | (UnaryOp::Neg | UnaryOp::Plus, TypeKind::Float(_)) => true,
+                        (UnaryOp::Neg, TypeKind::Integer(ty)) => ty.is_signed(),
+                        _ => false,
+                    };
+                    if valid {
+                        self.check_scalar_result(body, *destination, input, source, issues);
+                    } else {
+                        issues.push(Issue::new(
+                            source,
+                            "invalid operand type for unary operation",
+                        ));
+                    }
+                }
+            }
+            OperationKind::Convert {
+                argument,
+                target,
+                destination,
+            } => {
+                self.check_operand(body, *argument, source, issues);
+                self.check_place_id(body, *destination, source, issues);
+                if self
+                    .operand_kind(body, *argument)
+                    .is_some_and(|kind| !matches!(kind, TypeKind::Integer(_) | TypeKind::Float(_)))
+                {
+                    issues.push(Issue::new(source, "conversion operand is not numeric"));
+                }
+                self.check_scalar_result(body, *destination, &target.type_kind(), source, issues);
             }
             OperationKind::Binary {
                 op,
@@ -603,7 +636,15 @@ impl<'a> VerifyContext<'a> {
                 self.check_operand(body, *left, source, issues);
                 self.check_operand(body, *right, source, issues);
                 self.check_place_id(body, *destination, source, issues);
-                self.check_binary_types(body, *op, *left, *right, source, issues);
+                if let (Some(lhs), Some(rhs)) = (
+                    self.operand_kind(body, *left),
+                    self.operand_kind(body, *right),
+                ) {
+                    match binary_result(*op, lhs, rhs) {
+                        Ok(ty) => self.check_scalar_result(body, *destination, ty, source, issues),
+                        Err(message) => issues.push(Issue::new(source, message)),
+                    }
+                }
             }
             OperationKind::Store {
                 destination,
@@ -685,6 +726,26 @@ impl<'a> VerifyContext<'a> {
         }
     }
 
+    fn check_condition(
+        &self,
+        body: &TypedBody,
+        condition: Operand,
+        source: SourceRef,
+        context: &str,
+        issues: &mut Vec<Issue>,
+    ) {
+        self.check_operand(body, condition, source, issues);
+        if self
+            .operand_kind(body, condition)
+            .is_some_and(|ty| *ty != TypeKind::Bool)
+        {
+            issues.push(Issue::new(
+                source,
+                format!("{context} condition is not Boolean"),
+            ));
+        }
+    }
+
     fn check_terminator(
         &self,
         body: &TypedBody,
@@ -700,7 +761,7 @@ impl<'a> VerifyContext<'a> {
                 then_block,
                 else_block,
             } => {
-                self.check_operand(body, *condition, source, issues);
+                self.check_condition(body, *condition, source, "branch", issues);
                 self.check_block(body, *then_block, source, issues);
                 self.check_block(body, *else_block, source, issues);
             }
@@ -1180,79 +1241,27 @@ impl<'a> VerifyContext<'a> {
         }
     }
 
-    fn check_binary_types(
+    fn operand_kind(&self, body: &TypedBody, operand: Operand) -> Option<&'a TypeKind> {
+        self.types?.get(self.operand_type(body, operand)?)
+    }
+
+    fn check_scalar_result(
         &self,
         body: &TypedBody,
-        op: super::body::BinaryOp,
-        left: Operand,
-        right: Operand,
+        destination: PlaceId,
+        expected: &TypeKind,
         source: SourceRef,
         issues: &mut Vec<Issue>,
     ) {
-        use super::body::BinaryOp;
-        let (Some(types), Some(left_ty), Some(right_ty)) = (
-            self.types,
-            self.operand_type(body, left),
-            self.operand_type(body, right),
-        ) else {
-            return;
-        };
-        let left_kind = types.get(left_ty);
-        let right_kind = types.get(right_ty);
-        let comparison = matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        );
-        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-            && (matches!(left_kind, Some(TypeKind::Bool))
-                || matches!(right_kind, Some(TypeKind::Bool)))
+        if self
+            .place_type(body, destination)
+            .and_then(|ty| self.types?.get(ty))
+            .is_some_and(|actual| actual != expected)
         {
             issues.push(Issue::new(
                 source,
-                "Boolean equality must be lowered to a branch, not a Binary operation",
+                "scalar result type does not match the destination",
             ));
-            return;
-        }
-        let left_scalar = left_kind.and_then(|kind| match kind {
-            TypeKind::Integer(_) => Some(0_u8),
-            TypeKind::Float(_) => Some(1_u8),
-            _ => None,
-        });
-        let right_scalar = right_kind.and_then(|kind| match kind {
-            TypeKind::Integer(_) => Some(0_u8),
-            TypeKind::Float(_) => Some(1_u8),
-            _ => None,
-        });
-        if comparison {
-            if left_scalar.is_none() || right_scalar.is_none() {
-                issues.push(Issue::new(
-                    source,
-                    "comparison operands are not scalar values",
-                ));
-            } else if left_scalar != right_scalar {
-                issues.push(Issue::new(
-                    source,
-                    "comparison operands have different scalar types",
-                ));
-            }
-            return;
-        }
-        let integer_only = matches!(
-            op,
-            BinaryOp::Remainder
-                | BinaryOp::BitAnd
-                | BinaryOp::BitXor
-                | BinaryOp::BitOr
-                | BinaryOp::Shl
-                | BinaryOp::Shr
-        );
-        match (left_scalar, right_scalar) {
-            (Some(0), Some(0)) => {}
-            (Some(1), Some(1)) if !integer_only => {}
-            _ => issues.push(Issue::new(
-                source,
-                "Binary arithmetic operands are not compatible numeric values",
-            )),
         }
     }
 
@@ -1677,7 +1686,7 @@ impl<'a> VerifyContext<'a> {
     /// expected component. Callable shapes follow the usual function
     /// subtyping rule: parameters are contravariant, results covariant, and a
     /// callee must permit vacancy wherever the expected shape permits it.
-    fn store_type_compatible(
+    pub(crate) fn store_type_compatible(
         &self,
         expected: TypeId,
         actual: TypeId,
@@ -1924,6 +1933,36 @@ impl<'a> VerifyContext<'a> {
 struct CallableShape {
     parameters: Vec<ParameterContract>,
     result: Option<TypeId>,
+}
+
+fn binary_result<'a>(
+    op: BinaryOp,
+    lhs: &'a TypeKind,
+    rhs: &TypeKind,
+) -> Result<&'a TypeKind, &'static str> {
+    if op.is_equality() && (lhs == &TypeKind::Bool || rhs == &TypeKind::Bool) {
+        return Err("Boolean equality must be lowered to a branch");
+    }
+    let accepts = |ty: &TypeKind| match ty {
+        TypeKind::Integer(_) => true,
+        TypeKind::Float(_) => !op.requires_integers(),
+        _ => false,
+    };
+    if !accepts(lhs) || !accepts(rhs) {
+        return Err(if op.is_comparison() {
+            "comparison operands are not scalar values"
+        } else {
+            "binary arithmetic operands are not compatible numeric values"
+        });
+    }
+    if lhs != rhs {
+        return Err("binary operands have different scalar types");
+    }
+    Ok(if op.is_comparison() {
+        &TypeKind::Bool
+    } else {
+        lhs
+    })
 }
 
 #[derive(Debug)]

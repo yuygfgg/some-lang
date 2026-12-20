@@ -13,10 +13,11 @@ use z3::{Params, SatResult, Solver};
 
 use crate::ids::{BlockId, LocalId, PlaceId, ProgramPoint};
 use crate::mir::{
-    successors, visit_places, BinaryOp, CleanupSetTable, Constant, ConstantPool, LocalRole,
-    NumericType, Operand, OperationKind, Place, Projection, TerminatorKind, TypedBody, UnaryOp,
+    flow_order, successors, visit_places, BinaryOp, CleanupSetTable, Constant, ConstantPool,
+    LocalRole, NumericType, Operand, OperationKind, Place, Projection, TerminatorKind, TypedBody,
+    UnaryOp,
 };
-use crate::types::{IntTypeExt, RefMode, TypeInterner, TypeKind};
+use crate::types::{prelude::IntrinsicKind, IntTypeExt, RefMode, TypeInterner, TypeKind};
 
 mod counterexample;
 mod paths;
@@ -27,6 +28,7 @@ pub(crate) use counterexample::counterexample;
 use paths::Branch;
 pub(crate) use paths::{GuardMask, Paths};
 use regions::Region;
+pub(crate) use regions::RegionSite;
 use values::Value;
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -36,7 +38,7 @@ pub(crate) struct Proofs {
     pub indices: BTreeMap<LocalId, u64>,
     /// Pairs of single-use evaluated indices into the same owned sequence.
     pub distinct_members: BTreeSet<(LocalId, LocalId)>,
-    pub disjoint: BTreeSet<(ProgramPoint, ProgramPoint, PlaceId)>,
+    pub disjoint: BTreeSet<(RegionSite, ProgramPoint, PlaceId)>,
 }
 
 #[derive(Clone)]
@@ -44,7 +46,7 @@ struct State {
     reach: Bool,
     values: BTreeMap<LocalId, Value>,
     outcomes: BTreeMap<BlockId, u8>,
-    regions: BTreeMap<ProgramPoint, Region>,
+    regions: BTreeMap<RegionSite, Region>,
 }
 
 impl State {
@@ -157,7 +159,7 @@ struct Proof<'a> {
     solver: &'a Solver,
     queries: Budget,
     branch_queries: Budget,
-    purpose: Purpose,
+    purpose: Purpose<'a>,
     branches: BTreeMap<BlockId, Branch>,
     result: Proofs,
 }
@@ -175,7 +177,7 @@ impl Proof<'_> {
 
     fn run(mut self) -> Proofs {
         let (order, headers) = flow_order(self.body);
-        let cyclic = if !headers.is_empty() && matches!(self.purpose, Purpose::Ownership) {
+        let cyclic = if !headers.is_empty() && matches!(self.purpose, Purpose::Ownership(_)) {
             cyclic_blocks(self.body, &order)
         } else {
             BTreeSet::new()
@@ -209,12 +211,28 @@ impl Proof<'_> {
                     let edges = self.branch(&mut state, id, condition);
                     Some((then_block, edges))
                 }
-                TerminatorKind::Call { destination, .. } => {
+                TerminatorKind::Call {
+                    ref arguments,
+                    destination,
+                    ..
+                } => {
                     let place = &self.body.places[destination];
                     if place.is_direct() {
-                        // A call can return a different value on each execution.
-                        let value = self.unknown(place.base);
+                        // A cyclic split can have several live instances with
+                        // different boundaries. Do not reuse one snapshot.
+                        let point = ProgramPoint::terminator(id, block.operations.len() as u32);
+                        let value = match self.purpose {
+                            Purpose::Ownership(intrinsics)
+                                if !cyclic.contains(&id)
+                                    && intrinsics.get(&point) == Some(&IntrinsicKind::SplitAt) =>
+                            {
+                                self.split_at(&mut state, point, arguments)
+                            }
+                            _ => self.unknown(place.base),
+                        };
                         self.write(&mut state, place.base, value);
+                    } else if matches!(place.projections.as_slice(), [Projection::TupleField(_)]) {
+                        state.values.remove(&place.base);
                     }
                     None
                 }
@@ -291,6 +309,7 @@ pub(crate) fn prepare(
     types: &TypeInterner,
     constants: &ConstantPool,
     cleanups: &CleanupSetTable,
+    intrinsics: &BTreeMap<ProgramPoint, IntrinsicKind>,
 ) -> Proofs {
     Proof::new(
         session,
@@ -298,15 +317,15 @@ pub(crate) fn prepare(
         types,
         constants,
         cleanups,
-        Purpose::Ownership,
+        Purpose::Ownership(intrinsics),
     )
     .map(Proof::run)
     .unwrap_or_default()
 }
 
-enum Purpose {
+enum Purpose<'a> {
     Branches,
-    Ownership,
+    Ownership(&'a BTreeMap<ProgramPoint, IntrinsicKind>),
     Indices,
     Diagnostic,
 }
@@ -318,7 +337,7 @@ impl<'a> Proof<'a> {
         types: &'a TypeInterner,
         constants: &'a ConstantPool,
         cleanups: &'a CleanupSetTable,
-        purpose: Purpose,
+        purpose: Purpose<'a>,
     ) -> Option<Self> {
         // The ordinary checker remains authoritative when an optional refinement
         // exceeds its budget. Bound both expression construction and solver work.
@@ -336,7 +355,7 @@ impl<'a> Proof<'a> {
             operations += block.operations.len();
             has_branch |= matches!(block.terminator.kind, TerminatorKind::Branch { .. });
             for operation in &block.operations {
-                if matches!(purpose, Purpose::Ownership) {
+                if matches!(purpose, Purpose::Ownership(_)) {
                     visit_places(&operation.kind, &mut |id| {
                         for step in &body.places[id].projections {
                             if let Projection::Index(index) = *step {
@@ -361,7 +380,11 @@ impl<'a> Proof<'a> {
                 );
                 if let OperationKind::Borrow { source, mode, .. } = operation.kind {
                     let place = &body.places[source];
-                    if place.is_direct() && mode == RefMode::Exclusive {
+                    if matches!(
+                        place.projections.as_slice(),
+                        [] | [Projection::TupleField(_)]
+                    ) && mode == RefMode::Exclusive
+                    {
                         aliased.insert(place.base);
                     }
                     has_borrow |= matches!(
@@ -374,7 +397,7 @@ impl<'a> Proof<'a> {
         selections.retain(|index| !repeated.contains(index));
         let useful = match purpose {
             Purpose::Branches => has_branch,
-            Purpose::Ownership => has_branch || has_borrow || arithmetic || selections.len() > 1,
+            Purpose::Ownership(_) => has_branch || has_borrow || arithmetic || selections.len() > 1,
             Purpose::Indices | Purpose::Diagnostic => true,
         };
         if operations > 4096 || !useful {
@@ -396,33 +419,6 @@ impl<'a> Proof<'a> {
             result: Proofs::default(),
         })
     }
-}
-
-/// Reverse postorder is a topological order after cutting DFS back edges.
-fn flow_order(body: &TypedBody) -> (Vec<BlockId>, BTreeSet<BlockId>) {
-    let mut seen = BTreeSet::new();
-    let mut active = BTreeSet::new();
-    let mut headers = BTreeSet::new();
-    let mut order = Vec::new();
-    let mut work = vec![(body.entry, false)];
-    while let Some((block, finished)) = work.pop() {
-        if finished {
-            active.remove(&block);
-            order.push(block);
-        } else if seen.insert(block) {
-            active.insert(block);
-            work.push((block, true));
-            for next in successors(&body.block(block).expect("verified block").terminator.kind) {
-                if active.contains(&next) {
-                    headers.insert(next);
-                } else {
-                    work.push((next, false));
-                }
-            }
-        }
-    }
-    order.reverse();
-    (order, headers)
 }
 
 /// A snapshot taken before a loop is unique. One taken in the loop may

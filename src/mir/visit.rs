@@ -3,14 +3,20 @@
 //! Callbacks run in allocation order: blocks by `BlockId`, then operations in
 //! source evaluation order. No visitor mutates MIR.
 
-use crate::ids::{BlockId, PlaceId};
+use std::collections::BTreeSet;
 
-use super::body::{Body, CallTarget, OperationKind, Terminator, TerminatorKind};
+use crate::ids::{BlockId, PlaceId};
+use crate::support::Arena;
+
+use super::body::{
+    BasicBlock, Body, CallTarget, OperationKind, Terminator, TerminatorKind, TypedBody,
+};
 use super::place::Operand;
 
 /// Visit operand references in one operation.
 pub fn visit_operands(kind: &OperationKind, f: &mut impl FnMut(&Operand)) {
     match kind {
+        OperationKind::ProofAssert { condition, .. } => f(condition),
         OperationKind::Construct { fields, .. } => {
             for field in fields {
                 f(field);
@@ -23,7 +29,8 @@ pub fn visit_operands(kind: &OperationKind, f: &mut impl FnMut(&Operand)) {
         }
         OperationKind::Convert { argument, .. } => f(argument),
         OperationKind::Store { incoming, .. } => f(incoming),
-        OperationKind::StorageLive(_)
+        OperationKind::ProofStart { .. }
+        | OperationKind::StorageLive(_)
         | OperationKind::CheckPlace(_)
         | OperationKind::StorageDead(_)
         | OperationKind::Constant { .. }
@@ -57,6 +64,7 @@ pub fn visit_terminator_operands(kind: &TerminatorKind, f: &mut impl FnMut(&Oper
 /// Visit place references in one operation.
 pub fn visit_places(kind: &OperationKind, f: &mut impl FnMut(PlaceId)) {
     match kind {
+        OperationKind::ProofStart { .. } | OperationKind::ProofAssert { .. } => {}
         OperationKind::CheckPlace(source) => f(*source),
         OperationKind::Constant { destination, .. } => f(*destination),
         OperationKind::Copy {
@@ -155,6 +163,59 @@ pub fn successors(kind: &TerminatorKind) -> Vec<BlockId> {
     }
 
     result
+}
+
+/// Can control flow get from `start` to `end` without visiting `excluded`?
+/// Both draft and finalized bodies use the same terminators.
+pub(crate) fn reaches_without<Op>(
+    blocks: &Arena<BlockId, BasicBlock<Op>>,
+    start: BlockId,
+    end: BlockId,
+    excluded: BlockId,
+) -> bool {
+    let mut seen = BTreeSet::from([excluded]);
+    let mut pending = vec![start];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if id == end {
+            return true;
+        }
+        if let Some(block) = blocks.get(id) {
+            pending.extend(successors(&block.terminator.kind));
+        }
+    }
+    false
+}
+
+/// Return reachable blocks in reverse postorder and the targets of DFS
+/// back edges. Removing the targets breaks every cycle in the reachable graph.
+/// The body must have passed MIR verification.
+pub fn flow_order(body: &TypedBody) -> (Vec<BlockId>, BTreeSet<BlockId>) {
+    let mut seen = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut headers = BTreeSet::new();
+    let mut order = Vec::new();
+    let mut work = vec![(body.entry, false)];
+    while let Some((block, finished)) = work.pop() {
+        if finished {
+            active.remove(&block);
+            order.push(block);
+        } else if seen.insert(block) {
+            active.insert(block);
+            work.push((block, true));
+            for next in successors(&body.block(block).expect("verified block").terminator.kind) {
+                if active.contains(&next) {
+                    headers.insert(next);
+                } else {
+                    work.push((next, false));
+                }
+            }
+        }
+    }
+    order.reverse();
+    (order, headers)
 }
 
 /// Visit every non-terminating operation in block order.

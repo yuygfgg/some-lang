@@ -34,7 +34,7 @@ pub(super) fn load_module(
     load_file(sources, path)
 }
 
-fn qualified(prefix: &str, name: &str) -> String {
+pub(super) fn qualified(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_owned()
     } else {
@@ -144,7 +144,7 @@ fn prepare_module(
                 .as_ref()
                 .and_then(|editor| editor.buffers.get(path))
                 .map(String::as_str)
-                .or_else(|| sdk.bundle.and_then(|bundle| bundle.text(path)));
+                .or_else(|| sdk.bundled(path).and_then(|bundle| bundle.text(path)));
             load_module(sources, path, buffer)
                 .map_err(|error| CompileFailure::new(CompileStage::Source, vec![error]))
         }
@@ -206,6 +206,13 @@ pub(super) fn import_path(
     })
 }
 
+pub(super) struct Loaded {
+    pub file: ast::File,
+    pub uses_interfaces: bool,
+    pub owners: ModuleOwners,
+    pub prefixes: BTreeMap<FileId, String>,
+}
+
 pub(super) fn load(
     sources: &mut SourceMap,
     entry: FileId,
@@ -214,7 +221,7 @@ pub(super) fn load(
     prelude: &Prelude,
     packages: &mut crate::package::Packages,
     diagnostics: &mut FrontendDiagnostics,
-) -> Result<(ast::File, bool, ModuleOwners), CompileFailure> {
+) -> Result<Loaded, CompileFailure> {
     // An in-memory entry can import real modules next to its supplied filename.
     let path = path
         .canonicalize()
@@ -492,13 +499,14 @@ pub(super) fn load(
             items.extend(declarations);
         }
     }
-    Ok((
-        ast::File {
+    Ok(Loaded {
+        file: ast::File {
             imports: Vec::new(),
             items,
             span,
         },
         uses_interfaces,
         owners,
-    ))
+        prefixes,
+    })
 }

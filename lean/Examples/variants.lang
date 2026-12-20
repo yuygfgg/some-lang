@@ -1,0 +1,29 @@
+enum Update { Set(i64), Skip }
+struct Record { current: i64; pending: Update; }
+
+fn apply_update(current: i64, proposed: i64) -> i64 {
+    let change = if (proposed >= 0) { Update::Set(proposed) } else { Update::Skip };
+    let record = Record { current: current, pending: change };
+    let pending = move record.pending;
+    match (move pending) {
+        Update::Set(value) => value,
+        Update::Skip => move record.current,
+    }
+}
+
+fn minimum(x: i64, y: i64) -> i64 {
+    let pair = (x, y);
+    let smaller = if (pair.0 < pair.1) { Option::Some(pair.0) } else { Option::None };
+    match (move smaller) {
+        Option::Some(value) => value,
+        Option::None => pair.1,
+    }
+}
+
+fn main() -> void {
+    if (apply_update(7, -1) != 7) { abort(); }
+    if (apply_update(7, 0) != 0) { abort(); }
+    if (minimum(-4, 0) != -4) { abort(); }
+    if (minimum(3, 2) != 2) { abort(); }
+    if (minimum(3, 3) != 3) { abort(); }
+}

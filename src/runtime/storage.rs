@@ -75,6 +75,9 @@ pub struct Storage {
     cells: BTreeMap<CellId, Cell>,
     allocations: BTreeMap<AllocationId, Allocation>,
     allocation_cells: BTreeMap<AllocationId, BTreeSet<CellId>>,
+    /// A backing store can outlive its original handle. Empty views need
+    /// a stable address even when the backing store has no elements.
+    array_descriptors: BTreeMap<AllocationId, CellId>,
     dead: BTreeSet<CellId>,
     next_cell: IdCounter<CellId>,
     next_allocation: IdCounter<AllocationId>,
@@ -102,6 +105,7 @@ impl Storage {
             cells: BTreeMap::new(),
             allocations: BTreeMap::new(),
             allocation_cells: BTreeMap::new(),
+            array_descriptors: BTreeMap::new(),
             dead: BTreeSet::new(),
             next_cell: IdCounter::new(),
             next_allocation: IdCounter::new(),
@@ -208,6 +212,24 @@ impl Storage {
         self.allocations.get(&allocation)
     }
 
+    pub(super) fn array_descriptor(&self, allocation: AllocationId) -> Option<CellId> {
+        self.array_descriptors.get(&allocation).copied()
+    }
+
+    /// Reserve one address per backing store. No element value lives here.
+    pub(super) fn ensure_array_descriptor(
+        &mut self,
+        allocation: AllocationId,
+        element: TypeId,
+    ) -> Result<CellId, RuntimeError> {
+        if let Some(descriptor) = self.array_descriptor(allocation) {
+            return Ok(descriptor);
+        }
+        let descriptor = self.allocate_cell(allocation, element, true)?;
+        self.array_descriptors.insert(allocation, descriptor);
+        Ok(descriptor)
+    }
+
     /// True when the cell exists and its storage lifetime is active.
     pub fn is_live(&self, cell: CellId) -> bool {
         self.cells.contains_key(&cell) && !self.dead.contains(&cell)
@@ -261,6 +283,7 @@ impl Storage {
 
     /// Release one allocation. Every cell in it becomes dead storage.
     pub fn release_allocation(&mut self, allocation: AllocationId) {
+        self.array_descriptors.remove(&allocation);
         if let Some(cells) = self.allocation_cells.remove(&allocation) {
             for cell in cells {
                 self.invalidate_regions(cell);
@@ -588,6 +611,7 @@ impl Storage {
                 }
                 RuntimeValue::Box(handle) => stack.push(handle.payload),
                 RuntimeValue::Array(handle) => {
+                    stack.extend(self.array_descriptor(handle.allocation));
                     stack.extend(handle.elements.iter().copied());
                 }
                 RuntimeValue::Matrix(matrix) => {

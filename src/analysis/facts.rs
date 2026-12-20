@@ -690,6 +690,9 @@ pub enum MustFact {
     Full(SlotId),
     /// A whole owned array is known to contain no elements.
     EmptyArray(SlotId),
+    /// The next insertion lies in or just past the prepared prefix.
+    /// The finite prefix bounds this exact length observation.
+    AppendPosition(SlotId, u64),
     /// Every subarray reached by exactly this many indices is empty.
     /// Depth is positive and bounded by the declared array nesting.
     EmptyArraysAt(SlotId, u32),
@@ -828,6 +831,7 @@ impl fmt::Display for MustFact {
             MustFact::ValidStorage(storage) => write!(f, "ValidStorage({storage})"),
             MustFact::Full(slot) => write!(f, "Full({slot})"),
             MustFact::EmptyArray(slot) => write!(f, "EmptyArray({slot})"),
+            MustFact::AppendPosition(slot, i) => write!(f, "AppendPosition({slot}, {i})"),
             MustFact::EmptyArraysAt(slot, depth) => write!(f, "EmptyArraysAt({slot}, {depth})"),
             MustFact::InactivePayload(slot) => write!(f, "InactivePayload({slot})"),
             MustFact::Enrolled(slot, body, point) => {

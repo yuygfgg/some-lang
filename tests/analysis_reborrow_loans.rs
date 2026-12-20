@@ -662,3 +662,37 @@ fn main() -> void {
         b"7\n"
     );
 }
+
+#[test]
+fn a_dynamic_element_survives_frame_movement_but_still_needs_its_owner() {
+    let source = "
+        gen lend(i: usize) -> &mut i64 {
+            let @a: Array<i64> = [7, 8];
+            yield &mut a[i];
+        }
+        fn main() -> void {
+            let @g = lend(1);
+            let item = next(&mut g);
+            let @h = move g;
+            match (move item) {
+                Option::Some(r) => { if (*r != 8) { abort(); } *r = 9; },
+                Option::None => abort(),
+            }
+        }";
+    accepts_and_runs("moved_frame_index.lang", source);
+    for conflict in ["drop h;", "let _ = next(&mut h);"] {
+        rejects(
+            "live_item.lang",
+            &source.replace("match (", &format!("{conflict} match (")),
+        );
+    }
+    rejects(
+        "inline_element.lang",
+        &source.replace("Array<i64>", "[i64; 2]"),
+    );
+    let handle = source
+        .replace("-> &mut i64", "-> &mut Array<i64>")
+        .replace("&mut a[i]", "&mut a")
+        .replace("*r", "(*r)[1]");
+    rejects("inline_handle.lang", &handle);
+}

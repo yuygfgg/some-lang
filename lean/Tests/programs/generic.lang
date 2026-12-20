@@ -1,0 +1,27 @@
+struct Pair<T> { first: T; second: T; }
+
+fn id<T>(v: T) -> T { move v }
+
+fn twice<T>(v: T) -> T {
+    id(id(move v))
+}
+
+fn right<T>(a: T, b: T) -> T {
+    let pair = Pair { first: move a, second: move b };
+    twice(move pair.second)
+}
+
+fn recurse<T>(v: T, n: i64) -> T {
+    if (n <= 0) { return move v; }
+    recurse(move v, n - 1)
+}
+
+fn choose(x: i64, y: i64) -> i64 { right(x, y) }
+
+fn main() -> void {
+    if (choose(3, 9) != 9) { abort(); }
+    if (!right(false, true)) { abort(); }
+    let p = twice((true, 7));
+    if (!p.0 || p.1 != 7) { abort(); }
+    if (recurse(12, 4) != 12) { abort(); }
+}

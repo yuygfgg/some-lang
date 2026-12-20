@@ -199,6 +199,14 @@ pub(super) struct IndexedReborrow {
     pub independent: bool,
 }
 
+/// A source index is relative to one array type. An index into a table
+/// does not also index the row handle stored in that table.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub(super) struct ArrayBorrow {
+    pub container: Option<TypeId>,
+    pub index: Option<u64>,
+}
+
 /// The reserved loan roles created by one prepared `Borrow` point.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BorrowRoles {
@@ -753,6 +761,27 @@ impl SelectionRecord {
 }
 
 impl BorrowRoles {
+    /// Establish a live loan into initialized storage supplied outside this frame.
+    pub(super) fn grant_external(
+        &self,
+        holder: SlotId,
+        target: SlotId,
+        may: &mut BTreeSet<MayFact>,
+        must: &mut BTreeSet<MustFact>,
+    ) {
+        may.extend([
+            MayFact::live_loan(self.loan),
+            MayFact::held_by(self.loan, holder),
+            MayFact::targets(self.loan, target),
+            MayFact::needs_lifetime(self.loan, self.allocation),
+        ]);
+        for &storage in &self.storage {
+            may.insert(MayFact::needs_address(self.loan, storage));
+            must.insert(MustFact::valid_storage(storage));
+        }
+        must.extend([MustFact::full(target), MustFact::can_read(target)]);
+    }
+
     /// Construct borrow roles without a parent or restoration contract.
     pub fn new(
         loan: LoanRoleId,
@@ -832,7 +861,10 @@ pub struct ContextShape {
     pub(super) yield_sequence: Option<Vec<FrameStateId>>,
     /// Addressable roles of other bodies. Local instantiated types take precedence.
     foreign_schema: Option<std::sync::Arc<ContextShape>>,
-    pub(super) array_payload_borrows: BTreeMap<LoanRoleId, Option<u64>>,
+    pub(super) array_payload_borrows: BTreeMap<LoanRoleId, ArrayBorrow>,
+    /// Reference slots whose declared referent cannot be an Array or Box
+    /// handle. A generic parameter without a concrete type proves neither.
+    pub(super) non_handle_references: BTreeSet<SlotId>,
     pub(super) indexed_reborrows: BTreeMap<LoanRoleId, IndexedReborrow>,
     pub(super) independent_result: bool,
     pub(super) selected_row_loans: BTreeSet<LoanRoleId>,
@@ -919,6 +951,8 @@ pub struct ContextShape {
     constant_locals: BTreeMap<LocalId, u64>,
     entry_state: AbstractState,
     exit_obligations: Vec<ExitObligation>,
+    /// A root has no suspended caller to check restoration after a parameter moves.
+    pub(super) root_targets: BTreeMap<SlotId, SlotId>,
     result_exit: Option<ResultExit>,
     cleanup_sets: CleanupSetTable,
     parameter_clears_children: Vec<bool>,
@@ -938,7 +972,14 @@ impl ContextShape {
         pool: &crate::mir::ConstantPool,
     ) {
         self.proofs.get_or_init(|| {
-            crate::mir::symbolic::prepare(session, body, types, pool, self.cleanup_sets())
+            crate::mir::symbolic::prepare(
+                session,
+                body,
+                types,
+                pool,
+                self.cleanup_sets(),
+                self.intrinsic_kinds(),
+            )
         });
     }
 
@@ -1779,7 +1820,7 @@ impl ContextShape {
         self.loan_origins.get(&loan).copied()
     }
 
-    pub(super) fn array_payload_index(&self, loan: LoanRoleId) -> Option<Option<u64>> {
+    pub(super) fn array_borrow(&self, loan: LoanRoleId) -> Option<ArrayBorrow> {
         self.array_payload_borrows
             .get(&loan)
             .or_else(|| {
@@ -1789,6 +1830,13 @@ impl ContextShape {
                     .get(&loan)
             })
             .copied()
+    }
+
+    pub(super) fn selects_array_payload(&self, loan: LoanRoleId, slot: SlotId) -> bool {
+        self.is_owned_array_slot(slot)
+            && self.array_borrow(loan).is_some_and(|borrow| {
+                borrow.container.is_none() || borrow.container == self.array_type(slot)
+            })
     }
 
     pub(super) fn is_selected_row_loan(&self, loan: LoanRoleId) -> bool {
@@ -2382,6 +2430,64 @@ impl ContextShape {
         &self.entry_state
     }
 
+    /// The field slots that are definitely initialized for an entry parameter.
+    ///
+    /// Records and tuples initialize every declared field recursively. An enum
+    /// parameter may be any variant, so its variant payload fields are left
+    /// unknown and only the whole package is assumed full.
+    fn initialized_fields(&self, slot: SlotId) -> Vec<SlotId> {
+        let mut result = Vec::new();
+        let mut stack = vec![slot];
+        while let Some(parent) = stack.pop() {
+            if let Some(children) = self.field_children.get(&parent) {
+                if children.iter().all(|child| {
+                    self.field_paths
+                        .get(child)
+                        .and_then(|path| path.steps.last())
+                        .is_some_and(|step| step.variant().is_some())
+                }) {
+                    continue;
+                }
+                for child in children {
+                    result.push(*child);
+                    stack.push(*child);
+                }
+            }
+        }
+        result
+    }
+
+    /// Initial loans belong only to the root context. Recursive calls receive
+    /// their own argument facts from the ordinary call boundary.
+    pub(super) fn bind_root_inputs(
+        &mut self,
+        inputs: &ContextShape,
+        loans: Vec<(SlotId, SlotId, BorrowRoles)>,
+    ) {
+        for (holder, target, roles) in loans {
+            let writable = inputs.loan_mode(roles.loan) == Some(RefMode::Exclusive);
+            if writable {
+                self.root_targets.insert(holder, target);
+            }
+            let fields = inputs.initialized_fields(target);
+            for base in self.entry_state.values_mut() {
+                let BaseState::Reachable { may, must } = base else {
+                    continue;
+                };
+                roles.grant_external(holder, target, may, must);
+                if writable {
+                    // As for a caller's owned local, a move through this
+                    // loan transfers the value and leaves a vacant target.
+                    must.extend([MustFact::owns(target), MustFact::can_write(target)]);
+                }
+                for &child in &fields {
+                    must.extend([MustFact::field_full(child), MustFact::can_read(child)]);
+                }
+            }
+        }
+        self.entry_state.normalize();
+    }
+
     pub(super) fn literal_facts(&self) -> impl Iterator<Item = MustFact> {
         self.literal_pool
             .into_iter()
@@ -2930,35 +3036,6 @@ impl ContextShapeBuilder {
         self.shape.result_exit = Some(result_exit);
         self
     }
-
-    /// The field slots that are definitely initialized for an entry parameter.
-    ///
-    /// Records and tuples initialize every declared field recursively. An enum
-    /// parameter may be any variant, so its variant payload fields are left
-    /// unknown and only the whole package is assumed full.
-    fn propagating_entry_fields(&self, slot: SlotId) -> Vec<SlotId> {
-        let mut result = Vec::new();
-        let mut stack = vec![slot];
-        while let Some(parent) = stack.pop() {
-            if let Some(children) = self.shape.field_children.get(&parent) {
-                if children.iter().all(|child| {
-                    self.shape
-                        .field_paths
-                        .get(child)
-                        .and_then(|path| path.steps.last())
-                        .is_some_and(|step| step.variant().is_some())
-                }) {
-                    continue;
-                }
-                for child in children {
-                    result.push(*child);
-                    stack.push(*child);
-                }
-            }
-        }
-        result
-    }
-
     /// Finish the immutable shape.
     pub fn build(mut self) -> ContextShape {
         let mut must = BTreeSet::from_iter(self.shape.literal_facts());
@@ -2969,7 +3046,7 @@ impl ContextShapeBuilder {
             if matches!(mode, Some(RefMode::Exclusive)) {
                 must.insert(MustFact::can_write(*slot));
             }
-            for child in self.propagating_entry_fields(*slot) {
+            for child in self.shape.initialized_fields(*slot) {
                 must.insert(MustFact::field_full(child));
                 must.insert(MustFact::can_read(child));
             }

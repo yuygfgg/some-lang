@@ -439,4 +439,22 @@ fn integer_comparisons_respect_signedness() {
         numeric::compare(BinaryOp::Eq, int(IntType::I64, 5), int(IntType::I32, 5)),
         Err(NumericError::Unsupported)
     );
+    assert_eq!(
+        numeric::compare(
+            BinaryOp::Gt,
+            uint(IntType::U64, u64::MAX.into()),
+            uint(IntType::U64, 0)
+        ),
+        Ok(true)
+    );
+}
+
+#[test]
+fn comparison_rejects_noncomparison_operators() {
+    for n in [int(IntType::I64, 1), uint(IntType::U8, 1), float32(1.0)] {
+        assert_eq!(
+            numeric::compare(BinaryOp::Add, n, n),
+            Err(NumericError::Unsupported)
+        );
+    }
 }

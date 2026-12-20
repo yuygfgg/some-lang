@@ -1,0 +1,587 @@
+//! Typed calls to SomeLang.Compiler.Bridge. Lean owns the implementation
+//! of each constructor, including the tags of nullary alternatives.
+
+use crate::mir::{BinaryOp, CleanupReason, UnaryOp};
+use crate::types::{FloatType, IntType, RefMode};
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::mem;
+use std::ptr::NonNull;
+
+type Raw = NonNull<c_void>;
+
+/// One Lean reference. Calls consume arguments by value. If construction
+/// fails, Rust drops partial results on this same Lean thread.
+#[repr(transparent)]
+pub struct Owned<T>(Raw, PhantomData<T>);
+
+impl<T> Owned<T> {
+    pub fn share(&self) -> Self {
+        Self(unsafe { sl_retain(self.0) }, PhantomData)
+    }
+
+    fn into_raw(self) -> Raw {
+        let raw = self.0;
+        mem::forget(self);
+        raw
+    }
+}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        unsafe { sl_release(self.0) }
+    }
+}
+
+pub enum Nat {}
+pub enum Ty {}
+pub enum NumTy {}
+pub enum Place {}
+pub enum Address {}
+pub enum Region {}
+pub enum Loan {}
+pub enum Projection {}
+pub enum Fields {}
+pub enum Layout {}
+pub enum Value {}
+pub enum Operand {}
+pub enum Target {}
+pub enum Tags {}
+pub enum Resource {}
+pub enum Image {}
+pub enum Op {}
+pub enum Term {}
+pub enum Local {}
+pub enum Block {}
+pub enum Body {}
+pub enum Location {}
+pub enum BodyInfo {}
+pub enum LayoutInfo {}
+pub enum VariantName {}
+pub enum Capture {}
+pub enum Binding {}
+pub enum Session {}
+pub struct IoResult<T>(PhantomData<T>);
+
+pub type List<T> = Owned<Vec<T>>;
+
+extern "C" {
+    fn sl_release(value: Raw);
+    fn sl_retain(value: Raw) -> Raw;
+    fn sl_nil() -> Raw;
+    fn sl_cons(head: Raw, tail: Raw) -> Raw;
+    fn sl_string(ptr: *const u8, len: usize) -> Owned<String>;
+    fn sl_is_ok(value: Raw) -> u8;
+    fn sl_result(value: Raw) -> Raw;
+    fn sl_error_text(value: Raw) -> Owned<String>;
+    fn sl_string_data(value: Raw) -> *const u8;
+    fn sl_string_len(value: Raw) -> usize;
+    fn sl_initialize() -> Owned<IoResult<()>>;
+    fn sl_path(sysroot: Owned<String>, modules: Owned<String>) -> Owned<IoResult<()>>;
+    fn sl_thread_enter();
+    fn sl_thread_exit();
+}
+
+pub fn string(s: &str) -> Owned<String> {
+    unsafe { sl_string(s.as_ptr(), s.len()) }
+}
+
+pub fn list<T>(items: impl DoubleEndedIterator<Item = Owned<T>>) -> List<T> {
+    let nil = Owned(unsafe { sl_nil() }, PhantomData);
+    items.rfold(nil, |tail, head| {
+        Owned(
+            unsafe { sl_cons(head.into_raw(), tail.into_raw()) },
+            PhantomData,
+        )
+    })
+}
+
+impl<T> Owned<IoResult<T>> {
+    pub fn result(self) -> Result<Owned<T>, String> {
+        let ok = unsafe { sl_is_ok(self.0) != 0 };
+        let value = unsafe { sl_result(self.into_raw()) };
+        if ok {
+            Ok(Owned(value, PhantomData))
+        } else {
+            Err(unsafe { sl_error_text(value) }.text())
+        }
+    }
+}
+
+impl Owned<String> {
+    pub fn text(&self) -> String {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(sl_string_data(self.0), sl_string_len(self.0)) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+// Initialize Lean once for the process and attach each foreign caller thread.
+// The guard owns thread-local Lean resources until the thread exits.
+struct Thread;
+impl Drop for Thread {
+    fn drop(&mut self) {
+        unsafe { sl_thread_exit() }
+    }
+}
+
+thread_local! {
+    static ATTACHED: Result<Thread, String> = attach();
+}
+
+fn attach() -> Result<Thread, String> {
+    use std::sync::OnceLock;
+    static INITIAL: OnceLock<Result<(), String>> = OnceLock::new();
+    let mut first = false;
+    INITIAL
+        .get_or_init(|| {
+            first = true;
+            unsafe { sl_initialize() }.result()?;
+            unsafe {
+                sl_path(
+                    string(env!("SOME_LEAN_SYSROOT")),
+                    string(env!("SOME_LEAN_MODULES")),
+                )
+            }
+            .result()?;
+            Ok(())
+        })
+        .clone()?;
+    if !first {
+        unsafe { sl_thread_enter() };
+    }
+    Ok(Thread)
+}
+
+pub fn initialize() -> Result<(), String> {
+    ATTACHED.with(|t| t.as_ref().map(|_| ()).map_err(Clone::clone))
+}
+
+// Each symbol names a constructor in Bridge.lean. An owned argument is
+// transferred exactly once. A global constant needs a new reference.
+macro_rules! constructors {
+    ($($name:ident ($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {$(
+        #[allow(clippy::too_many_arguments, reason = "Each wrapper matches one fixed Lean C signature")]
+        pub fn $name($($arg: $ty),*) -> Owned<$result> {
+            extern "C" {
+                #[link_name = concat!("sl_", stringify!($name))]
+                fn construct($($arg: $ty),*) -> Owned<$result>;
+            }
+            unsafe { construct($($arg),*) }
+        }
+    )*};
+}
+
+macro_rules! constants {
+    ($($name:ident : $result:ty;)*) => {$(
+        pub fn $name() -> Owned<$result> {
+            extern "C" {
+                #[link_name = concat!("sl_", stringify!($name))]
+                static VALUE: Raw;
+            }
+            Owned(unsafe { sl_retain(VALUE) }, PhantomData)
+        }
+    )*};
+}
+
+// Lean exports small enumerations as bytes. Read the named values after
+// module initialization instead of mirroring discriminants from either side.
+#[repr(transparent)]
+pub struct Tag<T>(u8, PhantomData<T>);
+
+macro_rules! tag {
+    ($prefix:literal, $name:ident) => {{
+        extern "C" {
+            #[link_name = concat!("sl_", $prefix, "_", stringify!($name))]
+            static VALUE: u8;
+        }
+        Tag(unsafe { VALUE }, PhantomData)
+    }};
+}
+
+macro_rules! enumeration {
+    ($prefix:literal, $ty:ident { $($variant:ident),* }) => {
+        impl From<$ty> for Tag<$ty> {
+            fn from(value: $ty) -> Self {
+                match value {
+                    $($ty::$variant => tag!($prefix, $variant)),*
+                }
+            }
+        }
+    };
+}
+
+enumeration!("float", FloatType { F32, F64 });
+enumeration!("mode", RefMode { Shared, Exclusive });
+enumeration!(
+    "int",
+    IntType {
+        I8,
+        I16,
+        I32,
+        I64,
+        U8,
+        U16,
+        U32,
+        U64,
+        Usize
+    }
+);
+enumeration!(
+    "unary",
+    UnaryOp {
+        Not,
+        BitNot,
+        Neg,
+        Plus
+    }
+);
+enumeration!(
+    "binary",
+    BinaryOp {
+        Add,
+        Sub,
+        Mul,
+        Div,
+        Remainder,
+        BitAnd,
+        BitXor,
+        BitOr,
+        Shl,
+        Shr,
+        Eq,
+        Ne,
+        Lt,
+        Le,
+        Gt,
+        Ge
+    }
+);
+enumeration!(
+    "reason",
+    CleanupReason {
+        ScopeExit,
+        AssignmentOverwrite,
+        ExplicitDrop,
+        Break,
+        Continue,
+        Return,
+        ErrorReturn,
+        Temporary,
+        LastUse
+    }
+);
+
+constants! {
+    task_group: Resource;
+    type_only: Resource;
+    complete_generator: Term;
+    join: Target;
+    projection_deref: Projection;
+    no_tag: Option<Nat>;
+    fields_nil: Fields;
+    type_bool: Ty;
+    type_unit: Ty;
+    type_never: Ty;
+    value_unit: Value;
+    ret: Term;
+    abort: Term;
+    unreachable: Term;
+}
+
+constructors! {
+    imports(text: Owned<String>) -> IoResult<String>;
+    runtime_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>, body: Owned<Nat>) -> Binding;
+    proof_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>) -> Binding;
+    import_artifact(module: Owned<String>, path: Owned<String>) -> (String, String);
+    start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
+    request_file(file: Owned<Session>) -> String;
+    request_entry(file: Owned<Session>) -> String;
+    request_selector(file: Owned<Session>) -> String;
+    bind_file(file: Owned<Session>, image: Owned<Image>) -> IoResult<Session>;
+    finish_file(file: Owned<Session>, output: Owned<String>) -> IoResult<String>;
+    nat(n: usize) -> Nat;
+    proof_start(site: Owned<Nat>) -> Op;
+    proof_assert(site: Owned<Nat>, condition: Owned<Operand>) -> Op;
+    interpret(data: Owned<Image>, fuel: u64) -> Report;
+    report_message(report: Owned<Report>) -> String;
+    text_arguments(args: List<String>) -> Arguments;
+    report(result: Owned<Comparison>) -> IoResult<String>;
+    type_int(ty: Tag<IntType>) -> Ty;
+    type_float(ty: Tag<FloatType>) -> Ty;
+    num_int(ty: Tag<IntType>) -> NumTy;
+    num_float(ty: Tag<FloatType>) -> NumTy;
+    value_float(ty: Tag<FloatType>, bits: u64) -> Value;
+    value_int(ty: Tag<IntType>, bits: u64) -> Value;
+    value_bool(value: u8) -> Value;
+    operand_local(slot: Owned<Nat>) -> Operand;
+    operand_constant(value: Owned<Value>) -> Operand;
+    type_ref(mode: Tag<RefMode>, target: Owned<Ty>, slice: u8) -> Ty;
+    address(base: Owned<Nat>, path: List<Nat>) -> Address;
+    cell_region(address: Owned<Address>) -> Region;
+    array_region(address: Owned<Address>) -> Region;
+    slice_region(address: Owned<Address>, start: Owned<Nat>, length: Owned<Nat>) -> Region;
+    root_loan(region: Owned<Region>, mode: Tag<RefMode>) -> Loan;
+    child_loan(region: Owned<Region>, mode: Tag<RefMode>, parent: Owned<Loan>) -> Loan;
+    borrowed(ty: Owned<Ty>, loan: Owned<Loan>) -> Value;
+    frozen(value: Owned<Value>) -> Value;
+    buffer(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
+    type_array(element: Owned<Ty>) -> Ty;
+    type_box(payload: Owned<Ty>) -> Ty;
+    value_array(element: Owned<Ty>, capacity: Owned<Nat>, fields: Owned<Fields>) -> Value;
+    value_box(payload: Owned<Ty>, fields: Owned<Fields>) -> Value;
+    frozen_slice(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
+    projection_slice(start: Owned<Option<Nat>>, end: Owned<Option<Nat>>) -> Projection;
+    borrow(mode: Tag<RefMode>, src: Owned<Place>, dst: Owned<Place>) -> Op;
+    type_aggregate(layout: Owned<Nat>) -> Ty;
+    layout_array(element: Owned<Ty>, length: Owned<Nat>) -> Layout;
+    layout_tuple(fields: List<Ty>) -> Layout;
+    layout_callable(environments: List<Vec<Ty>>) -> Layout;
+    layout_record(definition: Owned<Nat>, fields: List<(Nat,Ty)>) -> Layout;
+    layout_enum(definition: Owned<Nat>, variants: List<(Nat,Vec<Ty>)>) -> Layout;
+    field_decl(id: Owned<Nat>, ty: Owned<Ty>) -> (Nat,Ty);
+    variant_decl(id: Owned<Nat>, fields: List<Ty>) -> (Nat,Vec<Ty>);
+    projection_index(slot: Owned<Nat>) -> Projection;
+    projection_cursor(slot: Owned<Nat>) -> Projection;
+    projection_field(id: Owned<Nat>) -> Projection;
+    projection_tuple(i: Owned<Nat>) -> Projection;
+    projection_variant(tag: Owned<Nat>, i: Owned<Nat>) -> Projection;
+    place(base: Owned<Nat>, path: List<Projection>) -> Place;
+    tag(id: Owned<Nat>) -> Option<Nat>;
+    value_aggregate(layout: Owned<Nat>, tag: Owned<Option<Nat>>, fields: Owned<Fields>) -> Value;
+    fields_vacant(tail: Owned<Fields>) -> Fields;
+    fields_present(value: Owned<Value>,tail: Owned<Fields>) -> Fields;
+    construct(tag: Owned<Option<Nat>>, fields: List<Operand>, dst: Owned<Place>) -> Op;
+    switch_tag(value: Owned<Place>, targets: List<(Nat,Nat)>) -> Term;
+    target(tag: Owned<Nat>, block: Owned<Nat>) -> (Nat,Nat);
+    storage_live(slot: Owned<Nat>) -> Op;
+    storage_dead(slot: Owned<Nat>) -> Op;
+    check_place(slot: Owned<Place>) -> Op;
+    constant(value: Owned<Value>, dst: Owned<Place>) -> Op;
+    copy(src: Owned<Place>, dst: Owned<Place>) -> Op;
+    move_value(src: Owned<Place>, dst: Owned<Place>) -> Op;
+    unary(op: Tag<UnaryOp>, arg: Owned<Operand>, dst: Owned<Place>) -> Op;
+    binary(op: Tag<BinaryOp>, x: Owned<Operand>, y: Owned<Operand>, dst: Owned<Place>) -> Op;
+    convert(arg: Owned<Operand>, ty: Owned<NumTy>, dst: Owned<Place>) -> Op;
+    store(dst: Owned<Nat>, arg: Owned<Operand>) -> Op;
+    drop_value(slot: Owned<Place>, reason: Tag<CleanupReason>) -> Op;
+    cleanup(roots: List<Nat>, reason: Tag<CleanupReason>) -> Op;
+    goto_block(block: Owned<Nat>) -> Term;
+    branch(cond: Owned<Operand>, yes: Owned<Nat>, no: Owned<Nat>) -> Term;
+    call(target: Owned<Target>, args: List<Operand>, dst: Owned<Nat>, next: Owned<Nat>) -> Term;
+    direct(body: Owned<Nat>) -> Target;
+    invoke(callee: Owned<Place>, targets: List<Nat>) -> Target;
+    intrinsic(kind: Tag<crate::runtime::IntrinsicKind>) -> Target;
+    generator_constructor(body: Owned<Nat>) -> Target;
+    generator_resume(place: Owned<Place>) -> Target;
+    spawn(targets: List<Nat>) -> Target;
+    spawn_in(targets: List<Nat>) -> Target;
+    suspend(yielded: Owned<Operand>, next: Owned<Nat>, active: List<Nat>) -> Term;
+    generator(body: Owned<Nat>) -> Resource;
+    matrix(ty: Owned<Ty>) -> Resource;
+    row_view(ty: Owned<Ty>) -> Resource;
+    task(ty: Owned<Ty>) -> Resource;
+    atomic(ty: Owned<Ty>) -> Resource;
+    shared(ty: Owned<Ty>) -> Resource;
+    claim(ty: Owned<Ty>) -> Resource;
+    destructor(ty: Owned<Ty>, body: Owned<Nat>) -> (Ty, Nat);
+    resource(layout: Owned<Nat>, handle: Owned<Resource>) -> (Nat, Resource);
+    tags(some: Owned<Nat>, none: Owned<Nat>, ok: Owned<Nat>, err: Owned<Nat>,
+        invalid: Owned<Nat>, source: Owned<Nat>, mismatch: Owned<Nat>, coverage: Owned<Nat>) -> Tags;
+    parameter(ty: Owned<Ty>) -> Local;
+    vacant_parameter(ty: Owned<Ty>, err: Owned<Nat>) -> Local;
+    binding_local(ty: Owned<Ty>) -> Local;
+    temporary(ty: Owned<Ty>) -> Local;
+    return_local(ty: Owned<Ty>) -> Local;
+    block(ops: List<Op>, term: Owned<Term>) -> Block;
+    body(locals: List<Local>, entry: Owned<Nat>, result: Owned<Nat>, blocks: List<Block>) -> Body;
+    location(file: Owned<String>, line: Owned<Nat>, column: Owned<Nat>) -> Location;
+    binding(name: Owned<String>, slot: Owned<Nat>) -> (String,Nat);
+    body_info(name: Owned<String>, locals: List<Location>, bindings: List<(String,Nat)>, points: List<Vec<Location>>, headers: List<Nat>) -> BodyInfo;
+    variant_name(owner: Owned<String>, member: Owned<String>, tag: Owned<Nat>) -> VariantName;
+    layout_info(name: Owned<String>, description: Owned<String>, fields: List<String>) -> LayoutInfo;
+    capture(bodies: List<Body>, infos: List<BodyInfo>, layouts: List<Layout>, names: List<LayoutInfo>, variants: List<VariantName>,
+        destructors: List<(Ty,Nat)>, resources: List<(Nat,Resource)>, tags: Owned<Tags>) -> Image;
+    sequential(image: Owned<Image>) -> IoResult<Capture>;
+}
+
+#[cfg(test)]
+constructors! {
+    compare_runtime(image: Owned<Image>, args: Owned<Arguments>, fuel: Owned<Nat>, result: Owned<Comparison>) -> IoResult<String>;
+    value_arguments(args: List<Value>) -> Arguments;
+    unique(value: Owned<Value>) -> Value;
+    unique_slice(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
+}
+
+use crate::runtime::{AbortReasonKind, IntrinsicKind};
+
+/// Call targets such as spawn have their own MIR representation. Foreign
+/// analysis and source expansion have no implementation in this machine.
+pub fn builtin(kind: IntrinsicKind) -> Result<Tag<IntrinsicKind>, String> {
+    macro_rules! match_kind {
+        ($($name:ident),*) => {
+            match kind {
+                $(IntrinsicKind::$name => Ok(tag!("builtin", $name)),)*
+                IntrinsicKind::Spawn | IntrinsicKind::SpawnIn | IntrinsicKind::Join
+                | IntrinsicKind::MemReplace => Err(format!("intrinsic {kind:?} must be lowered before capture")),
+                IntrinsicKind::FfiIsNull | IntrinsicKind::ModelUnknown | IntrinsicKind::HostExchange
+                | IntrinsicKind::Other => Err(format!("intrinsic {kind:?} requires external services")),
+            }
+        }
+    }
+    match_kind!(
+        Array,
+        Len,
+        Push,
+        Remove,
+        Clear,
+        Boxed,
+        Unbox,
+        MatrixFromValues,
+        MatrixRows,
+        RowCount,
+        ColumnCount,
+        SplitRows,
+        TakeRow,
+        AppendRows,
+        TryRowLayout,
+        ElementMut,
+        RecombineRows,
+        BitCast,
+        ParseI64,
+        Abort,
+        SplitAt,
+        RecombineSlices,
+        AtomicNew,
+        AtomicLoad,
+        AtomicStore,
+        AtomicExchange,
+        AtomicCompareExchange,
+        AtomicFetchAdd,
+        AtomicFetchSub,
+        TaskGroupNew,
+        TaskGroupWait,
+        RequestCancel,
+        CancelRequested,
+        SharedNew,
+        SharedRetain,
+        SharedTryClaim,
+        ClaimMut,
+        SharedPublish,
+        SharedRelease
+    )
+}
+
+pub enum Slot {}
+pub enum Frame {}
+pub enum Caller {}
+pub enum Status {}
+pub enum Arguments {}
+pub enum Cursor {}
+pub enum ValueArray {}
+pub enum Comparison {}
+
+enumeration!(
+    "abort",
+    AbortReasonKind {
+        SourceAbort,
+        ProofAssertion,
+        ArithmeticOverflow,
+        DivisionByZero,
+        InvalidShift,
+        ConversionFailure,
+        BoundsFailure,
+        AllocationFailure
+    }
+);
+
+constants! {
+    dead: Slot;
+    vacant: Slot;
+}
+
+extern "C" {
+    fn sl_ready(cursor: Owned<Cursor>) -> u8;
+    fn sl_input_size(values: Owned<ValueArray>) -> usize;
+    fn sl_input_at(values: Owned<ValueArray>, index: usize) -> Owned<Value>;
+    fn sl_input_bits(value: Owned<Value>) -> u64;
+    fn sl_input_tag(value: Owned<Value>) -> u32;
+    fn sl_input_capacity(value: Owned<Value>) -> u64;
+}
+
+impl Owned<Cursor> {
+    pub fn ready(&self) -> bool {
+        unsafe { sl_ready(self.share()) != 0 }
+    }
+}
+
+impl Owned<ValueArray> {
+    pub fn values(&self) -> impl ExactSizeIterator<Item = Owned<Value>> + '_ {
+        let n = unsafe { sl_input_size(self.share()) };
+        (0..n).map(move |i| unsafe { sl_input_at(self.share(), i) })
+    }
+}
+
+impl Owned<Value> {
+    pub fn bits(self) -> u64 {
+        unsafe { sl_input_bits(self) }
+    }
+
+    pub fn variant(&self) -> u32 {
+        unsafe { sl_input_tag(self.share()) }
+    }
+
+    pub fn capacity(&self) -> u64 {
+        unsafe { sl_input_capacity(self.share()) }
+    }
+}
+
+constructors! {
+    present(value: Owned<Value>) -> Slot;
+    frame(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, locals: List<Slot>) -> Frame;
+    caller(frame: Owned<Frame>, dst: Owned<Nat>, next: Owned<Nat>, writes: List<Loan>) -> Caller;
+    running(frame: Owned<Frame>, callers: List<Caller>) -> Status;
+    aborted(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, why: Tag<AbortReasonKind>) -> Status;
+    normal_exit(value: Owned<Value>, updates: List<Slot>) -> Status;
+    begin_compare(capture: Owned<Capture>, args: Owned<Arguments>) -> Cursor;
+    inputs(cursor: Owned<Cursor>) -> ValueArray;
+    input_fields(value: Owned<Value>) -> ValueArray;
+    current(cursor: Owned<Cursor>) -> Comparison;
+    compare_step(cursor: Owned<Cursor>, rust: Owned<Status>) -> Cursor;
+    compare_result(cursor: Owned<Cursor>, rust: Owned<Status>) -> Comparison;
+}
+
+pub enum Report {}
+
+impl Owned<Image> {
+    pub fn independent(&self) -> bool {
+        extern "C" {
+            fn sl_independent(image: Owned<Image>) -> u8;
+        }
+        unsafe { sl_independent(self.share()) != 0 }
+    }
+}
+
+impl Owned<Report> {
+    pub fn code(&self) -> u8 {
+        extern "C" {
+            fn sl_report_code(report: Owned<Report>) -> u8;
+        }
+        unsafe { sl_report_code(self.share()) }
+    }
+
+    pub fn point(&self) -> (usize, usize, usize) {
+        extern "C" {
+            fn sl_report_body(report: Owned<Report>) -> usize;
+            fn sl_report_block(report: Owned<Report>) -> usize;
+            fn sl_report_op(report: Owned<Report>) -> usize;
+        }
+        unsafe {
+            (
+                sl_report_body(self.share()),
+                sl_report_block(self.share()),
+                sl_report_op(self.share()),
+            )
+        }
+    }
+}

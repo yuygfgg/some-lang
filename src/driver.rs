@@ -53,7 +53,7 @@ pub mod editor;
 mod expansion;
 mod modules;
 mod services;
-use crate::package::{PackageInputs, Packages, Selection};
+use crate::package::{sdk::Sdk, PackageInputs, Packages, Selection};
 use expansion::Session;
 
 pub const EXIT_SUCCESS: i32 = 0;
@@ -73,7 +73,8 @@ pub const DEFAULT_CLI_INSTRUCTION_LIMIT: u64 = 500_000;
 
 pub const USAGE: &str = concat!(
     "usage: some-lang check [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
-    "       some-lang run [file] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib] [-- args...]\n",
+    "       some-lang check [file.lean | --std | --proofs] [--std-root DIR]\n",
+    "       some-lang run [file] [--interpreter rust|lean] [--no-run-checks] [--c-shim file.c] [-I dir] [-L dir] [-l lib] [-- args...]\n",
     "       some-lang build [file] [--target triple] [-o output] [--emit-llvm] [-g] [-O0|-O2] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang dump expanded|mir|schema|analysis [file] [--c-shim file.c] [-I dir] [-L dir] [-l lib]\n",
     "       some-lang --help\n",
@@ -88,6 +89,7 @@ pub const USAGE: &str = concat!(
 #[derive(Debug)]
 pub struct CompiledProgram {
     pub(crate) package_inputs: PackageInputs,
+    pub(crate) sdk: Sdk,
     pub sources: SourceMap,
     pub definitions: Definitions,
     pub types: TypeInterner,
@@ -98,10 +100,35 @@ pub struct CompiledProgram {
     pub cleanup_sets: CleanupSetTable,
     pub body_of: BTreeMap<DefId, BodyId>,
     pub def_name: BTreeMap<DefId, String>,
+    module_prefixes: BTreeMap<FileId, String>,
+    function_names: BTreeMap<BodyId, Span>,
     pub file: FileId,
 }
 
 impl CompiledProgram {
+    pub(crate) fn source_modules(&self) -> impl Iterator<Item = (FileId, &Path)> {
+        self.module_prefixes
+            .keys()
+            .filter_map(|&id| self.sources.file_name(id).map(|name| (id, Path::new(name))))
+    }
+
+    /// Return the defining module and written identifier of a source function.
+    /// An interface instance keeps its implementation's name. Compiler-only
+    /// declarations have no source name. The module is empty for a single file.
+    pub fn function_name(&self, body: BodyId) -> Option<(&str, &str)> {
+        let span = *self.function_names.get(&body)?;
+        Some((
+            self.module_prefixes.get(&span.file)?,
+            self.sources.span_text(span)?,
+        ))
+    }
+
+    /// Find the value declared under this identifier in the defining module.
+    /// The module prefix comes from [`CompiledProgram::function_name`].
+    pub fn module_value(&self, prefix: &str, name: &str) -> Option<&crate::types::ValueDef> {
+        self.definitions.value(&modules::qualified(prefix, name))
+    }
+
     /// Pair each foreign model body with its binding and source declaration.
     pub(crate) fn foreign_functions(
         &self,
@@ -117,6 +144,14 @@ impl CompiledProgram {
             Some((self.body_of[&value.def_id], binding, value))
         })
     }
+    /// Resolve a local declaration in its source module. Proof files and
+    /// the executable entry use the same module qualification rules.
+    pub(crate) fn file_value(&self, file: FileId, name: &str) -> Option<&crate::types::ValueDef> {
+        let prefix = self.module_prefixes.get(&file)?;
+        self.module_value(prefix, name)
+            .filter(|value| value.span.file == file)
+    }
+
     /// The `main` declaration in the entry module, if present.
     pub fn entry_main(&self) -> Option<&crate::types::definitions::ValueDef> {
         self.entry_value("main")
@@ -125,14 +160,7 @@ impl CompiledProgram {
     /// Look up an unqualified value name in the entry module, including
     /// programs whose imports cause the compiler to qualify declarations.
     pub fn entry_value(&self, entry: &str) -> Option<&crate::types::definitions::ValueDef> {
-        self.definitions.values().find(|value| {
-            value.span.file == self.file
-                && self
-                    .definitions
-                    .symbol_name(value.name)
-                    .and_then(|name| name.rsplit("::").next())
-                    == Some(entry)
-        })
+        self.file_value(self.file, entry)
     }
 }
 
@@ -259,11 +287,47 @@ pub struct AnalysisReport {
     pub bodies_prepared: PreparedBodyShapeTable,
 }
 
-/// A compiled program paired with a successful analysis of `main`.
+/// A program that passed all checks for its execution root.
+///
+/// Only the driver can create this value. Its program and analysis remain
+/// paired until [`CheckedProgram::into_program`] discards the report.
+///
+/// ```compile_fail
+/// use some_lang::driver::{CheckedData, CheckedProgram};
+/// fn fabricate(data: CheckedData) -> CheckedProgram {
+///     CheckedProgram(data)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use some_lang::driver::{CheckedProgram, CompiledProgram};
+/// fn replace(checked: &mut CheckedProgram, other: CompiledProgram) {
+///     checked.program = other;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use some_lang::{driver::CheckedProgram, ids::BodyId};
+/// fn replace_captures(checked: &CheckedProgram, body: BodyId) {
+///     checked.program.definitions.set_closure_capture_types(body, Vec::new());
+/// }
+/// ```
 #[derive(Debug)]
-pub struct CheckedProgram {
+pub struct CheckedProgram(CheckedData);
+
+/// Read-only access to the exact inputs and results of a completed check.
+#[derive(Debug)]
+pub struct CheckedData {
     pub program: CompiledProgram,
     pub report: AnalysisReport,
+}
+
+impl std::ops::Deref for CheckedProgram {
+    type Target = CheckedData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// The interpreter and native emitter use the same suspension boundaries.
@@ -292,6 +356,12 @@ impl TaskCalls {
 }
 
 impl CheckedProgram {
+    /// Discard the analysis and recover the editable program. Call
+    /// [`check_main`] again before passing it to a checked execution API.
+    pub fn into_program(self) -> CompiledProgram {
+        self.0.program
+    }
+
     pub(crate) fn task_calls(&self) -> TaskCalls {
         TaskCalls {
             synchronous: self.report.analysis.no_park_calls(),
@@ -341,33 +411,81 @@ pub fn compile_file(
     entry: &Path,
     std_root: Option<&Path>,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
-    let packages = source_packages(entry, std_root).map_err(CompileFailure::into_diagnostics)?;
-    compile_path(
-        sources,
-        entry,
-        &mut Session::new(packages, &Default::default()),
-    )
-    .map_err(CompileFailure::into_diagnostics)
-}
-
-fn source_packages(entry: &Path, std_root: Option<&Path>) -> Result<Packages, CompileFailure> {
     let selection = Selection {
         std_root: std_root.map(Path::to_owned),
         ..Default::default()
     };
-    selection
-        .resolve(Some(entry.to_owned()))
-        .map(|input| input.packages)
-        .map_err(|message| {
-            CompileFailure::new(
-                CompileStage::Source,
-                vec![Diagnostic::new(
-                    DiagnosticCode::Internal(InternalCode::Io),
-                    message,
-                    Span::synthetic(),
-                )],
-            )
-        })
+    compile_selection(sources, selection, Some(entry.to_owned()))
+}
+
+/// Compile a project entry with the same dependency resolution as the CLI.
+pub fn compile_project(
+    sources: &mut SourceMap,
+    manifest: &Path,
+    entry: Option<&str>,
+    std_root: Option<&Path>,
+) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    let selection = Selection {
+        manifest: Some(manifest.to_owned()),
+        entry: entry.map(str::to_owned),
+        std_root: std_root.map(Path::to_owned),
+        ..Default::default()
+    };
+    compile_selection(sources, selection, None)
+}
+
+fn compile_selection(
+    sources: &mut SourceMap,
+    selection: Selection,
+    file: Option<std::path::PathBuf>,
+) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    let input = selection.resolve(file).map_err(selection_error)?;
+    compile_path(
+        sources,
+        &input.source,
+        &mut Session::new(input.packages, &Default::default()),
+    )
+    .map_err(CompileFailure::into_diagnostics)
+}
+
+/// A proof's explicit source selection can refer to an embedded SDK
+/// fixture. Load that root from the same bundle as its imports.
+pub(crate) fn compile_proof_file(
+    sources: &mut SourceMap,
+    path: &Path,
+    sdk: &Sdk,
+) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    if sdk.bundled(path).is_none() {
+        return compile_file(sources, path, sdk.explicit_root());
+    }
+    let path = sdk
+        .module_path(path)
+        .map_err(|e| selection_error(format!("{}: {e}", path.display())))?;
+    let input = Selection {
+        std_root: sdk.explicit_root().map(Path::to_owned),
+        ..Default::default()
+    }
+    .resolve(Some(path.clone()))
+    .map_err(selection_error)?;
+    let text = sdk
+        .text(&path)
+        .map_err(|e| selection_error(format!("{}: {e}", path.display())))?;
+    let file = modules::load_module(sources, &path, Some(&text)).map_err(|error| vec![error])?;
+    compile_loaded(
+        sources,
+        file,
+        &path,
+        &mut Session::new(input.packages, &Default::default()),
+    )
+    .map_err(CompileFailure::into_diagnostics)
+}
+
+fn selection_error(message: String) -> Vec<Diagnostic> {
+    vec![Diagnostic::new(
+        DiagnosticCode::Internal(InternalCode::Io),
+        message,
+        Span::synthetic(),
+    )]
 }
 
 /// Run the pipeline while retaining the structured stage and finalization
@@ -392,7 +510,10 @@ pub(crate) fn compile_source_detailed(
     };
 
     let path = Path::new(name);
-    let packages = source_packages(path, None)?;
+    let packages = Selection::default()
+        .resolve(Some(path.to_owned()))
+        .map_err(|message| CompileFailure::new(CompileStage::Source, selection_error(message)))?
+        .packages;
     compile_loaded(
         &mut sources,
         file,
@@ -423,7 +544,12 @@ fn compile_loaded(
     use crate::types::prelude::Prelude;
     let prelude = Prelude::new(&mut types);
     let mut diagnostics = FrontendDiagnostics::default();
-    let (parsed, uses_interfaces, owners) = modules::load(
+    let modules::Loaded {
+        file: parsed,
+        uses_interfaces,
+        owners,
+        prefixes,
+    } = modules::load(
         sources,
         file,
         path,
@@ -433,8 +559,27 @@ fn compile_loaded(
         &mut diagnostics,
     )
     .map_err(|failure| diagnostics.stop(failure))?;
+    let sdk = packages.sdk.clone();
     let package_inputs = packages.into_build_inputs(&owners);
     let file = parsed.span.file;
+    // Interface elaboration can clone a body under several internal symbols.
+    // All clones retain the declaration span. Record the written identifier
+    // before elaboration also adds witnesses and dispatch helpers.
+    let declarations: BTreeMap<_, _> = parsed
+        .items
+        .iter()
+        .filter_map(|item| {
+            use crate::frontend::ast::ItemKind;
+            match &item.kind {
+                ItemKind::Fn(f) => Some((f.span, f.name_span)),
+                ItemKind::Gen(g) => Some((g.span, g.name_span)),
+                ItemKind::Impl(i) => {
+                    Some((i.function.span, i.interface.segments.last()?.name_span))
+                }
+                _ => None,
+            }
+        })
+        .collect();
     let (parsed, interface_arguments) = if uses_interfaces {
         let navigation = session.target_report().map(|report| &mut report.interfaces);
         crate::frontend::interfaces::elaborate(parsed, owners, navigation)
@@ -443,7 +588,7 @@ fn compile_loaded(
         (parsed, Default::default())
     };
     let collected = Definitions::collect_with_prelude(&parsed, Some(sources), &mut types, &prelude);
-    let definitions = collected.definitions;
+    let mut definitions = collected.definitions;
     let mut declaration_diagnostics = collected.diagnostics;
     declaration_diagnostics.extend(interface_arguments.check(&definitions, &mut types));
     let valid_declarations = declaration_diagnostics.is_empty();
@@ -470,7 +615,7 @@ fn compile_loaded(
     let mut constants = ConstantPool::new();
     let lowered = lower_program(
         &parsed,
-        &definitions,
+        &mut definitions,
         &mut types,
         &mut signatures,
         &mut constants,
@@ -527,17 +672,22 @@ fn compile_loaded(
     }
 
     crate::analysis::prepare::intern_field_types(&mut types, &definitions);
-    let def_name = definitions
-        .values()
-        .filter_map(|value| {
-            definitions
-                .symbol_name(value.name)
-                .map(|name| (value.def_id, name.to_owned()))
-        })
-        .collect();
+    let mut def_name = BTreeMap::new();
+    let mut function_names = BTreeMap::new();
+    for value in definitions.values() {
+        if let Some(name) = definitions.symbol_name(value.name) {
+            def_name.insert(value.def_id, name.to_owned());
+        }
+        if let (Some(&body), Some(&span)) =
+            (body_of.get(&value.def_id), declarations.get(&value.span))
+        {
+            function_names.insert(body, span);
+        }
+    }
 
     Ok(CompiledProgram {
         package_inputs,
+        sdk,
         sources: sources.clone(),
         definitions,
         types,
@@ -548,6 +698,8 @@ fn compile_loaded(
         cleanup_sets,
         body_of,
         def_name,
+        module_prefixes: prefixes,
+        function_names,
         file,
     })
 }
@@ -628,6 +780,73 @@ fn analyze_root(
         )]);
     }
 
+    analyze_entry(program, limits, execution, body_id, value.span)
+}
+
+/// Analyze a function with initialized arguments and separate referents for
+/// reference parameters. The caller must supply disjoint exclusive inputs.
+/// The selected definition is the root, so callers cannot specialize a branch.
+/// This does not grant permission to run or link an unchecked `main`.
+pub fn analyze_function(
+    program: &CompiledProgram,
+    function: DefId,
+    limits: &AnalysisLimits,
+) -> Result<AnalysisReport, Vec<Diagnostic>> {
+    let Some(value) = program.definitions.values().find(|v| v.def_id == function) else {
+        return Err(vec![Diagnostic::new(
+            DiagnosticCode::Type(TypeCode::UnknownName),
+            "unknown function",
+            Span::empty(program.file, 0),
+        )]);
+    };
+    let reject = |message| {
+        vec![Diagnostic::new(
+            DiagnosticCode::Type(TypeCode::Mismatch),
+            message,
+            value.span,
+        )]
+    };
+    let id = *program
+        .body_of
+        .get(&function)
+        .ok_or_else(|| reject("expected a function body"))?;
+    if value.foreign.is_some() {
+        return Err(reject(
+            "a foreign model cannot serve as a function implementation",
+        ));
+    }
+    if !value.generics.is_empty() || value.yielded.is_some() {
+        return Err(reject("expected a non-generic function"));
+    }
+    if !value.params.iter().all(|param| {
+        matches!(
+            program.types.get(param.ty),
+            Some(
+                TypeKind::Bool
+                    | TypeKind::Integer(_)
+                    | TypeKind::Float(_)
+                    | TypeKind::Void
+                    | TypeKind::Tuple(_)
+                    | TypeKind::InlineArray { .. }
+                    | TypeKind::Nominal { .. }
+                    | TypeKind::Reference { .. }
+            )
+        )
+    }) {
+        return Err(reject(
+            "an independent analysis root requires values or references",
+        ));
+    }
+    analyze_entry(program, limits, Root::Target, id, value.span)
+}
+
+fn analyze_entry(
+    program: &CompiledProgram,
+    limits: &AnalysisLimits,
+    execution: Root,
+    body_id: BodyId,
+    entry_span: Span,
+) -> Result<AnalysisReport, Vec<Diagnostic>> {
     let specializations = check_specializations(
         program,
         body_id,
@@ -654,7 +873,7 @@ fn analyze_root(
             let span = bodies
                 .get(&unsupported.body)
                 .and_then(|owner| owner.source_span(unsupported.point))
-                .unwrap_or(value.span);
+                .unwrap_or(entry_span);
             use crate::analysis::UnsupportedFeature;
             let message = match unsupported.feature {
                 UnsupportedFeature::UnknownCallable => {
@@ -676,7 +895,7 @@ fn analyze_root(
             let span = bodies
                 .get(&body)
                 .and_then(|owner| owner.source_span(ProgramPoint::new(owner.entry, 0)))
-                .unwrap_or(value.span);
+                .unwrap_or(entry_span);
             return Err(vec![Diagnostic::new(
                 DiagnosticCode::ResourceLimit(ResourceLimitCode::Preparation),
                 error.to_string(),
@@ -694,14 +913,14 @@ fn analyze_root(
                     .body
                     .and_then(|id| bodies.get(&id))
                     .and_then(|body| body.source_span(incomplete.point?))
-                    .unwrap_or(value.span),
+                    .unwrap_or(entry_span),
             )])
         }
         Err(AnalysisFailure::Internal(error)) => {
             return Err(vec![Diagnostic::new(
                 DiagnosticCode::Internal(InternalCode::InvariantViolation),
                 error.to_string(),
-                value.span,
+                entry_span,
             )])
         }
     };
@@ -710,7 +929,7 @@ fn analyze_root(
         return Err(vec![Diagnostic::new(
             DiagnosticCode::Internal(InternalCode::InvariantViolation),
             "program analysis produced no root context",
-            value.span,
+            entry_span,
         )]);
     };
     if analysis.bad {
@@ -721,7 +940,7 @@ fn analyze_root(
             for (point, reason) in &data.bad_reasons {
                 let span = owner
                     .and_then(|body| body.source_span(*point))
-                    .unwrap_or(value.span);
+                    .unwrap_or(entry_span);
                 let capture = owner.and_then(|body| {
                     let source = match body.operation_at(*point)?.kind {
                         crate::mir::OperationKind::Copy { source, .. }
@@ -792,7 +1011,7 @@ fn analyze_root(
             let diagnostic = Diagnostic::new(
                 DiagnosticCode::Capability(CapabilityCode::InvalidTransfer),
                 "cannot verify that the called function preserves ownership and outstanding borrows",
-                site.unwrap_or(value.span),
+                site.unwrap_or(entry_span),
             )
             .with_note(
                 "check that borrowed values remain initialized on return and that references do not outlive their owners",
@@ -835,7 +1054,7 @@ fn analyze_root(
             let span = bodies
                 .get(&body)
                 .and_then(|b| b.source_span(point))
-                .unwrap_or(value.span);
+                .unwrap_or(entry_span);
             return Err(vec![Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::Mismatch),
                 "compiler host services are only available during source expansion",
@@ -1113,7 +1332,8 @@ fn check_root(
     execution: Root,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let report = check_in_place(&mut program, limits, execution)?;
-    Ok(CheckedProgram { program, report })
+    crate::lean::verify(&mut program, &report)?;
+    Ok(CheckedProgram(CheckedData { program, report }))
 }
 
 /// Keep the typed program available even when ownership checking fails.
@@ -1122,6 +1342,11 @@ fn check_in_place(
     limits: &AnalysisLimits,
     execution: Root,
 ) -> Result<AnalysisReport, Vec<Diagnostic>> {
+    normalize_calls(program)?;
+    analyze_root(program, limits, execution)
+}
+
+pub(crate) fn normalize_calls(program: &mut CompiledProgram) -> Result<(), Vec<Diagnostic>> {
     if crate::mir::call_results::has_projected_calls(&program.bodies) {
         let issues = crate::mir::VerifyContext::new(&program.signatures)
             .with_types(&program.types)
@@ -1143,7 +1368,7 @@ fn check_in_place(
             &program.constants,
         )?;
     }
-    analyze_root(program, limits, execution)
+    Ok(())
 }
 
 /// Build the concrete runtime program for a compiled source program.
@@ -1493,7 +1718,10 @@ pub fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> Runtime
             }
             crate::types::TypeDefKind::Enum { variants } => {
                 for variant in variants {
-                    layouts.add_variant(VariantLayout::new(variant.id, variant.payload.clone()));
+                    layouts.add_variant(
+                        VariantLayout::new(variant.id, variant.payload.clone())
+                            .in_enum(definition.id),
+                    );
                 }
             }
             crate::types::TypeDefKind::Builtin(_) | crate::types::TypeDefKind::ForeignHandle => {}
@@ -1511,8 +1739,12 @@ pub fn build_layouts(definitions: &Definitions, types: &TypeInterner) -> Runtime
                 arguments,
             }) = types.get(id)
             {
-                if *definition == ids.boxed && arguments.len() == 1 {
-                    layouts = layouts.with_box_payload(id, arguments[0]);
+                if let &[item] = arguments.as_slice() {
+                    if *definition == ids.boxed {
+                        layouts = layouts.with_box_payload(id, item);
+                    } else if *definition == ids.array {
+                        layouts.add_array(id, item);
+                    }
                 }
             }
         }
@@ -1665,6 +1897,19 @@ impl<'a> SomeLangDriver<'a> {
             options.push(text);
         }
         let program_args = parts.next();
+        if let Some((check, std_root)) = cli::proof_check(&options) {
+            if program_args.is_some() {
+                return CliOutcome::usage_error("unexpected '--' after a proof check");
+            }
+            return match crate::lean::check_proofs(check, std_root) {
+                Ok(text) => CliOutcome::success(text.into_bytes()),
+                Err(error) => rejected(vec![Diagnostic::new(
+                    DiagnosticCode::Proof(crate::diagnostic::ProofCode::Invalid),
+                    error,
+                    Span::synthetic(),
+                )]),
+            };
+        }
         let mut invocation = match cli::Invocation::parse(&options) {
             Ok(Some(invocation))
                 if program_args.is_some() && !matches!(invocation.command, cli::Command::Run) =>
@@ -1711,6 +1956,40 @@ impl<'a> SomeLangDriver<'a> {
         };
         match invocation.command {
             Command::Check => CliOutcome::success(Vec::new()),
+            Command::Run if matches!(invocation.interpreter, cli::Interpreter::Lean) => {
+                use crate::lean::RunError;
+                match crate::lean::execute(&checked, DEFAULT_CLI_INSTRUCTION_LIMIT) {
+                    Ok(()) => CliOutcome::success(Vec::new()),
+                    Err(RunError::Stalled(span)) => execution_stalled(span, Vec::new()),
+                    Err(RunError::Aborted(span, reason)) => CliOutcome {
+                        code: EXIT_SOURCE_ABORT,
+                        notice: Some(Notice::new(format!("program aborted: {reason}"), span)),
+                        ..CliOutcome::success(Vec::new())
+                    },
+                    Err(RunError::Unsupported(message)) => {
+                        CliOutcome::command_error(Diagnostic::new(
+                            DiagnosticCode::Internal(InternalCode::NotImplemented),
+                            message,
+                            Span::empty(checked.program.file, 0),
+                        ))
+                    }
+                    Err(RunError::Limit(span, message)) => {
+                        CliOutcome::command_error(Diagnostic::new(
+                            DiagnosticCode::ResourceLimit(ResourceLimitCode::Execution),
+                            message,
+                            span,
+                        ))
+                    }
+                    Err(RunError::Fault(span, message)) => CliOutcome {
+                        code: EXIT_INTERNAL_DEFECT,
+                        ..CliOutcome::command_error(Diagnostic::new(
+                            DiagnosticCode::Internal(InternalCode::InvariantViolation),
+                            format!("Lean execution fault: {message}"),
+                            span,
+                        ))
+                    },
+                }
+            }
             Command::Run => execution_outcome(execute_checked_with_location(
                 &checked,
                 ExecutionLimits::with_instruction_limit(DEFAULT_CLI_INSTRUCTION_LIMIT),
@@ -1760,18 +2039,22 @@ fn build_error(message: String) -> CliOutcome {
     ))
 }
 
+fn execution_stalled(location: Span, output: Vec<u8>) -> CliOutcome {
+    CliOutcome {
+        code: EXIT_USAGE_IO_RESOURCE_LIMIT,
+        diagnostics: Vec::new(),
+        usage: None,
+        notice: Some(Notice::new(
+            "execution stalled: every unfinished task is waiting for a join",
+            location,
+        )),
+        output,
+    }
+}
+
 fn execution_outcome((outcome, location): (ExecutionOutcome, Span)) -> CliOutcome {
     match outcome {
-        ExecutionOutcome::Stalled { output, .. } => CliOutcome {
-            code: EXIT_USAGE_IO_RESOURCE_LIMIT,
-            diagnostics: Vec::new(),
-            usage: None,
-            notice: Some(Notice::new(
-                "execution stalled: every unfinished task is waiting for a join",
-                location,
-            )),
-            output,
-        },
+        ExecutionOutcome::Stalled { output, .. } => execution_stalled(location, output),
         ExecutionOutcome::Returned { output, .. } => CliOutcome::success(output),
         ExecutionOutcome::Aborted {
             reason,
@@ -1978,7 +2261,10 @@ fn prioritize_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
 fn has_source_code(diagnostic: &Diagnostic) -> bool {
     matches!(
         diagnostic.code,
-        DiagnosticCode::Syntax(_) | DiagnosticCode::Type(_) | DiagnosticCode::Capability(_)
+        DiagnosticCode::Syntax(_)
+            | DiagnosticCode::Type(_)
+            | DiagnosticCode::Capability(_)
+            | DiagnosticCode::Proof(_)
     )
 }
 
@@ -2140,12 +2426,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_analysis_root_is_a_structured_internal_error() {
+        let program = compile_source("missing_root.lang", "fn main() -> void {}").unwrap();
+        let mut checked = check_main(program, &AnalysisLimits::default()).unwrap();
+        checked.0.report.root = ContextId::from_u32(u32::MAX);
+        let outcome = execute_checked(&checked, ExecutionLimits::unlimited());
+        let ExecutionOutcome::RuntimeError { error, .. } = outcome else {
+            panic!("expected a missing-root error, got {outcome:?}");
+        };
+        assert_eq!(error.kind, RuntimeErrorKind::InvalidIdentity);
+        assert!(error.message.contains("root"), "{error:?}");
+    }
+
+    #[test]
     fn exit_codes_are_frozen() {
         assert_eq!(EXIT_SUCCESS, 0);
         assert_eq!(EXIT_SOURCE_REJECTED, 1);
         assert_eq!(EXIT_USAGE_IO_RESOURCE_LIMIT, 2);
         assert_eq!(EXIT_SOURCE_ABORT, 3);
         assert_eq!(EXIT_INTERNAL_DEFECT, 4);
+    }
+
+    #[test]
+    fn a_stalled_schedule_reports_the_waiting_join() {
+        let span = Span::synthetic();
+        let stalled = execution_stalled(span, b"before join".to_vec());
+        assert_eq!(stalled.code, EXIT_USAGE_IO_RESOURCE_LIMIT);
+        assert!(stalled.diagnostics.is_empty());
+        assert_eq!(stalled.output, b"before join");
+        let notice = stalled.notice.unwrap();
+        assert_eq!(notice.span, span);
+        assert!(notice.message.contains("waiting for a join"));
     }
 
     #[test]

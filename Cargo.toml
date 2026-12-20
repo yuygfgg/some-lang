@@ -3,6 +3,7 @@ name = "some-lang"
 version = "0.1.0"
 edition = "2021"
 publish = false
+links = "some_lang_lean"
 
 [lib]
 name = "some_lang"

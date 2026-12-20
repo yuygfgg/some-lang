@@ -613,7 +613,11 @@ impl LoanStore {
             let loan = self.loans.get_mut(&parent).expect("live parent loan");
             // A recombined slice can have several parents. Never widen
             // one parent's delegation to include another parent's cells.
-            if !delegated.is_empty() && loan.target.cells().is_superset(&delegated) {
+            // A sequence can delegate an empty range. Its surviving child
+            // pins the source address directly and needs no element access.
+            if (loan.sequence || !delegated.is_empty())
+                && loan.target.cells().is_superset(&delegated)
+            {
                 loan.address_requirements
                     .retain(|cell| delegated.contains(cell));
                 loan.target = ConcreteFootprint::from_cells(delegated);
@@ -631,7 +635,11 @@ impl LoanStore {
                     format!("loan {id} has no holders and no children"),
                 ));
             }
-            if loan.target.is_empty() {
+            // An empty sequence has only address obligations.
+            // A consumed parent can pass all of these obligations to its children.
+            if loan.target.is_empty()
+                && (!loan.sequence || (loan.is_live() && loan.address_requirements.is_empty()))
+            {
                 return Err(ResourceError::new(
                     ResourceErrorKind::PermissionInvariant,
                     format!("loan {id} has an empty target footprint"),

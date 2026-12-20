@@ -1,0 +1,2 @@
+fn bump(n: i8) -> i8 { n + 1 }
+fn main() -> void { let _ = bump(127); }

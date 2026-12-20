@@ -380,6 +380,7 @@ pub enum ExprKind {
     Record(RecordExpr),
     Block(Block),
     UnsafeBlock(Block),
+    ProofAssert(Box<Expr>),
     If(Box<IfExpr>),
     Match(Box<MatchExpr>),
     While(Box<WhileExpr>),

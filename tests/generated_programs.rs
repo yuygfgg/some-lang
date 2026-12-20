@@ -292,6 +292,7 @@ fn diagnostic_class(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::Syntax(_) => "Syntax",
         DiagnosticCode::Type(_) => "Type",
         DiagnosticCode::Capability(_) => "Capability",
+        DiagnosticCode::Proof(_) => "Proof",
         DiagnosticCode::ResourceLimit(_) => "ResourceLimit",
         DiagnosticCode::Internal(_) => "Internal",
     }

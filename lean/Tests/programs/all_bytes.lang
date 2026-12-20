@@ -1,0 +1,11 @@
+import /ascii as ascii;
+
+fn main() -> void {
+    let @i = 0;
+    while (i < 256) {
+        let byte = i as u8;
+        if (ascii::is_digit(byte) != (48 <= i && i <= 57)) { abort(); }
+        if (ascii::lower(ascii::lower(byte)) != ascii::lower(byte)) { abort(); }
+        i += 1;
+    }
+}

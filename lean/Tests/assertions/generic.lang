@@ -1,0 +1,14 @@
+fn checked<T>(value: T, index: i64) -> T {
+    if (index > 0) { proof_assert(index - 1 >= 0); }
+    move value
+}
+
+fn once<T>(value: T, ready: bool) -> T {
+    if (ready) { proof_assert(ready); }
+    move value
+}
+
+fn main() -> void {
+    if (checked(42, 1) != 42 || !checked(true, 2)) { abort(); }
+    if (!once(true, true)) { abort(); }
+}

@@ -13,6 +13,10 @@ use crate::mir::{
 };
 use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
+use crate::types::{TypeKind, TypeSubstitution};
+
+use super::error::{RuntimeError, RuntimeErrorKind};
+use super::value::AggregateShape;
 
 /// One record field and its declared type template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,12 +62,24 @@ pub struct VariantLayout {
     pub variant: VariantId,
     /// Payload type templates in declaration order.
     pub payload: Vec<TypeId>,
+    /// The declaring enum, when the caller supplies nominal metadata.
+    pub definition: Option<TypeDefId>,
 }
 
 impl VariantLayout {
     /// Construct a variant layout.
     pub fn new(variant: VariantId, payload: Vec<TypeId>) -> Self {
-        Self { variant, payload }
+        Self {
+            variant,
+            payload,
+            definition: None,
+        }
+    }
+
+    /// Associate a payload layout with the enum that declares its tag.
+    pub fn in_enum(mut self, definition: TypeDefId) -> Self {
+        self.definition = Some(definition);
+        self
     }
 }
 
@@ -74,6 +90,7 @@ pub struct RuntimeLayouts {
     records: BTreeMap<TypeDefId, RecordLayout>,
     variants: BTreeMap<VariantId, VariantLayout>,
     boxes: BTreeMap<TypeId, TypeId>,
+    arrays: BTreeMap<TypeId, TypeId>,
 }
 
 impl RuntimeLayouts {
@@ -87,8 +104,33 @@ impl RuntimeLayouts {
         self.parameters.insert(definition, parameters);
     }
 
-    pub(super) fn parameters(&self, definition: TypeDefId) -> &[GenericParamId] {
-        self.parameters.get(&definition).map_or(&[], Vec::as_slice)
+    /// Bind the formal parameters of a nominal layout to its concrete arguments.
+    pub fn bindings(
+        &self,
+        types: &TypeInterner,
+        ty: TypeId,
+    ) -> Result<TypeSubstitution, RuntimeError> {
+        let Some(TypeKind::Nominal {
+            definition,
+            arguments,
+        }) = types.get(ty)
+        else {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidLayout,
+                "expected a nominal aggregate type",
+            ));
+        };
+        let parameters: &[GenericParamId] =
+            self.parameters.get(definition).map_or(&[], Vec::as_slice);
+        if parameters.len() != arguments.len() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidLayout,
+                format!("wrong number of layout parameters for {definition}"),
+            ));
+        }
+        Ok(TypeSubstitution::from_pairs(
+            parameters.iter().copied().zip(arguments.iter().copied()),
+        ))
     }
 
     /// Register a record layout.
@@ -129,9 +171,66 @@ impl RuntimeLayouts {
         self.variants.get(&variant)
     }
 
+    /// Instantiate the active fields of a tuple, record, or enum value.
+    pub fn aggregate_shape(
+        &self,
+        types: &mut TypeInterner,
+        ty: TypeId,
+        tag: Option<VariantId>,
+    ) -> Result<AggregateShape, RuntimeError> {
+        let mismatch = || {
+            RuntimeError::new(
+                RuntimeErrorKind::InvalidLayout,
+                "aggregate type and variant do not agree",
+            )
+        };
+        let definition = match types.get(ty) {
+            Some(TypeKind::Tuple(fields)) if tag.is_none() => {
+                return Ok(AggregateShape::Tuple {
+                    element_types: fields.clone(),
+                });
+            }
+            Some(TypeKind::Nominal { definition, .. }) => *definition,
+            _ => return Err(mismatch()),
+        };
+        let bindings = self.bindings(types, ty)?;
+        if let Some(variant) = tag {
+            let layout = self
+                .variant(variant)
+                .filter(|l| l.definition.is_none_or(|owner| owner == definition))
+                .ok_or_else(mismatch)?;
+            return Ok(AggregateShape::Variant {
+                variant,
+                payload_types: layout
+                    .payload
+                    .iter()
+                    .map(|&t| types.substitute(t, &bindings))
+                    .collect(),
+            });
+        }
+        let layout = self.record(definition).ok_or_else(mismatch)?;
+        Ok(AggregateShape::Record {
+            definition,
+            fields: layout
+                .fields
+                .iter()
+                .map(|f| (f.field, types.substitute(f.ty, &bindings)))
+                .collect(),
+        })
+    }
+
     /// Resolve a boxed payload type.
     pub fn box_payload(&self, box_type: TypeId) -> Option<TypeId> {
         self.boxes.get(&box_type).copied()
+    }
+
+    pub(crate) fn add_array(&mut self, ty: TypeId, element: TypeId) {
+        self.arrays.insert(ty, element);
+    }
+
+    /// Resolve the element type of a registered growable array.
+    pub fn array_element(&self, ty: TypeId) -> Option<TypeId> {
+        self.arrays.get(&ty).copied()
     }
 
     /// Iterate records in definition order.
@@ -295,7 +394,8 @@ impl RuntimeProgram {
         self
     }
 
-    pub(super) fn is_foreign_body(&self, body: BodyId) -> bool {
+    /// A foreign body describes the binding contract. The host executes the implementation.
+    pub fn is_foreign_body(&self, body: BodyId) -> bool {
         self.foreign_bodies.contains(&body)
     }
 
@@ -390,6 +490,36 @@ impl RuntimeProgram {
     /// Resolve one registered intrinsic kind by identity.
     pub fn intrinsic_kind(&self, id: IntrinsicId) -> Option<IntrinsicKind> {
         self.intrinsics.get(&id).copied()
+    }
+
+    /// Resolve the declared generic parameters in the order used by calls.
+    pub fn body_bindings(
+        &self,
+        body_id: BodyId,
+        arguments: &[TypeId],
+    ) -> Result<TypeSubstitution, RuntimeError> {
+        let signature = self
+            .body(body_id)
+            .and_then(|body| self.signatures.get(body.signature))
+            .ok_or_else(|| {
+                RuntimeError::new(
+                    RuntimeErrorKind::UnknownBody,
+                    format!("missing signature for body {body_id}"),
+                )
+            })?;
+        if signature.generic_params.len() != arguments.len() {
+            return Err(RuntimeError::new(
+                RuntimeErrorKind::TypeMismatch,
+                format!("wrong type argument count for body {body_id}"),
+            ));
+        }
+        Ok(TypeSubstitution::from_pairs(
+            signature
+                .generic_params
+                .iter()
+                .copied()
+                .zip(arguments.iter().copied()),
+        ))
     }
 
     /// Resolve a body.

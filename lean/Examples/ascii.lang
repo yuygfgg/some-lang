@@ -1,0 +1,20 @@
+import /ascii as ascii;
+
+fn canonical(b: u8) -> u8 {
+    ascii::lower(ascii::upper(b))
+}
+
+// The differential test executes each function once.
+fn main() -> void {
+    if (canonical(97) != 97) { abort(); }
+    let _ = ascii::is_digit(48);
+    let _ = ascii::is_lower(97);
+    let _ = ascii::is_upper(65);
+    let _ = ascii::is_alpha(122);
+    let _ = ascii::is_alphanumeric(57);
+    let _ = ascii::is_whitespace(32);
+    let _ = ascii::is_hex_digit(70);
+    let _ = ascii::lower(90);
+    let _ = ascii::upper(122);
+    let _ = ascii::digit_value(70);
+}

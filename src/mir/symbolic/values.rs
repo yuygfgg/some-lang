@@ -9,6 +9,13 @@ use super::*;
 pub(super) enum Value {
     Number(Int),
     Predicate(Bool),
+    /// The slice snapshot at this site dominates every use of this descriptor.
+    /// Copies keep it. A join of different sites loses it.
+    Slice(RegionSite),
+    /// Destructuring the pair recovers the corresponding slice snapshot.
+    Split(ProgramPoint),
+    /// A direct array literal has a known length until its handle can change.
+    ArrayLength(u64),
 }
 
 impl Value {
@@ -145,19 +152,19 @@ impl Proof<'_> {
     ) {
         use OperationKind::*;
         let place = |id| &self.body.places[id];
-        if matches!(self.purpose, Purpose::Ownership) {
+        if matches!(self.purpose, Purpose::Ownership(_)) {
             visit_places(op, &mut |id| {
                 let record = match *op {
-                    Borrow { source, .. } => source == id,
+                    Borrow { source, .. } if source == id => Some(RegionSite::Borrow(point)),
                     Move { source, .. }
                     | Drop {
                         target: source,
                         reason: crate::mir::CleanupReason::ExplicitDrop,
-                    } => {
-                        source == id
-                            && matches!(place(id).projections.as_slice(), [Projection::Index(_)])
-                    }
-                    _ => false,
+                    } if source == id => match place(id).projections.as_slice() {
+                        [Projection::Index(index)] => Some(RegionSite::Take(point, *index)),
+                        _ => None,
+                    },
+                    _ => None,
                 };
                 self.access(state, point, id, record, cyclic);
             });
@@ -181,6 +188,12 @@ impl Proof<'_> {
                     if matches!(op, Move { .. }) {
                         state.forget(src.base);
                     }
+                } else if let Some(&Value::Split(at)) = state.values.get(&src.base) {
+                    value = match src.projections.as_slice() {
+                        [Projection::TupleField(0)] => Some(Value::Slice(RegionSite::Prefix(at))),
+                        [Projection::TupleField(1)] => Some(Value::Slice(RegionSite::Suffix(at))),
+                        _ => None,
+                    };
                 }
                 (destination, value)
             }
@@ -229,6 +242,24 @@ impl Proof<'_> {
                 self.operand(state, argument)
                     .filter(|v| matches!(v, Value::Number(_))),
             ),
+            Borrow {
+                source,
+                destination,
+                ..
+            } if matches!(
+                place(source).projections.last(),
+                Some(Projection::Subslice { .. } | Projection::Dereference)
+            ) && state.regions.contains_key(&RegionSite::Borrow(point)) =>
+            {
+                (destination, Some(Value::Slice(RegionSite::Borrow(point))))
+            }
+            Construct {
+                kind: crate::mir::AggregateKind::Array { .. },
+                ref fields,
+                destination,
+            } if matches!(self.purpose, Purpose::Ownership(_)) => {
+                (destination, Some(Value::ArrayLength(fields.len() as u64)))
+            }
             Construct { destination, .. }
             | Borrow { destination, .. }
             | Convert { destination, .. } => (destination, None),
@@ -255,9 +286,13 @@ impl Proof<'_> {
                 }
                 return;
             }
-            CheckPlace(_) => return,
+            ProofStart { .. } | ProofAssert { .. } | CheckPlace(_) => return,
         };
         let dest = place(destination);
+        // A replacement of either descriptor invalidates the original pair.
+        if matches!(dest.projections.as_slice(), [Projection::TupleField(_)]) {
+            state.values.remove(&dest.base);
+        }
         if dest.is_direct() {
             if matches!(
                 op,
@@ -273,7 +308,7 @@ impl Proof<'_> {
                     (&value, self.types.get(self.body.locals[dest.base].ty))
                 {
                     let fits = in_range(n, *ty);
-                    if matches!(self.purpose, Purpose::Ownership)
+                    if matches!(self.purpose, Purpose::Ownership(_))
                         && self.check(&[state.reach.clone(), fits.not()]) == SatResult::Unsat
                     {
                         self.result.safe_arithmetic.insert(point);

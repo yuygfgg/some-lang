@@ -745,10 +745,20 @@ impl<'a> ProgramSolver<'a> {
             .get(&entry)
             .ok_or_else(|| self.internal("root body is missing", entry, None))?;
         let entry_block = root_body.entry;
-        if self.prepared.get(entry).is_none() {
-            return Err(self.internal("root body has no prepared shape", entry, None));
-        }
-        let shape = self.shape_for_body(entry, &[])?;
+        let prepared = self
+            .prepared
+            .get(entry)
+            .ok_or_else(|| self.internal("root body has no prepared shape", entry, None))?;
+        let mut shape = self.shape_for_layout(prepared, &[])?;
+        prepared
+            .bind_root_inputs(
+                &mut shape,
+                self.types,
+                self.definitions,
+                &mut self.field_allocator,
+                &mut self.field_schema,
+            )
+            .map_err(|error| prepare_failure(error, entry))?;
         let entry_state = shape.entry_state().clone();
         let key = ContextKey::new(entry, Vec::new(), entry_state.clone());
         let (root, _) = self
@@ -4158,7 +4168,12 @@ fn yielded_dependency_facts(
                 }
                 if loans.contains(&loan) && local_slots.contains(&target) {
                     output.needs_receiver = true;
-                    output.pins_address |= !shape.in_owned_array_payload(target);
+                    // A dynamic index or slice can use the array's own slot
+                    // instead of a prepared element slot. Only a selection
+                    // into its backing allocation survives an inline move.
+                    let payload = shape.in_owned_array_payload(target)
+                        || shape.selects_array_payload(loan, target);
+                    output.pins_address |= !payload;
                 }
             }
             if loans.contains(&loan) && !matches!(fact, MayFact::HeldBy(..)) {
@@ -4516,6 +4531,7 @@ fn retain_external_observations(
             MustFact::InactivePayload(s) => shape.summary_owner(s).unwrap_or(s),
             MustFact::BoolValue(s, _)
             | MustFact::EmptyArray(s)
+            | MustFact::AppendPosition(s, _)
             | MustFact::EmptyArraysAt(s, _)
             | MustFact::Enrolled(s, _, _) => s,
             MustFact::FieldFull(s) if shape.field_variant(s).is_some() => s,
@@ -4613,6 +4629,7 @@ fn strip_frame_must(
         MustFact::ValidStorage(storage) => !child_storage.contains(&storage),
         MustFact::Full(slot)
         | MustFact::EmptyArray(slot)
+        | MustFact::AppendPosition(slot, _)
         | MustFact::EmptyArraysAt(slot, _)
         | MustFact::InactivePayload(slot)
         | MustFact::Enrolled(slot, _, _)

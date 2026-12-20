@@ -1,0 +1,4 @@
+fn main() -> void {
+    let values = [2, 3, 5];
+    proof_assert(values[0] + values[1] == values[2]);
+}

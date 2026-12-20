@@ -1,0 +1,20 @@
+extern "C" fn probe() -> i64 no_park model { 42 }
+
+struct Guard { value: i64; }
+drop(g: &mut Guard) {}
+
+fn pretend() -> i64 { unsafe { probe() } }
+
+fn guarded(x: i64) -> i64 {
+    let g = Guard { value: x };
+    g.value
+}
+
+fn escape(xs: &[i64]) -> &[i64] { xs }
+
+// The unreachable foreign declarations do not participate in this call graph.
+fn main() -> void {
+    let xs: [i64; 2] = [8, 21];
+    if (guarded(42) != 42) { abort(); }
+    if (escape(&xs[..])[1] != 21) { abort(); }
+}

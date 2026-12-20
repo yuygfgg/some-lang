@@ -17,7 +17,7 @@ pub enum NumericError {
     DivisionByZero,
     /// A shift count was negative or not less than the operand width.
     InvalidShift,
-    /// A floating value could not be represented by the target integer type.
+    /// A numeric value could not be represented by the target integer type.
     Conversion,
     /// The operation is not defined for the supplied operand types.
     Unsupported,
@@ -403,55 +403,27 @@ pub fn compare(
     left: NumericValue,
     right: NumericValue,
 ) -> Result<bool, NumericError> {
-    match (left, right) {
-        (NumericValue::Integer(left), NumericValue::Integer(right)) => {
-            if left.ty() != right.ty() {
-                return Err(NumericError::Unsupported);
-            }
-            let ordering = if left.ty().is_signed() {
-                left.as_i128().cmp(&right.as_i128())
-            } else {
-                left.as_u128().cmp(&right.as_u128())
-            };
-            Ok(apply_ordering(op, ordering))
-        }
-        (NumericValue::Float(left), NumericValue::Float(right)) => {
-            if left.ty() != right.ty() {
-                return Err(NumericError::Unsupported);
-            }
-            let ordering = match left.ty() {
-                FloatType::F32 => left.to_f32().partial_cmp(&right.to_f32()),
-                FloatType::F64 => left.to_f64().partial_cmp(&right.to_f64()),
-            };
-            match op {
-                BinaryOp::Eq => Ok(ordering == Some(std::cmp::Ordering::Equal)),
-                BinaryOp::Ne => Ok(ordering != Some(std::cmp::Ordering::Equal)),
-                BinaryOp::Lt => Ok(ordering == Some(std::cmp::Ordering::Less)),
-                BinaryOp::Le => Ok(matches!(
-                    ordering,
-                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-                )),
-                BinaryOp::Gt => Ok(ordering == Some(std::cmp::Ordering::Greater)),
-                BinaryOp::Ge => Ok(matches!(
-                    ordering,
-                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-                )),
-                _ => Err(NumericError::Unsupported),
-            }
-        }
-        _ => Err(NumericError::Unsupported),
-    }
-}
+    use std::cmp::Ordering::{Equal, Greater, Less};
 
-fn apply_ordering(op: BinaryOp, ordering: std::cmp::Ordering) -> bool {
+    let ordering = match (left, right) {
+        (NumericValue::Integer(a), NumericValue::Integer(b)) if a.ty() == b.ty() => {
+            // The signed carrier also fits every unsigned source integer.
+            Some(a.as_i128().cmp(&b.as_i128()))
+        }
+        (NumericValue::Float(a), NumericValue::Float(b)) if a.ty() == b.ty() => match a.ty() {
+            FloatType::F32 => a.to_f32().partial_cmp(&b.to_f32()),
+            FloatType::F64 => a.to_f64().partial_cmp(&b.to_f64()),
+        },
+        _ => return Err(NumericError::Unsupported),
+    };
     match op {
-        BinaryOp::Eq => ordering == std::cmp::Ordering::Equal,
-        BinaryOp::Ne => ordering != std::cmp::Ordering::Equal,
-        BinaryOp::Lt => ordering == std::cmp::Ordering::Less,
-        BinaryOp::Le => ordering != std::cmp::Ordering::Greater,
-        BinaryOp::Gt => ordering == std::cmp::Ordering::Greater,
-        BinaryOp::Ge => ordering != std::cmp::Ordering::Less,
-        _ => false,
+        BinaryOp::Eq => Ok(ordering == Some(Equal)),
+        BinaryOp::Ne => Ok(ordering != Some(Equal)),
+        BinaryOp::Lt => Ok(ordering == Some(Less)),
+        BinaryOp::Le => Ok(matches!(ordering, Some(Less | Equal))),
+        BinaryOp::Gt => Ok(ordering == Some(Greater)),
+        BinaryOp::Ge => Ok(matches!(ordering, Some(Greater | Equal))),
+        _ => Err(NumericError::Unsupported),
     }
 }
 

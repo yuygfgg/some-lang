@@ -324,6 +324,18 @@ drop records each possible vacancy. A write can restore an element only
 at a definite position. If the set exceeds its limit, the checker treats
 the start as unknown.
 
+A slice needs a stable source address even when the slice is empty.
+An empty slice grants no access to elements. Its address requirement
+can still prevent relocation of the source.
+
+After `clear`, the next `push` writes index zero. The analysis tracks
+this position within the finite set of prepared array slots. An exclusive
+call preserves the position when every returning path agrees. A shorter
+array has no cells in the old suffix. A prepared slot there loses its
+initialization guarantee. A dynamic access beyond the new end fails the
+runtime bounds check. A moved element within the current length still
+needs a write to the same position before a read.
+
 The solver has a per-query work limit. The pass also bounds the number
 of queries and the size of the MIR it processes. An unknown result or
 an exhausted budget provides no new permission. The ordinary ownership

@@ -102,6 +102,7 @@ words! {
         Dyn => "dyn",
         Extern => "extern",
         Unsafe => "unsafe",
+        ProofAssert => "proof_assert",
         As => "as",
         Export => "export",
         Import => "import",

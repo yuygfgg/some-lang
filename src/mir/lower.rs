@@ -16,8 +16,8 @@ use crate::frontend::resolve::{
 };
 use crate::frontend::token::{IntBase, PrimitiveType};
 use crate::ids::{
-    BlockId, BodyId, CallSiteId, CleanupSetId, DefId, FrameStateId, GenericParamId, LocalId,
-    PlaceId, ProgramPoint, ScopeId, SignatureId, SourceRef, Span, TypeId,
+    BlockId, BodyId, CallSiteId, CleanupSetId, DefId, FrameStateId, GenericParamId, IdCounter,
+    LocalId, PlaceId, ProgramPoint, ProofSiteId, ScopeId, SignatureId, SourceRef, Span, TypeId,
 };
 use crate::mir::body::{
     AggregateKind, ArgumentConvention, BasicBlock, BindingMutability, BodyKind, CallArgument,
@@ -94,12 +94,12 @@ impl LowerOutput {
 
 /// Lower every source `fn` and `gen` body into draft MIR.
 ///
-/// The caller-owned signature table and constant pool are filled during
-/// lowering and then moved into the returned program, so the output owns the
-/// complete deterministic tables.
+/// Lowering records closure metadata in the definitions. It fills the
+/// caller's signature table and constant pool, then moves both tables
+/// into the returned program.
 pub fn lower_program(
     file: &ast::File,
-    definitions: &Definitions,
+    definitions: &mut Definitions,
     types: &mut TypeInterner,
     signatures: &mut SignatureTable,
     constants: &mut ConstantPool,
@@ -388,6 +388,7 @@ pub(crate) struct DraftBuilder {
     places: Arena<PlaceId, Place>,
     blocks: Arena<BlockId, BasicBlock<DraftOperation>>,
     scopes: Arena<ScopeId, ScopeData>,
+    proof_sites: IdCounter<ProofSiteId>,
     entry: Option<BlockId>,
     return_local: Option<LocalId>,
     current: Option<BlockId>,
@@ -405,6 +406,7 @@ impl DraftBuilder {
             places: Arena::new(),
             blocks: Arena::new(),
             scopes: Arena::new(),
+            proof_sites: IdCounter::new(),
             entry: None,
             return_local: None,
             current: None,
@@ -518,6 +520,33 @@ impl DraftBuilder {
         self.finish_block(Terminator::new(SourceRef::new(span), kind));
     }
 
+    fn close_unreachable(&mut self, span: Span) {
+        if !self.terminated {
+            self.terminate(span, TerminatorKind::Unreachable);
+        }
+    }
+
+    // A diverging guard has already closed its block. The successors still
+    // need lowering for type checking and source-level proof obligations.
+    fn branch(
+        &mut self,
+        span: Span,
+        condition: Option<Operand>,
+        then_block: BlockId,
+        else_block: BlockId,
+    ) {
+        if let Some(condition) = condition {
+            self.terminate(
+                span,
+                TerminatorKind::Branch {
+                    condition,
+                    then_block,
+                    else_block,
+                },
+            );
+        }
+    }
+
     fn finish_block(&mut self, terminator: Terminator) {
         let block = match self.current {
             Some(block) => block,
@@ -595,7 +624,6 @@ pub(crate) struct LoopTarget {
     break_block: BlockId,
     continue_block: BlockId,
     base_depth: usize,
-    has_break: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1464,9 +1492,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     /// still-open unreachable block is closed so later recovery MIR cannot
     /// fabricate a reachable continuation.
     fn stop_with_never(&mut self, span: Span) -> Value {
-        if !self.builder.terminated {
-            self.builder.terminate(span, TerminatorKind::Unreachable);
-        }
+        self.builder.close_unreachable(span);
         let ty = TypeTerm::Resolved(self.types.never());
         let (local, _place) = self.new_temp(ty.clone(), span);
         Value {
@@ -1969,21 +1995,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 }
             }
             ast::ExprKind::Unary(unary) if unary.op == ast::UnaryOp::Deref => {
-                let base = match self.lower_place(&unary.expr) {
-                    Some(base) => base,
-                    None => {
-                        let expected = self.fresh_var(unary.expr.span, "dereference operand");
-                        let value = self.lower_expr(&unary.expr, expected);
-                        if self.is_never_term(&value.ty) {
-                            return None;
-                        }
-                        let place = self.value_place(&value, unary.expr.span);
-                        PlaceRef {
-                            place,
-                            ty: value.ty,
-                        }
-                    }
-                };
+                let base = self.projection_base(&unary.expr, "dereference operand")?;
                 if !self.is_dereferenceable(&base.ty) {
                     self.diagnostics.push(Diagnostic::new(
                         DiagnosticCode::Type(TypeCode::Mismatch),
@@ -2005,22 +2017,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 })
             }
             ast::ExprKind::Field(field) => {
-                let base = match self.lower_place(&field.base) {
-                    Some(base) => base,
-                    None => {
-                        let expected = self.fresh_var(field.base.span, "field base");
-                        let value = self.lower_expr(&field.base, expected);
-                        let place = self.value_place(&value, field.base.span);
-                        PlaceRef {
-                            place,
-                            ty: value.ty,
-                        }
-                    }
-                };
-                if self.is_never_term(&base.ty) {
-                    self.stop_with_never(field.span);
-                    return None;
-                }
+                let base = self.projection_base(&field.base, "field base")?;
                 match &field.field {
                     ast::FieldName::Index { index, .. } => {
                         let result_ty = match &base.ty {
@@ -2141,19 +2138,19 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 }
             }
             ast::ExprKind::Index(index_expr) => {
-                let container = self.lower_container_place(&index_expr.base, "index base")?;
-                if self.is_never_term(&container.ty) {
-                    self.stop_with_never(index_expr.base.span);
-                    return None;
-                }
-                let base = self.deref_reference_place(container);
-                self.check_indexed_place(base.place, index_expr.base.span);
+                let base = self.lower_container_place(&index_expr.base, "index base");
                 let index_expected = self.index_expectation(&index_expr.index, "index operand");
                 let index_value = self.lower_expr(&index_expr.index, index_expected);
                 if self.is_never_term(&index_value.ty) {
-                    self.stop_with_never(index_expr.index.span);
+                    self.builder.close_unreachable(index_expr.index.span);
                     return None;
                 }
+                let Some(base) = base else {
+                    self.inference
+                        .integer_only(index_value.ty, index_expr.index.span);
+                    self.builder.close_unreachable(index_expr.span);
+                    return None;
+                };
                 let index_ty = index_value.ty.clone();
                 let index_local = self.value_local(index_value, index_expr.index.span);
                 let result_ty = self.inference.index_projection(
@@ -2174,20 +2171,20 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 })
             }
             ast::ExprKind::Slice(slice_expr) => {
-                let container = self.lower_container_place(&slice_expr.base, "slice base")?;
-                if self.is_never_term(&container.ty) {
-                    self.stop_with_never(slice_expr.base.span);
+                let base = self.lower_container_place(&slice_expr.base, "slice base");
+                let start = slice_expr
+                    .start
+                    .as_deref()
+                    .map(|e| self.lower_slice_bound(e, "slice start"))
+                    .transpose();
+                let end = slice_expr
+                    .end
+                    .as_deref()
+                    .map(|e| self.lower_slice_bound(e, "slice end"))
+                    .transpose();
+                let (Some(base), Ok(start), Ok(end)) = (base, start, end) else {
+                    self.builder.close_unreachable(slice_expr.span);
                     return None;
-                }
-                let base = self.deref_reference_place(container);
-                self.check_indexed_place(base.place, slice_expr.base.span);
-                let start = match slice_expr.start.as_deref() {
-                    Some(bound) => Some(self.lower_slice_bound(bound, "slice start")?),
-                    None => None,
-                };
-                let end = match slice_expr.end.as_deref() {
-                    Some(bound) => Some(self.lower_slice_bound(bound, "slice end")?),
-                    None => None,
                 };
                 let result_ty =
                     self.inference
@@ -2217,17 +2214,39 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    fn lower_container_place(&mut self, expression: &ast::Expr, origin: &str) -> Option<PlaceRef> {
-        if let Some(place) = self.lower_place(expression) {
-            return Some(place);
+    // A failed projection can mean that evaluating its base diverged.
+    // Do not evaluate the same syntax again as a temporary in that case.
+    fn projection_base(&mut self, expression: &ast::Expr, origin: &str) -> Option<PlaceRef> {
+        let base = match self.lower_place(expression) {
+            Some(place) => place,
+            None if self.builder.terminated => return None,
+            None => {
+                let expected = self.fresh_var(expression.span, origin);
+                let value = self.lower_expr(expression, expected.clone());
+                self.inference.equalize(
+                    expected,
+                    value.ty.clone(),
+                    expression.span,
+                    ExpectedSource::Contextual,
+                );
+                PlaceRef {
+                    place: self.value_place(&value, expression.span),
+                    ty: value.ty,
+                }
+            }
+        };
+        if self.is_never_term(&base.ty) {
+            self.builder.close_unreachable(expression.span);
+            return None;
         }
-        let expected = self.fresh_var(expression.span, origin);
-        let value = self.lower_expr(expression, expected);
-        let place = self.value_place(&value, expression.span);
-        Some(PlaceRef {
-            place,
-            ty: value.ty,
-        })
+        Some(base)
+    }
+
+    fn lower_container_place(&mut self, expression: &ast::Expr, origin: &str) -> Option<PlaceRef> {
+        let container = self.projection_base(expression, origin)?;
+        let base = self.deref_reference_place(container);
+        self.check_indexed_place(base.place, expression.span);
+        Some(base)
     }
 
     fn deref_reference_place(&mut self, base: PlaceRef) -> PlaceRef {
@@ -2282,16 +2301,16 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    fn lower_slice_bound(&mut self, expression: &ast::Expr, origin: &str) -> Option<LocalId> {
+    fn lower_slice_bound(&mut self, expression: &ast::Expr, origin: &str) -> Result<LocalId, ()> {
         let expected = self.index_expectation(expression, origin);
         let value = self.lower_expr(expression, expected);
         if self.is_never_term(&value.ty) {
-            self.stop_with_never(expression.span);
-            return None;
+            self.builder.close_unreachable(expression.span);
+            return Err(());
         }
         self.inference
             .integer_only(value.ty.clone(), expression.span);
-        Some(self.value_local(value, expression.span))
+        Ok(self.value_local(value, expression.span))
     }
 
     fn value_local(&mut self, value: Value, span: Span) -> LocalId {
@@ -2869,6 +2888,13 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         value
     }
 
+    fn lower_unreachable_expr(&mut self, expression: &ast::Expr) {
+        self.builder.close_unreachable(expression.span);
+        let expected = self.fresh_var(expression.span, "unreachable operand");
+        self.lower_expr(expression, expected);
+        self.builder.close_unreachable(expression.span);
+    }
+
     /// Lower an expression in a value-construction position.
     ///
     /// Value construction uses ordinary reads: a copyable place is copied and
@@ -2876,6 +2902,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     /// aggregate fields, array elements, variant payloads, and `?` operands
     /// consistent with the rest of the source language.
     fn lower_expr_value(&mut self, expression: &ast::Expr, expected: TypeTerm) -> Value {
+        self.builder.ensure_open(expression.span);
         let inner = strip_parens(expression);
         match &inner.kind {
             ast::ExprKind::Path(path) => self.lower_path_mode(path, expected, ReadMode::Copy),
@@ -2925,6 +2952,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 self.lower_block_value(block, expected)
             }
             ast::ExprKind::If(if_expr) => self.lower_if(if_expr, expected),
+            ast::ExprKind::ProofAssert(condition) => {
+                self.lower_proof_assert(condition, expression.span, expected)
+            }
             ast::ExprKind::Match(match_expr) => self.lower_match(match_expr, expected),
             ast::ExprKind::While(while_expr) => {
                 self.lower_while(while_expr);
@@ -4227,6 +4257,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let explicit_len = closure.captures.len();
         let mut field_values = Vec::with_capacity(explicit_len);
         let mut inputs = Vec::with_capacity(explicit_len + captures.implicit.len());
+        let mut diverges = false;
         for capture in &closure.captures {
             let initializer_expectation = self.fresh_var(capture.init.span, "capture initializer");
             let value = self.lower_expr(&capture.init, initializer_expectation);
@@ -4240,10 +4271,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 );
             }
             if self.is_never_term(&value.ty) {
-                // A diverging capture initializer prevents the environment
-                // from ever being constructed; later initializers and the
-                // closure body are unreachable.
-                return self.stop_with_never(span);
+                // Later captures and the closure body still need checking.
+                // No path from the initializer can construct this environment.
+                diverges = true;
+                self.builder.close_unreachable(capture.init.span);
+                self.builder.new_block(span);
             }
             self.hold_operand(value.operand);
             field_values.push(value);
@@ -4386,8 +4418,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             vacancies: closure.params.iter().map(|param| param.vacant).collect(),
         };
         self.inference.closure_result(body_id, result_term.clone());
-        self.inference
-            .closure_expected_at(closure_ty.clone(), expected, span);
+        if !diverges {
+            self.inference
+                .closure_expected_at(closure_ty.clone(), expected, span);
+        }
         if annotations.iter().any(Option::is_some) {
             self.inference.closure_annotation(
                 closure_ty.clone(),
@@ -4411,6 +4445,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             },
         );
         self.closures.push(child);
+        if diverges {
+            return self.stop_with_never(span);
+        }
         Value {
             operand: Operand::Local(local),
             ty: closure_ty,
@@ -4462,29 +4499,14 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.reject_callable_type_arguments(generic.args_span);
             return self.dummy(span);
         }
-        let callee_place = match self.lower_place(callee_expr) {
-            Some(place) => place,
-            None => {
-                let expectation = self.fresh_var(callee_expr.span, "callable callee");
-                let value = self.lower_expr(callee_expr, expectation.clone());
-                self.inference.equalize(
-                    expectation,
-                    value.ty.clone(),
-                    callee_expr.span,
-                    ExpectedSource::Contextual,
-                );
-                let place = self.value_place(&value, callee_expr.span);
-                PlaceRef {
-                    place,
-                    ty: value.ty,
-                }
+        let Some(callee_place) = self.projection_base(callee_expr, "callable callee") else {
+            for argument in &call.args {
+                self.lower_unreachable_expr(&argument.expr);
             }
+            return self.stop_with_never(span);
         };
         let callee_ty = callee_place.ty.clone();
         self.check_indexed_place(callee_place.place, callee_expr.span);
-        if self.is_never_term(&callee_ty) {
-            return self.stop_with_never(span);
-        }
         if self.callable_requires_mutable_binding(&callee_place, span) {
             return self.stop_with_never(span);
         }
@@ -4768,6 +4790,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                         ty,
                     };
                 }
+                if self.builder.terminated {
+                    return self.stop_with_never(argument.span);
+                }
             }
         }
         let expectation = self.fresh_var(argument.span, "resume frame");
@@ -4797,6 +4822,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             );
         }
         let value = self.lower_resume_receiver(&argument.expr);
+        if self.is_never_term(&value.ty) {
+            return self.stop_with_never(span);
+        }
         let Some((body, frame_arguments, _)) = self.exclusive_generator_frame(&value.ty) else {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::Mismatch),
@@ -4875,6 +4903,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let mut evaluated = None;
         let place = match place {
             Some(place) => place,
+            None if self.builder.terminated => return self.stop_with_never(span),
             None => {
                 let context = match &inner.kind {
                     ast::ExprKind::Array(elements) => TypeTerm::InlineArray {
@@ -5677,11 +5706,27 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     fn lower_match(&mut self, match_expr: &ast::MatchExpr, expected: TypeTerm) -> Value {
         let result_local = self.new_temp(expected.clone(), match_expr.span).0;
         self.push_scope();
-        let (mode, source) = self.lower_match_operand(&match_expr.operand);
-        if self.is_never_term(&source.ty) {
-            self.pop_scope_metadata();
-            return self.stop_with_never(match_expr.span);
-        }
+        let (mode, mut source) = self.lower_match_operand(&match_expr.operand);
+        let diverges = self.is_never_term(&source.ty);
+        let expected = if diverges {
+            self.builder.close_unreachable(match_expr.operand.span);
+            // A bottom value has no tag or payload to inspect. Give the
+            // detached pattern tests the shape inferred from the arms.
+            let ty = self.fresh_var(match_expr.operand.span, "unreachable match operand");
+            self.inference
+                .bottom_default(ty.clone(), match_expr.operand.span, Vec::new());
+            source = PlaceRef {
+                place: self.new_temp(ty.clone(), match_expr.operand.span).1,
+                ty,
+            };
+            let ty = self.fresh_var(match_expr.span, "unreachable match result");
+            self.inference
+                .bottom_default(ty.clone(), match_expr.span, Vec::new());
+            self.builder.locals[result_local].ty = ty.clone();
+            ty
+        } else {
+            expected
+        };
         if !self.validate_match_patterns(&match_expr.arms, match_expr.span, &source.ty) {
             self.pop_scope_metadata();
             return self.failed(expected, match_expr.span);
@@ -5703,6 +5748,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             self.definitions,
         );
         let failures = match dispatch {
+            _ if diverges => None,
             Some(dispatch) => {
                 self.builder.terminate(
                     match_expr.operand.span,
@@ -5810,15 +5856,19 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.builder
             .terminate(match_expr.span, TerminatorKind::Abort);
         self.builder.start_block(join_block);
-        if !has_continuing_arm {
+        if diverges || !has_continuing_arm {
             self.pop_scope_metadata();
             let value = self.stop_with_never(match_expr.span);
-            self.inference.equalize(
-                value.ty.clone(),
-                expected,
-                match_expr.span,
-                ExpectedSource::Branch,
-            );
+            // A diverging operand disconnects the entire match. Its arms
+            // can still produce values in the detached control flow.
+            if !has_continuing_arm {
+                self.inference.equalize(
+                    value.ty.clone(),
+                    expected,
+                    match_expr.span,
+                    ExpectedSource::Branch,
+                );
+            }
             return value;
         }
         self.emit_cleanup_frame(
@@ -6583,8 +6633,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             );
             return self.poisoned(binary.op_span);
         };
-        let comparison = is_comparison(op);
-        let (lhs_expected, rhs_expected) = if comparison {
+        let (lhs_expected, rhs_expected) = if op.is_comparison() {
             let operand_ty = self.fresh_var(binary.op_span, "comparison operand");
             (operand_ty.clone(), operand_ty)
         } else {
@@ -6597,10 +6646,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
         let result_ty =
             self.apply_binary_constraints(op, &lhs.ty, &rhs.ty, expected, binary.op_span);
-        if matches!(op, crate::mir::BinaryOp::Eq | crate::mir::BinaryOp::Ne)
-            && self.term_is_bool(&lhs.ty)
-            && self.term_is_bool(&rhs.ty)
-        {
+        if op.is_equality() && self.term_is_bool(&lhs.ty) && self.term_is_bool(&rhs.ty) {
             return self.lower_bool_equality(op, lhs, rhs, binary.op_span);
         }
         let (local, destination) = self.new_temp(result_ty.clone(), binary.op_span);
@@ -6731,8 +6777,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         expected: TypeTerm,
         span: Span,
     ) -> TypeTerm {
-        if is_comparison(op) {
-            if matches!(op, crate::mir::BinaryOp::Eq | crate::mir::BinaryOp::Ne) {
+        if op.is_comparison() {
+            if op.is_equality() {
                 self.inference.require_scalar_equality(lhs.clone(), span);
                 self.inference.require_scalar_equality(rhs.clone(), span);
             } else {
@@ -6746,16 +6792,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 .equalize(bool_ty.clone(), expected, span, ExpectedSource::Comparison);
             return bool_ty;
         }
-        let integer = matches!(
-            op,
-            crate::mir::BinaryOp::Remainder
-                | crate::mir::BinaryOp::BitAnd
-                | crate::mir::BinaryOp::BitXor
-                | crate::mir::BinaryOp::BitOr
-                | crate::mir::BinaryOp::Shl
-                | crate::mir::BinaryOp::Shr
-        );
-        if integer {
+        if op.requires_integers() {
             self.inference.integer_only(lhs.clone(), span);
             self.inference.integer_only(rhs.clone(), span);
         } else {
@@ -6780,16 +6817,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let result_local = self.new_temp(bool_ty.clone(), binary.op_span).0;
         let result_place = self.direct_place(result_local);
 
-        let lhs = self.lower_expr(&binary.lhs, bool_ty.clone());
-        self.inference.equalize(
-            lhs.ty.clone(),
-            bool_ty.clone(),
-            binary.op_span,
-            ExpectedSource::Operator,
-        );
-        if self.is_never_term(&lhs.ty) {
-            return self.stop_with_never(binary.lhs.span);
-        }
+        let lhs = self.lower_condition(&binary.lhs);
 
         let rhs_block = self.builder.alloc_block(binary.op_span);
         let short_block = self.builder.alloc_block(binary.op_span);
@@ -6800,31 +6828,16 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         } else {
             (short_block, rhs_block)
         };
-        self.builder.terminate(
-            binary.op_span,
-            TerminatorKind::Branch {
-                condition: lhs.operand,
-                then_block,
-                else_block,
-            },
-        );
+        self.builder
+            .branch(binary.op_span, lhs, then_block, else_block);
 
         self.builder.start_block(rhs_block);
-        let rhs = self.lower_expr(&binary.rhs, bool_ty.clone());
-        self.inference.equalize(
-            rhs.ty.clone(),
-            bool_ty.clone(),
-            binary.op_span,
-            ExpectedSource::Operator,
-        );
-        if self.is_never_term(&rhs.ty) {
-            self.stop_with_never(binary.rhs.span);
-        } else {
+        if let Some(rhs) = self.lower_condition(&binary.rhs) {
             self.builder.emit_concrete(
                 binary.op_span,
                 OperationKind::Store {
                     destination: result_local,
-                    incoming: rhs.operand,
+                    incoming: rhs,
                 },
             );
             self.builder
@@ -6846,6 +6859,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .terminate(binary.op_span, TerminatorKind::Goto(join_block));
 
         self.builder.start_block(join_block);
+        if lhs.is_none() {
+            return self.stop_with_never(binary.op_span);
+        }
         Value {
             operand: Operand::Local(result_local),
             ty: bool_ty,
@@ -6897,32 +6913,52 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    fn lower_if(&mut self, if_expr: &ast::IfExpr, expected: TypeTerm) -> Value {
+    fn lower_condition(&mut self, expr: &ast::Expr) -> Option<Operand> {
         let bool_ty = TypeTerm::Resolved(self.types.bool());
-        let condition = self.lower_expr(&if_expr.condition, bool_ty.clone());
+        let condition = self.lower_expr(expr, bool_ty.clone());
         self.inference.equalize(
             condition.ty.clone(),
             bool_ty,
-            if_expr.condition.span,
+            expr.span,
             ExpectedSource::Operator,
         );
-        if self.is_never_term(&condition.ty) {
-            return self.stop_with_never(if_expr.span);
+        if self.is_never_term(&condition.ty) || self.builder.terminated {
+            self.builder.close_unreachable(expr.span);
+            None
+        } else {
+            Some(condition.operand)
         }
+    }
 
+    fn lower_proof_assert(&mut self, expr: &ast::Expr, span: Span, expected: TypeTerm) -> Value {
+        let Ok(site) = self.builder.proof_sites.alloc() else {
+            self.builder.overflowed = true;
+            return self.poisoned(span);
+        };
+        self.builder
+            .emit_concrete(span, OperationKind::ProofStart { site });
+        let Some(condition) = self.lower_condition(expr) else {
+            return self.stop_with_never(span);
+        };
+        self.builder
+            .emit_concrete(span, OperationKind::ProofAssert { site, condition });
+        self.lower_unit(span, expected)
+    }
+
+    fn lower_if(&mut self, if_expr: &ast::IfExpr, expected: TypeTerm) -> Value {
+        let condition = self.lower_condition(&if_expr.condition);
         let then_block = self.builder.alloc_block(if_expr.then_branch.span);
 
         if let Some(else_branch) = &if_expr.else_branch {
             let else_block = self.builder.alloc_block(else_branch.span());
             let join_block = self.builder.alloc_block(if_expr.span);
-            self.builder.terminate(
-                if_expr.condition.span,
-                TerminatorKind::Branch {
-                    condition: condition.operand,
-                    then_block,
-                    else_block,
-                },
-            );
+            self.builder
+                .branch(if_expr.condition.span, condition, then_block, else_block);
+            let expected = if condition.is_some() {
+                expected
+            } else {
+                self.fresh_var(if_expr.span, "unreachable branch result")
+            };
             let result_local = self.new_temp(expected.clone(), if_expr.span).0;
             let result_place = self.direct_place(result_local);
 
@@ -6989,20 +7025,17 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             };
             self.inference
                 .branch_result(vec![then_ty, else_ty], expected, if_expr.span);
+            if condition.is_none() {
+                return self.stop_with_never(if_expr.span);
+            }
             Value {
                 operand: Operand::Local(result_local),
                 ty: result_ty,
             }
         } else {
             let join_block = self.builder.alloc_block(if_expr.span);
-            self.builder.terminate(
-                if_expr.condition.span,
-                TerminatorKind::Branch {
-                    condition: condition.operand,
-                    then_block,
-                    else_block: join_block,
-                },
-            );
+            self.builder
+                .branch(if_expr.condition.span, condition, then_block, join_block);
             self.builder.start_block(then_block);
             let void_ty = TypeTerm::Resolved(self.types.void());
             let then_ty = self.lower_block_body(
@@ -7012,19 +7045,21 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 CleanupReason::ScopeExit,
                 true,
             );
-            self.inference
-                .if_without_else(then_ty, expected.clone(), if_expr.span);
             if !self.builder.terminated {
                 self.builder
                     .terminate(if_expr.then_branch.span, TerminatorKind::Goto(join_block));
             }
             self.builder.start_block(join_block);
+            if condition.is_none() {
+                return self.stop_with_never(if_expr.span);
+            }
+            self.inference
+                .if_without_else(then_ty, expected.clone(), if_expr.span);
             self.lower_unit(if_expr.span, expected)
         }
     }
 
     fn lower_while(&mut self, while_expr: &ast::WhileExpr) {
-        let bool_ty = TypeTerm::Resolved(self.types.bool());
         let condition_block = self.builder.alloc_block(while_expr.span);
         let body_block = self.builder.alloc_block(while_expr.body.span);
         let exit_block = self.builder.alloc_block(while_expr.span);
@@ -7032,24 +7067,9 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             .terminate(while_expr.span, TerminatorKind::Goto(condition_block));
 
         self.builder.start_block(condition_block);
-        let condition = self.lower_expr(&while_expr.condition, bool_ty.clone());
-        self.inference.equalize(
-            condition.ty.clone(),
-            bool_ty,
-            while_expr.condition.span,
-            ExpectedSource::Operator,
-        );
-        if self.is_never_term(&condition.ty) {
-            return;
-        }
-        self.builder.terminate(
-            while_expr.condition.span,
-            TerminatorKind::Branch {
-                condition: condition.operand,
-                then_block: body_block,
-                else_block: exit_block,
-            },
-        );
+        let condition = self.lower_condition(&while_expr.condition);
+        self.builder
+            .branch(while_expr.condition.span, condition, body_block, exit_block);
 
         self.builder.start_block(body_block);
         let base_depth = self.scopes.len();
@@ -7057,7 +7077,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             break_block: exit_block,
             continue_block: condition_block,
             base_depth,
-            has_break: false,
         });
         let void_ty = TypeTerm::Resolved(self.types.void());
         self.lower_block_body(
@@ -7067,17 +7086,24 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             CleanupReason::ScopeExit,
             true,
         );
-        let target = self.loops.pop().expect("active while loop");
+        self.loops.pop();
         if !self.builder.terminated {
             self.builder
                 .terminate(while_expr.body.span, TerminatorKind::Goto(condition_block));
         }
         self.builder.start_block(exit_block);
-        if matches!(
+        if condition.is_none() {
+            self.builder.close_unreachable(while_expr.span);
+        } else if matches!(
             strip_parens(&while_expr.condition).kind,
             ast::ExprKind::Bool(true)
-        ) && !target.has_break
-        {
+        ) && !crate::mir::visit::reaches_without(
+            &self.builder.blocks,
+            body_block,
+            exit_block,
+            condition_block,
+        ) {
+            // A break in a detached continuation cannot make this loop exit.
             self.builder.blocks[condition_block].terminator.kind = TerminatorKind::Goto(body_block);
             self.builder
                 .terminate(while_expr.span, TerminatorKind::Unreachable);
@@ -7113,7 +7139,10 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let source_expectation = self.fresh_var(span, "for loop source");
         let source = self.lower_expr(&for_expr.iter, source_expectation);
         if self.is_never_term(&source.ty) {
-            self.emit_cleanup_frame(loop_scope_index, CleanupReason::ScopeExit, span);
+            let item = self.fresh_var(for_expr.pattern.span, "unreachable iteration item");
+            self.lower_unreachable_for(for_expr, item.clone());
+            self.inference
+                .bottom_default(item, for_expr.pattern.span, Vec::new());
             self.pop_scope_metadata();
             return;
         }
@@ -7157,7 +7186,11 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         let end = self.lower_expr(end_expr, bound_ty.clone());
         self.defer_integer_constants = previous_deferral;
         if self.is_never_term(&start.ty) || self.is_never_term(&end.ty) {
-            self.stop_with_never(for_expr.iter.span);
+            if let TypeTerm::Var(id) = &bound_ty {
+                self.inference
+                    .default_if_unconstrained(*id, self.types.i64(), for_expr.span);
+            }
+            self.lower_unreachable_for(for_expr, bound_ty);
             self.pop_scope_metadata();
             return;
         }
@@ -7213,14 +7246,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
 
         self.builder.start_block(body_block);
         self.push_scope();
-        let body_scope_index = self.scopes.len().saturating_sub(1);
-        self.loops.push(LoopTarget {
-            break_block: exit_block,
-            continue_block: increment_block,
-            base_depth: body_scope_index,
-            has_break: false,
-        });
-
         let (item_local, item_place) = self.new_temp(bound_ty.clone(), for_expr.pattern.span);
         self.register_scope_local(item_local);
         let index_place = self.direct_place(index_local);
@@ -7231,27 +7256,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 destination: item_place,
             },
         );
-        self.bind_for_item(
-            &for_expr.pattern,
+        self.lower_for_body(
+            for_expr,
             PlaceRef {
                 place: item_place,
                 ty: bound_ty.clone(),
             },
+            exit_block,
+            increment_block,
         );
-
-        let void_ty = TypeTerm::Resolved(self.types.void());
-        self.lower_block_contents(
-            &for_expr.body,
-            None,
-            void_ty,
-            CleanupReason::ScopeExit,
-            false,
-        );
-        self.loops.pop();
-        if !self.builder.terminated {
-            self.builder
-                .terminate(for_expr.body.span, TerminatorKind::Goto(increment_block));
-        }
         self.pop_scope_metadata();
 
         self.builder.start_block(increment_block);
@@ -7480,7 +7493,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             break_block: exit_block,
             continue_block: resume_block,
             base_depth: iteration_scope_index,
-            has_break: false,
         });
         let void_ty = TypeTerm::Resolved(self.types.void());
         self.lower_block_contents(
@@ -7754,14 +7766,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
 
         self.builder.start_block(body_block);
         self.push_scope();
-        let body_scope_index = self.scopes.len().saturating_sub(1);
-        self.loops.push(LoopTarget {
-            break_block: exit_block,
-            continue_block: increment_block,
-            base_depth: body_scope_index,
-            has_break: false,
-        });
-
         let item_source = match info.kind {
             ForSequenceKind::Borrowed(mode) => {
                 let (item_local, item_place) = self.new_temp(info.item_ty.clone(), span);
@@ -7798,21 +7802,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             }
         };
 
-        self.bind_for_item(&for_expr.pattern, item_source);
-
-        let void_ty = TypeTerm::Resolved(self.types.void());
-        self.lower_block_contents(
-            &for_expr.body,
-            None,
-            void_ty,
-            CleanupReason::ScopeExit,
-            false,
-        );
-        self.loops.pop();
-        if !self.builder.terminated {
-            self.builder
-                .terminate(for_expr.body.span, TerminatorKind::Goto(increment_block));
-        }
+        self.lower_for_body(for_expr, item_source, exit_block, increment_block);
         self.pop_scope_metadata();
 
         self.builder.start_block(increment_block);
@@ -7841,6 +7831,42 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.builder.start_block(exit_block);
         self.emit_cleanup_frame(loop_scope_index, CleanupReason::ScopeExit, span);
         self.pop_scope_metadata();
+    }
+
+    // A diverging source never produces an item. Keep an isolated body
+    // with the contextual item type so its declarations are still checked.
+    fn lower_unreachable_for(&mut self, expr: &ast::ForExpr, ty: TypeTerm) {
+        self.builder.close_unreachable(expr.iter.span);
+        self.builder.new_block(expr.body.span);
+        let exit = self.builder.alloc_block(expr.span);
+        self.push_scope();
+        let place = self.new_temp(ty.clone(), expr.pattern.span).1;
+        self.lower_for_body(expr, PlaceRef { place, ty }, exit, exit);
+        self.pop_scope_metadata();
+        self.builder.start_block(exit);
+        self.builder.close_unreachable(expr.span);
+    }
+
+    fn lower_for_body(
+        &mut self,
+        expr: &ast::ForExpr,
+        item: PlaceRef,
+        break_block: BlockId,
+        continue_block: BlockId,
+    ) {
+        self.loops.push(LoopTarget {
+            break_block,
+            continue_block,
+            base_depth: self.scopes.len().saturating_sub(1),
+        });
+        self.bind_for_item(&expr.pattern, item);
+        let void_ty = TypeTerm::Resolved(self.types.void());
+        self.lower_block_contents(&expr.body, None, void_ty, CleanupReason::ScopeExit, false);
+        self.loops.pop();
+        if !self.builder.terminated {
+            self.builder
+                .terminate(expr.body.span, TerminatorKind::Goto(continue_block));
+        }
     }
 
     fn bind_for_item(&mut self, pattern: &ast::Pattern, source: PlaceRef) {
@@ -8275,6 +8301,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     fn lower_assign(&mut self, assign: &ast::AssignStmt) {
         let Some(target) = self.lower_place(&assign.target) else {
             if self.builder.terminated {
+                self.lower_unreachable_expr(&assign.value);
                 return;
             }
             let place_like = matches!(
@@ -8520,7 +8547,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
     }
 
     fn lower_break(&mut self, span: Span) {
-        let Some(target) = self.loops.last_mut() else {
+        let Some(&target) = self.loops.last() else {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticCode::Type(TypeCode::Mismatch),
                 "`break` is not inside a loop",
@@ -8528,8 +8555,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ));
             return;
         };
-        target.has_break = true;
-        let target = *target;
         for index in (target.base_depth..self.scopes.len()).rev() {
             self.emit_cleanup_frame(index, CleanupReason::Break, span);
         }
@@ -8864,18 +8889,6 @@ fn compound_op(op: ast::CompoundOp) -> Option<crate::mir::BinaryOp> {
         ast::CompoundOp::Shl => Some(crate::mir::BinaryOp::Shl),
         ast::CompoundOp::Shr => Some(crate::mir::BinaryOp::Shr),
     }
-}
-
-fn is_comparison(op: crate::mir::BinaryOp) -> bool {
-    matches!(
-        op,
-        crate::mir::BinaryOp::Eq
-            | crate::mir::BinaryOp::Ne
-            | crate::mir::BinaryOp::Lt
-            | crate::mir::BinaryOp::Le
-            | crate::mir::BinaryOp::Gt
-            | crate::mir::BinaryOp::Ge
-    )
 }
 
 fn mir_numeric(primitive: PrimitiveType) -> MirNumericType {

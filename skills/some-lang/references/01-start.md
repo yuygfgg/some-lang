@@ -6,7 +6,7 @@ The program is built in three steps. First compute the contribution of a single 
 
 ## 1.1 Preparing the Compiler
 
-If `some-lang` is already installed, create `main.lang` in an empty directory and start with the next section. Building the compiler from source requires Rust, Cargo, the Z3 development library (4.13.3 or later) and `pkg-config`. See [Toolchain](../../../docs/cli.md#toolchain) for installation details. With rustup, you can select the toolchain from the repository's `rust-toolchain.toml`. Run the following commands in the repository root.
+If `some-lang` is already installed, create `main.lang` in an empty directory and start with the next section. Building the compiler from source requires Rust, Cargo, Elan for the pinned Lean toolchain, a C compiler, the Z3 development library (4.13.3 or later) and `pkg-config`. See [Toolchain](../../../docs/cli.md#toolchain) for installation details. With rustup, you can select the toolchain from the repository's `rust-toolchain.toml`. Run the following commands in the repository root.
 
 | Need | Command in the repository root |
 | --- | --- |

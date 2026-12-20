@@ -1,0 +1,34 @@
+import /algorithm as alg;
+import /ascii as ascii;
+import /bytes as bytes;
+
+fn matches(a: &[u8], b: &[u8], ignore_case: bool) -> bool {
+    if (ignore_case) { ascii::equal_ignore_case(a, b) } else { bytes::equal(a, b) }
+}
+
+// The extra return layout belongs to this caller.
+fn flip(data: &mut [u8], value: u8) -> (u8, bool) {
+    alg::reverse(data);
+    (ascii::lower(value), ascii::is_digit(value))
+}
+
+fn exchange(data: &mut [u8], i: usize, j: usize) -> void {
+    alg::swap(data, i, j);
+}
+
+fn find_text(data: &[u8], needle: &[u8]) -> Option<usize> {
+    bytes::find(data, needle)
+}
+
+fn main() -> void {
+    if (!matches("Rust", "RUST", true) || matches("Rust", "RUST", false)) { abort(); }
+    let @a: [u8; 3] = [1, 2, 3];
+    let (letter, digit) = flip(&mut a[..], 65);
+    if (letter != 97 || digit || a[0] != 3) { abort(); }
+    exchange(&mut a[..], 0, 2);
+    if (a[0] != 1 || a[2] != 3) { abort(); }
+    match (find_text("cacao", "ca")) {
+        Option::Some(i) => { if (i != 0) { abort(); } },
+        Option::None => { abort(); },
+    }
+}

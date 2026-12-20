@@ -42,13 +42,13 @@ pub fn draft(text: &str) -> Drafted {
         "unexpected collection diagnostics: {:?}",
         collected.diagnostics
     );
-    let definitions = collected.definitions;
+    let mut definitions = collected.definitions;
     let mut types = collected.types;
     let mut signatures = SignatureTable::new();
     let mut constants = ConstantPool::new();
     let output = lower_program(
         &parsed.file,
-        &definitions,
+        &mut definitions,
         &mut types,
         &mut signatures,
         &mut constants,
