@@ -25,9 +25,6 @@ count=3, point=(10, 20)
 ready
 ```
 
-The first check of a standard library proof can take several minutes.
-Later builds reuse checked modules.
-
 **Compile only projects you trust.** Source transformations, native
 dependencies and Lean commands can execute code on the build machine.
 
@@ -50,8 +47,9 @@ examples/build/rule90
 ## Next steps
 
 - Start with [Chapter 1](skills/some-lang/references/01-start.md).
-- Learn about [program proofs with Lean](skills/some-lang/references/15-proofs.md)
-  and [standard library contracts](lean/SomeLang/Std/README.md).
+- Learn about [program proofs with Lean](skills/some-lang/references/15-proofs.md),
+  [external function specifications](docs/lean-ffi.md) and
+  [example contracts for standard library functions](lean/Examples/Contracts/README.md).
 - Set up [some-lang in VS Code](editors/vscode/README.md),
   [Lean in VS Code](lean/README.md#lean-in-vs-code) or
   [another language server client](tools/lsp/README.md).

@@ -19,8 +19,11 @@ fn main() -> void { square(1); }"#;
     accept(cli(dir, &["proof", "init", "main.lang"]));
     accept(cli(dir, &["check", "main.lang"]));
 
-    // The caller still uses 1. The theorem must cover 16 as well.
-    fs::write(&path, source.replace("x < 16", "x < 17")).unwrap();
+    // Changing the guard alone does not add any call with x = 16.
+    let widened = source.replace("x < 16", "x < 17");
+    fs::write(&path, &widened).unwrap();
+    accept(cli(dir, &["check", "main.lang"]));
+    fs::write(&path, widened.replace("square(1)", "square(16)")).unwrap();
     reject(
         cli(dir, &["check", "main.lang"]),
         "P002",
@@ -29,7 +32,7 @@ fn main() -> void { square(1); }"#;
 }
 
 #[test]
-fn generated_proofs_cover_counter_loops_and_closed_suffixes() {
+fn explicit_function_bindings_still_support_symbolic_inputs_and_automatic_cuts() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     fs::write(
@@ -51,48 +54,74 @@ fn early(n: i64) -> void {
     if (n < 1) { proof_assert(n <= 0); }
     while (n > 0) {}
 }
-fn main() -> void { walk(-2, 3); stride(1, 5); countdown(8); early(0); }"#,
+fn main() -> void { walk(0, 0); stride(2, 1); countdown(1); early(0); }"#,
     )
     .unwrap();
     accept(cli(dir, &["proof", "init", "main.lang"]));
-    let proof = fs::read_to_string(dir.join("main.lean")).unwrap();
+    let mut proof = fs::read_to_string(dir.join("main.lean")).unwrap();
     assert_eq!(proof.matches(":= by\n  some_auto").count(), 4);
+    // Prove the stronger all-input statements separately.
+    for name in ["walk", "stride", "countdown", "early"] {
+        proof.push_str(&format!(
+            "\nsome_lang {name}All function \"{name}\"\n\
+             example : AssertionHolds {name}All 0 := by some_auto\n"
+        ));
+    }
+    fs::write(dir.join("main.lean"), proof).unwrap();
     accept(cli(dir, &["check", "main.lang"]));
 }
 
 #[test]
-fn automatic_cuts_cannot_skip_later_or_pending_visits() {
+fn a_repeated_state_can_finish_a_proof_but_not_a_pending_visit() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
+    let path = dir.join("main.lang");
+    fs::write(
+        &path,
+        "fn test(n: i64) -> void { proof_assert(n > 0); }
+         fn main() -> void { test(2); while (true) {} }",
+    )
+    .unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    accept(cli(dir, &["check", "main.lang"]));
+
+    // A later visit can fail. A loop that never reaches its matching check
+    // cannot finish an evaluation. A repeated point can have a new state.
+    fs::write(
+        dir.join("main.lean"),
+        "import SomeLang\nopen SomeLang.Proof\n\
+         theorem test.assertion0_proof : test.assertion0 := by mir_assert fuel 96\n",
+    )
+    .unwrap();
     for (body, issue) in [
         (
             "let @i = 0; while (i < n) { proof_assert(i == 0); i += 1; }",
             "assertionFailed",
         ),
+        ("proof_assert({ while (n > 0) {} true });", "step bound"),
         (
-            "proof_assert({ while (n > 0) {} true });",
-            "segment bound reached",
+            "let @i = n; while (i < 100) { i += 1; } proof_assert(i == 0);",
+            "step bound",
         ),
     ] {
         fs::write(
-            dir.join("main.lang"),
-            format!("fn test(n: i64) -> void {{ {body} }} fn main() -> void {{ test(0); }}"),
+            &path,
+            format!("fn test(n: i64) -> void {{ {body} }} fn main() -> void {{ test(2); }}"),
         )
         .unwrap();
-        accept(cli(dir, &["proof", "add", "main.lang"]));
         reject(cli(dir, &["check", "main.lang"]), "P002", issue);
     }
 }
 
 #[test]
-fn symbolic_byte_reads_require_a_strict_index_bound() {
+fn byte_reads_check_each_actual_index() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let path = dir.join("main.lang");
     let source = r#"fn read(xs: &[u8], i: usize) -> void {
     if (i < len(xs)) { proof_assert(xs[i] <= 255); }
 }
-fn main() -> void { read("abc", 0); }"#;
+fn main() -> void { read("abc", 0); read("abc", 3); }"#;
     fs::write(&path, source).unwrap();
     accept(cli(dir, &["proof", "init", "main.lang"]));
     accept(cli(dir, &["check", "main.lang"]));
@@ -134,6 +163,34 @@ fn preview_and_initialization_use_the_same_checked_bindings() {
         accept(cli(dir, &["proof", "list", "scalar.lang"])),
         "scalar.lang:3:5  declared  successor.assertion0_proof\n"
     );
+}
+
+#[test]
+fn review_a_legacy_template_when_only_its_proof_scope_changed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(
+        dir.join("scalar.lang"),
+        include_str!("../lean/Tests/assertions/scalar.lang"),
+    )
+    .unwrap();
+    let legacy = include_str!("../lean/Tests/assertions/scalar.lean")
+        .replace(
+            "Cover all legal schedules from main.",
+            "Cover all admissible inputs to this function.",
+        )
+        .replace(
+            "Runtime.AssertionHoldsAt successor successor.body 0",
+            "AssertionHolds successor 0",
+        );
+    let path = dir.join("scalar.lean");
+    fs::write(&path, &legacy).unwrap();
+    for action in ["list", "add"] {
+        let log = accept(cli(dir, &["proof", action, "scalar.lang"]));
+        assert!(log.contains("review successor.assertion0_proof"), "{log}");
+        assert!(log.contains("program entry"), "{log}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    }
 }
 
 #[test]
@@ -187,7 +244,7 @@ fn add_preserves_unfinished_proofs_and_warns_when_a_site_changes() {
 }
 
 #[test]
-fn init_supports_library_entries_and_does_not_hide_name_conflicts() {
+fn init_uses_the_executable_for_sibling_modules_and_preserves_name_conflicts() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let proof = dir.join("lib.lean");
@@ -196,20 +253,31 @@ fn init_supports_library_entries_and_does_not_hide_name_conflicts() {
         "export fn id(x: i64) -> i64 { proof_assert(x == x); x }",
     )
     .unwrap();
-    accept(cli(dir, &["proof", "init", "lib.lang"]));
+    reject(
+        cli(dir, &["proof", "init", "lib.lang"]),
+        "P002",
+        "needs a calling program",
+    );
+    assert!(!proof.exists());
+    fs::write(
+        dir.join("main.lang"),
+        "import ./lib; fn main() -> void { let _ = id(3); }",
+    )
+    .unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
     assert!(fs::read_to_string(&proof)
         .unwrap()
-        .contains("AssertionHolds id.program 0"));
-    accept(cli(dir, &["check", "lib.lean"]));
+        .contains("Runtime.AssertionHoldsAt id.program id.program.body 0"));
+    assert!(!dir.join("main.lean").exists());
+    accept(cli(dir, &["check", "main.lang"]));
     let old = "import SomeLang\ntheorem id.assertion0_proof : True := by trivial\n";
     fs::write(&proof, old).unwrap();
-    assert!(accept(cli(dir, &["proof", "add", "lib.lang"])).contains("conflict"));
+    assert!(accept(cli(dir, &["proof", "add", "main.lang"])).contains("conflict"));
     assert_eq!(fs::read_to_string(proof).unwrap(), old);
-    reject(cli(dir, &["check", "lib.lean"]), "P002", "has type");
+    reject(cli(dir, &["check", "main.lang"]), "P002", "has type");
 }
 
-#[test]
-fn project_initialization_preflights_files_and_uses_concrete_callers() {
+fn project_with_dependency() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     fs::write(
@@ -241,13 +309,63 @@ kind = "library"
     )
     .unwrap();
     fs::write(
+        dir.join("other.lang"),
+        "fn main() -> void { proof_assert(true); }",
+    )
+    .unwrap();
+    root
+}
+
+#[test]
+fn a_direct_shadow_check_uses_the_owning_project_and_its_named_dependencies() {
+    let root = project_with_dependency();
+    let dir = root.path();
+    fs::write(
         dir.join("lib/dep.lang"),
-        "export fn unused() -> void { proof_assert(true); }",
+        r#"extern "C" fn reading() -> u32;
+        export fn measure() -> void { proof_assert(unsafe { reading() } == 5); }"#,
     )
     .unwrap();
     fs::write(
-        dir.join("other.lang"),
-        "fn main() -> void { proof_assert(true); }",
+        dir.join("lib/dep.lean"),
+        "import SomeLang\nopen SomeLang.Proof\nsome_lang assertions\n\
+         theorem measure.assertion0_proof : measure.assertion0 := by some_auto\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lang"),
+        "import dep; fn main() -> void { measure(); }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.ffi.lean"),
+        r#"import SomeLang.FFI.Refine
+def currentReading : UInt32 := 5
+some_lang refine "reading" using currentReading
+"#,
+    )
+    .unwrap();
+    accept(cli(dir, &["check", "main.ffi.lean"]));
+    let list = accept(cli(dir, &["proof", "list", "--entry", "app"]));
+    assert!(
+        list.contains("reading (trusted: currentReading) [entry]"),
+        "{list}"
+    );
+    assert!(
+        list.contains("declared  measure.assertion0_proof"),
+        "{list}"
+    );
+    accept(cli(dir, &["check", "--entry", "app"]));
+    assert!(!dir.join("lib/dep.ffi.lean").exists());
+}
+
+#[test]
+fn project_initialization_preflights_files_and_uses_concrete_callers() {
+    let root = project_with_dependency();
+    let dir = root.path();
+    fs::write(
+        dir.join("lib/dep.lang"),
+        "export fn expect_true(x: bool) -> void { proof_assert(x); }",
     )
     .unwrap();
     fs::write(
@@ -258,7 +376,7 @@ kind = "library"
     fs::write(
         dir.join("main.lang"),
         "import ./helper; import dep;
-        fn main() -> void { let _ = checked(1); let _ = checked(true); proof_assert(true); }",
+        fn main() -> void { let _ = checked(1); expect_true(checked(true)); proof_assert(true); }",
     )
     .unwrap();
     let args = [
@@ -277,12 +395,25 @@ kind = "library"
     fs::remove_file(&helper).unwrap();
     accept(cli(dir, &args));
     assert!(!dir.join("other.lean").exists() && !dir.join("lib/dep.lean").exists());
+    let listed = accept(cli(dir, &["proof", "list", "--entry", "app"]));
+    assert!(
+        listed.contains("missing  expect_true.assertion0_proof"),
+        "{listed}"
+    );
+    assert!(!dir.join("lib/dep.lean").exists());
     let text = fs::read_to_string(helper).unwrap();
     assert!(text.contains("Runtime.AssertionHoldsAt checked.instance0"));
     assert!(text.contains("checked.instance1.assertion0_proof"));
     assert!(text.contains("x: bool") && text.contains("x: i64"));
     reject(cli(dir, &["check", "--entry", "app"]), "P001", "dep.lean");
-    accept(cli(dir, &["proof", "init", "lib/dep.lang"]));
+    // The dependency owns its proof. An application must not generate
+    // files in a dependency's source tree.
+    fs::write(
+        dir.join("lib/dep.lean"),
+        "import SomeLang\nopen SomeLang.Proof\n\
+         theorem expect_true.assertion0_proof : expect_true.assertion0 := by mir_assert\n",
+    )
+    .unwrap();
     accept(cli(dir, &["check", "--entry", "app"]));
 }
 

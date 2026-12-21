@@ -43,7 +43,7 @@ private def projectValue (s : State) : Nat → Ty → Datum → Except Fault Val
       let some datum := target.value | throw .uninitialized
       let v ← projectValue s fuel target.ty datum
       return if r.mode == .shared then .frozen v else .unique v
-    | .handle .. => throw .invalidLayout
+    | .handle .. | .pointer .. => throw .invalidLayout
 
 def State.observeCell (s : State) (id : Nat) : Except Fault Slot := do
   let some c := s.cells.get? id | throw .invalidIdentity

@@ -234,6 +234,7 @@ inductive Fault where
   | moveBlockedByLoan | externalSurvivor | unrestored | capacity
   | stalled | invalidIdentity | permissionInvariant | staleReference
   | assertionFailed (site : Nat)
+  | foreignContract
   deriving Repr, BEq, DecidableEq, Inhabited
 
 inductive LocalRole where

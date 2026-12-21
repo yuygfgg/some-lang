@@ -566,9 +566,14 @@ impl Packages {
         Ok(())
     }
 
-    /// An editor can open any module of a project or library as its root.
     pub fn for_editor(file: &Path, std_root: &Path) -> Result<Self, String> {
-        let mut packages = Self::new(sdk::Sdk::external(std_root));
+        Self::for_module(file, sdk::Sdk::external(std_root))
+    }
+
+    /// An editor or a direct companion check can start at any module
+    /// in a project or library. Resolve that module's own dependencies.
+    pub fn for_module(file: &Path, sdk: sdk::Sdk) -> Result<Self, String> {
+        let mut packages = Self::new(sdk);
         let mut libraries = Vec::new();
         if let Some(path) = nearest_manifest(file.parent().unwrap_or(Path::new(".")))? {
             let manifest = Manifest::load(&path)?;

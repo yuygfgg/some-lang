@@ -422,6 +422,16 @@ impl SourceChecker<'_> {
                 Some(Shape::Plain)
             }
             ExprKind::ProofAssert(condition) => {
+                if self.in_foreign_model {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCode::Type(TypeCode::Mismatch),
+                            "`proof_assert` is not allowed in a foreign model",
+                            expr.span,
+                        )
+                        .with_note("models describe ownership effects and never execute"),
+                    );
+                }
                 self.walk_expr(condition);
                 Some(Shape::Plain)
             }

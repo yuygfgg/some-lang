@@ -27,9 +27,7 @@ Declare and call `interval_ms` in `main.lang`.
 ```some-lang
 import /fmt as fmt;
 
-extern "C" fn interval_ms(seconds: u32) -> u64 no_park model {
-    model_unknown::<u64>()
-}
+extern "C" fn interval_ms(seconds: u32) -> u64 no_park;
 
 fn main() -> void {
     let delay = unsafe { interval_ms(3) };
@@ -45,11 +43,19 @@ some-lang run main.lang --c-shim interval.c
 3000
 ```
 
-The 3000 output by the program comes from the multiplication in `interval.c`. To understand the role of `model` in the some-lang declaration, distinguish the process by which the compiler checks the call from the process by which the program executes it.
+At compile time, the checker verifies argument and result types. The
+semicolon selects the default ownership model. For this signature, the
+checker accepts any `u64` as the return value.
 
-**At compile time**, the checker verifies argument and result types against the function signature. For an external function, the checker also needs a behavioral description, which is the `model`. The function in this example has no writable buffer and does not call any some-lang function, so `model_unknown::<u64>()` suffices to indicate that it may return any `u64` value.
+At run time, the program calls the C function `interval_ms`. Change 1000
+in the C macro to 1001 and run the program again. The output becomes
+3003. Both results conform to the model. The ownership check cannot
+establish that the conversion formula is correct.
 
-**At run time**, the program calls the C function `interval_ms`. Change the 1000 in the C macro to 1001 and run the program again; the output becomes 3003. Both results conform to the model. Passing the check therefore does not guarantee that the unit conversion is correct; the conversion formula must still be verified by testing.
+To give the ownership checker more precise information, replace the
+semicolon with a `model` block. The block never executes. The compiler
+rejects `proof_assert` inside a model, including its closures.
+[Lean proofs](15-proofs.md) use separate specifications for external calls.
 
 `unsafe` marks a call whose correctness the wrapper author must verify. Check the widths of the parameters and the return value on both sides. Check the range of each computation too. The C macro widens the seconds to 64 bits before it multiplies by 1000. Even the largest `u32` input gives a result that fits in `u64`. The formatter displays that result directly. If you change the input type to `u64`, check the multiplication for overflow.
 
@@ -122,16 +128,25 @@ A native build passes the slice's contiguous bytes directly to C. The interprete
 
 ### Describing Writes in the Model
 
-The unit conversion in the previous section produced only a return value. `mark` may also modify the caller's buffer. If the model contained only `model_unknown::<i32>()`, the checker could not know the effects of the write. A complete model should include both paths. When the slice is empty, the function returns -1 directly. When the slice is non-empty, the function first writes 65 to the first byte and then returns 1.
+The default model lets the shim change any bytes inside `dst`. A declaration
+that ends in a semicolon is sufficient for many buffer operations. Here
+the explicit model gives the checker a tighter bound. A call with an empty
+slice returns -1. A call with a non-empty slice writes 65 to the first
+byte and returns 1.
+
+An explicit model replaces the default. For example, a body that contains
+only `model_unknown::<i32>()` would describe an unknown result and omit
+the write to `dst`. Each evaluation of `model_unknown::<T>()` supplies a
+fresh unknown value of the scalar or opaque handle type `T`.
 
 The compiler supplies C prototypes to the shim, and Clang can catch many signature mismatches. The wrapper author must still compare against the C implementation to verify the actual write range, the pointer's lifetime, and whether the model covers all possible behavior.
 
 `mark_first` confines `unsafe` to the line that calls the C function. The caller only needs to check the boolean result. If this operation must be passed to the higher-order functions from Chapter 5, pass `mark_first` as well. An external symbol itself cannot be used directly as a some-lang function value.
 
-The compiler treats an external call as [MayPark](10-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` before `model` promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its worker with either declaration.
+The compiler treats an external call as [MayPark](10-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` after the result type promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its worker with either declaration.
 
 An external call binds the current task to the worker for the rest of the
-task's life by default. Add `no_affinity` before `model` if consecutive
+task's life by default. Add `no_affinity` after the result type if consecutive
 calls and cleanup can safely run on different workers. This is a separate
 promise from `no_park`. Keep the default for a handle that must stay on
 the thread that created it. See [C bindings](../../../docs/syntax.md#c-bindings).
@@ -154,7 +169,7 @@ C code should not depend on the memory layout of some-lang structs, and external
 
 The status code of `mark` has only two possible values, -1 and 1, so `int32_t` is sufficient. If the function instead counts the bytes before the first zero byte, the range of the return value depends on the input length. For a slice of length `n` with no zero byte, the result is exactly `n`.
 
-Even if each element is only one byte, the count can exceed the range of `int32_t`. The C-side loop variable, counter, and return value therefore all use `size_t`, while the some-lang declaration, model, and wrapper function use `usize`. If overflow has already occurred during counting, converting to a wider type at return time cannot recover the correct result.
+Even if each element is only one byte, the count can exceed the range of `int32_t`. The C-side loop variable, counter, and return value therefore all use `size_t`, while the some-lang declaration and wrapper function use `usize`. If overflow has already occurred during counting, converting to a wider type at return time cannot recover the correct result.
 
 ```c prefix.c
 #include <stddef.h>
@@ -170,11 +185,7 @@ size_t prefix_len(const uint8_t *p, size_t n) {
 ```some-lang
 import /fmt as fmt;
 
-extern "C" fn prefix_len(data: &[u8]) -> usize no_park model {
-    let @i: usize = 0;
-    while (i < len(data) && data[i] != 0) { i += 1; }
-    i
-}
+extern "C" fn prefix_len(data: &[u8]) -> usize no_park;
 
 fn record_len(data: &[u8]) -> usize {
     unsafe { prefix_len(data) }
@@ -242,9 +253,16 @@ Callbacks must therefore complete synchronously and serially on the original thr
 
 During `f(a)`, the C frame for `visit_pair` is still on the worker stack. The callback must return to it before the worker can run another task. Both `run` and `build` require proof that the callback and its cleanup cannot park, even if you remove `no_park` from `visit_pair`. This explains why the example accumulates into `sum` and prints afterward. Using `@(fmt::println)` inside the callback could make the task wait for I/O.
 
-The model in this example calls `f(a)` and `f(b)` in the actual order. If the C function may call the callback once or not at all, express that with `if (model_unknown::<bool>()) { f(a); }`. When the count is uncertain, write `while (model_unknown::<bool>()) { f(model_unknown::<i64>()); }`. Each `model_unknown::<T>()` independently represents an unknown scalar or handle.
+The default model permits zero or more calls to each callback, in any
+order, with unknown arguments. The model in this example specifies two
+calls in order, `f(a)` followed by `f(b)`. To describe zero or one call,
+write `if (model_unknown::<bool>()) { f(a); }`.
 
-Describing the call count affects ownership checking. For example, if a closure moves a captured value out on its first execution, the checker rejects calling it repeatedly in a loop. A model may conservatively cover more possibilities, but it must not omit actual effects. An empty model can be used for operations with no return value, no visible buffer writes, and no callback release.
+Suppose a closure moves a captured value out on its first call. A second
+call could read the vacant capture. The default model permits that call,
+so the checker rejects the closure. If the shim calls the closure exactly
+once, an explicit model with one call can establish that the move is safe.
+The binding author must cover every possible effect of the shim.
 
 ## 11.4 Managing External Resources with Ownership
 
@@ -272,9 +290,9 @@ void meter_close(void *p) { free(p); }
 
 ```some-lang meter.lang
 extern "C" type Raw;
-extern "C" fn meter_open(n: i64) -> Raw model { model_unknown::<Raw>() }
-extern "C" fn meter_read(p: Raw) -> i64 model { model_unknown::<i64>() }
-extern "C" fn meter_close(p: Raw) -> void model {}
+extern "C" fn meter_open(n: i64) -> Raw;
+extern "C" fn meter_read(p: Raw) -> i64;
+extern "C" fn meter_close(p: Raw) -> void;
 
 export struct Meter { private raw: Raw; }
 

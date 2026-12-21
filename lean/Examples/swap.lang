@@ -1,4 +1,4 @@
-import ../../std/algorithm/Proof/swap;
+import ./Contracts/Algorithm/swap;
 
 fn main() -> void {
     let (x, y) = swap_tokens(2, 3, 0, 1);

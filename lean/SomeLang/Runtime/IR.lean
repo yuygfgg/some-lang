@@ -1,4 +1,4 @@
-import SomeLang.Mir
+import SomeLang.FFI.Basic
 
 /-! Concrete entries for the storage, generator and task machines. The
 front end resolves all type arguments and supplies nominal prelude tags.
@@ -21,6 +21,7 @@ inductive Resource where
   this program. The empty layout rejects values. The resource entry keeps
   the type out of independently quantified input domains. -/
   | typeOnly
+  | foreignHandle
   deriving Repr, BEq, Inhabited
 
 structure Tags where
@@ -36,6 +37,7 @@ structure Tags where
 
 inductive Intrinsic where
   | array | len | push | remove | clear | boxed | unbox
+  | ffiIsNull
   | matrixFromValues | matrixRows | rowCount | columnCount | splitRows | takeRow
   | appendRows | tryRowLayout | elementMut | recombineRows
   | bitCast | parseI64 | abort | splitAt | recombineSlices
@@ -56,7 +58,16 @@ inductive Target where
   | join
   deriving Repr, BEq, Inhabited
 
+/-- The external symbol identifies a C binding. The callback table maps
+argument positions to concrete bodies in closure tag order. -/
+structure Foreign where
+  symbol : String
+  signature : FFI.Signature
+  callbacks : List (Nat × List Nat)
+  deriving Repr, BEq, Inhabited
+
 inductive Term where
+  | external (decl : Foreign)
   | goto (target : Nat)
   | branch (condition : Operand) (yes no : Nat)
   | switchTag (value : Place) (targets : List (Nat × Nat))

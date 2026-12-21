@@ -7,7 +7,7 @@ inlining would establish the same statement without testing reuse.
 
 namespace ProofReuse
 
-open Lean SomeLang SomeLang.Proof SomeLang.Std SomeLang.Examples.Reuse
+open Lean SomeLang SomeLang.Proof SomeLang.Examples.Contracts SomeLang.Examples.Reuse
 
 private def uses (name : Name) (expected : List Name) : CoreM Unit := do
   let .thmInfo proof ← getConstInfo name | throwError "expected a theorem, got {name}"
@@ -31,7 +31,7 @@ example (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
       [.present (.buffer (.int .u8) (.bytes xs.reverse))] :=
   (Algorithm.reverse_correct xs size Examples.Reuse.flip.layouts).restrict.reuse
 
-open scoped SomeLang.ByteUpdates SomeLang.Std.Algorithm SomeLang.Std.Ascii
+open scoped SomeLang.ByteUpdates SomeLang.Examples.Contracts.Algorithm SomeLang.Examples.Contracts.Ascii
 
 -- Forget the precise order and keep only the permutation guarantee.
 -- The caller must still prove the length check before writing the slice.

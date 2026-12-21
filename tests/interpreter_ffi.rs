@@ -15,9 +15,9 @@ fn blocking_shims_and_nested_callbacks_use_the_tasks_original_worker() {
         dir.path().join("main.lang"),
         r#"
         import /fmt/raw as out;
-        extern "C" fn meet(n: i64) -> void no_park model {}
-        extern "C" fn local() -> i64 no_park model { model_unknown::<i64>() }
-        extern "C" fn invoke(f: fn() -> i64) -> i64 no_park model { f() }
+        extern "C" fn meet(n: i64) -> void no_park;
+        extern "C" fn local() -> i64 no_park;
+        extern "C" fn invoke(f: fn() -> i64) -> i64 no_park;
         fn verify(n: i64) -> void {
             unsafe { meet(n); }
             let result = unsafe { invoke(|| unsafe { invoke(|| unsafe { local() }) }) };

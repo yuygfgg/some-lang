@@ -42,6 +42,10 @@ deriving instance ToExpr for BodyInfo
 deriving instance ToExpr for Runtime.Resource
 deriving instance ToExpr for Runtime.Tags
 deriving instance ToExpr for Runtime.Intrinsic
+deriving instance ToExpr for FFI.Scalar
+deriving instance ToExpr for FFI.Param
+deriving instance ToExpr for FFI.Signature
+deriving instance ToExpr for Runtime.Foreign
 deriving instance ToExpr for Runtime.Target
 deriving instance ToExpr for Runtime.Term
 deriving instance ToExpr for Runtime.Block

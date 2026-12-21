@@ -48,6 +48,10 @@ pub enum Operand {}
 pub enum Target {}
 pub enum Tags {}
 pub enum Resource {}
+pub enum FfiScalar {}
+pub enum FfiSignature {}
+pub enum External {}
+pub enum FfiParam {}
 pub enum Image {}
 pub enum Op {}
 pub enum Term {}
@@ -276,6 +280,10 @@ enumeration!(
 constants! {
     task_group: Resource;
     type_only: Resource;
+    foreign_handle: Resource;
+    ffi_unit: FfiScalar;
+    ffi_bool: FfiScalar;
+    ffi_handle: FfiScalar;
     complete_generator: Term;
     join: Target;
     projection_deref: Projection;
@@ -291,9 +299,18 @@ constants! {
 }
 
 constructors! {
+    ffi_int(ty: Tag<IntType>) -> FfiScalar;
+    ffi_float(ty: Tag<FloatType>) -> FfiScalar;
+    ffi_value(ty: Owned<FfiScalar>) -> FfiParam;
+    ffi_bytes(writable: u8) -> FfiParam;
+    ffi_callback(args: List<FfiScalar>, result: Owned<FfiScalar>) -> FfiParam;
+    ffi_targets(slot: Owned<Nat>, targets: List<Nat>) -> (Nat, Vec<Nat>);
+    ffi_signature(params: List<FfiParam>, result: Owned<FfiScalar>) -> FfiSignature;
+    ffi_decl(symbol: Owned<String>, name: Owned<String>, signature: Owned<FfiSignature>, declared: u8) -> External;
+    ffi_templates(session: Owned<Session>, declarations: List<External>, listing: u8) -> IoResult<String>;
+    ffi_body(symbol: Owned<String>, signature: Owned<FfiSignature>, callbacks: List<(Nat, Vec<Nat>)>, args: List<Ty>, ret: Owned<Ty>) -> Body;
     imports(text: Owned<String>) -> IoResult<String>;
     runtime_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>, body: Owned<Nat>) -> Binding;
-    proof_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>) -> Binding;
     import_artifact(module: Owned<String>, path: Owned<String>) -> (String, String);
     start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
     start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
@@ -430,12 +447,13 @@ pub fn builtin(kind: IntrinsicKind) -> Result<Tag<IntrinsicKind>, String> {
                 $(IntrinsicKind::$name => Ok(tag!("builtin", $name)),)*
                 IntrinsicKind::Spawn | IntrinsicKind::SpawnIn | IntrinsicKind::Join
                 | IntrinsicKind::MemReplace => Err(format!("intrinsic {kind:?} must be lowered before capture")),
-                IntrinsicKind::FfiIsNull | IntrinsicKind::ModelUnknown | IntrinsicKind::HostExchange
+                IntrinsicKind::ModelUnknown | IntrinsicKind::HostExchange
                 | IntrinsicKind::Other => Err(format!("intrinsic {kind:?} requires external services")),
             }
         }
     }
     match_kind!(
+        FfiIsNull,
         Array,
         Len,
         Push,
@@ -558,15 +576,6 @@ constructors! {
 }
 
 pub enum Report {}
-
-impl Owned<Image> {
-    pub fn independent(&self) -> bool {
-        extern "C" {
-            fn sl_independent(image: Owned<Image>) -> u8;
-        }
-        unsafe { sl_independent(self.share()) != 0 }
-    }
-}
 
 impl Owned<Report> {
     pub fn code(&self) -> u8 {

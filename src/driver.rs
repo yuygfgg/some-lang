@@ -458,7 +458,13 @@ pub(crate) fn compile_proof_file(
     sdk: &Sdk,
 ) -> Result<CompiledProgram, Vec<Diagnostic>> {
     if sdk.bundled(path).is_none() {
-        return compile_file(sources, path, sdk.explicit_root());
+        let packages = Packages::for_module(path, sdk.clone()).map_err(selection_error)?;
+        return compile_path(
+            sources,
+            path,
+            &mut Session::new(packages, &Default::default()),
+        )
+        .map_err(CompileFailure::into_diagnostics);
     }
     let path = sdk
         .module_path(path)
@@ -1974,12 +1980,7 @@ impl<'a> SomeLangDriver<'a> {
                                 normalize_calls(&mut program)?;
                                 None
                             };
-                        crate::lean::templates(
-                            &mut program,
-                            entry,
-                            action,
-                            input.project_output.is_some(),
-                        )
+                        crate::lean::templates(&mut program, entry, action)
                     });
             return match result {
                 Ok(text) => CliOutcome::success(text.into_bytes()),

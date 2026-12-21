@@ -2,6 +2,7 @@ import SomeLang.Audit
 import SomeLang.Bytes
 import SomeLang.Bytes.Mutate
 import SomeLang.Compiler
+import SomeLang.FFI
 import SomeLang.Float.Operations
 import SomeLang.Machine.Call
 import SomeLang.Machine.Invariant

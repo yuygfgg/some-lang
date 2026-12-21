@@ -40,7 +40,7 @@ fn open_mode(path: &[u8], mode: i32) -> Result<File, IoError> {
 // A native producer writes a new descriptor or a negative errno into the slot.
 // The slot is valid only during the callback.
 export extern "C" type FdSlot;
-export extern "C" fn some_fd_store(slot: FdSlot, raw: i32) -> void no_park no_affinity model {}
+export extern "C" fn some_fd_store(slot: FdSlot, raw: i32) -> void no_park no_affinity;
 extern "C" fn some_fd_acquire(init: fn(FdSlot) -> void) -> i32 no_park no_affinity model {
     init(model_unknown::<FdSlot>());
     model_unknown::<i32>()

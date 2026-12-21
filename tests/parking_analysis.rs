@@ -187,10 +187,10 @@ fn each_invocation_of_the_same_callback_consumer_has_its_own_summary() {
 fn foreign_parking_defaults_and_callback_effects_are_independent() {
     let program = checked(
         r#"
-        extern "C" fn wait_event() -> void model {}
-        extern "C" fn clock_value() -> i64 no_park model { model_unknown::<i64>() }
+        extern "C" fn wait_event() -> void;
+        extern "C" fn clock_value() -> i64 no_park;
         extern "C" fn sync_visit(f: fn() -> i64) -> i64 model { f() }
-        extern "C" fn visit(f: fn() -> void) -> void no_park model { f() }
+        extern "C" fn visit(f: fn() -> void) -> void no_park;
         struct CloseOnDrop { id: i64; }
         drop(g: &mut CloseOnDrop) { unsafe { wait_event(); } }
         fn wrapper() -> void { unsafe { wait_event(); } }

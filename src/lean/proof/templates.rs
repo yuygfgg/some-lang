@@ -1,13 +1,15 @@
 //! Generate companion files without granting permission to execute the program.
 
 use super::{
-    abi, assertion_bindings, assertion_files, failure, frontend, list, modules, resolve_requests,
-    string, Sites,
+    abi, assertion_files, failure, list, resolve_requests, string, with_assertions, AssertionGraph,
+    Sites,
 };
 use crate::diagnostic::{Diagnostic, ProofCode};
 use crate::driver::CompiledProgram;
 use crate::ids::{BodyId, Span};
+use crate::lean::foreign;
 use crate::source::display_name;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,27 +24,49 @@ pub(crate) enum ProofAction {
     Show,
 }
 
+enum Template {
+    Assertions(Sites),
+    Foreign(PathBuf),
+}
+
+impl Template {
+    fn extension(&self) -> &'static str {
+        match self {
+            Self::Assertions(_) => "lean",
+            Self::Foreign(_) => "ffi.lean",
+        }
+    }
+}
+
 struct Companion {
     path: PathBuf,
-    sites: Sites,
+    template: Template,
     previous: Option<String>,
     span: Span,
 }
 
 impl Companion {
-    fn read(path: PathBuf, sites: Sites, action: ProofAction) -> io::Result<Self> {
-        let span = *sites
-            .values()
-            .flat_map(|markers| markers.values())
-            .next()
-            .unwrap();
+    fn read(
+        program: &CompiledProgram,
+        path: PathBuf,
+        template: Template,
+        span: Span,
+        action: ProofAction,
+    ) -> io::Result<Self> {
         let previous = if action == ProofAction::Show {
             None
+        } else if action == ProofAction::List {
+            // Inspect the same SDK snapshot that verification uses.
+            if program.sdk.has_file(&path)? {
+                Some(program.sdk.text(&path)?.into_owned())
+            } else {
+                None
+            }
         } else {
             match fs::symlink_metadata(&path) {
                 Ok(_) if action == ProofAction::Init => return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "proof file already exists. Use `some-lang proof add` to append missing theorems",
+                    "proof file already exists. Use `some-lang proof add` to append missing declarations",
                 )),
                 Ok(meta) if action == ProofAction::Add && !meta.is_file() => {
                     return Err(io::Error::other("expected a regular proof file"));
@@ -54,7 +78,7 @@ impl Companion {
         };
         Ok(Self {
             path,
-            sites,
+            template,
             previous,
             span,
         })
@@ -62,15 +86,37 @@ impl Companion {
 
     fn render(
         &self,
-        program: &CompiledProgram,
-        entry: Option<BodyId>,
+        graph: &mut AssertionGraph<'_>,
         action: ProofAction,
     ) -> Result<(String, String), String> {
         let existing = self.previous.as_deref().unwrap_or("");
+        let (mut text, notices) = match &self.template {
+            Template::Assertions(sites) => self.assertions(graph, sites, existing, action)?,
+            Template::Foreign(source) => foreign::render(graph.program, source, existing, action)?,
+        };
+        if action == ProofAction::Add && !text.is_empty() && !existing.is_empty() {
+            if !existing.ends_with('\n') {
+                text.insert(0, '\n');
+            }
+            if existing.contains("\r\n") {
+                text = text.replace('\n', "\r\n");
+            }
+        }
+        Ok((text, notices))
+    }
+
+    fn assertions(
+        &self,
+        graph: &mut AssertionGraph<'_>,
+        sites: &Sites,
+        existing: &str,
+        action: ProofAction,
+    ) -> Result<(String, String), String> {
+        let program = graph.program;
         let fresh = existing.trim().is_empty();
         let source = if fresh { HEADER } else { existing };
-        let imports = modules::require_imports(&program.sdk, source)?;
-        let bindings = assertion_bindings(program, entry, &self.sites)?;
+        let bindings = graph.bindings(sites)?;
+        let imports = graph.imports(source, sites)?;
         let notes = list(bindings.locations.into_iter().map(|span| {
             let src = &program.sources;
             let original = src.original_span(span);
@@ -110,16 +156,11 @@ impl Companion {
             if action != ProofAction::List {
                 if fresh {
                     text.insert_str(0, HEADER);
-                } else if existing.ends_with('\n') {
-                    text.insert(0, '\n');
                 } else {
-                    text.insert_str(0, "\n\n");
+                    text.insert(0, '\n');
                 }
             }
             text.push('\n');
-            if existing.contains("\r\n") {
-                text = text.replace('\n', "\r\n");
-            }
         }
         Ok((text, notices))
     }
@@ -146,54 +187,135 @@ impl Companion {
     }
 }
 
+/// The CLI reads the requested source from disk. The SDK can also supply
+/// a snapshot under that path. Refuse to edit a different revision.
+fn check_sdk_source(program: &CompiledProgram, path: &Path) -> io::Result<()> {
+    let Some(bundle) = program.sdk.bundled(path) else {
+        return Ok(());
+    };
+    let local = fs::read_to_string(path)?;
+    if bundle.text(path) != Some(local.as_str()) {
+        return Err(io::Error::other(
+            "source differs from the bundled SDK. Use `--std-root` to select the local SDK",
+        ));
+    }
+    Ok(())
+}
+
+fn companions(
+    program: &CompiledProgram,
+    entry: Option<BodyId>,
+    action: ProofAction,
+) -> Result<Vec<Companion>, Vec<Diagnostic>> {
+    let mut sites = assertion_files(program, entry)?;
+    let mut declarations = BTreeMap::new();
+    // A declaration can be unused in the selected program. Its shadow
+    // belongs to the declaring module regardless of the executable graph.
+    for (_, _, def) in program.foreign_functions() {
+        declarations.entry(def.span.file).or_insert(def.span);
+    }
+    let mut files = Vec::new();
+    let mut targets = BTreeSet::new();
+    for (id, source) in program.source_modules() {
+        let editable = id == program.file
+            || (program.entry_modules.contains(&id)
+                && !source.starts_with(&program.sdk.root)
+                && program.sdk.bundled(source).is_none());
+        // A dependency can have its own assertion file and select its
+        // own assumptions. Include these in list, but never edit them.
+        if !editable && action != ProofAction::List {
+            continue;
+        }
+        let assertions = sites.remove(&source.with_extension("lean"));
+        let input_error = |e: io::Error| {
+            failure(
+                ProofCode::Input,
+                format!("{}: {e}", source.display()),
+                Span::empty(id, 0),
+            )
+        };
+        let mut foreign = declarations.remove(&id).filter(|_| editable);
+        if action == ProofAction::List
+            && id == program.file
+            && entry.is_some()
+            && foreign.is_none()
+            && program
+                .sdk
+                .has_file(&source.with_extension("ffi.lean"))
+                .map_err(input_error)?
+        {
+            foreign = Some(Span::empty(id, 0));
+        }
+        if assertions.is_none() && foreign.is_none() {
+            continue;
+        }
+        // Imported paths are canonical. The source map keeps the spelling
+        // of an explicit command-line argument for diagnostics.
+        let local = if id == program.file {
+            source.canonicalize().map_err(input_error)?
+        } else {
+            source.to_owned()
+        };
+        if matches!(action, ProofAction::Init | ProofAction::Add) {
+            check_sdk_source(program, &local).map_err(input_error)?;
+        }
+        let mut add = |template: Template, span| {
+            let path = source.with_extension(template.extension());
+            // A source named a.ffi.lang can claim the same proof file as
+            // the external declarations of a.lang. Detect it before writes.
+            if !targets.insert(local.with_extension(template.extension())) {
+                return Err(failure(
+                    ProofCode::Input,
+                    format!(
+                        "multiple sources need the same proof file '{}'",
+                        path.display()
+                    ),
+                    span,
+                ));
+            }
+            let file = Companion::read(program, path.clone(), template, span, action)
+                .map_err(|e| failure(ProofCode::Input, format!("{}: {e}", path.display()), span))?;
+            files.push(file);
+            Ok(())
+        };
+        if let Some(span) = foreign {
+            add(Template::Foreign(source.to_owned()), span)?;
+        }
+        if let Some(markers) = assertions {
+            let span = *markers.values().flat_map(|m| m.values()).next().unwrap();
+            add(Template::Assertions(markers), span)?;
+        }
+    }
+    Ok(files)
+}
+
 pub(crate) fn templates(
     program: &mut CompiledProgram,
     entry: Option<BodyId>,
     action: ProofAction,
-    project: bool,
 ) -> Result<String, Vec<Diagnostic>> {
-    let mut sites = assertion_files(program);
-    let mut files = Vec::new();
-    for (id, source) in program.source_modules() {
-        if id != program.file && !(project && program.entry_modules.contains(&id)) {
-            continue;
-        }
-        let path = source.with_extension("lean");
-        let Some(markers) = sites.remove(&path) else {
-            continue;
-        };
-        if program.sdk.bundled(source).is_some()
-            && matches!(action, ProofAction::Init | ProofAction::Add)
-        {
-            return Err(failure(
-                ProofCode::Input,
-                "cannot modify a bundled SDK module",
-                Span::empty(id, 0),
-            ));
-        }
-        files.push(Companion::read(path.clone(), markers, action).map_err(|e| {
-            failure(
-                ProofCode::Input,
-                format!("{}: {e}", path.display()),
-                Span::empty(id, 0),
-            )
-        })?);
-    }
+    let files = companions(program, entry, action)?;
     if files.is_empty() {
         return Ok(if action == ProofAction::Show {
             String::new()
         } else {
-            "No proof assertions.\n".into()
+            "No proof assertions or external declarations.\n".into()
         });
     }
 
     // Detect conflicts and prepare every module before writing any proof.
+    let rendered = with_assertions(program, entry, |graph| {
+        files
+            .iter()
+            .map(|file| {
+                file.render(graph, action)
+                    .map_err(|e| failure(ProofCode::Invalid, e, file.span))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
     let mut output = String::new();
     let mut edits = Vec::new();
-    for file in &files {
-        let root = &mut *program;
-        let (text, notices) = frontend(move || file.render(root, entry, action))
-            .map_err(|e| failure(ProofCode::Invalid, e, file.span))?;
+    for (file, (text, notices)) in files.iter().zip(rendered) {
         output.push_str(&notices);
         let path = display_name(&file.path.to_string_lossy());
         match action {

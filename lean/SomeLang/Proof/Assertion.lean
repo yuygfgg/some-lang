@@ -1,7 +1,7 @@
 import SomeLang.Proof.Assertion.Counter
 import SomeLang.Proof.Assertion.Inputs
 import SomeLang.Proof.Phase
-import SomeLang.Runtime.Assertion
+import SomeLang.Proof.Assertion.External
 
 /-!
 Start with `some_auto`. To refer to function parameters
@@ -101,8 +101,8 @@ private def runtimeAssertion (target : Expr) (bound : NumLit) : TacticM Unit := 
     return
   catch ex =>
     saved.restore
-    let_expr Runtime.AssertionHoldsAt p body site := (← whnf target) | throw ex
-    let result := mkApp4 (mkConst ``Runtime.Assertion.inspect) p body site (toExpr bound.getNat)
+    let_expr Runtime.AssertionHoldsAt p body site world := (← whnf target) | throw ex
+    let result := mkApp5 (mkConst ``Runtime.Assertion.inspect) p body site (toExpr bound.getNat) world
     let env ← getEnv
     let ctx ← getLCtx
     let .ok value := Kernel.whnf env ctx result | throw ex
@@ -112,6 +112,7 @@ private def runtimeAssertion (target : Expr) (bound : NumLit) : TacticM Unit := 
     | Runtime.Assertion.Issue.initialization =>
       throwError "mir_assert requires a parameterless runtime entry that starts successfully"
     | Runtime.Assertion.Issue.exhausted =>
+      if ← Runtime.Assertion.tryCycle p body site world bound.getNat then return
       throwError "a legal schedule reached the {bound.getNat}-step bound. Use `mir_assert fuel n` \
         with a larger n or prove the assertion in Lean"
     | Runtime.Assertion.Issue.reentry =>
@@ -121,7 +122,11 @@ private def runtimeAssertion (target : Expr) (bound : NumLit) : TacticM Unit := 
     | Runtime.Assertion.Issue.failed fault =>
       let .ok reason := Kernel.whnf env ctx fault | throw ex
       let some name := reason.getAppFn.constName? | throw ex
-      throwError "a legal schedule stopped with {name} during assertion evaluation"
+      let mut label := name.toString
+      if let some detail := reason.getAppArgs[0]? then
+        if let .ok value := Kernel.whnf env ctx detail then
+          label := label ++ " " ++ (← ppExpr value).pretty
+      throwError "a legal schedule stopped with {label} during assertion evaluation"
     | _ => throw ex
 
 -- The compiler gives each site a name for its proposition. Unfold that
@@ -132,7 +137,8 @@ private def assertionTarget : TacticM Expr := do
   return (← unfoldDefinition? expected).getD expected
 
 private def runtimeGoal (target : Expr) : Bool :=
-  target.isAppOf ``Runtime.AssertionHoldsAt || target.isAppOf ``Runtime.AssertionHolds
+  target.isAppOf ``Runtime.AssertionHoldsAt || target.isAppOf ``Runtime.AssertionHoldsWith ||
+    target.isAppOf ``Runtime.AssertionHolds
 
 /-- Prove each reached evaluation finishes with true. A plan describes
 outer loops in sequential MIR. The optional `with` clause names its logical
@@ -147,7 +153,13 @@ elab_rules : tactic
   if runtimeGoal target then
     if plan.isSome || index.isSome then
       throwError "use `mir_assert fuel n` for runtime goals or prove a runtime invariant in Lean"
-    return ← runtimeAssertion target (fuel.getD (Syntax.mkNumLit "256"))
+    let bound := fuel.getD (Syntax.mkNumLit "256")
+    if target.isAppOf ``Runtime.AssertionHoldsWith then
+      evalTactic (← `(tactic| apply External.allOracles))
+      return ← withMainContext do
+        evalTactic (← `(tactic| refine Runtime.AssertionHoldsAt.ofScan $bound:num ?_))
+        External.verifyScan
+    return ← runtimeAssertion target bound
   if let some n := fuel then throwErrorAt n "fuel applies only to runtime assertions"
   let start ← if target.isAppOf ``AssertionHolds then do
     let [g] ← evalTacticAt (← `(tactic| refine AssertionHolds.ofInputs ?_ (by cbv))) original

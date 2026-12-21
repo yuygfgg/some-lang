@@ -86,7 +86,8 @@ impl Snapshot {
                                 "owned",
                                 Some(Keyword(some_lang::frontend::token::Keyword::Interface)),
                             )
-                            | ("model", Some(LBrace)) => Type::KEYWORD,
+                            | ("model", Some(LBrace))
+                            | ("no_park" | "no_affinity", Some(Semi)) => Type::KEYWORD,
                             ("no_park" | "no_affinity", Some(Ident(next)))
                                 if matches!(next.as_str(), "model" | "no_affinity" | "no_park") =>
                             {

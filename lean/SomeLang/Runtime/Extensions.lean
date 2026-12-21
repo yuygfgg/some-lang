@@ -20,6 +20,10 @@ def release (kind : HandleKind) (id : Nat) : Eval Release :=
 
 private def intrinsic (op : Intrinsic) (args : List Operand) (dst next : Nat) : Eval Unit := do
   match op with
+  | .ffiIsNull =>
+    let [arg] := args | throw .badArguments
+    let .pointer id ← consume arg | throw .typeMismatch
+    installLocal dst (.scalar (.bool (id == 0)))
   | .taskGroupNew | .taskGroupWait | .requestCancel | .cancelRequested =>
     return ← taskIntrinsic op args dst next
   | .atomicNew | .atomicLoad | .atomicStore | .atomicExchange

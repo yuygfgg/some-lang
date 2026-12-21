@@ -205,6 +205,28 @@ namespace Bridge
 @[export sl_claim] def claim := Runtime.Resource.claim
 @[export sl_task] def task := Runtime.Resource.task
 @[export sl_task_group] def taskGroup := Runtime.Resource.taskGroup
+@[export sl_builtin_FfiIsNull] def builtinFfiIsNull := Runtime.Intrinsic.ffiIsNull
+@[export sl_foreign_handle] def foreignHandle := Runtime.Resource.foreignHandle
+@[export sl_ffi_handle] def ffiHandle := FFI.Scalar.handle
+@[export sl_ffi_unit] def ffiUnit := FFI.Scalar.unit
+@[export sl_ffi_bool] def ffiBool := FFI.Scalar.bool
+@[export sl_ffi_int] def ffiInt := FFI.Scalar.int
+@[export sl_ffi_float] def ffiFloat := FFI.Scalar.float
+@[export sl_ffi_value] def ffiValue := FFI.Param.scalar
+@[export sl_ffi_bytes] def ffiBytes := FFI.Param.bytes
+@[export sl_ffi_callback] def ffiCallback := FFI.Param.callback
+@[export sl_ffi_signature] def ffiSignature := FFI.Signature.mk
+@[export sl_ffi_targets] def ffiTargets (slot : Nat) (targets : List Nat) := (slot, targets)
+
+-- A foreign frame owns its arguments for the duration of the call. The
+-- ordinary return instruction drops them and resumes the caller.
+@[export sl_ffi_body] def ffiBody (symbol : String) (signature : FFI.Signature)
+    (targets : List (Nat × List Nat)) (args : List Ty) (ret : Ty) :
+    Runtime.Body :=
+  let locals := args.map parameter ++ [Bridge.result ret]
+  let decl : Runtime.Foreign := ⟨symbol, signature, targets⟩
+  ⟨locals, 0, args.length, [⟨[.storageLive args.length], .external decl⟩, ⟨[], .ret⟩]⟩
+
 @[export sl_type_only] def typeOnly := Runtime.Resource.typeOnly
 @[export sl_resource] def resource (layout : Nat) (r : Runtime.Resource) := (layout, r)
 @[export sl_destructor] def destructor (ty : Ty) (body : Nat) := (ty, body)

@@ -1,18 +1,12 @@
 import /wait as w;
 
 extern "C" type RawPool;
-extern "C" fn some_sync_pool_new(limit: usize) -> RawPool no_park no_affinity model {
-    model_unknown::<RawPool>()
-}
+extern "C" fn some_sync_pool_new(limit: usize) -> RawPool no_park no_affinity;
 extern "C" fn some_sync_pool_retain(pool: RawPool) -> RawPool no_park no_affinity model { pool }
-extern "C" fn some_sync_pool_drop(pool: RawPool) -> void no_park no_affinity model {}
-extern "C" fn some_sync_try_acquire(pool: RawPool) -> bool no_park no_affinity model {
-    model_unknown::<bool>()
-}
-extern "C" fn some_sync_enqueue(pool: RawPool, ready: w::Handle) -> bool no_park no_affinity model {
-    model_unknown::<bool>()
-}
-extern "C" fn some_sync_release(pool: RawPool) -> void no_park no_affinity model {}
+extern "C" fn some_sync_pool_drop(pool: RawPool) -> void no_park no_affinity;
+extern "C" fn some_sync_try_acquire(pool: RawPool) -> bool no_park no_affinity;
+extern "C" fn some_sync_enqueue(pool: RawPool, ready: w::Handle) -> bool no_park no_affinity;
+extern "C" fn some_sync_release(pool: RawPool) -> void no_park no_affinity;
 
 // The C pool protects the count and queue together. Handles own independent
 // references and can be dropped on any worker.

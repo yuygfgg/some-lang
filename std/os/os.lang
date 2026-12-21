@@ -1,6 +1,6 @@
-extern "C" fn some_os_pid() -> u32 no_park no_affinity model { model_unknown::<u32>() }
-extern "C" fn some_os_cpu_count() -> usize no_park no_affinity model { model_unknown::<usize>() }
-extern "C" fn some_os_is_darwin() -> bool no_park no_affinity model { model_unknown::<bool>() }
+extern "C" fn some_os_pid() -> u32 no_park no_affinity;
+extern "C" fn some_os_cpu_count() -> usize no_park no_affinity;
+extern "C" fn some_os_is_darwin() -> bool no_park no_affinity;
 
 export fn pid() -> u32 { unsafe { some_os_pid() } }
 export fn cpu_count() -> usize { unsafe { some_os_cpu_count() } }

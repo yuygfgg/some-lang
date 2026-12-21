@@ -1,54 +1,54 @@
-export extern "C" fn some_math_fabsf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_fabs(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_fminf(x: f32, y: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_fmin(x: f64, y: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_fmaxf(x: f32, y: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_fmax(x: f64, y: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_sqrtf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_sqrt(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_cbrtf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_cbrt(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_hypotf(x: f32, y: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_hypot(x: f64, y: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_powf(x: f32, y: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_pow(x: f64, y: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_expf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_exp(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_exp2f(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_exp2(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_logf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_log(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_log2f(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_log2(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_log10f(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_log10(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_sinf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_sin(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_cosf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_cos(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_tanf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_tan(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_asinf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_asin(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_acosf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_acos(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_atanf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_atan(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_atan2f(y: f32, x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_atan2(y: f64, x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_floorf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_floor(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_ceilf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_ceil(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_roundf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_round(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_truncf(x: f32) -> f32 no_park no_affinity model { model_unknown::<f32>() }
-export extern "C" fn some_math_trunc(x: f64) -> f64 no_park no_affinity model { model_unknown::<f64>() }
-export extern "C" fn some_math_isnanf(x: f32) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_isnan(x: f64) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_isfinitef(x: f32) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_isfinite(x: f64) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_isinff(x: f32) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_isinf(x: f64) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_signbitf(x: f32) -> bool no_park no_affinity model { model_unknown::<bool>() }
-export extern "C" fn some_math_signbit(x: f64) -> bool no_park no_affinity model { model_unknown::<bool>() }
+export extern "C" fn some_math_fabsf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_fabs(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_fminf(x: f32, y: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_fmin(x: f64, y: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_fmaxf(x: f32, y: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_fmax(x: f64, y: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_sqrtf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_sqrt(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_cbrtf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_cbrt(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_hypotf(x: f32, y: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_hypot(x: f64, y: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_powf(x: f32, y: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_pow(x: f64, y: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_expf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_exp(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_exp2f(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_exp2(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_logf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_log(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_log2f(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_log2(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_log10f(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_log10(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_sinf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_sin(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_cosf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_cos(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_tanf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_tan(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_asinf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_asin(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_acosf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_acos(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_atanf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_atan(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_atan2f(y: f32, x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_atan2(y: f64, x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_floorf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_floor(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_ceilf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_ceil(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_roundf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_round(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_truncf(x: f32) -> f32 no_park no_affinity;
+export extern "C" fn some_math_trunc(x: f64) -> f64 no_park no_affinity;
+export extern "C" fn some_math_isnanf(x: f32) -> bool no_park no_affinity;
+export extern "C" fn some_math_isnan(x: f64) -> bool no_park no_affinity;
+export extern "C" fn some_math_isfinitef(x: f32) -> bool no_park no_affinity;
+export extern "C" fn some_math_isfinite(x: f64) -> bool no_park no_affinity;
+export extern "C" fn some_math_isinff(x: f32) -> bool no_park no_affinity;
+export extern "C" fn some_math_isinf(x: f64) -> bool no_park no_affinity;
+export extern "C" fn some_math_signbitf(x: f32) -> bool no_park no_affinity;
+export extern "C" fn some_math_signbit(x: f64) -> bool no_park no_affinity;

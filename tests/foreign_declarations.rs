@@ -100,6 +100,19 @@ fn model_unknown_uses_the_lexical_model_scope() {
 }
 
 #[test]
+fn proof_assert_requires_executable_code_even_in_a_nested_closure() {
+    for body in [
+        "proof_assert(true);",
+        "let f = || { proof_assert(true); }; f();",
+    ] {
+        rejected(
+            &format!(r#"extern "C" fn probe() -> void model {{ {body} }}"#),
+            "`proof_assert` is not allowed in a foreign model",
+        );
+    }
+}
+
+#[test]
 fn invalid_unused_foreign_signatures_fail_during_declaration_checking() {
     for (decl, message) in [
         ("fn f<T>(x: T) -> T model { move x }", "generic"),
@@ -112,8 +125,10 @@ fn invalid_unused_foreign_signatures_fail_during_declaration_checking() {
         ),
         ("fn main() -> void model {}", "reserved C symbol"),
         ("fn double() -> void model {}", "reserved C symbol"),
-        ("fn f() -> void {}", "requires a `model` block"),
-        ("fn f() -> void;", "requires a `model` block"),
+        ("fn f() -> void {}", "expected `;` or a `model` block"),
+        ("fn f(x: &[i32]) -> void;", "C parameter"),
+        ("fn f() -> &i64;", "C result"),
+        ("fn f() -> i32 model {}", "mismatch"),
     ] {
         rejected(&format!("extern \"C\" {decl}"), message);
     }
@@ -154,8 +169,8 @@ fn affinity_and_parking_are_independent_foreign_contracts() {
         "affinity.lang",
         r#"
         extern "C" fn bound() -> void no_park model {}
-        extern "C" fn portable() -> void no_affinity model {}
-        extern "C" fn both() -> void no_park no_affinity model {}
+        extern "C" fn portable() -> void no_affinity;
+        extern "C" fn both() -> void no_park no_affinity;
         extern "C" fn reversed() -> void no_affinity no_park model {}
         fn main() -> void { let no_affinity = 1; }
         "#,

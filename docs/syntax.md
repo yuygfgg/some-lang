@@ -26,7 +26,7 @@ interface let match move mut proof_assert return struct true unsafe vacant while
 ```
 
 `private` marks a struct field when it precedes the field name.
-`no_park` and `no_affinity` modify external functions before the `model` block.
+`no_park` and `no_affinity` modify external functions after the result type.
 `owned` restricts who can implement an interface operation when it precedes
 `interface`. These spellings can serve as identifiers elsewhere.
 
@@ -409,7 +409,11 @@ restriction depends on line breaks.
 
 `proof_assert(expr)` takes one Boolean expression and has type `void`.
 The compiler generates a [Lean proposition](lean-mir.md) for this site.
-Each reachable evaluation must finish with `true` in the same invocation.
+Each visit from the selected executable entry must finish with `true`
+in the same invocation. The proof covers every legal task schedule and
+every [external reply](lean-ffi.md) that the program permits. A caller
+can restrict which arguments reach the site. Use an explicit Lean
+function contract to cover inputs that the program never supplies.
 Supply a Lean proof in the file next to the source module. A missing or
 invalid proof prevents execution and native code generation.
 
@@ -622,11 +626,25 @@ dereferencing, casts, ranges and `?` retain their language-defined behavior.
 ### C bindings
 
 `extern "C" type Name;` declares a nominal opaque handle. A direct call to an
-imported C function must occur inside an `unsafe` block. A declaration has the
-form `extern "C" fn name(parameters) -> ResultType model { ... }`. Insert
-`no_park` before `model` to promise that the foreign implementation itself
-never parks the calling task. Otherwise the compiler assumes that it can park.
-The compiler also checks calls and cleanup in the model.
+imported C function must occur inside an `unsafe` block. End the declaration
+with a semicolon to use the default ownership model.
+
+```text
+extern "C" fn sample(dst: &mut [u8]) -> i32;
+extern "C" fn once(f: fn() -> void) -> void no_park model { f(); }
+```
+
+The default model permits any result of the declared type, any byte changes
+within each writable slice and any sequence of synchronous callbacks.
+Replace the semicolon with `model { ... }` when the checker needs a tighter
+description. In the second declaration, the shim must call `f` exactly once.
+Models never execute. They cannot contain `proof_assert` or supply facts
+to a Lean proof.
+
+Insert `no_park` after the result type to promise that the foreign
+implementation itself never parks the calling task. Otherwise the compiler
+assumes that it can park. The compiler also checks calls and cleanup in
+the model.
 
 An ordinary external call binds the task to the current worker for the
 rest of the task's life. Use `no_affinity` only if the implementation and

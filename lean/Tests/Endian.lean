@@ -1,8 +1,8 @@
-import SomeLang.Std.Bytes.Write
+import Examples.Contracts.Bytes.Write
 
 /-! Check the public endian conversions against independent test vectors. -/
 
-open Lean SomeLang SomeLang.Std.Bytes
+open Lean SomeLang SomeLang.Examples.Contracts.Bytes
 
 private def checkRead (little : Bool) (xs : List UInt8) (value : Option Nat) : IO Unit := do
   let program := if little then readLe else readBe

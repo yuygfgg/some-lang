@@ -184,6 +184,7 @@ private def transport (copy : Bool) (allocation : Nat) : Nat → Datum → Eval 
     validateReference r
     return .ref (← if copy then copyReference r else pure r)
   | _ + 1, .scalar v => pure (.scalar v)
+  | _ + 1, .pointer id => pure (.pointer id)
   | _ + 1, v => if copy then throw .exclusiveConflict else pure v
 
 def relocateValue (v : Datum) (allocation : Nat) : Eval Datum := do

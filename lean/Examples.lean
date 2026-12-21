@@ -1,4 +1,4 @@
-import SomeLang.Std
+import Examples.Contracts
 import Examples.Arithmetic
 import Examples.Arrays
 import Examples.Ascii

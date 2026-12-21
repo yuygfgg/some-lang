@@ -7,14 +7,14 @@ pub(crate) mod templates;
 use super::abi::{self, list, nat, string, Owned};
 use super::capture;
 use super::modules;
-use crate::analysis::{AnalysisLimits, SpecializationLimits};
+use crate::analysis::AnalysisLimits;
 use crate::diagnostic::{Diagnostic, DiagnosticCode, ProofCode};
 use crate::driver::{
-    analyze_function, build_runtime_program, check_specializations, compile_project,
-    compile_proof_file, normalize_calls, AnalysisReport, CompiledProgram,
+    analyze_function, build_runtime_program, compile_project, compile_proof_file, normalize_calls,
+    AnalysisReport, CompiledProgram,
 };
 use crate::ids::{BodyId, Span};
-use crate::mir::{BodyKind, OperationKind};
+use crate::mir::OperationKind;
 use crate::package::sdk::Sdk;
 use crate::source::SourceMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,41 +59,53 @@ pub(crate) fn proof_entry(
         .body)
 }
 
-/// A library has no executable calling context. Require independent proofs
-/// in every source module and report any obligation that needs a caller.
+/// Libraries can check explicit function contracts without an executable.
+/// Source assertions always need a selected program entry.
 pub(super) fn verify_library(program: &mut CompiledProgram) -> Result<String, Vec<Diagnostic>> {
     verify_files(program, None)
 }
 
-fn assertion_files(program: &CompiledProgram) -> BTreeMap<PathBuf, Sites> {
+fn assertion_files(
+    program: &CompiledProgram,
+    entry: Option<BodyId>,
+) -> Result<BTreeMap<PathBuf, Sites>, Vec<Diagnostic>> {
     let mut files = BTreeMap::<PathBuf, Sites>::new();
     for body in &program.bodies {
         for (_, block) in body.iter_blocks() {
             for op in &block.operations {
-                if let OperationKind::ProofStart { site } = op.kind {
-                    let span = op.source.primary;
-                    files
-                        .entry(source_of(program, span).with_extension("lean"))
-                        .or_default()
-                        .entry(body.id)
-                        .or_default()
-                        .insert(site.index(), span);
+                let OperationKind::ProofStart { site } = op.kind else {
+                    continue;
+                };
+                let span = op.source.primary;
+                if entry.is_none() {
+                    return Err(failure(
+                        ProofCode::Invalid,
+                        "proof assertion needs a calling program. \
+                         Select an executable entry that imports this module",
+                        span,
+                    ));
                 }
+                files
+                    .entry(source_of(program, span).with_extension("lean"))
+                    .or_default()
+                    .entry(body.id)
+                    .or_default()
+                    .insert(site.index(), span);
             }
         }
     }
-    files
+    Ok(files)
 }
 
 fn verify_files(
     program: &mut CompiledProgram,
     entry: Option<BodyId>,
 ) -> Result<String, Vec<Diagnostic>> {
-    let mut files = assertion_files(program);
-    let sdk = program.sdk.clone();
+    let mut files = assertion_files(program, entry)?;
+    let sdk = &program.sdk;
     let mut packages = BTreeSet::new();
     for (id, source) in program.source_modules() {
-        if let Some(module) = modules::standard_module(&sdk, source)
+        if let Some(module) = modules::standard_module(sdk, source)
             .map_err(|e| failure(ProofCode::Input, e, Span::empty(id, 0)))?
         {
             packages.insert(module);
@@ -110,19 +122,73 @@ fn verify_files(
             files.entry(file).or_default();
         }
     }
-    if !packages.is_empty() {
-        frontend(|| modules::require(&sdk, &packages))
-            .map_err(|e| failure(ProofCode::Invalid, e, Span::empty(program.file, 0)))?;
+    if files.is_empty() && packages.is_empty() {
+        return Ok(String::new());
     }
-    let mut messages = String::new();
-    for (path, sites) in files {
-        let first = sites.iter().find_map(|(&body, markers)| {
+    with_assertions(program, entry, |graph| {
+        let program = graph.program;
+        modules::require(&program.sdk, &packages)
+            .map_err(|e| failure(ProofCode::Invalid, e, Span::empty(program.file, 0)))?;
+        let mut messages = String::new();
+        for (path, sites) in files {
+            let proof = graph.verify(&path, &sites)?;
+            messages.push_str(&proof.messages);
+        }
+        Ok(messages)
+    })
+}
+
+/// Keep one image of the executable on its Lean thread for all companion
+/// files. A program with only explicit contracts needs no executable image.
+fn with_assertions<T: Send>(
+    program: &mut CompiledProgram,
+    entry: Option<BodyId>,
+    check: impl FnOnce(&mut AssertionGraph<'_>) -> Result<T, Vec<Diagnostic>> + Send,
+) -> Result<T, Vec<Diagnostic>> {
+    let span = Span::empty(program.file, 0);
+    frontend(move || {
+        let mut graph = AssertionGraph {
+            program,
+            entry,
+            image: None,
+        };
+        Ok(check(&mut graph))
+    })
+    .map_err(|e| failure(ProofCode::Invalid, e, span))?
+}
+
+struct AssertionGraph<'a> {
+    program: &'a CompiledProgram,
+    entry: Option<BodyId>,
+    image: Option<capture::Captured>,
+}
+
+#[derive(Default)]
+struct Bindings {
+    values: Vec<Owned<abi::Binding>>,
+    // The frontend binds the sites in this same order, including each
+    // concrete instance of a generic source assertion.
+    locations: Vec<Span>,
+}
+
+impl<'a> AssertionGraph<'a> {
+    fn imports(&self, source: &str, sites: &Sites) -> Result<modules::Imports<'a>, String> {
+        if sites.is_empty() {
+            return modules::require_imports(&self.program.sdk, source);
+        }
+        let image = self.image.as_ref().ok_or("missing assertion image")?;
+        modules::assertion_imports(self.program, &image.indices, source)
+    }
+
+    fn verify(&mut self, path: &Path, sites: &Sites) -> Result<Elaboration, Vec<Diagnostic>> {
+        let program = self.program;
+        let first = sites.first_key_value().and_then(|(&body, markers)| {
             markers
                 .first_key_value()
                 .map(|(&site, &span)| (body, site, span))
         });
         let span = first.map_or_else(|| Span::empty(program.file, 0), |(_, _, span)| span);
-        let text = sdk.text(&path).map_err(|err| {
+        let text = program.sdk.text(path).map_err(|err| {
             let obligation = first
                 .map(|(body, site, _)| {
                     let name = program.function_name(body).map_or("closure0", |(_, n)| n);
@@ -132,186 +198,102 @@ fn verify_files(
             failure(
                 ProofCode::Missing,
                 format!(
-                    "{obligation}'{}': {err}\nGenerate a template with `some-lang proof init {}`.",
-                    path.display(),
-                    path.with_extension("lang").display()
+                    "{obligation}'{}': {err}\n\
+                     Run `some-lang proof init` on the executable entry.",
+                    path.display()
                 ),
                 span,
             )
         })?;
-        let root = &mut *program;
-        let result = frontend(move || {
-            let program = &*root;
-            let imports = modules::require_imports(&program.sdk, &text)?;
-            let bindings = assertion_bindings(program, entry, &sites)?;
-            elaborate(
-                &path,
-                &text,
-                "SomeLangProof",
-                Some(program),
-                bindings.values,
-                None,
-                imports,
-            )
-        });
-        let proof = result.map_err(|e| failure(ProofCode::Invalid, e, span))?;
-        messages.push_str(&proof.messages);
+        let invalid = |e: String| failure(ProofCode::Invalid, e, span);
+        let bindings = self.bindings(sites).map_err(invalid)?;
+        let imports = self.imports(&text, sites).map_err(invalid)?;
+        elaborate(
+            path,
+            &text,
+            "SomeLangProof",
+            Some(program),
+            bindings.values,
+            None,
+            imports,
+        )
+        .map_err(invalid)
     }
-    Ok(messages)
-}
 
-struct Instance<'a> {
-    markers: &'a Markers,
-    image: Owned<abi::Image>,
-    target: Option<usize>,
-}
-
-impl Instance<'_> {
-    fn bind(self, name: &str) -> Owned<abi::Binding> {
-        let sites = list(self.markers.keys().copied().map(nat));
-        match self.target {
-            Some(body) => abi::runtime_binding(string(name), self.image, sites, nat(body)),
-            None => abi::proof_binding(string(name), self.image, sites),
+    fn bindings(&mut self, sites: &Sites) -> Result<Bindings, String> {
+        if sites.is_empty() {
+            return Ok(Bindings::default());
         }
-    }
-}
-
-/// Only a single, non-generic function can supply its own entry. Check
-/// the graph size before instantiating callees outside the main analysis.
-fn function_image(
-    program: &CompiledProgram,
-    runtime: &mut crate::runtime::RuntimeProgram,
-    entry: Option<BodyId>,
-    bodies: &[BodyId],
-) -> Result<Option<capture::Captured>, String> {
-    let &[id] = bodies else {
-        return Ok(None);
-    };
-    let body = runtime.body(id).ok_or("missing assertion body")?;
-    let signature = runtime
-        .signatures
-        .get(body.signature)
-        .ok_or("missing assertion signature")?;
-    if body.kind != BodyKind::Function || !signature.generic_params.is_empty() {
-        return Ok(None);
-    }
-    if entry.is_none() {
-        let def = program
-            .body_of
-            .iter()
-            .find_map(|(&def, &body)| (body == id).then_some(def))
-            .ok_or("missing assertion declaration")?;
-        analyze_function(program, def, &AnalysisLimits::default())
-            .map_err(|errors| render(errors, &program.sources))?;
-    } else if Some(id) != entry {
-        check_specializations(program, id, SpecializationLimits::default())
-            .map_err(|errors| render(errors, &program.sources))?;
-    }
-    capture::compile(program, runtime, id).map(Some)
-}
-
-/// Use universal input quantification for self-contained functions. An
-/// assertion that can inspect a caller, task or resource uses the actual
-/// executable graph and the target body index of each concrete instance.
-#[derive(Default)]
-struct Bindings {
-    values: Vec<Owned<abi::Binding>>,
-    // The frontend binds the sites in this same order, including each
-    // concrete instance of a generic source assertion.
-    locations: Vec<Span>,
-}
-
-fn assertion_bindings(
-    program: &CompiledProgram,
-    entry: Option<BodyId>,
-    sites: &Sites,
-) -> Result<Bindings, String> {
-    if sites.is_empty() {
-        return Ok(Bindings::default());
-    }
-
-    // Interface elaboration can emit a generic template and several
-    // specialized bodies for the same declaration. They retain the exact
-    // site numbers and source spans. Unrelated impls only share a name.
-    let mut origins = BTreeMap::<(&Markers, Option<&str>), Vec<BodyId>>::new();
-    let mut reserved = BTreeSet::new();
-    for (&id, markers) in sites {
-        let name = program.function_name(id).map(|(_, n)| n);
-        reserved.extend(name);
-        origins.entry((markers, name)).or_default().push(id);
-    }
-    let mut anonymous = (0..)
-        .map(|i| format!("closure{i}"))
-        .filter(|name| !reserved.contains(name.as_str()));
-
-    let mut runtime = build_runtime_program(program);
-    let mut graph = None;
-    let mut groups = BTreeMap::<String, Vec<Instance>>::new();
-    for ((markers, source), bodies) in origins {
-        let name = source
-            .map(str::to_owned)
-            .unwrap_or_else(|| anonymous.next().expect("unbounded closure names"));
-        let group = groups.entry(name.clone()).or_default();
-        if let Some(image) = function_image(program, &mut runtime, entry, &bodies)? {
-            if image.value.independent() {
-                group.push(Instance {
-                    markers,
-                    image: image.value,
-                    target: None,
-                });
-                continue;
+        let program = self.program;
+        let image = match &self.image {
+            Some(image) => image,
+            None => {
+                let entry = self
+                    .entry
+                    .ok_or("missing program entry for proof assertion")?;
+                let mut runtime = build_runtime_program(program);
+                self.image
+                    .insert(capture::compile_for_proof(program, &mut runtime, entry)?)
             }
-            if Some(image.entry) == entry {
-                graph = Some(image);
-            }
-        }
-
-        let root = entry.ok_or_else(|| format!(
-            "proof assertion in `{name}` needs a calling program. Check the executable entry that imports this module"
-        ))?;
-        let image = match &graph {
-            Some(graph) => graph,
-            None => graph.insert(capture::compile(program, &mut runtime, root)?),
         };
-        // An unused template has no executable instance. Require at least
-        // one actual target for this source, and bind every such target.
-        let mut instances = bodies
-            .iter()
-            .filter_map(|id| image.indices.get(id))
-            .flat_map(|targets| targets.values())
-            .peekable();
-        if instances.peek().is_none() {
-            return Err(format!(
-                "proof assertion in `{name}` needs a concrete call from the program entry"
-            ));
-        }
-        for &target in instances {
-            group.push(Instance {
-                markers,
-                image: image.value.share(),
-                target: Some(target),
-            });
-        }
-    }
 
-    // Resolve collisions across the entire file, including different
-    // interface implementations and multiple instances of one body.
-    let mut bindings = Bindings::default();
-    for (name, group) in groups {
-        let multiple = group.len() > 1;
-        for (i, instance) in group.into_iter().enumerate() {
-            let symbol = if multiple {
-                format!("{name}.instance{i}")
-            } else {
-                name.clone()
-            };
-            bindings
-                .locations
-                .extend(instance.markers.values().copied());
-            bindings.values.push(instance.bind(&symbol));
+        // Interface elaboration can emit a generic template and several
+        // specialized bodies for the same declaration. They retain the exact
+        // site numbers and source spans. Unrelated impls only share a name.
+        let mut origins = BTreeMap::<(&Markers, Option<&str>), Vec<BodyId>>::new();
+        let mut reserved = BTreeSet::new();
+        for (&id, markers) in sites {
+            let name = program.function_name(id).map(|(_, n)| n);
+            reserved.extend(name);
+            origins.entry((markers, name)).or_default().push(id);
         }
+        let mut anonymous = (0..)
+            .map(|i| format!("closure{i}"))
+            .filter(|name| !reserved.contains(name.as_str()));
+
+        let mut groups = BTreeMap::<String, Vec<(&Markers, usize)>>::new();
+        for ((markers, source), bodies) in origins {
+            let name = source
+                .map(str::to_owned)
+                .unwrap_or_else(|| anonymous.next().expect("unbounded closure names"));
+            let group = groups.entry(name.clone()).or_default();
+            // Only concrete graph bodies identify assertion sites. A branch
+            // can still be unreachable on every execution of the entry.
+            let mut instances = bodies
+                .iter()
+                .filter_map(|id| image.indices.get(id))
+                .flat_map(|targets| targets.values())
+                .peekable();
+            if instances.peek().is_none() {
+                return Err(format!(
+                    "proof assertion in `{name}` needs a concrete call from the program entry"
+                ));
+            }
+            group.extend(instances.map(|&target| (markers, target)));
+        }
+
+        // Resolve collisions across the entire file, including different
+        // interface implementations and multiple instances of one body.
+        let mut bindings = Bindings::default();
+        for (name, group) in groups {
+            let multiple = group.len() > 1;
+            for (i, (markers, target)) in group.into_iter().enumerate() {
+                let symbol = if multiple {
+                    format!("{name}.instance{i}")
+                } else {
+                    name.clone()
+                };
+                bindings.locations.extend(markers.values().copied());
+                bindings.values.push(abi::runtime_binding(
+                    string(&symbol),
+                    image.value.share(),
+                    list(markers.keys().copied().map(nat)),
+                    nat(target),
+                ));
+            }
+        }
+        Ok(bindings)
     }
-    Ok(bindings)
 }
 
 // The Lean frontend runs module initializers. Lean permits only one importer

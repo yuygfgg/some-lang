@@ -13,11 +13,13 @@ use std::time::SystemTime;
 
 pub(super) struct Artifact {
     object: PathBuf,
-    logic: u64,
+    // A module that depends on an external Lean search path has no stable
+    // identity. Its clients must repeat their checks on the next invocation.
+    logic: Option<u64>,
     compiler: u64,
 }
 
-fn hash(value: impl Hash) -> u64 {
+pub(super) fn hash(value: impl Hash) -> u64 {
     let mut state = DefaultHasher::new();
     value.hash(&mut state);
     state.finish()
@@ -68,10 +70,11 @@ impl Inputs {
 }
 
 impl Artifact {
-    pub(super) fn new(root: &Path, name: &str, source: &str, imports: &[u64]) -> Self {
+    pub(super) fn new(root: &Path, name: &str, source: &str, imports: &[Option<u64>]) -> Self {
+        let tracked = imports.iter().copied().collect::<Option<Vec<_>>>();
         Self {
             object: object(root, name),
-            logic: hash((env!("SOME_PROOF_LOGIC_ID"), name, source, imports)),
+            logic: tracked.map(|ids| hash((env!("SOME_PROOF_LOGIC_ID"), name, source, ids))),
             compiler: hash((
                 env!("SOME_PROOF_COMPILER_ID"),
                 env!("SOME_LANG_SDK_ID"),
@@ -80,14 +83,14 @@ impl Artifact {
         }
     }
 
-    fn key(&self, requested_mir: bool) -> std::io::Result<u64> {
+    fn key(&self, logic: u64, requested_mir: bool) -> std::io::Result<u64> {
         let meta = self.object.metadata()?;
         let modified = meta
             .modified()?
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(std::io::Error::other)?;
         Ok(hash((
-            self.logic,
+            logic,
             requested_mir.then_some(self.compiler),
             meta.len(),
             modified,
@@ -95,12 +98,13 @@ impl Artifact {
     }
 
     fn cached(&self) -> Option<u64> {
+        let logic = self.logic?;
         let stamp = fs::read_to_string(self.object.with_extension("proof")).ok()?;
         let mut lines = stamp.lines();
         let mut fields = lines.next()?.split_whitespace();
         let requested: bool = fields.next()?.parse().ok()?;
         let key: u64 = fields.next()?.parse().ok()?;
-        if key != self.key(requested).ok()? {
+        if key != self.key(logic, requested).ok()? {
             return None;
         }
         let id = fields.next()?.parse().ok()?;
@@ -121,36 +125,45 @@ impl Artifact {
         &self,
         messages: &mut String,
         compile: impl FnOnce(&Path) -> Result<Elaboration, String>,
-    ) -> Result<u64, String> {
+    ) -> Result<Option<u64>, String> {
         let object = match self.cached() {
-            Some(id) => id,
+            Some(id) => Some(id),
             None => self.publish(messages, compile).map_err(|e| e.to_string())?,
         };
         // A module can re-export declarations without storing their bodies
         // in its own object. Propagate its entire import closure to clients.
-        Ok(hash((self.logic, object)))
+        Ok(self.logic.zip(object).map(hash))
     }
 
     fn publish(
         &self,
         messages: &mut String,
         compile: impl FnOnce(&Path) -> Result<Elaboration, String>,
-    ) -> std::io::Result<u64> {
+    ) -> std::io::Result<Option<u64>> {
         let parent = self.object.parent().unwrap();
         fs::create_dir_all(parent)?;
         let lock = fs::File::create(self.object.with_extension("lock"))?;
         lock.lock()?;
         if let Some(id) = self.cached() {
-            return Ok(id);
+            return Ok(Some(id));
         }
         // Readers may still have the old object mapped. Never truncate it.
         let staging = tempfile::tempdir_in(parent)?;
         let pending = staging.path().join("module.olean");
         let result = compile(&pending).map_err(std::io::Error::other)?;
+        messages.push_str(&result.messages);
+        let stamp = staging.path().join("module.proof");
+        let Some(logic) = self.logic else {
+            // Publish the object for the current import only. Invalidate
+            // any stamp left when the file had fully tracked dependencies.
+            fs::write(&stamp, "uncached\n")?;
+            fs::rename(stamp, self.object.with_extension("proof"))?;
+            fs::rename(pending, &self.object)?;
+            return Ok(None);
+        };
         let id = hash(fs::read(&pending)?);
         fs::rename(pending, &self.object)?;
-        let key = self.key(result.requested_mir)?;
-        let stamp = staging.path().join("module.proof");
+        let key = self.key(logic, result.requested_mir)?;
         let mut text = format!(
             "{} {key} {id} {}\n",
             result.requested_mir,
@@ -161,7 +174,6 @@ impl Artifact {
         }
         fs::write(&stamp, text)?;
         fs::rename(stamp, self.object.with_extension("proof"))?;
-        messages.push_str(&result.messages);
-        Ok(id)
+        Ok(Some(id))
     }
 }

@@ -211,6 +211,8 @@ pub struct ForeignBinding {
     pub no_park: bool,
     /// The foreign implementation needs no thread identity between calls.
     pub no_affinity: bool,
+    /// A semicolon requests the conservative ownership model for this ABI.
+    pub(crate) default_model: bool,
 }
 
 impl ForeignBinding {

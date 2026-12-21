@@ -54,15 +54,30 @@ Open **Output** and select **some-lang** to read startup errors.
 
 ## Generate Lean proofs
 
-1. Save the source file and its companion Lean file, if present.
-2. Place the cursor on a line with `proof_assert`.
+1. Save the source file and any open Lean companions in its package.
+2. Place the cursor on `proof_assert` or an `extern "C" fn` declaration.
 3. Select **Create or Update Lean Proofs** from **Quick Fix**.
-4. Review the proof file in the adjacent editor.
-5. Run `some-lang check main.lang` for the source file.
+4. Review the companion in the adjacent editor.
+
+For `main.lang`, the cursor selects the companion to open.
+
+| Cursor | Companion | Check |
+| --- | --- | --- |
+| `proof_assert` | `main.lean` | `some-lang check main.lang` |
+| `extern "C" fn` | `main.ffi.lean` | `some-lang check main.ffi.lean` |
+
+New [FFI shadows](../../docs/lean-ffi.md) start with `.unknown`.
+A module with only C declarations can generate shadows without `main`.
+For assertions in imported modules, run the command from the executable entry.
 
 The same command is available in the Command Palette. It runs
 [`some-lang proof add`](../../docs/cli.md#proof-templates) on the saved
-file. Use the CLI for project entries. The compiler can run source
+file. The command can create or append to both companions for each loaded
+module in the entry package. The extension checks for unsaved changes
+only in the selected source and its two companions. Save the companions
+of imported modules before you run the command.
+
+Use the CLI to select a project entry. The compiler can run source
 transformations, native build commands and Lean code independently of the
 server's editing mode. Use this command only in a trusted project.
 
@@ -127,7 +142,7 @@ when you finish.
 ## Test the extension
 
 Run `npm test` in `editors/vscode` to check TypeScript, path validation,
-and the grammar.
+proof file selection and the grammar.
 
 To test the server in a separate VS Code profile, pass the desktop
 executable to `npm run test:vscode`. The test builds a debug server and

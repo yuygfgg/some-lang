@@ -1,6 +1,7 @@
 import Lean.Replay
 import SomeLang
 import SomeLang.Runtime
+import SomeLang.Host.Refinements
 
 /-!
 The host owns one Lean frontend state per source file. A top-level
@@ -15,30 +16,10 @@ structure Binding where
   name : String
   image : Compiler.Image
   sites : List Nat
-  target : Option Nat
-
-@[export sl_proof_binding] def binding (name : String) (image : Compiler.Image) (sites : List Nat) :
-    Binding := ⟨name, image, sites, none⟩
+  target : Nat
 
 @[export sl_runtime_binding] def runtimeBinding (name : String) (image : Compiler.Image)
-    (sites : List Nat) (body : Nat) : Binding := ⟨name, image, sites, some body⟩
-
--- The sequential input convention installs owned values and independent
--- referents. Use the actual caller for nested borrows and resource handles.
-private def independent : Ty → Bool
-  | .int _ | .float _ | .unit | .bool => true
-  | .array t | .boxed t => independent t
-  | _ => false
-
-@[export sl_independent] def isIndependent (image : Compiler.Image) : Bool := Id.run do
-  let .ok data := image.sequential | return false
-  let some b := data.program.bodies[data.program.entry]? | return false
-  return b.locals.all fun l => match l.role with
-    | .vacantParameter _ => false
-    | .parameter => match l.ty with
-      | .shared t | .exclusive t | .sharedSlice t | .exclusiveSlice t => independent t
-      | t => independent t
-    | _ => true
+    (sites : List Nat) (body : Nat) : Binding := ⟨name, image, sites, body⟩
 
 @[export sl_imports] def imports (source : String) : IO String := do
   let (modules, _, _) ← Elab.parseImports source
@@ -58,43 +39,54 @@ structure Session where
   state : Frontend.State
   pending : Option Compiler.Request
   goals : List Goal
+  assumptions : List String
+  cuts : List Nat
   requested : Bool
   inspecting : Bool
 
-private def checkMessages (log : MessageLog) : IO Unit := do
+def checkMessages (log : MessageLog) : IO Unit := do
   if log.hasErrors then
     let errors ← log.toList.filterMapM fun m => do
       if m.severity != .error then return none
       return some (← m.toString)
     throw <| IO.userError (String.join errors)
 
-private def register (name : Name) (image : Compiler.Image) : Command.CommandElabM Name := do
+private def register (name : Name) (image : Compiler.Image) : Command.CommandElabM Unit := do
   if let .ok data := image.sequential then
     Compiler.registerProgram name data
-    return ``Proof.AssertionHolds
+    return
   Compiler.defineData name image.program
   Compiler.defineData (name ++ `sources) image.sources
-  return ``Runtime.AssertionHolds
 
 /-- Keep theorem names stable when a source identifier such as `id` is
 already a Lean declaration. The MIR and its metadata share one prefix. -/
 def assertionProgramName (env : Environment) (symbol : Name) : Name :=
   if env.contains symbol then symbol ++ `program else symbol
 
-private def bindAssertions (bindings : List Binding) : Command.CommandElabM (List Goal) := do
-  let mut goals := []
+-- Every assertion in the file sees one executable image. Preserve each
+-- target's conventional name, even when it is a concrete generic instance.
+private def bindPrograms (bindings : List Binding) : Command.CommandElabM (List (Name × Binding)) := do
+  let mut programs := []
   for b in bindings do
+    let name := assertionProgramName (← getEnv) b.name.toName
+    Compiler.defineData name b.image.program
+    Compiler.defineData (name ++ `sources) b.image.sources
+    Compiler.defineData (name ++ `body) b.target
+    programs := (name, b) :: programs
+  return programs.reverse
+
+private def bindAssertions (programs : List (Name × Binding)) (specs : Assumptions) (cuts : List Nat) :
+    Command.CommandElabM (List Goal) := do
+  let mut goals := []
+  for (name, b) in programs do
     let symbol := b.name.toName
-    let name := assertionProgramName (← getEnv) symbol
-    let predicate ← match b.target with
-      | none => do pure (mkApp (mkConst (← register name b.image)) (mkConst name))
-      | some body => do
-        Compiler.defineData name b.image.program
-        Compiler.defineData (name ++ `sources) b.image.sources
-        Compiler.defineData (name ++ `body) body
-        pure (mkApp2 (mkConst ``Runtime.AssertionHoldsAt) (mkConst name) (toExpr body))
+    let program := if cuts.isEmpty then mkConst name else
+      mkApp2 (mkConst ``Compiler.Prefix.project) (mkConst name) (toExpr cuts)
     for site in b.sites do
-      let proposition := mkApp predicate (toExpr site)
+      let (predicate, world) := if specs.descriptions.isEmpty then
+          (``Runtime.AssertionHoldsAt, mkConst ``FFI.World.empty)
+        else (``Runtime.AssertionHoldsWith, specs.bindings)
+      let proposition := mkApp4 (mkConst predicate) program (toExpr b.target) (toExpr site) world
       let goal := Name.str symbol s!"assertion{site}"
       Command.liftCoreM do
         addDecl <| .defnDecl {
@@ -102,9 +94,20 @@ private def bindAssertions (bindings : List Binding) : Command.CommandElabM (Lis
           value := proposition, hints := .abbrev, safety := .safe
         }
       goals := ⟨Name.str symbol s!"assertion{site}_proof", proposition, goal, name, b, site⟩ :: goals
+  if !programs.isEmpty then modifyEnv fun e => FFI.sealedBindings.setState e true
   return goals.reverse
 
-private partial def advance (inspecting : Bool) : FrontendM (Option Compiler.Request) := do
+-- Local shadows can use helper theorems. In an older proof without the
+-- assertion command, the first assertion theorem closes the preamble.
+private def endPreamble (cmd : Syntax) : Bool := Id.run do
+  if let `(command| some_lang assertions) := cmd then return true
+  if Parser.isTerminalCommand cmd then return true
+  unless cmd.isOfKind ``Parser.Command.declaration &&
+      cmd[1].isOfKind ``Parser.Command.«theorem» do return false
+  let .str _ name := cmd[1][1][0].getId | return false
+  return name.startsWith "assertion" && name.endsWith "_proof"
+
+private partial def advance (inspecting : Bool) (preamble := false) : FrontendM (Option Compiler.Request) := do
   updateCmdPos
   let cs ← getCommandState
   let scope := cs.scopes.head!
@@ -113,9 +116,11 @@ private partial def advance (inspecting : Bool) : FrontendM (Option Compiler.Req
   let (cmd, ps, messages) := Parser.parseCommand (← getInputContext) ctx
     (← getParserState) cs.messages
   checkMessages messages
+  let request := Compiler.request? scope.currNamespace cmd
+  if preamble && (request.isSome || endPreamble cmd) then return none
   setParserState ps
   setMessages messages
-  if let some req := Compiler.request? scope.currNamespace cmd then
+  if let some req := request then
     return some req
   if inspecting then
     if cmd.isOfKind ``Parser.Command.exit then
@@ -123,7 +128,7 @@ private partial def advance (inspecting : Bool) : FrontendM (Option Compiler.Req
     if let `(command| some_lang assertions) := cmd then
       -- Remember the editor command without writing a cache during proof list.
       modify fun state => { state with commands := state.commands.push cmd }
-      return ← advance inspecting
+      return ← advance inspecting preamble
   elabCommandAtFrontend cmd
   -- Lean resets the log for each top-level command. Join the command's
   -- subtasks before accepting its result, including discarded examples.
@@ -135,13 +140,13 @@ private partial def advance (inspecting : Bool) : FrontendM (Option Compiler.Req
   if inspecting && current.hasErrors && done.env.constants.map₂.toList.any
       (fun (n, d) => d.isTheorem && !cs.env.contains n) then
     setCommandState { done with messages, snapshotTasks := #[], codeQualityEntryTasks := #[] }
-    return ← advance inspecting
+    return ← advance inspecting preamble
   checkMessages current
   let log := current.toArray.foldl
     (fun log m => if m.isSilent then log else log.add m) messages
   setCommandState { done with messages := log, snapshotTasks := #[], codeQualityEntryTasks := #[] }
   if Parser.isTerminalCommand cmd then return none
-  advance inspecting
+  advance inspecting preamble
 
 -- An import that executes initializers must keep its compacted regions
 -- alive. Share the toolchain import graph between files. Add each file's
@@ -157,13 +162,16 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
   -- SDK modules share their root name with the compiler. Select their
   -- checked files explicitly and leave the toolchain search path unchanged.
   let mut arts : NameMap ImportArtifacts := {}
+  let mut imports := header.imports
   for (name, path) in artifacts do
     arts := arts.insert name.toName (.ofArrays #[#[System.FilePath.mk path]])
+    if `SomeLang.Foreign |>.isPrefixOf name.toName then
+      imports := imports.push { module := name.toName }
   if header.isModule then
-    return ← processHeaderCore header.startPos header.imports header.isModule options messages input
+    return ← processHeaderCore header.startPos imports header.isModule options messages input
       (mainModule := moduleName) (arts := arts) (headerStx? := header)
   let base := #[{ module := `Lean : Import }]
-  let imports := base ++ header.imports
+  let allImports := base ++ imports
   let env ← withImporting do
     let initial ← match ← toolchain.get with
       | some state => pure state
@@ -171,8 +179,8 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
         let (_, state) ← (importModulesCore base).run
         toolchain.set (some state)
         pure state
-    let (_, state) ← (importModulesCore header.imports (arts := arts)).run initial
-    finalizeImport state imports options (leakEnv := false) (loadExts := true)
+    let (_, state) ← (importModulesCore imports (arts := arts)).run initial
+    finalizeImport state allImports options (leakEnv := false) (loadExts := true)
   let env := env.setMainModule moduleName
   let messages := checkDeprecatedImports env header.imports options input header.startPos
     messages (some header)
@@ -192,13 +200,23 @@ private def start (file source modName : String) (bindings : List Binding)
   let state : Frontend.State :=
     { commandState := Command.mkState env messages options, parserState := ps, cmdPos := ps.pos }
   let action : FrontendM _ := do
-    let goals ← runCommandElabM (bindAssertions bindings)
-    -- Keep the exact declarations installed by the driver. Replay the
-    -- user's code against these declarations after elaboration.
+    let programs ← runCommandElabM (bindPrograms bindings)
+    -- Only compiler data is trusted. Replay the whole preamble as well as
+    -- the generated goal labels, each shadow, and each theorem.
     let initial := (← getCommandState).env.toKernelEnv
-    return (goals, initial, ← advance inspecting)
-  let ((goals, initial, pending), state) ← (action.run ⟨input⟩).run state
-  return ⟨input, initial, state, pending, goals, pending.isSome, inspecting⟩
+    let entries := bindings.head?.map (externals ·.image) |>.getD []
+    unless entries.isEmpty do discard <| advance inspecting true
+    let result ← runCommandElabM do
+      try return some (← resolveRefinements entries)
+      catch e => logException e; return none
+    checkMessages (← getCommandState).messages
+    let some specs := result | throw <| IO.userError "cannot resolve foreign specifications"
+    let cuts := if specs.protectedCalls.length == entries.length then [] else
+      (bindings.head?.map fun b => Compiler.Prefix.boundaries b.image.program specs.protectedCalls).getD []
+    let goals ← runCommandElabM (bindAssertions programs specs cuts)
+    return (goals, specs.descriptions, cuts, initial, ← advance inspecting)
+  let ((goals, assumptions, cuts, initial, pending), state) ← (action.run ⟨input⟩).run state
+  return ⟨input, initial, state, pending, goals, assumptions, cuts, pending.isSome, inspecting⟩
 
 @[export sl_start_file] def startFile (file source modName : String) (bindings : List Binding)
     (artifacts : List (String × String)) : IO Session :=

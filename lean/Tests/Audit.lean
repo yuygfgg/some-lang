@@ -1,5 +1,4 @@
 import Examples
-import SomeLang.Std
 
 open Lean
 
@@ -19,7 +18,7 @@ private def contract (decl : ConstantInfo) : Bool :=
 run_cmd do
   let env ← getEnv
   let mut examples : Nat := 0
-  let mut library : Nat := 0
+  let mut contracts : Nat := 0
   let mut declarations : Nat := 0
   for (name, decl) in env.constants do
     unless decl.isTheorem do continue
@@ -29,20 +28,20 @@ run_cmd do
     Elab.Command.liftCoreM <| SomeLang.Audit.checkTheorem name
     declarations := declarations + 1
     unless contract decl do continue
-    if (`SomeLang.Std).isPrefixOf name then
-      library := library + 1
-    if (`SomeLang.Examples).isPrefixOf name then
+    if (`SomeLang.Examples.Contracts).isPrefixOf name then
+      contracts := contracts + 1
+    else if (`SomeLang.Examples).isPrefixOf name then
       examples := examples + 1
   if examples == 0 then throwError "no example proofs found"
-  if library == 0 then throwError "no standard library contracts found"
-  logInfo m!"Checked {declarations} theorem declarations. Public MIR contracts in SomeLang.Std = {library}, in Examples = {examples}."
+  if contracts == 0 then throwError "no example contracts for library functions found"
+  logInfo m!"Checked {declarations} theorem declarations. Public MIR contracts for library functions = {contracts}, for other examples = {examples}."
 
 open SomeLang SomeLang.Proof SomeLang.Examples.Count
 
 #check_mir_proof count_correct :
   ∀ n : Int, IntTy.i64.inRange n → Returns count [.int .i64 n] (.int .i64 (max n 0))
 
-open SomeLang.Std
+open SomeLang.Examples.Contracts
 
 #check_mir_proof Ascii.lower_correct :
   ∀ x : Int, IntTy.u8.inRange x → ∀ layouts : List Layout,
@@ -53,7 +52,7 @@ open SomeLang.Std
     IntTy.usize.inRange ys.length → ∀ layouts : List Layout,
     Returns {Bytes.equalBytes with layouts} [.bytes xs, .bytes ys] (.bool (Bytes.sameBytes xs ys))
 
-open SomeLang.Std.Algorithm.Sort
+open SomeLang.Examples.Contracts.Algorithm.Sort
 
 #check_mir_proof order_correct :
   ∀ xs : List UInt8, IntTy.usize.inRange xs.length →

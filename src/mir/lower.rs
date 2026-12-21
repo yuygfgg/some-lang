@@ -222,6 +222,17 @@ fn lower_selected(
         let Some(value) = definitions.value(name) else {
             continue;
         };
+        let model = value.foreign.as_ref().filter(|f| f.default_model).map(|_| {
+            crate::frontend::foreign::default_model(
+                params,
+                !matches!(types.resolve(value.result), TypeKind::Void),
+                body.span,
+            )
+        });
+        let (params, body) = match &model {
+            Some((params, body)) => (params.as_slice(), body),
+            None => (params, body),
+        };
         let kind = match value.kind {
             ValueKind::Function => BodyKind::Function,
             ValueKind::Generator => BodyKind::Generator,

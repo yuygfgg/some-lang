@@ -1,9 +1,9 @@
-import SomeLang.Std.Algorithm.Reverse
+import Examples.Contracts.Algorithm.Reverse
 
 /-! Reuse the standard reversal theorem for one window of a larger slice. -/
 
 namespace SomeLang.Examples.Reverse
-open SomeLang.Proof SomeLang.Std.Algorithm
+open SomeLang.Proof SomeLang.Examples.Contracts.Algorithm
 open scoped SomeLang.ByteUpdates
 
 -- reverse.lang:3:1

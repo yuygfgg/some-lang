@@ -1,4 +1,6 @@
-import SomeLang.Std
+import Examples.Contracts.Algorithm.Reverse
+import Examples.Contracts.Ascii.EqualCase
+import Examples.Contracts.Bytes.Find
 
 /-!
 Use existing theorems for direct calls in a different source file.
@@ -7,8 +9,8 @@ The caller has its own body numbers, source locations and return layout.
 
 namespace SomeLang.Examples.Reuse
 
-open SomeLang.Proof SomeLang.Std
-open scoped SomeLang.Std.Ascii SomeLang.Std.Bytes
+open SomeLang.Proof SomeLang.Examples.Contracts
+open scoped SomeLang.Examples.Contracts.Ascii SomeLang.Examples.Contracts.Bytes
 
 -- reuse.lang:5:1
 -- fn matches(a: &[u8], b: &[u8], ignore_case: bool) -> bool
@@ -33,7 +35,7 @@ theorem matches_correct (a b : List UInt8) (ignoreCase : Bool)
   cases ignoreCase <;> mir_vcg using [Ascii.equalCase_correct, Bytes.equalBytes_correct]
 
 section
-open scoped SomeLang.ByteUpdates SomeLang.Std.Algorithm
+open scoped SomeLang.ByteUpdates SomeLang.Examples.Contracts.Algorithm
 
 def output (b : Int) : Value := .aggregate flip.resultLayout none (.ofList
   [.int .u8 (Ascii.toLower b), .bool (decide (48 ≤ b ∧ b ≤ 57))])

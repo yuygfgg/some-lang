@@ -1,0 +1,619 @@
+//! The prover sees the C ABI and the selected Lean shadows. The runtime calls C.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+#[path = "support/proofs.rs"]
+mod proofs;
+use proofs::{accept, cli, reject};
+
+// Reopen just the proof as an editor would. The checked sibling cache
+// must supply the selected implementations and their certificates.
+fn reopen(dir: &Path) {
+    let output = Command::new(Path::new(env!("SOME_LEAN_SYSROOT")).join("bin/lean"))
+        .current_dir(dir)
+        .env("LEAN_PATH", env!("SOME_LEAN_MODULES"))
+        .env("LEAN_NUM_THREADS", "1")
+        .arg("main.lean")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn proof(preamble: &str) -> String {
+    format!(
+        "import SomeLang\n{preamble}\nsome_lang assertions\n\
+         open SomeLang SomeLang.Proof\n\
+         theorem main.assertion0_proof : main.assertion0 := by some_auto\n"
+    )
+}
+
+fn program(source: &str, preamble: &str) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("main.lang"), source).unwrap();
+    fs::write(temp.path().join("main.lean"), proof(preamble)).unwrap();
+    temp
+}
+
+const MILLIS: &str = r#"
+def millis (seconds : UInt32) : UInt64 := seconds.toUInt64 * 1000
+some_lang refine "device::interval_ms" using millis
+"#;
+
+const DEVICE: &str = r#"export extern "C" fn interval_ms(seconds: u32) -> u64 no_park;"#;
+const DEVICE_SHADOW: &str = r#"import SomeLang
+def deviceMillis (seconds : UInt32) : UInt64 := seconds.toUInt64 * 1000
+some_lang refine "interval_ms" using deviceMillis
+"#;
+
+fn device(preamble: &str) -> tempfile::TempDir {
+    let temp = program(
+        r#"import ./device as hw;
+        extern "C" fn noise() -> i32;
+        fn main() -> void {
+            let _ = unsafe { noise() };
+            proof_assert(unsafe { hw::interval_ms(3) } == 3000);
+        }"#,
+        preamble,
+    );
+    fs::write(temp.path().join("device.lang"), DEVICE).unwrap();
+    temp
+}
+
+#[test]
+fn list_reports_assumptions_and_execution_calls_the_shim_once() {
+    let temp = device(MILLIS);
+    let dir = temp.path();
+    let list = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(list.contains("interval_ms (trusted: millis)"), "{list}");
+    assert!(list.contains("noise (unconstrained)"), "{list}");
+    assert!(list.contains("declared  main.assertion0_proof"), "{list}");
+
+    // Only the real implementation prints this byte.
+    fs::write(
+        dir.join("device.c"),
+        r#"#include <stdint.h>
+        #include <stdio.h>
+        int32_t noise(void) { return -1; }
+        uint64_t interval_ms(uint32_t seconds) {
+            putchar('C');
+            fflush(stdout);
+            return (uint64_t)seconds * 1000;
+        }"#,
+    )
+    .unwrap();
+    let run = cli(
+        dir,
+        &[
+            "run",
+            "--interpreter",
+            "rust",
+            "main.lang",
+            "--c-shim",
+            "device.c",
+        ],
+    );
+    assert_eq!(accept(run), "C");
+    #[cfg(feature = "native")]
+    {
+        accept(cli(dir, &["build", "main.lang", "--c-shim", "device.c"]));
+        assert_eq!(
+            accept(Command::new(dir.join("main")).output().unwrap()),
+            "C"
+        );
+    }
+}
+
+#[test]
+fn refinements_must_select_one_declaration_with_its_exact_abi() {
+    for (preamble, message) in [
+        (
+            MILLIS.replace("UInt32", "UInt16"),
+            "refinement millis for 'interval_ms' has type",
+        ),
+        (
+            MILLIS.replace("device::interval_ms", "missing"),
+            "unknown foreign function 'missing'",
+        ),
+        (
+            format!("{MILLIS}\nsome_lang refine \"interval_ms\" using millis"),
+            "conflicting refinements for foreign function 'interval_ms'",
+        ),
+    ] {
+        let temp = device(&preamble);
+        reject(cli(temp.path(), &["check", "main.lang"]), "P002", message);
+    }
+}
+
+#[test]
+fn ownership_models_cannot_fix_or_correlate_external_replies() {
+    let check = |body: &str| {
+        let source = format!(
+            r#"extern "C" fn read_num() -> i32 model {{ 42 }}
+            fn main() -> void {{
+                let n = unsafe {{ read_num() }};
+                {body}
+            }}"#
+        );
+        let temp = program(&source, "");
+        cli(temp.path(), &["check", "main.lang"])
+    };
+    accept(check("if (n > 0) { proof_assert(n >= 0); }"));
+    // Calls precede the assertion. Possible blocking cannot explain failure.
+    for body in [
+        "proof_assert(n == 42);",
+        "let next = unsafe { read_num() }; proof_assert(n == next);",
+    ] {
+        reject(check(body), "P002", "assertionFailed");
+    }
+}
+
+#[test]
+fn no_park_does_not_guarantee_completion_inside_a_visit() {
+    let temp = program(
+        r#"extern "C" fn wait_external() -> void no_park;
+        fn main() -> void { proof_assert({ unsafe { wait_external(); } true }); }"#,
+        "",
+    );
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "must also finish",
+    );
+}
+
+#[test]
+fn unconstrained_float_replies_are_valid_for_either_word_size() {
+    for ty in ["f32", "f64"] {
+        let temp = program(
+            &format!(
+                r#"extern "C" fn measurement() -> {ty};
+                fn main() -> void {{
+                    let _ = unsafe {{ measurement() }};
+                    proof_assert(true);
+                }}"#,
+            ),
+            "",
+        );
+        accept(cli(temp.path(), &["check", "main.lang"]));
+    }
+}
+
+#[test]
+fn foreign_writes_are_confined_to_the_borrowed_slice() {
+    let unrefined = program(
+        r#"extern "C" fn fill(dst: &mut [u8]) -> void;
+        fn main() -> void {
+            let @dst: [u8; 2] = [1, 2];
+            unsafe { fill(&mut dst[1..]); }
+            proof_assert(dst[0] == 1);
+        }"#,
+        "",
+    );
+    accept(cli(unrefined.path(), &["check", "main.lang"]));
+
+    let source = r#"extern "C" fn mark(dst: &mut [u8]) -> i32;
+        fn main() -> void {
+            let @dst: [u8; 3] = [1, 2, 3];
+            let n = unsafe { mark(&mut dst[1..]) };
+            proof_assert(n == 1 && dst[0] == 1 && dst[1] == 65 && dst[2] == 3);
+        }"#;
+    let shadow = r#"
+def mark : SomeLang.FFI.Shadow [.bytes true] (.int .i32) where
+  run input _ := match input.args with
+    | [.bytes (_ :: _)] => .ret (.int 1) [(0, [65])]
+    | _ => .ret (.int (-1))
+some_lang refine "mark" using mark"#;
+    let good = program(source, shadow);
+    accept(cli(good.path(), &["check", "main.lang"]));
+    let shared = program(
+        &source.replace("&mut ", "&"),
+        &shadow.replace("bytes true", "bytes false"),
+    );
+    reject(
+        cli(shared.path(), &["check", "main.lang"]),
+        "P002",
+        "invalid foreign shadow",
+    );
+    // An invalid shadow before the site must not establish it by vacuity.
+    let bad = program(source, &shadow.replace("[65]", "[65, 66, 67]"));
+    reject(
+        cli(bad.path(), &["check", "main.lang"]),
+        "P002",
+        "invalid foreign shadow",
+    );
+}
+
+#[test]
+fn callback_writes_back_its_capture_and_returns_to_the_shadow() {
+    let temp = program(
+        r#"extern "C" fn visit(f: fn(i64) -> i64) -> i64;
+        fn main() -> void {
+            let @sum = 0;
+            proof_assert({
+                let n = unsafe { visit(|x| with (p = &mut sum) { *p += x; *p }) };
+                sum == 5 && n == 6
+            });
+        }"#,
+        r#"
+def visit : SomeLang.FFI.Shadow [.callback [.int .i64] (.int .i64)] (.int .i64) where
+  run input _ := match input.results with
+    | [] => .call 0 [.int 5]
+    | [.int n] => .ret (.int (n + 1))
+    | _ => .invalid
+some_lang refine "visit" using visit"#,
+    );
+    accept(cli(temp.path(), &["check", "main.lang"]));
+}
+
+#[test]
+fn opaque_handles_retain_identity_across_calls() {
+    let temp = program(
+        r#"extern "C" type Counter;
+        extern "C" fn open_counter() -> Counter;
+        extern "C" fn peek(c: Counter) -> u32;
+        fn main() -> void {
+            let c = unsafe { open_counter() };
+            proof_assert(!ffi_is_null(c) && unsafe { peek(c) } == 9);
+        }"#,
+        r#"
+def openCounter : SomeLang.FFI.Handle := ⟨9⟩
+def peek (c : SomeLang.FFI.Handle) : UInt32 := c.id.toUInt32
+some_lang refine "open_counter" using openCounter
+some_lang refine "peek" using peek"#,
+    );
+    accept(cli(temp.path(), &["check", "main.lang"]));
+}
+
+#[test]
+fn the_os_binding_automatically_supplies_its_process_shadow() {
+    let temp = program(
+        "import /os as os; fn main() -> void { proof_assert(os::pid() == os::pid()); }",
+        "",
+    );
+    let list = accept(cli(temp.path(), &["proof", "list", "main.lang"]));
+    assert!(list.contains("some_os_pid (trusted:"), "{list}");
+    accept(cli(temp.path(), &["check", "main.lang"]));
+    reopen(temp.path());
+
+    // A caller can remove an SDK assumption without editing the SDK.
+    fs::write(
+        temp.path().join("main.lean"),
+        proof(
+            r#"def anyPid : SomeLang.FFI.Shadow [] (.int .u32) := .unknown
+some_lang refine "some_os_pid" using anyPid"#,
+        ),
+    )
+    .unwrap();
+    let list = accept(cli(temp.path(), &["proof", "list", "main.lang"]));
+    assert!(list.contains("some_os_pid (unconstrained)"), "{list}");
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "assertionFailed",
+    );
+}
+
+#[test]
+fn clock_and_write_shadows_keep_their_bounds_visible_to_proofs() {
+    let temp = program(
+        r#"import /time as time;
+        fn main() -> void {
+            let start = time::now();
+            let n = time::elapsed_ns(start);
+            proof_assert(n >= 0);
+        }"#,
+        "",
+    );
+    accept(cli(temp.path(), &["check", "main.lang"]));
+    let source = r#"import /io/bytes as io;
+        fn main() -> void {
+            let n = io::some_async_fd_write(1, "hello");
+            proof_assert(n <= 5);
+        }"#;
+    let temp = program(source, "");
+    accept(cli(temp.path(), &["check", "main.lang"]));
+    reopen(temp.path());
+    fs::write(temp.path().join("main.lang"), source.replace("<=", "==")).unwrap();
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "assertionFailed",
+    );
+}
+
+#[test]
+fn the_generated_proof_of_a_short_read_preserves_the_remaining_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.lang"),
+        r#"import /io as io;
+        fn main() -> void {
+            let @buf: [u8; 2] = [7, 8];
+            match (io::read(io::stdin(), &mut buf[..])) {
+                Result::Ok(n) => { proof_assert(n <= 2 && (n == 2 || buf[1] == 8)); },
+                Result::Err(_) => {},
+            };
+        }"#,
+    )
+    .unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let template = fs::read_to_string(dir.join("main.lean")).unwrap();
+    assert!(template.contains("sl_std_fd_read (trusted: SomeLang.FFI.IO.read) [declaration]"));
+    assert!(!dir.join("main.ffi.lean").exists());
+    accept(cli(dir, &["check", "main.lang"]));
+}
+
+#[test]
+fn local_proofs_can_establish_lemmas_before_the_refinement_boundary() {
+    let temp = device("");
+    let dir = temp.path();
+    let preamble = format!("theorem unit_fact : (1 : UInt32) = 1 := rfl\n{MILLIS}");
+    fs::write(dir.join("main.lean"), proof(&preamble)).unwrap();
+    accept(cli(dir, &["check", "main.lang"]));
+    let late = proof("").replace(
+        "some_lang assertions",
+        &format!("some_lang assertions\n{MILLIS}"),
+    );
+    fs::write(dir.join("main.lean"), late).unwrap();
+    reject(
+        cli(dir, &["check", "main.lang"]),
+        "P002",
+        "place refinements before",
+    );
+}
+
+#[test]
+fn library_commands_generate_conservative_shadows_without_an_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("device.lang"), DEVICE).unwrap();
+    let path = dir.join("device.ffi.lean");
+    let preview = accept(cli(dir, &["proof", "show", "device.lang"]));
+    assert!(preview.contains("interval_ms.shadow"), "{preview}");
+    assert!(preview.contains(".unknown"), "{preview}");
+    assert!(!path.exists());
+
+    accept(cli(dir, &["proof", "init", "device.lang"]));
+    assert!(!dir.join("device.lean").exists());
+    let generated = fs::read_to_string(&path).unwrap();
+    assert!(generated.contains("some_lang refine \"interval_ms\""));
+    assert!(generated.contains("FFI.Shadow"));
+    let list = accept(cli(dir, &["proof", "list", "device.lang"]));
+    assert!(list.contains("interval_ms (unconstrained)"), "{list}");
+
+    let custom = DEVICE_SHADOW.replace('\n', "\r\n");
+    fs::write(&path, &custom).unwrap();
+    let added = r#"extern "C" fn poll_data(dst: &mut [u8], notify: fn(u8) -> bool) -> i32;"#;
+    fs::write(dir.join("device.lang"), format!("{DEVICE}\n{added}")).unwrap();
+    accept(cli(dir, &["proof", "add", "device.lang"]));
+    let updated = fs::read_to_string(&path).unwrap();
+    let suffix = updated.strip_prefix(custom.as_str()).unwrap();
+    assert!(suffix.contains("poll_data.shadow") && suffix.contains(".unknown"));
+    assert!(!suffix.contains("interval_ms"));
+    assert!(!suffix.replace("\r\n", "").contains('\n'));
+    let list = accept(cli(dir, &["proof", "list", "device.lang"]));
+    assert!(
+        list.contains("interval_ms (trusted: deviceMillis)"),
+        "{list}"
+    );
+    assert!(list.contains("poll_data (unconstrained)"), "{list}");
+    accept(cli(dir, &["proof", "add", "device.lang"]));
+    assert_eq!(fs::read_to_string(path).unwrap(), updated);
+}
+
+#[test]
+fn an_existing_shadow_prevents_partial_init_and_a_stub_does_not_prove_a_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("device.lang"), DEVICE).unwrap();
+    accept(cli(dir, &["proof", "init", "device.lang"]));
+    fs::write(
+        dir.join("main.lang"),
+        "import ./device;
+         fn main() -> void {
+             let n = unsafe { interval_ms(3) };
+             proof_assert(n == 3000);
+         }",
+    )
+    .unwrap();
+    reject(
+        cli(dir, &["proof", "init", "main.lang"]),
+        "P003",
+        "proof add",
+    );
+    assert!(!dir.join("main.lean").exists());
+    accept(cli(dir, &["proof", "add", "main.lang"]));
+    // The return value is still unknown after both templates are complete.
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+}
+
+#[test]
+fn a_caller_can_override_a_changed_library_shadow() {
+    let temp = device("");
+    let dir = temp.path();
+    let shadow = dir.join("device.ffi.lean");
+    fs::write(&shadow, DEVICE_SHADOW).unwrap();
+    accept(cli(dir, &["check", "main.lang"]));
+    // Only the implementation changes, with the same byte count and ABI.
+    let changed = DEVICE_SHADOW.replace("1000", "1001");
+    fs::write(&shadow, &changed).unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+
+    fs::write(dir.join("main.lean"), proof(MILLIS)).unwrap();
+    let list = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(list.contains("interval_ms (trusted: millis)"), "{list}");
+    accept(cli(dir, &["check", "main.lang"]));
+    assert_eq!(fs::read_to_string(shadow).unwrap(), changed);
+}
+
+#[test]
+fn entry_overrides_apply_to_assertions_in_every_module() {
+    let temp = device("");
+    let dir = temp.path();
+    fs::write(
+        dir.join("device.ffi.lean"),
+        DEVICE_SHADOW.replace("1000", "1001"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("use.lang"),
+        "import ./device as hw;
+         export fn verify() -> void { proof_assert(unsafe { hw::interval_ms(3) } == 3000); }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lang"),
+        "import ./use;
+         fn main() -> void { verify(); proof_assert(true); }",
+    )
+    .unwrap();
+    let overrides = format!("import SomeLang.FFI.Refine\n{MILLIS}");
+    fs::write(dir.join("main.ffi.lean"), &overrides).unwrap();
+    accept(cli(dir, &["check", "main.ffi.lean"]));
+    accept(cli(dir, &["proof", "add", "main.lang"]));
+    assert_eq!(
+        fs::read_to_string(dir.join("main.ffi.lean")).unwrap(),
+        overrides
+    );
+    let list = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(
+        list.contains("interval_ms (trusted: deviceMillis)"),
+        "{list}"
+    );
+    assert_eq!(
+        list.matches("interval_ms (trusted: millis)").count(),
+        3,
+        "{list}"
+    );
+    accept(cli(dir, &["check", "main.lang"]));
+    reopen(dir);
+    fs::remove_file(dir.join("main.ffi.lean")).unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+}
+
+#[test]
+fn a_library_shadow_must_belong_to_the_declaration_and_match_its_abi() {
+    let temp = device("");
+    let dir = temp.path();
+    let shadow = dir.join("device.ffi.lean");
+    fs::write(&shadow, DEVICE_SHADOW).unwrap();
+    accept(cli(dir, &["check", "main.lang"]));
+    // A cached proof module cannot mask a change to the declaration.
+    fs::write(dir.join("device.lang"), DEVICE.replace("u32", "u16")).unwrap();
+    reject(
+        cli(dir, &["check", "main.lang"]),
+        "P002",
+        "for 'interval_ms' has type",
+    );
+
+    // The caller defines noise, but device.ffi.lean does not own it.
+    fs::write(dir.join("device.lang"), DEVICE).unwrap();
+    fs::write(
+        &shadow,
+        r#"import SomeLang
+def noiseResult : Int32 := 0
+some_lang refine "noise" using noiseResult
+"#,
+    )
+    .unwrap();
+    reject(
+        cli(dir, &["check", "main.lang"]),
+        "P002",
+        "unknown foreign function 'noise'",
+    );
+}
+
+#[test]
+fn a_terminal_output_call_does_not_block_the_proof_or_disappear_at_run_time() {
+    let temp = program(
+        r#"import /fmt as fmt;
+        fn main() -> void {
+            proof_assert(true);
+            @(fmt::println) { "done" };
+        }"#,
+        "",
+    );
+    let dir = temp.path();
+    let list = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(list.contains("assertion prefix"), "{list}");
+    assert_eq!(accept(cli(dir, &["run", "main.lang"])), "done\n");
+    reopen(dir);
+}
+
+#[test]
+fn a_terminal_call_cannot_hide_a_later_visit_or_a_bad_refinement() {
+    let temp = program(
+        r#"extern "C" fn finish() -> void;
+        extern "C" fn other() -> void;
+        fn main() -> void {
+            proof_assert(true);
+            unsafe { finish(); other(); }
+        }"#,
+        r#"
+def invalid : SomeLang.FFI.Shadow [] .unit where
+  run _ _ := .invalid
+some_lang refine "finish" using invalid"#,
+    );
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "invalid foreign shadow",
+    );
+
+    let temp = program(
+        r#"extern "C" fn observe() -> void;
+        fn main() -> void {
+            let @n = 0;
+            while (n < 2) {
+                proof_assert(n == 0);
+                unsafe { observe(); }
+                n += 1;
+            }
+        }"#,
+        "",
+    );
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "assertionFailed",
+    );
+}
+
+#[test]
+fn a_wider_c_callback_signature_keeps_the_never_returning_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.lang"),
+        r#"extern "C" fn visit(f: fn() -> i64) -> void model { let _ = f(); }
+        fn stop() -> never { proof_assert(false); abort() }
+        fn main() -> void {
+            let f: fn() -> never = stop;
+            unsafe { visit(move f); }
+        }"#,
+    )
+    .unwrap();
+    // Only the C parameter has the wider type. The last call can visit stop.
+    let list = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(!list.contains("assertion prefix"), "{list}");
+    accept(cli(dir, &["proof", "add", "main.lang"]));
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+    fs::write(
+        dir.join("main.lean"),
+        r#"import SomeLang
+open SomeLang SomeLang.Proof
+def once : FFI.Shadow [.callback [] (.int .i64)] .unit where
+  run input _ := match input.results with
+    | [] => .call 0 []
+    | _ => .ret .unit
+some_lang refine "visit" using once
+some_lang assertions
+theorem stop.assertion0_proof : stop.assertion0 := by some_auto
+"#,
+    )
+    .unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+}

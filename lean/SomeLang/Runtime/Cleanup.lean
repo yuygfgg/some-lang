@@ -1,4 +1,4 @@
-import SomeLang.Runtime.Core
+import SomeLang.Runtime.Foreign
 
 /-!
 Destruction is resumable. A destructor receives a real exclusive reference
@@ -131,6 +131,7 @@ def returnFrame (hooks : Hooks) : Eval Unit := do
         let .scalar .unit ← take ret | throw .typeMismatch
       let _ ← popFrame
       releaseFrame f
+    | .callback => Foreign.resume f ret
     | .caller dst next =>
       if ← retireCallerResult dst then
         unless ← flush hooks do return

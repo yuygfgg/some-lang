@@ -142,21 +142,44 @@ async function checkProofAction() {
     const folder = process.env.SOME_LANG_TEST_DIR;
     const file = path.join(folder, "proof example.lang");
     const proof = path.join(folder, "proof example.lean");
-    fs.writeFileSync(file, "fn main() -> void { proof_assert(true); }\n");
+    const shadow = path.join(folder, "proof example.ffi.lean");
+    fs.writeFileSync(file, 'extern "C" fn sample() -> u32;\nfn main() -> void { proof_assert(true); }\n');
     const doc = await vscode.workspace.openTextDocument(file);
-    await vscode.window.showTextDocument(doc);
-    const at = doc.positionAt(doc.getText().indexOf("proof_assert"));
-    const actions = await vscode.commands.executeCommand(
-        "vscode.executeCodeActionProvider", doc.uri, new vscode.Range(at, at), "quickfix",
-    );
-    const fix = actions.find(a => a.command?.command === "some-lang.addProofs");
-    assert.ok(fix, "Expected the proof template Quick Fix");
-    await vscode.commands.executeCommand(fix.command.command, ...fix.command.arguments);
+    const header = "import SomeLang.FFI.Refine\n";
+    fs.writeFileSync(shadow, header);
+    const draft = await vscode.window.showTextDocument(vscode.Uri.file(shadow));
+    assert.ok(await draft.edit(edit => edit.insert(new vscode.Position(0, 0), "-- Draft\n")));
+    await vscode.commands.executeCommand("some-lang.addProofs", doc.uri);
+    assert.ok(draft.document.isDirty);
+    assert.equal(fs.readFileSync(shadow, "utf8"), header);
+    assert.equal(fs.existsSync(proof), false);
+    await draft.document.save();
+
+    const column = (await vscode.window.showTextDocument(doc)).viewColumn;
+    async function quickFix(keyword, expected) {
+        await vscode.window.showTextDocument(doc, column);
+        const at = doc.positionAt(doc.getText().indexOf(keyword));
+        const actions = await vscode.commands.executeCommand(
+            "vscode.executeCodeActionProvider", doc.uri, new vscode.Range(at, at), "quickfix",
+        );
+        const fix = actions.find(a => a.command?.command === "some-lang.addProofs");
+        assert.ok(fix, `Expected the proof template Quick Fix for ${keyword}`);
+        await vscode.commands.executeCommand(fix.command.command, ...fix.command.arguments);
+        assert.equal(vscode.window.activeTextEditor.document.uri.fsPath, expected);
+    }
+    await quickFix("proof_assert", proof);
     const text = fs.readFileSync(proof, "utf8");
     assert.match(text, /theorem main\.assertion0_proof : main\.assertion0 := by\n  some_auto/);
-    assert.ok(vscode.window.visibleTextEditors.some(e => e.document.getText() === text));
-    await vscode.commands.executeCommand("some-lang.addProofs", doc.uri);
+    const spec = fs.readFileSync(shadow, "utf8");
+    assert.match(spec, /:= \.unknown\nsome_lang refine "sample" using/);
+    await quickFix("extern", shadow);
+    const editor = await vscode.window.showTextDocument(doc, column);
+    const cursor = doc.positionAt(doc.getText().indexOf("sample"));
+    editor.selection = new vscode.Selection(cursor, cursor);
+    await vscode.commands.executeCommand("some-lang.addProofs");
+    assert.equal(vscode.window.activeTextEditor.document.uri.fsPath, shadow);
     assert.equal(fs.readFileSync(proof, "utf8"), text);
+    assert.equal(fs.readFileSync(shadow, "utf8"), spec);
 }
 
 exports.run = async function run() {

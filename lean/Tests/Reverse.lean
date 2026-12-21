@@ -3,7 +3,7 @@ import SomeLang.Audit
 
 /-! Check the contracts and compare updates on binary data of both parities. -/
 
-open Lean SomeLang SomeLang.Proof SomeLang.Std.Algorithm SomeLang.Examples.Reverse
+open Lean SomeLang SomeLang.Proof SomeLang.Examples.Contracts.Algorithm SomeLang.Examples.Reverse
 
 #check_mir_proof reverseBytes_correct :
   ∀ xs : List UInt8, IntTy.usize.inRange xs.length → ∀ layouts : List Layout,

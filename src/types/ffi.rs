@@ -5,7 +5,7 @@ use super::{
 };
 use crate::ids::TypeId;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ForeignValue {
     Bool,
     Integer(IntType),
@@ -42,7 +42,7 @@ impl ForeignValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ForeignParam {
     Value(ForeignValue),
     Bytes(RefMode),
@@ -84,7 +84,7 @@ impl ForeignParam {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ForeignSignature {
     pub parameters: Vec<ForeignParam>,
     pub result: Option<ForeignValue>,

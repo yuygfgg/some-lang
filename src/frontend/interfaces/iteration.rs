@@ -1,21 +1,5 @@
-use super::build::{argument, binding, call, path, unary};
+use super::build::{argument, binding, block, call, expression, path, statement, unary};
 use super::*;
-
-fn block(stmts: Vec<Stmt>, span: Span) -> Block {
-    Block {
-        stmts,
-        span,
-        invalid: false,
-    }
-}
-
-fn statement(kind: StmtKind, span: Span) -> Stmt {
-    Stmt { kind, span }
-}
-
-fn expression(kind: ExprKind, span: Span) -> Expr {
-    Expr { kind, span }
-}
 
 impl Elaborator {
     /// Evaluate the source once. Match Some into a fresh local so the user's

@@ -52,6 +52,33 @@ fn main() -> void {
 }
 
 #[test]
+fn default_model_covers_unnamed_arguments_and_preserves_intrinsic_scope() {
+    let source = r#"
+        extern "C" type Token;
+        extern "C" fn update(
+            model_unknown: usize,
+            _: &mut [u8],
+            _: &mut [u8],
+            _: fn(i32, Token) -> i32,
+            notify: fn(bool) -> void
+        ) -> Token no_park;
+        fn main() -> void {
+            let @a: [u8; 2] = [0, 1];
+            let @b: [u8; 2] = [2, 3];
+            let @count = 0;
+            let token = unsafe {
+                update(2, &mut a[..], &mut b[1..],
+                    |n: i32, t: Token| if (ffi_is_null(t)) { n } else { 0 },
+                    |add: bool| with (p = &mut count) { if (add) { *p += 1; } })
+            };
+            if (!ffi_is_null(token)) { a[0] = b[1]; }
+        }
+    "#;
+    let program = compile_source("ffi_default.lang", source).unwrap();
+    check_main(program, &AnalysisLimits::default()).unwrap();
+}
+
+#[test]
 fn foreign_models_compose_through_unsafe_foreign_calls() {
     let source = r#"
 import /fmt/raw as out;
@@ -80,7 +107,12 @@ fn main() -> void {
     if (unsafe { status() }) { n = 1; }
     out::write_i64(*p);
 }"#;
-    let program = compile_source("ffi_condition.lang", source).unwrap();
+    assert_capability_error(source);
+    assert_capability_error(&source.replace(" model { model_unknown() }", ";"));
+}
+
+fn assert_capability_error(source: &str) {
+    let program = compile_source("ffi_model.lang", source).unwrap();
     let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
     assert!(
         errors
@@ -92,27 +124,20 @@ fn main() -> void {
 
 #[test]
 fn repeated_callback_checks_each_invocation_with_its_capture_state() {
-    let source = r#"
-extern "C" fn visit(@callback: fn() -> void) -> void model {
-    while (model_unknown::<bool>()) { callback(); }
-}
+    let main = r#"
 fn main() -> void {
     let a: Array<i64> = [1];
     let work = || with (a = move a) { let v = move a; drop v; };
     unsafe { visit(move work); }
 }"#;
-    let program = compile_source("ffi_repeated.lang", source).unwrap();
-    let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|d| matches!(d.code, some_lang::diagnostic::DiagnosticCode::Capability(_))),
-        "{errors:?}"
-    );
-    let once = source.replace(
-        "while (model_unknown::<bool>()) { callback(); }",
-        "callback();",
-    );
+    let source = |model: &str| {
+        format!(r#"extern "C" fn visit(@callback: fn() -> void) -> void{model}{main}"#)
+    };
+    assert_capability_error(&source(";"));
+    assert_capability_error(&source(
+        " model { while (model_unknown::<bool>()) { callback(); } }",
+    ));
+    let once = source(" model { callback(); }");
     let program = compile_source("ffi_once.lang", &once).unwrap();
     check_main(program, &AnalysisLimits::default()).unwrap();
 }

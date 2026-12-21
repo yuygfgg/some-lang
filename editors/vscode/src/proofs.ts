@@ -3,21 +3,32 @@ import { dirname } from "node:path";
 import { promisify } from "node:util";
 import {
     CodeAction, CodeActionKind, commands, ExtensionContext, languages, ProgressLocation,
-    Uri, ViewColumn, window, workspace,
+    Position, TextDocument, Uri, ViewColumn, window, workspace,
 } from "vscode";
+import { proofAt, proofFiles, ProofKind } from "./proofFiles";
 import { proofOptions } from "./server";
 
 const command = "some-lang.addProofs";
 const title = "Create or Update Lean Proofs";
 
-async function addProofs(uri = window.activeTextEditor?.document.uri) {
+function targetAt(document: TextDocument, at: Position) {
+    return proofAt(document.lineAt(at.line).text, at.character);
+}
+
+async function addProofs(uri = window.activeTextEditor?.document.uri, preferred?: ProofKind) {
     if (!workspace.isTrusted || uri?.scheme !== "file" || !uri.path.endsWith(".lang")) {
         return;
     }
-    const proof = uri.with({ path: uri.path.slice(0, -5) + ".lean" });
-    const paths = [uri.fsPath, proof.fsPath];
-    if (workspace.textDocuments.some(doc => doc.isDirty && paths.includes(doc.uri.fsPath))) {
-        void window.showWarningMessage("Save the source and its Lean proof before generating templates.");
+    const editor = window.activeTextEditor;
+    if (!preferred && editor?.document.uri.fsPath === uri.fsPath) {
+        preferred = targetAt(editor.document, editor.selection.active);
+    }
+    const proofs = proofFiles(uri.fsPath, preferred);
+    const inputs = [uri.fsPath, ...proofs];
+    const unsaved = workspace.textDocuments.find(doc =>
+        doc.isDirty && doc.uri.scheme === "file" && inputs.includes(doc.uri.fsPath));
+    if (unsaved) {
+        void window.showWarningMessage(`Save ${unsaved.uri.fsPath} before generating Lean templates.`);
         return;
     }
     try {
@@ -33,8 +44,12 @@ async function addProofs(uri = window.activeTextEditor?.document.uri) {
         if (stdout.trim()) {
             void window.showInformationMessage(stdout.trim());
         }
-        if (await workspace.fs.stat(proof).then(() => true, () => false)) {
-            await window.showTextDocument(proof, { viewColumn: ViewColumn.Beside, preview: false });
+        for (const path of proofs) {
+            const proof = Uri.file(path);
+            if (await workspace.fs.stat(proof).then(() => true, () => false)) {
+                await window.showTextDocument(proof, { viewColumn: ViewColumn.Beside, preview: false });
+                break;
+            }
         }
     } catch (error) {
         void window.showErrorMessage("some-lang: " + String(error));
@@ -49,11 +64,10 @@ export function registerProofs(context: ExtensionContext) {
                 if (context.only && !context.only.contains(CodeActionKind.QuickFix)) {
                     return [];
                 }
-                if (!/\bproof_assert\b/.test(document.lineAt(range.start.line).text)) {
-                    return [];
-                }
+                const kind = targetAt(document, range.start);
+                if (!kind) return [];
                 const action = new CodeAction(title, CodeActionKind.QuickFix);
-                action.command = { title, command, arguments: [document.uri] };
+                action.command = { title, command, arguments: [document.uri, kind] };
                 return [action];
             },
         }, { providedCodeActionKinds: [CodeActionKind.QuickFix] }),

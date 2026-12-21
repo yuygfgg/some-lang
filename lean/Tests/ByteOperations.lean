@@ -1,10 +1,10 @@
-import SomeLang.Std.Bytes.Append
-import SomeLang.Std.Bytes.Compare
+import Examples.Contracts.Bytes.Append
+import Examples.Contracts.Bytes.Compare
 import SomeLang.Audit
 
 /-! Check both contracts and their results on byte sequences. -/
 
-open Lean SomeLang SomeLang.Proof SomeLang.Std.Bytes
+open Lean SomeLang SomeLang.Proof SomeLang.Examples.Contracts.Bytes
 
 #check_mir_proof compareBytes_correct :
   ∀ xs ys : List UInt8, IntTy.usize.inRange xs.length → IntTy.usize.inRange ys.length →

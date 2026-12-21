@@ -21,6 +21,7 @@ structure State where
   extra : Extra := {}
   result : Option Datum := none
   inputs : List Nat := []
+  world : FFI.World := {}
   deriving Repr, Inhabited
 
 inductive Outcome where

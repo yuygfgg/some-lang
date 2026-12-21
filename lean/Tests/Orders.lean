@@ -1,10 +1,10 @@
 import SomeLang.Audit
-import SomeLang.Std.Algorithm.BinarySearch
-import SomeLang.Std.Algorithm.Sort.Base
+import Examples.Contracts.Algorithm.BinarySearch
+import Examples.Contracts.Algorithm.Sort.Base
 
 /-! Check the first matching index and compare the sorting paths with Lean. -/
 
-open Lean SomeLang SomeLang.Proof SomeLang.Std.Algorithm.BinarySearch
+open Lean SomeLang SomeLang.Proof SomeLang.Examples.Contracts.Algorithm.BinarySearch
 
 #check_mir_proof locate_correct :
   ∀ (xs : List UInt8) (key : UInt8), xs.Pairwise (· ≤ ·) →
@@ -27,7 +27,7 @@ run_cmd do
   let ascending := (List.range 24).map UInt8.ofNat
   let mixed := (List.range 39).map fun i => UInt8.ofNat ((i * 137 + 23) % 19)
   for xs in [[], [0], [1, 0, 3, 0, 255], ascending, ascending.reverse, mixed] do
-    let result := execute SomeLang.Std.Algorithm.Sort.order [.uniqueSlice (.int .u8) (.bytes xs)] 500000
+    let result := execute SomeLang.Examples.Contracts.Algorithm.Sort.order [.uniqueSlice (.int .u8) (.bytes xs)] 500000
     let sorted := xs.mergeSort (fun a b => decide (a ≤ b))
     let update := Slot.present (.buffer (.int .u8) (.bytes sorted))
     unless result == .stopped (.returned .unit [update]) do

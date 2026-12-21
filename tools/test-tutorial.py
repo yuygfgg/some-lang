@@ -40,7 +40,7 @@ def examples(page):
             yield where, {"main.lang": body}, "", "", name[6:]
         else:
             name = name or "main.lang"
-            if name in files or not re.fullmatch(r"[\w-]+\.(lang|lean|c)", name):
+            if name in files or not re.fullmatch(r"[\w-]+\.(lang|(?:ffi\.)?lean|c)", name):
                 raise ValueError(f"{where} duplicate or invalid filename {name}")
             start = start or where
             files[name] = body
@@ -63,6 +63,9 @@ def verify(compiler, native, page, files, stdin, expected, error):
         for module in page.parent.glob("*.lang"):
             if module.name not in files:
                 shutil.copyfile(module, cwd / module.name)
+                shadow = module.with_suffix(".ffi.lean")
+                if shadow.is_file() and shadow.name not in files:
+                    shutil.copyfile(shadow, cwd / shadow.name)
         args = ["main.lang"]
         for name, source in files.items():
             (cwd / name).write_text(source, encoding="utf-8")

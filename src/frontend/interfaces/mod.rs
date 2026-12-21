@@ -2,7 +2,6 @@
 //! Concrete calls use the same function bodies in every backend. The generic
 //! definition is also checked with opaque operation signatures.
 mod annotations;
-mod build;
 mod callable_values;
 mod calls;
 mod constructors;
@@ -20,6 +19,7 @@ mod specializations;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::ast::*;
+use crate::frontend::build::{self, expr_path};
 use crate::frontend::token::PrimitiveType;
 use crate::ids::Span;
 pub use navigation::Navigation;
@@ -64,18 +64,6 @@ fn reference(mutable: bool, inner: Type) -> Type {
         },
         span,
     )
-}
-fn expr_path(name: &str, span: Span) -> Expr {
-    Expr {
-        kind: ExprKind::Path(PathExpr {
-            segments: vec![PathExprSegment {
-                name: name.into(),
-                name_span: span,
-            }],
-            span,
-        }),
-        span,
-    }
 }
 fn set_callee(name: &str, args: Vec<Type>, span: Span) -> Expr {
     apply_type_arguments(expr_path(name, span), args, span)

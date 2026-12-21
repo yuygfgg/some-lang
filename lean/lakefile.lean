@@ -36,11 +36,11 @@ private def runtimeLinkArgs : Array String := run_io do
   let dir ← Lean.findSysroot
   return #["-Wl,-rpath," ++ (dir / "lib" / "lean").toString, "-lleanshared"]
 
--- The compiler builds SomeLang.Std from the source modules in std/.
--- Keep those generated modules on the search path without asking Lake
--- to resolve them as handwritten sources under SomeLang/.
+-- The compiler builds SDK proofs, FFI shadows and examples on demand.
+-- Lake only builds the shared proof tools and interpreter.
 private def coreRoots := #[
   `SomeLang.Aggregate, `SomeLang.Audit, `SomeLang.Bytes, `SomeLang.Compiler,
+  `SomeLang.FFI,
   `SomeLang.Float, `SomeLang.Host, `SomeLang.Machine, `SomeLang.Mir,
   `SomeLang.Numeric, `SomeLang.Proof, `SomeLang.Runtime, `SomeLang.Source,
   `SomeLang.Validate

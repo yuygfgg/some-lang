@@ -29,20 +29,53 @@ execute code on the build machine.
 
 ## Write a proof
 
-Run `some-lang proof init main.lang` to generate a companion file for
-the assertions in a new module. Use `some-lang proof add main.lang`
-after adding sites. Run `some-lang check main.lang` to verify the generated
-`by some_auto` proofs. The same tactic accepts a loop plan or a list
-of callee contracts. See [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search).
-See [proof templates](../docs/cli.md#proof-templates) for project entries.
+Every `proof_assert` covers visits from the executable entry. At each
+visit, the expression must finish with `true` in the same invocation.
+For a site in `f`, `f.entry` identifies the entry and `f.body` identifies
+the target function. A new caller can add visits.
+
+1. Run `some-lang proof init main.lang` to create companion files for
+   assertions and external declarations in the entry package.
+2. Run `some-lang proof list main.lang` to inspect external assumptions
+   and theorem names.
+3. Run `some-lang check main.lang` to verify the generated proofs.
+
+Use `some-lang proof add main.lang` after adding sites or external
+declarations. The command retains existing proofs and shadows.
+Both `add` and `list` flag older templates that
+describe a proof over all function inputs. A library with assertions
+needs an executable caller that instantiates each body. See
+[proof templates](../docs/cli.md#proof-templates) for project entries.
+
+The generated `some_auto` tactic checks legal schedules. A
+[cycle proof](SomeLang/Runtime/Assertion/Cycle.lean) can cover an infinite
+loop when the complete state repeats with no pending check and each step
+has a single runnable task. For a separate theorem over every function
+input, use an [explicit function binding](../docs/lean-mir.md#check-every-function-input).
+These sequential proofs can use loop plans or callee contracts.
+
+For external calls, the optional `model` block serves ownership analysis.
+For a C declaration in `device.lang`, the compiler automatically loads
+Lean shadows from `device.ffi.lean`. A generated shadow starts with
+`.unknown`, which permits all default ABI behavior. Check the file
+directly with `some-lang check device.ffi.lean`. Assertions in the same
+source module use a separate proof file, `device.lean`.
+
+The SDK supplies shadows for [descriptors](../std/runtime/task_abi.ffi.lean),
+[clocks](../std/time/time.ffi.lean) and [process queries](../std/os/os.ffi.lean).
+Use `some_lang refine` in the entry's `.ffi.lean` file to override an
+imported shadow for the program. A local selection in an assertion
+proof takes precedence for that file.
+Run `some-lang proof list main.lang` to review the selected assumptions.
+See [FFI proofs](../docs/lean-ffi.md) for the trust boundary.
 
 Start with [Chapter 15](../skills/some-lang/references/15-proofs.md).
-Use the [proof guide](../docs/lean-mir.md) for the exact propositions and
-the limits of each proof method.
+The [proof guide](../docs/lean-mir.md) describes each proposition and
+the limits of the proof rules.
 
 | Source | Proof | Property |
 | --- | --- | --- |
-| [Scalar](Tests/assertions/scalar.lang) | [Scalar proof](Tests/assertions/scalar.lean) | A guarded increment increases any byte. |
+| [Scalar](Tests/assertions/scalar.lang) | [Scalar proof](Tests/assertions/scalar.lean) | The call with 41 reaches a true check. The call with 255 returns before the site. |
 | [Loop](Tests/assertions/loop.lang) | [Loop proof](Tests/assertions/loop.lean) | Each iteration starts with an index inside its bounds. |
 | [Generic](Tests/assertions/generic.lang) | [Concrete instances](Tests/assertions/generic.lean) | Every instantiated body meets its obligation. |
 | [Closure](Tests/assertions/closure.lang) | [Closure proof](Tests/assertions/closure.lean) | Calls share a mutable capture. |
@@ -66,14 +99,14 @@ and [floating point](Examples/Floating.lean).
 
 The [root Lake project](../lakefile.lean) and the
 [compiler package](lakefile.lean) use the same library. This makes
-`SomeLang` available to proof files under both `lean/` and `std/`.
+`SomeLang` available to proof files in the workspace.
 If a window was open before you built the library, run **Restart Server**
 from the Lean 4 commands in the Command Palette.
 
 After a source change, run **some-lang: Check current source or proof**.
 To append missing theorems, run **some-lang: Create or update Lean proofs**
 with the saved `.lang` file active.
-For an assertion file, put `some_lang assertions` after `import SomeLang`.
+Put `some_lang assertions` after the imports and any local FFI refinements.
 The compiler makes the generated propositions available to the editor
 before it checks your first theorem. Restart the Lean file to reload them.
 You can omit the editor command for command-line builds.
@@ -91,11 +124,15 @@ some-lang check --proofs
 cargo test --release --locked --no-default-features --lib lean::compare
 ```
 
-The [standard library index](SomeLang/Std/README.md) links each theorem to
-its module. The compiler checks a library's proofs when the source imports
-that library. The first check can take several minutes. The second command
-also checks the examples, the proof audit and the Lean tests. The Rust tests
-compare executions on selected inputs.
+The first command checks the selected SDK's Lean modules. The second
+also checks the examples, the proof audit and the Lean tests. The Rust
+tests compare executions on selected inputs.
+
+The [example contract index](Examples/Contracts/README.md) links proofs
+for `/ascii`, `/bytes` and `/algorithm`. These examples build when you
+request them directly or import them in Lean. An ordinary some-lang
+import does not load them. To check one group, run
+`some-lang check lean/Examples/Contracts/Ascii.lean`.
 
 For an independent kernel replay after the proof build, run these commands.
 

@@ -716,9 +716,10 @@ impl Parser {
         } else {
             None
         };
-        let body = if self.prelude {
+        let default_model = foreign && self.at(&TokenKind::Semi);
+        let body = if self.prelude || default_model {
             let span = self.current().span;
-            self.expect(&TokenKind::Semi, "`;` after an intrinsic signature");
+            self.expect(&TokenKind::Semi, "`;` after a function signature");
             Block {
                 stmts: Vec::new(),
                 span,
@@ -729,7 +730,7 @@ impl Parser {
                 if matches!(&self.current().kind, TokenKind::Ident(word) if word == "model") {
                     self.bump();
                 } else {
-                    self.unexpected("an external function requires a `model` block");
+                    self.unexpected("expected `;` or a `model` block after the external signature");
                 }
             }
             self.parse_callable_body()
@@ -754,6 +755,7 @@ impl Parser {
                     symbol: name.clone(),
                     no_park,
                     no_affinity,
+                    default_model,
                 }),
                 name,
                 name_span,

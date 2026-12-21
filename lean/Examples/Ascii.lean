@@ -1,9 +1,9 @@
-import SomeLang.Std.Ascii.Scalar
+import Examples.Contracts.Ascii.Scalar
 
 /-! Compose two library contracts in a separately compiled caller. -/
 
 namespace SomeLang.Examples.Ascii
-open SomeLang.Proof SomeLang.Std.Ascii
+open SomeLang.Proof SomeLang.Examples.Contracts.Ascii
 
 -- ascii.lang:3:1
 -- fn canonical(b: u8) -> u8

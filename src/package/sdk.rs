@@ -146,6 +146,41 @@ impl Sdk {
         })
     }
 
+    /// Include private runtime bindings as well as public SDK exports.
+    pub(crate) fn shadow_files(&self) -> io::Result<Vec<PathBuf>> {
+        if let Some(bundle) = self.bundled(&self.root) {
+            return Ok(bundle
+                .files
+                .iter()
+                .filter(|(name, _)| name.ends_with(".ffi.lean"))
+                .map(|(name, _)| self.root.join(name))
+                .collect());
+        }
+        let mut queue = vec![self.root.clone()];
+        let mut files = Vec::new();
+        while let Some(path) = queue.pop() {
+            for item in std::fs::read_dir(path)? {
+                let item = item?;
+                let kind = item.file_type()?;
+                let name = item.file_name();
+                if name.as_encoded_bytes().starts_with(b".") || name == "build" {
+                    continue;
+                }
+                if kind.is_dir() {
+                    queue.push(item.path());
+                } else if (kind.is_file() || kind.is_symlink())
+                    && name.as_encoded_bytes().ends_with(b".ffi.lean")
+                {
+                    // Keep the declaration's companion name. The shadow
+                    // loader validates the target without traversing links.
+                    files.push(item.path());
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
     pub fn has_file(&self, path: &Path) -> io::Result<bool> {
         match self.bundled(path) {
             Some(bundle) => Ok(bundle.contains(path)),

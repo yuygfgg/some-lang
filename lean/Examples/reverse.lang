@@ -1,4 +1,4 @@
-import ../../std/algorithm/Proof/reverse;
+import ./Contracts/Algorithm/reverse;
 
 fn reverse_window(data: &mut [u8], start: usize, stop: usize) -> void {
     reverse_bytes(&mut data[start..stop]);

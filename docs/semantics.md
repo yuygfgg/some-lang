@@ -519,7 +519,7 @@ to the same higher-order function can choose different stacks when they
 supply different callbacks. Both calls use the same callable ABI and body.
 
 Generator resume, unknown targets, and external C calls default to MayPark.
-An `extern "C" fn` declaration can use `no_park` before its `model` block.
+An `extern "C" fn` declaration can use `no_park` after its result type.
 The binding author then guarantees that the opaque implementation cannot park
 the current task. The call qualifies as NoPark only if its model also proves
 NoPark, including nested calls, callbacks, and cleanup. A synchronous C
@@ -534,14 +534,27 @@ or the conservative interpretation of existing parameter contracts at a trusted
 foreign boundary. Section 8.6 specifies the opaque generator defaults and the
 obligations of foreign implementations.
 
-A source `extern "C" fn` supplies a `model` block. Analysis treats the block as
-the function body, including calls through callback parameters, branches,
-scope exits and drops. A reachable `model_unknown::<T>()` supplies an unknown
-value of the given scalar or foreign handle type. Each evaluation can give a
-different value. For example, a model that calls a callback while a fresh
+A source `extern "C" fn` can end with a semicolon. The checker then uses
+the following default ownership model.
+
+- Each result can be any value of the declared scalar or handle type.
+- Each byte in a writable slice can change independently. The shim cannot
+  change the slice length or write beyond its bounds.
+- A shim can call any callback zero or more times, in any order. Each call
+  supplies unknown values of the declared parameter types. The checker
+  carries the state of each closure across invocations.
+
+An explicit `model` block replaces the default. Analysis treats the block
+as the function body, including calls through callback parameters,
+branches, scope exits and drops. A reachable `model_unknown::<T>()` supplies
+an unknown value of the given scalar or foreign handle type. Each evaluation
+can give a different value. For example, a model that calls a callback while a fresh
 unknown Boolean is true represents zero or more calls. A model that calls it
 once promises a single call on that path. A constant success code promises
 that callers can discard the failure branch.
+
+Neither model executes at run time or defines a Lean implementation.
+The compiler rejects `proof_assert` in models, including nested closures.
 
 The binding author must cover every behavior of the C implementation that
 the resource checker can observe. The checker verifies the model and its use

@@ -48,8 +48,17 @@
       }
     },
     {
+      "begin": "\\bextern\\b",
+      "beginCaptures": { "0": { "name": "keyword.other.some-lang" } },
+      "end": "(?=[;{])",
+      "patterns": [
+        { "name": "storage.modifier.some-lang", "match": "\\b(?:no_park|no_affinity)(?=\\s*;)" },
+        { "include": "$self" }
+      ]
+    },
+    {
       "name": "keyword.other.some-lang",
-      "match": "\\b(as|drop|dyn|enum|export|extern|fn|gen|impl|import|interface|let|move|mut|proof_assert|struct|unsafe|vacant|with)\\b"
+      "match": "\\b(as|drop|dyn|enum|export|fn|gen|impl|import|interface|let|move|mut|proof_assert|struct|unsafe|vacant|with)\\b"
     },
     {
       "name": "storage.modifier.some-lang",

@@ -93,8 +93,10 @@ must also be available when the program runs.
 | `some-lang run examples/println.lang` | Check the program and execute it in the Rust interpreter. |
 | `some-lang run --interpreter lean lean/Tests/assertions/main.lang` | Check the program and execute pure MIR in the embedded Lean interpreter. |
 | `some-lang check lean/Examples/Count.lean` | Check the named Lean file with the compiler's MIR bindings. |
-| `some-lang proof show lean/Tests/assertions/loop.lang` | Preview a [Lean proof template](#proof-templates) for each assertion in the file. |
-| `some-lang check --std` | Check the standard library contracts and build reusable Lean modules. |
+| `some-lang check std/os/os.ffi.lean` | Check the Lean shadows against the C declarations in `std/os/os.lang`. |
+| `some-lang proof show lean/Tests/assertions/loop.lang` | Preview [Lean proof templates](#proof-templates) for the selected program. |
+| `some-lang check --std` | Build and check the selected SDK's Lean modules. |
+| `some-lang check lean/Examples/Contracts.lean` | Check the [example contracts](../lean/Examples/Contracts/README.md) for standard library functions. |
 | `some-lang check --proofs` | Check the standard library, proof examples and Lean tests. |
 | `some-lang build examples/println.lang -o app` | Check the program and write a native executable. |
 | `some-lang dump expanded examples/rule90.lang` | Show the entry module after expansion, before type checking the generated code. |
@@ -121,11 +123,13 @@ own storage checks. `--no-run-checks` controls the Rust interpreter.
 The compiler checks each [proof file](lean-mir.md) next to a loaded source
 module. A missing proof for `proof_assert` stops compilation. An invalid
 proof file also stops compilation when the module contains no assertions.
-The first use of a standard library module with proofs can take several
-minutes. Use `some-lang check --std` to build the checked modules in advance.
-The compiler reuses them on later runs. A custom `--std-root` selects a
-separate cache for that SDK.
 Proof files can execute Lean code on the host. Use trusted projects.
+
+Use `some-lang check --std` to build the selected SDK's proof modules
+in advance. A custom `--std-root` selects a separate cache for that SDK.
+The example contracts for `/ascii`, `/bytes` and `/algorithm` are separate
+Lean modules. An ordinary some-lang import does not load them. Import
+the relevant `Examples.Contracts` module in Lean to reuse a proof.
 
 Use `--meta-checks` to enable runtime ownership checks during expansion.
 The Rust interpreter checks the target program by default. With `run`,
@@ -134,17 +138,40 @@ bounds checks, arithmetic checks, and instruction limits still apply.
 
 ## Proof templates
 
+The `proof` commands generate two kinds of files beside the source.
+
+| Source content in `device.lang` | Companion | Purpose |
+| --- | --- | --- |
+| `proof_assert` sites | `device.lean` | Prove each site in the selected program. |
+| External functions | `device.ffi.lean` | Specify the behavior of each external function for Lean. |
+
+A module can have both companions. The compiler loads the shadow file
+automatically when the program uses the external declarations.
+
+Each `proof_assert` covers all visits from the selected executable entry.
+For a site in a library, select a program that calls the function.
+Checking a site without an executable entry or a concrete instance of
+the body in the graph produces `P002`. For a library that has
+only [explicit function contracts](lean-mir.md#prove-a-separate-function-contract),
+use `some-lang check lib.lean` directly.
+
 | Command | Effect |
 | --- | --- |
-| `some-lang proof init main.lang` | Create `main.lean`. Refuse to overwrite an existing file. |
-| `some-lang proof add main.lang` | Append missing theorems. Create the file if it does not exist. |
-| `some-lang proof list main.lang` | List source positions, declaration status and theorem names. |
-| `some-lang proof show main.lang` | Print a fresh template to standard output. Ignore the current proof file. |
+| `some-lang proof init main.lang` | Create the companions. Refuse to overwrite any existing target. |
+| `some-lang proof add main.lang` | Append missing theorems and shadows. Create missing files. |
+| `some-lang proof list main.lang` | List declaration status, external assumptions and any calls that end the proof prefix. |
+| `some-lang proof show main.lang` | Print fresh templates. The assertion preview uses the available shadow files and ignores local overrides in existing assertion proofs. |
 
-With a source path, these commands select one file. With a project entry,
-they select the modules in the entry package that the program loads.
-Dependencies keep their own proof files. Use the project entry for a
-generic function that needs a concrete caller.
+The generator selects loaded modules in the entry package. For example,
+`proof init main.lang` creates
+`helper.lean` if `main.lang` imports `./helper` and the helper contains
+assertions. If `helper.lang` declares an external function, the same
+command also creates `helper.ffi.lean`. Dependencies supply their own
+proofs and shadows. The template commands leave dependency files and
+imported SDK modules unchanged. The `list` command also reports assertions
+in dependencies and the specifications that their proofs use.
+
+Select the same executable entry for generation and verification.
 
 ```sh
 some-lang proof list --manifest-path some.toml --entry app
@@ -152,17 +179,56 @@ some-lang proof add --manifest-path some.toml --entry app
 some-lang check --manifest-path some.toml --entry app
 ```
 
-Each new theorem starts with `by some_auto`. The generator skips files
-without assertion sites and preserves existing declarations. If a site
-moves, review the matching theorem and its comments.
-The `list` and `add` commands elaborate existing Lean files. Run these
-commands only in trusted projects.
+Each new theorem starts with `by some_auto`. For external calls, the
+template gives each theorem an elaboration budget of 1,800,000 Lean
+heartbeats. The budget does not change the number of execution steps
+that the proof must cover. Each generated shadow uses
+`.unknown` and adds no assumptions about the result or progress of the
+external call. If a site moves, review the matching theorem and its comments.
+The `list` and `add` commands elaborate existing Lean files and flag
+old templates whose comments describe all function inputs.
+To keep that guarantee, [check every function input](lean-mir.md#check-every-function-input).
+Run these commands only in trusted projects.
 
 `missing` means the file lacks a declaration. `conflict` means the name has
 the wrong type or declaration kind. `unfinished` marks a theorem with an
 incomplete proof term. `declared` indicates a matching declaration.
 Run `some-lang check` to verify proofs and audit their dependencies.
 See [program proofs](lean-mir.md#require-a-proof) for an example.
+
+### Generate and check foreign function shadows
+
+A module with C declarations and no assertions can generate shadows
+without a `main` function. A direct check of a Lean companion uses
+the nearest package manifest to resolve imports of its source module.
+Run these commands in the directory of a standalone module.
+
+```sh
+some-lang proof show device.lang
+some-lang proof init device.lang
+some-lang check device.ffi.lean
+some-lang proof list device.lang
+```
+
+If the file already exists, use `some-lang proof add device.lang` to
+append new declarations. To update a local SDK binding, select its
+source directly. Use `--std-root` when the checkout differs from the
+bundled SDK. For example, run
+`some-lang proof add --std-root std std/runtime/task_abi.lang`
+from the repository root.
+
+The ownership checker uses the external declaration's optional `model`.
+For proofs, `unconstrained` permits the default ABI behavior. A
+`trusted` entry names the selected Lean specification. Use
+`main.ffi.lean` next to the executable entry to override a dependency's
+specification throughout the program. A local
+`some_lang refine` before `some_lang assertions` can override the
+declaration's specification for one proof file. Run
+`some-lang proof list main.lang` to review the effective assumptions
+under the caller's `.lean` heading. The origin identifies the proof file,
+the entry, the declaration or an imported Lean module. The declaration's
+`.ffi.lean` section shows the shared specification.
+See [FFI proofs](lean-ffi.md).
 
 ## Files and projects
 

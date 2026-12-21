@@ -30,9 +30,8 @@ impl LayoutPath {
     }
 }
 
-// Ranges lower to bounds and loop counters. A foreign handle requires an
-// external producer, which capture rejects. Either name can still occur in
-// the element type of an empty collection or in an inactive variant.
+// Neither a range nor an external handle contains ordinary source fields.
+// Only an external call can introduce an opaque pointer into a proof.
 fn has_no_constructor(defs: &Definitions, definition: TypeDefId) -> bool {
     matches!(
         defs.type_def(definition).map(|d| &d.kind),
@@ -369,7 +368,15 @@ impl Layouts {
                 } => {
                     let builtin = defs.type_def(definition).and_then(|d| d.builtin());
                     if has_no_constructor(defs, definition) || self.type_only.contains(&id) {
-                        resources.push(lean::resource(nat(values.len()), lean::type_only()));
+                        let kind = if defs
+                            .type_def(definition)
+                            .is_some_and(|d| d.kind == TypeDefKind::ForeignHandle)
+                        {
+                            lean::foreign_handle()
+                        } else {
+                            lean::type_only()
+                        };
+                        resources.push(lean::resource(nat(values.len()), kind));
                         values.push(lean::layout_enum(
                             nat(definition.index()),
                             list(std::iter::empty()),

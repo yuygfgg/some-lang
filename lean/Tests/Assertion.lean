@@ -173,14 +173,14 @@ end AssertionTests
 namespace SomeLang.Runtime.AssertionTests
 open Assertion SomeLang.Proof
 
-private def proof (value : Bool) : Program where
+private def proof (value : Bool) (finish : Term := .abort) : Program where
   entry := 0
   layouts := []
   bodies := [{
     locals := [⟨.unit, .returnValue⟩]
     entry := 0
     returnLocal := 0
-    blocks := [⟨[.proofStart 0, .proofAssert 0 (.constant (.bool value))], .abort⟩]
+    blocks := [⟨[.proofStart 0, .proofAssert 0 (.constant (.bool value))], finish⟩]
   }]
 
 example : Runtime.AssertionHolds (proof true) 0 := by mir_assert
@@ -193,6 +193,15 @@ example : Runtime.AssertionHoldsAt (proof true) 0 0 := by
 example : inspect (proof true) 0 0 2 = some .exhausted := by decide +kernel
 
 example : inspect (proof false) 0 0 3 = some (.failed (.assertionFailed 0)) := by decide +kernel
+
+-- The check succeeds after two steps. Only the third step restores the
+-- complete initial state and proves all future iterations.
+example : Runtime.AssertionHoldsAt (proof true (.goto 0)) 0 0 := by
+  fail_if_success mir_assert fuel 2
+  mir_assert fuel 3
+
+example (world : FFI.World) : Runtime.AssertionHoldsAt (proof true (.goto 0)) 0 0 world := by
+  mir_assert fuel 3
 
 private def onEntry (v : Bool) : State :=
   match init (proof v) [] with
@@ -212,7 +221,7 @@ example : ¬Runtime.AssertionHolds (proof false) 0 := by
   have initOk : init (proof false) [] = .running (onEntry false) := rfl
   rw [initOk] at start
   cases start
-  obtain ⟨t, move, must⟩ := visits _ .refl none trivial 0 rfl
+  obtain ⟨t, move, must⟩ := (visits _ .refl none trivial).2 0 rfl
   have moved : step (onEntry false) = .running atCheck := rfl
   rw [moved] at move
   cases move

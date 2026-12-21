@@ -65,8 +65,8 @@ def observe (body site : Nat) (s : State) : Event :=
     | some (.proofAssert id arg) =>
       if id != site then .other else
       match s.condition arg with
-      | .ok true => .passed f.id
-      | _ => .other
+      | .ok b => if b then .passed f.id else .other
+      | .error _ => .other
     | _ => .other
 
 def event (body site : Nat) (s : State) : Option Nat → Event
@@ -118,7 +118,19 @@ def MustFinish (body site activation : Nat) (s : State) : Prop :=
     ∃ k, atTime body site s σ k = .passed activation ∧
       ∀ j < k, atTime body site s σ j ≠ .start activation
 
+/-- Only a program outcome can prevent a later visit. An invalid MIR
+edge, an interpreter invariant failure or a malformed shadow must never
+serve as a proof that the program cannot reach an assertion. -/
+def validStop : Outcome → Bool
+  | .returned .. | .failed _ (.abort _) | .failed _ .stalled | .failed _ (.assertionFailed _) => true
+  | .failed .. => false
+
+def ValidStep : Status → Prop
+  | .stopped o => validStop o = true
+  | .running _ => True
+
 def Accepted (body site : Nat) (s : State) (choice : Option Nat) : Prop :=
+  ValidStep (step s choice) ∧
   ∀ activation, event body site s choice = .start activation →
     ∃ t, step s choice = .running t ∧ MustFinish body site activation t
 
@@ -228,7 +240,7 @@ private theorem select_current {task : TaskInfo} (found : s.extra.tasks.get? s.e
 
 def choices (s : State) : List (Option Nat) := none :: s.extra.ready.toList.map some
 
-private theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoice s choice) :
+theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoice s choice) :
     ∃ c ∈ choices s, step s choice = step s c ∧ event body site s choice = event body site s c := by
   cases choice with
   | none => exact ⟨none, by simp [choices], rfl, rfl⟩
@@ -247,10 +259,47 @@ private theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoi
       exact ⟨some id, queued pending, rfl, rfl⟩
     exact ⟨some id, queued legal, rfl, rfl⟩
 
-private def track (pending : List Nat) : Event → Option (List Nat)
+def track (pending : List Nat) : Event → Option (List Nat)
   | .start id => if id ∈ pending then none else some (id :: pending)
   | .passed id => some (pending.erase id)
   | .other => some pending
+
+/-- The current event advances the pending checks. Every check still
+pending after this step has a finite completion in its own activation. -/
+def Tracks (body site : Nat) (pending : List Nat) (s : State) (choice : Option Nat) : Prop :=
+  ∃ owed, track pending (event body site s choice) = some owed ∧
+    ∀ id ∈ owed, ∃ t, step s choice = .running t ∧ MustFinish body site id t
+
+theorem Tracks.accepted {pending : List Nat} {choice : Option Nat}
+    (h : Tracks body site pending s choice) (safe : ValidStep (step s choice)) :
+    Accepted body site s choice := by
+  obtain ⟨_, record, finish⟩ := h
+  refine ⟨safe, ?_⟩
+  intro id start
+  rw [start, track] at record
+  split at record <;> try contradiction
+  cases record
+  exact finish id (by simp)
+
+theorem MustFinish.ofTrack {pending : List Nat} (active : activation ∈ pending)
+    (next : ∀ choice, LegalChoice s choice → Tracks body site pending s choice) :
+    MustFinish body site activation s := by
+  apply MustFinish.ofStep
+  intro choice legal
+  obtain ⟨_, record, finish⟩ := next choice legal
+  cases observed : event body site s choice <;> rw [observed, track] at record
+  · split at record <;> try contradiction
+    rename_i fresh
+    cases record
+    exact .inr ⟨fun eq => fresh ((Event.start.inj eq).symm ▸ active),
+      finish _ (List.mem_cons_of_mem _ active)⟩
+  · rename_i other
+    cases record
+    by_cases eq : activation = other
+    · exact .inl (by rw [eq])
+    exact .inr ⟨by simp, finish _ ((List.mem_erase_of_ne eq).mpr active)⟩
+  · cases record
+    exact .inr ⟨by simp, finish _ active⟩
 
 inductive Issue where
   | initialization
@@ -264,87 +313,97 @@ private def interrupted : Outcome → Issue
   | .returned .. => .earlyReturn
   | .failed _ f => .failed f
 
+-- A single runnable task needs no continuation to search for a second
+-- choice. Keep that path tail recursive when the next step is symbolic.
+private def search (s : State) (visit : Option Nat → Option Issue) : Option Issue :=
+  match s.extra.ready.toList with
+  | [] => visit none
+  | _ :: _ => (choices s).findSome? visit
+
+private theorem search_eq (s : State) (visit : Option Nat → Option Issue) :
+    search s visit = (choices s).findSome? visit := by
+  unfold search
+  split
+  · rename_i empty
+    cases h : visit none <;> simp [choices, empty, h]
+  · rfl
+
 /-- Explore each possible next dispatch. The bound must cover every path
 to a stop. A timeout, a duplicate visit, or an unfinished evaluation fails
 the check. The general assertion does not require this bound. -/
 def scan (body site : Nat) : Nat → List Nat → Status → Option Issue
-  | _, pending, .stopped o => if pending.isEmpty then none else some (interrupted o)
+  | _, pending, .stopped o =>
+    if pending.isEmpty && validStop o then none else some (interrupted o)
   | 0, _, .running _ => some .exhausted
   | n + 1, pending, .running u =>
-    (choices u).findSome? fun choice =>
+    search u fun choice =>
       match track pending (event body site u choice) with
       | none => some .reentry
       | some next => scan body site n next (step u choice)
 
-def inspect (p : Program) (body site fuel : Nat) : Option Issue :=
-  match init p [] with
+def inspect (p : Program) (body site fuel : Nat) (world : FFI.World := {}) : Option Issue :=
+  match init p [] world with
   | .running s => scan body site fuel [] (.running s)
   | .stopped _ => some .initialization
 
 private def Checked (body site : Nat) (pending : List Nat) : Status → Prop
-  | .stopped _ => pending = []
+  | .stopped o => pending = [] ∧ ValidStep (.stopped o)
   | .running u => Visits body site u ∧ ∀ id ∈ pending, MustFinish body site id u
 
 private theorem follow {pending : List Nat} {status : Status}
     (checked : Checked body site pending status) (owed : activation ∈ pending) :
     ∃ u, status = .running u ∧ MustFinish body site activation u := by
   cases status with
-  | stopped _ =>
-    change pending = [] at checked
-    simp [checked] at owed
+  | stopped _ => simp [checked.1] at owed
   | running u => exact ⟨u, rfl, checked.2 activation owed⟩
+
+private theorem stop_checked {n : Nat} {pending : List Nat} {o : Outcome}
+    (valid : scan body site n pending (.stopped o) = none) :
+    Checked body site pending (.stopped o) := by
+  rw [scan] at valid
+  split at valid
+  · rename_i safe
+    simpa [Checked, ValidStep] using safe
+  · contradiction
 
 private theorem scanned {fuel : Nat} {pending : List Nat} {status : Status}
     (valid : scan body site fuel pending status = none) : Checked body site pending status := by
   induction fuel generalizing pending status with
   | zero =>
     cases status with
-    | stopped => cases pending <;> first | rfl | contradiction
+    | stopped => exact stop_checked valid
     | running => contradiction
   | succ n ih =>
     cases status with
-    | stopped => cases pending <;> first | rfl | contradiction
+    | stopped => exact stop_checked valid
     | running u =>
       have next (choice) (legal : LegalChoice u choice) :
           ∃ owed, track pending (event body site u choice) = some owed ∧
             Checked body site owed (step u choice) := by
         obtain ⟨c, hc, move, seen⟩ := cover body site legal
         rw [move, seen]
-        rw [scan] at valid
+        rw [scan, search_eq] at valid
         have accepted := List.findSome?_eq_none_iff.mp valid c hc
         cases record : track pending (event body site u c) with
         | none => simp [record] at accepted
         | some owed =>
           exact ⟨owed, rfl, ih (by simpa [record] using accepted)⟩
-      refine ⟨Visits.ofStep ?_, ?_⟩
-      · intro choice legal
-        obtain ⟨owed, recorded, continued⟩ := next choice legal
-        constructor
-        · intro id start
-          rw [start, track] at recorded
-          split at recorded <;> try contradiction
-          cases recorded
-          exact follow continued (by simp)
-        · intro v move
-          rw [move] at continued
-          exact continued.1
-      · intro id active
-        apply MustFinish.ofStep
-        intro choice legal
-        obtain ⟨owed, recorded, continued⟩ := next choice legal
-        cases observed : event body site u choice <;> rw [observed, track] at recorded
-        · split at recorded <;> try contradiction
-          rename_i fresh
-          cases recorded
-          exact .inr ⟨fun eq => fresh ((Event.start.inj eq).symm ▸ active),
-            follow continued (List.mem_cons_of_mem _ active)⟩
-        · rename_i other
-          cases recorded
-          by_cases eq : id = other
-          · exact .inl (by rw [eq])
-          exact .inr ⟨by simp, follow continued ((List.mem_erase_of_ne eq).mpr active)⟩
-        · cases recorded
-          exact .inr ⟨by simp, follow continued active⟩
+      have tracked (choice) (legal : LegalChoice u choice) : Tracks body site pending u choice := by
+        obtain ⟨owed, record, checked⟩ := next choice legal
+        exact ⟨owed, record, fun _ active => follow checked active⟩
+      refine ⟨Visits.ofStep ?_, fun _ active => .ofTrack active tracked⟩
+      intro choice legal
+      obtain ⟨_, _, continued⟩ := next choice legal
+      constructor
+      · apply (tracked choice legal).accepted
+        cases moved : step u choice with
+        | running => trivial
+        | stopped =>
+          rw [moved] at continued
+          exact continued.2
+      · intro v move
+        rw [move] at continued
+        exact continued.1
 
 end Assertion
 
@@ -353,20 +412,20 @@ open Assertion
 /-- Check a site in its calling program. The input universe must be
 inhabited, every legal input must install successfully, and every reachable
 start must complete in the activation that started the evaluation. -/
-structure AssertionHoldsAt (p : Program) (body site : Nat) : Prop where
+structure AssertionHoldsAt (p : Program) (body site : Nat) (world : FFI.World := {}) : Prop where
   present : existsStart p body site = true
   independent : ∀ t ∈ parameterTypes p, Independent p t
   inhabited : ∃ args, Arguments p args
-  check : ∀ args, Arguments p args → ∃ s, init p args = .running s ∧ Visits body site s
+  check : ∀ args, Arguments p args → ∃ s, init p args world = .running s ∧ Visits body site s
 
 /-- Specialize to an assertion in the entry body. -/
 abbrev AssertionHolds (p : Program) (site : Nat) : Prop := AssertionHoldsAt p p.entry site
 
-theorem AssertionHoldsAt.noArgs {p : Program} {body site : Nat} {s : State}
-    (start : init p [] = .running s) (checked : Visits body site s)
+theorem AssertionHoldsAt.noArgs {p : Program} {body site : Nat} {s : State} {world : FFI.World}
+    (start : init p [] world = .running s) (checked : Visits body site s)
     (empty : parameterTypes p = [] := by rfl)
     (present : existsStart p body site = true := by rfl) :
-    AssertionHoldsAt p body site := by
+    AssertionHoldsAt p body site world := by
   refine ⟨present, by simp [empty], ⟨[], by simp [Arguments, empty]⟩, ?_⟩
   intro args h
   have eq := h.1
@@ -376,14 +435,19 @@ theorem AssertionHoldsAt.noArgs {p : Program} {body site : Nat} {s : State}
 
 /-- Prove a concrete program from a parameterless entry. An invalid
 initialization fails this rule before any instructions can be checked. -/
-theorem AssertionHoldsAt.ofScan {p : Program} {body site : Nat} (fuel : Nat)
-    (valid : inspect p body site fuel = none)
+theorem AssertionHoldsAt.ofScan {p : Program} {body site : Nat} {world : FFI.World} (fuel : Nat)
+    (valid : inspect p body site fuel world = none)
     (empty : parameterTypes p = [] := by rfl)
     (present : existsStart p body site = true := by rfl) :
-    AssertionHoldsAt p body site := by
+    AssertionHoldsAt p body site world := by
   unfold inspect at valid
-  cases start : init p [] <;> rw [start] at valid
+  cases start : init p [] world <;> rw [start] at valid
   · exact .noArgs start (scanned valid).1 empty present
   · contradiction
+
+/-- The external environment may choose a new result at each interaction.
+Quantification includes the progress choices of every partial call. -/
+def AssertionHoldsWith (p : Program) (body site : Nat) (bindings : FFI.Bindings) : Prop :=
+  ∀ oracle : FFI.Oracle, AssertionHoldsAt p body site { bindings, oracle }
 
 end SomeLang.Runtime

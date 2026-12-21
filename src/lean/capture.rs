@@ -12,14 +12,17 @@ use crate::mir::{
 };
 use crate::runtime::RuntimeProgram;
 use crate::source::SourceMap;
-use crate::types::{Definitions, FloatType, IntType, RefMode, TypeKind, TypeSubstitution};
+use crate::types::ffi::{ForeignParam, ForeignSignature};
+use crate::types::{
+    Definitions, FloatType, IntType, RefMode, TypeKind, TypeSubstitution, ValueDef,
+};
 use crate::CompiledProgram;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
 
-fn display_name((prefix, name): (&str, &str)) -> String {
+pub(super) fn display_name((prefix, name): (&str, &str)) -> String {
     if prefix.is_empty() {
         return name.to_owned();
     }
@@ -101,6 +104,27 @@ pub fn compile(
     runtime: &mut RuntimeProgram,
     root: BodyId,
 ) -> Result<Captured> {
+    build(program, runtime, root, false)
+}
+
+pub fn compile_for_proof(
+    program: &CompiledProgram,
+    runtime: &mut RuntimeProgram,
+    root: BodyId,
+) -> Result<Captured> {
+    build(program, runtime, root, true)
+}
+
+fn build(
+    program: &CompiledProgram,
+    runtime: &mut RuntimeProgram,
+    root: BodyId,
+    proof: bool,
+) -> Result<Captured> {
+    let externals: BTreeMap<_, _> = program
+        .foreign_functions()
+        .map(|(id, binding, def)| (id, (binding.symbol.as_str(), def)))
+        .collect();
     let mut graph = Graph {
         program: runtime,
         sources: &program.sources,
@@ -129,7 +153,16 @@ pub fn compile(
                 .map(display_name)
                 .unwrap_or_else(|| id.to_string())
         };
-        let (code, info) = graph.body(body, &bindings, &name)?;
+        let (code, info) = if let Some(&(symbol, def)) = externals.get(&id) {
+            if !proof {
+                return Err(format!(
+                    "cannot execute a foreign implementation in Lean: {name}"
+                ));
+            }
+            graph.external(symbol, def, &name)?
+        } else {
+            graph.body(body, &bindings, &name)?
+        };
         bodies.push(code);
         sources.push(info);
         // A closure can contain assertions even when no call reaches it.
@@ -254,6 +287,23 @@ impl Graph<'_> {
                     .ok_or("concrete call graph exceeds the specialization budget")?;
             }
             let body = bodies.get(&id).ok_or_else(|| format!("missing {id}"))?;
+            if self.program.is_foreign_body(id) {
+                // A callback that returns never can flow into a wider ABI
+                // parameter. Link both signatures even when the wider one
+                // occurs only here. Ignore the ownership model's instructions.
+                let signature = self
+                    .program
+                    .signatures
+                    .get(body.signature)
+                    .ok_or("missing foreign signature")?;
+                for param in &signature.parameters {
+                    let ty = param.passing_type;
+                    if matches!(self.program.types.resolve(ty), TypeKind::Function(_)) {
+                        visited_types.insert(ty);
+                    }
+                }
+                continue;
+            }
             // Every produced aggregate has either local storage (including
             // parameters and call results) or a projected construction site.
             // Copy, move and handle operations transfer existing values.
@@ -430,17 +480,50 @@ impl Graph<'_> {
         format!("{file}:{line}:{column}: {message}")
     }
 
+    /// Capture only the declared ABI and callback targets. None of the
+    /// instructions in an ownership model can enter an assertion theorem.
+    fn external(
+        &mut self,
+        symbol: &str,
+        def: &ValueDef,
+        name: &str,
+    ) -> Result<(Owned<lean::Body>, Owned<lean::BodyInfo>)> {
+        let signature = ForeignSignature::from_value(&self.program.types, self.definitions, def)?;
+        let mut types = Vec::new();
+        let mut callbacks = Vec::new();
+        for (i, param) in signature.parameters.iter().enumerate() {
+            let ty = def.params[i].ty;
+            types.push(self.layouts.ty(&self.program.types, ty)?);
+            if matches!(param, ForeignParam::Callback { .. }) {
+                callbacks.push(lean::ffi_targets(
+                    nat(i),
+                    self.targets(ty, &TypeSubstitution::new())?,
+                ));
+            }
+        }
+        let body = lean::ffi_body(
+            string(symbol),
+            super::foreign::signature(&signature),
+            list(callbacks.into_iter()),
+            list(types.into_iter()),
+            self.layouts.ty(&self.program.types, def.result)?,
+        );
+        let info = lean::body_info(
+            string(name),
+            list(std::iter::empty()),
+            list(std::iter::empty()),
+            list(std::iter::empty()),
+            list(std::iter::empty()),
+        );
+        Ok((body, info))
+    }
+
     fn body(
         &mut self,
         body: &TypedBody,
         bindings: &TypeSubstitution,
         name: &str,
     ) -> Result<(Owned<lean::Body>, Owned<lean::BodyInfo>)> {
-        if self.program.is_foreign_body(body.id) {
-            return Err(format!(
-                "cannot prove a foreign implementation from its model: {name}"
-            ));
-        }
         if !matches!(
             body.kind,
             BodyKind::Function | BodyKind::Closure | BodyKind::Generator

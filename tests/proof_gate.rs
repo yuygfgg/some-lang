@@ -101,6 +101,39 @@ fn an_imported_module_without_assertions_still_checks_its_proof_file() {
 }
 
 #[test]
+fn only_calls_reachable_from_the_entry_contribute_visits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.lean"),
+        r#"import SomeLang
+open SomeLang SomeLang.Proof
+example : verify.assertion0 = Runtime.AssertionHoldsAt verify verify.body 0 := rfl
+example : verify.entry ≠ verify.body := by decide
+theorem verify.assertion0_proof : verify.assertion0 := by some_auto
+"#,
+    )
+    .unwrap();
+
+    // Acquiring a resource after the check must not change the proof entry.
+    // Changing only the caller can break the proof.
+    for suffix in ["", "let _ = atomic(false);"] {
+        let source = format!(
+            "fn verify(flag: bool) -> void {{ proof_assert(flag); {suffix} }}
+             fn main() -> void {{ verify(true); if (false) {{ verify(false); }} }}"
+        );
+        fs::write(dir.join("main.lang"), &source).unwrap();
+        accept(cli(dir, &["check", "main.lang"]));
+        fs::write(
+            dir.join("main.lang"),
+            source.replace("if (false)", "if (true)"),
+        )
+        .unwrap();
+        reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+    }
+}
+
+#[test]
 fn uncalled_closures_still_have_a_concrete_assertion_site() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -197,17 +230,52 @@ fn each_proof_sees_the_function_in_its_own_source_module() {
     fs::write(dir.join("b.lean"), theorem).unwrap();
     accept(cli(dir, &["check", "main.lang"]));
 
-    // The constant call in main cannot narrow a universal Boolean input.
+    // Both modules use the same name and site number. The selected entry
+    // reaches the second module's check with true, then with false.
     fs::write(
         dir.join("b.lang"),
         "export fn twice(x: bool) -> bool { proof_assert(x); x }",
     )
     .unwrap();
-    reject(cli(dir, &["check", "main.lang"]), "P002", "unsolved goals");
+    accept(cli(dir, &["check", "main.lang"]));
+    fs::write(
+        dir.join("main.lang"),
+        "import ./a as a; import ./b as b;
+         fn main() -> void { let _ = a::twice(42); let _ = b::twice(false); }",
+    )
+    .unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
 }
 
 #[test]
-fn checking_a_library_proof_requires_its_own_and_imported_assertions() {
+fn a_library_checks_explicit_contracts_without_an_executable() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("lib.lang"),
+        "export fn same(x: bool) -> bool { x }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lib.lean"),
+        r#"import SomeLang
+open SomeLang SomeLang.Proof
+some_lang same function "same"
+theorem same_returns (x : Bool) : Returns same [.bool x] (.bool x) := by mir_vcg
+"#,
+    )
+    .unwrap();
+    accept(cli(dir, &["check", "lib.lean"]));
+    fs::write(
+        dir.join("lib.lang"),
+        "export fn same(x: bool) -> bool { true }",
+    )
+    .unwrap();
+    reject(cli(dir, &["check", "lib.lean"]), "P002", "unsolved goals");
+}
+
+#[test]
+fn the_entry_checks_assertions_in_imported_libraries() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -221,56 +289,67 @@ fn checking_a_library_proof_requires_its_own_and_imported_assertions() {
          export fn id(x: i64) -> i64 { proof_assert(x == x); helper::id(x) }",
     )
     .unwrap();
-    let proof = "import SomeLang\nopen SomeLang.Proof\n\
-                 example : id.assertion0 = AssertionHolds id.program 0 := rfl\n\
+    let proof = "import SomeLang\nopen SomeLang SomeLang.Proof\n\
+                 example : id.assertion0 = Runtime.AssertionHoldsAt id.program id.program.body 0 := rfl\n\
                  theorem id.assertion0_proof : id.assertion0 := by mir_assert\n";
     fs::write(dir.join("helper.lean"), proof).unwrap();
     fs::write(dir.join("lib.lean"), "import SomeLang\n").unwrap();
     reject(
         cli(dir, &["check", "lib.lean"]),
         "P002",
+        "needs a calling program",
+    );
+    fs::write(
+        dir.join("main.lang"),
+        "import ./lib; fn main() -> void { let _ = id(0); }",
+    )
+    .unwrap();
+    reject(
+        cli(dir, &["check", "main.lang"]),
+        "P002",
         "missing theorem id.assertion0_proof",
     );
     fs::write(dir.join("lib.lean"), proof).unwrap();
-    accept(cli(dir, &["check", "lib.lean"]));
+    accept(cli(dir, &["check", "main.lang"]));
     fs::write(
         dir.join("helper.lang"),
         "export fn id(x: i64) -> i64 { proof_assert(x > 0); x }",
     )
     .unwrap();
-    reject(cli(dir, &["check", "lib.lean"]), "P002", "unsolved goals");
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
 }
 
 #[test]
-fn an_uninstantiated_template_needs_a_calling_program() {
+fn every_source_assertion_needs_a_concrete_instance() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    fs::write(
-        dir.join("helper.lang"),
-        "export fn checked<T>(x: T) -> T { proof_assert(true); move x }",
-    )
-    .unwrap();
     fs::write(
         dir.join("helper.lean"),
         "import SomeLang\nopen SomeLang.Proof\n\
          theorem checked.assertion0_proof : checked.assertion0 := by mir_assert\n",
     )
     .unwrap();
-    reject(
-        cli(dir, &["check", "helper.lean"]),
-        "P002",
-        "needs a calling program",
-    );
     fs::write(
         dir.join("main.lang"),
         "import ./helper; fn main() -> void {}",
     )
     .unwrap();
-    reject(
-        cli(dir, &["check", "main.lang"]),
-        "P002",
-        "needs a concrete call",
-    );
+    for declaration in [
+        "export fn checked(x: i64) -> i64 { proof_assert(true); x }",
+        "export fn checked<T>(x: T) -> T { proof_assert(true); move x }",
+    ] {
+        fs::write(dir.join("helper.lang"), declaration).unwrap();
+        reject(
+            cli(dir, &["check", "helper.lean"]),
+            "P002",
+            "needs a calling program",
+        );
+        reject(
+            cli(dir, &["check", "main.lang"]),
+            "P002",
+            "needs a concrete call",
+        );
+    }
     fs::write(
         dir.join("main.lang"),
         "import ./helper; fn main() -> void { let _ = checked(42); }",

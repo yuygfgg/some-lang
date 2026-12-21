@@ -3,8 +3,10 @@
 
 mod cache;
 
-use super::abi;
 use super::proof::{elaborate, frontend, load_with_sdk};
+use super::{abi, capture, foreign};
+use crate::driver::CompiledProgram;
+use crate::ids::FileId;
 use crate::package::sdk::{adjacent, Sdk};
 use crate::package::Packages;
 pub(super) use cache::Inputs;
@@ -14,6 +16,34 @@ use std::path::{Path, PathBuf};
 
 const LEAN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/lean");
 const OBJECTS: &str = env!("SOME_LEAN_MODULES");
+const TOOLCHAIN_ROOTS: &[&str] = &["Init", "Lean", "Std", "Lake"];
+
+// Lean searches LEAN_PATH before the toolchain, but the compiler's package
+// directory comes first. A replacement toolchain root also affects the
+// implicit imports of an otherwise ordinary proof.
+fn toolchain_overridden() -> bool {
+    let Some(paths) = std::env::var_os("LEAN_PATH") else {
+        return false;
+    };
+    let builtin = Path::new(env!("SOME_LEAN_SYSROOT")).join("lib/lean");
+    std::env::split_paths(&paths)
+        .take_while(|dir| dir != &builtin)
+        .any(|dir| {
+            TOOLCHAIN_ROOTS.iter().any(|root| {
+                let path = dir.join(root);
+                path.is_dir() || path.with_extension("olean").exists()
+            })
+        })
+}
+
+fn fixed_import(name: &str) -> bool {
+    let root = name.split('.').next().unwrap_or_default();
+    match root {
+        "SomeLang" => !name.starts_with("SomeLang.Foreign."),
+        "Crush" => true,
+        _ => TOOLCHAIN_ROOTS.contains(&root),
+    }
+}
 
 pub(crate) enum Check<'a> {
     StandardLibrary,
@@ -45,9 +75,26 @@ pub(super) fn standard_module(sdk: &Sdk, path: &Path) -> Result<Option<String>, 
     Ok(found.then(|| format!("SomeLang.Std.{title}")))
 }
 
-/// Map an explicitly selected proof back to its SDK import. The entry
-/// module and all files under Proof/ capture the same library program.
-fn library_file(sdk: &Sdk, path: &Path) -> Result<Option<String>, String> {
+fn module_name(path: &Path) -> Result<String, String> {
+    let stem = path.with_extension("");
+    let mut parts = Vec::new();
+    for part in &stem {
+        let Some(part) = part.to_str().filter(|name| !name.contains('.')) else {
+            return Err(format!("invalid proof module path '{}'", path.display()));
+        };
+        parts.push(part);
+    }
+    Ok(parts.join("."))
+}
+
+/// A direct check should publish the same object that an import and the
+/// Lean editor use. SDK libraries and optional examples have separate roots.
+fn module_for_file(sdk: &Sdk, path: &Path) -> Result<Option<String>, String> {
+    if let Ok(file) = path.strip_prefix(LEAN) {
+        if file.with_extension("").starts_with("Examples") {
+            return module_name(file).map(Some);
+        }
+    }
     for (title, program) in libraries(sdk) {
         if path == program.with_file_name(format!("{title}.lean")) {
             return Ok(Some(format!("SomeLang.Std.{title}")));
@@ -58,19 +105,7 @@ fn library_file(sdk: &Sdk, path: &Path) -> Result<Option<String>, String> {
         let Some(module) = standard_module(sdk, program)? else {
             continue;
         };
-        let mut name = module;
-        for part in child.with_extension("").iter() {
-            let part = part.to_string_lossy();
-            if part.contains('.') {
-                return Err(format!(
-                    "invalid SDK proof module path '{}'",
-                    path.display()
-                ));
-            }
-            name.push('.');
-            name.push_str(&part);
-        }
-        return Ok(Some(name));
+        return Ok(Some(format!("{module}.{}", module_name(child)?)));
     }
     Ok(None)
 }
@@ -121,6 +156,40 @@ pub(super) fn require_imports<'a>(sdk: &'a Sdk, text: &str) -> Result<Imports<'a
     let mut builder = Builder::new(sdk);
     builder.imports(text)?;
     Ok(builder.resolved())
+}
+
+/// Load the defaults for calls in the graph and any entry overrides.
+/// An unrelated SDK import must not add assumptions to the theorem.
+pub(super) fn assertion_imports<'a>(
+    program: &'a CompiledProgram,
+    instances: &capture::Instances,
+    text: &str,
+) -> Result<Imports<'a>, String> {
+    let mut builder = Builder::new(&program.sdk);
+    builder.imports(text)?;
+    let mut owners: BTreeSet<_> = program
+        .foreign_functions()
+        .filter(|(id, _, _)| instances.contains_key(id))
+        .map(|(_, _, def)| def.span.file)
+        .collect();
+    if !owners.is_empty() {
+        owners.insert(program.file);
+    }
+    let mut shadows = Vec::new();
+    for (file, source) in program
+        .source_modules()
+        .filter(|(id, _)| owners.contains(id))
+    {
+        let path = source.with_extension("ffi.lean");
+        if program
+            .sdk
+            .has_file(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+        {
+            shadows.push(builder.shadow(program, file, &path)?);
+        }
+    }
+    Ok(builder.with_shadows(shadows))
 }
 
 struct Source {
@@ -181,7 +250,8 @@ impl Source {
 struct Builder<'a> {
     sdk: &'a Sdk,
     objects: PathBuf,
-    built: BTreeMap<String, u64>,
+    built: BTreeMap<String, Option<u64>>,
+    toolchain_overridden: bool,
     visiting: BTreeSet<String>,
     messages: String,
 }
@@ -192,6 +262,7 @@ impl<'a> Builder<'a> {
             sdk,
             objects: cache::root(sdk),
             built: BTreeMap::new(),
+            toolchain_overridden: toolchain_overridden(),
             visiting: BTreeSet::new(),
             messages: String::new(),
         }
@@ -200,9 +271,17 @@ impl<'a> Builder<'a> {
     // Lean resolves a package by its root name. Supply the precise checked
     // files for a custom SDK without shadowing the compiler's SomeLang modules.
     fn resolved(&self) -> Imports<'a> {
-        let paths = abi::list(self.built.keys().map(|name| {
-            let path = cache::object(&self.objects, name);
-            abi::import_artifact(abi::string(name), abi::string(&path.to_string_lossy()))
+        self.with_shadows(Vec::new())
+    }
+
+    fn with_shadows(&self, shadows: Vec<(String, PathBuf)>) -> Imports<'a> {
+        let modules = self
+            .built
+            .keys()
+            .map(|name| (name.clone(), cache::object(&self.objects, name)))
+            .chain(shadows);
+        let paths = abi::list(modules.map(|(name, path)| {
+            abi::import_artifact(abi::string(&name), abi::string(&path.to_string_lossy()))
         }));
         Imports {
             sdk: self.sdk,
@@ -210,12 +289,19 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn imports(&mut self, text: &str) -> Result<Vec<u64>, String> {
+    fn imports(&mut self, text: &str) -> Result<Vec<Option<u64>>, String> {
         let names = abi::imports(abi::string(text)).result()?.text();
         let mut deps = Vec::new();
+        if self.toolchain_overridden {
+            deps.push(None);
+        }
         for name in names.lines() {
             if let Some(source) = Source::for_module(self.sdk, name)? {
                 deps.push(self.build(name, source)?);
+            } else if !fixed_import(name) {
+                // Lean resolves third-party objects and their transitive
+                // imports. Their contents are outside the compiler's cache.
+                deps.push(None);
             }
         }
         Ok(deps)
@@ -227,7 +313,7 @@ impl<'a> Builder<'a> {
         self.build(name, source).map(|_| ())
     }
 
-    fn build(&mut self, name: &str, source: Source) -> Result<u64, String> {
+    fn build(&mut self, name: &str, source: Source) -> Result<Option<u64>, String> {
         if let Some(&id) = self.built.get(name) {
             return Ok(id);
         }
@@ -261,11 +347,83 @@ impl<'a> Builder<'a> {
         Ok(id)
     }
 
-    fn file(&mut self, path: &Path) -> Result<(), String> {
-        let path = path
-            .canonicalize()
+    fn shadow(
+        &mut self,
+        program: &CompiledProgram,
+        file: FileId,
+        path: &Path,
+    ) -> Result<(String, PathBuf), String> {
+        if self.sdk.bundled(path).is_none() {
+            let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "{}: expected a regular shadow file",
+                    path.display()
+                ));
+            }
+        }
+        let text = self
+            .sdk
+            .text(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Some(module) = library_file(self.sdk, &path)? {
+        let decls = foreign::declarations(program, file)?;
+        let mut deps = self.imports(&text)?;
+        deps.push(Some(decls.fingerprint));
+        let scope = if decls.entry { "Entry" } else { "Library" };
+        let name = format!("SomeLang.Foreign.{scope}.F{:016x}", cache::hash(path));
+        let root = if self.sdk.bundled(path).is_some() || path.starts_with(&self.sdk.root) {
+            self.objects.clone()
+        } else {
+            // Keep project artifacts with the caller, including shadows
+            // supplied by a read-only dependency.
+            let source = program
+                .sources
+                .file_name(program.file)
+                .unwrap_or("main.lang");
+            Path::new(source)
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(".some-build/lean")
+        };
+        let artifact = cache::Artifact::new(&root, &name, &text, &deps);
+        let imports = self.resolved();
+        artifact.build(&mut self.messages, |output| {
+            foreign::compile(path, &text, &name, decls, imports, output)
+                .map_err(|e| format!("while checking {}\n{e}", path.display()))
+        })?;
+        Ok((name.clone(), cache::object(&root, &name)))
+    }
+
+    fn check_shadow(&mut self, path: &Path) -> Result<(), String> {
+        let source = path.with_extension("").with_extension("lang");
+        let program = load_with_sdk(&source, "", self.sdk)?;
+        self.shadow(&program, program.file, path).map(|_| ())
+    }
+
+    fn standard_library(&mut self) -> Result<(), String> {
+        self.ensure("SomeLang.Std")?;
+        for path in self.sdk.shadow_files().map_err(|e| e.to_string())? {
+            self.check_shadow(&path)?;
+        }
+        Ok(())
+    }
+
+    fn file(&mut self, path: &Path) -> Result<(), String> {
+        // The name beside the declaration determines which ABI to check.
+        // Follow directory links but retain the final name of a linked shadow.
+        let path = match path.file_name() {
+            Some(name) if name.as_encoded_bytes().ends_with(b".ffi.lean") => path
+                .with_file_name(".")
+                .canonicalize()
+                .map(|parent| parent.join(name)),
+            _ => path.canonicalize(),
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        if path.to_string_lossy().ends_with(".ffi.lean") {
+            check_checkout(self.sdk, &path)?;
+            return self.check_shadow(&path);
+        }
+        if let Some(module) = module_for_file(self.sdk, &path)? {
             check_checkout(self.sdk, &path)?;
             return self.ensure(&module);
         }
@@ -310,10 +468,10 @@ pub(crate) fn check_proofs(check: Check<'_>, std_root: Option<&Path>) -> Result<
     frontend(|| {
         let mut builder = Builder::new(&sdk);
         match check {
-            Check::StandardLibrary => builder.ensure("SomeLang.Std")?,
+            Check::StandardLibrary => builder.standard_library()?,
             Check::File(path) => builder.file(path)?,
             Check::Suite => {
-                builder.ensure("SomeLang.Std")?;
+                builder.standard_library()?;
                 builder.ensure("Examples")?;
                 for dir in ["Tests", "Tests/assertions"] {
                     let mut tests: Vec<_> = fs::read_dir(Path::new(LEAN).join(dir))

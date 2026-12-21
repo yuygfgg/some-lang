@@ -1,9 +1,14 @@
 # Program proofs over MIR with Lean
 
-A some-lang author writes a Boolean expression. The compiler generates the
-proposition from the finalized MIR. A proof author proves the proposition in
-Lean. The compiler checks the proof before it runs the Rust interpreter, runs
-the Lean interpreter or emits LLVM code.
+For every `proof_assert(expr)`, the compiler starts at the **selected
+executable entry**. Each time the program reaches the site, `expr` must
+finish with `true` in the same invocation. This rule applies to ordinary
+functions, generic instances, closures and tasks.
+
+The compiler generates a Lean proposition from the finalized MIR and
+checks the proof before running either interpreter or emitting LLVM code.
+Use a [separate function contract](#prove-a-separate-function-contract)
+to specify a property for inputs the current program never supplies.
 
 For the Lean API and proof rules, read [Chapter 15](../skills/some-lang/references/15-proofs.md).
 For setup, see the [toolchain](cli.md#toolchain), [quick start](../lean/README.md#quick-start)
@@ -12,31 +17,28 @@ Use trusted sources. A Lean file can run commands on the build machine.
 
 ## What the tactic proves
 
-The generated theorem starts with `by some_auto`. The target selects
-`mir_assert` for assertions, `mir_vcg` for contracts or `mir_vcg_phase`
-for a plan entry or transition. Both sequential MIR verification conditions
-and ordinary Lean goals use `omega` and `grind`. If a simplified MIR
-condition remains open after [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search),
-`some_auto` retries the original condition without `simp_all`.
-Runtime assertions use a separate bounded schedule check.
+The generated theorem starts with `by some_auto`. For the first assertion
+in function `f`, use `#print f.assertion0` to inspect the goal.
+`f.entry` identifies the executable entry, usually `main`. The separate
+constant `f.body` identifies the function that contains the site.
 
-Inspect the generated goal with `#print f.assertion0`. Its type selects
-the assertion rule.
+| Goal | Scope |
+| --- | --- |
+| `Runtime.AssertionHoldsAt f f.body 0` | All reachable visits in the program, including other invocations and legal task schedules |
+| `Runtime.AssertionHoldsWith f f.body 0 bindings` | The same visits for every sequence of external choices allowed by the [FFI specifications](lean-ffi.md) |
 
-- For `Proof.AssertionHolds`, the tactic applies `AssertionHolds.ofInputs`
-  to quantify over the parameter types. It selects `AssertionAt.straight`,
-  `AssertionAt.pruned` or `AssertionAt.loop`. It reduces the interpreter
-  between cutpoints and splits symbolic branches. Unresolved conditions remain as
-  Lean goals. The [manual proof](../skills/some-lang/references/15-proofs.md#152-the-sequential-proposition)
-  uses the same rules without the tactic.
-- For `Runtime.AssertionHoldsAt`, the tactic applies
-  `AssertionHoldsAt.ofScan`. Lean must prove by kernel reduction that a
-  bounded search of the legal schedule choices reports no issue. See
-  [the explicit proof term](../skills/some-lang/references/15-proofs.md#155-the-runtime-proposition-and-schedule-search).
+The second form applies when the graph contains external calls. Both
+forms allow a function to return before the site or to diverge after a
+successful check. Neither establishes the function's return value.
+If the compiler ends a [proof prefix](#verification-boundary) before an
+irrelevant call, the first argument of the generated goal is
+`Compiler.Prefix.project f cuts`. The body and site numbers stay the same.
 
-Neither proposition implies that the entire function returns successfully.
-Use a [function contract](#prove-a-separate-function-contract) to specify
-the result and termination.
+The target selects `mir_assert` for assertions, `mir_vcg` for contracts
+or `mir_vcg_phase` for one phase of a proof. The runtime rules check
+schedules. Sequential proofs use symbolic inputs and path conditions.
+See [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search)
+for the solver order.
 
 ## Require a proof
 
@@ -68,8 +70,8 @@ open SomeLang SomeLang.Proof
 -- main.lang:3:5
 -- proof_assert(value + 1 > value)
 -- fn successor(value: u8) -> u8
--- Cover all admissible inputs to this function.
--- Prove AssertionHolds successor 0
+-- Cover all legal schedules from main.
+-- Prove Runtime.AssertionHoldsAt successor successor.body 0
 theorem successor.assertion0_proof : successor.assertion0 := by
   some_auto
 ```
@@ -87,14 +89,15 @@ some-lang run --interpreter lean main.lang
 some-lang build main.lang -o app
 ```
 
-The last command requires the native backend. The proof covers every byte.
-For 255, the function returns before the assertion. For all other values,
-the increment must finish without overflow and produce a larger byte.
-Delete the guard and run `some-lang check main.lang` again. The old proof
-fails, even if `main` calls the function only with 41.
+The last command requires the native backend. The proof covers the two
+calls from `main`. For 41, the increment must finish without overflow
+and produce a larger byte. For 255, the function returns before the site.
+Delete the guard and run `some-lang check main.lang` again. The second
+call now overflows inside the assertion. If you also remove the call with
+255, the program proof succeeds with the remaining call.
 
-The compiler binds `successor` to its MIR. The first site has the generated
-proposition `successor.assertion0`. Its theorem must have the name
+The compiler binds `successor` to the calling program. The first site
+has the generated proposition `successor.assertion0`. Its theorem must have the name
 `successor.assertion0_proof`. Each function numbers its sites from zero.
 An additional premise changes the proposition. The compiler rejects a
 missing theorem, a different type, an unfinished proof or an extra axiom.
@@ -103,6 +106,30 @@ its theorem. See [proof templates](cli.md#proof-templates) for project
 entries and declaration status.
 If Lean already defines a name such as `id`, the compiler places the program
 at `id.program` and keeps `id.assertion0` as the proposition.
+
+### Check every function input
+
+Restore the guard. Add the following declaration and theorem to the proof
+file to check `successor` independently on every byte.
+
+```lean
+some_lang successorAll function "successor"
+
+theorem successor_all : AssertionHolds successorAll 0 := by
+  some_auto
+```
+
+Now removing the guard breaks `successor_all` even if `main` only calls
+`successor(41)`. The independent theorem uses the
+[sequential proposition](../lean/SomeLang/Proof/Assertion/Trace.lean).
+The generated theorem still checks every visit from `main`. The compiler
+checks both theorems.
+
+For an existing project, run `some-lang proof list` on each executable
+entry. Both `list` and `add` warn when old generated comments describe a
+proof over all function inputs. Review each site and add a separate
+theorem for any guarantee you want to keep. Comments record the template
+at the time of generation.
 
 ### Meaning of a visit
 
@@ -120,35 +147,35 @@ establishes that the counter is 1. The right operand never runs.
 
 ### Choose a proof method
 
-Try `some_auto` first. It can prove the [counting program](../lean/Tests/assertions/loop.lang)
-with the [generated proof](../lean/Tests/assertions/loop.lean). For a single
-integer counter, Lean checks a candidate invariant at entry and on each
-back edge. A loop after the last possible visit can also pass without an
-invariant if Lean proves that control cannot return to the assertion.
-
-To supply a plan, apply `AssertionHolds.ofInputs`, introduce the parameters
-and use `mir_assert plan`. See [cutpoints and invariants](../skills/some-lang/references/15-proofs.md#154-cutpoints-and-invariants).
-
-The [sequential proposition](../lean/SomeLang/Proof/Assertion/Trace.lean)
-quantifies over all legal entries and all reachable visits. It applies to
-ordinary non-generic functions whose entire graph passes the sequential
-validator. Parameters can be scalars, arrays or boxes of these types, or
-outer borrows and slices. A vacant parameter needs its caller.
-
-When the body needs a caller, a resource or a scheduler, the compiler
-binds the executable graph and the target body number. The goal is
-`SomeLang.Runtime.AssertionHoldsAt program body site`.
-The [runtime proposition](../lean/SomeLang/Runtime/Assertion.lean)
-checks every finite prefix of legal choices. A pending assertion must
-succeed under every weakly fair continuation. It must also succeed if the
+Try `some_auto` first. It proves the [counting program](../lean/Tests/assertions/loop.lang)
+with the [generated proof](../lean/Tests/assertions/loop.lean). The
+[runtime proposition](../lean/SomeLang/Runtime/Assertion.lean) covers
+every finite prefix of legal choices. A pending assertion must succeed
+under every weakly fair continuation. It must also succeed if the
 default scheduler takes over after any finite prefix.
 
-For a parameterless runtime entry, `mir_assert` checks all schedule choices
-with a default bound of 256 steps per path. This proof method needs every
-path to stop within the bound. A stop outside a pending assertion can
-satisfy this check, even if the program aborts. Increase the bound with `mir_assert fuel 512`. Exhausting
-the bound leaves an obligation. The proposition itself has no step bound.
-Use ordinary Lean reasoning when a bounded search cannot close the goal.
+For a parameterless entry, `mir_assert` searches legal schedules with a
+default bound of 256 steps per path. The `AssertionHoldsAt.ofScan` rule
+requires each path to stop with no pending assertion. A source abort
+before a site can satisfy this condition. A missing callback target, an
+internal machine fault or an invalid foreign reply cannot.
+Use `mir_assert fuel 512` to increase the bound.
+
+If the search reaches the bound, the tactic can try a
+[cycle proof](../lean/SomeLang/Runtime/Assertion/Cycle.lean). Each step
+must have a single runnable task. Lean checks that the entire machine
+state repeats with no assertion pending at the cut. The same instruction
+with a different counter value cannot establish a cycle. The proposition
+itself has no step bound. See [schedule search](../skills/some-lang/references/15-proofs.md#155-the-runtime-proposition-and-schedule-search)
+for the explicit proof term and runtime invariant rule.
+
+For an explicit `Proof.AssertionHolds` theorem over a sequential function,
+`mir_assert` applies `AssertionHolds.ofInputs` to quantify over the parameter
+types. It then selects `AssertionAt.straight`, `AssertionAt.pruned` or
+`AssertionAt.loop`. These rules reduce the interpreter between cutpoints
+and split symbolic branches. For an explicit loop plan, apply
+`AssertionHolds.ofInputs`, introduce the parameters and use
+`mir_assert plan`. See [cutpoints and invariants](../skills/some-lang/references/15-proofs.md#154-cutpoints-and-invariants).
 
 | Case | Binding |
 | --- | --- |
@@ -157,6 +184,13 @@ Use ordinary Lean reasoning when a bounded search cannot close the goal.
 | [Closures](../lean/Tests/assertions/closure.lean) | Anonymous bodies with assertions use `closure0`, `closure1` and so on in the file. |
 | [Generator](../lean/Tests/assertions/generator.lean) | The graph retains each suspended frame. |
 | [Task](../lean/Tests/assertions/task.lean) | The proof includes the cases where the parent waits and where the child finishes first. |
+
+Use the same executable entry for template generation and verification.
+The graph can contain a call in an unreachable branch. The corresponding
+site still needs a theorem. If a body has no concrete instance in the
+graph, the compiler reports `P002`. A library that contains assertions
+also needs a calling program. A library with only explicit function
+contracts can use `some-lang check lib.lean` without an executable entry.
 
 ## Prove a separate function contract
 
@@ -235,7 +269,7 @@ not enter the program value.
 | `count.locals.i` | Slot of the source binding `i` |
 | `count.loop0` | First loop header of the selected body |
 | `countTwice.functions.count` | Callee index in the capture of `count_twice` |
-| `swapTokens.layouts.Token` | Layout of the noncopyable record in [Tokens](../std/algorithm/Proof/Tokens.lean) |
+| `swapTokens.layouts.Token` | Layout of the noncopyable record in [Tokens](../lean/Examples/Contracts/Algorithm/Tokens.lean) |
 | `swapEnds.resultLayout` | Array result in [Disjoint](../lean/Examples/Disjoint.lean) |
 | `reverseBytes.functions.reverse.loop0` | Loop in a captured callee |
 | `reverseBytes.functions.reverse.locals.n` | Slot of the callee's binding `n` |
@@ -313,7 +347,7 @@ cutpoints. Use `Plan.range` to identify the hidden cursor and upper bound
 of an integer range loop.
 Use `Plan.withRange` when an inner loop must preserve the outer cursor.
 Use `Plan.forSlice` for a borrowed slice iterator. The
-[append proof](../std/bytes/Proof/Append.lean) supplies the iterator
+[append proof](../lean/Examples/Contracts/Bytes/Append.lean) supplies the iterator
 value, the range, and the current contents and capacity of the output.
 
 The [coverage check](../lean/SomeLang/Proof/Graph.lean) checks that the cuts
@@ -324,7 +358,7 @@ invariant. For total correctness, the rank must decrease between cuts.
 
 For nested loops, prove the entry and each transition in separate
 theorems with [`mir_vcg_phase`](../lean/SomeLang/Proof/Phase.lean).
-The [heap proof](../std/algorithm/Proof/Sort/Heap.lean) joins
+The [heap proof](../lean/Examples/Contracts/Algorithm/Sort/Heap.lean) joins
 two cuts and uses `Plan.phases` to combine the three proofs. The rank
 reserves one `usize` range for each inner loop.
 
@@ -358,13 +392,17 @@ different entry body and an additional tuple layout.
 If a caller needs more layouts, prove the callee theorem for a variable
 layout table or a variable suffix. The tactic can instantiate that
 parameter with the caller's layouts. See
-[the ASCII contracts](../std/ascii/Proof/Scalar.lean) and
+[the ASCII contracts](../lean/Examples/Contracts/Ascii/Scalar.lean) and
 [the transport tests](../lean/Tests/Transport.lean).
-[EqualCase](../std/ascii/Proof/EqualCase.lean)
+[EqualCase](../lean/Examples/Contracts/Ascii/EqualCase.lean)
 combines a range invariant and two calls to ASCII lowercase conversion.
-[Find](../std/bytes/Proof/Find.lean) proves that `/bytes::find` returns
+[Find](../lean/Examples/Contracts/Bytes/Find.lean) proves that `/bytes::find` returns
 the first match for arbitrary byte slices within the length bounds.
 [Reuse](../lean/Examples/Reuse.lean) applies these contracts in another program.
+The [example contract index](../lean/Examples/Contracts/README.md)
+lists the import paths. For instance, `import Examples.Contracts.Ascii.Scalar`
+selects the byte classification and conversion proofs. An ordinary
+some-lang import of `/ascii` does not load these examples.
 
 ## Use the full runtime
 
@@ -377,7 +415,7 @@ groups, cancellation and joins.
 
 | Operation | Effect |
 | --- | --- |
-| `Runtime.init p args` | Install the entry arguments and the initial task. |
+| `Runtime.init p args world` | Install the entry arguments, initial task and optional external world. |
 | `Runtime.step s` | Step the current task, then rotate the ready queue. |
 | `Runtime.step s (some id)` | Select a runnable task for one step. |
 | `Runtime.run k status` | Advance a status by at most `k` steps. |
@@ -397,10 +435,39 @@ The compiler needs a finite set of concrete function instances. It follows
 every captured branch, including branches a particular input never takes.
 An unbounded family of generic calls can exhaust the specialization budget.
 
-The Lean interpreter rejects external implementations and expansion
-services. A foreign model supplies facts to ownership analysis. It cannot
-establish how the C implementation executes. Use the Rust interpreter for
-programs that require external calls, including standard output.
+### External calls in a proof
+
+For an external declaration, the optional `model` block supplies facts to
+ownership analysis. The [Lean adapter](../lean/SomeLang/Runtime/Foreign.lean) uses
+the ABI and a separate Lean specification. By default, a foreign call
+can return any legal value, modify writable buffers, invoke callbacks,
+wait or stop. The generated proposition quantifies over a sequence of
+choices for these interactions.
+
+For a C declaration in `device.lang`, place the shadow in
+`device.ffi.lean`. The compiler loads this companion automatically.
+For instance, the [descriptor declarations](../std/runtime/task_abi.lang)
+have [adjacent shadows](../std/runtime/task_abi.ffi.lean) for reads,
+writes and other I/O operations. The assertion theorems for sites in
+`device.lang` stay in `device.lean`.
+
+Use `some-lang proof init device.lang` to generate a new shadow file.
+For a function named `foo`, the initial `SomeFFI.foo.shadow` has a
+`SomeLang.FFI.Shadow` type derived from the declaration and the value
+`.unknown`. This value preserves all default choices. Check an edited
+shadow with `some-lang check device.ffi.lean`. A module with only C
+declarations needs no executable entry for these commands.
+
+To override a dependency for the whole program, put the replacement
+in the entry's `main.ffi.lean`. To select it for one proof file, put
+`some_lang refine "interval_ms" using millis` before `some_lang assertions`.
+Run `some-lang proof list main.lang` to review the assumptions for the
+selected program. See [FFI proofs](lean-ffi.md) for shadow implementations,
+allowed effects and progress requirements.
+
+The MIR proof uses the shadow. To execute external calls, including
+standard output, use the Rust interpreter or a native build. The Lean
+interpreter rejects external implementations and expansion services.
 
 ## Verification boundary
 
@@ -411,11 +478,20 @@ programs that require external calls, including standard output.
    generator frames and destructors. It supplies concrete type arguments.
    [Lean constructors](../lean/SomeLang/Compiler/Bridge.lean) build an
    in-memory graph. No Lean proof calls the Rust compiler.
-3. The [projection](../lean/SomeLang/Compiler/Image.lean) checks whether the
-   [sequential rules](../lean/SomeLang/Validate.lean) support the entire
-   selected graph. A function that needs the calling context uses the full
-   runtime proposition. A required instance with no concrete entry cannot
-   pass by omission.
+3. The driver binds each source assertion to its body in the executable
+   graph. The compiler can [end the proof prefix](lean-ffi.md#review-the-trust-boundary)
+   before an entry call only if the call and its continuation cannot
+   reach another assertion marker. External calls in this suffix must
+   use the default behavior or a shadow with a
+   [`ScalarReplies` certificate](../lean/SomeLang/FFI/Basic.lean).
+   This certificate requires each shadow reply to return an ABI-valid
+   value without writes or callbacks. The proof retains validity checks
+   for user shadows that lack this certificate. Use `proof list` to review
+   the cutpoints and selected external specifications.
+   For explicit function bindings, the
+   [projection](../lean/SomeLang/Compiler/Image.lean) checks whether the
+   [sequential rules](../lean/SomeLang/Validate.lean) support the selected
+   function and its callees.
 4. The [embedded frontend](../lean/SomeLang/Host/Frontend.lean) creates
    ordinary Lean definitions. It replays new declarations in the kernel.
    It checks each required theorem against the complete generated type.
@@ -432,7 +508,9 @@ They also compare the concrete Lean machine's result with the sequential
 result. These tests do not prove a general simulation between machines.
 
 Review a theorem's hypotheses and postcondition. A proof applies to the
-specified Lean semantics of the supplied MIR. The source compiler, graph
-translation, Rust runtime and native code generator remain trusted. Host
-limits on time and memory lie outside the contract. A host can also choose
-a different NaN sign or payload in floating-point arithmetic.
+specified Lean semantics of the supplied MIR. A trusted FFI specification
+assumes that the external implementation stays within its allowed
+behaviors. The source compiler, graph translation, Rust runtime and
+native code generator remain trusted. Host limits on time and memory lie
+outside the contract. A host can also choose a different NaN sign or
+payload in floating-point arithmetic.

@@ -58,7 +58,10 @@ test("contextual words can also name values", () => {
     const parts = tokens("private n: i64; owned interface I; no_park no_affinity model {}");
     const modifiers = parts.filter(([, scope]) => scope === "storage.modifier.some-lang");
     assert.deepEqual(modifiers.map(([text]) => text), ["private", "owned", "no_park", "no_affinity", "model"]);
-    assert.ok(tokens("let model = 1;").every(([, scope]) => scope !== "storage.modifier.some-lang"));
+    const signature = tokens('extern "C" fn now() -> u64 no_affinity no_park;');
+    assert.deepEqual(signature.filter(([, scope]) => scope === "storage.modifier.some-lang")
+        .map(([text]) => text), ["no_affinity", "no_park"]);
+    assert.ok(tokens("let model = no_park;").every(([, scope]) => scope !== "storage.modifier.some-lang"));
 });
 
 test("raw strings preserve comments, escapes and unmatched fences across lines", () => {

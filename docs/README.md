@@ -10,7 +10,8 @@
 | Find a library operation | [Standard library](../std/README.md) and [built-in declarations](../std/prelude/builtins/README.md) |
 | Build, run, or debug a program | [Command-line reference](cli.md) and [compiler diagnostics](../skills/some-lang/references/13-projects.md#134-locating-errors-from-diagnostics) |
 | Prove a program property in Lean | [Chapter 15](../skills/some-lang/references/15-proofs.md) and [MIR proof guide](lean-mir.md) |
-| Reuse a standard library proof | [Contract index and caller example](../lean/SomeLang/Std/README.md) |
+| Prove an assertion across an external call | [FFI specifications and trust boundary](lean-ffi.md) |
+| Reuse a proof of a standard library function | [Example contracts and caller](../lean/Examples/Contracts/README.md) |
 | Configure an editor | [VS Code](../editors/vscode/README.md), [Lean in VS Code](../lean/README.md#lean-in-vs-code) or [another LSP client](../tools/lsp/README.md) |
 | Generate code at compile time | [Metaprogramming tutorial](../skills/some-lang/references/12-meta.md) and [source transformation reference](meta.md) |
 

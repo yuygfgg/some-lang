@@ -45,7 +45,7 @@ If the device sends data continuously through a pipe, the scope of the statistic
 12. [Metaprogramming](references/12-meta.md) — Use `/meta` to parse source code, traverse syntax trees, and automatically generate implementations for structs.
 13. [Modules, Projects, and Compiler Diagnostics](references/13-projects.md) — Partition modules, configure local dependencies, and locate errors from diagnostics.
 14. [Networking and Databases](references/14-services.md) — Transmit readings over TCP, compare message boundaries in TCP and UDP, and store records in SQLite.
-15. [Program Proofs with Lean](references/15-proofs.md) — State a property with `proof_assert`, prove it in Lean, and reuse a standard library theorem.
+15. [Program Proofs with Lean](references/15-proofs.md) — Prove an assertion from the program entry, specify an external call, and prove a separate function contract.
 
 ## Standard library
 

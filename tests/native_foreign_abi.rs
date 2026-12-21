@@ -23,11 +23,8 @@ fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_le
     expect_binding(
         r#"
         import /fmt/raw as out;
-        extern "C" fn sample(@visit: fn(i8, f64) -> f32) -> f32 model {
-            let _ = visit(-4, 3.5);
-            visit(-4, 3.5)
-        }
-        extern "C" fn marker() -> i8 model { model_unknown::<i8>() }
+        extern "C" fn sample(@visit: fn(i8, f64) -> f32) -> f32;
+        extern "C" fn marker() -> i8;
         fn main() -> void {
             let @count: i64 = 0;
             let value = unsafe { sample(|v: i8, scale: f64| with (p = &mut count) {
@@ -184,12 +181,7 @@ fn byte_arguments_observe_only_the_borrowed_ranges_including_empty_views() {
     expect_binding(
         r#"
         import /fmt/raw as out;
-        extern "C" fn patch(dst: &mut [u8], src: &[u8]) -> bool no_park model {
-            if (len(&*dst) != 0 && len(src) != 0) {
-                dst[0] = src[0];
-            }
-            model_unknown::<bool>()
-        }
+        extern "C" fn patch(dst: &mut [u8], src: &[u8]) -> bool no_park;
         fn main() -> void {
             let @buf: Array<u8> = [65, 66, 67];
             let @fixed: [u8; 3] = [68, 69, 70];

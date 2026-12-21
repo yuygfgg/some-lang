@@ -7,6 +7,7 @@ mod bench;
 mod callable;
 mod capture;
 mod compare;
+mod foreign;
 mod layout;
 mod modules;
 mod proof;

@@ -1,5 +1,5 @@
-import ../../std/algorithm/Proof/sort;
-import ../../std/algorithm/Proof/search;
+import ./Contracts/Algorithm/sort;
+import ./Contracts/Algorithm/search;
 
 fn main() -> void {
     let @data: [u8; 6] = [4, 2, 5, 7, 7, 2];

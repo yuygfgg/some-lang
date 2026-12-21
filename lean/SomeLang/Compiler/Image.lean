@@ -52,6 +52,7 @@ private def project (tags : Runtime.Tags) (b : Runtime.Body) : Except String Bod
       | .ret => pure .ret
       | .abort => pure .abort
       | .unreachable => pure .unreachable
+      | .external .. => throw "a foreign call needs an external world"
       | .suspend .. | .completeGenerator => throw "generator control flow requires the full runtime"
     return Block.mk block.ops term
   return ⟨b.locals, b.entry, b.returnLocal, blocks⟩

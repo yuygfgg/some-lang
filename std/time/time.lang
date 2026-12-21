@@ -1,5 +1,5 @@
-extern "C" fn some_time_unix_ms() -> i64 no_park no_affinity model { model_unknown::<i64>() }
-extern "C" fn some_time_monotonic_ns() -> u64 no_park no_affinity model { model_unknown::<u64>() }
+extern "C" fn some_time_unix_ms() -> i64 no_park no_affinity;
+extern "C" fn some_time_monotonic_ns() -> u64 no_park no_affinity;
 
 export fn unix_ms() -> i64 { unsafe { some_time_unix_ms() } }
 

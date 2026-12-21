@@ -115,6 +115,10 @@ theorem inRange_shr (hx : t.inRange x) (n : Nat) : t.inRange (x >>> n) := by
 
 end IntTy
 
+@[simp] theorem FloatTy.toBits_lt (t : FloatTy) (bits : Nat) :
+    t.toBits bits < 2 ^ t.width :=
+  Nat.mod_lt _ (Nat.two_pow_pos _)
+
 theorem FloatTy.toBits_of_lt {t : FloatTy} {bits : Nat} (h : bits < 2 ^ t.width) :
     t.toBits bits = bits := Nat.mod_eq_of_lt h
 

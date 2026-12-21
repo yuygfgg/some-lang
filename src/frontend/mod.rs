@@ -4,7 +4,9 @@
 //! types or produce MIR. Diagnostics are structured values.
 
 pub mod ast;
+mod build;
 pub mod check;
+pub(crate) mod foreign;
 pub(crate) mod interfaces;
 pub mod lexer;
 pub mod parser;

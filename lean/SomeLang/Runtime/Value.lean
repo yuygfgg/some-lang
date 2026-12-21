@@ -53,6 +53,7 @@ structure Grant where
 
 inductive Datum where
   | scalar (value : SomeLang.Value)
+  | pointer (id : Nat)
   | aggregate (tag : Option Nat) (fields : List Nat)
   | array (allocation descriptor capacity : Nat) (elements : Array Nat)
   | boxed (payload : Nat)
@@ -79,6 +80,7 @@ structure Location where
 inductive Resume where
   | entry
   | caller (dst next : Nat)
+  | callback
   | cleanup (receiver : Nat)
   | generator (id dst next : Nat)
   | task (id : Nat)
@@ -105,6 +107,7 @@ structure Frame where
   locals : Array Nat
   resume : Resume := .entry
   work : List Work := []
+  replies : List FFI.Data := []
   deriving Repr, BEq, Inhabited
 
 def Frame.point (f : Frame) : Point := ⟨f.body, f.block, f.operation⟩

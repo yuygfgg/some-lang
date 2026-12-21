@@ -50,7 +50,9 @@ def operation (hooks : Hooks) (op : Op) : Eval Unit := do
 
 def terminator (hooks : Hooks) : Term → Eval Unit
   | .goto next => jump next
-  | .branch arg yes no => do jump (if ← condition arg then yes else no)
+  | .branch arg yes no => do
+    -- Resolve a symbolic guard before storing a concrete block index.
+    if ← condition arg then jump yes else jump no
   | .switchTag p targets => do
     let src ← resolve p
     let .aggregate (some tag) _ ← read src.cell | throw .invalidProjection
@@ -69,6 +71,7 @@ def terminator (hooks : Hooks) : Term → Eval Unit
   | .ret => returnFrame hooks
   | .suspend v next active => hooks.suspend v next active
   | .completeGenerator => hooks.completeGenerator
+  | .external decl => Foreign.execute decl
   | .abort => throw (.abort .sourceAbort)
   | .unreachable => throw .unreachable
 
@@ -99,8 +102,8 @@ private def enter (args : List Value) : Eval Unit := do
   modify fun s => { s with inputs := inputs.reverse }
   pushFrame f
 
-def init (p : Program) (args : List Value) : Status :=
-  match enter args { program := p } with
+def init (p : Program) (args : List Value) (world : FFI.World := {}) : Status :=
+  match enter args { program := p, world } with
   | .ok (_, s) => .running s
   | .error f => .stopped (.failed ⟨p.entry, 0, 0⟩ f)
 

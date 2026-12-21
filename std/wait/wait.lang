@@ -1,16 +1,16 @@
 import ../runtime/task_abi as task;
 export import ../runtime/wait_handle;
 
-extern "C" fn some_event_new() -> Handle no_park no_affinity model { model_unknown::<Handle>() }
-extern "C" fn some_event_after_ms(delay: u32) -> Handle no_park no_affinity model { model_unknown::<Handle>() }
+extern "C" fn some_event_new() -> Handle no_park no_affinity;
+extern "C" fn some_event_after_ms(delay: u32) -> Handle no_park no_affinity;
 extern "C" fn some_event_retain(handle: Handle) -> Handle no_park no_affinity model { handle }
-extern "C" fn some_event_signal(handle: Handle) -> void no_park no_affinity model {}
-extern "C" fn some_event_release(handle: Handle) -> void no_park no_affinity model {}
-extern "C" fn some_selector_new() -> Handle no_park no_affinity model { model_unknown::<Handle>() }
+extern "C" fn some_event_signal(handle: Handle) -> void no_park no_affinity;
+extern "C" fn some_event_release(handle: Handle) -> void no_park no_affinity;
+extern "C" fn some_selector_new() -> Handle no_park no_affinity;
 extern "C" fn some_selector_retain(handle: Handle) -> Handle no_park no_affinity model { handle }
-extern "C" fn some_selector_release(handle: Handle) -> void no_park no_affinity model {}
-extern "C" fn some_selector_cancel(handle: Handle) -> void no_park no_affinity model {}
-extern "C" fn some_selector_add(handle: Handle, event: Handle) -> i64 no_park no_affinity model { model_unknown::<i64>() }
+extern "C" fn some_selector_release(handle: Handle) -> void no_park no_affinity;
+extern "C" fn some_selector_cancel(handle: Handle) -> void no_park no_affinity;
+extern "C" fn some_selector_add(handle: Handle, event: Handle) -> i64 no_park no_affinity;
 
 // Each owner holds one reference to a thread-safe native object.
 export struct Event { private handle: Handle; }
