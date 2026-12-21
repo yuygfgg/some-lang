@@ -1,39 +1,56 @@
-import Examples.Contracts.Algorithm.Sort.State
+import Examples.Contracts.Algorithm.Sort.Order
 
-/-! Extend the sorted prefix one byte at a time. -/
+/-! Insertion sort moves one byte at a time through the ordered prefix. -/
 
-namespace SomeLang.Examples.Contracts.Algorithm.Sort.Main
+namespace SomeLang.Examples.Contracts.Algorithm.Sort.Insertion
 
-open SomeLang.Proof
-open scoped SomeLang.ByteUpdates
+def shift (ys : List UInt8) (j : Nat) : List UInt8 :=
+  if 0 < j ∧ byteAt ys j < byteAt ys (j - 1) then
+    shift (swapAt ys (j - 1) j) (j - 1)
+  else ys
+termination_by j
 
-set_option maxHeartbeats 1500000
-set_option maxRecDepth 8192
+theorem shift_correct {ys : List UInt8} {k j : Nat} (inv : Inserting ys k j)
+    (inside : j < ys.length) :
+    (shift ys j).Perm ys ∧ Run (shift ys j) (k + 1) false := by
+  rw [shift]
+  split
+  · rename_i move
+    obtain ⟨perm, sorted⟩ := shift_correct (inv.step move.1 inside move.2)
+      (by rw [swapAt_length]; omega)
+    exact ⟨perm.trans (swapAt_perm (by omega) inside), sorted⟩
+  · exact ⟨.refl _, inv.done (by intro; omega)⟩
+termination_by j
+decreasing_by omega
 
-theorem outer (xs : List UInt8) (size : IntTy.usize.inRange xs.length)
-    (ys : List UInt8) (flag : Bool) (run k : Int) :
-    (plan xs).transition sortBy (post xs) (.inr (.inr (.inr (.inl (ys, flag, run, k))))) := by
-  mir_vcg_phase
-  all_goals try solve | grind [Run.insert]
-  · have ordered : Run ys k.toNat false := by grind
-    rw [show k.toNat = ys.length by omega] at ordered
-    exact congrArg Fields.bytes (run_sorted (by grind) ordered)
+@[simp] theorem shift_length (ys : List UInt8) (j : Nat) :
+    (shift ys j).length = ys.length := by
+  rw [shift]
+  split
+  · rw [shift_length, swapAt_length]
+  · rfl
+termination_by j
+decreasing_by omega
 
-theorem inner (xs : List UInt8) (size : IntTy.usize.inRange xs.length)
-    (ys : List UInt8) (flag : Bool) (run k j : Int) :
-    (plan xs).transition sortBy (post xs) (.inr (.inr (.inr (.inr (ys, flag, run, k, j))))) := by
-  mir_vcg_phase using [less_correct, swap_correct]
-  all_goals
-    have inv : Inserting ys k.toNat j.toNat := by grind
-  · have inside : j.toNat < ys.length := by omega
-    have perm : ys.Perm xs := by grind
-    have swapped := (swapAt_perm (by omega : j.toNat - 1 < ys.length) inside).trans perm
-    have order := inv.step (by omega) inside (by assumption)
-    try rw [show (j - 1).toNat = j.toNat - 1 by omega]
-    grind
-  all_goals
-    have order := inv.done (by intro positive; omega)
-    try rw [show (k + 1).toNat = k.toNat + 1 by omega]
-    grind
+def extend (ys : List UInt8) (k : Nat) : List UInt8 :=
+  if k < ys.length then extend (shift ys k) (k + 1) else ys
+termination_by ys.length - k
+decreasing_by rw [shift_length]; omega
 
-end SomeLang.Examples.Contracts.Algorithm.Sort.Main
+theorem extend_correct {xs ys : List UInt8} {k : Nat} (perm : ys.Perm xs)
+    (ordered : Run ys k false) : extend ys k = sorted xs := by
+  rw [extend]
+  split
+  · rename_i more
+    obtain ⟨step, run⟩ := shift_correct ordered.insert more
+    exact extend_correct (step.trans perm) run
+  · exact run_sorted perm (fun i j lt hj => ordered i j lt (by omega))
+termination_by ys.length - k
+decreasing_by rw [step.length_eq]; omega
+
+def sort (xs : List UInt8) : List UInt8 := extend xs 1
+
+theorem sort_correct (xs : List UInt8) : sort xs = sorted xs :=
+  extend_correct (.refl _) (fun _ _ _ _ => by omega)
+
+end SomeLang.Examples.Contracts.Algorithm.Sort.Insertion

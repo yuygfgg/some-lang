@@ -18,6 +18,13 @@ def release (kind : HandleKind) (id : Nat) : Eval Release :=
   | .matrix => dropMatrix id
   | .rowView => dropView id
 
+/-- Commit publication before a destructor can suspend this task.
+Run the last owner's cleanup between publication and the next instruction. -/
+private def releasePackage (roots allocations : List Nat) : Eval Unit := do
+  if roots.isEmpty then return
+  scheduleCleanup roots (allocations.map Work.release)
+  if ← hasUserCleanup roots then enqueue [.boundary]
+
 private def intrinsic (op : Intrinsic) (args : List Operand) (dst next : Nat) : Eval Unit := do
   match op with
   | .ffiIsNull =>
@@ -30,7 +37,7 @@ private def intrinsic (op : Intrinsic) (args : List Operand) (dst next : Nat) : 
   | .atomicCompareExchange | .atomicFetchAdd | .atomicFetchSub => atomic op args dst
   | .sharedNew | .sharedRetain | .sharedTryClaim | .claimMut | .sharedPublish | .sharedRelease =>
     let (roots, allocations) ← shared op args dst
-    unless roots.isEmpty do scheduleCleanup roots (allocations.map Work.release)
+    releasePackage roots allocations
   | .matrixFromValues | .matrixRows | .rowCount | .columnCount | .splitRows
   | .takeRow | .appendRows | .tryRowLayout | .elementMut | .recombineRows =>
     matrixIntrinsic op args dst

@@ -1,16 +1,48 @@
-import Examples.Inputs
-import Examples.Nested
-import Examples.Vacancy
+import SomeLang.Compiler
+import SomeLang.Compiler.Compare
 
-/-! Check calls on the argument values used in the proof examples. -/
+/-! Run the structured inputs from the Rust comparison corpus and check
+the values and exclusive updates at the runtime boundary. -/
 
-open Lean SomeLang SomeLang.Examples.Inputs SomeLang.Examples.Vacancy
-open SomeLang.Examples
+open Lean SomeLang
 
 namespace InputTests
 
+some_lang chooseItem from "../Examples/inputs.lang" function "choose"
+some_lang update from "../Examples/inputs.lang" function "update"
+some_lang sum from "../Examples/inputs.lang" function "sum"
+some_lang grow from "../Examples/inputs.lang" function "grow"
+some_lang parseTag from "../Examples/inputs.lang" function "parse_tag"
+some_lang consume from "../Examples/vacancy.lang" function "consume"
+some_lang getRow from "../Examples/nested.lang" function "get"
 some_lang tableValue from "../Examples/nested.lang" function "table_value"
 some_lang takeBox from "../Examples/nested.lang" function "take_box"
+
+private def item (layout : Nat) (x : Int) : Value :=
+  .aggregate layout none (.ofList [.int .i64 x])
+
+private def pair (a b : Int) : Value :=
+  .aggregate chooseItem.locals.fallback.layout none (.ofList [.int .i64 a, .int .i64 b])
+
+private def selected (x : Int) : Value :=
+  .aggregate chooseItem.layouts.Option (some chooseItem.tags.Option.Some)
+    (.ofList [item chooseItem.layouts.Item x])
+
+private def absent : Value :=
+  .aggregate chooseItem.layouts.Option (some chooseItem.tags.Option.None) .nil
+
+private def bundle (x y : Int) (capacity : Nat) : Value :=
+  .aggregate sum.layouts.Bundle none (.ofList [
+    .array (.int .i64) capacity (.ofList [.int .i64 x]),
+    .boxed (.int .i64) (.ofList [.int .i64 y])])
+
+private def array (capacity : Nat) (values : List Value) : Value :=
+  .array (.aggregate grow.layouts.Item) capacity (.ofList values)
+
+private def intRow (x : Int) : Value := .array (.int .i64) 1 (.ofList [.int .i64 x])
+
+private def rows (x y : Int) : Value :=
+  .frozenSlice (.array (.int .i64)) (.ofList [intRow x, intRow y])
 
 run_cmd do
   let row := item update.layouts.Item
@@ -41,18 +73,18 @@ run_cmd do
     (.ofList [.int .i64 4])
   unless vacancy == .stopped (.returned failure [.present remaining]) do
     throwError "incorrect vacant update: {repr vacancy}"
-  let table := Value.array (.array (.int .i64)) 4 (.ofList [Nested.row 11, Nested.row 12])
+  let table := Value.array (.array (.int .i64)) 4 (.ofList [intRow 11, intRow 12])
   let box := Value.boxed (.boxed (.int .i64)) (.ofList [
     .boxed (.int .i64) (.ofList [.int .i64 12])])
   for (program, args) in [
-      (Nested.get, [Nested.rows 11 12, .int .usize 1, .int .usize 0]),
+      (getRow, [rows 11 12, .int .usize 1, .int .usize 0]),
       (tableValue, [table]),
       (takeBox, [box])] do
     let result := execute program args 10000
     unless result == .stopped (.returned (.int .i64 12)) do
       throwError "incorrect nested input for {repr args}: {repr result}"
   for (i, j) in [(2, 0), (0, 1)] do
-    let result := execute Nested.get [Nested.rows 11 12, .int .usize i, .int .usize j] 10000
+    let result := execute getRow [rows 11 12, .int .usize i, .int .usize j] 10000
     unless result matches .stopped (.failed _ (.abort .boundsFailure)) do
       throwError "expected bounds failure at {i}, {j}"
 

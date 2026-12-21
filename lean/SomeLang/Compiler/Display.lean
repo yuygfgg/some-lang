@@ -1,7 +1,7 @@
 import SomeLang.Source
 import SomeLang.Numeric
 
-/-! Display an entry's source bindings, cutpoints and concrete results. -/
+/-! Display an entry's source bindings, loop headers and concrete results. -/
 
 namespace SomeLang.Compiler
 

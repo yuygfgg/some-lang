@@ -199,6 +199,10 @@ fn build_lean() -> Result<(), String> {
     ] {
         println!("cargo:rerun-if-changed={}", lib.join(file).display());
     }
+    println!(
+        "cargo:rustc-env=SOME_LEAN_SHARED={}",
+        lib.join(runtime).display()
+    );
     println!("cargo::metadata=libdir={}", lib.display());
     println!(
         "cargo:rustc-env=SOME_LEAN_MODULES={}",

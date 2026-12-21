@@ -1,0 +1,10 @@
+import /algorithm as alg;
+
+// Select the partition and exchange operations for noncopyable records.
+struct Record { value: u8; }
+impl !Copy for Record;
+
+export fn move_order(@data: Array<Record>) -> Array<Record> {
+    alg::sort_by(&mut data[..], |a: &Record, b: &Record| (*a).value < (*b).value);
+    move data
+}

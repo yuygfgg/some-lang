@@ -95,7 +95,7 @@ mutual
       let children ← materializeFields a fields
       put id (.aggregate none children)
       return .ref (← borrow (slice (whole a id id children.toArray ty)) .exclusive)
-    | .buffer .. | .borrowed .. => throw .badArguments
+    | .buffer .. => throw .badArguments
 
   def materializeFields (allocation : Nat) : Fields → Eval (List Nat)
     | .nil => pure []
@@ -166,7 +166,7 @@ def indexValue (arg : Operand) : Eval Nat := do
 
 /-- Move or copy the inline part of a value. The recursion depth cannot
 exceed the number of cells in the source store. -/
-private def transport (copy : Bool) (allocation : Nat) : Nat → Datum → Eval Datum
+def transport (copy : Bool) (allocation : Nat) : Nat → Datum → Eval Datum
   | 0, _ => throw .permissionInvariant
   | n + 1, .aggregate tag fields => do
     let mut ids := []

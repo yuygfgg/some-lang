@@ -1,4 +1,5 @@
 import SomeLang.Runtime
+import SomeLang.Runtime.Trace
 
 /-!
 An assertion belongs to a MIR body. The program entry can be a different
@@ -49,7 +50,7 @@ def Arguments (p : Program) (args : List Value) : Prop :=
 
 inductive Event where
   | start (activation : Nat)
-  | passed (activation : Nat)
+  | result (activation : Nat) (value : Bool)
   | other
   deriving DecidableEq, Repr
 
@@ -65,7 +66,7 @@ def observe (body site : Nat) (s : State) : Event :=
     | some (.proofAssert id arg) =>
       if id != site then .other else
       match s.condition arg with
-      | .ok b => if b then .passed f.id else .other
+      | .ok value => .result f.id value
       | .error _ => .other
     | _ => .other
 
@@ -76,61 +77,28 @@ def event (body site : Nat) (s : State) : Option Nat → Event
     | .ok selected => observe body site selected
     | .error _ => .other
 
-def LegalChoice (s : State) : Option Nat → Prop
-  | none => True
-  | some id => id ∈ s.extra.runnable
-
-inductive Reachable (initial : State) : State → Prop
-  | refl : Reachable initial initial
-  | next {s t choice} (before : Reachable initial s) (legal : LegalChoice s choice)
-      (move : step s choice = .running t) : Reachable initial t
-
-abbrev Schedule := Nat → Option Nat
-
-def trace (s : State) (σ : Schedule) : Nat → Status
-  | 0 => .running s
-  | n + 1 =>
-    match trace s σ n with
-    | .running t => step t (σ n)
-    | .stopped o => .stopped o
-
 def atTime (body site : Nat) (s : State) (σ : Schedule) (n : Nat) : Event :=
   match trace s σ n with
   | .running t => event body site t (σ n)
   | .stopped _ => .other
 
-def Legal (s : State) (σ : Schedule) : Prop :=
-  ∀ n t, trace s σ n = .running t → LegalChoice t (σ n)
+def Event.activation? : Event → Option Nat
+  | .start id | .result id _ => some id
+  | .other => none
 
-/-- A task that remains runnable must eventually execute an instruction.
-A stopped run cannot starve a task. In particular no abort or deadlock
-can be excluded on fairness grounds. -/
-def WeaklyFair (s : State) (σ : Schedule) : Prop :=
-  ∀ id n, (∀ j ≥ n, ∃ t, trace s σ j = .running t ∧ id ∈ t.extra.runnable) →
-    ∃ j ≥ n, ∃ t, trace s σ j = .running t ∧ (σ j).getD t.extra.current = id
-
-/-- Explicitly include every finite schedule followed by round-robin. -/
-def Fair (s : State) (σ : Schedule) : Prop :=
-  WeaklyFair s σ ∨ ∃ n, ∀ j ≥ n, σ j = none
-
-def MustFinish (body site activation : Nat) (s : State) : Prop :=
+/-- The first matching event after a start must be a result. A second
+start in that activation cannot supply the result of the first visit. -/
+def EvaluatesTo (body site activation : Nat) (s : State) (value : Bool) : Prop :=
   ∀ σ, Legal s σ → Fair s σ →
-    ∃ k, atTime body site s σ k = .passed activation ∧
-      ∀ j < k, atTime body site s σ j ≠ .start activation
+    ∃ k, atTime body site s σ k = .result activation value ∧
+      ∀ j < k, (atTime body site s σ j).activation? ≠ some activation
 
-/-- Only a program outcome can prevent a later visit. An invalid MIR
-edge, an interpreter invariant failure or a malformed shadow must never
-serve as a proof that the program cannot reach an assertion. -/
-def validStop : Outcome → Bool
-  | .returned .. | .failed _ (.abort _) | .failed _ .stalled | .failed _ (.assertionFailed _) => true
-  | .failed .. => false
+abbrev MustFinish (body site activation : Nat) (s : State) : Prop :=
+  EvaluatesTo body site activation s true
 
-def ValidStep : Status → Prop
-  | .stopped o => validStop o = true
-  | .running _ => True
-
+/-- Only a dispatch that starts this expression creates an obligation.
+The matching result must be true in the same activation. -/
 def Accepted (body site : Nat) (s : State) (choice : Option Nat) : Prop :=
-  ValidStep (step s choice) ∧
   ∀ activation, event body site s choice = .start activation →
     ∃ t, step s choice = .running t ∧ MustFinish body site activation t
 
@@ -139,53 +107,32 @@ def Visits (body site : Nat) (initial : State) : Prop :=
 
 variable {body site activation : Nat} {s t : State} {σ : Schedule}
 
-def tail (σ : Schedule) : Schedule := fun i => σ (i + 1)
-
-theorem trace_tail (move : step s (σ 0) = .running t) (n : Nat) :
-    trace s σ (n + 1) = trace t (tail σ) n := by
-  induction n with
-  | zero => exact move
-  | succ n ih => rw [trace, ih, trace]; rfl
-
-theorem Legal.tail (h : Legal s σ) (move : step s (σ 0) = .running t) :
-    Legal t (tail σ) := by
-  intro n u reached
-  exact h (n + 1) u ((trace_tail move n).trans reached)
-
-theorem Fair.tail (h : Fair s σ) (move : step s (σ 0) = .running t) :
-    Fair t (tail σ) := by
-  rcases h with weak | ⟨n, defaults⟩
-  · left
-    intro id n runnable
-    have always : ∀ j ≥ n + 1, ∃ u, trace s σ j = .running u ∧ id ∈ u.extra.runnable := by
-      rintro (_ | j) hj
-      · omega
-      rw [trace_tail move]
-      exact runnable j (by omega)
-    obtain ⟨j, hj, u, reached, selected⟩ := weak id (n + 1) always
-    cases j with
-    | zero => omega
-    | succ j =>
-      rw [trace_tail move] at reached
-      exact ⟨j, by omega, u, reached, selected⟩
-  · exact .inr ⟨n, fun j hj => defaults (j + 1) (by omega)⟩
-
-theorem MustFinish.default (h : MustFinish body site activation s) :
-    ∃ k, atTime body site s (fun _ => none) k = .passed activation ∧
-      ∀ j < k, atTime body site s (fun _ => none) j ≠ .start activation :=
+theorem EvaluatesTo.default {value : Bool} (h : EvaluatesTo body site activation s value) :
+    ∃ k, atTime body site s (fun _ => none) k = .result activation value ∧
+      ∀ j < k, (atTime body site s (fun _ => none) j).activation? ≠ some activation :=
   h _ (fun _ _ _ => trivial) (.inr ⟨0, fun _ _ => rfl⟩)
 
-theorem MustFinish.ofStep
+theorem EvaluatesTo.unique {x y : Bool} (left : EvaluatesTo body site activation s x)
+    (right : EvaluatesTo body site activation s y) : x = y := by
+  obtain ⟨i, ix, first⟩ := left.default
+  obtain ⟨j, jy, second⟩ := right.default
+  rcases Nat.lt_trichotomy i j with lt | eq | gt
+  · exact False.elim (second i lt (by rw [ix]; rfl))
+  · subst j
+    exact (Event.result.inj (ix.symm.trans jy)).2
+  · exact False.elim (first j gt (by rw [jy]; rfl))
+
+theorem EvaluatesTo.ofStep {value : Bool}
     (go : ∀ choice, LegalChoice s choice →
-      event body site s choice = .passed activation ∨
-      (event body site s choice ≠ .start activation ∧
-        ∃ u, step s choice = .running u ∧ MustFinish body site activation u)) :
-    MustFinish body site activation s := by
+      event body site s choice = .result activation value ∨
+      ((event body site s choice).activation? ≠ some activation ∧
+        ∃ u, step s choice = .running u ∧ EvaluatesTo body site activation u value)) :
+    EvaluatesTo body site activation s value := by
   intro σ legal fair
   rcases go (σ 0) (legal 0 s rfl) with hit | ⟨fresh, u, move, rest⟩
   · exact ⟨0, hit, by simp⟩
-  obtain ⟨k, hit, noStart⟩ := rest (tail σ) (legal.tail move) (fair.tail move)
-  have shifted (n : Nat) : atTime body site s σ (n + 1) = atTime body site u (tail σ) n := by
+  obtain ⟨k, hit, first⟩ := rest σ.tail (legal.tail move) (fair.tail move)
+  have shifted (n : Nat) : atTime body site s σ (n + 1) = atTime body site u σ.tail n := by
     unfold atTime
     rw [trace_tail move]
     rfl
@@ -193,7 +140,7 @@ theorem MustFinish.ofStep
   rintro (_ | j) hj
   · exact fresh
   rw [shifted]
-  exact noStart j (by omega)
+  exact first j (by omega)
 
 /-- The surrounding program need not terminate. Use a separate progress
 proof for the evaluation that starts at each reachable marker. -/
@@ -207,12 +154,6 @@ theorem Visits.ofInvariant (inv : State → Prop) (start : inv s)
   induction reached with
   | refl => exact start
   | next _ allowed moved ih => exact keep _ _ _ ih allowed moved
-
-theorem Reachable.trans {u : State} (first : Reachable s t) (last : Reachable t u) :
-    Reachable s u := by
-  induction last with
-  | refl => exact first
-  | next _ legal move ih => exact .next ih legal move
 
 theorem Visits.ofStep (go : ∀ choice, LegalChoice s choice →
     Accepted body site s choice ∧ ∀ u, step s choice = .running u → Visits body site u) :
@@ -259,22 +200,31 @@ theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoice s cho
       exact ⟨some id, queued pending, rfl, rfl⟩
     exact ⟨some id, queued legal, rfl, rfl⟩
 
-def track (pending : List Nat) : Event → Option (List Nat)
-  | .start id => if id ∈ pending then none else some (id :: pending)
-  | .passed id => some (pending.erase id)
-  | .other => some pending
+inductive Issue where
+  | initialization
+  | exhausted
+  | reentry
+  | earlyReturn
+  | failed (reason : Fault)
+  deriving DecidableEq, Repr
+
+def track (site : Nat) (pending : List Nat) : Event → Except Issue (List Nat)
+  | .start id => if id ∈ pending then .error .reentry else .ok (id :: pending)
+  | .result id true => .ok (pending.erase id)
+  | .result id false =>
+    if id ∈ pending then .error (.failed (.assertionFailed site)) else .ok pending
+  | .other => .ok pending
 
 /-- The current event advances the pending checks. Every check still
 pending after this step has a finite completion in its own activation. -/
 def Tracks (body site : Nat) (pending : List Nat) (s : State) (choice : Option Nat) : Prop :=
-  ∃ owed, track pending (event body site s choice) = some owed ∧
+  ∃ owed, track site pending (event body site s choice) = .ok owed ∧
     ∀ id ∈ owed, ∃ t, step s choice = .running t ∧ MustFinish body site id t
 
 theorem Tracks.accepted {pending : List Nat} {choice : Option Nat}
-    (h : Tracks body site pending s choice) (safe : ValidStep (step s choice)) :
+    (h : Tracks body site pending s choice) :
     Accepted body site s choice := by
   obtain ⟨_, record, finish⟩ := h
-  refine ⟨safe, ?_⟩
   intro id start
   rw [start, track] at record
   split at record <;> try contradiction
@@ -284,30 +234,36 @@ theorem Tracks.accepted {pending : List Nat} {choice : Option Nat}
 theorem MustFinish.ofTrack {pending : List Nat} (active : activation ∈ pending)
     (next : ∀ choice, LegalChoice s choice → Tracks body site pending s choice) :
     MustFinish body site activation s := by
-  apply MustFinish.ofStep
+  apply EvaluatesTo.ofStep
   intro choice legal
   obtain ⟨_, record, finish⟩ := next choice legal
-  cases observed : event body site s choice <;> rw [observed, track] at record
-  · split at record <;> try contradiction
+  cases observed : event body site s choice with
+  | start other =>
+    rw [observed, track] at record
+    split at record <;> try contradiction
     rename_i fresh
     cases record
-    exact .inr ⟨fun eq => fresh ((Event.start.inj eq).symm ▸ active),
+    exact .inr ⟨fun eq => fresh ((Option.some.inj eq).symm ▸ active),
       finish _ (List.mem_cons_of_mem _ active)⟩
-  · rename_i other
-    cases record
+  | result other value =>
+    rw [observed] at record
     by_cases eq : activation = other
-    · exact .inl (by rw [eq])
-    exact .inr ⟨by simp, finish _ ((List.mem_erase_of_ne eq).mpr active)⟩
-  · cases record
-    exact .inr ⟨by simp, finish _ active⟩
-
-inductive Issue where
-  | initialization
-  | exhausted
-  | reentry
-  | earlyReturn
-  | failed (reason : Fault)
-  deriving DecidableEq, Repr
+    · subst other
+      cases value
+      · simp [track, active] at record
+      · exact .inl rfl
+    refine .inr ⟨by simp [Event.activation?, Ne.symm eq], ?_⟩
+    cases value
+    · rw [track] at record
+      split at record <;> try contradiction
+      cases record
+      exact finish _ active
+    · cases record
+      exact finish _ ((List.mem_erase_of_ne eq).mpr active)
+  | other =>
+    rw [observed] at record
+    cases record
+    exact .inr ⟨by simp [Event.activation?], finish _ active⟩
 
 private def interrupted : Outcome → Issue
   | .returned .. => .earlyReturn
@@ -328,46 +284,79 @@ private theorem search_eq (s : State) (visit : Option Nat → Option Issue) :
     cases h : visit none <;> simp [choices, empty, h]
   · rfl
 
+/-- All later visits and all unfinished evaluations are obligations. -/
+def Continuation (body site : Nat) (pending : List Nat) (s : State) : Prop :=
+  Visits body site s ∧ ∀ id ∈ pending, MustFinish body site id s
+
+/-- A call can resume execution. A terminal region discharges all
+remaining visits without assuming that the region returns. -/
+inductive Next where
+  | resume (state : State)
+  | done
+
+def Next.requires (body site : Nat) (pending : List Nat) : Next → Prop
+  | .resume t => Continuation body site pending t
+  | .done => True
+
+/-- Each shortcut must preserve all future visits and all unfinished
+evaluations. Failure to match resumes the ordinary scan. -/
+structure Shortcut (body site : Nat) where
+  apply : List Nat → State → Option Next
+  resume : ∀ {s result pending}, apply pending s = some result →
+    result.requires body site pending → Continuation body site pending s
+
+def Shortcut.none (body site : Nat) : Shortcut body site :=
+  ⟨fun _ _ => Option.none, by intro _ _ _ h; contradiction⟩
+
 /-- Explore each possible next dispatch. The bound must cover every path
 to a stop. A timeout, a duplicate visit, or an unfinished evaluation fails
 the check. The general assertion does not require this bound. -/
-def scan (body site : Nat) : Nat → List Nat → Status → Option Issue
+def scanWith {body site : Nat} (rule : Shortcut body site) : Nat → List Nat → Status → Option Issue
   | _, pending, .stopped o =>
-    if pending.isEmpty && validStop o then none else some (interrupted o)
+    if pending.isEmpty then none else some (interrupted o)
   | 0, _, .running _ => some .exhausted
   | n + 1, pending, .running u =>
-    search u fun choice =>
-      match track pending (event body site u choice) with
-      | none => some .reentry
-      | some next => scan body site n next (step u choice)
+    match rule.apply pending u with
+    | some .done => none
+    | some (.resume t) => scanWith rule n pending (.running t)
+    | none =>
+      search u fun choice =>
+        match track site pending (event body site u choice) with
+        | .error issue => some issue
+        | .ok next => scanWith rule n next (step u choice)
 
-def inspect (p : Program) (body site fuel : Nat) (world : FFI.World := {}) : Option Issue :=
-  match init p [] world with
-  | .running s => scan body site fuel [] (.running s)
+abbrev scan (body site : Nat) := scanWith (.none body site)
+
+def inspectWith {body site : Nat} (rule : Shortcut body site)
+    (p : Program) (fuel : Nat) (world : FFI.World := {}) (args : List Value := []) :
+    Option Issue :=
+  match init p args world with
+  | .running s => scanWith rule fuel [] (.running s)
   | .stopped _ => some .initialization
 
+def inspect (p : Program) (body site fuel : Nat) (world : FFI.World := {}) : Option Issue :=
+  inspectWith (.none body site) p fuel world
+
 private def Checked (body site : Nat) (pending : List Nat) : Status → Prop
-  | .stopped o => pending = [] ∧ ValidStep (.stopped o)
-  | .running u => Visits body site u ∧ ∀ id ∈ pending, MustFinish body site id u
+  | .stopped _ => pending = []
+  | .running u => Continuation body site pending u
 
 private theorem follow {pending : List Nat} {status : Status}
     (checked : Checked body site pending status) (owed : activation ∈ pending) :
     ∃ u, status = .running u ∧ MustFinish body site activation u := by
   cases status with
-  | stopped _ => simp [checked.1] at owed
+  | stopped _ => simp [show pending = [] from checked] at owed
   | running u => exact ⟨u, rfl, checked.2 activation owed⟩
 
+variable {rule : Shortcut body site}
+
 private theorem stop_checked {n : Nat} {pending : List Nat} {o : Outcome}
-    (valid : scan body site n pending (.stopped o) = none) :
+    (valid : scanWith rule n pending (.stopped o) = none) :
     Checked body site pending (.stopped o) := by
-  rw [scan] at valid
-  split at valid
-  · rename_i safe
-    simpa [Checked, ValidStep] using safe
-  · contradiction
+  simpa [scanWith, Checked] using valid
 
 private theorem scanned {fuel : Nat} {pending : List Nat} {status : Status}
-    (valid : scan body site fuel pending status = none) : Checked body site pending status := by
+    (valid : scanWith rule fuel pending status = none) : Checked body site pending status := by
   induction fuel generalizing pending status with
   | zero =>
     cases status with
@@ -377,16 +366,22 @@ private theorem scanned {fuel : Nat} {pending : List Nat} {status : Status}
     cases status with
     | stopped => exact stop_checked valid
     | running u =>
+      rw [scanWith] at valid
+      split at valid
+      · rename_i found
+        exact rule.resume found trivial
+      · rename_i t found
+        exact rule.resume found (ih valid)
       have next (choice) (legal : LegalChoice u choice) :
-          ∃ owed, track pending (event body site u choice) = some owed ∧
+          ∃ owed, track site pending (event body site u choice) = .ok owed ∧
             Checked body site owed (step u choice) := by
         obtain ⟨c, hc, move, seen⟩ := cover body site legal
         rw [move, seen]
-        rw [scan, search_eq] at valid
+        rw [search_eq] at valid
         have accepted := List.findSome?_eq_none_iff.mp valid c hc
-        cases record : track pending (event body site u c) with
-        | none => simp [record] at accepted
-        | some owed =>
+        cases record : track site pending (event body site u c) with
+        | error => simp [record] at accepted
+        | ok owed =>
           exact ⟨owed, rfl, ih (by simpa [record] using accepted)⟩
       have tracked (choice) (legal : LegalChoice u choice) : Tracks body site pending u choice := by
         obtain ⟨owed, record, checked⟩ := next choice legal
@@ -394,16 +389,20 @@ private theorem scanned {fuel : Nat} {pending : List Nat} {status : Status}
       refine ⟨Visits.ofStep ?_, fun _ active => .ofTrack active tracked⟩
       intro choice legal
       obtain ⟨_, _, continued⟩ := next choice legal
-      constructor
-      · apply (tracked choice legal).accepted
-        cases moved : step u choice with
-        | running => trivial
-        | stopped =>
-          rw [moved] at continued
-          exact continued.2
-      · intro v move
-        rw [move] at continued
-        exact continued.1
+      refine ⟨(tracked choice legal).accepted, ?_⟩
+      intro v move
+      rw [move] at continued
+      exact continued.1
+
+theorem Visits.ofScanWith {fuel : Nat}
+    (valid : scanWith rule fuel [] (.running s) = none) : Visits body site s :=
+  (scanned valid).1
+
+/-- Resume a scan with the evaluations that began before the current state. -/
+theorem Visits.andPending_of_scan {fuel : Nat} {pending : List Nat}
+    (valid : scan body site fuel pending (.running s) = none) :
+    Visits body site s ∧ ∀ id ∈ pending, MustFinish body site id s :=
+  scanned valid
 
 end Assertion
 
@@ -421,6 +420,15 @@ structure AssertionHoldsAt (p : Program) (body site : Nat) (world : FFI.World :=
 /-- Specialize to an assertion in the entry body. -/
 abbrev AssertionHolds (p : Program) (site : Nat) : Prop := AssertionHoldsAt p p.entry site
 
+/-- Specialize the assertion to a state reached by the default scheduler. -/
+theorem AssertionHoldsAt.atRun {p : Program} {body site : Nat} {world : FFI.World}
+    {args : List Value} (proof : AssertionHoldsAt p body site world) (valid : Arguments p args)
+    {n : Nat} {s : State} (reached : run n (init p args world) = .running s) :
+    Accepted body site s none := by
+  obtain ⟨first, initOk, visits⟩ := proof.check args valid
+  rw [initOk] at reached
+  exact visits s (.ofRun reached) none trivial
+
 theorem AssertionHoldsAt.noArgs {p : Program} {body site : Nat} {s : State} {world : FFI.World}
     (start : init p [] world = .running s) (checked : Visits body site s)
     (empty : parameterTypes p = [] := by rfl)
@@ -435,15 +443,23 @@ theorem AssertionHoldsAt.noArgs {p : Program} {body site : Nat} {s : State} {wor
 
 /-- Prove a concrete program from a parameterless entry. An invalid
 initialization fails this rule before any instructions can be checked. -/
+theorem AssertionHoldsAt.ofScanWith {p : Program} {body site : Nat} {world : FFI.World}
+    (rule : Shortcut body site) (fuel : Nat)
+    (valid : inspectWith rule p fuel world = none)
+    (empty : parameterTypes p = [] := by rfl)
+    (present : existsStart p body site = true := by rfl) :
+    AssertionHoldsAt p body site world := by
+  unfold inspectWith at valid
+  cases start : init p [] world <;> rw [start] at valid
+  · exact .noArgs start (.ofScanWith valid) empty present
+  · contradiction
+
 theorem AssertionHoldsAt.ofScan {p : Program} {body site : Nat} {world : FFI.World} (fuel : Nat)
     (valid : inspect p body site fuel world = none)
     (empty : parameterTypes p = [] := by rfl)
     (present : existsStart p body site = true := by rfl) :
-    AssertionHoldsAt p body site world := by
-  unfold inspect at valid
-  cases start : init p [] world <;> rw [start] at valid
-  · exact .noArgs start (scanned valid).1 empty present
-  · contradiction
+    AssertionHoldsAt p body site world :=
+  .ofScanWith (.none body site) fuel valid empty present
 
 /-- The external environment may choose a new result at each interaction.
 Quantification includes the progress choices of every partial call. -/

@@ -52,7 +52,19 @@ The generated `some_auto` tactic checks legal schedules. A
 loop when the complete state repeats with no pending check and each step
 has a single runnable task. For a separate theorem over every function
 input, use an [explicit function binding](../docs/lean-mir.md#check-every-function-input).
-These sequential proofs can use loop plans or callee contracts.
+Both entries use `Runtime.step`. The tactic introduces symbolic
+integer and Boolean parameters for an explicit function entry.
+The [counter example](Examples/Count.lean) uses `mir_step` and induction
+to cover all loop lengths and all legal signed inputs.
+
+Use `@[some_contract]` to register an entry theorem.
+A [call summary](SomeLang/Runtime/Assertion/Summary.lean) also proves
+how a call returns to its caller in the current program. The compiler
+loads the SDK summaries for [sort_by](../std/algorithm/Proof/Auto/sort_by.lean)
+and [stable_sort_by](../std/algorithm/Proof/Auto/stable_sort_by.lean)
+when their functions occur in the assertion graph. `proof list` shows
+the available candidates separately from external assumptions.
+See [theorem reuse](../docs/lean-mir.md#reuse-a-theorem).
 
 For external calls, the optional `model` block serves ownership analysis.
 For a C declaration in `device.lang`, the compiler automatically loads
@@ -83,8 +95,8 @@ the limits of the proof rules.
 | [Atomic](Tests/assertions/atomic.lang) | [Atomic proof](Tests/assertions/atomic.lean) | An exchange returns the old value from the caller's atomic. |
 | [Task](Tests/assertions/task.lang) | [Task proof](Tests/assertions/task.lean) | The join returns true for each allowed schedule. |
 
-For standalone contracts, see [manual execution](Examples/Manual.lean),
-[cutpoints and recursion](Examples/Count.lean), [exclusive updates](Examples/Arrays.lean),
+For standalone contracts, see [entry theorems](Examples/Manual.lean),
+[loops and recursion](Examples/Count.lean), [exclusive updates](Examples/Arrays.lean),
 [owner moves](Examples/Owned.lean), [nested storage](Examples/Nested.lean)
 and [floating point](Examples/Floating.lean).
 
@@ -124,15 +136,34 @@ some-lang check --proofs
 cargo test --release --locked --no-default-features --lib lean::compare
 ```
 
-The first command checks the selected SDK's Lean modules. The second
-also checks the examples, the proof audit and the Lean tests. The Rust
-tests compare executions on selected inputs.
+The first command prepares the selected SDK's Lean modules. Subsequent
+checks load the required modules. The compiler can also reuse complete
+assertion theorems from unchanged generated proof files. See
+[proof reuse and invalidation](../docs/lean-mir.md#precompute-and-reuse-proofs).
+The second command also checks the examples, the proof audit and the
+Lean tests. The Rust tests compare Rust and Lean at instruction boundaries
+and at exit.
 
 The [example contract index](Examples/Contracts/README.md) links proofs
 for `/ascii`, `/bytes` and `/algorithm`. These examples build when you
 request them directly or import them in Lean. An ordinary some-lang
 import does not load them. To check one group, run
 `some-lang check lean/Examples/Contracts/Ascii.lean`.
+
+To check both sorting contracts, run
+`some-lang check lean/Examples/Contracts/Algorithm/Sorting.lean`.
+The CLI checks independent example modules in separate processes.
+Each process uses the same SDK and runs the kernel replay and theorem audit.
+The default limit is four jobs or the number of available processors,
+whichever is smaller. Set `SOME_PROOF_JOBS=1` to use a single process.
+Use a lower limit on machines with little free memory.
+
+For a separate kernel check of a stable merge with equal keys across
+two runs, run `some-lang check lean/Examples/Contracts/Algorithm/CheckStable.lean`.
+To cover all pairs of byte keys, check
+[CheckPair.lean](Examples/Contracts/Algorithm/CheckPair.lean) and
+[CheckStablePair.lean](Examples/Contracts/Algorithm/CheckStablePair.lean).
+These checks can use several GiB of memory.
 
 For an independent kernel replay after the proof build, run these commands.
 

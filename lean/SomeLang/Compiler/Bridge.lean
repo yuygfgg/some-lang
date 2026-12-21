@@ -1,4 +1,4 @@
-import SomeLang.Compiler.Image
+import SomeLang.Source
 import SomeLang.Numeric
 
 /-!
@@ -82,21 +82,10 @@ namespace Bridge
 @[export sl_mode_Shared] def modeShared := RefMode.shared
 @[export sl_mode_Exclusive] def modeExclusive := RefMode.exclusive
 @[export sl_type_ref] def typeRef := RefMode.ty
-@[export sl_address] def address := Address.mk
-@[export sl_cell_region] def cellRegion := Region.cell
-@[export sl_array_region] def arrayRegion := Region.array
-@[export sl_slice_region] def sliceRegion := Region.slice
-@[export sl_root_loan] def rootLoan (region : Region) (mode : RefMode) : Loan :=
-  ⟨region, mode, []⟩
-@[export sl_child_loan] def childLoan (region : Region) (mode : RefMode) (parent : Loan) : Loan :=
-  ⟨region, mode, parent.chain⟩
-@[export sl_borrowed] def borrowed := Value.borrowed
-@[export sl_buffer] def buffer := Value.buffer
 @[export sl_type_array] def typeArray := Ty.array
 @[export sl_type_box] def typeBox := Ty.boxed
 @[export sl_value_array] def valueArray := Value.array
 @[export sl_value_box] def valueBox := Value.boxed
-@[export sl_frozen] def frozen := Value.frozen
 @[export sl_frozen_slice] def frozenSlice := Value.frozenSlice
 @[export sl_unique] def unique := Value.unique
 @[export sl_unique_slice] def uniqueSlice := Value.uniqueSlice
@@ -241,11 +230,8 @@ namespace Bridge
 @[export sl_capture] def capture (bodies : List Runtime.Body) (infos : List BodyInfo)
     (layouts : List Layout) (names : List LayoutInfo) (variants : List VariantName)
     (hooks : List (Ty × Nat)) (resources : List (Nat × Runtime.Resource))
-    (tags : Runtime.Tags) : Image :=
+    (tags : Runtime.Tags) : Capture :=
   ⟨⟨bodies, 0, layouts, hooks, resources, tags⟩, infos, names, variants⟩
-
-@[export sl_sequential] def sequential (input : Image) : IO Capture :=
-  IO.ofExcept input.sequential
 
 @[export sl_proof_start] def proofStart := Op.proofStart
 @[export sl_proof_assert] def proofAssert := Op.proofAssert

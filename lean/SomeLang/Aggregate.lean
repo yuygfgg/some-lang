@@ -136,13 +136,12 @@ def Value.bytes (xs : List UInt8) : Value := .frozenSlice (.int .u8) (.bytes xs)
 
 mutual
   /-- Check the shape and initialization of every nested aggregate.
-  Only machine slots may contain vacancies or frame-relative references. -/
+  Only internal storage may contain vacant cells. -/
   def Value.matchesLayout : Value → List Layout → Bool → Bool
     | .aggregate id tag fields, layouts, allowVacant =>
       match layouts[id]?.bind (·.checkedMembers tag fields.length) with
       | some tys => fields.matchesLayout tys layouts allowVacant
       | none => false
-    | .borrowed .., _, internal => internal
     | .frozen value, layouts, allowVacant | .unique value, layouts, allowVacant =>
       !value.ty.isRef && !value.ty.isInternal && value.matchesLayout layouts allowVacant
     | .frozenSlice elem fields, layouts, allowVacant | .uniqueSlice elem fields, layouts, allowVacant =>

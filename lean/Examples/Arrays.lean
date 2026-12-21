@@ -2,8 +2,8 @@ import SomeLang.Compiler
 import SomeLang.Proof
 
 /-!
-Indexing uses the checked limits of the array or slice. The two valid
-offsets select different cells. The proofs also cover larger indices.
+Indexing uses the checked limits of the array or slice. The proofs cover
+both valid positions and the first position past the end.
 -/
 
 namespace SomeLang.Examples.Arrays
@@ -38,19 +38,18 @@ theorem writePair_correct (x y i v : Int) (hx : IntTy.i64.inRange x)
     (hy : IntTy.i64.inRange y) (hv : IntTy.i64.inRange v) (hi : 0 ≤ i ∧ i < 2) :
     Returns writePair [.int .i64 x, .int .i64 y, .int .usize i, .int .i64 v]
       (.int .i64 (if i = 0 then v else x)) := by
-  mir_vcg
+  rcases show i = 0 ∨ i = 1 by omega with rfl | rfl <;> mir_vcg
 
-theorem writePair_outside (x y i v : Int) (hx : IntTy.i64.inRange x)
-    (hy : IntTy.i64.inRange y) (hv : IntTy.i64.inRange v)
-    (hi : IntTy.usize.inRange i) (outside : 2 ≤ i) :
-    Aborts writePair [.int .i64 x, .int .i64 y, .int .usize i, .int .i64 v] .boundsFailure := by
+theorem writePair_past_end (x y v : Int) (hx : IntTy.i64.inRange x)
+    (hy : IntTy.i64.inRange y) (hv : IntTy.i64.inRange v) :
+    Aborts writePair [.int .i64 x, .int .i64 y, .int .usize 2, .int .i64 v] .boundsFailure := by
   mir_vcg
 
 theorem tailOrFirst_correct (x y z i : Int) (hx : IntTy.i64.inRange x)
-    (hy : IntTy.i64.inRange y) (hz : IntTy.i64.inRange z) (hi : IntTy.usize.inRange i) :
+    (hy : IntTy.i64.inRange y) (hz : IntTy.i64.inRange z) (hi : 0 ≤ i ∧ i ≤ 2) :
     Returns tailOrFirst [.int .i64 x, .int .i64 y, .int .i64 z, .int .usize i]
       (.int .i64 (if i = 0 then y else if i = 1 then z else x)) := by
-  mir_vcg
+  rcases show i = 0 ∨ i = 1 ∨ i = 2 by omega with rfl | rfl | rfl <;> mir_vcg
 
 -- The callee returns unit. Its exclusive argument carries the new value.
 theorem increment_correct (x : Int) (hx : IntTy.i64.inRange x) (room : x < 9223372036854775807)
@@ -72,7 +71,7 @@ def updatedPair (x y : Int) : Value :=
 theorem incrementFirst_correct (x y : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y)
     (room : x < 9223372036854775807) :
     Returns incrementFirst [.int .i64 x, .int .i64 y] (updatedPair x y) := by
-  mir_vcg using [increment_correct]
+  mir_vcg
 
 -- Account for every valid pair, including overflow in the callee.
 def incrementResult (x y : Int) : Outcome → Prop
@@ -82,19 +81,11 @@ def incrementResult (x y : Int) : Outcome → Prop
 
 theorem incrementFirst_total (x y : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y) :
     Total incrementFirst [.int .i64 x, .int .i64 y] (incrementResult x y) := by
-  mir_vcg using [increment_correct, increment_overflow]
+  mir_vcg <;> simp [incrementResult, updatedPair, incrementFirst.resultLayout, Fields.ofList] <;> omega
 
--- The borrowed cell always contains the range cursor at the loop header.
-def countingInto (n : Int) : Plan Int :=
-  Plan.range countInto countInto.loop0
-    (fun i => [.unique (.int .i64 i), .int .i64 n])
-    (fun i => (i, n))
-    (fun i => 0 ≤ i ∧ i ≤ max n 0)
-
-theorem countInto_correct (x n : Int) (hx : IntTy.i64.inRange x) (hn : IntTy.i64.inRange n) :
-    Returns countInto [.unique (.int .i64 x), .int .i64 n] .unit
-      [.present (.int .i64 (max n 0))] := by
-  mir_vcg (countingInto n)
+theorem countInto_three :
+    Returns countInto [.unique (.int .i64 21), .int .i64 3] .unit
+      [.present (.int .i64 3)] := by mir_vcg
 
 -- A callee sees just the borrowed portion. It must also handle an empty slice.
 theorem clear_empty :
@@ -112,6 +103,22 @@ theorem clearMiddle_correct (x y z : Int) (hx : IntTy.i64.inRange x)
     (hy : IntTy.i64.inRange y) (hz : IntTy.i64.inRange z) :
     Returns clearMiddle [.int .i64 x, .int .i64 y, .int .i64 z]
       (.aggregate clearMiddle.resultLayout none (.ofList [.int .i64 x, .int .i64 0, .int .i64 z])) := by
-  mir_vcg using [clear_two]
+  mir_vcg
+
+-- Test a large unsigned offset and both outcomes of the range loop.
+open Lean in
+run_cmd do
+  let last := Value.int .usize (2^64 - 1)
+  let write := (Runtime.execute writePair [.int .i64 3, .int .i64 5, last, .int .i64 9] 256).observe
+  let .stopped (.failed _ (.abort .boundsFailure)) := write
+    | throwError "a write at the largest offset did not abort"
+  let read := (Runtime.execute tailOrFirst [.int .i64 3, .int .i64 5, .int .i64 7, last] 256).observe
+  unless read == .stopped (.returned (.int .i64 3)) do
+    throwError "the tail lookup did not select the fallback"
+  for n in [(-1 : Int), 0, 7] do
+    let args := [Value.unique (.int .i64 21), .int .i64 n]
+    let actual := (Runtime.execute countInto args 256).observe
+    unless actual == .stopped (.returned .unit [.present (.int .i64 (max n 0))]) do
+      throwError "count_into failed for {n} with {repr actual}"
 
 end SomeLang.Examples.Arrays

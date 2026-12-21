@@ -1,5 +1,6 @@
 import SomeLang.Runtime.Extra
-import SomeLang.Machine.State
+import SomeLang.Runtime.Index
+import SomeLang.Aggregate
 import Std.Data.TreeSet.Basic
 
 /-! Global storage for ordinary calls, suspended generators and tasks. -/
@@ -9,8 +10,8 @@ namespace SomeLang.Runtime
 structure State where
   program : Program
   stack : List Frame := []
-  cells : Std.TreeMap Nat Cell := ∅
-  allocations : Std.TreeMap Nat (Std.TreeSet Nat) := ∅
+  cells : NatIndex Cell := ∅
+  allocations : NatIndex (Std.TreeSet Nat) := ∅
   byteConstants : List (Array UInt8 × Sequence) := []
   loans : List Grant := []
   nextCell : Nat := 0
@@ -84,8 +85,12 @@ def popFrame : Eval Frame := do
   modify fun s => { s with stack := s.stack.tail }
   return f
 
+-- A terminator can commit the jump before its cleanup suspends. On
+-- resumption, stop at the new block so its first instruction is observable.
 def jump (block : Nat) : Eval Unit :=
-  updateTop fun f => { f with block, operation := 0 }
+  updateTop fun f =>
+    let work := if f.work.isEmpty then [] else f.work ++ [.boundary]
+    { f with block, operation := 0, work }
 
 def advance : Eval Unit :=
   updateTop fun f => { f with operation := f.operation + 1 }

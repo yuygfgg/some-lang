@@ -1,4 +1,5 @@
 import ./Contracts/Algorithm/sort;
+import ./Contracts/Algorithm/stable;
 import ./Contracts/Algorithm/search;
 
 fn main() -> void {
@@ -11,5 +12,13 @@ fn main() -> void {
     match (locate(&data[..], 6)) {
         Result::Err(i) => { if (i != 4) { abort(); } },
         Result::Ok(_) => { abort(); },
+    }
+
+    // The high nibble orders the records. The low nibble identifies ties.
+    let @tagged: [u8; 6] = [0x32, 0x11, 0x31, 0x20, 0x12, 0x30];
+    stable_order(&mut tagged[..]);
+    let expected: [u8; 6] = [0x11, 0x12, 0x20, 0x32, 0x31, 0x30];
+    for (i in 0..6) {
+        if (tagged[i] != expected[i]) { abort(); }
     }
 }

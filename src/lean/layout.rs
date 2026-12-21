@@ -178,23 +178,12 @@ impl Layouts {
         Ok(max_depth)
     }
 
-    pub fn is_array(&self, ty: &TypeKind) -> bool {
-        match ty {
-            TypeKind::InlineArray { .. } => true,
-            TypeKind::Nominal { definition, .. } => *definition == self.array,
-            _ => false,
-        }
-    }
-
     /// Runtime observations use exactly the types allocated by capture.
-    pub fn lookup(&self, id: TypeId) -> Result<Owned<lean::Ty>> {
-        self.types
-            .get(&id)
-            .map(Owned::share)
-            .ok_or_else(|| format!("unknown runtime type {id}"))
+    pub fn lookup(&self, id: TypeId) -> Option<Owned<lean::Ty>> {
+        self.types.get(&id).map(Owned::share)
     }
 
-    fn owned(&mut self, types: &TypeInterner, id: TypeId) -> Result<Owned<lean::Ty>> {
+    pub fn ty(&mut self, types: &TypeInterner, id: TypeId) -> Result<Owned<lean::Ty>> {
         if let Some(ty) = self.types.get(&id) {
             return Ok(ty.share());
         }
@@ -204,6 +193,13 @@ impl Layouts {
             TypeKind::Float(t) => lean::type_float((*t).into()),
             TypeKind::Void => lean::type_unit(),
             TypeKind::Never => lean::type_never(),
+            TypeKind::Reference { mode, target } => {
+                let (ty, slice) = match *types.resolve(*target) {
+                    TypeKind::Slice { element } => (element, true),
+                    _ => (*target, false),
+                };
+                lean::type_ref((*mode).into(), self.ty(types, ty)?, slice.into())
+            }
             TypeKind::Nominal {
                 definition,
                 arguments,
@@ -233,21 +229,6 @@ impl Layouts {
         };
         self.types.insert(id, ty.share());
         Ok(ty)
-    }
-
-    pub fn ty(&mut self, types: &TypeInterner, id: TypeId) -> Result<Owned<lean::Ty>> {
-        if let Some(&TypeKind::Reference { mode, target }) = types.get(id) {
-            let (ty, slice) = match *types.resolve(target) {
-                TypeKind::Slice { element } => (element, true),
-                _ => (target, false),
-            };
-            return Ok(lean::type_ref(
-                mode.into(),
-                self.ty(types, ty)?,
-                slice.into(),
-            ));
-        }
-        self.owned(types, id)
     }
 
     fn fields(

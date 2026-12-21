@@ -17,7 +17,7 @@ structure External where
     (declared : Bool) : External :=
   ⟨name, ⟨symbol, sig, []⟩, declared⟩
 
-def externals (image : Compiler.Image) : List External := Id.run do
+def externals (image : Compiler.Capture) : List External := Id.run do
   let mut entries := []
   for body in image.program.bodies, source in image.sources do
     for block in body.blocks do
@@ -28,13 +28,12 @@ def externals (image : Compiler.Image) : List External := Id.run do
 structure Assumptions where
   bindings : Expr
   registered : List String
-  protectedCalls : List String
   descriptions : List String
 
 private def External.matchesName (e : External) (selector : String) : Bool :=
   selector == e.decl.symbol || selector == e.name
 
-private def implementation (e : External) (name : Name) : CommandElabM (Option (Expr × Bool)) := do
+private def implementation (e : External) (name : Name) : CommandElabM (Option Expr) := do
   let info ← getConstInfo name
   let params := toExpr e.decl.signature.params
   let result := toExpr e.decl.signature.result
@@ -50,11 +49,7 @@ private def implementation (e : External) (name : Name) : CommandElabM (Option (
     | throwError "refinement {name} for '{e.decl.symbol}' has type\n  {info.type}\nexpected\n  {expected}"
   let unknown := mkApp2 (mkConst ``FFI.Shadow.unknown) params result
   if let .ok true := Kernel.isDefEq (← getEnv) {} shadow unknown then return none
-  let cert := mkApp3 (mkConst ``FFI.Shadow.replies) params result shadow
-  let safe := match Kernel.whnf (← getEnv) {} cert with
-    | .ok proof => proof.isAppOf ``Option.some
-    | .error _ => false
-  return some (mkApp3 (mkConst ``FFI.Shadow.erase) params result shadow, safe)
+  return some (mkApp3 (mkConst ``FFI.Shadow.erase) params result shadow)
 
 def resolveRefinements (entries : List External) (ownerFile := false) : CommandElabM Assumptions := do
   let env ← getEnv
@@ -71,7 +66,6 @@ def resolveRefinements (entries : List External) (ownerFile := false) : CommandE
       throwError "unknown foreign function '{selector}' in this program"
   let mut definitions := #[]
   let mut symbols := []
-  let mut protectedCalls := []
   let mut descriptions := []
   for e in entries do
     let available := allSpecs.filter fun r => e.matchesName r.selector
@@ -89,16 +83,15 @@ def resolveRefinements (entries : List External) (ownerFile := false) : CommandE
         if spec.source.getPrefix == `SomeLang.Foreign.Library then " [declaration]" else
         s!" [import {spec.source}]"
       symbols := e.decl.symbol :: symbols
-      let some (handler, safe) ← implementation e name | do
+      let some handler ← implementation e name | do
         descriptions := s!"{e.decl.symbol} (unconstrained){origin}" :: descriptions
         continue
-      unless safe do protectedCalls := e.decl.symbol :: protectedCalls
       let pair ← liftTermElabM <| Meta.mkAppM ``Prod.mk #[toExpr e.decl.symbol, handler]
       definitions := definitions.push pair
       descriptions := s!"{e.decl.symbol} (trusted: {name}){origin}" :: descriptions
     | _ => throwError "conflicting refinements for foreign function '{e.decl.symbol}'"
   let pairType := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``String) (mkConst ``FFI.Implementation)
   let pairs ← liftTermElabM <| Meta.mkListLit pairType definitions.toList
-  return ⟨pairs, symbols.reverse, protectedCalls.reverse, descriptions.reverse⟩
+  return ⟨pairs, symbols.reverse, descriptions.reverse⟩
 
 end SomeLang.Host

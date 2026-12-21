@@ -5,7 +5,7 @@
 
 fn main() {
     let mut sources = some_lang::source::SourceMap::new();
-    let outcome = some_lang::driver::run_cli_os(std::env::args_os().skip(1), &mut sources);
+    let outcome = some_lang::driver::run_process(&mut sources);
     let text = outcome.render(&sources);
     if !text.is_empty() {
         use std::io::Write as _;

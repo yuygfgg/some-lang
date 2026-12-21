@@ -1,150 +1,114 @@
 # Example contracts for standard library functions
 
-These examples prove properties of the functions in `/ascii`, `/bytes` and
-`/algorithm`. The compiler checks an example when a proof imports it or
-when you request it directly. A some-lang import such as `import /bytes;`
-does not load the examples.
+These examples use the compiler's [runtime](../../SomeLang/Runtime/Step.lean)
+to check calls to `/ascii`, `/bytes` and `/algorithm`. An ordinary
+some-lang import leaves the examples unloaded. Use `import Examples.Contracts`
+to access them in Lean. The namespace prefix is `SomeLang.Examples.Contracts`.
 
-## Quick lookup
+## Run the examples
 
-Names in the table start at `SomeLang.Examples.Contracts`. Each link opens the proof and
-its exact hypotheses. Use `import Examples.Contracts` for all three groups.
-To check only the dependencies of one example, import its module instead.
-
-| Source | Lean theorems | Result |
-| --- | --- | --- |
-| [`/ascii`](../../../std/ascii/README.md) predicates | [`Ascii.isDigit_correct`, `isLower_correct`, `isUpper_correct`, `isAlpha_correct`, `isAlphanumeric_correct`, `isWhitespace_correct`, `isHexDigit_correct`](Ascii/Scalar.lean) | Exact membership tests for every byte |
-| `lower`, `upper`, `digit_value` | [`Ascii.lower_correct`, `upper_correct`, `digitValue_correct`](Ascii/Scalar.lean) | ASCII case conversion and optional base-36 digit value |
-| `equal_ignore_case` | [`Ascii.equalCase_correct`](Ascii/EqualCase.lean) | Equality after mapping each byte to lowercase |
-| [`/bytes`](../../../std/bytes/README.md) `equal`, `compare` | [`Bytes.equalBytes_correct`](Bytes/Equal.lean), [`Bytes.compareBytes_correct`](Bytes/Compare.lean) | List equality and lexicographic order encoded as −1, 0, or 1 |
-| `find` | [`Bytes.findBytes_correct`](Bytes/Find.lean) | First matching start, including index 0 for an empty needle, or `None` |
-| `append` | [`Bytes.appendBytes_correct`, `appendBytes_reserved`, `appendBytes_overflow`](Bytes/Append.lean) | Concatenated bytes and final capacity, or a capacity fault |
-| `read_le`, `read_be` | [`Bytes.readLe_correct`, `readBe_correct`](Bytes/Read.lean) | Unsigned base-256 value for widths 1 through 8, or `None` |
-| `write_le`, `write_be` | [`Bytes.writeLe_correct`, `writeBe_correct`, `write_rejected`](Bytes/Write.lean) | Exact bytes on success. A bad width or oversized value leaves the buffer unchanged. |
-| Both byte orders | [`Bytes.write_read`, `read_write`](Bytes/Write.lean) | Both round trips at the same valid width |
-| [`/algorithm`](../../../std/algorithm/README.md) `swap` | [`Algorithm.swap_correct`, `swap_outside`](Algorithm/Reverse.lean) | In-place exchange of bytes or a bounds abort |
-| `swap` on two noncopyable records | [`Algorithm.Tokens.swapTokens_correct`, `swapTokens_outside`](Algorithm/Tokens.lean) | Both payloads after the move or a bounds abort |
-| `reverse` | [`Algorithm.reverse_correct`](Algorithm/Reverse.lean) | In-place reversal of the entire byte slice |
-| `binary_search_by` | [`Algorithm.BinarySearch.search_correct`, `locate_correct`](Algorithm/BinarySearch.lean) | First equal key or its insertion index in a sorted byte slice |
-| `sort_by` | [`Algorithm.Sort.sortBy_correct`, `order_correct`](Algorithm/Sort.lean) | In-place sorting of unsigned bytes, including repeated values |
-
-The [ASCII](Ascii.lean) and [byte](Bytes.lean) examples select functions
-from the configured SDK through [Ascii/input.lang](Ascii/input.lang) and
-[Bytes/input.lang](Bytes/input.lang). The [algorithm examples](Algorithm.lean)
-use [small callers](Algorithm) to select concrete generic instances.
-Each theorem describes one captured MIR function under the
-[Lean semantics](../../../docs/lean-mir.md#verification-boundary).
-
-## Update an existing proof
-
-The bundled SDK no longer imports these examples through `SomeLang.Std`.
-Change the Lean imports and the open namespaces separately. Keep any
-submodule suffix, such as `.Algorithm.Reverse`.
-
-| Previous use | Current use |
-| --- | --- |
-| `import SomeLang.Std` for all three libraries | `import Examples.Contracts` |
-| `import SomeLang.Std.Ascii.Scalar` | `import Examples.Contracts.Ascii.Scalar` |
-| `open SomeLang.Std.Bytes` | `open SomeLang.Examples.Contracts.Bytes` |
-| `open scoped SomeLang.Std.Algorithm` | `open scoped SomeLang.Examples.Contracts.Algorithm` |
-
-To retain an all-input assertion after updating its program proof, add
-an [explicit function theorem](../../../docs/lean-mir.md#check-every-function-input).
-
-## Prove a caller
-
-Follow the [project setup](../../../docs/lean-mir.md#prove-a-separate-function-contract).
-Save the Lean proof beside its source file. Use the same base name for both files.
-
-1. Save this program as `main.lang`.
-
-```some-lang
-import /algorithm as alg;
-
-fn mirror(data: &mut [u8]) -> void {
-    alg::reverse(data);
-}
-
-fn main() -> void {
-    let @data: [u8; 3] = [2, 4, 7];
-    mirror(&mut data[..]);
-    if (data[0] != 7 || data[2] != 2) { abort(); }
-}
-```
-
-2. Save this proof as `main.lean`.
-
-```lean main.lean
-import SomeLang
-import Examples.Contracts.Algorithm.Reverse
-
-open SomeLang SomeLang.Proof SomeLang.Examples.Contracts.Algorithm
-open scoped SomeLang.ByteUpdates
-
--- main.lang:3:1
--- fn mirror(data: &mut [u8]) -> void
-some_lang mirror function "mirror"
-
-theorem mirror_correct (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
-    Returns mirror [.uniqueSlice (.int .u8) (.bytes xs)] .unit
-      [.present (.buffer (.int .u8) (.bytes xs.reverse))] := by
-  mir_vcg using [reverse_correct]
-
-#check_mir_proof mirror_correct :
-  ∀ xs : List UInt8, IntTy.usize.inRange xs.length →
-    Returns mirror [.uniqueSlice (.int .u8) (.bytes xs)] .unit
-      [.present (.buffer (.int .u8) (.bytes xs.reverse))]
-```
-
-3. Run `some-lang run main.lang` from the project root.
-
-The entry checks both ends of the array and exits without output.
-
-```output
-```
-
-The proof covers every initial byte list whose length fits `usize`.
-The function returns unit. Its only exclusive argument contains the
-reversed list. Removing the call to `alg::reverse` makes the proof fail.
-
-## Choose a contract
-
-- Supply integers as `Int` with the required `IntTy.inRange` hypotheses.
-  Supply bytes as `List UInt8`. Include a `usize` bound for each slice length.
-- Use `open scoped SomeLang.ByteUpdates` for mutable byte slices. Open
-  the relevant namespace, such as `SomeLang.Examples.Contracts.Algorithm`, to activate
-  the reduction rules for the mathematical results.
-- For append, require that the old length fits the capacity. Use
-  `appendBytes_reserved` if the final length also fits. Otherwise use
-  `capacityAfter` to express the exact growth bound.
-- For binary search, prove `xs.Pairwise (· ≤ ·)` and use the byte
-  comparator in [search.lang](Algorithm/search.lang).
-- For sorting, use the comparator in [sort.lang](Algorithm/sort.lang).
-  The [result](Algorithm/Sort/Order.lean) equals Lean's `List.mergeSort`
-  under unsigned byte order. The [partition](Algorithm/Sort/Partition.lean)
-  and [heap](Algorithm/Sort/Heap.lean) contracts prove termination and
-  preservation of the input multiset. The final insertion pass establishes
-  the order.
-- Use `mir_vcg using [lemma]` for a callee. The tactic matches the
-  callee's MIR and checks the arguments and layout table. A different
-  generic instance or a different comparator can require a new proof.
-
-[Reuse.lean](../Reuse.lean) combines several contracts in
-one caller. [ProofReuse.lean](../../Tests/ProofReuse.lean) checks the
-proof dependencies and shows how to apply `.restrict.reuse` explicitly.
-[Reverse.lean](../Reverse.lean) applies the same reversal
-contract to one window in a larger slice.
-
-## Check the examples
-
-Run these commands from the repository root. The first checks one module
-and caches it for later imports. The second checks every example contract.
-A successful check exits with status zero.
+Build the compiler as described in the [quick start](../../README.md#quick-start).
+Run these commands from the repository root.
 
 ```sh
-some-lang check lean/Examples/Contracts/Ascii/Scalar.lean
-some-lang check lean/Examples/Contracts.lean
+some-lang check lean/Examples/Contracts/Algorithm/Sorting.lean
+some-lang check lean/Tests/Orders.lean
+some-lang check lean/Tests/Audit.lean
 ```
 
-Use `some-lang check --proofs` to include the Lean tests. The tests check
-theorem dependencies, contract types and independent callers.
+The first command checks definitions and theorems for both sorts.
+The second checks actual MIR executions, including an array of owners
+and a merge that writes two slices. The third checks theorem dependencies
+and compares the types of selected theorems with the published claims.
+A successful command exits with status zero. The audit also reports
+the number of checked declarations.
+
+## What each proof covers
+
+An entry theorem such as [`Ascii.lower_correct`](Ascii/Scalar.lean)
+quantifies over every integer in the byte range. A theorem with a
+hypothesis such as `checked_order xs fuel = true` requires evidence for
+that particular execution. A timeout, abort or different result cannot
+provide that evidence. A `run_cmd` test exercises its listed inputs.
+The compiler never uses a test result as a proof.
+
+| Example | Property |
+| --- | --- |
+| [ASCII](Ascii/Scalar.lean) | Prove decimal digit membership and lowercase conversion. Exercise the remaining public functions on all 256 bytes. |
+| [Ignore case](Ascii/EqualCase.lean) | Characterize equality of normalized byte sequences. |
+| [Equality](Bytes/Equal.lean), [comparison](Bytes/Compare.lean) and [search](Bytes/Find.lean) | Relate checked executions to equality, lexicographic order and the first occurrence. |
+| [Append](Bytes/Append.lean) | Check the appended bytes, capacity changes and overflow. |
+| [Read](Bytes/Read.lean) and [write](Bytes/Write.lean) | Prove base-256 conversion laws. Check the result and exclusive updates of concrete calls. |
+| [Swap](Algorithm/Tokens.lean) and [reversal](Algorithm/Reverse.lean) | Verify an exchange of two owners and the invariant for mirrored positions. |
+| [Binary search](Algorithm/BinarySearch.lean) | Characterize the first index whose byte is at least the key. Check a duplicate key on the captured program. |
+
+## Sorting
+
+[`Sort.Model.ipnsort_correct`](Algorithm/Sort/Scan.lean) proves the list
+algorithm for both partition strategies on byte lists.
+[`StableSort.powerSort_correct`](Algorithm/StableSort/Tree.lean) proves
+ordering, permutation and stability for records with any natural-valued
+key. [`OriginalIndices`](../../../std/algorithm/Proof/Stability.lean)
+records the order of original positions within each key.
+
+Two theorems quantify over the full input range of the captured MIR
+helpers. [The depth proof](Algorithm/Sort/RuntimeDepth.lean) establishes
+that `depth_limit` returns twice the integer logarithm of each positive
+`usize`, and zero for an empty slice. [The power proof](Algorithm/StableSort/RuntimePower.lean)
+establishes that `node_power` finds the first different binary digit of
+the run midpoints. It covers every valid adjacent pair, including pairs
+whose midpoint sums exceed the largest `usize`.
+
+[`Sort.checked_order_sound` and `Sort.Move.checked_order_sound`](Algorithm/Sort.lean)
+connect checked executions to the byte and owner-moving specifications.
+[`StableSort.checked_order_sound`](Algorithm/StableSort.lean) also
+preserves the complete subsequence for each key. Its comparator uses
+the high four bits of a byte as the key. The low four bits distinguish
+records with that key.
+
+To check the [two-byte caller](Algorithm/CheckPair.lean) and the
+[tagged caller](Algorithm/CheckStablePair.lean) on every pair of byte
+keys, run the following commands.
+
+```sh
+some-lang check lean/Examples/Contracts/Algorithm/CheckPair.lean
+some-lang check lean/Examples/Contracts/Algorithm/CheckStablePair.lean
+```
+
+The [byte certificate](Algorithm/Sort/Pair.lean) proves the call once
+for arbitrary byte keys and continuation blocks. Both `order_pair`
+and [`check_last`](Algorithm/other_pair.lang) use the same theorem.
+The caller budget covers only the instructions after the call.
+A strict comparison fails when the keys are equal.
+
+The [record certificate](Algorithm/StableSort/Pair.lean) uses the
+same [checkpoint rules](Algorithm/Pair.lean). It retains the tags
+in the actual heap. The assertion in `order_tagged` checks ordering and
+requires tags 0 and 1 to stay in that order on a tie. Each proof needs
+the captured wrapper's setup, comparator and storage layout. The
+corresponding [integer](../../Tests/assertions/sort_by.lean) and
+[record](../../Tests/assertions/stable_key.lean) program proofs start at
+`main` and use the SDK summaries.
+
+To check the [cross-run example](Algorithm/CheckStable.lean) separately,
+run the following command. The kernel evaluates a complete sort and can
+use several GiB of memory.
+
+```sh
+some-lang check lean/Examples/Contracts/Algorithm/CheckStable.lean
+```
+
+The input is `[0x21, 0x11, 0x12]`. The sort reverses the first two
+records. The merge moves `0x12` before `0x21`. The theorem requires
+the final slice `[0x11, 0x12, 0x21]`. Both records with key 1 keep their order.
+
+## Use a contract in a caller
+
+The [entry reuse example](../Reuse.lean) applies imported theorems
+with new range hypotheses. A whole-program assertion needs a theorem
+about the actual caller and store. The [SDK summaries](../../../std/algorithm/Proof/Calls.lean)
+check this relation. The compiler loads them from the selected SDK when
+the captured program calls the corresponding sort.
+
+See the [proof guide](../../../docs/lean-mir.md#reuse-a-theorem) for a
+runnable example and the [verification boundary](../../../docs/lean-mir.md#verification-boundary).

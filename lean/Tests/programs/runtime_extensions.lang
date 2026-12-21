@@ -1,6 +1,7 @@
 import /unwrap;
 
 struct Token { drops: &Atomic<i64>; }
+struct Peers { first: Shared<Token>; second: Shared<Token>; }
 
 drop(t: &mut Token) {
     // Resource cleanup can park while it waits for another task.
@@ -166,6 +167,13 @@ fn final_owner() -> void {
     spawn_in(&mut group, || with (guard = move token) {});
     join_group(move group);
     if (atomic_load(&counter) != 2) { abort(); }
+
+    // The second field releases the last handle to the inner payload.
+    let a = shared(Token { drops: &counter });
+    let b = retain(&a);
+    let package = shared(Peers { first: move a, second: move b });
+    release(move package);
+    if (atomic_load(&counter) != 3) { abort(); }
 }
 
 gen pinned() -> i64 {

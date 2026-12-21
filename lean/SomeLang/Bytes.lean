@@ -1,5 +1,4 @@
-import SomeLang.Aggregate.Lemmas
-import SomeLang.Machine.State
+import SomeLang.Aggregate.List
 
 /-! Byte strings as complete, immutable slice arguments. -/
 
@@ -54,9 +53,7 @@ theorem Fields.exists_bytes {fs : Fields} {layouts : List Layout} (valid : fs.va
 
 @[simp] theorem Fields.bytes_length (xs : List UInt8) :
     (Fields.bytes xs).length = xs.length := by
-  induction xs with
-  | nil => rfl
-  | cons b xs ih => exact congrArg Nat.succ ih
+  simp [Fields.bytes, Fields.length_ofList]
 
 theorem Fields.get?_bytes (xs : List UInt8) (i : Nat) :
     (Fields.bytes xs).get? i =
@@ -86,9 +83,6 @@ theorem Fields.get?_bytes (xs : List UInt8) (i : Nat) :
     (internal : Bool) : (Value.bytes xs).matchesLayout layouts internal = true :=
   Value.bytes_layout xs layouts internal
 
-@[simp] theorem Value.isLocalRef_bytes (xs : List UInt8) : (Value.bytes xs).isLocalRef = false :=
-  rfl
-
 /-- Select at most `count` bytes starting at the zero-based index `start`. -/
 def byteSlice (xs : List UInt8) (start count : Nat) : List UInt8 :=
   (xs.drop start).take count
@@ -97,35 +91,11 @@ def byteSlice (xs : List UInt8) (start count : Nat) : List UInt8 :=
     (byteSlice xs start count).length = min count (xs.length - start) := by
   simp [byteSlice]
 
-private theorem Fields.take?_bytes (xs : List UInt8) (n : Nat) :
-    (Fields.bytes xs).take? n =
-      if n ≤ xs.length then some (Fields.bytes (xs.take n)) else none := by
-  induction xs generalizing n with
-  | nil => cases n <;> rfl
-  | cons b xs ih =>
-    cases n with
-    | zero => rfl
-    | succ n =>
-      change ((Fields.bytes xs).take? n).map (Fields.present (.int .u8 b.toNat)) = _
-      rw [ih]
-      by_cases inside : n ≤ xs.length <;> simp [inside, Fields.bytes, Fields.ofList]
-
 /-- A machine slice must fit entirely inside its source, even for an empty view. -/
 theorem Fields.extract_bytes (xs : List UInt8) (start count : Nat) :
     (Fields.bytes xs).extract start count =
       if start + count ≤ xs.length then some (Fields.bytes (byteSlice xs start count)) else none := by
-  induction xs generalizing start with
-  | nil =>
-    cases start with
-    | zero => simpa [byteSlice, Fields.extract] using Fields.take?_bytes [] count
-    | succ i => simp [Fields.bytes, Fields.ofList, Fields.extract]
-  | cons b xs ih =>
-    cases start with
-    | zero => simpa [byteSlice, Fields.extract] using Fields.take?_bytes (b :: xs) count
-    | succ i =>
-      change (Fields.bytes xs).extract i count = _
-      rw [ih]
-      simp [byteSlice, Nat.succ_add]
+  simp [Fields.bytes, Fields.extract_ofList, byteSlice]
 
 attribute [scoped cbv_opaque] byteSlice
 attribute [scoped cbv_eval] Fields.bytes_length Fields.get?_bytes Fields.extract_bytes Value.bytes_layout

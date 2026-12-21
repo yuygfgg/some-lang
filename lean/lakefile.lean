@@ -41,9 +41,9 @@ private def runtimeLinkArgs : Array String := run_io do
 private def coreRoots := #[
   `SomeLang.Aggregate, `SomeLang.Audit, `SomeLang.Bytes, `SomeLang.Compiler,
   `SomeLang.FFI,
-  `SomeLang.Float, `SomeLang.Host, `SomeLang.Machine, `SomeLang.Mir,
+  `SomeLang.Float, `SomeLang.Host, `SomeLang.Mir,
   `SomeLang.Numeric, `SomeLang.Proof, `SomeLang.Runtime, `SomeLang.Source,
-  `SomeLang.Validate
+  `SomeLang.ParseI64
 ]
 
 -- The host library contains the interpreter, proof rules and elaborator.

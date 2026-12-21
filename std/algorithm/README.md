@@ -9,7 +9,7 @@ strict weak ordering throughout an operation.
 
 | Topic | Reference |
 | --- | --- |
-| [Rearrange a slice](#rearrange-a-slice) | [`swap`](#swap) · [`reverse`](#reverse) · [`sort_by`](#sort_by) |
+| [Rearrange a slice](#rearrange-a-slice) | [`swap`](#swap) · [`reverse`](#reverse) · [`sort_by`](#sort_by) · [`stable_sort_by`](#stable_sort_by) |
 | [Search](#search) | [`binary_search_by`](#binary_search_by) · [`min_by`](#min_by) · [`max_by`](#max_by) |
 
 [Generics and interfaces](../../skills/some-lang/references/06-interfaces.md) · [Iterators](../iter/README.md) · [Byte ordering](../bytes/README.md#compare)
@@ -75,7 +75,7 @@ fn main() -> void {
 
 ### `sort_by`
 
-Sort a slice in place with introsort.
+Sort a slice in place with ipnsort.
 
 `fn sort_by<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> void`
 
@@ -87,11 +87,17 @@ Sort a slice in place with introsort.
 their relative order. The function keeps the same comparator and its
 captures throughout the sort.
 
-An ordered or strictly descending slice takes one linear scan. For other
-slices, the function partitions around a median of three samples. It
-switches to heapsort when the partition depth reaches twice the integer
-part of log₂(n). Insertion sort finishes the short runs. The worst case
-uses `O(n log n)` comparisons and `O(log n)` stack space.
+An ordered or strictly descending slice takes one linear scan.
+For other inputs, [ipnsort](https://github.com/Voultapher/sort-research-rs/blob/main/writeup/ipnsort_introduction/text.md)
+selects a pivot from three samples. For partitions of at least 64 elements,
+it selects each sample recursively. When a pivot equals the lower bound of
+its partition, the next partition step skips the entire group of equal keys.
+
+Copyable elements use a forward Lomuto partition. Other elements use
+a two-way Hoare partition to limit moves. Insertion sort handles
+partitions of at most 32 copyable elements or 16 other elements.
+Heapsort handles larger partitions at a depth of `2 * floor(log₂(n))`.
+The worst case uses `O(n log n)` comparisons and `O(log n)` stack space.
 
 **Example — sort descending with repeated keys**
 
@@ -111,6 +117,55 @@ fn main() -> void {
 5
 2
 2
+```
+
+### `stable_sort_by`
+
+Sort a slice with [Powersort](https://www.wild-inter.net/publications/munro-wild-2018)
+and preserve the input order of equivalent elements.
+
+`fn stable_sort_by<T: swap>(data: &mut [T], less: fn(&T, &T) -> bool) -> void`
+
+**Args**
+- `data` — Writable slice of elements to rearrange.
+- `less` — Strict ordering for the elements. Two elements are equivalent
+  when neither precedes the other.
+
+**Effect** — The function finds ordered runs and reverses strictly
+descending runs. It uses the positions of adjacent runs to choose the
+merge order. The left run supplies the next element when the keys are
+equivalent. The same comparator keeps its captures across all merges.
+
+An ordered or strictly descending slice needs one scan and no allocation.
+Other inputs use a reusable array of `n` destination indices. The function
+moves the elements within the input slice. The worst case uses
+`O(n log n)` comparisons, `O(n)` extra space and `O(log n)` stack space.
+
+**Failure** — If the work array cannot grow to the input length, the
+operation fails. The slice can already contain a reversed run.
+
+**Example — preserve the order of records with the same key**
+
+The tens digit is the key. The units digit identifies each record.
+
+```some-lang
+import /fmt as fmt;
+import /algorithm as alg;
+
+fn main() -> void {
+    let @records = [32, 11, 31, 20, 12, 30];
+    alg::stable_sort_by(&mut records[..], |a, b| *a / 10 < *b / 10);
+    for (record in &records[..]) { @(fmt::println) { *record }; }
+}
+```
+
+```output
+11
+12
+20
+32
+31
+30
 ```
 
 ## Search

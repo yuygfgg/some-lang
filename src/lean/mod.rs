@@ -70,7 +70,7 @@ pub fn execute(checked: &CheckedProgram, fuel: u64) -> Result<(), RunError> {
     })
 }
 
-/// Compare the Rust and sequential Lean interpreters at each instruction.
+/// Compare the Rust and Lean runtimes at each instruction.
 pub fn compare(checked: &CheckedProgram, fuel: u32) -> Result<String, String> {
     abi::initialize()?;
     let program = &checked.program;

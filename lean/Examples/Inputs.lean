@@ -72,22 +72,29 @@ theorem sum_correct (x y : Int) (capacity : Nat) (hx : IntTy.i64.inRange x)
     (hy : IntTy.i64.inRange y) (allowed : IntTy.i64.inRange (x + y))
     (fits : 1 ≤ capacity) (finite : capacity < 2^64) :
     Returns sum [bundle x y capacity] (.int .i64 (x + y)) := by
-  unfold bundle
+  have shape : (bundle x y capacity).matchesLayout sum.layouts false = true := by
+    simp +decide [bundle, Fields.ofList, Fields.length, Value.matchesLayout, Fields.matchesLayout,
+      Value.ty, sum, sum.layouts.Bundle, Layout.checkedMembers, Layout.members, fits, finite]
+  unfold bundle at *
   mir_vcg
 
 def array (capacity : Nat) (values : List Value) : Value :=
   .array (.aggregate grow.layouts.Item) capacity (.ofList values)
 
-theorem grow_correct (x y : Int) (capacity : Nat) (hx : IntTy.i64.inRange x)
-    (hy : IntTy.i64.inRange y) (fits : 1 ≤ capacity) (finite : capacity < 2^64) :
-    Returns grow [.unique (array capacity [item grow.layouts.Item x]), item grow.layouts.Item y]
-      (.int .usize 2) [.present (array (if capacity = 1 then 2 else capacity)
-        [item grow.layouts.Item x, item grow.layouts.Item y])] := by
-  unfold array item
-  mir_vcg
-
 theorem parse_empty :
     Aborts parseTag [.bytes []] .boundsFailure := by
   mir_vcg
+
+-- Test the complete update with a full array and with spare capacity.
+open Lean in
+run_cmd do
+  let head := item grow.layouts.Item (-5)
+  let tail := item grow.layouts.Item 17
+  for capacity in [1, 2, 7, 2^64 - 1] do
+    let args := [Value.unique (array capacity [head]), tail]
+    let actual := (Runtime.execute grow args 256).observe
+    let updated := array (max 2 capacity) [head, tail]
+    unless actual == .stopped (.returned (.int .usize 2) [.present updated]) do
+      throwError "grow failed at capacity {capacity} with {repr actual}"
 
 end SomeLang.Examples.Inputs

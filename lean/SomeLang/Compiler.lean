@@ -1,8 +1,9 @@
 import Lean
 import SomeLang.Compiler.API
 import SomeLang.Compiler.Editor
-import SomeLang.Compiler.Compare
+import SomeLang.Compiler.Bridge
 import SomeLang.Compiler.Display
+import SomeLang.Runtime.Observe
 
 /-!
 Bind a program that the driver has already compiled. The resulting
@@ -18,10 +19,7 @@ deriving instance ToExpr for FloatTy
 deriving instance ToExpr for NumTy
 deriving instance ToExpr for Ty
 deriving instance ToExpr for Layout
-deriving instance ToExpr for Address
 deriving instance ToExpr for RefMode
-deriving instance ToExpr for Region
-deriving instance ToExpr for Loan
 deriving instance ToExpr for Value, Fields
 deriving instance ToExpr for Projection
 deriving instance ToExpr for Place
@@ -32,11 +30,6 @@ deriving instance ToExpr for Local
 deriving instance ToExpr for Operand
 deriving instance ToExpr for CleanupReason
 deriving instance ToExpr for Op
-deriving instance ToExpr for Intrinsic
-deriving instance ToExpr for Term
-deriving instance ToExpr for Block
-deriving instance ToExpr for Body
-deriving instance ToExpr for Program
 deriving instance ToExpr for Location
 deriving instance ToExpr for BodyInfo
 deriving instance ToExpr for Runtime.Resource

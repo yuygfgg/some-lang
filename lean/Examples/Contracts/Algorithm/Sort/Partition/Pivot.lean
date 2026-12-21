@@ -1,49 +1,34 @@
 import Examples.Contracts.Algorithm.Sort.Partition.Sample
-import Examples.Contracts.Algorithm.Sort.Heap
-import Examples.Contracts.Algorithm.Sort.Permutation
 
-/-! Sample three keys, park the pivot and select a scan. Depth zero uses heap sort. -/
+/-! Sample three disjoint sections. For 64 elements or more, sample
+recursively within each section before selecting the final median. -/
 
-namespace SomeLang.Examples.Contracts.Algorithm.Sort.Partition
+namespace SomeLang.Examples.Contracts.Algorithm.Sort.Model
 
-open SomeLang.Proof
-open scoped SomeLang.ByteUpdates SomeLang.Examples.Contracts.Algorithm
+def choosePivot (xs : List UInt8) (lo n : Nat) : Nat :=
+  let step := n / 8
+  let b := lo + 4 * step
+  let c := lo + 7 * step
+  if n < 64 then median3 xs lo b c
+  else median3 xs (choosePivot xs lo step) (choosePivot xs b step) (choosePivot xs c step)
+termination_by n
+decreasing_by all_goals omega
 
-private theorem afterHeap {xs ys zs : List UInt8} {start len : Nat} (before : ys.Perm xs)
-    (part : zs.Perm (byteSlice ys start len)) :
-    (byteOverwrite ys start zs).length = xs.length ∧ (byteOverwrite ys start zs).Perm xs := by
-  have result := (byteOverwrite_perm part).trans before
-  exact ⟨result.length_eq, result⟩
-
--- Keep the subrange end as an arithmetic expression when the heap is restored.
-attribute [local cbv_opaque] Nat.add
-
-set_option Elab.async false
-set_option maxRecDepth 8192
-set_option maxHeartbeats 2400000
-
--- The initial checks finish before any key comparisons.
-private theorem smallOrExhausted (xs : List UInt8) (limit : Nat) (lo hi depth : Int)
-    (ys : List UInt8) (size : IntTy.usize.inRange xs.length)
-    (done : hi - lo ≤ 16 ∨ depth = 0) :
-    (plan xs limit).transition partitionRuns (post xs) (.inl (lo, hi, depth, ys)) := by
-  rcases done with small | rfl
-  · mir_vcg_phase
-  mir_vcg_phase using [heapSort_correct]
-  all_goals try omega
-  all_goals try grind [→ afterHeap]
-  all_goals
-    rename_i perm _
-    have len := perm.length_eq
-    simp only [byteSlice_length] at len
+theorem choosePivot_correct (xs : List UInt8) (lo n : Nat) (large : 8 ≤ n) :
+    lo ≤ choosePivot xs lo n ∧ choosePivot xs lo n < lo + n := by
+  rw [choosePivot]
+  dsimp only
+  split
+  · have := (median3_selects_median xs lo (lo + 4 * (n / 8)) (lo + 7 * (n / 8))).1
     omega
+  · have left := choosePivot_correct xs lo (n / 8) (by omega)
+    have mid := choosePivot_correct xs (lo + 4 * (n / 8)) (n / 8) (by omega)
+    have right := choosePivot_correct xs (lo + 7 * (n / 8)) (n / 8) (by omega)
+    have := (median3_selects_median xs (choosePivot xs lo (n / 8))
+      (choosePivot xs (lo + 4 * (n / 8)) (n / 8))
+      (choosePivot xs (lo + 7 * (n / 8)) (n / 8))).1
+    omega
+termination_by n
+decreasing_by all_goals omega
 
-theorem choosePivot (xs : List UInt8) (limit : Nat) (w : Window)
-    (size : IntTy.usize.inRange xs.length) :
-    (plan xs limit).transition partitionRuns (post xs) (.inl w) := by
-  rcases w with ⟨lo, hi, depth, ys⟩
-  by_cases done : hi - lo ≤ 16 ∨ depth = 0
-  · exact smallOrExhausted xs limit lo hi depth ys size done
-  · exact sample xs limit lo hi depth ys size done
-
-end SomeLang.Examples.Contracts.Algorithm.Sort.Partition
+end SomeLang.Examples.Contracts.Algorithm.Sort.Model

@@ -1,0 +1,9 @@
+import /algorithm as alg;
+
+fn order_pair(a: u8, b: u8) -> void {
+    let @data: [u8; 2] = [a, b];
+    alg::sort_by(&mut data[..], |a: &u8, b: &u8| *a < *b);
+    proof_assert(data[0] <= data[1]);
+}
+
+fn main() -> void { order_pair(9, 2); }

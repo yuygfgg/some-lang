@@ -26,7 +26,7 @@ def children (s : State) (kind : Footprint) : Datum → List Nat
 
 -- The owned edges form a forest. A cycle cannot consume more cells than
 -- the store contains without violating the ownership invariant.
-private def collect (s : State) (kind : Footprint) :
+def collect (s : State) (kind : Footprint) :
     Nat → List Nat → List Nat → Except Fault (List Nat)
   | _, [], acc => .ok acc.reverse
   | 0, _ :: _, _ => .error .permissionInvariant

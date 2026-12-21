@@ -1,6 +1,6 @@
 import SomeLang.Host.Frontend
 import SomeLang.Host.Templates
-import SomeLang.Host.Compare
+import SomeLang.Compiler.Compare
 import SomeLang
 import SomeLang.Runtime
 
@@ -31,7 +31,7 @@ private def abortText : AbortReason → String
   | .allocationFailure => "allocation failure"
   | .proofAssertion => "proof assertion failed"
 
-@[export sl_interpret] def interpret (data : Compiler.Image) (fuel : UInt64) : Report :=
+@[export sl_interpret] def interpret (data : Compiler.Capture) (fuel : UInt64) : Report :=
   match Runtime.execute data.program [] fuel.toNat with
   | .stopped (.returned (.scalar .unit) _) => ⟨0, default, ""⟩
   | .stopped (.returned _ _) => ⟨4, default, "entry did not return unit"⟩

@@ -3,10 +3,9 @@
 
 use super::{capture, lean, list, nat, run_checked, Captured, Owned, Result};
 use crate::driver::CompiledProgram;
-use crate::lean::proof::{compile_entry, load};
+use crate::lean::proof::{load, prepare_entry};
 use crate::runtime::{
-    AbortReasonKind, ExecutionLimit, ExecutionLimits, ExecutionOutcome, Machine, ObservedValue,
-    RuntimeProgram,
+    AbortReasonKind, ExecutionLimit, ExecutionOutcome, ObservedValue, RuntimeProgram,
 };
 use crate::types::{IntType, TypeKind};
 use std::path::Path;
@@ -41,7 +40,8 @@ struct Entry {
 
 impl Entry {
     fn compile(program: &CompiledProgram, selector: &str) -> Result<Self> {
-        let (runtime, image) = compile_entry(program, selector)?;
+        let (mut runtime, root) = prepare_entry(program, capture::select(program, selector)?)?;
+        let image = capture::compile(program, &mut runtime, root)?;
         let source = program
             .sources
             .file_name(program.file)
@@ -67,7 +67,7 @@ impl Entry {
         let comparison = run_checked(
             &mut self.runtime,
             &self.image,
-            args.share(),
+            args,
             fuel,
             |outcome, machine| {
                 let matched = match (expected, outcome) {
@@ -87,8 +87,8 @@ impl Entry {
                         },
                     ) => true,
                     (Aborts(kind, body), ExecutionOutcome::Aborted { reason, .. }) => {
-                        let top = machine.activations().last().expect("abort in a live frame");
-                        let actual = super::body_number(&self.image.indices, top).unwrap();
+                        let mut ids = super::Identities::new(&self.image);
+                        let actual = ids.body(machine, machine.activations().len() - 1).unwrap();
                         reason.kind == kind && body.is_none_or(|id| actual == id)
                     }
                     _ => false,
@@ -100,14 +100,7 @@ impl Entry {
                 );
             },
         )?;
-        let report = lean::compare_runtime(
-            self.image.value.share(),
-            args,
-            nat(fuel as usize),
-            comparison,
-        )
-        .result()?
-        .text();
+        let report = lean::report(comparison).result()?.text();
         if let Paused(limit) = expected {
             assert_eq!(report, format!("Matched {limit} MIR steps."));
         }
@@ -171,10 +164,48 @@ fn complete_programs() {
 }
 
 #[test]
+fn assertion_visits_use_the_executing_machine() {
+    for name in [
+        "atomic",
+        "closure",
+        "effects",
+        "generator",
+        "generic",
+        "loop",
+        "main",
+        "scalar",
+        "sort_by",
+        "stable_key",
+        "stable_sort_by",
+        "task",
+    ] {
+        Entry::from_file(&format!("assertions/{name}.lang"), "main").text(&[], Unit);
+    }
+
+    // The executable supplies only true. A separate entry lets us
+    // compare the failing instruction and its abort reason as well.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("visits.lang");
+    std::fs::write(
+        &path,
+        "fn visit(b: bool) -> void { proof_assert(b); } fn main() -> void { visit(true); }",
+    )
+    .unwrap();
+    let program = load(&path, "").unwrap();
+    Entry::compile(&program, "main").unwrap().text(&[], Unit);
+    Entry::compile(&program, "visit")
+        .unwrap()
+        .text(&["false"], Aborts(ProofAssertion, Some(0)));
+}
+
+#[test]
 fn independent_calls() {
     let calls: &[(&str, &str, &[&str])] = &[
         ("../Examples/manual.lang", "keep", &["-9223372036854775808"]),
         ("programs/standalone.lang", "choose", &["false", "12", "21"]),
+        ("programs/unsupported.lang", "maybe", &["true"]),
+        ("programs/boundaries.lang", "guarded", &["42"]),
+        ("programs/boundaries.lang", "escape", &["[8,21]"]),
         ("programs/overloads.lang", "switches", &[]),
         ("../Examples/disjoint.lang", "swap_ends", &["-3", "4", "7"]),
         ("programs/calls.lang", "swap", &["-6", "99"]),
@@ -373,26 +404,7 @@ fn full_runtime_roots() {
         "programs/runtime_extensions.lang",
         "programs/runtime_layouts.lang",
     ] {
-        let entry = Entry::from_file(file, "main");
-        let limits = ExecutionLimits::with_instruction_limit(FUEL.into());
-        let rust = Machine::without_trace(&entry.runtime, limits).execute(entry.image.entry);
-        assert!(
-            matches!(
-                rust,
-                ExecutionOutcome::Returned {
-                    value: ObservedValue::Unit,
-                    ..
-                }
-            ),
-            "{file}: {rust:?}"
-        );
-        let report = lean::interpret(entry.image.value, FUEL.into());
-        assert_eq!(
-            report.code(),
-            0,
-            "{file}: {}",
-            lean::report_message(report).text()
-        );
+        Entry::from_file(file, "main").text(&[], Unit);
     }
 }
 
@@ -409,7 +421,7 @@ fn finite_types_can_be_deeper_than_a_source_expression() {
         ty = runtime.types.nominal(boxed, vec![ty]);
     }
     let concrete = crate::lean::callable::concrete(&mut runtime, ty, &Default::default()).unwrap();
-    let mut layouts = super::Layouts::new(&program.definitions).unwrap();
+    let mut layouts = crate::lean::layout::Layouts::new(&program.definitions).unwrap();
     let depth = layouts
         .check_type(&runtime.types, &program.definitions, concrete)
         .unwrap();

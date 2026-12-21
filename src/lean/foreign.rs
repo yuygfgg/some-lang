@@ -84,7 +84,8 @@ fn start(
         string(text),
         string(name),
         list(std::iter::empty()),
-        imports.paths,
+        list(imports.paths.into_iter()),
+        string(""),
     )
     .result()?;
     if !abi::request_selector(session.share()).text().is_empty() {
@@ -107,7 +108,7 @@ pub(super) fn compile(
     // Validate the entire file against its owner, even for symbols the
     // current caller does not use. Only audited modules reach the cache.
     abi::ffi_templates(session.share(), decls.entries, true.into()).result()?;
-    let messages = abi::finish_file(session, string(&output.to_string_lossy()))
+    let messages = abi::finish_file(session, string(&output.to_string_lossy()), string(""))
         .result()?
         .text();
     Ok(Elaboration {
@@ -141,7 +142,7 @@ pub(super) fn render(
     )
     .result()?
     .text();
-    abi::finish_file(session, string("")).result()?;
+    abi::finish_file(session, string(""), string("")).result()?;
     if !listing && fresh && !out.is_empty() {
         out.insert_str(0, HEADER);
     }

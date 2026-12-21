@@ -6,17 +6,18 @@ open Lean SomeLang SomeLang.Examples.Contracts.Bytes
 
 private def checkRead (little : Bool) (xs : List UInt8) (value : Option Nat) : IO Unit := do
   let program := if little then readLe else readBe
-  let result := execute program [.bytes xs] 10000
-  unless readSpec little xs == value &&
+  let result := (Runtime.execute program [.bytes xs] 10000).observe
+  unless readNumber little xs == value && readSpec little xs == value &&
       result == .stopped (.returned (readResult little xs)) do
     throw <| IO.userError s!"unexpected read for {repr xs} (little={little}): {repr result}"
 
 private def checkWrite (little : Bool) (xs : List UInt8)
     (value : Nat) (ok : Bool) (after : List UInt8) : IO Unit := do
   let program := if little then writeLe else writeBe
-  let result := execute program [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 value] 10000
+  let result := (Runtime.execute program [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 value] 10000).observe
   let expected := Outcome.returned (.bool ok) [.present (.buffer (.int .u8) (.bytes after))]
-  unless writeOK xs.length value == ok && writeBytes little xs value == after &&
+  unless storeNumber little xs value == (ok, after) &&
+      writeOK xs.length value == ok && writeBytes little xs value == after &&
       result == .stopped expected do
     throw <| IO.userError s!"unexpected write for {repr xs}, {value} (little={little}): {repr result}"
 

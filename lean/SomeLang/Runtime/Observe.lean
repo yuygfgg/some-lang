@@ -1,12 +1,29 @@
 import SomeLang.Runtime.Step
 
 /-!
-Read a snapshot without changing ownership. The concrete result keeps the
-store for clients that need reference identity. The legacy result represents
-references as snapshots and rejects opaque resource handles.
+Read a snapshot without changing ownership. The runtime keeps its
+store and reference identities. A caller can inspect ordinary values and
+exclusive inputs after execution. Opaque resources need the original store.
 -/
 
-namespace SomeLang.Runtime
+namespace SomeLang
+
+/-- A read-only observation of a runtime cell. -/
+inductive Slot where
+  | dead
+  | live (value : Option Value)
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+abbrev Slot.vacant : Slot := .live none
+abbrev Slot.present (v : Value) : Slot := .live (some v)
+
+/-- The return value and the final contents of exclusive arguments. -/
+inductive Outcome where
+  | returned (value : Value) (updates : List Slot := [])
+  | failed (point : Point) (fault : Fault)
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace Runtime
 
 private def projectValue (s : State) : Nat → Ty → Datum → Except Fault Value
   | 0, _, _ => throw .permissionInvariant
@@ -64,4 +81,26 @@ def Outcome.erase : Outcome → Except Fault SomeLang.Outcome
     let result ← projectValue s (s.cells.size + 1) decl.ty value
     return .returned result (← s.inputs.mapM s.observeCell)
 
-end SomeLang.Runtime
+end Runtime
+
+/-- A snapshot is a result, never an execution state or a resumable frame. -/
+inductive Observation where
+  | stopped (outcome : Outcome)
+  | running (point : Point)
+  | unavailable (fault : Fault)
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def Runtime.Status.observe : Runtime.Status → Observation
+  | .running s => .running s.point
+  | .stopped o =>
+    match o.erase with
+    | .ok result => .stopped result
+    | .error fault => .unavailable fault
+
+/-- Inspect an actual execution with the default scheduler. Use
+`Runtime.execute` to retain the entire store and task queue. -/
+def execute (p : Runtime.Program) (args : List Value) (fuel : Nat) :
+    Observation :=
+  (Runtime.execute p args fuel).observe
+
+end SomeLang

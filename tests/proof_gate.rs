@@ -446,3 +446,63 @@ fn anonymous_examples_and_definitions_cannot_hide_unfinished_proofs() {
         reject(cli(dir, &["check", "main.lang"]), "P002", message);
     }
 }
+
+#[test]
+fn a_closed_proof_reuses_its_program_but_never_hides_an_edit() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let source = "fn verify(n: i64) -> void { proof_assert(n < 8); proof_assert(n > 0); }
+                  fn main() -> void { verify(7); }";
+    fs::write(first.path().join("main.lang"), source).unwrap();
+    accept(cli(first.path(), &["proof", "init", "main.lang"]));
+    let generated = fs::read_to_string(first.path().join("main.lean")).unwrap();
+    // A unique comment gives this run a cold, isolated key.
+    let proof = format!("{generated}\n-- {}\n", first.path().display());
+    let check = |dir: &std::path::Path| {
+        proofs::configured(dir, &["check", "main.lang"], |cmd| {
+            cmd.env("SOME_PROOF_TRACE", "1");
+        })
+    };
+    fs::write(first.path().join("main.lean"), &proof).unwrap();
+    let cold = check(first.path());
+    let log = String::from_utf8_lossy(&cold.stderr).into_owned();
+    accept(cold);
+    assert!(log.contains("proof: saved "), "{log}");
+
+    let dir = second.path();
+    let code = dir.join("main.lang");
+    let companion = dir.join("main.lean");
+    fs::write(&code, format!("// New location\n{source}")).unwrap();
+    fs::write(&companion, &proof).unwrap();
+    let mirror = dir.join(".some-build/lean/main.olean");
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    fs::write(&mirror, b"invalid editor data").unwrap();
+    let warm = check(dir);
+    let log = String::from_utf8_lossy(&warm.stderr).into_owned();
+    accept(warm);
+    assert!(log.contains("proof: reused "), "{log}");
+    assert_ne!(fs::read(mirror).unwrap(), b"invalid editor data");
+
+    // The existing label now belongs to another execution.
+    fs::write(&code, source.replace("verify(7)", "verify(8)")).unwrap();
+    reject(check(dir), "P002", "assertionFailed");
+    fs::write(&code, source).unwrap();
+
+    // A custom command needs its normal elaboration, even when it succeeds.
+    fs::write(&companion, format!("{proof}\n#guard true\n")).unwrap();
+    let custom = check(dir);
+    let log = String::from_utf8_lossy(&custom.stderr).into_owned();
+    accept(custom);
+    assert!(
+        !log.contains("proof: saved ") && !log.contains("proof: reused "),
+        "{log}"
+    );
+    fs::write(
+        &companion,
+        format!("{proof}\nrun_cmd throwError \"changed proof\"\n"),
+    )
+    .unwrap();
+    reject(check(dir), "P002", "changed proof");
+    fs::write(&companion, proof.replace("some_auto", "some_auto fuel 0")).unwrap();
+    reject(check(dir), "P002", "step bound");
+}

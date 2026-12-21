@@ -5,8 +5,8 @@
 use crate::ids::{BodyId, LocalId, PlaceId, TypeId};
 use crate::mir::verify::VerifyContext;
 use crate::mir::{
-    ArgumentConvention, BodyKind, CallTarget, LocalRole, Operand, Projection, TerminatorKind,
-    TypedBody,
+    ArgumentConvention, BodyKind, CallTarget, LocalRole, Operand, Projection, SignatureTable,
+    TerminatorKind, TypedBody,
 };
 use crate::runtime::RuntimeProgram;
 use crate::types::{
@@ -44,6 +44,22 @@ pub fn concrete(
     root: TypeId,
     bindings: &TypeSubstitution,
 ) -> Result<TypeId> {
+    concrete_type(
+        &mut runtime.types,
+        &runtime.bodies,
+        &runtime.signatures,
+        root,
+        bindings,
+    )
+}
+
+pub fn concrete_type(
+    types: &mut TypeInterner,
+    bodies: &BTreeMap<BodyId, TypedBody>,
+    signatures: &SignatureTable,
+    root: TypeId,
+    bindings: &TypeSubstitution,
+) -> Result<TypeId> {
     // Types form a DAG. Expand each node once and rebuild its parents in
     // postorder. Deeply nested boxes do not require a recursive call stack.
     enum Work {
@@ -60,7 +76,7 @@ pub fn concrete(
                 if resolved.contains_key(&id) {
                     continue;
                 }
-                let shape = match *runtime.types.resolve(id) {
+                let shape = match *types.resolve(id) {
                     TypeKind::Parameter(p) => {
                         // Call arguments were already resolved in the caller.
                         let ty = bindings.get(p).unwrap_or(id);
@@ -70,7 +86,7 @@ pub fn concrete(
                     }
                     TypeKind::Closure { body, .. } => {
                         changed = true;
-                        closure_signature(runtime, body)?
+                        closure_signature(types, bodies, signatures, body)?
                     }
                     _ => id,
                 };
@@ -81,12 +97,9 @@ pub fn concrete(
                     original: id,
                     shape,
                 });
-                match runtime.types.resolve(shape) {
+                match types.resolve(shape) {
                     TypeKind::Function(sig) => {
-                        let signature = runtime
-                            .types
-                            .callable(*sig)
-                            .ok_or("missing callable signature")?;
+                        let signature = types.callable(*sig).ok_or("missing callable signature")?;
                         work.push(Work::Visit(signature.result));
                         work.extend(
                             signature
@@ -115,7 +128,7 @@ pub fn concrete(
             Work::Finish { original, shape } => {
                 active.remove(&original);
                 let ty = if changed {
-                    rebuild(&mut runtime.types, shape, &resolved)?
+                    rebuild(types, shape, &resolved)?
                 } else {
                     shape
                 };
@@ -158,19 +171,21 @@ fn rebuild(
     })
 }
 
-fn closure_signature(runtime: &mut RuntimeProgram, closure: BodyId) -> Result<TypeId> {
-    let body = runtime.body(closure).ok_or("missing closure body")?;
+fn closure_signature(
+    types: &mut TypeInterner,
+    bodies: &BTreeMap<BodyId, TypedBody>,
+    signatures: &SignatureTable,
+    closure: BodyId,
+) -> Result<TypeId> {
+    let body = bodies.get(&closure).ok_or("missing closure body")?;
     if body.kind != BodyKind::Closure {
         return Err("environment refers to a non-closure body".into());
     }
-    let signature = runtime
-        .signatures
+    let signature = signatures
         .get(body.signature)
         .ok_or("missing closure signature")?;
     let params = signature.parameters.iter().skip(1).cloned().collect();
-    Ok(runtime
-        .types
-        .intern_function_shape(params, signature.result))
+    Ok(types.intern_function_shape(params, signature.result))
 }
 
 impl Environments {
@@ -245,7 +260,12 @@ impl Environments {
         ty: TypeId,
         fields: Vec<TypeId>,
     ) -> Result<()> {
-        let signature = closure_signature(runtime, closure)?;
+        let signature = closure_signature(
+            &mut runtime.types,
+            &runtime.bodies,
+            &runtime.signatures,
+            closure,
+        )?;
         let signature = concrete(runtime, signature, bindings)?;
         let types = &runtime.types;
         // Function adapters can inhabit a wider return type or accept a

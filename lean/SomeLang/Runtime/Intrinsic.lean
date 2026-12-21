@@ -1,5 +1,5 @@
 import SomeLang.Runtime.Cleanup
-import SomeLang.Machine.ParseI64
+import SomeLang.ParseI64
 
 /-! Array, box and slice operations for concrete cell identities. -/
 
@@ -216,8 +216,10 @@ def intrinsic (hooks : Hooks) (op : Intrinsic) (args : List Operand) (slot next 
   | .splitAt, [a, i] => splitAt a i id
   | .recombineSlices, [a, b] => recombine a b id
   | .bitCast, [x] =>
-    let some t := (← cell id).ty.num? | throw .typeMismatch
-    install dst (.scalar (← liftFault (Numeric.bitCast (← scalar x) t)))
+    let target ← cell id
+    let some t := target.ty.num? | throw .typeMismatch
+    let .scalar value ← takeOperand x target.allocation | throw .typeMismatch
+    install dst (.scalar (← liftFault (Numeric.bitCast value t)))
   | .parseI64, [x] => parseI64 x id
   | .abort, _ => throw (.abort .sourceAbort)
   | _, _ => return ← hooks.call (.intrinsic op) args slot next

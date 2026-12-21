@@ -1,9 +1,8 @@
 import SomeLang.FFI.Basic
 
-/-! Concrete entries for the storage, generator and task machines. The
+/-! The runtime uses one graph for calls, generators and tasks. The
 front end resolves all type arguments and supplies nominal prelude tags.
-The same operations, local declarations, places and operands appear in
-the sequential proof rules. -/
+Execution, proof obligations and call contracts share these bodies. -/
 
 namespace SomeLang.Runtime
 
@@ -105,3 +104,9 @@ def Program.resource? (p : Program) : Ty → Option Resource
   | _ => none
 
 end SomeLang.Runtime
+
+namespace SomeLang
+
+export Runtime (Program Body Block Term)
+
+end SomeLang

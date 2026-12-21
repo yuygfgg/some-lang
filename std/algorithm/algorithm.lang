@@ -53,72 +53,134 @@ fn heap_sort<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> fn(&T, &T) -
     move less
 }
 
-// Return the same comparator so every partition sees its updated captures.
-// Leave short ranges for a single insertion pass in sort_by.
-fn partition_runs<T: swap>(
-    data: &mut [T], @lo: usize, @hi: usize, @depth: usize, small: usize,
-    @less: fn(&T, &T) -> bool,
-) -> fn(&T, &T) -> bool {
-    while (hi - lo > small) {
-        if (depth == 0) { return heap_sort(&mut data[lo..hi], move less); }
-        depth -= 1;
-
-        // Fifths avoid sampling at the same offset in four repeated runs.
-        // Park the median at the end so comparisons never copy the pivot.
-        let last = hi - 1;
-        let step = (hi - lo) / 5;
-        let a = lo + step;
-        let b = lo + (hi - lo) / 2;
-        let c = last - step;
-        let ab = less(&data[a], &data[b]);
-        let bc = less(&data[b], &data[c]);
-        let pivot = if (ab == bc) { b }
-            else if (less(&data[a], &data[c]) == ab) { c }
-            else { a };
-        swap(&mut *data, pivot, last);
-
-        // The preceding key is a lower bound. When it matches the
-        // pivot, skip all equivalent items in one pass.
-        let @left = lo;
-        let @right = last;
-        if (lo > 0 && !less(&data[lo - 1], &data[last])) {
-            while (left < right) {
-                if (less(&data[last], &data[left])) {
-                    right -= 1;
-                    if (left != right) { swap(&mut *data, left, right); }
-                } else { left += 1; }
-            }
-            if (left != last) { swap(&mut *data, left, last); }
-            lo = left + 1;
-            continue;
-        }
-        // Scan from both ends and only exchange misplaced elements.
-        while (left < right) {
-            while (left < right && less(&data[left], &data[last])) { left += 1; }
-            while (left < right && !less(&data[right - 1], &data[last])) { right -= 1; }
-            if (left < right) {
-                right -= 1;
-                swap(&mut *data, left, right);
-                left += 1;
-            }
-        }
-        if (left != last) { swap(&mut *data, left, last); }
-        let next_start = left + 1;
-
-        // Recurse on the shorter side to bound the stack.
-        if (left - lo < hi - next_start) {
-            if (left - lo > small) {
-                less = partition_runs(&mut *data, lo, left, depth, small, move less);
-            }
-            lo = next_start;
-        } else {
-            if (hi - next_start > small) {
-                less = partition_runs(&mut *data, next_start, hi, depth, small, move less);
-            }
-            hi = left;
+// Small partitions are sorted before the quicksort call returns.
+fn insertion_sort<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> fn(&T, &T) -> bool {
+    let n = len(&*data);
+    if (n < 2) { return move less; }
+    for (k in 1..n) {
+        let @j = k;
+        while (j > 0 && less(&data[j], &data[j - 1])) {
+            swap(&mut *data, j - 1, j);
+            j -= 1;
         }
     }
     move less
+}
+
+// Select the sample by index. The comparator retains its captures across calls.
+fn median3<T>(
+    data: &[T], a: usize, b: usize, c: usize, @less: fn(&T, &T) -> bool,
+) -> (usize, fn(&T, &T) -> bool) {
+    let ab = less(&data[a], &data[b]);
+    let bc = less(&data[b], &data[c]);
+    let mid = if (ab == bc) { b }
+        else if (less(&data[a], &data[c]) == ab) { c }
+        else { a };
+    (mid, move less)
+}
+
+// Recurse into three sections of width floor(size / 8). Their starts
+// are at offsets 0, 4 and 7 times this width. Each median takes at most
+// three comparisons and the sample size grows as n^(log_8 3).
+fn choose_pivot<T>(
+    data: &[T], lo: usize, size: usize, less: fn(&T, &T) -> bool,
+) -> (usize, fn(&T, &T) -> bool) {
+    let step = size / 8;
+    let b = lo + step * 4;
+    let c = lo + step * 7;
+    if (size < 64) { return median3(data, lo, b, c, move less); }
+    let (x, first) = choose_pivot(data, lo, step, move less);
+    let (y, second) = choose_pivot(data, b, step, move first);
+    let (z, third) = choose_pivot(data, c, step, move second);
+    median3(data, x, y, z, move third)
+}
+
+// Erased callable types can lack evidence for both Copy and !Copy.
+// Use the absence of this operation to select the owner-moving path.
+owned interface<T> fn copy_item(value: &T) -> T;
+impl<T: Copy> copy_item(value: &T) { *value }
+
+owned interface<T> fn partition(
+    data: &mut [T], lo: usize, pivot: usize, equal: bool, less: fn(&T, &T) -> bool,
+) -> (usize, fn(&T, &T) -> bool);
+
+// Lomuto scans forward. A false predicate selects a self-exchange.
+impl<T: swap + Copy> partition(
+    data: &mut [T], lo: usize, pivot: usize, equal: bool, @less: fn(&T, &T) -> bool,
+) -> (usize, fn(&T, &T) -> bool) {
+    let last = len(&*data) - 1;
+    swap(&mut *data, pivot, last);
+    let @left = lo;
+    for (i in lo..last) {
+        let take = if (equal) { !less(&data[last], &data[i]) }
+            else { less(&data[i], &data[last]) };
+        let target = if (take) { let dst = left; left += 1; dst } else { i };
+        swap(&mut *data, target, i);
+    }
+    swap(&mut *data, left, last);
+    (left, move less)
+}
+
+// Hoare exchanges owners only when a pair is on the wrong sides.
+// The pivot stays outside the unclassified interval [left, right).
+impl<T: swap + !copy_item> partition(
+    data: &mut [T], lo: usize, pivot: usize, equal: bool, @less: fn(&T, &T) -> bool,
+) -> (usize, fn(&T, &T) -> bool) {
+    let last = len(&*data) - 1;
+    swap(&mut *data, pivot, last);
+    let @left = lo;
+    let @right = last;
+    while (left < right) {
+        let take = if (equal) { !less(&data[last], &data[left]) }
+            else { less(&data[left], &data[last]) };
+        if (take) { left += 1; continue; }
+        while (left < right) {
+            right -= 1;
+            if (left == right) { break; }
+            let found = if (equal) { !less(&data[last], &data[right]) }
+                else { less(&data[right], &data[last]) };
+            if (found) {
+                swap(&mut *data, left, right);
+                left += 1;
+                break;
+            }
+        }
+    }
+    swap(&mut *data, left, last);
+    (left, move less)
+}
+
+// Insertion sort makes more exchanges as the run grows. Keep owner
+// transfers short and let copyable values skip one more partition.
+owned interface<T> fn small_sort_limit(data: &[T]) -> usize;
+impl<T: Copy> small_sort_limit(data: &[T]) { 32 }
+impl<T: !copy_item> small_sort_limit(data: &[T]) { 16 }
+
+// The sorted prefix ends immediately before lo. Its last element, if
+// present, is an ancestor pivot and a lower bound for the entire suffix.
+fn quick_sort<T: swap>(
+    data: &mut [T], @lo: usize, @depth: usize, small: usize, @less: fn(&T, &T) -> bool,
+) -> fn(&T, &T) -> bool {
+    let n = len(&*data);
+    while (n - lo > small) {
+        if (depth == 0) { return heap_sort(&mut data[lo..], move less); }
+        depth -= 1;
+        let (pivot, @compare) = choose_pivot(&*data, lo, n - lo, move less);
+        let equal = lo > 0 && !compare(&data[lo - 1], &data[pivot]);
+        let (cut, next) = partition(&mut *data, lo, pivot, equal, move compare);
+        // When the pivot equals the lower bound, the left partition
+        // contains only equivalent elements. Skip the entire class.
+        if (equal) { less = move next; }
+        else { less = quick_sort(&mut data[..cut], lo, depth, small, move next); }
+        lo = cut + 1;
+    }
+    insertion_sort(&mut data[lo..], move less)
+}
+
+fn depth_limit(@size: usize) -> usize {
+    let @depth: usize = 0;
+    while (size > 1) { size = size / 2; depth += 2; }
+    depth
 }
 
 export fn sort_by<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> void {
@@ -131,25 +193,12 @@ export fn sort_by<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool) -> void {
         if (descending) { reverse(move data); }
         return;
     }
-
-    let small: usize = 16;
-    if (n > small) {
-        let @size = n;
-        let @depth: usize = 0;
-        while (size > 1) { size = size / 2; depth += 2; }
-        less = partition_runs(&mut *data, 0, n, depth, small, move less);
-        run = 1;
-    } else if (descending) {
-        reverse(&mut data[..run]);
+    let small = small_sort_limit(&*data);
+    if (n <= small) {
+        let _ = insertion_sort(move data, move less);
+        return;
     }
-    // Partitions are in order. One insertion pass finishes the short runs.
-    for (k in run..n) {
-        let @j = k;
-        while (j > 0 && less(&data[j], &data[j - 1])) {
-            swap(&mut *data, j - 1, j);
-            j -= 1;
-        }
-    }
+    let _ = quick_sort(move data, 0, depth_limit(n), small, move less);
 }
 
 export fn binary_search_by<T>(data: &[T], key: &T, @less: fn(&T, &T) -> bool) -> Result<usize, usize> {
@@ -180,4 +229,109 @@ export fn max_by<T>(data: &[T], @less: fn(&T, &T) -> bool) -> Option<&T> {
         if (less(&data[best], &data[i])) { best = i; }
     }
     Option::Some(&data[best])
+}
+
+// Return the first different binary digit of the two run midpoints
+// (lo + mid) / (2n) and (mid + hi) / (2n). Compare with a complement
+// before adding so even a full-width slice cannot overflow usize.
+fn node_power(lo: usize, mid: usize, hi: usize, n: usize) -> usize {
+    let @a = lo;
+    let @b = hi;
+    let @c = mid;
+    let @d = mid;
+    let @power: usize = 1;
+    while (true) {
+        if (a >= n - c) {
+            a -= n - c;
+            b -= n - d;
+        } else {
+            if (b >= n - d) { return power; }
+            a += c;
+            b += d;
+        }
+        c = a;
+        d = b;
+        power += 1;
+    }
+}
+
+// Only a strictly descending run can be reversed without reversing ties.
+fn normalize_run<T: swap>(data: &mut [T], @less: fn(&T, &T) -> bool)
+    -> (usize, fn(&T, &T) -> bool) {
+    let n = len(&*data);
+    if (n < 2) { return (n, move less); }
+    let descending = less(&data[1], &data[0]);
+    let @end: usize = 2;
+    while (end < n && less(&data[end], &data[end - 1]) == descending) { end += 1; }
+    if (descending) { reverse(&mut data[..end]); }
+    (end, move less)
+}
+
+// Record the destination of each source element. The left run wins ties.
+fn merge_destinations<T>(data: &[T], dest: &mut [usize], mid: usize,
+    @less: fn(&T, &T) -> bool) -> fn(&T, &T) -> bool {
+    let n = len(data);
+    let @left: usize = 0;
+    let @right = mid;
+    for (out in 0..n) {
+        if (left < mid && (right == n || !less(&data[right], &data[left]))) {
+            dest[left] = out;
+            left += 1;
+        } else {
+            dest[right] = out;
+            right += 1;
+        }
+    }
+    move less
+}
+
+// Each exchange fixes one destination. The same usize buffer can serve
+// all merges, even when the elements themselves have unique owners.
+fn apply_destinations<T: swap>(data: &mut [T], dest: &mut [usize]) -> void {
+    for (i in 0..len(&*data)) {
+        while (dest[i] != i) {
+            let j = dest[i];
+            dest[i] = dest[j];
+            dest[j] = j;
+            swap(&mut *data, i, j);
+        }
+    }
+}
+
+fn merge_runs<T: swap>(data: &mut [T], dest: &mut [usize], mid: usize,
+    less: fn(&T, &T) -> bool) -> fn(&T, &T) -> bool {
+    let next = merge_destinations(&*data, &mut *dest, mid, move less);
+    apply_destinations(move data, move dest);
+    move next
+}
+
+// The call stack holds pending merges in strictly increasing power order.
+// Return the merged end, the next run's end and its boundary power.
+// A zero power marks the end of the input.
+fn power_tree<T: swap>(data: &mut [T], dest: &mut [usize], lo: usize, @mid: usize,
+    limit: usize, @less: fn(&T, &T) -> bool) -> (usize, usize, usize, fn(&T, &T) -> bool) {
+    let n = len(&*data);
+    if (mid == n) { return (n, n, 0, move less); }
+    let (length, next) = normalize_run(&mut data[mid..], move less);
+    less = move next;
+    let @right = mid + length;
+    let @power = node_power(lo, mid, right, n);
+    while (power > limit) {
+        let (end, boundary, next_power, cmp) =
+            power_tree(&mut *data, &mut *dest, mid, right, power, move less);
+        less = merge_runs(&mut data[lo..end], &mut dest[..end - lo], mid - lo, move cmp);
+        mid = end;
+        right = boundary;
+        power = next_power;
+    }
+    (mid, right, power, move less)
+}
+
+export fn stable_sort_by<T: swap>(data: &mut [T], less: fn(&T, &T) -> bool) -> void {
+    let n = len(&*data);
+    let (first, next) = normalize_run(&mut *data, move less);
+    if (first == n) { return; }
+    let @dest = array::<usize>();
+    for (i in 0..n) { push(&mut dest, i); }
+    let _ = power_tree(move data, &mut dest[..], 0, first, 0, move next);
 }

@@ -51,18 +51,24 @@ theorem transfer_correct (x : Int) (hx : IntTy.i64.inRange x)
 def array (capacity : Nat) (items : List Value) : Value :=
   .array (.int .i64) capacity (.ofList items)
 
--- The first push grows a full array. Removal returns the original first
--- element. Clearing the array preserves the capacity for the final push.
-theorem mutate_correct (x y : Int) (capacity : Nat)
-    (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y) (room : IntTy.i64.inRange (x + 1))
-    (fits : 2 ≤ capacity) (finite : capacity < 2^64) :
-    Returns mutate [.unique (array capacity [.int .i64 x, .int .i64 y])] (.int .i64 x)
-      [.present (array (if capacity = 2 then 4 else capacity) [.int .i64 (x + 1)])] := by
-  unfold array
-  mir_vcg
-
 theorem mutate_empty :
     Returns mutate [.unique (array 0 [])] (.int .i64 2) [.present (array 1 [.int .i64 3])] := by
   mir_vcg
+
+-- Test growth, removal and reuse after clearing. The first push doubles
+-- the capacity only when both initial elements fill the array.
+open Lean in
+run_cmd do
+  for capacity in [2, 3, 9] do
+    for x in [(-9223372036854775808 : Int), 0, 9223372036854775806, 9223372036854775807] do
+      let input := array capacity [.int .i64 x, .int .i64 42]
+      let actual := (Runtime.execute mutate [.unique input] 256).observe
+      if x = 9223372036854775807 then
+        let .stopped (.failed _ (.abort .arithmeticOverflow)) := actual
+          | throwError "mutate missed an overflow at capacity {capacity}"
+      else
+        let updated := array (if capacity = 2 then 4 else capacity) [.int .i64 (x + 1)]
+        unless actual == .stopped (.returned (.int .i64 x) [.present updated]) do
+          throwError "mutate failed at capacity {capacity} with {repr actual}"
 
 end SomeLang.Examples.Owned

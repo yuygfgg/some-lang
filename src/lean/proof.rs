@@ -1,6 +1,6 @@
 //! Compile proof files on the same checked MIR that the execution backends use.
-//! Lean retains the parser and elaborator state. Rust resolves each request
-//! without a source export, a second compiler process or a callback.
+//! Each Lean frontend retains its parser and elaborator state. The host
+//! resolves MIR requests from that frontend in memory.
 
 pub(crate) mod templates;
 
@@ -358,22 +358,13 @@ pub(super) fn load_with_sdk(
     Ok(program)
 }
 
-pub(super) fn compile_entry(
-    program: &CompiledProgram,
-    selector: &str,
-) -> Result<(crate::runtime::RuntimeProgram, capture::Captured), String> {
-    compile_definition(program, capture::select(program, selector)?)
-}
-
-fn compile_definition(
+pub(super) fn prepare_entry(
     program: &CompiledProgram,
     def: crate::ids::DefId,
-) -> Result<(crate::runtime::RuntimeProgram, capture::Captured), String> {
+) -> Result<(crate::runtime::RuntimeProgram, BodyId), String> {
     analyze_function(program, def, &AnalysisLimits::default())
         .map_err(|errors| render(errors, &program.sources))?;
-    let mut runtime = build_runtime_program(program);
-    let image = capture::compile(program, &mut runtime, program.body_of[&def])?;
-    Ok((runtime, image))
+    Ok((build_runtime_program(program), program.body_of[&def]))
 }
 
 pub(super) struct Elaboration {
@@ -389,15 +380,23 @@ pub(super) fn elaborate(
     current: Option<&CompiledProgram>,
     bindings: Vec<Owned<abi::Binding>>,
     output: Option<&Path>,
-    imports: modules::Imports<'_>,
+    mut imports: modules::Imports<'_>,
 ) -> Result<Elaboration, String> {
     let mut inputs = modules::Inputs::default();
+    let assertions = !bindings.is_empty();
+    let bindings = list(bindings.into_iter());
+    let certificate = if assertions && output.is_none() {
+        imports.certificate(source, &bindings)
+    } else {
+        Default::default()
+    };
     let state = abi::start_file(
         string(&path.to_string_lossy()),
         string(source),
         string(module),
-        list(bindings.into_iter()),
-        imports.paths,
+        bindings,
+        list(imports.paths.into_iter()),
+        string(&certificate.name),
     )
     .result()?;
     let requested_mir = !abi::request_selector(state.share()).text().is_empty();
@@ -409,7 +408,11 @@ pub(super) fn elaborate(
         output.is_some().then_some(&mut inputs),
     )?;
     let dest = output.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
-    let messages = abi::finish_file(state, string(&dest)).result()?.text();
+    let messages = abi::finish_file(state, string(&dest), string(&certificate.output()))
+        .result()?
+        .text();
+    // An unwritable cache must not change a completed verification.
+    let _ = certificate.publish();
     Ok(Elaboration {
         messages,
         requested_mir,
@@ -459,10 +462,14 @@ fn resolve_requests(
         } else {
             None
         };
-        let (_, image) = match local {
-            Some(value) => compile_definition(program, value.def_id)?,
-            None => compile_entry(program, &selector)?,
+        let def = match local {
+            Some(value) => value.def_id,
+            None => capture::select(program, &selector)?,
         };
+        let (mut runtime, root) = prepare_entry(program, def)?;
+        // A proof can quantify over external replies. Execution and runtime
+        // comparison still reject bodies that require a C implementation.
+        let image = capture::compile_for_proof(program, &mut runtime, root)?;
         state = abi::bind_file(state, image.value).result()?;
     }
     Ok(state)

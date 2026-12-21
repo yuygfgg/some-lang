@@ -139,7 +139,7 @@ impl Companion {
             string(source),
             string("SomeLangProof"),
             list(bindings.values.into_iter()),
-            imports.paths,
+            list(imports.paths.into_iter()),
         )
         .result()?;
         let state = resolve_requests(state, &self.path, Some(program), imports.sdk, None)?;

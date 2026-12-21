@@ -1,4 +1,5 @@
 import SomeLang.FFI.Refine
+import SomeLang.Runtime.Assertion.Foreign
 
 /-!
 Trusted descriptor replies for `src/native/io_wait.c`. Each call can
@@ -114,6 +115,22 @@ theorem write_reply (fd deadline : Int) (src : List UInt8) (sample : Sample)
     ∃ n, write.run { args := [.int fd, .bytes src, .int deadline], history } sample = .ret (.int n) ∧
       CountValid src.length deadline n :=
   ⟨_, rfl, count_bounds src.length deadline sample⟩
+
+/-- The selected descriptor writer returns a valid byte count or stops
+before returning to the caller. The region preserves the input slice and
+records the reply in the actual runtime state. -/
+theorem write_region {body site : Nat} {s : Runtime.State}
+    {r : Runtime.Assertion.IntRequest} {fd deadline : Int} {src : List UInt8}
+    (ready : r.Ready s) (selected : r.handler s = write.erase) (result : r.result = .i64)
+    (args : r.args = [.int fd, .bytes src, .int deadline]) :
+    Runtime.Assertion.Region body site s (fun t =>
+      ∃ n, CountValid src.length deadline n ∧ t = r.returned s n) := by
+  apply ready.region
+  obtain ⟨n, reply, valid⟩ := write_reply fd deadline src
+    (s.world.oracle.sample s.world.cursor) s.world.history
+  refine ⟨n, result.symm ▸ valid.2.2.1, valid, ?_⟩
+  rw [selected, args]
+  exact reply
 
 -- Demonstrate that the sample representation covers every allowed reply.
 -- On failure the final buffer is independent of the error number.

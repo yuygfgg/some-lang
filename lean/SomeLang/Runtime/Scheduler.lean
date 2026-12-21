@@ -74,5 +74,23 @@ def dispatch (e : Extra) (active : List Frame) (choice : Option Nat) :
   let tasks := parked.insert id { next with stack := [] }
   return ({ e with tasks, current := id, ready }, next.stack)
 
+/-- Scheduling leaves the current stack unchanged when no other task
+is ready and the current task is still runnable. -/
+theorem dispatch_alone (e : Extra) (frames : List Frame) (alone : e.ready.toList.isEmpty)
+    (active : (e.tasks.get? e.current).any (·.status == .runnable)) :
+    e.dispatch frames none = .ok (e, frames) := by
+  have empty : e.ready.pop? = none := by
+    cases eq : e.ready.pop? with
+    | none => rfl
+    | some pair =>
+      have first := Ready.pop_order eq
+      simp [List.isEmpty_iff.mp alone] at first
+  cases eq : e.tasks.get? e.current <;> rw [eq] at active
+  · contradiction
+  simp only [Option.any_some] at active
+  rw [dispatch, eq]
+  simp [empty, active]
+  rfl
+
 end Extra
 end SomeLang.Runtime

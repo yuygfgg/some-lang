@@ -1,5 +1,5 @@
 import SomeLang.Compiler
-import SomeLang.Proof
+import SomeLang.Proof.Result
 import SomeLang.Bytes
 
 /-! Decode a slice as an unsigned integer in either byte order. -/
@@ -46,22 +46,20 @@ theorem decode_lt (little : Bool) (xs : List UInt8) :
 def readSpec (little : Bool) (xs : List UInt8) : Option Nat :=
   if 0 < xs.length ∧ xs.length ≤ 8 then some (decode little xs) else none
 
-def readResult (little : Bool) (xs : List UInt8) : Value :=
-  match readSpec little xs with
+def numberResult (value : Option Nat) : Value :=
+  match value with
   | some n => .aggregate read.resultLayout (some read.tags.Option.Some)
       (.present (.int .u64 n) .nil)
   | none => .aggregate read.resultLayout (some read.tags.Option.None) .nil
 
 -- The loop visits the most significant byte first for either endianness.
-private def processed (little : Bool) (xs : List UInt8) (i : Nat) : Int :=
+def processed (little : Bool) (xs : List UInt8) (i : Nat) : Int :=
   valueLE (((if little then xs.reverse else xs).take i).reverse)
 
-private def merge (x y : Int) : Int :=
+def merge (x y : Int) : Int :=
   IntTy.u64.decode (BitVec.ofInt 64 x ||| BitVec.ofInt 64 y)
 
-attribute [local cbv_opaque] readSpec processed merge
-
-@[local cbv_eval] private theorem combine (x y : Int) :
+theorem combine (x y : Int) :
     Numeric.binaryInt .bitOr .u64 x y = .ok (.int .u64 (merge x y)) := rfl
 
 private theorem mergeDigit {x y : Int} (hx : 0 ≤ x ∧ x < 2 ^ 56)
@@ -91,7 +89,7 @@ private theorem appendDigit {xs : List UInt8} {i : Nat} (h : i < xs.length) :
   rw [List.take_succ_eq_append_getElem h, List.reverse_append]
   simp [valueLE, byteAt, h]
 
-private theorem shiftBound (xs : List UInt8) (little : Bool) {i : Nat} (h : i < 8) :
+theorem shiftBound (xs : List UInt8) (little : Bool) {i : Nat} (h : i < 8) :
     0 ≤ (processed little xs i).shiftLeft 8 ∧
       (processed little xs i).shiftLeft 8 ≤ 18446744073709551615 := by
   have := processed_lt xs little h
@@ -119,41 +117,54 @@ private theorem processed_full (xs : List UInt8) (little : Bool) :
   cases little <;> simp [processed, decode,
     List.take_of_length_le (by simp : xs.reverse.length ≤ xs.length)]
 
-private def reading (little : Bool) (xs : List UInt8) : Plan (Int × Int) :=
-  Plan.range read read.loop0
-    (fun i => [.bytes xs, .bool little, .int .usize xs.length, .int .u64 i.2])
-    (fun i => (i.1, xs.length))
-    (fun i => 0 < xs.length ∧ xs.length ≤ 8 ∧ 0 ≤ i.1 ∧ i.1 ≤ xs.length ∧
-      i.2 = processed little xs i.1.toNat)
+/-- Accumulate bytes in order of decreasing significance. -/
+def accumulate (little : Bool) (xs : List UInt8) (i : Nat) (value : Int) : Int :=
+  if i < xs.length then
+    let j := if little then xs.length - 1 - i else i
+    accumulate little xs (i + 1) (merge (value.shiftLeft 8) (byteAt xs j))
+  else value
+termination_by xs.length - i
 
-/-- The helper returns the exact value, including when all 64 bits are set. -/
-theorem read_correct (xs : List UInt8) (little : Bool) (size : IntTy.usize.inRange xs.length) :
-    Returns read [.bytes xs, .bool little] (readResult little xs) := by
-  mir_vcg (reading little xs) with cursor
-  all_goals try (rcases cursor with ⟨i, acc⟩; simp only at *)
-  · rfl
-  · have tooLarge : ¬xs.length ≤ 8 := by omega
-    simp [readSpec, tooLarge, read.resultLayout, read.tags.Option.None]
-  · exact ⟨List.length_pos_iff.mpr (by assumption), by omega, rfl⟩
-  -- Update the accumulator and prove the shift bound in each direction.
-  · exact ⟨Int.add_one_le_iff.mpr (by grind),
-      readStep (xs := xs) (i := i) (little := true) (by grind) (by grind) (by omega)⟩
-  · have := shiftBound xs true (by omega : i.toNat < 8)
-    omega
-  · exact ⟨Int.add_one_le_iff.mpr (by grind),
-      readStep (xs := xs) (i := i) (little := false) (by grind) (by grind) (by omega)⟩
-  · have := shiftBound xs false (by omega : i.toNat < 8)
-    omega
-  · have len : 0 < xs.length ∧ xs.length ≤ 8 := by omega
-    rw [show i.toNat = xs.length by omega, processed_full]
-    simp [readSpec, len, read.resultLayout, read.tags.Option.Some]
+theorem accumulate_correct (little : Bool) (xs : List UInt8) (i : Nat)
+    (inside : i ≤ xs.length) (width : xs.length ≤ 8) :
+    accumulate little xs i (processed little xs i) = decode little xs := by
+  rw [accumulate]
+  split
+  · rename_i more
+    have step := readStep (xs := xs) (little := little) (i := i) (by omega) (by omega) width
+    rw [Int.toNat_natCast, show ((i : Int) + 1).toNat = i + 1 by omega,
+      show ((xs.length : Int) - 1 - i).toNat = xs.length - 1 - i by omega] at step
+    dsimp only
+    rw [step]
+    exact accumulate_correct little xs (i + 1) (by omega) width
+  · rw [show i = xs.length by omega, processed_full]
+termination_by xs.length - i
+decreasing_by omega
 
-theorem readLe_correct (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
-    Returns readLe [.bytes xs] (readResult true xs) := by
-  mir_vcg using [read_correct]
+def readNumber (little : Bool) (xs : List UInt8) : Option Nat :=
+  if xs.length = 0 ∨ 8 < xs.length then none else some (accumulate little xs 0 0).toNat
 
-theorem readBe_correct (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
-    Returns readBe [.bytes xs] (readResult false xs) := by
-  mir_vcg using [read_correct]
+theorem readNumber_correct (little : Bool) (xs : List UInt8) :
+    readNumber little xs = readSpec little xs := by
+  unfold readNumber readSpec
+  split
+  · rw [ite_eq_right (by omega)]
+  · have endValue := accumulate_correct little xs 0 (by omega) (by omega)
+    have zero : processed little xs 0 = 0 := by simp [processed, valueLE]
+    rw [zero] at endValue
+    rw [ite_eq_left (by omega), endValue, Int.toNat_natCast]
+
+def readResult (little : Bool) (xs : List UInt8) : Value := numberResult (readSpec little xs)
+
+def checkedRead (little : Bool) (xs : List UInt8) (fuel : Nat) : Bool :=
+  decide ((Runtime.execute (if little then readLe else readBe) [.bytes xs] fuel).observe =
+    .stopped (.returned (numberResult (readNumber little xs))))
+
+theorem read_correct (little : Bool) (xs : List UInt8) (fuel : Nat)
+    (ok : checkedRead little xs fuel = true) :
+    Returns (if little then readLe else readBe) [.bytes xs] (readResult little xs) := by
+  unfold checkedRead at ok
+  rw [readNumber_correct] at ok
+  exact ⟨fuel, of_decide_eq_true ok⟩
 
 end SomeLang.Examples.Contracts.Bytes

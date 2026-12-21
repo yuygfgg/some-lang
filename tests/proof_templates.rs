@@ -32,12 +32,10 @@ fn main() -> void { square(1); }"#;
 }
 
 #[test]
-fn explicit_function_bindings_still_support_symbolic_inputs_and_automatic_cuts() {
+fn loop_assertions_follow_calls_from_the_program_entry() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    fs::write(
-        dir.join("main.lang"),
-        r#"fn walk(lo: i64, hi: i64) -> void {
+    let source = r#"fn walk(lo: i64, hi: i64) -> void {
     for (i in lo..hi) { proof_assert(lo <= i && i < hi); }
 }
 fn stride(lo: i64, hi: i64) -> void {
@@ -54,21 +52,38 @@ fn early(n: i64) -> void {
     if (n < 1) { proof_assert(n <= 0); }
     while (n > 0) {}
 }
-fn main() -> void { walk(0, 0); stride(2, 1); countdown(1); early(0); }"#,
-    )
-    .unwrap();
+fn main() -> void { walk(0, 0); stride(2, 1); countdown(1); early(0); }"#;
+    fs::write(dir.join("main.lang"), source).unwrap();
     accept(cli(dir, &["proof", "init", "main.lang"]));
-    let mut proof = fs::read_to_string(dir.join("main.lean")).unwrap();
-    assert_eq!(proof.matches(":= by\n  some_auto").count(), 4);
-    // Prove the stronger all-input statements separately.
-    for name in ["walk", "stride", "countdown", "early"] {
-        proof.push_str(&format!(
-            "\nsome_lang {name}All function \"{name}\"\n\
-             example : AssertionHolds {name}All 0 := by some_auto\n"
-        ));
-    }
-    fs::write(dir.join("main.lean"), proof).unwrap();
+    let generated = fs::read_to_string(dir.join("main.lean")).unwrap();
+    assert_eq!(generated.matches(":= by\n  some_auto").count(), 4);
     accept(cli(dir, &["check", "main.lang"]));
+}
+
+#[test]
+fn explicit_function_bindings_check_symbolic_inputs_in_the_selected_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let source = r#"fn advance(lo: i64, hi: i64) -> void {
+    if (lo < hi) { proof_assert(lo + 1 <= hi); }
+}
+fn main() -> void { advance(1, 7); }"#;
+    fs::write(dir.join("main.lang"), source).unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let generated = fs::read_to_string(dir.join("main.lean")).unwrap();
+    let explicit = format!(
+        "{generated}\nsome_lang allPairs function \"advance\"\n\
+         example : Runtime.AssertionHolds allPairs 0 := by some_auto\n"
+    );
+    fs::write(dir.join("main.lean"), &explicit).unwrap();
+    accept(cli(dir, &["check", "main.lang"]));
+
+    // The actual call still passes. Adjacent inputs refute the stronger statement.
+    fs::write(dir.join("main.lang"), source.replace("1 <= hi", "1 < hi")).unwrap();
+    fs::write(dir.join("main.lean"), generated).unwrap();
+    accept(cli(dir, &["check", "main.lang"]));
+    fs::write(dir.join("main.lean"), explicit).unwrap();
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
 }
 
 #[test]
@@ -449,4 +464,84 @@ fn malformed_companions_survive_failed_updates_and_do_not_block_preview() {
     let preview = accept(cli(dir, &["proof", "show", "main.lang"]));
     assert!(preview.contains("main.assertion0_proof"));
     assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+fn listing_a_candidate_does_not_certify_a_false_assertion() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let src = r#"import /algorithm as alg;
+        fn main() -> void {
+            let @xs: [u8; 2] = [9, 2];
+            alg::sort_by(&mut xs[..], |a: &u8, b: &u8| *a < *b);
+            proof_assert(xs[0] == 9);
+            proof_assert(xs[1] == 2);
+        }"#;
+    fs::write(dir.join("main.lang"), src).unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let proof = dir.join("main.lean");
+    let original = fs::read_to_string(&proof).unwrap();
+    let list = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(
+        list.contains("candidate  algorithm::sort_by  SomeLang.Std.Algorithm.sort_by_checked"),
+        "{list}"
+    );
+    assert!(list.contains("deferred  main.assertion0_proof"), "{list}");
+    assert!(list.contains("deferred  main.assertion1_proof"), "{list}");
+    assert!(!list.contains("external  "), "{list}");
+    accept(cli(dir, &["proof", "add", "main.lang"]));
+    assert_eq!(fs::read_to_string(proof).unwrap(), original);
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+}
+
+#[test]
+fn editor_reopens_local_assertions_under_compiler_module_names() {
+    use std::path::Path;
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir_all(dir.join("Examples")).unwrap();
+    fs::create_dir_all(dir.join("std/algorithm/Proof/Auto")).unwrap();
+    fs::write(
+        dir.join("std/algorithm/Proof/Auto/sort_by.lang"),
+        "fn main() -> void { proof_assert(true); }",
+    )
+    .unwrap();
+    accept(cli(
+        dir,
+        &["proof", "init", "std/algorithm/Proof/Auto/sort_by.lang"],
+    ));
+
+    // This companion also needs an opaque helper from the selected shadow.
+    fs::write(
+        dir.join("Examples/Manual.lang"),
+        r#"extern "C" fn sample() -> u32 no_park;
+fn main() -> void { proof_assert(unsafe { sample() } == 42); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Examples/Manual.ffi.lean"),
+        r#"import SomeLang
+opaque witness : Nat := 7
+def answer (_ : Nat) : UInt32 := 42
+def selected : UInt32 := answer witness
+some_lang refine "sample" using selected
+"#,
+    )
+    .unwrap();
+    accept(cli(dir, &["proof", "add", "Examples/Manual.lang"]));
+    for file in [
+        "Examples/Manual.lean",
+        "std/algorithm/Proof/Auto/sort_by.lean",
+    ] {
+        let editor = Command::new(Path::new(env!("SOME_LEAN_SYSROOT")).join("bin/lean"))
+            .current_dir(dir)
+            .env("LEAN_PATH", env!("SOME_LEAN_MODULES"))
+            .env("LEAN_NUM_THREADS", "1")
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(editor.status.success(), "{file}: {editor:?}");
+    }
 }

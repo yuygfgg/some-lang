@@ -1,38 +1,43 @@
-import Examples.Contracts.Algorithm.Sort.Partition.Dispatch
-import Examples.Contracts.Algorithm.Sort.Partition.Equal
-import Examples.Contracts.Algorithm.Sort.Partition.Pivot
-import Examples.Contracts.Algorithm.Sort.Partition.Scan
+import Examples.Contracts.Algorithm.Sort.Partition.State
 
-/-! The recursive and iterative partition steps share one depth bound. -/
+/-! A forward scan with a parked pivot. A rejected byte swaps with itself. -/
 
-namespace SomeLang.Examples.Contracts.Algorithm.Sort
+namespace SomeLang.Examples.Contracts.Algorithm.Sort.Partition
 
-open SomeLang.Proof
-open Partition
+def scan (ys : List UInt8) (last : Nat) (equal : Bool) (left i : Nat) : List UInt8 × Nat :=
+  if i < last then
+    if accepts equal (byteAt ys i) (byteAt ys last) then
+      scan (swapAt ys left i) last equal (left + 1) (i + 1)
+    else
+      scan (swapAt ys i i) last equal left (i + 1)
+  else (swapAt ys left last, left)
+termination_by last - i
 
-set_option maxRecDepth 8192 in
-/-- The partition pass terminates, preserves the slice's multiset and returns
-the same comparator. The final insertion pass can therefore start at index one. -/
-theorem partitionRuns_correct (xs : List UInt8) (lo hi depth : Int)
-    (size : IntTy.usize.inRange xs.length) (range : 0 ≤ lo ∧ lo ≤ hi ∧ hi ≤ xs.length)
-    (fuel : IntTy.usize.inRange depth) :
-    ∃ ys : List UInt8, (ys.length = xs.length ∧ ys.Perm xs) ∧
-      Returns partitionRuns [.uniqueSlice (.int .u8) (.bytes xs), .int .usize lo, .int .usize hi,
-        .int .usize depth, .int .usize 16, compareBytes] compareBytes
-        [.present (.buffer (.int .u8) (.bytes ys))] := by
-  generalize cap : depth.toNat = limit
-  induction limit using Nat.strongRecOn generalizing xs lo hi depth with
-  | ind limit ih =>
-    have smaller : Smaller limit := by
-      intro zs a b d bound inside budget progress
-      exact ih d.toNat progress zs a b d bound inside budget rfl
-    apply Returns.exists_of_total
-    refine (plan xs limit).phases (start xs lo hi depth limit size range fuel (by omega)) ?_
-    rintro (w | s | s | s | s)
-    · exact choosePivot xs limit w size
-    · exact skipEqual xs limit s size
-    · exact dispatch xs limit s size smaller
-    · exact advanceLeft xs limit s size
-    · exact retreatRight xs limit s size
+theorem scan_correct {xs ys : List UInt8} {lo left i : Nat} {equal : Bool} {p : Int}
+    (inv : Scanned xs lo p equal ys left i) (inside : lo ≤ left ∧ left ≤ i ∧ i < xs.length) :
+    Result xs lo equal (scan ys (xs.length - 1) equal left i) := by
+  rw [scan]
+  split
+  · rename_i more
+    split
+    · rename_i take
+      exact scan_correct (inv.accept inside.1 inside.2.1 more (accepted take)) (by omega)
+    · rename_i skip
+      exact scan_correct (inv.reject more (rejected skip)) (by omega)
+  · rw [show i = xs.length - 1 by omega] at inv
+    exact ⟨inside.1, by omega, by rw [swapAt_length, inv.perm.length_eq],
+      inv.finish inside.1 (by omega)⟩
+termination_by xs.length - 1 - i
+decreasing_by all_goals omega
 
-end SomeLang.Examples.Contracts.Algorithm.Sort
+def lomuto (xs : List UInt8) (lo pivot : Nat) (equal : Bool) : List UInt8 × Nat :=
+  let last := xs.length - 1
+  scan (swapAt xs pivot last) last equal lo lo
+
+theorem lomuto_correct {xs : List UInt8} {lo pivot : Nat} {equal : Bool}
+    (inside : lo ≤ pivot ∧ pivot < xs.length)
+    (prior : Prior xs lo (byteAt xs pivot) equal) :
+    Result xs lo equal (lomuto xs lo pivot equal) :=
+  scan_correct (initial inside.1 inside.2 prior) (by omega)
+
+end SomeLang.Examples.Contracts.Algorithm.Sort.Partition

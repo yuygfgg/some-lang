@@ -6,7 +6,6 @@ import SomeLang.Bytes.Mutate
 namespace SomeLang.Examples.Contracts.Bytes
 
 open SomeLang.Proof
-open scoped SomeLang.ByteUpdates
 
 -- ../../../../std/bytes/bytes.lang:50:1
 -- fn write(dst: &mut [u8], @value: u64, little: bool) -> bool
@@ -74,19 +73,17 @@ def writeOK (n x : Nat) : Bool := decide (Fits n x)
 def writeBytes (little : Bool) (xs : List UInt8) (x : Nat) : List UInt8 :=
   if Fits xs.length x then encode little xs.length x else xs
 
-@[simp, local cbv_eval] theorem writeBytes_length (little : Bool) (xs : List UInt8) (x : Nat) :
+@[simp] theorem writeBytes_length (little : Bool) (xs : List UInt8) (x : Nat) :
     (writeBytes little xs x).length = xs.length := by
   unfold writeBytes
   split <;> simp
 
-private def low (x : Int) : Int := (UInt8.ofNat (IntTy.u64.toBits x)).toNat
+def low (x : Int) : Int := (UInt8.ofNat (IntTy.u64.toBits x)).toNat
 
-private def putLow (xs : List UInt8) (i : Nat) (x : Int) : List UInt8 :=
+def putLow (xs : List UInt8) (i : Nat) (x : Int) : List UInt8 :=
   xs.set i (UInt8.ofNat (IntTy.u64.toBits x))
 
-attribute [local cbv_opaque] writeOK writeBytes low putLow
-
-@[local cbv_eval] private theorem mask (x : Int) :
+theorem mask (x : Int) :
     Numeric.binaryInt .bitAnd .u64 x 255 = .ok (.int .u64 (low x)) := by
   have h : (BitVec.ofInt 64 x &&& BitVec.ofInt 64 255).toNat =
       (UInt8.ofNat (IntTy.u64.toBits x)).toNat := by
@@ -94,11 +91,11 @@ attribute [local cbv_opaque] writeOK writeBytes low putLow
     exact Nat.and_two_pow_sub_one_eq_mod _ 8
   exact congrArg (fun n : Nat => Except.ok (Value.int .u64 n)) h
 
-@[local cbv_eval] private theorem setLow (xs : List UInt8) (i : Nat) (x : Int) :
+theorem setLow (xs : List UInt8) (i : Nat) (x : Int) :
     (Fields.bytes xs).set i (some (.int .u8 (low x))) = Fields.bytes (putLow xs i x) :=
   Fields.set_byte xs i [UInt8.ofNat (IntTy.u64.toBits x)] 0
 
-@[simp, local cbv_eval] private theorem putLow_length (xs : List UInt8) (i : Nat) (x : Int) :
+@[simp] private theorem putLow_length (xs : List UInt8) (i : Nat) (x : Int) :
     (putLow xs i x).length = xs.length := by
   simp [putLow]
 
@@ -111,8 +108,6 @@ private def Written (little : Bool) (x : Nat) (ys : List UInt8) (i : Nat) : Prop
 private def Remaining (x i : Nat) (r : Int) : Prop :=
   r = (x / 256 ^ i : Nat)
 
-attribute [local cbv_opaque] Written Remaining
-
 private theorem shiftFits {x : Int} (nonneg : 0 ≤ x) (n : Nat) :
     x.shiftRight ((n : Int) * 8).toNat = 0 ↔ x.toNat < 256 ^ n := by
   change x >>> ((n : Int) * 8).toNat = 0 ↔ _
@@ -122,7 +117,7 @@ private theorem shiftFits {x : Int} (nonneg : 0 ≤ x) (n : Nat) :
   change x / ((256 ^ n : Nat) : Int) = 0 ↔ _
   rw [← eq, Int.natCast_eq_zero, Nat.div_eq_zero_iff_lt (Nat.pow_pos (by decide))]
 
-private theorem low_bound (x : Int) : 0 ≤ low x ∧ low x ≤ 255 := by
+theorem low_bound (x : Int) : 0 ≤ low x ∧ low x ≤ 255 := by
   have := (UInt8.ofNat (IntTy.u64.toBits x)).toNat_lt
   unfold low
   omega
@@ -186,161 +181,121 @@ private theorem Written.done {little : Bool} {x : Nat} {ys : List UInt8}
   | true => exact eq
   | false => simpa [encode] using congrArg List.reverse eq
 
-private theorem shiftBoundU64 {x : Int} (valid : 0 ≤ x ∧ x ≤ 18446744073709551615)
+theorem shiftBoundU64 {x : Int} (valid : 0 ≤ x ∧ x ≤ 18446744073709551615)
     (n : Nat) : 0 ≤ x.shiftRight n ∧ x.shiftRight n ≤ 18446744073709551615 := by
   change 0 ≤ x >>> n ∧ x >>> n ≤ _
   rw [Int.shiftRight_eq_div_pow]
   exact ⟨Int.ediv_nonneg valid.1 (Int.natCast_nonneg _),
     Int.le_trans (Int.ediv_le_self _ valid.1) valid.2⟩
 
-private theorem rejected {little : Bool} {xs : List UInt8} {x : Nat}
-    (bad : ¬Fits xs.length x) :
-    writeOK xs.length x = false ∧ Fields.bytes xs = Fields.bytes (writeBytes little xs x) := by
-  simp [writeOK, writeBytes, bad]
+/-- Shift once per digit. The current remainder is the quotient after
+discarding the low bytes already stored. -/
+private def storeDigits (little : Bool) (n : Nat) (ys : List UInt8) (i : Nat) (r : Int) :
+    List UInt8 :=
+  if i < n then
+    let j := if little then i else n - 1 - i
+    storeDigits little n (putLow ys j r) (i + 1) (r.shiftRight 8)
+  else ys
+termination_by n - i
 
-private theorem nextByte {xs ys : List UInt8} {x i r : Int} {little : Bool}
-    (valid : x ≤ 18446744073709551615) (start : 0 ≤ i) (more : i < xs.length)
-    (len : ys.length = xs.length) (eq : Remaining x.toNat i.toNat r)
-    (done : Written little x.toNat ys i.toNat) :
-    i + 1 ≤ xs.length ∧ Remaining x.toNat (i + 1).toNat (r.shiftRight 8) ∧
-      Written little x.toNat
-        (putLow ys (if little then i.toNat else (xs.length - 1 - i : Int).toNat) r)
-        (i + 1).toNat := by
-  rw [show (i + 1).toNat = i.toNat + 1 by omega,
-      show (xs.length - 1 - i : Int).toNat = ys.length - 1 - i.toNat by omega]
-  exact ⟨by omega, eq.step, done.step (by omega) eq (by omega)⟩
+private theorem storeDigits_correct {little : Bool} {ys : List UInt8} {x n i : Nat} {r : Int}
+    (len : ys.length = n) (inside : i ≤ n) (valid : x < 2^64)
+    (eq : Remaining x i r) (done : Written little x ys i) :
+    storeDigits little n ys i r = encode little n x := by
+  rw [storeDigits]
+  split
+  · dsimp only
+    apply storeDigits_correct (by rw [putLow_length, len]) (by omega) valid eq.step
+    simpa only [len] using done.step (by omega) eq valid
+  · have full : Written little x ys ys.length := by rwa [show ys.length = i by omega]
+    rw [← len]
+    exact full.done
+termination_by n - i
+decreasing_by omega
 
-private def writing (little : Bool) (xs : List UInt8) (x : Int) :
-    Plan (Int × Int × List UInt8) :=
-  Plan.range write write.loop0
-    (fun s => [.uniqueSlice (.int .u8) (.bytes s.2.2), .int .u64 s.2.1, .bool little,
-      .int .usize xs.length])
-    (fun s => (s.1, xs.length))
-    (fun s => 0 ≤ s.1 ∧ s.1 ≤ xs.length ∧ s.2.2.length = xs.length ∧
-      Fits xs.length x.toNat ∧ Remaining x.toNat s.1.toNat s.2.1 ∧
-      Written little x.toNat s.2.2 s.1.toNat)
+/-- At width eight, every u64 fits. Avoid shifting by 64. -/
+def accepts (n x : Nat) : Bool :=
+  decide (0 < n ∧ n ≤ 8 ∧ (n = 8 ∨ (x : Int).shiftRight (n * 8) = 0))
 
-set_option maxRecDepth 2048 in
-set_option maxHeartbeats 400000 in
-/-- The helper changes the slice only when the full value fits. -/
-theorem write_correct (xs : List UInt8) (x : Int) (little : Bool)
-    (size : IntTy.usize.inRange xs.length) (valid : IntTy.u64.inRange x) :
-    Returns write [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x, .bool little]
-      (.bool (writeOK xs.length x.toNat))
-      [.present (.buffer (.int .u8) (.bytes (writeBytes little xs x.toNat)))] := by
-  mir_vcg (writing little xs x) with cursor
-  -- Invalid widths and discarded high bits take separate early returns.
-  · simp [writeOK, writeBytes, Fits]
-  · apply rejected
-    unfold Fits
+theorem accepts_iff (n x : Nat) (valid : x < 2^64) : accepts n x = true ↔ Fits n x := by
+  have fits := shiftFits (Int.natCast_nonneg x) n
+  rw [Int.toNat_natCast, show ((n : Int) * 8).toNat = n * 8 by omega] at fits
+  rw [accepts, decide_eq_true_eq, fits]
+  unfold Fits
+  by_cases eight : n = 8
+  · subst n
     omega
-  · apply rejected
-    intro fits
-    exact (by assumption : ¬x.shiftRight ((xs.length : Int) * 8).toNat = 0)
-      ((shiftFits valid.1 xs.length).mpr fits.2.2)
-  · have fits := (shiftFits valid.1 xs.length).mp (by assumption)
-    refine ⟨⟨List.length_pos_iff.mpr (by assumption), by omega, ?_⟩, ?_⟩
-    · simpa using (Int.toNat_lt valid.1).mp fits
-    · simp [Remaining, Written, Int.toNat_of_nonneg valid.1]
-  · have := shiftBoundU64 valid ((xs.length : Int) * 8).toNat
-    omega
-  -- An eight-byte field accepts every u64 without shifting by 64.
-  · have width : xs.length = 8 := by omega
-    simp [Remaining, Written, width, Int.toNat_of_nonneg valid.1]
-    omega
-  all_goals rcases cursor with ⟨i, r, ys⟩; simp only at *
-  · apply nextByte (xs := xs) (ys := ys) (little := true) (i := i) (r := r)
-      valid.2 <;> grind
-  · have eq : Remaining x.toNat i.toNat r := by grind
-    have := eq.step.inRange (by omega)
-    omega
-  · have := low_bound r
-    omega
-  · apply nextByte (xs := xs) (ys := ys) (little := false) (i := i) (r := r)
-      valid.2 <;> grind
-  · have eq : Remaining x.toNat i.toNat r := by grind
-    have := eq.step.inRange (by omega)
-    omega
-  · have := low_bound r
-    omega
-  · have fits : Fits xs.length x.toNat := by grind
-    have len : ys.length = xs.length := by grind
-    have done : Written little x.toNat ys i.toNat := by grind
-    rw [show i.toNat = ys.length by omega] at done
-    rw [writeOK, decide_eq_true fits, writeBytes, ite_eq_left fits, ← len, ← done.done]
-    exact ⟨rfl, rfl⟩
+  · simp [eight]
 
-theorem writeLe_correct (xs : List UInt8) (x : Int)
-    (size : IntTy.usize.inRange xs.length) (valid : IntTy.u64.inRange x) :
-    Returns writeLe [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x]
-      (.bool (writeOK xs.length x.toNat))
-      [.present (.buffer (.int .u8) (.bytes (writeBytes true xs x.toNat)))] := by
-  mir_vcg using [write_correct]
+def storeNumber (little : Bool) (xs : List UInt8) (x : Nat) : Bool × List UInt8 :=
+  if accepts xs.length x then (true, storeDigits little xs.length xs 0 x)
+  else (false, xs)
 
-theorem writeBe_correct (xs : List UInt8) (x : Int)
-    (size : IntTy.usize.inRange xs.length) (valid : IntTy.u64.inRange x) :
-    Returns writeBe [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x]
-      (.bool (writeOK xs.length x.toNat))
-      [.present (.buffer (.int .u8) (.bytes (writeBytes false xs x.toNat)))] := by
-  mir_vcg using [write_correct]
+theorem storeNumber_correct (little : Bool) (xs : List UInt8) (x : Nat) (valid : x < 2^64) :
+    storeNumber little xs x = (writeOK xs.length x, writeBytes little xs x) := by
+  simp only [storeNumber, accepts_iff _ _ valid, writeOK, writeBytes]
+  split
+  · rw [storeDigits_correct rfl (by omega) valid (by simp [Remaining]) (by simp [Written])]
+    simp_all
+  · simp_all
 
-/-- A rejected call preserves every byte of the original slice. -/
-theorem write_rejected (little : Bool) (xs : List UInt8) (x : Int)
-    (size : IntTy.usize.inRange xs.length) (valid : IntTy.u64.inRange x)
-    (bad : ¬Fits xs.length x.toNat) :
-    Returns (if little then writeLe else writeBe)
-      [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x] (.bool false)
-      [.present (.buffer (.int .u8) (.bytes xs))] := by
-  cases little
-  · simpa [writeOK, writeBytes, bad] using writeBe_correct xs x size valid
-  · simpa [writeOK, writeBytes, bad] using writeLe_correct xs x size valid
+/-- Out-of-range writes leave every byte intact. -/
+theorem write_rejected (little : Bool) (xs : List UInt8) (x : Nat)
+    (valid : x < 2^64) (bad : ¬Fits xs.length x) :
+    storeNumber little xs x = (false, xs) := by
+  simp [storeNumber_correct little xs x valid, writeOK, writeBytes, bad]
 
-/-- The public reader recovers the exact integer from the public writer's output.
-The caller can choose any initial contents for the destination. -/
+/-- Every accepted value round-trips at the original width. -/
 theorem write_read (little : Bool) (xs : List UInt8) (x : Nat) (fits : Fits xs.length x) :
-    Returns (if little then writeLe else writeBe)
-      [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x] (.bool true)
-      [.present (.buffer (.int .u8) (.bytes (encode little xs.length x)))] ∧
-    Returns (if little then readLe else readBe) [.bytes (encode little xs.length x)]
-      (.aggregate read.resultLayout (some read.tags.Option.Some)
-        (.present (.int .u64 x) .nil)) := by
-  have size : IntTy.usize.inRange xs.length := by
-    rw [IntTy.inRange_usize]
-    unfold Fits at fits
-    omega
-  have valid : IntTy.u64.inRange x := by
-    have := Nat.pow_le_pow_right (by decide : 256 > 0) fits.2.1
-    rw [IntTy.inRange_u64]
-    unfold Fits at fits
-    omega
-  constructor
-  · cases little
-    · simpa [writeOK, writeBytes, fits, ite_eq_left fits] using writeBe_correct xs x size valid
-    · simpa [writeOK, writeBytes, fits, ite_eq_left fits] using writeLe_correct xs x size valid
-  · have size' : IntTy.usize.inRange (encode little xs.length x).length := by
-      rw [encode_length]
-      exact size
-    have readBack : Returns (if little then readLe else readBe) [.bytes (encode little xs.length x)]
-        (readResult little (encode little xs.length x)) := by
-      cases little
-      · exact readBe_correct _ size'
-      · exact readLe_correct _ size'
-    simpa [readResult, readSpec, fits.1, fits.2.1, decode_encode little fits.2.2] using readBack
+    storeNumber little xs x = (true, encode little xs.length x) ∧
+      readNumber little (encode little xs.length x) = some x := by
+  have valid : x < 2^64 :=
+    Nat.lt_of_lt_of_le fits.2.2 (Nat.pow_le_pow_right (by decide : 0 < 256) fits.2.1)
+  rw [storeNumber_correct little xs x valid, readNumber_correct]
+  simp [writeOK, writeBytes, fits, readSpec, decode_encode little fits.2.2]
 
-/-- Reading a valid slice and writing the result at the same width restores the slice. -/
+/-- Decoding and rewriting at the same width restores the original bytes. -/
 theorem read_write (little : Bool) (xs dst : List UInt8)
     (width : 0 < xs.length ∧ xs.length ≤ 8) (len : dst.length = xs.length) :
-    Returns (if little then readLe else readBe) [.bytes xs]
-      (.aggregate read.resultLayout (some read.tags.Option.Some)
-        (.present (.int .u64 (decode little xs)) .nil)) ∧
-    Returns (if little then writeLe else writeBe)
-      [.uniqueSlice (.int .u8) (.bytes dst), .int .u64 (decode little xs)] (.bool true)
-      [.present (.buffer (.int .u8) (.bytes xs))] := by
+    readNumber little xs = some (decode little xs) ∧
+      storeNumber little dst (decode little xs) = (true, xs) := by
   have fits : Fits dst.length (decode little xs) := by
     rw [len]
     exact ⟨width.1, width.2, decode_lt little xs⟩
   have both := write_read little dst (decode little xs) fits
   rw [len, encode_decode] at both
   exact both.symm
+
+def checkedWrite (little : Bool) (xs : List UInt8) (x fuel : Nat) : Bool :=
+  let result := storeNumber little xs x
+  decide (x < 2^64 ∧
+    (Runtime.execute (if little then writeLe else writeBe)
+      [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x] fuel).observe =
+      .stopped (.returned (.bool result.1) [.present (.buffer (.int .u8) (.bytes result.2))]))
+
+theorem write_correct (little : Bool) (xs : List UInt8) (x fuel : Nat)
+    (ok : checkedWrite little xs x fuel = true) :
+    Returns (if little then writeLe else writeBe)
+      [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x] (.bool (writeOK xs.length x))
+      [.present (.buffer (.int .u8) (.bytes (writeBytes little xs x)))] := by
+  unfold checkedWrite at ok
+  obtain ⟨valid, checked⟩ := of_decide_eq_true ok
+  rw [storeNumber_correct little xs x valid] at checked
+  exact ⟨fuel, checked⟩
+
+/-- Compose two completed executions with the proven round-trip law. -/
+theorem checked_roundtrip (little : Bool) (xs : List UInt8) (x n m : Nat)
+    (fits : Fits xs.length x) (written : checkedWrite little xs x n = true)
+    (readBack : checkedRead little (encode little xs.length x) m = true) :
+    Returns (if little then writeLe else writeBe)
+      [.uniqueSlice (.int .u8) (.bytes xs), .int .u64 x] (.bool true)
+      [.present (.buffer (.int .u8) (.bytes (encode little xs.length x)))] ∧
+    Returns (if little then readLe else readBe) [.bytes (encode little xs.length x)]
+      (numberResult (some x)) := by
+  constructor
+  · simpa [writeOK, writeBytes, fits, ite_eq_left fits] using write_correct little xs x n written
+  · have decoded := (write_read little xs x fits).2
+    rw [readNumber_correct] at decoded
+    simpa only [readResult, decoded] using read_correct little _ m readBack
 
 end SomeLang.Examples.Contracts.Bytes

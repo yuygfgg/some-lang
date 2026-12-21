@@ -1,0 +1,12 @@
+import /algorithm as alg;
+
+struct Item { key: u8; tag: u8; }
+
+fn order_tagged(a: u8, b: u8) -> void {
+    let @data: [Item; 2] = [Item { key: a, tag: 0 }, Item { key: b, tag: 1 }];
+    alg::stable_sort_by(&mut data[..], |x: &Item, y: &Item| (*x).key < (*y).key);
+    proof_assert(data[0].key <= data[1].key &&
+        (a != b || (data[0].tag == 0 && data[1].tag == 1)));
+}
+
+fn main() -> void { order_tagged(7, 7); }

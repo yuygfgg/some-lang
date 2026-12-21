@@ -97,8 +97,8 @@ def Scalar.accepts : Scalar → Data → Prop
   | .handle, .handle _ | .bool, .bool _ | .unit, .unit => True
   | _, _ => False
 
-/-- A scalar reply certificate lets the compiler omit a terminal call
-without hiding a malformed write, callback or return value. -/
+/-- Evidence that every well-typed request returns a legal scalar
+without a write or callback. The runtime still checks each reply. -/
 def ScalarReplies (ps : List Param) (r : Scalar) (run : Input → Sample → Action) : Prop :=
   ∀ input sample, Arguments ps input.args →
     ∃ v, run input sample = .ret v ∧ r.accepts v

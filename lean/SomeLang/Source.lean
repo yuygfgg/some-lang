@@ -1,4 +1,4 @@
-import SomeLang.Mir
+import SomeLang.Runtime.IR
 
 /-! Source information stays separate from executable instructions. -/
 
@@ -49,7 +49,7 @@ def Capture.loopHeaders (c : Capture) : List Nat :=
 def Capture.environment? (c : Capture) (body : Nat) : Option (Nat × Nat) :=
   c.program.bodies.findSome? fun caller =>
     caller.blocks.findSome? fun block => do
-      let .invoke callee targets .. := block.term | none
+      let .call (.callable callee targets) .. := block.term | none
       let tag ← targets.idxOf? body
       let .aggregate layout := (← caller.locals[callee.base]?).ty | none
       return (layout, tag)

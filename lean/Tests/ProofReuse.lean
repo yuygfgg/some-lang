@@ -1,55 +1,73 @@
 import Examples.Reuse
+import Examples.Count
+import Examples.Contracts.Algorithm.Sorting
 
-/-!
-Check that the downstream proofs use the library contracts. A proof by
-inlining would establish the same statement without testing reuse.
--/
+/-! Check proof dependencies as well as the resulting propositions. -/
 
 namespace ProofReuse
+open Lean SomeLang SomeLang.Proof SomeLang.Examples
 
-open Lean SomeLang SomeLang.Proof SomeLang.Examples.Contracts SomeLang.Examples.Reuse
-
-private def uses (name : Name) (expected : List Name) : CoreM Unit := do
+private def uses (name expected : Name) : CoreM Unit := do
   let .thmInfo proof ← getConstInfo name | throwError "expected a theorem, got {name}"
-  let dependencies := proof.value.getUsedConstants
-  for lemma in expected do
-    unless dependencies.contains lemma do
-      throwError "{name} does not use {lemma}"
+  unless proof.value.getUsedConstants.contains expected do
+    throwError "{name} does not use {expected}"
+
+theorem checkedLoop : Runtime.AssertionHoldsAt Count.checkedCount Count.checkedCount.entry 0 := by
+  some_auto fuel 0
 
 run_cmd Elab.Command.liftCoreM do
-  uses ``matches_correct [``Ascii.equalCase_correct, ``Bytes.equalBytes_correct]
-  uses ``flip_correct [``Algorithm.reverse_correct, ``Ascii.lower_correct, ``Ascii.isDigit_correct]
-  uses ``exchange_correct [``Algorithm.swap_correct]
-  uses ``exchange_outside [``Algorithm.swap_outside]
-  uses ``findText_correct [``Bytes.findBytes_correct]
+  uses ``Reuse.keep_byte ``Manual.keep_correct
+  uses ``Reuse.lower_digit ``Contracts.Ascii.lower_correct
+  uses ``checkedLoop ``Count.Marked.all_inputs
 
--- A user can also select a callee explicitly. The source theorem comes
--- from a generic wrapper. The destination has an extra tuple layout.
-example (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
-    Returns {Examples.Reuse.flip with entry := Examples.Reuse.flip.functions.reverse}
-      [.uniqueSlice (.int .u8) (.bytes xs)] .unit
-      [.present (.buffer (.int .u8) (.bytes xs.reverse))] :=
-  (Algorithm.reverse_correct xs size Examples.Reuse.flip.layouts).restrict.reuse
+-- A candidate with a false premise must leave the goal unchanged.
+private theorem impossible (_ : False) :
+    Returns Manual.keep [.int .i64 1] (.int .i64 777) := by contradiction
 
-open scoped SomeLang.ByteUpdates SomeLang.Examples.Contracts.Algorithm SomeLang.Examples.Contracts.Ascii
+example : Returns Manual.keep [.int .i64 1] (.int .i64 1) := by
+  fail_if_success
+    have : Returns Manual.keep [.int .i64 1] (.int .i64 777) := by some_auto fuel 0 using [impossible]
+  some_auto fuel 0 using [Manual.keep_correct]
 
--- Forget the precise order and keep only the permutation guarantee.
--- The caller must still prove the length check before writing the slice.
-private theorem reversePerm (xs : List UInt8) (size : IntTy.usize.inRange xs.length)
-    (layouts : List Layout := Algorithm.reverse.layouts) :
-    ∃ ys, ys.Perm xs ∧ Returns {Algorithm.reverse with layouts}
-      [.uniqueSlice (.int .u8) (.bytes xs)] .unit
-      [.present (.buffer (.int .u8) (.bytes ys))] :=
-  ⟨xs.reverse, List.reverse_perm xs, Algorithm.reverse_correct xs size layouts⟩
+-- A proof for the same argument and result on a different graph cannot
+-- justify a call, even when the two entry signatures match.
+private def other : Program where
+  entry := 0
+  layouts := []
+  bodies := [{
+    locals := [⟨.int .i64, .parameter⟩, ⟨.int .i64, .returnValue⟩]
+    entry := 0
+    returnLocal := 1
+    blocks := [⟨[.storageLive 1, .constant (.int .i64 7) 1], .ret⟩] }]
 
-private theorem flipPerm (xs : List UInt8) (b : Int) (size : IntTy.usize.inRange xs.length)
-    (byte : IntTy.u8.inRange b) :
-    ∃ ys, ys.Perm xs ∧ Returns Examples.Reuse.flip [.uniqueSlice (.int .u8) (.bytes xs), .int .u8 b]
-      (output b) [.present (.buffer (.int .u8) (.bytes ys))] := by
-  unfold output
-  mir_vcg using [reversePerm, Ascii.lower_correct, Ascii.isDigit_correct]
+example : Returns other [.int .i64 3] (.int .i64 7) := by
+  fail_if_success
+    have : Returns other [.int .i64 3] (.int .i64 3) := by some_auto using [Manual.keep_correct]
+  some_auto
+
+open SomeLang.Examples.Contracts.Algorithm
+
+theorem depth (n : Int) (valid : IntTy.usize.inRange n) :
+    Returns Sort.depthLimit [.int .usize n] (.int .usize (2 * n.toNat.log2)) := by
+  some_auto fuel 0
+
+theorem power (lo mid hi n : Int) (size : IntTy.usize.inRange n)
+    (inside : 0 ≤ lo ∧ lo < mid ∧ mid < hi ∧ hi ≤ n) :
+    Returns StableSort.nodePower [.int .usize lo, .int .usize mid, .int .usize hi, .int .usize n]
+      (.int .usize (StableSort.firstDifference n (lo + mid) (mid + hi))) := by
+  some_auto fuel 0
+
+-- Let the goal select a witness theorem from the imported sorting
+-- contracts. The input certificate fixes the otherwise unknown fuel.
+theorem byte_order (xs : List UInt8) (n : Nat) (ok : Sort.checked_order xs n = true) :
+    ∃ ys : List UInt8, (ys.Perm xs ∧ ys.Pairwise (· ≤ ·)) ∧
+      Returns Sort.order [.uniqueSlice (.int .u8) (.bytes xs)] .unit
+        [.present (.buffer (.int .u8) (.bytes ys))] := by
+  some_auto fuel 0
 
 run_cmd Elab.Command.liftCoreM do
-  uses ``flipPerm [``reversePerm, ``Invoke.witness]
+  uses ``depth ``Sort.depthLimit_correct
+  uses ``power ``StableSort.nodePower_correct
+  uses ``byte_order ``Sort.checked_order_sound
 
 end ProofReuse

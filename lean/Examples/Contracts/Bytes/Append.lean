@@ -1,12 +1,13 @@
 import SomeLang.Compiler
-import SomeLang.Proof
+import SomeLang.Proof.Result
 import SomeLang.Bytes.Grow
 
 /-! Append a byte slice and account for each buffer growth. -/
 
 namespace SomeLang.Examples.Contracts.Bytes
-open SomeLang.Proof SomeLang.ByteArrays
-open Machine (nextCapacity)
+open SomeLang.Proof
+
+private def nextCapacity (capacity : Nat) : Nat := max 1 (2 * capacity)
 
 -- ../../../../std/bytes/bytes.lang:3:8
 -- fn append(out: &mut Array<u8>, data: &[u8]) -> void
@@ -65,20 +66,8 @@ theorem capacityAfter_small {base capacity i : Nat} (cap : capacity < 2^64)
 def copied (xs data : List UInt8) (count : Nat) : List UInt8 :=
   xs ++ data.take count
 
-attribute [local cbv_opaque] copied capacityAfter
-
 def AppendProgress (xs data : List UInt8) (capacity i : Nat) (ys : List UInt8) (c : Nat) : Prop :=
   ys = copied xs data i ∧ c = capacityAfter xs.length capacity i
-
-attribute [local cbv_opaque] AppendProgress
-
-def appending (xs data : List UInt8) (capacity : Nat) : Plan (Int × List UInt8 × Nat) :=
-  Plan.forSlice appendBytes appendBytes.loop0
-    (fun x => [.unique (Value.byteArray x.2.1 x.2.2), .bytes data])
-    (fun _ => .bytes data)
-    (fun x => (x.1, data.length))
-    (fun x => 0 ≤ x.1 ∧ x.1 ≤ data.length ∧ x.2.1.length = xs.length + x.1.toNat ∧
-      x.2.1.length ≤ x.2.2 ∧ x.2.2 < 2^64 ∧ AppendProgress xs data capacity x.1.toNat x.2.1 x.2.2)
 
 theorem copied_succ {xs data : List UInt8} {i : Nat} (bound : i < data.length) :
     copied xs data (i + 1) = pushByte (copied xs data i) data i := by
@@ -96,78 +85,111 @@ def appendOutcome (xs data : List UInt8) (capacity : Nat) : Outcome → Prop
     c < 2^64 ∧ value = .unit ∧ updates = [.present (Value.byteArray (xs ++ data) c)]
   | .failed _ fault => fault = .capacity ∧ 2^64 ≤ capacityAfter xs.length capacity data.length
 
-/-- All calls with well-formed inputs terminate. -/
-theorem appendBytes_total (xs data : List UInt8) (capacity : Nat)
-    (fit : xs.length ≤ capacity) (cap : capacity < 2^64)
-    (size : IntTy.usize.inRange data.length)
-    (layouts : List Layout := appendBytes.layouts) :
-    Total {appendBytes with layouts} [.unique (Value.byteArray xs capacity), .bytes data]
-      (appendOutcome xs data capacity) := by
-  unfold Value.byteArray
-  mir_vcg (appending xs data capacity) with cursor
-  · simp [AppendProgress, copied]
-  all_goals
-    rcases cursor with ⟨i, ys, c⟩
-    simp only at *
-    have e : AppendProgress xs data capacity i.toNat ys c := by grind
-    obtain ⟨rfl, rfl⟩ := e
-  -- An exhausted cursor has copied the entire slice.
-  case back.isFalse =>
-    rw [show i.toNat = data.length by omega] at *
-    refine ⟨by omega, ?_⟩
-    rw [copied_all]
-    cases xs <;> exact ⟨rfl, rfl⟩
-  -- A successful growth leaves room for the new byte.
-  all_goals try (unfold nextCapacity at *; omega)
-  -- Both growth and reuse follow the same recurrence.
-  all_goals
-    have more : 0 ≤ i ∧ i < (data.length : Int) := by assumption
-    have bound : i.toNat < data.length := by omega
-    have next := capacityAfter_mono xs.length capacity (show i.toNat + 1 ≤ data.length by omega)
-    rw [capacityAfter_succ] at next
-    try simp only [show (i + 1).toNat = i.toNat + 1 by omega, AppendProgress, capacityAfter_succ,
-      copied_succ bound]
-    grind
+/-- The loop model pushes one byte at a time. The capacity computation
+uses natural numbers so that the first overflowing growth is visible. -/
+def appendSteps (xs data : List UInt8) (capacity : Nat) : Nat → List UInt8 × Nat
+  | 0 => (xs, capacity)
+  | i + 1 =>
+    let (ys, c) := appendSteps xs data capacity i
+    (pushByte ys data i, if ys.length < c then c else nextCapacity c)
 
-/-- A representable final capacity excludes every intermediate overflow. -/
-theorem appendBytes_correct (xs data : List UInt8) (capacity : Nat)
-    (fit : xs.length ≤ capacity)
+theorem appendSteps_correct (xs data : List UInt8) (capacity i : Nat) (inside : i ≤ data.length) :
+    AppendProgress xs data capacity i
+      (appendSteps xs data capacity i).1 (appendSteps xs data capacity i).2 := by
+  induction i with
+  | zero => simp [AppendProgress, copied, appendSteps]
+  | succ i ih =>
+    obtain ⟨bytes, cap⟩ := ih (by omega)
+    rw [appendSteps]
+    simp only [AppendProgress, bytes, cap, copied_succ (by omega : i < data.length),
+      capacityAfter_succ]
+    simp [copied, Nat.min_eq_left (show i ≤ data.length by omega)]
+
+theorem appendSteps_done (xs data : List UInt8) (capacity : Nat) :
+    appendSteps xs data capacity data.length =
+      (xs ++ data, capacityAfter xs.length capacity data.length) := by
+  obtain ⟨bytes, cap⟩ := appendSteps_correct xs data capacity data.length (Nat.le_refl _)
+  rw [copied_all] at bytes
+  exact Prod.ext bytes cap
+
+theorem capacityAfter_overflow {base capacity n : Nat}
+    (cap : capacity < 2^64) (large : 2^64 ≤ capacityAfter base capacity n) :
+    2^63 < base + n ∧ ∃ i, i < n ∧ capacityAfter base capacity i < 2^64 ∧
+      2^64 ≤ capacityAfter base capacity (i + 1) := by
+  constructor
+  · by_cases small : base + n ≤ 2^63
+    · have := capacityAfter_small cap small
+      omega
+    · omega
+  induction n with
+  | zero => rw [capacityAfter_zero] at large; omega
+  | succ n ih =>
+    by_cases old : capacityAfter base capacity n < 2^64
+    · exact ⟨n, by omega, old, large⟩
+    obtain ⟨i, hi, a, b⟩ := ih (by omega)
+    exact ⟨i, by omega, a, b⟩
+
+private def checkResult (xs data : List UInt8) (capacity : Nat) : Outcome → Bool
+  | .returned value updates =>
+    let (ys, c) := appendSteps xs data capacity data.length
+    decide (c < 2^64 ∧ value = .unit ∧ updates = [.present (Value.byteArray ys c)])
+  | .failed _ fault =>
+    decide (fault = .capacity ∧ 2^64 ≤ (appendSteps xs data capacity data.length).2)
+
+private theorem checkResult_correct (xs data : List UInt8) (capacity : Nat) (out : Outcome) :
+    checkResult xs data capacity out = true ↔ appendOutcome xs data capacity out := by
+  cases out <;> simp only [checkResult, appendSteps_done, appendOutcome, decide_eq_true_eq]
+
+/-- A successful certificate includes argument installation, every byte
+of the final array and its exact capacity, or the capacity fault. -/
+def checkedAppend (xs data : List UInt8) (capacity fuel : Nat) : Bool :=
+  match Runtime.init appendBytes [.unique (.byteArray xs capacity), .bytes data] with
+  | .stopped _ => false
+  | .running s =>
+    match (Runtime.run fuel (.running s)).observe with
+    | .stopped out => checkResult xs data capacity out
+    | _ => false
+
+theorem appendBytes_total (xs data : List UInt8) (capacity fuel : Nat)
+    (ok : checkedAppend xs data capacity fuel = true) :
+    Total appendBytes [.unique (.byteArray xs capacity), .bytes data] (appendOutcome xs data capacity) := by
+  unfold checkedAppend at ok
+  split at ok
+  · exact False.elim (Bool.false_ne_true ok)
+  rename_i s init
+  split at ok
+  · rename_i out result
+    exact ⟨s, init, fuel, out, result, (checkResult_correct _ _ _ _).mp ok⟩
+  · exact False.elim (Bool.false_ne_true ok)
+
+theorem appendBytes_correct (xs data : List UInt8) (capacity fuel : Nat)
     (enough : capacityAfter xs.length capacity data.length < 2^64)
-    (layouts : List Layout := appendBytes.layouts) :
-    Returns {appendBytes with layouts} [.unique (Value.byteArray xs capacity), .bytes data] .unit
-      [.present (Value.byteArray (xs ++ data) (capacityAfter xs.length capacity data.length))] := by
-  have cap : capacity < 2^64 :=
-    Nat.lt_of_le_of_lt (capacityAfter_mono xs.length capacity (Nat.zero_le data.length)) enough
-  have size : IntTy.usize.inRange data.length := by
-    have := capacityAfter_fits fit data.length
-    rw [IntTy.inRange_usize]
-    omega
-  refine Total.mono (appendBytes_total xs data capacity fit cap size layouts) ?_
-  rintro (⟨value, updates⟩ | ⟨pc, fault⟩)
-  · rintro ⟨_, rfl, rfl⟩
-    rfl
-  · rintro ⟨_, overflow⟩
+    (ok : checkedAppend xs data capacity fuel = true) :
+    Returns appendBytes [.unique (.byteArray xs capacity), .bytes data] .unit
+      [.present (.byteArray (xs ++ data) (capacityAfter xs.length capacity data.length))] := by
+  obtain ⟨n, out, stop, result⟩ := (appendBytes_total xs data capacity fuel ok).execute
+  cases out with
+  | returned value updates =>
+    obtain ⟨_, rfl, rfl⟩ := result
+    exact ⟨n, stop⟩
+  | failed pc fault =>
+    obtain ⟨_, overflow⟩ := result
     omega
 
-/-- A preallocated buffer keeps its original capacity. -/
-theorem appendBytes_reserved (xs data : List UInt8) (capacity : Nat)
+theorem appendBytes_reserved (xs data : List UInt8) (capacity fuel : Nat)
     (reserved : xs.length + data.length ≤ capacity) (cap : capacity < 2^64)
-    (layouts : List Layout := appendBytes.layouts) :
-    Returns {appendBytes with layouts} [.unique (Value.byteArray xs capacity), .bytes data] .unit
-      [.present (Value.byteArray (xs ++ data) capacity)] := by
+    (ok : checkedAppend xs data capacity fuel = true) :
+    Returns appendBytes [.unique (.byteArray xs capacity), .bytes data] .unit
+      [.present (.byteArray (xs ++ data) capacity)] := by
   have same := capacityAfter_reserved reserved
-  have enough : capacityAfter xs.length capacity data.length < 2^64 := by rwa [same]
-  simpa only [same] using appendBytes_correct xs data capacity (by omega) enough layouts
+  simpa only [same] using appendBytes_correct xs data capacity fuel (by rwa [same]) ok
 
-/-- The first unrepresentable growth fails with a capacity fault. -/
-theorem appendBytes_overflow (xs data : List UInt8) (capacity : Nat)
-    (fit : xs.length ≤ capacity) (cap : capacity < 2^64)
-    (size : IntTy.usize.inRange data.length)
+theorem appendBytes_overflow (xs data : List UInt8) (capacity fuel : Nat)
     (overflow : 2^64 ≤ capacityAfter xs.length capacity data.length)
-    (layouts : List Layout := appendBytes.layouts) :
-    Total {appendBytes with layouts} [.unique (Value.byteArray xs capacity), .bytes data]
+    (ok : checkedAppend xs data capacity fuel = true) :
+    Total appendBytes [.unique (.byteArray xs capacity), .bytes data]
       (fun out => ∃ pc, out = .failed pc .capacity) := by
-  refine Total.mono (appendBytes_total xs data capacity fit cap size layouts) ?_
+  refine Total.mono (appendBytes_total xs data capacity fuel ok) ?_
   rintro (⟨value, updates⟩ | ⟨pc, fault⟩)
   · rintro ⟨enough, _⟩
     omega

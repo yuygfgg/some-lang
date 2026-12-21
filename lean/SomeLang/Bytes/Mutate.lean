@@ -1,9 +1,7 @@
 import SomeLang.Bytes
-import SomeLang.Machine.Arguments
 
 /-!
-Write a byte through an exclusive slice and return the changed buffer
-to its caller. Open `SomeLang.ByteUpdates` to reduce symbolic writes.
+List operations for the observed contents of a mutable byte slice.
 -/
 
 namespace SomeLang
@@ -48,12 +46,7 @@ def copyByte (xs : List UInt8) (i : Nat) (ys : List UInt8) (j : Nat) : List UInt
 theorem Fields.set_byte (xs : List UInt8) (i : Nat) (ys : List UInt8) (j : Nat) :
     (Fields.bytes xs).set i (some (.int .u8 (byteAt ys j))) =
       Fields.bytes (copyByte xs i ys j) := by
-  induction i generalizing xs with
-  | zero => cases xs <;> rfl
-  | succ i ih =>
-    cases xs with
-    | nil => rfl
-    | cons x xs => exact congrArg (Fields.present (.int .u8 x.toNat)) (ih xs)
+  simp [Fields.bytes, Fields.set_ofList, byteAt, copyByte, List.map_set]
 
 theorem byteSlice_full (xs : List UInt8) : byteSlice xs 0 xs.length = xs := by
   simp [byteSlice]
@@ -62,51 +55,15 @@ theorem byteSlice_full (xs : List UInt8) : byteSlice xs 0 xs.length = xs := by
 def byteOverwrite (xs : List UInt8) (start : Nat) (ys : List UInt8) : List UInt8 :=
   xs.take start ++ ys ++ xs.drop (start + ys.length)
 
-private theorem replaceHead (xs ys : List UInt8) :
-    (Fields.bytes xs).replaceRange 0 (Fields.bytes ys) =
-      if ys.length ≤ xs.length then some (Fields.bytes (ys ++ xs.drop ys.length)) else none := by
-  induction ys generalizing xs with
-  | nil => cases xs <;> simp [Fields.bytes, Fields.ofList, Fields.replaceRange]
-  | cons y ys ih =>
-    cases xs with
-    | nil => simp [Fields.bytes, Fields.ofList, Fields.replaceRange]
-    | cons x xs =>
-      change ((Fields.bytes xs).replaceRange 0 (Fields.bytes ys)).map
-        (Fields.present (.int .u8 y.toNat)) = _
-      rw [ih]
-      by_cases h : ys.length ≤ xs.length <;> simp [h, Fields.bytes, Fields.ofList]
-
 theorem Fields.replaceRange_bytes_at (xs ys : List UInt8) (start : Nat) :
     (Fields.bytes xs).replaceRange start (Fields.bytes ys) =
       if start + ys.length ≤ xs.length then some (Fields.bytes (byteOverwrite xs start ys))
       else none := by
-  induction start generalizing xs with
-  | zero => simpa [byteOverwrite] using replaceHead xs ys
-  | succ i ih =>
-    cases xs with
-    | nil => simp [Fields.bytes, Fields.ofList, Fields.replaceRange, Nat.succ_add]
-    | cons x xs =>
-      change ((Fields.bytes xs).replaceRange i (Fields.bytes ys)).map
-        (Fields.present (.int .u8 x.toNat)) = _
-      rw [ih]
-      by_cases h : i + ys.length ≤ xs.length <;>
-        simp [h, byteOverwrite, Nat.succ_add, Fields.bytes, Fields.ofList]
+  simp [Fields.bytes, Fields.replaceRange_ofList, byteOverwrite]
 
 theorem Fields.replaceRange_bytes {xs ys : List UInt8} (h : xs.length = ys.length) :
     (Fields.bytes xs).replaceRange 0 (Fields.bytes ys) = some (Fields.bytes ys) := by
-  simp [replaceHead, ← h]
-
-/-- A callee that borrows an entire slice must return the same number of bytes. -/
-theorem Machine.restoreSlice_bytes (xs ys : List UInt8) (layouts : List Layout) :
-    Machine.restoreSlice layouts 0 xs.length (.buffer (.int .u8) (.bytes ys))
-      (.buffer (.int .u8)) (.present (.buffer (.int .u8) (.bytes xs))) =
-      if ys.length == xs.length then .ok ((), .present (.buffer (.int .u8) (.bytes ys)))
-      else .error .unrestored := by
-  by_cases h : xs.length = ys.length
-  · simp [Machine.restoreSlice, Machine.components, Fields.replaceRange_bytes h, h]
-    rfl
-  · simp [Machine.restoreSlice, beq_eq_false_iff_ne.mpr (Ne.symm h)]
-    rfl
+  exact Fields.replaceRange_full (by simpa using h)
 
 namespace ByteUpdates
 
@@ -124,7 +81,7 @@ namespace ByteUpdates
 attribute [scoped cbv_opaque] Fields.set copyByte byteOverwrite
 attribute [scoped cbv_eval] Value.uniqueBytes_layout Value.bufferBytes_layout
   Fields.get?_set_self Fields.set_set Fields.length_set copyByte_length Fields.set_byte
-  byteSlice_full Fields.replaceRange_bytes_at Machine.restoreSlice_bytes Nat.beq_refl
+  byteSlice_full Fields.replaceRange_bytes_at Nat.beq_refl
 
 end ByteUpdates
 end SomeLang

@@ -1,7 +1,7 @@
 import SomeLang.Audit
 import SomeLang.Compiler.API
-import SomeLang.Compiler.Image
-import SomeLang.Compiler.Prefix
+import SomeLang.Proof.Tactic.Contracts
+import SomeLang.Source
 
 /-!
 Lean's language server runs independently of the some-lang compiler. It
@@ -26,14 +26,13 @@ def objectPath (file : System.FilePath) : System.FilePath :=
   dir / ((file.withExtension "olean").fileName.getD "Proof.olean")
 
 private def isProgram (d : DefinitionVal) : Bool :=
-  d.type.isConstOf ``Program || d.type.isConstOf ``Runtime.Program
+  d.type.isConstOf ``Runtime.Program
 
 private def isBinding (name : Name) (d : DefinitionVal) : Bool :=
   name.isPrefixOf d.name &&
     (d.name == name || d.name == name ++ `sources || d.type.isConstOf ``Nat)
 
 private def isAssertion (prop : Expr) : Bool :=
-  prop.isAppOf `SomeLang.Proof.AssertionHolds ||
     prop.isAppOf `SomeLang.Runtime.AssertionHoldsAt ||
     prop.isAppOf `SomeLang.Runtime.AssertionHoldsWith
 
@@ -41,44 +40,100 @@ private def isShadowModule : Name → Bool
   | .str parent name => parent.getPrefix == `SomeLang.Foreign && name.startsWith "F"
   | _ => false
 
--- The last argument of AssertionHoldsWith contains the selected implementations.
--- Include only the selected definitions and the helpers their terms use.
+def isAutoModule : Name → Bool
+  | .str (.str (.str root _) "Auto") _ => root == `SomeLang.Std
+  | _ => false
+
+private def automatic (m : Import) := isShadowModule m.module || isAutoModule m.module
+
+-- A provider can re-export a theorem from another SDK module.
+private partial def addProvider (env : Environment) (seen : NameSet) (m : Name) : NameSet :=
+  if seen.contains m || !(`SomeLang.Std).isPrefixOf m then seen else
+  match env.getModuleIdx? m with
+  | none => seen
+  | some i => env.header.moduleData[i]!.imports.foldl
+      (fun acc dep => addProvider env acc dep.module) (seen.insert m)
+
+-- A string literal records each source label. The editor reads these
+-- names as data. It never adds the labels themselves to the environment.
+private def labelRoot := `SomeLang.Compiler.Editor.cachedCall
+
+private def label (source : String) (name : Name) : ConstantInfo :=
+  .defnInfo {
+    name := labelRoot ++ name, levelParams := [], type := mkConst ``String,
+    value := mkStrLit source, hints := .abbrev, safety := .safe }
+
+private def recordFields (ctor : ConstructorVal) : Option (Array StructureFieldInfo) := do
+  let mut type := ctor.type
+  for _ in [:ctor.numParams] do
+    let .forallE _ _ rest _ := type | none
+    type := rest
+  let mut fields := #[]
+  for _ in [:ctor.numFields] do
+    let .forallE fieldName _ rest binderInfo := type | none
+    let projFn := ctor.induct ++ fieldName
+    fields := fields.push { fieldName, projFn, binderInfo, subobject? := none }
+    type := rest
+  return fields
+
+-- Collect dependencies before the declarations that need them. Keep
+-- mutual inductive declarations together so the kernel can rebuild them.
 private partial def visit (lookup : Name → Option ConstantInfo) (name : Name) :
     StateM (NameSet × Array ConstantInfo) Unit := do
   if (← get).1.contains name then return
   let some info := lookup name | return
   modify fun (seen, defs) => (seen.insert name, defs)
+  if let .inductInfo ind := info then
+    for dep in ind.all do visit lookup dep
   for dep in info.getUsedConstantsAsSet do
     visit lookup dep
   modify fun (seen, defs) => (seen, defs.push info)
+  -- A caller can construct a record even if a summary reads one field.
+  let .inductInfo ind := info | return
+  let [ctor] := ind.ctors | return
+  let flat := mkFlatCtorOfStructCtorName ctor
+  unless (lookup flat).isSome do return
+  visit lookup flat
+  let some (.ctorInfo c) := lookup ctor | return
+  let some fields := recordFields c | return
+  for field in fields do visit lookup field.projFn
 
-private def shadowDefs (decls : Array ConstantInfo) (lookup : Name → Option ConstantInfo) :
+private def dependencies (decls : Array ConstantInfo) (lookup : Name → Option ConstantInfo) :
     Array ConstantInfo := Id.run do
   let mut roots : NameSet := {}
   for decl in decls do
     let .defnInfo d := decl | continue
+    if labelRoot.isPrefixOf d.name then
+      roots := roots.insert (d.name.replacePrefix labelRoot .anonymous)
+    -- The last argument of AssertionHoldsWith selects the foreign implementations.
     if d.value.isAppOfArity `SomeLang.Runtime.AssertionHoldsWith 4 then
       roots := roots ++ d.value.appArg!.getUsedConstantsAsSet
   let walk := do for name in roots do visit lookup name
   return (walk.run ({}, #[])).2.2
 
--- The editor has no SDK search path. Store the selected shadow definitions
--- with the MIR. Omit local proof declarations and module initializers.
-private def shadowCache? (env : Environment) : Option ModuleData := do
-  let imports := env.imports.filter (isShadowModule ·.module)
+-- The editor has no SDK search path. Store only imported dependencies
+-- of selected shadows and automatic call theorems. Omit local proofs.
+private def snapshot? (env : Environment) : Option ModuleData := do
+  let imports := env.imports.filter automatic
   guard (!imports.isEmpty)
+  let moduleOf := fun name => (env.getModuleIdxFor? name).map (env.header.moduleNames[·]!)
+  let providers := imports.foldl (fun seen m => addProvider env seen m.module) {}
+  let labels := (Proof.VCG.registeredCalls env).filterMap fun (source, name) => do
+    guard (providers.contains (← moduleOf name))
+    return label source name
   let decls := env.toKernelEnv.constants.foldStage2 (fun cs _ c => cs.push c) #[]
-  let defs := shadowDefs decls fun name => do
-    let idx ← env.getModuleIdxFor? name
-    guard <| isShadowModule env.header.moduleNames[idx]!
-    env.find? name
   let programs := decls.filterMap fun
     | .defnInfo d => if isProgram d then some d.name else none
     | _ => none
   let bindings := decls.filter fun
     | .defnInfo d => isAssertion d.value || programs.any (isBinding · d)
     | _ => false
-  let constants := bindings ++ defs
+  let roots := bindings ++ labels
+  let defs := dependencies roots fun name => do
+    let m ← moduleOf name
+    guard (isShadowModule m || (`SomeLang.Std).isPrefixOf m)
+    env.find? name
+  let constants := roots ++ defs
   return { (default : ModuleData) with
     imports, constants, constNames := constants.map (·.name) }
 
@@ -88,7 +143,7 @@ def cache (file : System.FilePath) (env : Environment) : IO Unit := do
   let obj := objectPath file
   let pending := obj.withExtension s!"{← IO.Process.getPID}.olean"
   IO.FS.createDirAll (obj.parent.getD ".")
-  match shadowCache? env with
+  match snapshot? env with
   | some snapshot => saveModuleData pending env.mainModule snapshot
   | none => writeModule env pending
   IO.FS.rename pending obj
@@ -100,12 +155,16 @@ initialize hosted : EnvExtension Bool ← registerEnvExtension (pure false)
 -- Keep the mapped module for this document's environment only.
 initialize data : EnvExtension (Option ModuleData) ← registerEnvExtension (pure none)
 
-private def current : CommandElabM ModuleData := do
+private def current (assertions := false) : CommandElabM ModuleData := do
   let env ← getEnv
   if hosted.getState env then throwError "use a top-level MIR binding"
-  if let some module := data.getState env then return module
+  unless assertions do
+    if let some module := data.getState env then return module
   let path := System.FilePath.mk (← getFileName)
-  let obj ← match moduleFor (path.withExtension "").components with
+  -- Only a companion file has assertion bindings. A caller can keep its
+  -- sources under Examples or std without becoming a compiler module.
+  let name := if assertions then none else moduleFor (path.withExtension "").components
+  let obj ← match name with
     | some name => findOLean name
     | none => pure (objectPath path)
   unless ← obj.pathExists do
@@ -122,6 +181,7 @@ private def checked (d : ConstantInfo) (compile := false) : CoreM Unit := do
     match d with
     | .defnInfo val =>
       if compile then addAndCompile (.defnDecl val) else addDecl (.defnDecl val)
+    | .opaqueInfo val => addDecl (.opaqueDecl val)
     | .thmInfo val =>
       addDecl (.thmDecl val)
       Audit.checkTheorem val.name
@@ -142,20 +202,66 @@ private def install (name : Name) : CommandElabM Unit := do
       checked info (compile := d.name != `main)
       enableRealizationsForConst d.name
 
--- Do not import any module named by a cache. A shadow may contain a
--- certificate. Recheck that proof and its axioms in the editor environment.
-private def installShadows (snapshot : ModuleData) : CoreM Unit := do
-  if snapshot.imports.isEmpty || !snapshot.imports.all (isShadowModule ·.module) then return
+-- Rebuild record syntax only when all projections are present and are
+-- genuine projections of the kernel-checked single constructor.
+private def restoreRecord (name : Name) : CoreM Unit := do
+  let env ← getEnv
+  let some (.inductInfo ind) := env.find? name | return
+  let [ctor] := ind.ctors | return
+  unless env.contains (mkFlatCtorOfStructCtorName ctor) do return
+  let some (.ctorInfo info) := env.find? ctor | return
+  if ind.numIndices != 0 || info.numFields == 0 || (getStructureInfo? env name).isSome then return
+  let some fields := recordFields info | return
+  for field in fields, i in [:fields.size] do
+    let some (.defnInfo proj) := env.find? field.projFn | return
+    let .proj owner pos (.bvar 0) := proj.value.getLambdaBody | return
+    unless name == owner && i == pos do return
+  modifyEnv fun env => registerStructure env { structName := name, fields }
+  for field in fields, i in [:fields.size] do
+    modifyEnv fun env => addProjectionFnInfo env field.projFn ctor ind.numParams i false
+
+-- Read declarations as kernel terms. Never import the modules, replay
+-- their extension tables or execute initializers from an editor cache.
+private def restore (snapshot : ModuleData) : CoreM Unit := do
+  if snapshot.imports.isEmpty || !snapshot.imports.all automatic then return
   let env ← getEnv
   let mut required : NameSet := {}
+  let mut calls := #[]
+  let mut table : NameMap ConstantInfo := {}
   for info in snapshot.constants do
+    table := table.insert info.name info
     let .defnInfo goal := info | continue
     if isAssertion goal.value then required := required.insert (goal.name.appendAfter "_proof")
-  let defs := shadowDefs snapshot.constants fun name =>
-    if env.contains name then none else snapshot.constants.find? (·.name == name)
+    if labelRoot.isPrefixOf goal.name then
+      let .lit (.strVal source) := goal.value | throwError "invalid cached contract label"
+      calls := calls.push (source, goal.name.replacePrefix labelRoot .anonymous)
+  for (_, name) in calls do
+    let some (.thmInfo thm) := table.find? name | throwError "missing call theorem {name}"
+    unless Proof.VCG.namedContract thm.type do
+      throwError "invalid cached call theorem {name}"
+  let defs := dependencies snapshot.constants fun name =>
+    if env.contains name then none else table.find? name
   for d in defs do
     if required.contains d.name then throwError "cannot restore a proof of {d.name} from the cache"
-    checked d
+    if d.isUnsafe || d.isPartial || d.type.hasSorry then throwError "invalid cached declaration {d.name}"
+  for d in defs do
+    match d with
+    | .inductInfo ind =>
+      if (← getEnv).contains d.name then continue
+      let blocks ← ind.all.mapM fun n => do
+        let some (.inductInfo info) := table.find? n | throwError "missing inductive {n}"
+        let ctors ← info.ctors.mapM fun c => do
+          let some (.ctorInfo ctor) := table.find? c | throwError "missing constructor {c}"
+          return { name := c, type := ctor.type : Constructor }
+        return { name := n, type := info.type, ctors : InductiveType }
+      withOptions (debug.skipKernelTC.set · false) do
+        addDecl (.inductDecl ind.levelParams ind.numParams blocks false)
+        compileDecls ind.all.toArray
+    | .ctorInfo _ | .recInfo _ => pure () -- The kernel generates both.
+    | _ => checked d
+  for d in defs do
+    if d.isInductive then restoreRecord d.name
+  for (source, name) in calls do Proof.VCG.restoreCall source name
 
 /-- Expose the generated propositions to a standalone Lean language server.
 The driver has already installed these definitions during a normal check. -/
@@ -166,16 +272,15 @@ elab "some_lang " &"assertions" : command => do
     try cache (← getFileName) (← getEnv)
     catch e => logWarning m!"could not cache MIR bindings for the editor: {e.toMessageData}"
     return
-  let module ← current
-  liftCoreM <| installShadows module
+  let module ← current (assertions := true)
+  liftCoreM <| restore module
   let mut programs : NameSet := {}
   for info in module.constants do
     let .defnInfo goal := info | continue
     let prop := goal.value
     unless isAssertion prop do continue
     let some graph := prop.getAppArgs[0]? | continue
-    let root := if graph.isAppOf ``Prefix.project then graph.getAppArgs[0]! else graph
-    let some program := root.constName? | continue
+    let some program := graph.constName? | continue
     unless programs.contains program do
       install program
       programs := programs.insert program

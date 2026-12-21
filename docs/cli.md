@@ -129,7 +129,18 @@ Use `some-lang check --std` to build the selected SDK's proof modules
 in advance. A custom `--std-root` selects a separate cache for that SDK.
 The example contracts for `/ascii`, `/bytes` and `/algorithm` are separate
 Lean modules. An ordinary some-lang import does not load them. Import
-the relevant `Examples.Contracts` module in Lean to reuse a proof.
+the relevant `Examples.Contracts` module in Lean to reuse an example.
+For assertions, the compiler also loads matching [SDK call summaries](lean-mir.md#reuse-a-theorem)
+from `Proof/Auto` beside the selected SDK source. The `candidate` lines
+in `proof list` show which registered theorems match a source name.
+The `deferred` status means the template command stopped before an
+expensive proof search. Run `some-lang check` to verify the declaration.
+
+The compiler builds missing modules on demand. For generated assertion
+files, set `SOME_PROOF_TRACE=1` to see when the
+compiler saves or reuses a checked assertion theorem. See
+[proof reuse and invalidation](lean-mir.md#precompute-and-reuse-proofs)
+for the supported templates and trust boundary.
 
 Use `--meta-checks` to enable runtime ownership checks during expansion.
 The Rust interpreter checks the target program by default. With `run`,
@@ -159,7 +170,7 @@ use `some-lang check lib.lean` directly.
 | --- | --- |
 | `some-lang proof init main.lang` | Create the companions. Refuse to overwrite any existing target. |
 | `some-lang proof add main.lang` | Append missing theorems and shadows. Create missing files. |
-| `some-lang proof list main.lang` | List declaration status, external assumptions and any calls that end the proof prefix. |
+| `some-lang proof list main.lang` | List declaration status, candidate call theorems and external assumptions. |
 | `some-lang proof show main.lang` | Print fresh templates. The assertion preview uses the available shadow files and ignores local overrides in existing assertion proofs. |
 
 The generator selects loaded modules in the entry package. For example,

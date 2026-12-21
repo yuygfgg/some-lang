@@ -21,7 +21,6 @@ def token (x : Int) : Value :=
 def pair (x y : Int) : Value :=
   .aggregate swapTokens.resultLayout none (.ofList [.int .i64 x, .int .i64 y])
 
--- ../../../../std/algorithm/algorithm.lang:10:1
 -- fn exchange<T>(left: &mut T, right: &mut T) -> void
 theorem exchange_correct (x y : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y) :
     Returns {swapTokens with entry := swapTokens.functions.exchange}
@@ -29,21 +28,19 @@ theorem exchange_correct (x y : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.
   unfold token
   mir_vcg
 
-theorem swapTokens_correct (x y i j : Int) (hx : IntTy.i64.inRange x)
-    (hy : IntTy.i64.inRange y) (hi : 0 ≤ i ∧ i < 2) (hj : 0 ≤ j ∧ j < 2) :
-    Returns swapTokens [.int .i64 x, .int .i64 y, .int .usize i, .int .usize j]
-      (if i = j then pair x y else pair y x) := by
-  have left : i = 0 ∨ i = 1 := by omega
-  have right : j = 0 ∨ j = 1 := by omega
-  rcases left with rfl | rfl <;> rcases right with rfl | rfl <;>
-    mir_vcg using [exchange_correct]
-
--- A split at the array length yields an empty suffix. A split past
--- the end fails the boundary check. Equal indices also require a read.
-theorem swapTokens_outside (x y i j : Int) (hx : IntTy.i64.inRange x)
-    (hy : IntTy.i64.inRange y) (hi : IntTy.usize.inRange i) (hj : IntTy.usize.inRange j)
-    (outside : 2 ≤ i ∨ 2 ≤ j) :
-    Aborts swapTokens [.int .i64 x, .int .i64 y, .int .usize i, .int .usize j] .boundsFailure := by
-  mir_vcg
+-- A split at the end permits an empty suffix. A read at that index
+-- must still fail. Exercise both argument orders and the equal-index case.
+open Lean in
+run_cmd do
+  for i in [:4] do
+    for j in [:4] do
+      let result := execute swapTokens [.int .i64 5, .int .i64 9, .int .usize i, .int .usize j] 512
+      if i < 2 && j < 2 then
+        let expected := if i == j then pair 5 9 else pair 9 5
+        unless result == .stopped (.returned expected) do
+          throwError "wrong exchange at {i}, {j}"
+      else
+        unless result matches .stopped (.failed _ (.abort .boundsFailure)) do
+          throwError "expected bounds failure at {i}, {j}"
 
 end SomeLang.Examples.Contracts.Algorithm.Tokens

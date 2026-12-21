@@ -1,14 +1,11 @@
 import SomeLang.Compiler
-import SomeLang.Proof
+import Examples.Checkpoint
 
-/-!
-The compiler labels the loop headers of the checked MIR in `count.lang`.
-Only the original argument and the mutable binding need logical names.
--/
+/-! Check loop and recursion examples from the actual runtime entry. -/
 
 namespace SomeLang.Examples.Count
 
-open SomeLang.Proof
+open Lean SomeLang.Proof
 
 -- count.lang:1:1
 -- fn count(n: i64) -> i64
@@ -30,80 +27,93 @@ some_lang recursive from "count.lang" function "recursive"
 -- fn nested(n: i64) -> i64
 some_lang nested from "count.lang" function "nested"
 
-def counting (n : Int) : Plan Int :=
-  Plan.named count.loop0
-    (fun i => [(count.locals.i, .int .i64 i), (count.locals.n, .int .i64 n)])
-    (fun i => 0 ≤ i ∧ i ≤ max n 0)
-    (fun i => (max n 0 - i).toNat)
+-- Use the loop fixture that also supplies the whole-program assertion.
+some_lang checkedCount from "../Tests/assertions/loop.lang" function "count"
 
-theorem count_correct (n : Int) (hn : IntTy.i64.inRange n) :
+-- Start with the layout of the zero-input run. Fill in the two locals
+-- and compute the loop condition. The entry and iteration lemmas below
+-- establish equality of the entire runtime state at this checkpoint.
+private def checkpoint (p : Program) (setup limit cursor : Nat) (n i : Int) : Runtime.State := Id.run do
+  let .running base := Runtime.execute p [.int .i64 0] setup | return default
+  let s := Checkpoint.setInt (Checkpoint.setInt base limit .i64 n) cursor .i64 i
+  let .running atBranch := Runtime.run 6 (.running s) | return default
+  return atBranch
+
+private def header (n i : Int) : Runtime.Status :=
+  .running (checkpoint count 16 count.locals.n count.locals.i n i)
+
+private theorem entry (n : Int) (valid : IntTy.i64.inRange n) :
+    Runtime.execute count [.int .i64 n] 22 = header n 0 := by mir_step
+
+private theorem advance (n i : Int) (valid : IntTy.i64.inRange n) (nonneg : 0 ≤ i) (more : i < n) :
+    Runtime.run 16 (header n i) = header n (i + 1) := by mir_step
+
+private theorem exit (n i : Int) (done : n ≤ i) :
+    (Runtime.run 10 (header n i)).observe = .stopped (.returned (.int .i64 i)) := by mir_step
+
+private theorem finish (n i : Int) (valid : IntTy.i64.inRange n)
+    (nonneg : 0 ≤ i) (upper : i ≤ max n 0) :
+    ∃ k, (Runtime.run k (header n i)).observe = .stopped (.returned (.int .i64 (max n 0))) := by
+  by_cases more : i < n
+  · obtain ⟨k, ih⟩ := finish n (i + 1) valid (by omega) (by omega)
+    exact ⟨16 + k, by rw [Runtime.run_add, advance n i valid nonneg more, ih]⟩
+  · have endAt : i = max n 0 := by omega
+    exact ⟨10, by rw [exit n i (by omega), endAt]⟩
+termination_by (n - i).toNat
+decreasing_by omega
+
+@[some_contract] theorem count_correct (n : Int) (valid : IntTy.i64.inRange n) :
     Returns count [.int .i64 n] (.int .i64 (max n 0)) := by
-  mir_vcg (counting n)
+  obtain ⟨k, hk⟩ := finish n 0 valid (by omega) (by omega)
+  have reached := entry n valid
+  unfold Runtime.execute at reached
+  exact ⟨22 + k, by rw [SomeLang.execute, Runtime.execute, Runtime.run_add, reached, hk]⟩
 
--- Check the complete body after assigning its index in the caller.
-theorem count_in_caller (n : Int) (hn : IntTy.i64.inRange n) :
-    Returns {countTwice with entry := countTwice.functions.count}
-      [.int .i64 n] (.int .i64 (max n 0)) := by
-  exact (count_correct n hn).reuse
+namespace Marked
+open Runtime.Assertion
 
-theorem countTwice_correct (n : Int) (hn : IntTy.i64.inRange n) :
-    Returns countTwice [.int .i64 n] (.int .i64 (max n 0)) := by
-  mir_vcg using [count_correct]
+private def header (n i : Int) : Runtime.State :=
+  checkpoint checkedCount 24 checkedCount.locals.n checkedCount.locals.i n i
 
--- Negative inputs can run forever. No rank is necessary to show that
--- every finite execution that stops returns zero.
-theorem drain_safe (n : Int) (hn : IntTy.i64.inRange n) :
-    Safe drain [.int .i64 n] (fun o => o = .returned (.int .i64 0)) := by
-  mir_vcg (Plan.loop drain.loop0
-    (fun i => [.int .i64 n, .int .i64 i])
-    IntTy.i64.inRange)
+private theorem entry (n : Int) (valid : IntTy.i64.inRange n) :
+    fromEntry checkedCount 0 0 {} 30 [.int .i64 n] = some ([], header n 0) := by mir_step
 
-theorem drain_returns (n : Int) (hn : IntTy.i64.inRange n) (nonneg : 0 ≤ n) :
-    Returns drain [.int .i64 n] (.int .i64 0) := by
-  mir_vcg (Plan.loop drain.loop0
-    (fun i => [.int .i64 n, .int .i64 i])
-    (fun i => 0 ≤ i ∧ i ≤ n)
-    Int.toNat)
+private theorem advance (n i : Int) (valid : IntTy.i64.inRange n) (nonneg : 0 ≤ i) (more : i < n) :
+    approach 0 0 35 [] (header n i) = some ([], header n (i + 1)) := by mir_step
 
--- For negative inputs the loop preserves its initial value. Every finite
--- prefix must still be running because no stop satisfies False.
-theorem drain_negative (n : Int) (hn : IntTy.i64.inRange n) (negative : n < 0) (fuel : Nat) :
-    ∃ s, execute drain [.int .i64 n] fuel = .running s := by
-  have ongoing : Safe drain [.int .i64 n] (fun _ => False) := by
-    mir_vcg (Plan.named drain.loop0
-      (fun _ : Unit => [(drain.locals.i, .int .i64 n), (drain.locals.n, .int .i64 n)])
-      (fun _ => True))
-  cases result : execute drain [.int .i64 n] fuel with
-  | running state => exact ⟨state, rfl⟩
-  | stopped outcome => exact False.elim (ongoing.result result)
+private theorem exit (n i : Int) (done : n ≤ i) :
+    scan 0 0 10 [] (.running (header n i)) = none := by mir_step
 
--- A recursive call may use the induction hypothesis only after proving
--- that its own input has a smaller measure.
-theorem recursive_correct (n : Int) (hn : IntTy.i64.inRange n) :
-    Returns recursive [.int .i64 n] (.int .i64 (max n 0)) := by
-  generalize remaining : n.toNat = k
-  induction k using Nat.strongRecOn generalizing n with
-  | ind k ih =>
-    have smaller (m : Int) (hm : IntTy.i64.inRange m) (progress : m.toNat < k) :
-        Returns recursive [.int .i64 m] (.int .i64 (max m 0)) :=
-      ih m.toNat progress m hm rfl
-    mir_vcg using [smaller]
+private theorem checks (n i : Int) (valid : IntTy.i64.inRange n) (nonneg : 0 ≤ i) :
+    Continuation 0 0 [] (header n i) := by
+  by_cases more : i < n
+  · exact .ofApproach (advance n i valid nonneg more) (checks n (i + 1) valid (by omega))
+  · exact .ofScan (exit n i (by omega))
+termination_by (n - i).toNat
+decreasing_by omega
 
--- The outer and inner loops have different state parameters. Four rank
--- units cover entry into the inner loop, two increments, and one exit.
-def nestedCounting (n : Int) : Plan (Int ⊕ (Int × Int)) :=
-  let outer := Plan.loop nested.loop0
-    (fun i => [.int .i64 n, .int .i64 i, .int .i64 0])
-    (fun i => 0 ≤ i ∧ i ≤ max n 0)
-    (fun i => 4 * (max n 0 - i).toNat + 3)
-  let inner := Plan.loop nested.loop1
-    (fun ij : Int × Int => [.int .i64 n, .int .i64 ij.1, .int .i64 ij.2])
-    (fun ij => 0 ≤ ij.1 ∧ ij.1 < n ∧ 0 ≤ ij.2 ∧ ij.2 ≤ 2)
-    (fun ij => 4 * (max n 0 - ij.1).toNat + (2 - ij.2).toNat)
-  outer.join inner
+@[some_contract] theorem all_inputs : Runtime.AssertionHolds checkedCount 0 := by
+  refine ofInputs ?_ (by rfl)
+  intro n valid
+  exact Visits.fromEntry (entry n valid) (checks n 0 valid (by omega))
 
-theorem nested_correct (n : Int) (hn : IntTy.i64.inRange n) :
-    Returns nested [.int .i64 n] (.int .i64 (max n 0)) := by
-  mir_vcg (nestedCounting n)
+end Marked
+
+theorem drain_zero : Returns drain [.int .i64 0] (.int .i64 0) := by
+  mir_vcg
+
+-- Check both the base case and a recursive call. A negative input to
+-- drain still runs after the same number of steps.
+run_cmd do
+  for n in [-3, 0, 1, 2, (4 : Int)] do
+    for p in [count, countTwice, recursive, nested] do
+      let result := execute p [.int .i64 n] 1024
+      unless result == .stopped (.returned (.int .i64 (max n 0))) do
+        throwError "unexpected counter result {repr result}"
+    let result := execute drain [.int .i64 n] 1024
+    if n < 0 then
+      unless result matches .running _ do throwError "negative counter stopped"
+    else
+      unless result == .stopped (.returned (.int .i64 0)) do throwError "counter failed"
 
 end SomeLang.Examples.Count

@@ -2,11 +2,12 @@ import SomeLang.Proof.Assertion
 
 /-! Theorems about assertion visits in hand-written MIR. -/
 
-namespace AssertionTests
-open SomeLang SomeLang.Proof
+namespace SomeLang.Runtime.AssertionTests
+open Assertion SomeLang.Proof
 
 private def scalar : Program where
   entry := 0
+  layouts := []
   bodies := [{
     locals := [⟨.int .i64, .parameter⟩, ⟨.bool, .temporary⟩, ⟨.unit, .returnValue⟩]
     entry := 0
@@ -32,6 +33,7 @@ example : ¬AssertionHolds scalar 1 := by
 -- assertion with the same local number as its caller.
 private def effect : Program where
   entry := 0
+  layouts := []
   bodies := [{
     locals := [⟨.int .i64, .parameter⟩, ⟨.exclusive (.int .i64), .temporary⟩,
       ⟨.bool, .temporary⟩, ⟨.unit, .returnValue⟩]
@@ -39,7 +41,7 @@ private def effect : Program where
     returnLocal := 3
     blocks := [
       ⟨[.storageLive 1, .storageLive 2, .storageLive 3, .proofStart 0, .borrow .exclusive 0 1],
-        .call 1 [.local 1] 2 1⟩,
+        .call (.direct 1) [.local 1] 2 1⟩,
       ⟨[.proofAssert 0 (.local 2), .proofStart 1,
         .binary .eq (.local 0) (.constant (.int .i64 7)) 2, .proofAssert 1 (.local 2)], .ret⟩]
   }, {
@@ -53,125 +55,73 @@ private def effect : Program where
 
 example : AssertionHolds effect 0 := by mir_assert
 example : AssertionHolds effect 1 := by mir_assert
-example : AssertionHolds {effect with entry := 1} 0 := by mir_assert
+example : AssertionHoldsAt effect 1 0 := by some_auto
 
-private def loop : Program where
+-- Each legal byte and both flag values are inputs to the same runtime.
+private def guarded (op : BinaryOp) : Program where
   entry := 0
+  layouts := []
   bodies := [{
-    locals := [⟨.int .i64, .parameter⟩, ⟨.int .i64, .binding⟩, ⟨.bool, .temporary⟩,
-      ⟨.int .i64, .temporary⟩, ⟨.unit, .returnValue⟩]
+    locals := [⟨.bool, .parameter⟩, ⟨.int .u8, .parameter⟩, ⟨.bool, .temporary⟩,
+      ⟨.unit, .returnValue⟩]
     entry := 0
-    returnLocal := 4
+    returnLocal := 3
     blocks := [
-      ⟨[.storageLive 1, .storageLive 2, .storageLive 3, .storageLive 4, .constant (.int .i64 0) 1], .goto 1⟩,
-      ⟨[.binary .lt (.local 1) (.local 0) 2], .branch (.local 2) 2 3⟩,
-      ⟨[.proofStart 0, .binary .ge (.local 1) (.constant (.int .i64 0)) 2, .proofAssert 0 (.local 2),
-        .binary .add (.local 1) (.constant (.int .i64 1)) 3, .store 1 (.local 3)], .goto 1⟩,
+      ⟨[.storageLive 2, .storageLive 3], .branch (.local 0) 1 2⟩,
+      ⟨[.proofStart 0, .binary op (.local 1) (.constant (.int .u8 255)) 2,
+        .proofAssert 0 (.local 2)], .ret⟩,
       ⟨[], .ret⟩]
   }]
 
-example : AssertionHolds loop 0 := by
-  refine AssertionHolds.ofInputs ?_
-  intro n hn
-  mir_assert (Plan.loop 1 (fun i => [.int .i64 n, .int .i64 i]) (fun i => 0 ≤ i ∧ i ≤ max n 0))
+example : AssertionHolds (guarded .le) 0 := by some_auto
+example : inspectWith (.none 0 0) (guarded .lt) 8 {} [.bool true, .int .u8 255] =
+    some (.failed (.assertionFailed 0)) := by decide +kernel
 
--- A closed suffix can diverge. A back edge to the site or a call
--- that can reenter the function prevents the same cut.
-private def suffix (term : Term) : Program where
-  entry := 0
-  bodies := [{
-    locals := [⟨.unit, .returnValue⟩]
-    entry := 0
-    returnLocal := 0
-    blocks := [
-      ⟨[.proofStart 0, .proofAssert 0 (.constant (.bool true))], .goto 1⟩,
-      ⟨[], .goto 2⟩, ⟨[], term⟩]
-  }]
+-- A finite visit reduces to the value of the actual expression.
+-- It includes a read from the selected frame and an integer comparison.
+private def compareAt (n : Int) : State :=
+  match execute (guarded .lt) [.bool true, .int .u8 n] 3 with
+  | .running s => s
+  | _ => default
 
-example : AssertionHolds (suffix (.goto 1)) 0 := by
-  refine AssertionHolds.ofInputs ?_
-  apply AssertionAt.pruned [1, 2] (by rfl)
-  cbv
+example : Accepted 0 0 (compareAt 7) none := by
+  fail_if_success some_auto fuel 1
+  some_auto fuel 2
 
-example : Assertion.exitBlocks (suffix (.goto 1)) 0 = [1, 2] := by decide +kernel
-example : Assertion.exitBlocks (suffix (.goto 0)) 0 = [] := by decide +kernel
-example : Assertion.closedRegion (suffix (.call 0 [] 0 1)) 0 [1, 2] = false := by decide +kernel
-example : Assertion.closedRegion (suffix (.invoke 0 [0] [] 0 1)) 0 [1, 2] = false := by decide +kernel
+example : ¬Accepted 0 0 (compareAt 255) none := by
+  have result : valueAt 0 0 (compareAt 255) none 2 = some false := by mir_step
+  exact fun h => Bool.false_ne_true ((accepted_iff_value result).mp h)
 
-private def check (ops : List Op) (endTerm : Term) : Program where
-  entry := 0
-  bodies := [{
-    locals := [⟨.unit, .returnValue⟩]
-    entry := 0
-    returnLocal := 0
-    blocks := [⟨.proofStart 0 :: ops, endTerm⟩]
-  }]
+-- Forget an earlier reply only after the kernel checks the same
+-- continuation for every possible history, including the empty one.
+private def historyCheck (sensitive : Bool) (w : FFI.World) : Option Issue :=
+  if sensitive && w.history.isEmpty then some .exhausted else none
 
--- A successful visit is enough, even if a later operation aborts.
-example : AssertionHolds (check [.proofAssert 0 (.constant (.bool true))] .abort) 0 := by
-  mir_assert
+open Lean Elab Meta Tactic in
+private def verifyReuse (expected : Bool) : TacticM Unit := withMainContext do
+  let_expr Eq _ scan rhs := (← getMainTarget) | failure
+  let earlier := scan.replace fun e =>
+    if e.isAppOfArity ``List.cons 3 && e.getAppArgs[0]!.isConstOf ``FFI.Record then
+      some e.appArg!
+    else none
+  if earlier == scan then throwError "expected two distinct histories"
+  unless (← External.History.close? scan).isSome == expected do
+    throwError "expected the reduction to hold exactly when the history is irrelevant"
+  let cache ← IO.mkRef {}
+  discard <| External.History.prove cache earlier (mkEqRefl rhs)
+  let reused := !(← cache.get).isEmpty
+  unless reused == expected do throwError "unexpected history reuse"
+  let proof ← External.History.prove cache scan do
+    if expected then throwError "did not reuse the proof for the new history"
+    mkEqRefl rhs
+  (← getMainGoal).assign proof
+  replaceMainGoal []
 
-private def initial : State := { frame := ⟨0, 0, 0, [.dead]⟩ }
-private def testing : State := { frame := ⟨0, 0, 1, [.dead]⟩ }
+example : historyCheck false (.mk [] default 2 [.mk "a" [] .unit, .mk "b" [] .unit]) = none := by
+  run_tac verifyReuse true
 
-private theorem pending {ops : List Op} {term : Term}
-    (h : AssertionHolds (check ops term) 0) :
-    Assertion.Pending (check ops term) 0 0 testing := by
-  obtain ⟨s, advance, rest⟩ := h.2 [] initial rfl initial .refl rfl
-  have first : step (check ops term) initial = .running testing := rfl
-  rw [first] at advance
-  cases advance
-  exact rest
-
-private theorem incomplete {ops : List Op} {term : Term} {o : Outcome}
-    (miss : Assertion.event (check ops term) 0 testing ≠ .passed)
-    (stop : step (check ops term) testing = .stopped o) :
-    ¬AssertionHolds (check ops term) 0 := by
-  intro h
-  cases pending h with
-  | hit _ pass => exact miss pass
-  | more _ _ moved _ => rw [stop] at moved; contradiction
-
-example : ¬AssertionHolds (check [.proofAssert 0 (.constant (.bool false))] .ret) 0 :=
-  incomplete (o := .failed ⟨0, 0, 1⟩ (.assertionFailed 0)) (by decide) rfl
-
-example : ¬AssertionHolds (check [] .abort) 0 :=
-  incomplete (o := .failed ⟨0, 0, 1⟩ (.abort .sourceAbort)) (by decide) rfl
-
-example : ¬AssertionHolds (check [] .ret) 0 :=
-  incomplete (o := .returned .unit) (by decide) rfl
-
--- Returning to the start without a result is not a successful iteration.
-example : ¬AssertionHolds (check [] (.goto 0)) 0 := by
-  intro h
-  cases pending h with
-  | hit _ pass => contradiction
-  | more _ _ moved rest =>
-    have again : step (check [] (.goto 0)) testing = .running initial := rfl
-    rw [again] at moved
-    cases moved
-    cases rest with
-    | hit _ pass => contradiction
-    | more _ fresh _ _ => exact fresh rfl rfl
-
--- The containing loop can diverge if every reached evaluation finishes.
-private def forever : Program where
-  entry := 0
-  bodies := [{
-    locals := [⟨.unit, .returnValue⟩]
-    entry := 0
-    returnLocal := 0
-    blocks := [⟨[.storageLive 0], .goto 1⟩,
-      ⟨[.proofStart 0, .proofAssert 0 (.constant (.bool true))], .goto 1⟩]
-  }]
-
-example : AssertionHolds forever 0 := by
-  mir_assert (Plan.loop 1 (fun _ : Unit => []) (fun _ => True))
-
-end AssertionTests
-
-namespace SomeLang.Runtime.AssertionTests
-open Assertion SomeLang.Proof
+example : historyCheck true (.mk [] default 2 [.mk "a" [] .unit, .mk "b" [] .unit]) = none := by
+  run_tac verifyReuse false
 
 private def proof (value : Bool) (finish : Term := .abort) : Program where
   entry := 0
@@ -194,6 +144,24 @@ example : inspect (proof true) 0 0 2 = some .exhausted := by decide +kernel
 
 example : inspect (proof false) 0 0 3 = some (.failed (.assertionFailed 0)) := by decide +kernel
 
+-- Failure before the marker leaves no pending evaluation. The same
+-- fault during evaluation prevents the selected result from arriving.
+private def interrupted (ops : List Op) : Program where
+  entry := 0
+  layouts := []
+  bodies := [{
+    locals := [⟨.unit, .returnValue⟩]
+    entry := 0
+    returnLocal := 0
+    blocks := [⟨ops, .unreachable⟩, ⟨[.proofStart 0, .proofAssert 0 (.constant (.bool false))], .ret⟩] }]
+
+example : AssertionHolds (interrupted []) 0 := by some_auto
+example : AssertionHolds (proof true .unreachable) 0 := by some_auto
+example : inspect (interrupted [.proofStart 0]) 0 0 2 = some (.failed .unreachable) := by
+  decide +kernel
+example : AssertionHolds (interrupted [.proofStart 1, .proofAssert 1 (.constant (.bool false))]) 0 :=
+  by some_auto
+
 -- The check succeeds after two steps. Only the third step restores the
 -- complete initial state and proves all future iterations.
 example : Runtime.AssertionHoldsAt (proof true (.goto 0)) 0 0 := by
@@ -203,38 +171,89 @@ example : Runtime.AssertionHoldsAt (proof true (.goto 0)) 0 0 := by
 example (world : FFI.World) : Runtime.AssertionHoldsAt (proof true (.goto 0)) 0 0 world := by
   mir_assert fuel 3
 
+-- The same infinite execution is harmless before a start and refutes
+-- an evaluation that entered the loop. Neither claim uses a time limit.
+private def spin (started : Bool) : Program where
+  entry := 0
+  layouts := []
+  bodies := [{
+    locals := [⟨.unit, .returnValue⟩]
+    entry := if started then 0 else 1
+    returnLocal := 0
+    blocks := [⟨[.proofStart 0], .goto 1⟩, ⟨[], .goto 1⟩] }]
+
+example : AssertionHolds (spin false) 0 := by mir_assert fuel 1
+
+private def spinEntry : State :=
+  match init (spin true) [] with
+  | .running s => s
+  | _ => default
+
+private def pending : State :=
+  match step spinEntry with
+  | .running s => s
+  | _ => default
+
+example : ¬AssertionHolds (spin true) 0 := by
+  intro proof
+  have reached : run 0 (init (spin true) []) = .running spinEntry := rfl
+  obtain ⟨t, move, result⟩ := proof.atRun ⟨rfl, by simp⟩ reached 0 rfl
+  have moved : step spinEntry = .running pending := rfl
+  rw [moved] at move
+  cases move
+  let loop := match step pending with | .running s => s | _ => default
+  have forever (i : Nat) : trace pending (fun _ => none) (i + 1) = .running loop := by
+    induction i with
+    | zero => rfl
+    | succ i ih => rw [trace, ih]; rfl
+  obtain ⟨n, hit, _⟩ := result.default
+  cases n with
+  | zero => contradiction
+  | succ i => rw [atTime, forever] at hit; contradiction
+
 private def onEntry (v : Bool) : State :=
   match init (proof v) [] with
   | .running s => s
   | _ => default
 
-private def atCheck : State :=
-  match step (onEntry false) with
-  | .running s => s
-  | _ => default
+-- The same visit rule computes both outcomes. It needs no information
+-- about execution after the condition.
+example : Accepted 0 0 (onEntry true) none := by some_auto fuel 1
+example (b : Bool) (h : b = true) : Accepted 0 0 (onEntry b) none := by some_auto fuel 1
+example : ¬Accepted 0 0 (onEntry false) none := by
+  have result : valueAt 0 0 (onEntry false) none 1 = some false := rfl
+  exact fun h => Bool.false_ne_true ((accepted_iff_value result).mp h)
 
--- The default scheduler is legal. A stopped evaluation cannot use fairness
--- as a reason to skip the failed check.
 example : ¬Runtime.AssertionHolds (proof false) 0 := by
   intro h
-  obtain ⟨s, start, visits⟩ := h.check [] ⟨rfl, by simp⟩
-  have initOk : init (proof false) [] = .running (onEntry false) := rfl
-  rw [initOk] at start
-  cases start
-  obtain ⟨t, move, must⟩ := (visits _ .refl none trivial).2 0 rfl
-  have moved : step (onEntry false) = .running atCheck := rfl
-  rw [moved] at move
-  cases move
-  obtain ⟨n, pass, _⟩ := must.default
-  cases n with
-  | zero => contradiction
-  | succ k =>
-    have stopped (i : Nat) : trace atCheck (fun _ => none) (i + 1) =
-        .stopped (.failed ⟨0, 0, 1⟩ (.assertionFailed 0)) := by
-      induction i with
-      | zero => rfl
-      | succ i ih => rw [trace, ih]
-    simp [atTime, stopped] at pass
+  have reached : run 0 (init (proof false) []) = .running (onEntry false) := rfl
+  have result : valueAt 0 0 (onEntry false) none 1 = some false := rfl
+  exact Bool.false_ne_true ((accepted_iff_value result).mp (h.atRun ⟨rfl, by simp⟩ reached))
+
+-- One theorem can cover the surrounding program and leave the value
+-- at the only start as a separate obligation for the caller.
+private theorem onlyVisit (b : Bool) (check : Accepted 0 0 (onEntry b) none) :
+    AssertionHolds (proof b) 0 := by
+  apply AssertionHoldsAt.noArgs (s := onEntry b) (by rfl)
+  change Visits 0 0 (onEntry b)
+  apply Visits.ofStep
+  intro choice legal
+  obtain ⟨move, seen⟩ := soleChoice (body := 0) (site := 0) (by rfl) legal
+  refine ⟨by simpa only [Accepted, move, seen] using check, ?_⟩
+  intro t reached
+  rw [move] at reached
+  apply Visits.ofScanWith (rule := .none 0 0) (fuel := 2)
+  rw [← reached]
+  cases b <;> rfl
+
+example : AssertionHolds (proof true) 0 := by
+  fail_if_success some_auto fuel 1
+  some_auto fuel 1 using [onlyVisit]
+
+example : True := by
+  fail_if_success
+    have : AssertionHolds (proof false) 0 := by some_auto fuel 1 using [onlyVisit]
+  trivial
 
 -- A dispatch can change which occurrence of this body executes next.
 private def ready : State where
@@ -246,8 +265,9 @@ private def ready : State where
     ready := {front := [1]} }
 
 example : event 0 0 ready none = .start 3 := by decide +kernel
-example : event 0 0 ready (some 1) = .passed 8 := by decide +kernel
-example : event 0 0 ready (some 1) ≠ .passed 3 := by decide +kernel
+example : valueAt 0 0 ready none 10 = none := by decide +kernel
+example : event 0 0 ready (some 1) = .result 8 true := by decide +kernel
+example : event 0 0 ready (some 1) ≠ .result 3 true := by decide +kernel
 
 -- Round-robin lets the parent request cancellation before the child reads
 -- its flag. Selecting the child twice in a row exposes the false check.

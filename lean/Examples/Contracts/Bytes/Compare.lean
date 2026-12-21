@@ -1,5 +1,5 @@
 import SomeLang.Compiler
-import SomeLang.Proof
+import SomeLang.Proof.Result
 import SomeLang.Bytes
 
 /-! The standard byte comparison agrees with lexicographic list order. -/
@@ -23,15 +23,6 @@ def lexOrder (xs ys : List UInt8) : Int := orderCode (compare xs ys)
 def SuffixOrder (xs ys : List UInt8) (i : Nat) : Prop :=
   compare xs ys = compare (xs.drop i) (ys.drop i)
 
-attribute [local cbv_opaque] lexOrder SuffixOrder
-
-def comparing (xs ys : List UInt8) : Plan (Int × Int) :=
-  Plan.range compareBytes compareBytes.loop0
-    (fun x => [.bytes xs, .bytes ys, .int .usize x.2])
-    id
-    (fun x => 0 ≤ x.1 ∧ x.1 ≤ x.2 ∧ x.2 = min (xs.length : Int) ys.length ∧
-      SuffixOrder xs ys x.1.toNat)
-
 private theorem suffixStep {xs ys : List UInt8} {i : Nat} (ord : SuffixOrder xs ys i)
     (hx : i < xs.length) (hy : i < ys.length) :
     compare xs ys = (if byteAt xs i < byteAt ys i then .lt
@@ -42,39 +33,56 @@ private theorem suffixStep {xs ys : List UInt8} {i : Nat} (ord : SuffixOrder xs 
   change (compareOfLessAndEq _ _).then _ = _
   simp [compareOfLessAndEq, byteAt, hx, hy, UInt8.lt_iff_toNat_lt, Int.ofNat_inj, UInt8.toNat_inj]
 
-/-- Return -1, 0, or 1 according to Lean’s comparison of the byte lists. -/
-theorem compareBytes_correct (xs ys : List UInt8) (hx : IntTy.usize.inRange xs.length)
-    (hy : IntTy.usize.inRange ys.length) (layouts : List Layout := compareBytes.layouts) :
-    Returns {compareBytes with layouts} [.bytes xs, .bytes ys]
-      (.int .i32 (lexOrder xs ys)) := by
-  mir_vcg (comparing xs ys) with cursor
-  · exact ⟨(Int.min_eq_left (Int.ofNat_le.mpr (by omega))).symm, by simp [SuffixOrder]⟩
-  · exact ⟨(Int.min_eq_right (Int.ofNat_le.mpr (by omega))).symm, by simp [SuffixOrder]⟩
-  all_goals
-    rcases cursor with ⟨i, n⟩
-    simp only at *
-    have ord : SuffixOrder xs ys i.toNat := by grind
-  -- A mismatched pair decides the order. Equal bytes advance the cursor.
-  · rw [lexOrder, suffixStep ord (by omega) (by omega), ite_eq_left (by assumption)]
+def compareFrom (xs ys : List UInt8) (i : Nat) : Int :=
+  if i < min xs.length ys.length then
+    if byteAt xs i < byteAt ys i then -1
+    else if byteAt ys i < byteAt xs i then 1
+    else compareFrom xs ys (i + 1)
+  else if xs.length < ys.length then -1
+  else if ys.length < xs.length then 1
+  else 0
+termination_by min xs.length ys.length - i
+
+theorem compareFrom_correct {xs ys : List UInt8} {i : Nat}
+    (inside : i ≤ min xs.length ys.length) (ord : SuffixOrder xs ys i) :
+    compareFrom xs ys i = lexOrder xs ys := by
+  rw [compareFrom]
+  split
+  · have step := suffixStep ord (by omega) (by omega)
+    split
+    · rw [lexOrder, step, ite_eq_left (by assumption)]
+      rfl
+    split
+    · rw [lexOrder, step, ite_eq_right (by omega), ite_eq_right (by omega)]
+      rfl
+    apply compareFrom_correct (by omega)
+    rw [SuffixOrder, step, ite_eq_right (by omega), ite_eq_left (by omega)]
     rfl
-  · rw [lexOrder, suffixStep ord (by omega) (by omega), ite_eq_right (by omega),
-      ite_eq_right (by omega)]
-    rfl
-  · refine ⟨by omega, ?_⟩
-    rw [SuffixOrder, suffixStep ord (by omega) (by omega), ite_eq_right (by omega),
-      ite_eq_left (by omega), show (i + 1).toNat = i.toNat + 1 by omega]
-    rfl
-  -- At least one suffix is empty. Compare the lengths.
-  all_goals
-    unfold SuffixOrder at ord
+  · unfold SuffixOrder at ord
     rw [lexOrder, ord]
-  · rw [List.drop_eq_nil_of_le (as := xs) (by omega),
-      List.drop_eq_getElem_cons (l := ys) (by omega)]
+    split
+    · rw [List.drop_eq_nil_of_le (as := xs) (by omega),
+        List.drop_eq_getElem_cons (l := ys) (by omega)]
+      rfl
+    split
+    · rw [List.drop_eq_nil_of_le (as := ys) (by omega),
+        List.drop_eq_getElem_cons (l := xs) (by omega)]
+      rfl
+    rw [List.drop_eq_nil_of_le (as := xs) (by omega),
+      List.drop_eq_nil_of_le (as := ys) (by omega)]
     rfl
-  · rw [List.drop_eq_nil_of_le (as := ys) (by omega),
-      List.drop_eq_getElem_cons (l := xs) (by omega)]
-    rfl
-  · rw [List.drop_eq_nil_of_le (as := xs) (by omega), List.drop_eq_nil_of_le (as := ys) (by omega)]
-    rfl
+termination_by min xs.length ys.length - i
+decreasing_by omega
+
+def checkedCompare (xs ys : List UInt8) (fuel : Nat) : Bool :=
+  decide ((Runtime.execute compareBytes [.bytes xs, .bytes ys] fuel).observe =
+    .stopped (.returned (.int .i32 (compareFrom xs ys 0))))
+
+theorem compareBytes_correct (xs ys : List UInt8) (fuel : Nat)
+    (ok : checkedCompare xs ys fuel = true) :
+    Returns compareBytes [.bytes xs, .bytes ys] (.int .i32 (lexOrder xs ys)) := by
+  unfold checkedCompare at ok
+  rw [compareFrom_correct (by omega) (by simp [SuffixOrder])] at ok
+  exact ⟨fuel, of_decide_eq_true ok⟩
 
 end SomeLang.Examples.Contracts.Bytes

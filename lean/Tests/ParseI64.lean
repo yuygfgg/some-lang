@@ -1,5 +1,4 @@
-import SomeLang.Machine.Invariant
-import SomeLang.Validate
+import SomeLang.Runtime
 
 /-!
 Check exact signed boundaries, syntax failures, reference release, and
@@ -8,7 +7,7 @@ the concrete Result and ParseError variants supplied by the compiler.
 
 namespace SomeLang.Tests.ParseI64
 
-open SomeLang.Machine SomeLang.ParseI64
+open SomeLang.ParseI64
 
 private def ascii (s : String) : List UInt8 := s.toList.map fun c => .ofNat c.toNat
 
@@ -37,24 +36,30 @@ private def layouts : List Layout := [
 private def ok (x : Int) := Value.aggregate 0 (some 34) (.ofList [.int .i64 x])
 private def invalid := Value.aggregate 0 (some 35) (.ofList [.aggregate 1 (some 36) .nil])
 private def text (s : String) := Value.bytes (ascii s)
-private def instr (arg : Operand) := Intrinsic.parseI64 arg 34 35 36
-private def body (op : Intrinsic) : Body where
+
+private def parsed (body : Body) : Program where
+  bodies := [body]
+  entry := 0
+  layouts := layouts
+  tags := { (default : Runtime.Tags) with resultOk := 34, resultErr := 35, parseInvalid := 36 }
+
+private def direct (arg : Operand) : Program := parsed {
   locals := [⟨.sharedSlice (.int .u8), .parameter⟩, ⟨.aggregate 0, .returnValue⟩]
   entry := 0
   returnLocal := 1
-  blocks := [⟨[.storageLive 1], .intrinsic op 1 1⟩, ⟨[], .ret⟩]
-private def called (op : Intrinsic) : Program := ⟨[body op], 0, layouts⟩
+  blocks := [⟨[.storageLive 1], .call (.intrinsic .parseI64) [arg] 1 1⟩, ⟨[], .ret⟩]
+}
 
-private def program := called (instr (.local 0))
+private def program := direct (.local 0)
 
-example : program.validate = .ok () := by rfl
-example : execute program [text "-42"] 2 =
-    .running ⟨⟨0, 1, 0, [.vacant, .present (ok (-42))]⟩, []⟩ := by rfl
-example : execute program [text ""] 3 = .stopped (.returned invalid) := by rfl
-example : execute program [text "9223372036854775808"] 3 =
-    .stopped (.returned invalid) := by rfl
-example : execute (called (instr (.constant (text "+012")))) [text "bad"] 3 =
-    .stopped (.returned (ok 12)) := by rfl
+#guard execute program [text "-42"] 3 == .stopped (.returned (ok (-42)))
+#guard execute program [text ""] 3 == .stopped (.returned invalid)
+#guard execute program [text "9223372036854775808"] 3 == .stopped (.returned invalid)
+#guard execute (direct (.constant (text "+012"))) [text "bad"] 3 == .stopped (.returned (ok 12))
+
+-- The runtime verifies the declared variant identities before encoding a result.
+#guard execute { program with tags := { program.tags with parseInvalid := 37 } } [text "x"] 3 ==
+  .stopped (.failed ⟨0, 0, 1⟩ .invalidLayout)
 
 private def sliceBody : Body where
   locals := [⟨.array (.int .u8), .parameter⟩, ⟨.sharedSlice (.int .u8), .temporary⟩,
@@ -63,30 +68,19 @@ private def sliceBody : Body where
   returnLocal := 4
   blocks := [⟨[.storageLive 1, .storageLive 2, .storageLive 3, .storageLive 4,
     .constant (.int .usize 1) 2, .constant (.int .usize 4) 3,
-    .borrowShared ⟨0, [.subslice (some 2) (some 3)]⟩ 1], .intrinsic (instr (.local 1)) 4 1⟩,
+    .borrowShared ⟨0, [.subslice (some 2) (some 3)]⟩ 1], .call (.intrinsic .parseI64) [.local 1] 4 1⟩,
     ⟨[.drop 0 .explicitDrop], .ret⟩]
 
-private def sliced : Program := ⟨[sliceBody], 0, layouts⟩
 private def vector (s : String) := Value.array (.int .u8) 8 (.bytes (ascii s))
 
-example : sliced.validate = .ok () := by rfl
-example : execute sliced [vector "a-17z"] 10 = .stopped (.returned (ok (-17))) := by rfl
-example : execute sliced [vector "a1+7z"] 10 = .stopped (.returned invalid) := by rfl
-example : execute sliced [vector "123"] 10 = .stopped (.failed ⟨0, 0, 6⟩ (.abort .boundsFailure)) :=
-    by rfl
+-- Dropping the owner after the call tests that the parser released the view.
+#guard execute (parsed sliceBody) [vector "a-17z"] 10 == .stopped (.returned (ok (-17)))
+#guard execute (parsed sliceBody) [vector "a1+7z"] 10 == .stopped (.returned invalid)
+#guard execute (parsed sliceBody) [vector "123"] 10 ==
+  .stopped (.failed ⟨0, 0, 6⟩ (.abort .boundsFailure))
+
 example : decode (.present (.int .u8 120) (.vacant .nil)) = .error .moved := by rfl
 example : decode (.present (.int .u8 256) .nil) = .error .typeMismatch := by rfl
 example : decode (.present (.int .i64 49) .nil) = .error .typeMismatch := by rfl
-
-private def rejected (p : Program) := p.validate.toOption.isNone
-
-example : rejected (called (.parseI64 (.local 0) 35 34 36)) := by rfl
-example : rejected (called (.parseI64 (.local 0) 34 35 37)) := by rfl
-example : rejected (called (instr (.constant (.int .u8 48)))) := by rfl
-example : rejected { program with layouts := layouts.set 1 (.tuple []) } := by rfl
-example : rejected { program with layouts := layouts.set 1 (.enumTy 18 [(36, [.unit])]) } :=
-    by rfl
-example : rejected { program with
-    layouts := layouts.set 0 (.enumTy 17 [(34, [.int .u64]), (35, [.aggregate 1])]) } := by rfl
 
 end SomeLang.Tests.ParseI64

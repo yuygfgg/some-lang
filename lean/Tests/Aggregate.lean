@@ -1,4 +1,4 @@
-import SomeLang.Machine.Projection.Lemmas
+import SomeLang.Aggregate
 
 /-! Layout checks distinguish declaration order, tags, and vacant fields. -/
 
@@ -44,14 +44,27 @@ example : triple.locate (.index 1) (fun _ => .error .moved) = .error .moved := r
 example : (.aggregate 0 none .nil : Value).matchesLayout [.inlineArray .unit (2^63)] true
     = false := rfl
 
-private def readField : Machine.Edit Slot := fun _ s => .ok (s, s)
+private def fields := Fields.ofList [.int .u8 1, .int .u8 2, .int .u8 3]
 
-example : Machine.project layouts (fun _ => .error .unknownLocal) readField
-    [.variantPayload 9 0, .field 7] (.aggregate 1) (.present (wrap (item 12))) =
-    .ok (.present (.bool true), .present (wrap (item 12))) := rfl
+example : fields.extract 1 2 = some (.ofList [.int .u8 2, .int .u8 3]) := by decide
+example : fields.extract 3 0 = some .nil := by decide
+example : fields.extract 4 0 = none := by decide
+example : fields.extract 1 3 = none := by decide
+example : (Fields.vacant fields).extract 0 1 = some (.vacant .nil) := by decide
 
-example : Machine.project layouts (fun _ => .error .unknownLocal) readField
-    [.variantPayload 9 0] (.aggregate 1) (.present (.aggregate 1 (some 5) .nil)) =
-    .error .invalidProjection := rfl
+example : (Value.frozen .unit).matchesLayout [] false = true := by decide
+example : (Value.unique .unit).matchesLayout [] false = true := by decide
+example : (Value.frozen (.unique .unit)).matchesLayout [] true = false := by decide
+example : (Value.frozen (.frozen .unit)).matchesLayout [] false = false := by decide
+example : (Value.frozenSlice (.int .u8) fields).matchesLayout [] false = true := by decide
+example : ¬ (Value.unique (.int .i8 128)).valid := by decide
+
+-- Public inputs must be complete. An internal snapshot preserves vacancies.
+example : (Value.frozenSlice (.int .u8) (.vacant fields)).matchesLayout [] false = false := by decide
+example : (Value.frozenSlice (.int .u8) (.vacant fields)).matchesLayout [] true = true := by decide
+example : (Value.frozenSlice (.int .i8) fields).matchesLayout [] false = false := by decide
+example : (Value.frozenSlice (.shared .unit) .nil).matchesLayout [] false = false := by decide
+example : ¬ (Value.frozen (.int .u8 (-1))).valid := by decide
+example : ¬ (Value.frozenSlice (.int .u8) (.present (.int .u8 256) fields)).valid := by decide
 
 end SomeLang.Tests.Aggregate

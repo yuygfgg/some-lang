@@ -1,4 +1,5 @@
 import SomeLang.Aggregate
+import SomeLang.Runtime.IR
 
 /-! Inputs shared by direct execution and step-by-step comparison. -/
 
@@ -60,7 +61,7 @@ private def sequence (element : Ty) (arg : String) : Except String Fields := do
   let parts := if body.isEmpty then [] else body.splitOn ","
   return Fields.ofList (← parts.mapM fun s => scalar element s.trimAscii.toString)
 
-private def argument (p : Program) (ty : Ty) (arg : String) : Except String Value := do
+private def argument (p : Runtime.Program) (ty : Ty) (arg : String) : Except String Value := do
   match ty with
   | .shared target => return .frozen (← argument p target arg)
   | .exclusive target => return .unique (← argument p target arg)
@@ -81,7 +82,7 @@ private def argument (p : Program) (ty : Ty) (arg : String) : Except String Valu
   | _ => scalar ty arg
 
 /-- Parse function arguments from left to right in parameter order. -/
-def parseArgs (p : Program) (args : List String) : Except String (List Value) := do
+def parseArgs (p : Runtime.Program) (args : List String) : Except String (List Value) := do
   let some body := p.bodies[p.entry]? | throw "missing function entry"
   let params := body.locals.filter (·.role.isParameter)
   unless params.length == args.length do

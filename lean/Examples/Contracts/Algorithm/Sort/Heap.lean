@@ -1,79 +1,80 @@
-import Examples.Contracts.Algorithm.Sort.Base
+import Examples.Contracts.Algorithm.Sort.Heap.Invariant
 
-/-!
-The fallback returns its comparator and permutes the slice. The final
-insertion pass of sort_by can use this guarantee without a heap invariant.
--/
+/-! The list model first builds a max-heap. It then extracts the largest
+remaining entry and repairs the shortened heap after each extraction. -/
 
-namespace SomeLang.Examples.Contracts.Algorithm.Sort
+namespace SomeLang.Examples.Contracts.Algorithm.Sort.Heap
 
-open SomeLang.Proof
-open scoped SomeLang.ByteUpdates SomeLang.Examples.Contracts.Algorithm
+def child (ys : List UInt8) (stop root : Nat) : Nat :=
+  let left := 2 * root + 1
+  if left + 1 < stop ∧ byteAt ys left < byteAt ys (left + 1) then left + 1 else left
 
-private abbrev Heap := Int × Int × List UInt8
+theorem child_largest (ys : List UInt8) {stop root : Nat} (inside : root < stop / 2) :
+    Largest ys stop root (child ys stop root) := by
+  unfold child
+  dsimp only
+  split
+  · exact Largest.right rfl (by omega) rfl (by omega)
+  · exact Largest.left (right := 2 * root + 1 + 1) rfl (by omega) rfl (by intro; omega)
 
-private def bounds (xs : List UInt8) (s : Heap) : Prop :=
-  let (stop, start, ys) := s
-  0 ≤ stop ∧ stop ≤ xs.length ∧ 0 ≤ start ∧ start ≤ stop ∧
-    ys.length = xs.length ∧ ys.Perm xs
+def sift (ys : List UInt8) (stop root : Nat) : List UInt8 :=
+  if root < stop / 2 ∧ byteAt ys root < byteAt ys (child ys stop root) then
+    sift (swapAt ys root (child ys stop root)) stop (child ys stop root)
+  else ys
+termination_by stop - root
+decreasing_by
+  obtain ⟨_, _, _⟩ := (child_largest ys (by omega : root < stop / 2)).child
+  omega
 
-private def values (s : Heap) : List Value :=
-  let (stop, start, ys) := s
-  [.uniqueSlice (.int .u8) (.bytes ys), compareBytes, .int .usize stop, .int .usize start]
+theorem sift_correct {ys : List UInt8} {stop start root : Nat} (bound : stop ≤ ys.length)
+    (repair : Repair ys stop start root) :
+    (sift ys stop root).Perm ys ∧ Built (sift ys stop root) stop start := by
+  rw [sift]
+  split
+  · rename_i move
+    have big := child_largest ys move.1
+    obtain ⟨lo, _, hi⟩ := big.child
+    obtain ⟨perm, fixed⟩ := sift_correct (by simpa) (repair.step bound big move.2)
+    exact ⟨perm.trans (swapAt_perm (by omega) (by omega)), fixed⟩
+  · refine ⟨.refl _, ?_⟩
+    by_cases more : root < stop / 2
+    · exact repair.settled (child_largest ys more) (by omega)
+    · exact repair.leaf (by omega)
+termination_by stop - root
+decreasing_by omega
 
--- Each outer iteration reduces end + start. A sift moves to a larger
--- index, so it cannot take more than one full slice of steps.
-private def outerRank (s : Heap) : Nat :=
-  let (stop, start, _) := s
-  2^64 * (stop + start).toNat
+def buildAndExtract (ys : List UInt8) (stop start : Nat) : List UInt8 :=
+  if stop ≤ 1 then ys
+  else if 0 < start then
+    buildAndExtract (sift ys stop (start - 1)) stop (start - 1)
+  else
+    buildAndExtract (sift (swapAt ys 0 (stop - 1)) (stop - 1) 0) (stop - 1) 0
+termination_by stop + start
+decreasing_by all_goals omega
 
-private def sift (xs : List UInt8) : Plan (Heap ⊕ Heap × Int) :=
-  Plan.join
-    (Plan.loop order.functions.heap_sort.loop0 values (bounds xs) outerRank)
-    (Plan.loop order.functions.heap_sort.loop1
-      (fun s => values s.1 ++ [.int .usize s.2])
-      (fun s => bounds xs s.1 ∧ 0 ≤ s.2 ∧ s.2 < s.1.1)
-      (fun s => outerRank s.1 + (s.1.1 - s.2).toNat))
+theorem buildAndExtract_correct {xs ys : List UInt8} {stop start : Nat}
+    (perm : ys.Perm xs) (valid : Built ys stop start) (inside : stop ≤ ys.length) :
+    buildAndExtract ys stop start = sorted xs := by
+  rw [buildAndExtract]
+  split
+  · exact valid.done perm (by omega)
+  split
+  · obtain ⟨step, next⟩ := sift_correct inside
+      (valid.extend (show start - 1 + 1 = start by omega))
+    exact buildAndExtract_correct (step.trans perm) next (by rwa [step.length_eq])
+  · have zero : start = 0 := by omega
+    subst start
+    have swapped := swapAt_perm (xs := ys) (i := 0) (j := stop - 1) (by omega) (by omega)
+    have repair := valid.extract inside (show stop - 1 + 1 = stop by omega) (by omega)
+    obtain ⟨step, next⟩ := sift_correct (by rw [swapped.length_eq]; omega) repair
+    exact buildAndExtract_correct ((step.trans swapped).trans perm) next
+      (by rw [step.length_eq, swapped.length_eq]; omega)
+termination_by stop + start
+decreasing_by all_goals omega
 
-attribute [local simp] bounds outerRank
+def sort (xs : List UInt8) : List UInt8 := buildAndExtract xs xs.length (xs.length / 2)
 
-private def heapPost (xs : List UInt8) (out : Outcome) : Prop :=
-  ∃ ys : List UInt8, out = .returned compareBytes [.present (.buffer (.int .u8) (.bytes ys))] ∧
-    ys.Perm xs
+theorem sort_correct (xs : List UInt8) : sort xs = sorted xs :=
+  buildAndExtract_correct (.refl _) (initial xs) (Nat.le_refl _)
 
-private theorem afterSwap {i j : Nat} {xs ys : List UInt8}
-    (eq : ys.Perm xs) (hi : i < ys.length) (hj : j < ys.length) :
-    (swapAt ys i j).Perm xs := (swapAt_perm hi hj).trans eq
-
-set_option maxRecDepth 4096
-
-private theorem start (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
-    (sift xs).entry heapSort [.uniqueSlice (.int .u8) (.bytes xs), compareBytes] (heapPost xs) := by
-  unfold compareBytes
-  mir_vcg_phase
-
-set_option maxHeartbeats 500000 in
-private theorem outer (xs ys : List UInt8) (size : IntTy.usize.inRange xs.length) (stop lo : Int) :
-    (sift xs).transition heapSort (heapPost xs) (.inl (stop, lo, ys)) := by
-  mir_vcg_phase using [swap_correct]
-  all_goals repeat' apply And.intro
-  all_goals first | omega | (apply afterSwap <;> first | omega | grind)
-
-set_option maxHeartbeats 1100000 in
-private theorem inner (xs ys : List UInt8) (size : IntTy.usize.inRange xs.length) (stop lo root : Int) :
-    (sift xs).transition heapSort (heapPost xs) (.inr ((stop, lo, ys), root)) := by
-  mir_vcg_phase using [less_correct, swap_correct]
-  all_goals repeat' apply And.intro
-  all_goals first | omega | (apply afterSwap <;> first | omega | grind)
-
-theorem heapSort_correct (xs : List UInt8) (size : IntTy.usize.inRange xs.length) :
-    ∃ ys : List UInt8, ys.Perm xs ∧
-      Returns heapSort [.uniqueSlice (.int .u8) (.bytes xs), compareBytes] compareBytes
-        [.present (.buffer (.int .u8) (.bytes ys))] := by
-  apply Returns.exists_of_total
-  refine (sift xs).phases (start xs size) ?_
-  rintro (⟨stop, lo, ys⟩ | ⟨⟨stop, lo, ys⟩, root⟩)
-  · exact outer xs ys size stop lo
-  · exact inner xs ys size stop lo root
-
-end SomeLang.Examples.Contracts.Algorithm.Sort
+end SomeLang.Examples.Contracts.Algorithm.Sort.Heap

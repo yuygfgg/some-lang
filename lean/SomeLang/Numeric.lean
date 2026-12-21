@@ -73,7 +73,7 @@ mutual
   def Value.valid : Value → Prop
     | .int ty n => ty.inRange n
     | .float ty bits => bits < 2 ^ ty.width
-    | .bool _ | .unit | .borrowed .. => True
+    | .bool _ | .unit => True
     | .frozen value | .unique value => value.valid
     | .aggregate _ _ fields | .frozenSlice _ fields
     | .uniqueSlice _ fields | .buffer _ fields
@@ -89,7 +89,7 @@ mutual
   @[instance_reducible] def Value.decValid : (v : Value) → Decidable v.valid
     | .int ty n => inferInstanceAs (Decidable (ty.inRange n))
     | .float ty bits => inferInstanceAs (Decidable (bits < 2 ^ ty.width))
-    | .bool _ | .unit | .borrowed .. => isTrue True.intro
+    | .bool _ | .unit => isTrue True.intro
     | .frozen value | .unique value => value.decValid
     | .aggregate _ _ fields | .frozenSlice _ fields
     | .uniqueSlice _ fields | .buffer _ fields

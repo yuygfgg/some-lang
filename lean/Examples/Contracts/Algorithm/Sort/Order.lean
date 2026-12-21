@@ -1,3 +1,4 @@
+import SomeLang.Std.Algorithm.Stability
 import Examples.Contracts.Algorithm.Sort.Base
 
 /-! Compare the output with Lean's merge sort. Only the byte order and
@@ -8,43 +9,29 @@ namespace SomeLang.Examples.Contracts.Algorithm.Sort
 def sorted (xs : List UInt8) : List UInt8 :=
   xs.mergeSort (fun a b => decide (a ≤ b))
 
-attribute [scoped cbv_opaque] sorted
-
-@[simp, scoped cbv_eval] theorem sorted_length (xs : List UInt8) :
+@[simp] theorem sorted_length (xs : List UInt8) :
     (sorted xs).length = xs.length := by simp [sorted]
 
-theorem sorted_perm (xs : List UInt8) : (sorted xs).Perm xs :=
-  List.mergeSort_perm _ _
+theorem sorted_correct (xs : List UInt8) :
+    (sorted xs).Perm xs ∧ (sorted xs).Pairwise (· ≤ ·) := by
+  obtain ⟨ordered, keep⟩ := SomeLang.Std.Algorithm.reference_correct UInt8.toNat xs
+  simpa [sorted, UInt8.le_iff_toNat_le, SomeLang.Std.Algorithm.OrderedBy] using
+    And.intro keep.perm ordered
 
-theorem sorted_pairwise (xs : List UInt8) : (sorted xs).Pairwise (· ≤ ·) := by
-  have trans : ∀ a b c : UInt8, decide (a ≤ b) → decide (b ≤ c) → decide (a ≤ c) := by
-    intro a b c
-    simp only [decide_eq_true_eq]
-    exact UInt8.le_trans
-  have total : ∀ a b : UInt8, decide (a ≤ b) || decide (b ≤ a) := by
-    simpa using UInt8.le_total
-  simpa [sorted] using List.pairwise_mergeSort (le := fun a b => decide (a ≤ b)) trans total xs
+theorem sorted_perm (xs : List UInt8) : (sorted xs).Perm xs := (sorted_correct xs).1
+
+theorem sorted_pairwise (xs : List UInt8) : (sorted xs).Pairwise (· ≤ ·) :=
+  (sorted_correct xs).2
 
 /-- A descending run is strict. An ascending run can contain duplicates. -/
 def Run (xs : List UInt8) (n : Nat) (desc : Bool) : Prop :=
   ∀ i j, i < j → j < n → decide (byteAt xs j < byteAt xs i) = desc
-
-def SingleRun (xs : List UInt8) : Prop := ∃ d, Run xs xs.length d
-
-attribute [scoped cbv_opaque] Run SingleRun
 
 theorem Run.ascending {xs : List UInt8} (ordered : xs.Pairwise (· ≤ ·)) :
     Run xs xs.length false := by
   intro i j lt hj
   have hi := Nat.lt_trans lt hj
   simpa [byteAt, hi, hj, UInt8.le_iff_toNat_le] using ordered.rel_getElem_of_lt hi hj lt
-
-theorem Run.descending {xs : List UInt8} (ordered : xs.Pairwise (· > ·)) :
-    Run xs xs.length true := by
-  intro i j lt hj
-  have hi := Nat.lt_trans lt hj
-  simpa [byteAt, hi, hj, UInt8.lt_iff_toNat_lt] using ordered.rel_getElem_of_lt hi hj lt
-
 
 theorem run_sorted {xs ys : List UInt8} (perm : ys.Perm xs)
     (ordered : Run ys ys.length false) : ys = sorted xs := by
@@ -77,15 +64,6 @@ theorem Run.advance {xs : List UInt8} {k : Nat} {desc : Bool}
   have earlier := run i (k - 1) (by omega) (by omega)
   cases desc <;> simp at * <;> omega
 
-theorem Run.interrupted {xs : List UInt8} {k : Nat} {desc : Bool}
-    (run : Run xs k desc) (two : 2 ≤ k) (inside : k < xs.length)
-    (stop : decide (byteAt xs k < byteAt xs (k - 1)) ≠ desc) :
-    ¬SingleRun xs := by
-  rintro ⟨flag, whole⟩
-  have same : flag = desc := (whole 0 1 (by omega) (by omega)).symm.trans
-    (run 0 1 (by omega) (by omega))
-  exact stop ((whole (k - 1) k (by omega) inside).trans same)
-
 theorem Run.reverse {xs : List UInt8} (run : Run xs xs.length true) :
     Run xs.reverse xs.reverse.length false := by
   intro i j lt hj
@@ -96,33 +74,10 @@ theorem Run.reverse {xs : List UInt8} (run : Run xs xs.length true) :
   simp only [decide_eq_false_iff_not]
   exact Int.not_lt.mpr (Int.le_of_lt (of_decide_eq_true earlier))
 
-
-theorem Run.reversePrefix {xs : List UInt8} {n : Nat} (run : Run xs n true)
-    (inside : n ≤ xs.length) :
-    Run (byteOverwrite xs 0 (byteSlice xs 0 n).reverse) n false := by
-  let front := xs.take n
-  have length : front.length = n := by simp [front, Nat.min_eq_left inside]
-  have same : Run front front.length true := by
-    intro i j lt hj
-    rw [length] at hj
-    simpa [byteAt, front, List.getElem?_take, hj, Nat.lt_trans lt hj] using run i j lt hj
-  intro i j lt hj
-  have hi : i < n := Nat.lt_trans lt hj
-  have rev := same.reverse i j lt (by simpa [length] using hj)
-  have final : byteOverwrite xs 0 (byteSlice xs 0 n).reverse = front.reverse ++ xs.drop n := by
-    simp [byteOverwrite, byteSlice, front, Nat.min_eq_left inside]
-  rw [final]
-  unfold byteAt
-  rw [List.getElem?_append_left (by simp [length, hj] : j < front.reverse.length),
-      List.getElem?_append_left (by simp [length, hi] : i < front.reverse.length)]
-  exact rev
-
 /-- In an insertion step, all pairs except those ending at the moving
 index already have the correct order. -/
 def Inserting (xs : List UInt8) (k j : Nat) : Prop :=
   ∀ i r, i < r → r ≤ k → r ≠ j → byteAt xs i ≤ byteAt xs r
-
-attribute [scoped cbv_opaque] Inserting
 
 theorem Run.insert {xs : List UInt8} {k : Nat} (run : Run xs k false) :
     Inserting xs k k := by

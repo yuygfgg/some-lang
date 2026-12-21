@@ -1,4 +1,6 @@
 import Examples
+import SomeLang.Std.Algorithm.Auto.sort_by
+import SomeLang.Std.Algorithm.Auto.stable_sort_by
 
 open Lean
 
@@ -36,25 +38,76 @@ run_cmd do
   if contracts == 0 then throwError "no example contracts for library functions found"
   logInfo m!"Checked {declarations} theorem declarations. Public MIR contracts for library functions = {contracts}, for other examples = {examples}."
 
-open SomeLang SomeLang.Proof SomeLang.Examples.Count
+open SomeLang SomeLang.Proof
 
-#check_mir_proof count_correct :
-  ∀ n : Int, IntTy.i64.inRange n → Returns count [.int .i64 n] (.int .i64 (max n 0))
+#check_mir_proof SomeLang.Examples.Manual.keep_correct :
+  ∀ n : Int, IntTy.i64.inRange n →
+    Returns SomeLang.Examples.Manual.keep [.int .i64 n] (.int .i64 n)
+
+#check_mir_proof SomeLang.Examples.Count.count_correct :
+  ∀ n : Int, IntTy.i64.inRange n →
+    Returns SomeLang.Examples.Count.count [.int .i64 n] (.int .i64 (max n 0))
+
+#check_mir_proof SomeLang.Examples.Count.Marked.all_inputs :
+  Runtime.AssertionHolds SomeLang.Examples.Count.checkedCount 0
 
 open SomeLang.Examples.Contracts
 
 #check_mir_proof Ascii.lower_correct :
-  ∀ x : Int, IntTy.u8.inRange x → ∀ layouts : List Layout,
-    Returns {Ascii.lower with layouts} [.int .u8 x] (.int .u8 (Ascii.toLower x))
+  ∀ x : Int, IntTy.u8.inRange x → Returns Ascii.lower [.int .u8 x] (.int .u8 (Ascii.toLower x))
 
 #check_mir_proof Bytes.equalBytes_correct :
-  ∀ xs ys : List UInt8, IntTy.usize.inRange xs.length →
-    IntTy.usize.inRange ys.length → ∀ layouts : List Layout,
-    Returns {Bytes.equalBytes with layouts} [.bytes xs, .bytes ys] (.bool (Bytes.sameBytes xs ys))
+  ∀ (xs ys : List UInt8) (fuel : Nat), Bytes.checkedEqual xs ys fuel = true →
+    Returns Bytes.equalBytes [.bytes xs, .bytes ys] (.bool (Bytes.sameBytes xs ys))
 
-open SomeLang.Examples.Contracts.Algorithm.Sort
+open SomeLang.Examples.Contracts.Algorithm
 
-#check_mir_proof order_correct :
-  ∀ xs : List UInt8, IntTy.usize.inRange xs.length →
-    Returns order [.uniqueSlice (.int .u8) (.bytes xs)] .unit
-      [.present (.buffer (.int .u8) (.bytes (xs.mergeSort (fun a b => decide (a ≤ b)))))]
+#check_mir_proof Sort.pairFrames_valid : Pair.Frames.Valid Sort.pairFrames
+#check_mir_proof StableSort.pairFrames_valid : Pair.Frames.Valid StableSort.pairFrames
+#check_mir_proof pair_ordered : Runtime.AssertionHolds Sort.anyPair 0
+#check_mir_proof last_at_least_first : Runtime.AssertionHolds checkLast 0
+#check_mir_proof StableSort.pair_stable : Runtime.AssertionHolds StableSort.taggedPair 0
+
+#check_mir_proof Sort.depthLimit_correct :
+  ∀ n : Int, IntTy.usize.inRange n →
+    Returns Sort.depthLimit [.int .usize n] (.int .usize (2 * n.toNat.log2))
+
+#check_mir_proof Sort.Model.ipnsort_correct :
+  ∀ (kind : Sort.Model.PartitionKind) (xs : List UInt8),
+    Sort.Model.ipnsort kind xs = Sort.sorted xs
+
+#check_mir_proof Sort.checked_order_sound :
+  ∀ (xs : List UInt8) (fuel : Nat), Sort.checked_order xs fuel = true →
+    ∃ ys : List UInt8, (ys.Perm xs ∧ ys.Pairwise (· ≤ ·)) ∧
+      Returns Sort.order [.uniqueSlice (.int .u8) (.bytes xs)] .unit
+        [.present (.buffer (.int .u8) (.bytes ys))]
+
+#check_mir_proof Sort.Move.checked_order_sound :
+  ∀ (xs : List UInt8) (fuel : Nat), Sort.Move.checked_order xs fuel = true →
+    ∃ ys : List UInt8, (ys.Perm xs ∧ ys.Pairwise (· ≤ ·)) ∧
+      Returns Sort.Move.order [Sort.Move.arrayValue xs] (Sort.Move.arrayValue ys)
+
+open SomeLang.Std.Algorithm
+
+#check_mir_proof StableSort.nodePower_correct :
+  ∀ lo mid hi n : Int, IntTy.usize.inRange n → (0 ≤ lo ∧ lo < mid ∧ mid < hi ∧ hi ≤ n) →
+    Returns StableSort.nodePower [.int .usize lo, .int .usize mid, .int .usize hi, .int .usize n]
+      (.int .usize (StableSort.firstDifference n (lo + mid) (mid + hi)))
+
+#check_mir_proof StableSort.powerSort_correct :
+  ∀ {α : Type} (f : α → Nat) (xs : List α),
+    OrderedBy f (StableSort.powerSort f xs) ∧ Preserves f xs (StableSort.powerSort f xs)
+
+#check_mir_proof StableSort.checked_order_sound :
+  ∀ (xs : List UInt8) (fuel : Nat), StableSort.checked_order xs fuel = true →
+    ∃ ys : List UInt8, (ys.Perm xs ∧ ys.Pairwise (fun a b => a.toNat / 16 ≤ b.toNat / 16) ∧
+      (∀ k, ys.filter (fun a => a.toNat / 16 == k) = xs.filter (fun a => a.toNat / 16 == k)) ∧
+      OriginalIndices StableSort.key xs ys) ∧
+      Returns StableSort.order [.uniqueSlice (.int .u8) (.bytes xs)] .unit
+        [.present (.buffer (.int .u8) (.bytes ys))]
+
+#check_mir_proof sort_by_checked :
+  Runtime.Assertion.Summary (checkSort integerKey false 2048 depthLimitChunk) (Effect integerKey false)
+
+#check_mir_proof stable_sort_by_checked :
+  Runtime.Assertion.Summary (checkSort integerKey true 4096 nodePowerChunk) (Effect integerKey true)

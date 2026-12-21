@@ -114,15 +114,17 @@ impl CompiledProgram {
             .filter_map(|&id| self.sources.file_name(id).map(|name| (id, Path::new(name))))
     }
 
+    pub(crate) fn function_identifier(&self, body: BodyId) -> Option<(FileId, &str)> {
+        let span = *self.function_names.get(&body)?;
+        Some((span.file, self.sources.span_text(span)?))
+    }
+
     /// Return the defining module and written identifier of a source function.
     /// An interface instance keeps its implementation's name. Compiler-only
     /// declarations have no source name. The module is empty for a single file.
     pub fn function_name(&self, body: BodyId) -> Option<(&str, &str)> {
-        let span = *self.function_names.get(&body)?;
-        Some((
-            self.module_prefixes.get(&span.file)?,
-            self.sources.span_text(span)?,
-        ))
+        let (file, name) = self.function_identifier(body)?;
+        Some((self.module_prefixes.get(&file)?, name))
     }
 
     /// Find the value declared under this identifier in the defining module.
@@ -1892,10 +1894,10 @@ impl<'a> SomeLangDriver<'a> {
     }
 
     pub fn run(self) -> CliOutcome {
-        self.run_with_output(true)
+        self.run_with_output(true, None)
     }
 
-    fn run_with_output(self, capture_output: bool) -> CliOutcome {
+    fn run_with_output(self, capture_output: bool, compiler: Option<&Path>) -> CliOutcome {
         let SomeLangDriver { sources, args } = self;
         // Compiler options use UTF-8. Pass the program arguments through unchanged.
         let mut parts = args.splitn(2, |arg| arg == "--");
@@ -1915,7 +1917,7 @@ impl<'a> SomeLangDriver<'a> {
             if program_args.is_some() {
                 return CliOutcome::usage_error("unexpected '--' after a proof check");
             }
-            return match crate::lean::check_proofs(check, std_root) {
+            return match crate::lean::check_proofs(check, std_root, compiler) {
                 Ok(text) => CliOutcome::success(text.into_bytes()),
                 Err(error) => rejected(vec![Diagnostic::new(
                     DiagnosticCode::Proof(crate::diagnostic::ProofCode::Invalid),
@@ -2424,11 +2426,26 @@ pub fn run_cli(args: impl Iterator<Item = String>, sources: &mut SourceMap) -> C
 /// The compiler requires UTF-8 options. Arguments after the run separator
 /// keep their original bytes.
 pub fn run_cli_os(args: impl IntoIterator<Item = OsString>, sources: &mut SourceMap) -> CliOutcome {
+    run_os(args, sources, None)
+}
+
+/// Only the standalone compiler can start another instance of itself.
+/// An application that embeds the driver keeps its own process model.
+pub fn run_process(sources: &mut SourceMap) -> CliOutcome {
+    let compiler = std::env::current_exe().ok();
+    run_os(std::env::args_os().skip(1), sources, compiler.as_deref())
+}
+
+fn run_os(
+    args: impl IntoIterator<Item = OsString>,
+    sources: &mut SourceMap,
+    compiler: Option<&Path>,
+) -> CliOutcome {
     let mut outcome = SomeLangDriver {
         sources,
         args: args.into_iter().collect(),
     }
-    .run_with_output(false);
+    .run_with_output(false, compiler);
     emit_cli_output(&mut outcome);
     outcome
 }

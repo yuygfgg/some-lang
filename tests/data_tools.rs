@@ -237,9 +237,14 @@ fn sort_handles_ordered_runs_equal_keys_and_uneven_partitions() {
         import /algorithm as a;
 
         fn ordered(@xs: Array<i64>) -> void {
+            let @ys = clone(&xs);
             let @calls: usize = 0;
             a::sort_by(&mut xs[..], |x, y| with (n = &mut calls) { *n += 1; *x < *y });
             if (calls != len(&xs[..]) - 1) { abort(); }
+            calls = 0;
+            a::stable_sort_by(&mut ys[..], |x, y| with (n = &mut calls) { *n += 1; *x < *y });
+            if (calls != len(&ys[..]) - 1) { abort(); }
+            for (i in 0..len(&xs[..])) { if (ys[i] != xs[i]) { abort(); } }
             for (i in 1..len(&xs[..])) { if (xs[i-1] > xs[i]) { abort(); } }
         }
         fn main() -> void {
@@ -255,7 +260,7 @@ fn sort_handles_ordered_runs_equal_keys_and_uneven_partitions() {
             ordered(move descending);
             ordered(move equal);
 
-            // Four identical descending runs can defeat quartile sampling.
+            // Four identical descending runs exercise recursive sampling.
             let @xs = array::<usize>();
             for (i in 0..512) { push(&mut xs, ((512 - i) * 4) % 512); }
             a::sort_by(&mut xs[..], |x, y| *x < *y);
@@ -285,6 +290,48 @@ fn sort_keeps_owners_and_comparator_captures_across_partitions() {
 }
 
 #[test]
+fn generic_sort_skips_duplicate_classes_for_copyable_values_and_owners() {
+    check(
+        "sort_duplicates.lang",
+        r#"
+        import /algorithm as a;
+
+        struct Ticket { id: usize; }
+        impl !Copy for Ticket;
+
+        fn sort<T: a::swap>(data: &mut [T], less: fn(&T, &T) -> bool) -> void {
+            a::sort_by(move data, move less);
+        }
+
+        fn main() -> void {
+            let @keys = array::<usize>();
+            let @tickets = array::<Ticket>();
+            let @seen = array::<bool>();
+            for (i in 0..256) {
+                push(&mut keys, i % 2);
+                push(&mut tickets, Ticket { id: i });
+                push(&mut seen, false);
+            }
+            let @copies: usize = 0;
+            let @moves: usize = 0;
+            sort(&mut keys[..], |x, y| with (n = &mut copies) { *n += 1; *x < *y });
+            sort(&mut tickets[..], |x, y| with (n = &mut moves) {
+                *n += 1;
+                (*x).id % 2 < (*y).id % 2
+            });
+            // Two key classes need only a few scans, even with recursive sampling.
+            if (copies > 5 * 256 || moves > 5 * 256) { abort(); }
+            for (i in 0..256) {
+                let id = tickets[i].id;
+                if (keys[i] != i / 128 || id % 2 != keys[i] || seen[id]) { abort(); }
+                seen[id] = true;
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
 fn the_heap_fallback_sorts_the_remaining_subslice() {
     check(
         "unbalanced.lang",
@@ -292,16 +339,104 @@ fn the_heap_fallback_sorts_the_remaining_subslice() {
         import /algorithm as a;
 
         fn main() -> void {
-            // Each of the first ten pivots is the second smallest remaining
-            // key. The depth budget then expires on the final 28 elements.
-            let @xs: Array<usize> = [
-                29, 25, 30, 26, 47, 27, 20, 28, 22,  0, 33,  2,
-                 4, 31,  6, 32,  8, 10, 24, 12, 14, 21, 16, 23,
-                 1,  3,  5,  7,  9, 11, 13, 15, 17, 19, 34, 35,
-                36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 18,
-            ];
-            a::sort_by(&mut xs[..], |x, y| *x < *y);
-            for (i in 0..48) { if (xs[i] != i) { abort(); } }
+            // Work backwards from a sorted prefix and a descending tail.
+            // Undo each partition's two pivot swaps. The first and middle
+            // samples then hold the two smallest remaining keys.
+            let @xs = array::<usize>();
+            for (i in 0..60) { push(&mut xs, if (i < 20) { i } else { 79 - i }); }
+            for (k in 0..10) {
+                let lo = 2 * (9 - k);
+                let pivot = lo + 4 * ((60 - lo) / 8);
+                a::swap(&mut xs[..], lo + 1, 59);
+                a::swap(&mut xs[..], pivot, 59);
+            }
+
+            // The first comparison within the tail must inspect heap
+            // positions 19 and 39 after the ten partitions exhaust depth.
+            let @heap = false;
+            a::sort_by(&mut xs[..], |x, y| with (started = &mut heap) {
+                if (!*started && *x >= 20 && *y >= 20) {
+                    if (*x != 40 || *y != 20) { abort(); }
+                    *started = true;
+                }
+                *x < *y
+            });
+            if (!heap) { abort(); }
+            for (i in 0..60) { if (xs[i] != i) { abort(); } }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn both_sorts_preserve_every_record_across_size_thresholds() {
+    check(
+        "sort_thresholds.lang",
+        r#"
+        import /algorithm as a;
+
+        // The original position is the record ID. Squared residues give
+        // unequal run lengths and duplicate keys on both sides of a merge.
+        fn key(id: usize) -> usize { (id * id) % 11 }
+        fn less(x: &usize, y: &usize) -> bool { key(*x) < key(*y) }
+
+        fn verify(ids: &[usize], n: usize, stable: bool) -> void {
+            if (len(ids) != n) { abort(); }
+            let @seen = array::<bool>();
+            for (i in 0..n) { push(&mut seen, false); }
+            for (i in 0..n) {
+                let id = ids[i];
+                if (id >= n || seen[id]) { abort(); }
+                seen[id] = true;
+                if (i > 0) {
+                    let prev = ids[i - 1];
+                    if (key(prev) > key(id)) { abort(); }
+                    if (stable && key(prev) == key(id) && prev > id) { abort(); }
+                }
+            }
+        }
+
+        fn main() -> void {
+            let sizes: Array<usize> = [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129];
+            for (n in move sizes) {
+                let @xs = array::<usize>();
+                for (i in 0..n) { push(&mut xs, i); }
+                let @ys = clone(&xs);
+                a::sort_by(&mut xs[..], less);
+                a::stable_sort_by(&mut ys[..], less);
+                verify(&xs[..], n, false);
+                verify(&ys[..], n, true);
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn stable_sort_keeps_boxed_ties_across_runs_and_respects_slice_bounds() {
+    check(
+        "stable_sort_boxes.lang",
+        r#"
+        import /algorithm as a;
+
+        fn sort(xs: &mut [Box<i64>]) -> usize {
+            let @calls: usize = 0;
+            a::stable_sort_by(move xs, |x, y| with (n = &mut calls) {
+                *n += 1;
+                **x / 10 < **y / 10
+            });
+            calls
+        }
+
+        fn main() -> void {
+            // The tens digit is the key. The first descending run ends
+            // at 21 because 22 has the same key. Neither guard may move.
+            let @xs = [boxed(999), boxed(41), boxed(31), boxed(21), boxed(22),
+                boxed(32), boxed(11), boxed(23), boxed(42), boxed(12), boxed(-1)];
+            if (sort(&mut xs[1..1]) != 0 || sort(&mut xs[1..2]) != 0) { abort(); }
+            if (sort(&mut xs[1..10]) <= 8) { abort(); }
+            let expected = [999, 11, 12, 21, 22, 23, 31, 32, 41, 42, -1];
+            for (i in 0..len(&xs[..])) { if (*xs[i] != expected[i]) { abort(); } }
         }
         "#,
     );

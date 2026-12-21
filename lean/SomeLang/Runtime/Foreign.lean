@@ -17,7 +17,8 @@ private def inputScalar : Datum → Except Fault FFI.Data
   | .pointer id => .ok (.handle id)
   | _ => .error .foreignContract
 
-private def outputScalar (ty : Ty) (data : FFI.Data) : Eval Datum := do
+/-- Check a foreign reply against its destination type before storing it. -/
+def outputScalar (ty : Ty) (data : FFI.Data) : Eval Datum := do
   match ty, data with
   | .unit, .unit => return .scalar .unit
   | .bool, .bool b => return .scalar (.bool b)
@@ -40,7 +41,8 @@ private def buffer (id : Nat) (write : Bool) : Eval (Reference × Sequence) := d
   validateReference r
   return (r, view)
 
-private def input (kind : FFI.Param) (id : Nat) : Eval FFI.Data := do
+/-- Read one argument using the current frame's actual storage and permissions. -/
+def input (kind : FFI.Param) (id : Nat) : Eval FFI.Data := do
   match kind with
   | .scalar _ => liftFault (inputScalar (← read id))
   | .callback .. => return .callback
@@ -63,6 +65,9 @@ private def updateBuffers (sig : FFI.Signature) (args : List Nat) (writes : FFI.
       checkAccess k true r.authority
       let _ ← take k
       put k (.scalar (.int .u8 b.toNat))
+
+theorem updateBuffers_nil (sig : FFI.Signature) (args : List Nat) (s : State) :
+    updateBuffers sig args [] s = .ok ((), s) := rfl
 
 private def invoke (decl : Foreign) (args : List Nat) (index : Nat)
     (values : List FFI.Data) : Eval Unit := do

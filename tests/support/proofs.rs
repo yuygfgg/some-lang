@@ -3,10 +3,16 @@ use std::process::{Command, Output};
 use std::sync::Mutex;
 
 pub fn cli(dir: &Path, args: &[&str]) -> Output {
+    configured(dir, args, |_| {})
+}
+
+pub fn configured(dir: &Path, args: &[&str], configure: impl FnOnce(&mut Command)) -> Output {
     // Each process loads its own copy of the Lean modules. Limit peak memory.
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_some-lang"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_some-lang"));
+    configure(&mut command);
+    command
         .current_dir(dir)
         .env_remove("SOME_LANG_TARGET")
         .env("LEAN_NUM_THREADS", "1")

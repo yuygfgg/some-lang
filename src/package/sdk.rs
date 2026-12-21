@@ -146,13 +146,13 @@ impl Sdk {
         })
     }
 
-    /// Include private runtime bindings as well as public SDK exports.
-    pub(crate) fn shadow_files(&self) -> io::Result<Vec<PathBuf>> {
+    /// Include private bindings and call contracts outside the library index.
+    pub(crate) fn proof_files(&self) -> io::Result<Vec<PathBuf>> {
         if let Some(bundle) = self.bundled(&self.root) {
             return Ok(bundle
                 .files
                 .iter()
-                .filter(|(name, _)| name.ends_with(".ffi.lean"))
+                .filter(|(name, _)| name.ends_with(".lean"))
                 .map(|(name, _)| self.root.join(name))
                 .collect());
         }
@@ -169,7 +169,7 @@ impl Sdk {
                 if kind.is_dir() {
                     queue.push(item.path());
                 } else if (kind.is_file() || kind.is_symlink())
-                    && name.as_encoded_bytes().ends_with(b".ffi.lean")
+                    && name.as_encoded_bytes().ends_with(b".lean")
                 {
                     // Keep the declaration's companion name. The shadow
                     // loader validates the target without traversing links.

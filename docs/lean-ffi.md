@@ -243,8 +243,10 @@ theorem main.assertion0_proof : main.assertion0 := by
 ```
 
 Run `some-lang run main.lang --c-shim mark.c`. The program exits without
-output. An out-of-bounds shadow write fails verification, even when the
-write precedes the first visit.
+output. If the shadow requests an out-of-bounds write, the adapter stops
+the modeled execution. In this example the call precedes the assertion.
+That path cannot reach the assertion. If the call occurs inside the
+expression, the same stop prevents the expression from finishing.
 
 The runtime gives the shadow a snapshot of the arguments and a fresh
 `FFI.Sample`. Use the sample to select any permitted reply. The proof
@@ -257,7 +259,7 @@ this invocation in the same order.
 | `.ret result writes` | Apply the listed prefix writes in order. Return the result. |
 | `.call index args writes` | Apply the writes. Invoke the callback at the zero-based argument index. Resume the shadow after the callback returns. |
 | `.stop` | Stop this execution. An outstanding assertion fails. |
-| `.invalid` | Report an invalid shadow. This outcome cannot discharge a proof. |
+| `.invalid` | Stop the modeled execution with `.foreignContract`. An outstanding assertion fails. |
 
 Omit `writes` for an empty list. Set `total := false` to allow the environment
 to stop or wait at any interaction. The default value `true` makes the
@@ -277,6 +279,14 @@ assumptions apply to the deployed runtime.
 | [`runtime/task_abi.ffi.lean`](../std/runtime/task_abi.ffi.lean) | Descriptor reads and writes can be short. A successful read preserves the suffix. An error can follow a partial modification. The file also covers open, close, waiting, length changes, synchronization and deadlines. |
 | [`time/time.ffi.lean`](../std/time/time.ffi.lean) | The monotonic clock does not wrap during the program. Wall time can change in either direction. Clock queries can fail. |
 | [`os/os.ffi.lean`](../std/os/os.ffi.lean) | The process ID and platform remain stable in this process. The processor count is positive and can change. |
+
+The [integer reply rule](../lean/SomeLang/Runtime/Assertion/Foreign.lean)
+connects a checked read-only reply to the actual frame, return cell and
+external history. For example, `SomeLang.FFI.IO.write_region` requires
+the selected implementation to match the descriptor shadow. It covers
+a short write, a full write, an error, a stop and a wait. The caller
+must still prove its retry loop and all subsequent visits. An override
+changes which implementation the proof must justify.
 
 ```some-lang main.lang
 import /os as os;
@@ -368,19 +378,24 @@ Check returned values, writes, callback order, lifetime, blocking and
 termination. The proof does not establish that the C code satisfies the
 specification. A wrong trusted specification can invalidate the conclusion.
 
-The compiler can [end an assertion prefix](../lean/SomeLang/Compiler/Prefix.lean)
-before an entry call when neither the call nor any successor can reach
-an assertion marker or an unchecked shadow reply. A shadow can supply
-a Lean proof of `FFI.ScalarReplies` to certify that every valid input
-produces a legal scalar result without buffer writes or callbacks.
-This certificate leaves blocking and effects outside the program
-unrestricted. The analysis follows direct, indirect and callback
-targets. It disables this optimization for task
-or generator control flow, recursive entry calls and relevant destructors.
-`proof list` shows any cutpoints. The proposition names the projected
-program explicitly. The projection belongs to the compiler's trusted MIR
-translation. A stop cannot discharge a pending visit. The interpreters,
-native backend and explicit function bindings keep the original graph.
+The generated proposition uses the complete program. Each visit must
+finish with `true` under the selected shadows. A malformed reply, an
+invalid callback or a forbidden write stops the modeled execution.
+
+| When the call stops | Effect on the selected assertion |
+| --- | --- |
+| Before the expression starts | This path cannot reach the site. Other paths can still reach it. |
+| During evaluation | The expression cannot finish. The assertion fails. |
+| After the expression returns `true` | The completed visit stays valid. Check later visits on every path that continues. |
+
+For example, if a trusted shadow always stops before `proof_assert(false)`,
+that assertion holds vacuously. If the real C function returns, the proof
+does not apply to that execution. Review the trusted bindings with
+`some-lang proof list` before relying on the proof.
+
+An optional `FFI.ScalarReplies` certificate states that a shadow
+returns a legal scalar without writes or callbacks on valid input.
+The runtime still executes the call and validates the response.
 
 `some_auto` uses a bounded scan and splits symbolic choices. The
 [external scan](../lean/SomeLang/Proof/Assertion/External.lean) uses

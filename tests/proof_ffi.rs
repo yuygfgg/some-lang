@@ -211,15 +211,24 @@ some_lang refine "mark" using mark"#;
         &source.replace("&mut ", "&"),
         &shadow.replace("bytes true", "bytes false"),
     );
-    reject(
-        cli(shared.path(), &["check", "main.lang"]),
-        "P002",
-        "invalid foreign shadow",
+    // The adapter stops before the marker when the shadow writes to a
+    // shared buffer or supplies more bytes than the destination can hold.
+    accept(cli(shared.path(), &["check", "main.lang"]));
+    let oversized = shadow.replace("[65]", "[65, 66, 67]");
+    let too_long = program(source, &oversized);
+    accept(cli(too_long.path(), &["check", "main.lang"]));
+
+    // Moving that same call into the expression requires a result.
+    let inside = program(
+        r#"extern "C" fn mark(dst: &mut [u8]) -> i32;
+        fn main() -> void {
+            let @dst: [u8; 3] = [1, 2, 3];
+            proof_assert(unsafe { mark(&mut dst[1..]) } == 1);
+        }"#,
+        &oversized,
     );
-    // An invalid shadow before the site must not establish it by vacuity.
-    let bad = program(source, &shadow.replace("[65]", "[65, 66, 67]"));
     reject(
-        cli(bad.path(), &["check", "main.lang"]),
+        cli(inside.path(), &["check", "main.lang"]),
         "P002",
         "invalid foreign shadow",
     );
@@ -275,7 +284,31 @@ fn the_os_binding_automatically_supplies_its_process_shadow() {
     let list = accept(cli(temp.path(), &["proof", "list", "main.lang"]));
     assert!(list.contains("some_os_pid (trusted:"), "{list}");
     accept(cli(temp.path(), &["check", "main.lang"]));
+    let cached = proofs::configured(temp.path(), &["check", "main.lang"], |cmd| {
+        cmd.env("SOME_PROOF_TRACE", "1");
+    });
+    let log = String::from_utf8_lossy(&cached.stderr).into_owned();
+    accept(cached);
+    assert!(log.contains("proof: reused "), "{log}");
     reopen(temp.path());
+
+    // An entry override also changes the proposition when the assertion
+    // source and the proof file stay byte-for-byte identical.
+    let shadow = temp.path().join("main.ffi.lean");
+    fs::write(
+        &shadow,
+        r#"import SomeLang
+def anyProcess : SomeLang.FFI.Shadow [] (.int .u32) := .unknown
+some_lang refine "some_os_pid" using anyProcess
+"#,
+    )
+    .unwrap();
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "assertionFailed",
+    );
+    fs::remove_file(&shadow).unwrap();
 
     // A caller can remove an SDK assumption without editing the SDK.
     fs::write(
@@ -293,6 +326,30 @@ some_lang refine "some_os_pid" using anyPid"#,
         "P002",
         "assertionFailed",
     );
+}
+
+#[test]
+fn selecting_a_foreign_graph_exposes_its_mir_without_executing_c() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("input.lang"),
+        r#"extern "C" fn reply() -> i32;
+           fn read() -> i32 { unsafe { reply() } }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("inspect.lean"),
+        r#"import SomeLang
+some_lang program from "input.lang" function "read"
+#guard program.bodies.any fun b => b.blocks.any fun block =>
+  match block.term with
+  | .external decl => decl.symbol == "reply"
+  | _ => false
+"#,
+    )
+    .unwrap();
+    accept(cli(dir, &["check", "inspect.lean"]));
 }
 
 #[test]
@@ -538,31 +595,50 @@ fn a_terminal_output_call_does_not_block_the_proof_or_disappear_at_run_time() {
     );
     let dir = temp.path();
     let list = accept(cli(dir, &["proof", "list", "main.lang"]));
-    assert!(list.contains("assertion prefix"), "{list}");
+    assert!(!list.contains("assertion prefix"), "{list}");
+    assert!(list.contains("deferred  main.assertion0_proof"), "{list}");
+    assert!(list.contains("sl_std_fd_write (trusted:"), "{list}");
     assert_eq!(accept(cli(dir, &["run", "main.lang"])), "done\n");
     reopen(dir);
 }
 
 #[test]
-fn a_terminal_call_cannot_hide_a_later_visit_or_a_bad_refinement() {
-    let temp = program(
-        r#"extern "C" fn finish() -> void;
-        extern "C" fn other() -> void;
-        fn main() -> void {
-            proof_assert(true);
-            unsafe { finish(); other(); }
-        }"#,
-        r#"
+fn a_stopping_shadow_matters_only_during_evaluation() {
+    let shadow = r#"
 def invalid : SomeLang.FFI.Shadow [] .unit where
   run _ _ := .invalid
-some_lang refine "finish" using invalid"#,
-    );
+some_lang refine "finish" using invalid"#;
+    let check = |statements: &str, handler: &str| {
+        let temp = program(
+            &format!(
+                r#"extern "C" fn finish() -> void;
+                fn main() -> void {{ {statements} }}"#
+            ),
+            handler,
+        );
+        cli(temp.path(), &["check", "main.lang"])
+    };
+    accept(check("unsafe { finish(); } proof_assert(false);", shadow));
+    accept(check("proof_assert(1 < 2); unsafe { finish(); }", shadow));
     reject(
-        cli(temp.path(), &["check", "main.lang"]),
+        check("proof_assert({ unsafe { finish(); } true });", shadow),
         "P002",
         "invalid foreign shadow",
     );
+    // Only one reply needs to reach the false assertion.
+    let partial = shadow.replace(
+        "run _ _ := .invalid",
+        "run _ s := if s.flag then .invalid else .ret .unit",
+    );
+    reject(
+        check("unsafe { finish(); } proof_assert(false);", &partial),
+        "P002",
+        "assertionFailed",
+    );
+}
 
+#[test]
+fn a_call_cannot_hide_a_later_visit() {
     let temp = program(
         r#"extern "C" fn observe() -> void;
         fn main() -> void {

@@ -5,7 +5,7 @@ import SomeLang.Runtime.Extensions
 
 namespace SomeLang.Runtime
 
-private def destination? : Op → Option Place
+def destination? : Op → Option Place
   | .constant _ p | .copy _ p | .move _ p | .borrow _ _ p | .construct _ _ p
   | .unary _ _ p | .binary _ _ _ p | .convert _ _ p => some p
   | _ => none
@@ -46,7 +46,10 @@ def operation (hooks : Hooks) (op : Op) : Eval Unit := do
   | .proofStart _ => pure ()
   | .proofAssert site arg =>
     unless ← condition arg do throw (.assertionFailed site)
-  advance
+  -- A destructor suspends the instruction that triggered it. Commit the
+  -- new program point only after cleanup and any staged store complete.
+  if (← top).work.isEmpty then advance
+  else updateTop fun f => { f with work := f.work ++ [.advance] }
 
 def terminator (hooks : Hooks) : Term → Eval Unit
   | .goto next => jump next
@@ -77,10 +80,14 @@ def terminator (hooks : Hooks) : Term → Eval Unit
 
 def transition (hooks : Hooks) : Eval Unit := do
   let f ← top
-  if f.work.isEmpty then
-    if let some op := (← get).currentOp? then operation hooks op
-    else if let some term := (← get).currentTerm? then terminator hooks term
-    else throw .invalidPoint
+  unless f.work.isEmpty do
+    unless ← flush hooks do return
+    -- Cleanup can finish a staged operation or prepare a destination
+    -- for the instruction that is still waiting at the same point.
+    if (← top).point != f.point then return
+  if let some op := (← get).currentOp? then operation hooks op
+  else if let some term := (← get).currentTerm? then terminator hooks term
+  else throw .invalidPoint
   if (← get).stack.head?.any (fun g => g.id == f.id && !g.work.isEmpty) then
     let _ ← flush hooks
 
@@ -92,8 +99,9 @@ private def enter (args : List Value) : Eval Unit := do
   let mut inputs := []
   for id in params, input in args do
     let c ← cell id
-    unless c.ty == input.ty && decide input.valid && input.matchesLayout p.layouts false do
-      throw .badArguments
+    -- Resolve the concrete shape before branching on symbolic scalar ranges.
+    unless c.ty == input.ty && input.matchesLayout p.layouts false do throw .badArguments
+    unless decide input.valid do throw .badArguments
     let value ← materialize c.allocation input
     put id value
     if let .ref r := value then
@@ -134,6 +142,19 @@ def run : Nat → Status → Status
   | 0, s => s
   | _ + 1, .stopped out => .stopped out
   | n + 1, .running s => run n (step s)
+
+@[simp] theorem run_stopped (n : Nat) (out : Outcome) :
+    run n (.stopped out) = .stopped out := by
+  cases n <;> rfl
+
+theorem run_add (n m : Nat) (status : Status) :
+    run (n + m) status = run m (run n status) := by
+  induction n generalizing status with
+  | zero => rw [Nat.zero_add, run]
+  | succ n ih =>
+    cases status with
+    | stopped => simp
+    | running => rw [Nat.succ_add, run, run, ih]
 
 def execute (p : Program) (args : List Value) (fuel : Nat) : Status :=
   run fuel (init p args)

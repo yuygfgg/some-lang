@@ -37,9 +37,6 @@ pub enum Nat {}
 pub enum Ty {}
 pub enum NumTy {}
 pub enum Place {}
-pub enum Address {}
-pub enum Region {}
-pub enum Loan {}
 pub enum Projection {}
 pub enum Fields {}
 pub enum Layout {}
@@ -62,8 +59,8 @@ pub enum Location {}
 pub enum BodyInfo {}
 pub enum LayoutInfo {}
 pub enum VariantName {}
-pub enum Capture {}
 pub enum Binding {}
+pub enum ImportArtifact {}
 pub enum Session {}
 pub enum Templates {}
 pub struct IoResult<T>(PhantomData<T>);
@@ -311,9 +308,10 @@ constructors! {
     ffi_body(symbol: Owned<String>, signature: Owned<FfiSignature>, callbacks: List<(Nat, Vec<Nat>)>, args: List<Ty>, ret: Owned<Ty>) -> Body;
     imports(text: Owned<String>) -> IoResult<String>;
     runtime_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>, body: Owned<Nat>) -> Binding;
-    import_artifact(module: Owned<String>, path: Owned<String>) -> (String, String);
-    start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
-    start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<(String, String)>) -> IoResult<Session>;
+    import_artifact(module: Owned<String>, path: Owned<String>, automatic: u8) -> ImportArtifact;
+    certificate_key(bindings: List<Binding>) -> String;
+    start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>, certificate: Owned<String>) -> IoResult<Session>;
+    start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>) -> IoResult<Session>;
     source_note(location: Owned<String>, source: Owned<String>) -> (String, String);
     templates(session: Owned<Session>, notes: List<(String, String)>, listing: u8, write: u8) -> IoResult<Templates>;
     template_text(templates: Owned<Templates>) -> String;
@@ -322,7 +320,7 @@ constructors! {
     request_entry(file: Owned<Session>) -> String;
     request_selector(file: Owned<Session>) -> String;
     bind_file(file: Owned<Session>, image: Owned<Image>) -> IoResult<Session>;
-    finish_file(file: Owned<Session>, output: Owned<String>) -> IoResult<String>;
+    finish_file(file: Owned<Session>, output: Owned<String>, certificate: Owned<String>) -> IoResult<String>;
     nat(n: usize) -> Nat;
     proof_start(site: Owned<Nat>) -> Op;
     proof_assert(site: Owned<Nat>, condition: Owned<Operand>) -> Op;
@@ -340,19 +338,8 @@ constructors! {
     operand_local(slot: Owned<Nat>) -> Operand;
     operand_constant(value: Owned<Value>) -> Operand;
     type_ref(mode: Tag<RefMode>, target: Owned<Ty>, slice: u8) -> Ty;
-    address(base: Owned<Nat>, path: List<Nat>) -> Address;
-    cell_region(address: Owned<Address>) -> Region;
-    array_region(address: Owned<Address>) -> Region;
-    slice_region(address: Owned<Address>, start: Owned<Nat>, length: Owned<Nat>) -> Region;
-    root_loan(region: Owned<Region>, mode: Tag<RefMode>) -> Loan;
-    child_loan(region: Owned<Region>, mode: Tag<RefMode>, parent: Owned<Loan>) -> Loan;
-    borrowed(ty: Owned<Ty>, loan: Owned<Loan>) -> Value;
-    frozen(value: Owned<Value>) -> Value;
-    buffer(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
     type_array(element: Owned<Ty>) -> Ty;
     type_box(payload: Owned<Ty>) -> Ty;
-    value_array(element: Owned<Ty>, capacity: Owned<Nat>, fields: Owned<Fields>) -> Value;
-    value_box(payload: Owned<Ty>, fields: Owned<Fields>) -> Value;
     frozen_slice(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
     projection_slice(start: Owned<Option<Nat>>, end: Owned<Option<Nat>>) -> Projection;
     borrow(mode: Tag<RefMode>, src: Owned<Place>, dst: Owned<Place>) -> Op;
@@ -371,8 +358,6 @@ constructors! {
     projection_variant(tag: Owned<Nat>, i: Owned<Nat>) -> Projection;
     place(base: Owned<Nat>, path: List<Projection>) -> Place;
     tag(id: Owned<Nat>) -> Option<Nat>;
-    value_aggregate(layout: Owned<Nat>, tag: Owned<Option<Nat>>, fields: Owned<Fields>) -> Value;
-    fields_vacant(tail: Owned<Fields>) -> Fields;
     fields_present(value: Owned<Value>,tail: Owned<Fields>) -> Fields;
     construct(tag: Owned<Option<Nat>>, fields: List<Operand>, dst: Owned<Place>) -> Op;
     switch_tag(value: Owned<Place>, targets: List<(Nat,Nat)>) -> Term;
@@ -425,12 +410,14 @@ constructors! {
     layout_info(name: Owned<String>, description: Owned<String>, fields: List<String>) -> LayoutInfo;
     capture(bodies: List<Body>, infos: List<BodyInfo>, layouts: List<Layout>, names: List<LayoutInfo>, variants: List<VariantName>,
         destructors: List<(Ty,Nat)>, resources: List<(Nat,Resource)>, tags: Owned<Tags>) -> Image;
-    sequential(image: Owned<Image>) -> IoResult<Capture>;
 }
 
 #[cfg(test)]
 constructors! {
-    compare_runtime(image: Owned<Image>, args: Owned<Arguments>, fuel: Owned<Nat>, result: Owned<Comparison>) -> IoResult<String>;
+    value_array(element: Owned<Ty>, capacity: Owned<Nat>, fields: Owned<Fields>) -> Value;
+    value_box(payload: Owned<Ty>, fields: Owned<Fields>) -> Value;
+    value_aggregate(layout: Owned<Nat>, tag: Owned<Option<Nat>>, fields: Owned<Fields>) -> Value;
+    fields_vacant(tail: Owned<Fields>) -> Fields;
     value_arguments(args: List<Value>) -> Arguments;
     unique(value: Owned<Value>) -> Value;
     unique_slice(element: Owned<Ty>, fields: Owned<Fields>) -> Value;
@@ -496,10 +483,9 @@ pub fn builtin(kind: IntrinsicKind) -> Result<Tag<IntrinsicKind>, String> {
     )
 }
 
-pub enum Slot {}
+pub enum Cell {}
 pub enum Frame {}
-pub enum Caller {}
-pub enum Status {}
+pub enum Snapshot {}
 pub enum Arguments {}
 pub enum Cursor {}
 pub enum ValueArray {}
@@ -520,8 +506,16 @@ enumeration!(
 );
 
 constants! {
-    dead: Slot;
-    vacant: Slot;
+    dead: Cell;
+    vacant: Cell;
+    generator_cell: Cell;
+    task_cell: Cell;
+    task_group_cell: Cell;
+    atomic_cell: Cell;
+    shared_cell: Cell;
+    claim_cell: Cell;
+    matrix_cell: Cell;
+    row_view_cell: Cell;
 }
 
 extern "C" {
@@ -561,18 +555,25 @@ impl Owned<Value> {
 }
 
 constructors! {
-    present(value: Owned<Value>) -> Slot;
-    frame(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, locals: List<Slot>) -> Frame;
-    caller(frame: Owned<Frame>, dst: Owned<Nat>, next: Owned<Nat>, writes: List<Loan>) -> Caller;
-    running(frame: Owned<Frame>, callers: List<Caller>) -> Status;
-    aborted(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, why: Tag<AbortReasonKind>) -> Status;
-    normal_exit(value: Owned<Value>, updates: List<Slot>) -> Status;
-    begin_compare(capture: Owned<Capture>, args: Owned<Arguments>) -> Cursor;
+    scalar_cell(value: Owned<Value>) -> Cell;
+    aggregate_cell(layout: Owned<Nat>, tag: Owned<Option<Nat>>, fields: List<Nat>) -> Cell;
+    array_cell(element: Owned<Ty>, capacity: Owned<Nat>, fields: List<Nat>) -> Cell;
+    box_cell(element: Owned<Ty>, payload: Owned<Nat>) -> Cell;
+    reference_cell(mode: Tag<RefMode>, target: Owned<Nat>) -> Cell;
+    slice_cell(mode: Tag<RefMode>, element: Owned<Ty>, start: Owned<Nat>, fields: List<Nat>) -> Cell;
+    buffer_cell(element: Owned<Ty>, fields: List<Nat>) -> Cell;
+    pointer_cell(bits: u64) -> Cell;
+    frame(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, locals: List<Nat>) -> Frame;
+    continuation(frame: Owned<Frame>, dst: Owned<Nat>, next: Owned<Nat>) -> Frame;
+    running(stack: List<Frame>, updates: List<Cell>, cells: List<Cell>) -> Snapshot;
+    aborted(body: Owned<Nat>, block: Owned<Nat>, op: Owned<Nat>, why: Tag<AbortReasonKind>) -> Snapshot;
+    normal_exit(value: Owned<Cell>, updates: List<Cell>, cells: List<Cell>) -> Snapshot;
+    begin_compare(image: Owned<Image>, args: Owned<Arguments>) -> Cursor;
     inputs(cursor: Owned<Cursor>) -> ValueArray;
     input_fields(value: Owned<Value>) -> ValueArray;
     current(cursor: Owned<Cursor>) -> Comparison;
-    compare_step(cursor: Owned<Cursor>, rust: Owned<Status>) -> Cursor;
-    compare_result(cursor: Owned<Cursor>, rust: Owned<Status>) -> Comparison;
+    compare_step(cursor: Owned<Cursor>, rust: Owned<Snapshot>) -> Cursor;
+    compare_result(cursor: Owned<Cursor>, rust: Owned<Snapshot>) -> Comparison;
 }
 
 pub enum Report {}

@@ -37,7 +37,7 @@ theorem replaceCell_correct (n : Int) (fail : Bool) (hn : IntTy.i64.inRange n) :
 
 theorem repair_correct (n : Int) (fail : Bool) (hn : IntTy.i64.inRange n) :
     Returns repair [.int .i64 n, .bool fail] (.int .i64 (if fail then n else 0)) := by
-  cases fail <;> mir_vcg using [replaceCell_correct]
+  cases fail <;> mir_vcg
 
 -- A moved field leaves a hole in the original record. Its sibling
 -- remains at the same index with the same value.
@@ -52,6 +52,6 @@ theorem consume_correct (n other : Int) (hn : IntTy.i64.inRange n) (ho : IntTy.i
 
 theorem repairField_correct (n other : Int) (hn : IntTy.i64.inRange n) (ho : IntTy.i64.inRange other) :
     Returns repairField [.int .i64 n, .int .i64 other] (.int .i64 n) := by
-  mir_vcg using [consume_correct]
+  mir_vcg
 
 end SomeLang.Examples.Vacancy

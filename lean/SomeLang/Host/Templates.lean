@@ -28,6 +28,7 @@ private def status (env : Environment) (goal : Goal) : String :=
   | some info =>
     if !info.isTheorem || !info.levelParams.isEmpty ||
         !(Kernel.isDefEq env {} info.type goal.proposition matches .ok true) then "conflict"
+    else if (Proof.Inspection.deferred.getState env).any (·.contains goal.name) then "deferred"
     else if (info.value? true).any Expr.hasSorry then "unfinished"
     else "declared"
 
@@ -60,11 +61,16 @@ private def review (source header origin : String) : Option String := Id.run do
   let existing := s.input.inputString.replace "\r" ""
   let mut text := ""
   let mut notices := ""
-  let boundary := s!"End the assertion prefix before calls in entry blocks {s.cuts}."
   if listing then
-    if !s.cuts.isEmpty then text := text ++ boundary ++ "\n"
     for assumption in s.assumptions do
       text := text ++ s!"external  {assumption}\n"
+    if let some first := s.goals.head? then
+      let labels := first.binding.image.sources.map (·.name)
+      let candidates := Proof.VCG.registeredCalls cs.env
+      for source in labels.eraseDups do
+        for (label, theoremName) in candidates do
+          if source == label then
+            text := text ++ s!"candidate  {source}  {theoremName}\n"
   for (goal, (location, source)) in s.goals.zip notes do
     let state := status cs.env goal
     let header := s!"theorem {goal.name} : {goal.label} := by"
@@ -89,7 +95,6 @@ private def review (source header origin : String) : Option String := Id.run do
       throw <| IO.userError "close the namespace before appending proof templates"
     if !s.assumptions.isEmpty then
       let notes := s.assumptions.map fun spec => comment s!"External: {spec}"
-      let notes := if s.cuts.isEmpty then notes else notes ++ [comment boundary]
       text := String.intercalate "\n" notes ++ "\n\n" ++ text
     if !s.state.commands.any (fun cmd => match cmd with
         | `(command| some_lang assertions) => true

@@ -77,12 +77,21 @@ theorem get_returns (x y i : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inR
     (hi : 0 ≤ i ∧ i < 2) :
     Returns get [rows x y, .int .usize i, .int .usize 0] (.int .i64 (if i = 0 then x else y)) := by
   unfold rows row
-  mir_vcg
+  rcases show i = 0 ∨ i = 1 by omega with rfl | rfl <;> mir_vcg
 
-theorem get_outside (x y i j : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y)
-    (hi : IntTy.usize.inRange i) (hj : IntTy.usize.inRange j) (bad : 2 ≤ i ∨ 1 ≤ j) :
+theorem get_past_end (x y i j : Int) (hx : IntTy.i64.inRange x) (hy : IntTy.i64.inRange y)
+    (bad : (i = 2 ∧ j = 0) ∨ ((i = 0 ∨ i = 1) ∧ j = 1)) :
     Aborts get [rows x y, .int .usize i, .int .usize j] .boundsFailure := by
   unfold rows row
-  mir_vcg
+  rcases bad with ⟨rfl, rfl⟩ | ⟨rfl | rfl, rfl⟩ <;> mir_vcg
+
+-- Test both dimensions at the largest unsigned offset.
+open Lean in
+run_cmd do
+  let last : Int := 2^64 - 1
+  for (i, j) in [(last, 0), (0, last), (1, last), (last, last)] do
+    let result := (Runtime.execute get [rows 3 5, .int .usize i, .int .usize j] 256).observe
+    let .stopped (.failed _ (.abort .boundsFailure)) := result
+      | throwError "get failed to reject index ({i}, {j})"
 
 end SomeLang.Examples.Nested

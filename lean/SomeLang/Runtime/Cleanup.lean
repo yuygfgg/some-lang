@@ -15,7 +15,7 @@ private def runDestructor (id body : Nat) (auth : List Nat) : Eval Unit := do
   put dst (.ref r)
   pushFrame f
 
-private def visit (id : Nat) (auth : List Nat) : Eval Unit := do
+def visit (id : Nat) (auth : List Nat) : Eval Unit := do
   let c ← cell id
   if !c.live || c.value.isNone then return
   if (← get).isDropReceiver id then throw .exclusiveConflict
@@ -28,7 +28,7 @@ private def visit (id : Nat) (auth : List Nat) : Eval Unit := do
   if fields.all (fun k => (cells.get? k).any fun part => part.live && part.value.isSome) then
     runDestructor id body auth
 
-private def components (hooks : Hooks) (id : Nat) (auth : List Nat) : Eval Unit := do
+def components (hooks : Hooks) (id : Nat) (auth : List Nat) : Eval Unit := do
   let v ← read id
   unless auth.isEmpty do
     shrink auth ((← footprint .access [id]).erase id)
@@ -41,14 +41,14 @@ private def components (hooks : Hooks) (id : Nat) (auth : List Nat) : Eval Unit 
     | _ => pure ([], [])
   queueRoots roots auth false (.finish id auth :: allocations.map Work.release)
 
-private def finish (id : Nat) : Eval Unit := do
+def finish (id : Nat) : Eval Unit := do
   match ← take id with
   | .ref r => endHolder r.holder
   | .aggregate _ fields =>
     for child in fields do releaseCell child
   | _ => pure ()
 
-def runWork (hooks : Hooks) : Eval Unit := do
+def runWork (hooks : Hooks) : Eval Bool := do
   let item :: rest := (← top).work | throw .invalidPoint
   updateTop fun f => { f with work := rest }
   match item with
@@ -60,16 +60,20 @@ def runWork (hooks : Hooks) : Eval Unit := do
   | .install id value auth => install { cell := id, authority := auth } value
   | .finishTask id result => hooks.finishTask id result
   | .finishGenerator id dst next => hooks.finishGenerator id dst next
+  | .advance => advance
+  | .boundary => return false
+  return true
 
 /-- Structural cleanup belongs to its triggering instruction. The queue can
 visit, inspect and finish each owned cell and release each allocation once.
-A source destructor suspends the queue by pushing a new activation. -/
+A source destructor pushes a new activation. An explicit boundary
+returns control to the scheduler without changing the program point. -/
 def flush (hooks : Hooks) : Eval Bool := do
   let f ← top
   if f.work.isEmpty then return true
   let budget := f.work.length + 3 * (← get).cells.size + (← get).allocations.size
   for _ in [:budget] do
-    runWork hooks
+    unless ← runWork hooks do return false
     let some current := (← get).stack.head? | return false
     if current.id != f.id then return false
     if current.work.isEmpty then return true

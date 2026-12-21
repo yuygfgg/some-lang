@@ -1,4 +1,4 @@
-import SomeLang.Runtime.Assertion
+import SomeLang.Runtime.Assertion.Segment
 import Lean.Elab.Tactic
 
 /-! A bounded scan can certify a nonterminating execution when it finds
@@ -8,43 +8,36 @@ No unfinished evaluation may cross the cut. -/
 namespace SomeLang.Runtime.Assertion
 
 /-- A segment ends at a running state with no pending evaluations. -/
-def segment (body site : Nat) : Nat → List Nat → State → Option State
-  | 0, pending, s => if pending.isEmpty then some s else none
-  | n + 1, pending, s =>
-    if s.extra.ready.toList.isEmpty then
-      match track pending (event body site s none), step s with
-      | some next, .running t => segment body site n next t
-      | _, _ => none
-    else none
+def segment (body site n : Nat) (pending : List Nat) (s : State) : Option State :=
+  match approach body site n pending s with
+  | some ([], t) => some t
+  | _ => none
 
 variable {body site n : Nat} {pending : List Nat} {s cut : State} {choice : Option Nat}
 
+private theorem segment_iff :
+    segment body site n pending s = some cut ↔
+      approach body site n pending s = some ([], cut) := by
+  unfold segment
+  cases approach body site n pending s with
+  | none => simp
+  | some pair =>
+    rcases pair with ⟨_ | _, t⟩ <;> simp
+
 private theorem segment_step (h : segment body site (n + 1) pending s = some cut)
     (legal : LegalChoice s choice) :
-    ∃ next t, track pending (event body site s choice) = some next ∧
+    ∃ next t, track site pending (event body site s choice) = .ok next ∧
       step s choice = .running t ∧ segment body site n next t = some cut := by
-  obtain ⟨c, mem, moved, seen⟩ := cover body site legal
-  rw [segment] at h
-  split at h
-  · rename_i alone
-    have : c = none := by simpa [choices, List.isEmpty_iff.mp alone] using mem
-    subst c
-    rw [moved, seen]
-    split at h
-    · rename_i next t record move
-      exact ⟨next, t, record, move, h⟩
-    · contradiction
-  · contradiction
+  obtain ⟨next, u, seen, moved, remaining⟩ := approach_step (segment_iff.mp h) legal
+  exact ⟨next, u, seen, moved, segment_iff.mpr remaining⟩
 
 private theorem pending_finishes {id : Nat} (h : segment body site n pending s = some cut)
     (active : id ∈ pending) : MustFinish body site id s := by
   induction n generalizing pending s id with
   | zero =>
-    rw [segment] at h
-    split at h
-    · rename_i empty
-      simp [List.isEmpty_iff.mp empty] at active
-    · contradiction
+    rw [segment_iff, approach] at h
+    cases h
+    contradiction
   | succ n ih =>
     apply MustFinish.ofTrack active
     intro choice legal
@@ -59,8 +52,7 @@ theorem Visits.ofCycle {period : Nat} (beforeCut : segment body site n [] s = so
       inv u := by
     cases k with
     | zero =>
-      rw [segment] at h
-      split at h <;> try contradiction
+      rw [segment_iff, approach] at h
       cases h
       exact ⟨_, _, cycle⟩
     | succ => exact ⟨_, _, h⟩
@@ -73,7 +65,6 @@ theorem Visits.ofCycle {period : Nat} (beforeCut : segment body site n [] s = so
   · rintro u choice ⟨_, _, h⟩ legal
     obtain ⟨_, t, record, move, rest⟩ := segment_step h legal
     exact Tracks.accepted ⟨_, record, fun _ owed => ⟨t, move, pending_finishes rest owed⟩⟩
-      (by simp [move, ValidStep])
 
 def cutAfter (p : Program) (body site : Nat) (world : FFI.World) (steps : Nat) : Option State :=
   match init p [] world with
@@ -113,9 +104,7 @@ private def suggest (p : Program) (body site : Nat) (world : FFI.World) (fuel : 
         candidate := some (previous, i - previous - 1)
       seen := (s.point, i) :: seen
     if i == fuel then break
-    unless s.extra.ready.toList.isEmpty do return none
-    let some next := track pending (event body site s none) | return none
-    let .running t := step s | return none
+    let some (next, t) := approach body site 1 pending s | return none
     pending := next
     s := t
   return candidate

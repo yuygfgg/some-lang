@@ -54,6 +54,32 @@ def callClosure (callee : Place) (targets : List Nat) (args : List Operand)
 def enqueue (items : List Work) : Eval Unit :=
   updateTop fun f => { f with work := items ++ f.work }
 
+-- Several handles in one cleanup can release the last reference together.
+-- Inspect every shared payload here. The ownership walk still follows
+-- only the last handle when it checks permissions.
+private def cleanupChildren (s : State) : Datum → List Nat
+  | .handle .shared key => (s.extra.packages.get? key).toList.map (·.payload)
+  | value => children s .owned value
+
+private def enqueueFresh (work : List Nat × NatIndex Unit) (id : Nat) : List Nat × NatIndex Unit :=
+  if work.2.contains id then work else (id :: work.1, work.2.insert id ())
+
+def hasUserCleanup (roots : List Nat) : Eval Bool := do
+  let s ← get
+  if s.program.destructors.isEmpty then return false
+  -- Each cell enters the worklist at most once, even in a shared cycle.
+  let mut work := roots.foldl enqueueFresh ([], ∅)
+  for _ in [:s.cells.size] do
+    let (id :: rest, seen) := work | return false
+    work := (rest, seen)
+    let c ← cell id
+    unless c.live do continue
+    let some value := c.value | continue
+    if (s.program.destructors.lookup c.ty).isSome then return true
+    work := (cleanupChildren s value).foldl enqueueFresh work
+  unless work.1.isEmpty do throw .permissionInvariant
+  return false
+
 private def topological :
     Nat → List Nat → List (Nat × Nat) → Except Fault (List Nat)
   | _, roots, [] => .ok roots

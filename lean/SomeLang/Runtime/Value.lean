@@ -97,6 +97,8 @@ inductive Work where
   | install (cell : Nat) (value : Datum) (authority : List Nat := [])
   | finishTask (id result : Nat)
   | finishGenerator (id dst next : Nat)
+  | advance
+  | boundary
   deriving Repr, BEq, Inhabited
 
 structure Frame where

@@ -112,7 +112,7 @@ def joinTask (args : List Operand) (dst next : Nat) : Eval Unit := do
   jump next
 
 /-- The handle retains the return cell until join. A grouped task has
-no result recipient, so it drops the return cell with its environment. -/
+no result recipient, so it drops its result after the environment. -/
 def returnTask (id : Nat) : Eval Unit := do
   let f ← top
   unless f.id == id && id == (← currentTask) do throw .invalidIdentity
@@ -122,10 +122,14 @@ def returnTask (id : Nat) : Eval Unit := do
   let result ← localCell (← bodyAt f.body).returnLocal
   let c ← cell result
   if c.ty != .unit && c.value.isNone then throw .uninitialized
+  -- Local destructors run before the environment's destructor. Otherwise
+  -- the locals stay visible until the task releases the activation.
+  let locals := f.locals.toList.erase result
+  let roots := if ← hasUserCleanup locals then env :: locals else locals ++ [env]
   let roots := match task.completion with
-    | .group _ => f.locals.toList
-    | _ => f.locals.toList.erase result
-  scheduleCleanup (env :: roots) [.finishTask id result]
+    | .group _ => result :: roots
+    | _ => roots
+  scheduleCleanup roots [.finishTask id result]
 
 def finishTask (id result : Nat) : Eval Unit := do
   let frame ← popFrame

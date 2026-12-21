@@ -1,25 +1,14 @@
 import Examples.Reverse
-import SomeLang.Audit
+import SomeLang.Runtime
 
-/-! Check the contracts and compare updates on binary data of both parities. -/
+/-! Check actual runtime updates for both parities and every window of a small slice. -/
 
-open Lean SomeLang SomeLang.Proof SomeLang.Examples.Contracts.Algorithm SomeLang.Examples.Reverse
-
-#check_mir_proof reverseBytes_correct :
-  ∀ xs : List UInt8, IntTy.usize.inRange xs.length → ∀ layouts : List Layout,
-    Returns {reverseBytes with layouts} [.uniqueSlice (.int .u8) (.bytes xs)] .unit
-      [.present (.buffer (.int .u8) (.bytes xs.reverse))]
-
-#check_mir_proof window_correct :
-  ∀ (xs : List UInt8) (start stop : Int), IntTy.usize.inRange xs.length →
-    0 ≤ start ∧ start ≤ stop ∧ stop ≤ xs.length →
-      Returns window [.uniqueSlice (.int .u8) (.bytes xs), .int .usize start, .int .usize stop]
-        .unit [.present (.buffer (.int .u8) (.bytes (reverseWindow xs start.toNat stop.toNat)))]
+open Lean SomeLang SomeLang.Examples.Contracts.Algorithm SomeLang.Examples.Reverse
 
 run_cmd do
   for n in [0:33] do
     let xs := (List.range n).map fun i => UInt8.ofNat (57 * i + 127 * n)
-    let result := execute reverseBytes [.uniqueSlice (.int .u8) (.bytes xs)] 10000
+    let result := (Runtime.execute reverseBytes [.uniqueSlice (.int .u8) (.bytes xs)] 10000).observe
     unless result == .stopped (.returned .unit [.present (.buffer (.int .u8) (.bytes xs.reverse))]) do
       throwError "unexpected reversal of {n} bytes"
 
@@ -27,8 +16,8 @@ run_cmd do
   -- Include empty windows at both ends, reversed bounds and overruns.
   for start in [0:xs.length + 2] do
     for stop in [0:xs.length + 2] do
-      let result := execute window
-        [.uniqueSlice (.int .u8) (.bytes xs), .int .usize start, .int .usize stop] 10000
+      let result := (Runtime.execute window
+        [.uniqueSlice (.int .u8) (.bytes xs), .int .usize start, .int .usize stop] 10000).observe
       if start ≤ stop ∧ stop ≤ xs.length then
         let expected := Slot.present (.buffer (.int .u8) (.bytes (reverseWindow xs start stop)))
         unless result == .stopped (.returned .unit [expected]) do
