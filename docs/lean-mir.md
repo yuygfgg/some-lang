@@ -1,12 +1,16 @@
 # Program proofs over MIR with Lean
 
-For every `proof_assert(expr)`, the compiler starts at the **selected
+For every required `proof_assert(expr)`, the proof starts at the **selected
 executable entry**. Each time the program reaches the site, `expr` must
 finish with `true` in the same invocation. This rule applies to ordinary
 functions, generic instances, closures and tasks.
 
 The compiler generates a Lean proposition from the finalized MIR and
 checks the proof before running either interpreter or emitting LLVM code.
+Standalone sources require these proofs. In a project, select the
+[entries and packages to check](cli.md#select-proofs-for-an-entry).
+Skipping a dependency's proof obligations leaves its instructions,
+including its runtime assertions, in the caller's MIR.
 Use a [separate function contract](#prove-a-separate-function-contract)
 to specify a property for inputs the current program never supplies.
 
@@ -178,6 +182,26 @@ every finite prefix of legal choices. A pending assertion must succeed
 under every weakly fair continuation. It must also succeed if the
 default scheduler takes over after any finite prefix.
 
+`some_auto` can [slice an assertion proof](../lean/SomeLang/Proof/Assertion/Slice.lean).
+It follows the dependencies of the selected result backward through MIR.
+For an unused calculation, the proof can quantify over every replacement
+result. It retains the operand reads, destination effects, cleanup and
+scheduling. An incorrect dependency estimate can make this stronger
+claim fail. In that case the tactic retries the precise operations.
+If a wrapper forwards a result, the analysis follows the caller's return
+slot until it finds a use or a discarded value.
+Use `mir_slice` to run only the built-in slice rules and a bounded scan
+without case splits.
+
+After a result, a [control-flow invariant](../lean/SomeLang/Runtime/Assertion/Suffix.lean)
+can exclude every future visit. The same check applies when a branch
+skips the assertion block. It checks the actual stack and the possible
+targets of calls, callbacks and destructors. An edge back to the site
+prevents this shortcut. If one branch satisfies the invariant, the tactic
+can check the other branch for every guard value. The [branch rule](../lean/SomeLang/Runtime/Assertion/Branch.lean)
+preserves the guard read and the jump. Unsupported transitions, including
+task and generator transfers, use the ordinary search.
+
 `mir_assert` searches legal schedules. The default bound is 256 steps
 per path or 1,536 for a goal that quantifies over external oracles. The `AssertionHoldsAt.ofScan` rule
 requires each path to stop with no pending evaluation of the selected site.
@@ -217,8 +241,8 @@ Induction on the remaining increments proves the assertion at every visit.
 | [Task](../lean/Tests/assertions/task.lean) | The proof includes the cases where the parent waits and where the child finishes first. |
 
 Use the same executable entry for template generation and verification.
-The graph can contain a call in an unreachable branch. The corresponding
-site still needs a theorem. If a body has no concrete instance in the
+The graph can contain a call in an unreachable branch. A site in a
+checked module still needs a theorem. If a body has no concrete instance in the
 graph, the compiler reports `P002`. A library that contains assertions
 also needs a calling program. A library with only explicit function
 contracts can use `some-lang check lib.lean` without an executable entry.
@@ -402,6 +426,15 @@ exits. The tactic can use it only when no evaluation is pending.
 A wait or abort during the evaluation of the assertion still requires
 a proof of completion.
 
+A [`FrameSummary`](../lean/SomeLang/Runtime/Assertion/Frame.lean) can
+describe a family of possible successors. Its checker receives the
+current body index and the full runtime state. Its theorem must cover
+all visits from that state if the caller proves the continuation for
+every running successor in the family. The rule requires an inhabited
+result type and no pending evaluation. A library can register the
+theorem under the source name of the body that contains the instruction.
+See the [example with an abstract reply](../lean/Tests/Slice.lean).
+
 An entry theorem can leave premises of the form
 `∀ ..., Runtime.Assertion.Continuation body site pending state`.
 The tactic introduces the arguments and checks the remaining instructions
@@ -414,9 +447,42 @@ Use `some_auto using [myTheorem]` to try a theorem first.
 Use `set_option trace.some_auto true in` before a theorem to inspect
 candidate selection. Use `mir_assert` for a scan without summaries.
 
+### Publish library theorems
+
+An exported source module can provide checked theorems to its clients.
+For example, suppose package `gauges` exports `gauge = "src/gauge.lang"`.
+The following files serve different purposes.
+
+| File | Use |
+| --- | --- |
+| `src/gauge.lean` | Check assertions and other theorems when the entry selects this package. A file with only independent theorems can also be imported as `SomeLang.Packages.gauge`. |
+| `src/Proof/Calls.lean` | Import reusable declarations with `import SomeLang.Packages.gauge.Calls`. |
+| `src/Proof/Auto/read.lean` | Supply automatic theorems for a concrete call to `read` defined in the exported source. |
+| `src/gauge.ffi.lean` | Supply trusted foreign assumptions for calls used in an assertion proof. |
+
+Put reusable theorems in `Proof/` when the companion also depends on
+a particular executable. A provider can import `SomeLang.Packages.gauge.Calls`
+and register a theorem with `@[some_contract "gauge::read"]`. The label
+uses the source file stem. The import uses the export name. For a nested
+export such as `sensors/gauge`, use `SomeLang.Packages.sensors.gauge`.
+The caller's source alias affects neither name.
+
+Use `some-lang proof list --entry app` in the client to see candidates and
+foreign assumptions. The compiler checks automatic providers and their
+imports on demand. It stores their objects in `.some-build/lean` beside
+the caller. A provider cannot install a foreign refinement, even through
+an import. Disable automatic imports with `reuse_dependencies = false`
+or select a list of dependency keys. Explicit imports remain available.
+
+Selecting a package in `check_dependencies` checks its own assertions
+against the client's program. It does not transfer the result of the
+library's test CLI to a new caller. See the
+[package tests](../tests/proof_targets.rs) for both cases.
+
 ### Use the SDK sorting proofs
 
-When an assertion's graph contains an SDK function, the compiler checks
+With automatic SDK imports enabled, the compiler checks the assertion's graph
+for SDK functions. For each such function, it looks
 for `Proof/Auto/<function>.lean` beside the SDK source. It loads the
 matching module and its dependencies. A local function with the same
 name cannot select that module. The compiler rejects automatic proof

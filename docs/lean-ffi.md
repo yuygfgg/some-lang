@@ -3,6 +3,10 @@
 A [proof assertion](lean-mir.md) covers every visit from the selected
 executable entry. A visit must finish with `true` in the same invocation.
 The proof covers all legal schedules and all permitted external replies.
+When [entry proof checking](cli.md#select-proofs-for-an-entry) is disabled,
+normal builds skip shadow files. A checked assertion still uses shadows
+from the declarations it calls, even when `reuse_dependencies = false`
+or the dependency's own assertions are outside the checking scope.
 
 | Input | Consumer | Purpose |
 | --- | --- | --- |
@@ -397,7 +401,20 @@ An optional `FFI.ScalarReplies` certificate states that a shadow
 returns a legal scalar without writes or callbacks on valid input.
 The runtime still executes the call and validates the response.
 
-`some_auto` uses a bounded scan and splits symbolic choices. The
+When no visit is pending and only one task can run, an external stop
+or wait ends the path. The [response rule](../lean/SomeLang/Runtime/Assertion/Respond.lean)
+checks the responding path with the selected shadow. It keeps the
+sample, buffer writes, callbacks, history and future oracle choices.
+
+For an unused reply, the [read-only rule](../lean/SomeLang/Runtime/Assertion/ExternalFrame.lean)
+can cover all possible return values without evaluating the shadow.
+The declaration must have no writable buffer or callback target. The
+rule still records the argument snapshots and the replacement reply.
+A later shadow can read this history. If that shadow needs an exact
+reply, `some_auto` can retry with the original call. These rules cannot
+assume that a call inside a pending assertion finishes.
+
+`some_auto` uses a bounded scan and splits remaining symbolic choices. The
 [external scan](../lean/SomeLang/Proof/Assertion/External.lean) uses
 classical choice to select a counterexample if one exists. A proof for
 that selection rules out every counterexample. Large I/O

@@ -408,18 +408,21 @@ restriction depends on line breaks.
 ### Proof assertions
 
 `proof_assert(expr)` takes one Boolean expression and has type `void`.
-The compiler generates a [Lean proposition](lean-mir.md) for this site.
+When the [entry requires proofs](cli.md#select-proofs-for-an-entry)
+for this module, the compiler generates a [Lean proposition](lean-mir.md).
 Each visit from the selected executable entry must finish with `true`
 in the same invocation. The proof covers every legal task schedule and
 every [external reply](lean-ffi.md) that the program permits. A caller
 can restrict which arguments reach the site. Use an explicit Lean
 function contract to cover inputs that the program never supplies.
-Supply a Lean proof in the file next to the source module. A missing or
-invalid proof prevents execution and native code generation.
+Supply each required Lean proof in the file next to the source module.
+A missing or invalid required proof prevents execution and native code
+generation. Standalone source files require proofs by default.
 
 An assertion follows the normal evaluation and ownership rules. The
 expression can call functions, move values and update state. Each visit
 evaluates the expression once. Boolean operands still short-circuit.
+A false result aborts execution even when proof checking is disabled.
 
 ## 5. Functions, Calls, and Borrow Contracts
 

@@ -1,10 +1,11 @@
 import SomeLang.Proof.Tactic.Contracts
 import SomeLang.Proof.Tactic.Execute
 import SomeLang.Proof.Assertion.Inputs
+import SomeLang.Proof.Assertion.Slice
 
 /-!
-Every assertion tactic proves the same runtime proposition. Use a call
-summary only when its theorem justifies the next full runtime state.
+Every assertion tactic proves the same runtime proposition. Shortcuts
+must cover all further visits and all unfinished evaluations.
 -/
 
 namespace SomeLang.Proof
@@ -21,10 +22,10 @@ private def scanBudget (target : Expr) (requested : Option NumLit) : Nat :=
   | some n => n.getNat
   | none => if target.isAppOf ``Runtime.AssertionHoldsWith then 1536 else 256
 
--- Return a concrete counterexample or bound failure to the caller.
--- A checker that cannot reduce raises an exception and permits a retry.
+-- The fast pass can discharge a symbolic guard from the context. Leave
+-- all case splits to the ordinary search on precise states.
 private def checkScan (goal : MVarId) (p body site world shortcut : Expr)
-    (fuel : Nat) (external : Bool) : TacticM (Option Expr) := do
+    (fuel : Nat) (external fast : Bool) : TacticM (Option Expr) := do
   let symbolic ← Inputs.introduceInputs shortcut fuel
   unless symbolic do
     let rule := mkApp6 (mkConst ``Runtime.AssertionHoldsAt.ofScanWith)
@@ -36,8 +37,8 @@ private def checkScan (goal : MVarId) (p body site world shortcut : Expr)
     let [] ← evalTacticAt (← `(tactic| rfl)) present
       | throwError "the selected assertion has no start in this body"
     replaceMainGoal [scan]
-  if external || symbolic then
-    External.verifyScan p world external symbolic
+  if symbolic || (external && !fast) then
+    External.verifyScan p world (external && !fast) symbolic (split := !fast)
     return none
   let scan ← getMainGoal
   -- Inspect the same equation that the kernel will check for reflexivity.
@@ -53,24 +54,45 @@ private def checkScan (goal : MVarId) (p body site world shortcut : Expr)
     | throwError "the runtime scan needs a symbolic proof"
   return some issue
 
--- Retry on a stuck checker. A concrete failure is already conclusive.
--- More summaries can help a scan that ran out of caller steps.
-private def trySummaries (body site : Expr) (run : Expr → TacticM (Option Expr)) :
-    List Expr → TacticM (Option Expr)
-  | [] => run (mkApp2 (mkConst ``Runtime.Assertion.Shortcut.none) body site)
+-- Keep a failed precise summary's diagnostic. An abstract result can
+-- fail on a path that the original program cannot take.
+private def trySummaries (run : List Expr → TacticM (Option Expr)) :
+    List (List Expr) → TacticM (Option Expr)
+  | [] => run []
   | rules :: rest => do
     let saved ← saveState
     try
-      let some issue ← withoutRecover <| run (mkApp3 (mkConst ``Runtime.Assertion.calls) rules body site)
-        | return none
-      if rest.isEmpty || !(← External.reduce issue).isAppOf ``Runtime.Assertion.Issue.exhausted then
+      let some issue ← withoutRecover <| run rules | return none
+      if !rules.any (·.isAppOf ``Runtime.Assertion.Rule.ofFrame) &&
+          (rest.isEmpty || !(← External.reduce issue).isAppOf ``Runtime.Assertion.Issue.exhausted) then
         return some issue
     catch err =>
       trace[some_auto] "call summaries did not close the goal: {err.toMessageData}"
     saved.restore
-    trySummaries body site run rest
+    trySummaries run rest
 
-private def runtimeAssertion (target : Expr) (fuel : Nat) (rules : List Expr) : TacticM Unit := do
+private inductive Strategy where
+  | scan | slice | auto
+
+private def shortcut (p body site : Expr) (tail fast : Bool) (rules : List Expr) :
+    MetaM Expr := do
+  if !tail && !fast && rules.isEmpty then
+    return mkApp2 (mkConst ``Runtime.Assertion.Shortcut.none) body site
+  let mut choices ← if fast then pure (mkApp3 (mkConst ``Slice.frames) p body site)
+    else mkListLit (mkConst ``Runtime.Assertion.Rule) []
+  if tail then
+    choices ← mkAppM ``List.cons #[mkApp (mkConst ``Runtime.Assertion.Suffix.rule) p, choices]
+  for rule in rules.reverse do choices ← mkAppM ``List.cons #[rule, choices]
+  return mkApp3 (mkConst ``Runtime.Assertion.calls) choices body site
+
+-- Opaque program data can prevent the heuristic from reducing. It must
+-- never prevent a registered or hand-written proof from applying.
+private def proposed (test : Expr) : MetaM Bool := do
+  let .ok value := Kernel.whnf (← getEnv) (← getLCtx) test | return false
+  return value.isConstOf ``Bool.true
+
+private def runtimeAssertion (target : Expr) (fuel : Nat) (rules : VCG.CallRules)
+    (strategy : Strategy) : TacticM Unit := do
   unless runtimeGoal target do throwError "expected a runtime assertion"
   let initial ← saveState
   let external := target.isAppOf ``Runtime.AssertionHoldsWith
@@ -79,8 +101,32 @@ private def runtimeAssertion (target : Expr) (fuel : Nat) (rules : List Expr) : 
     let goal ← getMainGoal
     let_expr Runtime.AssertionHoldsAt p body site world := (← instantiateMVars (← whnf (← goal.getType)))
       | throwError "expected a runtime assertion"
-    let run := fun shortcut => checkScan goal p body site world shortcut fuel external
-    let some issue ← trySummaries body site run rules | return
+    let (tail, frames) ← match strategy with
+      | .scan => pure (false, false)
+      | .slice => pure (true, true)
+      | .auto => do
+        let tail ← proposed (mkApp3 (mkConst ``Slice.hasTail) p body site)
+        let frames ← proposed (mkApp4 (mkConst ``Slice.hasFrames) p body site (toExpr external))
+        pure (tail, frames)
+    if tail then trace[some_auto] "checking for a suffix with no later visit"
+    let run := fun fast rules => do
+      let shortcut ← shortcut p body site tail fast rules
+      checkScan goal p body site world shortcut fuel external fast
+    if frames then
+      -- An opaque user summary must not block the built-in frame rules.
+      let candidates := if rules.all.isEmpty then [[]] else [rules.all, []]
+      for candidate in candidates do
+        let saved ← saveState
+        let result ← observing? <| withoutRecover do
+          guard (← run true candidate).isNone
+        if result.isSome then
+          trace[some_auto] "proved the assertion by backward slicing"
+          return
+        saved.restore
+      if let .slice := strategy then
+        throwError "the slice did not close within {fuel} steps. Use `some_auto` to check the original paths"
+      trace[some_auto] "retrying with precise results"
+    let some issue ← trySummaries (run false) rules.alternatives | return
     let issue ← External.reduce issue
     match_expr issue with
     | Runtime.Assertion.Issue.initialization =>
@@ -111,7 +157,15 @@ syntax "mir_assert" (ppSpace colGt &"fuel" num)? : tactic
 elab_rules : tactic
 | `(tactic| mir_assert $[fuel $fuel:num]?) => withMainContext do
   let target ← VCG.contractTarget (← getMainTarget)
-  runtimeAssertion target (scanBudget target fuel) []
+  runtimeAssertion target (scanBudget target fuel) {} .scan
+
+/-- Try the built-in slice rules without splitting symbolic branches. -/
+syntax "mir_slice" (ppSpace colGt &"fuel" num)? : tactic
+
+elab_rules : tactic
+| `(tactic| mir_slice $[fuel $fuel:num]?) => withMainContext do
+  let target ← VCG.contractTarget (← getMainTarget)
+  runtimeAssertion target (scanBudget target fuel) {} .slice
 
 /-- Prefer explicitly supplied theorems, then registered contracts.
 A failed match always leaves the ordinary runtime check available. -/
@@ -130,8 +184,8 @@ elab_rules : tactic
       return ← replaceMainGoal (← VCG.solveVisit (← goal.change target) budget)
     if runtimeGoal target then
       let rules ← VCG.callRules target.getAppArgs[0]! explicit
-      unless rules.isEmpty do Inspection.requireVerification
-      return ← runtimeAssertion target budget rules
+      unless rules.all.isEmpty do Inspection.requireVerification
+      return ← runtimeAssertion target budget rules .auto
     if VCG.resultGoal target then
       replaceMainGoal [← goal.change target]
       return ← evalTactic (← `(tactic| mir_vcg $[fuel $fuel:num]?))

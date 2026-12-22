@@ -40,15 +40,18 @@ private def isShadowModule : Name → Bool
   | .str parent name => parent.getPrefix == `SomeLang.Foreign && name.startsWith "F"
   | _ => false
 
+private def isLibrary (name : Name) : Bool :=
+  (`SomeLang.Std).isPrefixOf name || (`SomeLang.Packages).isPrefixOf name
+
 def isAutoModule : Name → Bool
-  | .str (.str (.str root _) "Auto") _ => root == `SomeLang.Std
+  | .str (.str parent "Auto") _ => isLibrary parent
   | _ => false
 
 private def automatic (m : Import) := isShadowModule m.module || isAutoModule m.module
 
--- A provider can re-export a theorem from another SDK module.
+-- A provider can re-export a theorem from another proof module.
 private partial def addProvider (env : Environment) (seen : NameSet) (m : Name) : NameSet :=
-  if seen.contains m || !(`SomeLang.Std).isPrefixOf m then seen else
+  if seen.contains m || !isLibrary m then seen else
   match env.getModuleIdx? m with
   | none => seen
   | some i => env.header.moduleData[i]!.imports.foldl
@@ -131,7 +134,7 @@ private def snapshot? (env : Environment) : Option ModuleData := do
   let roots := bindings ++ labels
   let defs := dependencies roots fun name => do
     let m ← moduleOf name
-    guard (isShadowModule m || (`SomeLang.Std).isPrefixOf m)
+    guard (isShadowModule m || isLibrary m)
     env.find? name
   let constants := roots ++ defs
   return { (default : ModuleData) with

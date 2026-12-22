@@ -127,7 +127,7 @@ pub(super) fn render(
     const HEADER: &str = "import SomeLang.FFI.Refine\n";
     let fresh = text.trim().is_empty();
     let text = if fresh { HEADER } else { text };
-    let imports = modules::require_imports(&program.sdk, text)?;
+    let imports = modules::require_imports(program, text)?;
     let path = source.with_extension("ffi.lean");
     let session = start(&path, text, "SomeLangShadow", imports)?;
     let (file, _) = program

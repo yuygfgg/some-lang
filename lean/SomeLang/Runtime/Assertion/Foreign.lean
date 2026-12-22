@@ -84,7 +84,7 @@ private theorem Ready.responded (h : r.Ready s) (range : r.result.inRange n)
     Foreign.execute r.decl s = .ok ((), r.returned s n) := by
   obtain ⟨b, body, slot⟩ := h.slot
   unfold handler at respond answer
-  simp only [Foreign.execute, top, get, getThe, MonadStateOf.get, bind, StateT.bind, modify,
+  simp only [Foreign.execute, Foreign.respond, top, get, getThe, MonadStateOf.get, bind, StateT.bind, modify,
     modifyGet, MonadStateOf.modifyGet, StateT.modifyGet, StateT.get, pure, Except.pure,
     Except.bind, StateT.pure, h.stack, List.head?_cons]
   have params := h.params

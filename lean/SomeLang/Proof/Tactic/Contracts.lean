@@ -3,7 +3,7 @@ import SomeLang.Proof.Assertion.External
 import SomeLang.Proof.Result
 import SomeLang.Proof.Tactic.Reduction
 import SomeLang.Runtime.Assertion.Evaluation
-import SomeLang.Runtime.Assertion.Summary
+import SomeLang.Runtime.Assertion.Frame
 import SomeLang.Source
 import Lean.ScopedEnvExtension
 
@@ -66,6 +66,7 @@ private def entry? (type : Expr) : Option (Name × Name) := do
 def callBuilder? (type : Expr) : Option Name :=
   if type.isAppOf ``Summary then some ``Rule.ofSummary
   else if type.isAppOf ``TerminalSummary then some ``Rule.ofTerminal
+  else if type.isAppOf ``FrameSummary then some ``Rule.ofFrame
   else none
 
 private def assertionType (type : Expr) :=
@@ -82,7 +83,7 @@ private def checkContract (name : Name) (source : Option String) : MetaM Key := 
   Audit.checkTheorem name
   if let some label := source then
     unless !label.isEmpty && info.levelParams.isEmpty && namedContract info.type do
-      throwError "a named [some_contract] requires an assertion, Summary or TerminalSummary theorem"
+      throwError "a named [some_contract] requires an assertion, Summary, FrameSummary or TerminalSummary theorem"
     return .call label
   forallTelescope info.type fun _ result => do
     let some (kind, program) := entry? (← contractTarget result)
@@ -213,28 +214,34 @@ def tryEntry (goal : MVarId) (target : Expr) (explicit : Array Expr) (fuel : Nat
     trace[some_auto] "declined {candidate}"
   return false
 
-/-- A single checker avoids a case split on a symbolic call. Try the
-supplied summaries first, then fill in other calls from the registry.
-An opaque explicit checker must not block the registered ones. -/
-def callRules (program : Expr) (explicit : Array Expr) : TacticM (List Expr) := do
-  let mut rules := #[]
+structure CallRules where
+  supplied : List Expr := []
+  registered : List Expr := []
+
+def CallRules.all (rules : CallRules) : List Expr := rules.supplied ++ rules.registered
+
+/-- Try the supplied rules first. An opaque explicit checker must not
+block the registered ones. -/
+def CallRules.alternatives (rules : CallRules) : List (List Expr) :=
+  match rules.supplied, rules.registered with
+  | [], [] => []
+  | [], xs | xs, [] => [xs]
+  | xs, ys => [xs, xs ++ ys, ys]
+
+def callRules (program : Expr) (explicit : Array Expr) : TacticM CallRules := do
+  let mut supplied := #[]
   for h in explicit do
     if let some build := callBuilder? (← inferType h) then
       trace[some_auto] "trying explicit call summary {h}"
-      rules := rules.push (← mkAppM build #[h, toExpr (none : Option Nat)])
-  let supplied := rules.size
+      supplied := supplied.push (← mkAppM build #[h, toExpr (none : Option Nat)])
+  let mut registered := #[]
   let table := contracts.getState (← getEnv)
   unless table.isEmpty do
     for (source, i) in (← bodyNames program).zipIdx do
       for name in table.getD (.call source) [] do
         trace[some_auto] "candidate {name} for {source} (body {i})"
         let some build := callBuilder? (← getConstInfo name).type.consumeMData | continue
-        rules := rules.push (← mkAppM build #[mkConst name, toExpr (some i)])
-  if rules.isEmpty then return []
-  let all ← mkListLit (mkConst ``Rule) rules.toList
-  if supplied == 0 || supplied == rules.size then return [all]
-  let preferred ← mkListLit (mkConst ``Rule) (rules.toList.take supplied)
-  let registered ← mkListLit (mkConst ``Rule) (rules.toList.drop supplied)
-  return [preferred, all, registered]
+        registered := registered.push (← mkAppM build #[mkConst name, toExpr (some i)])
+  return ⟨supplied.toList, registered.toList⟩
 
 end SomeLang.Proof.VCG

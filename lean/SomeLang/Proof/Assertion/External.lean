@@ -245,6 +245,7 @@ private structure Search where
   program : Expr
   world : Expr
   symbolic : Bool
+  split : Bool
   branches : IO.Ref Nat
   histories : IO.Ref (Std.HashMap Expr Expr)
   compacted : Bool := false
@@ -337,6 +338,7 @@ private partial def checkPath (search : Search) (scan : Expr) (facts : List (Exp
   let visit := checkPath search
   let (kind, choice, k) ← nextChoice value
   if kind == ``FFI.Progress then
+    unless search.split do failure
     let smaller ← Snapshot.compact search.program search.world value search.symbolic
     let compressed := smaller != value
     let (_, tag, cont) ← if compressed then nextChoice smaller else pure (kind, choice, k)
@@ -370,6 +372,7 @@ private partial def checkPath (search : Search) (scan : Expr) (facts : List (Exp
   let bounded := search.compacted && (b.find? (·.isAppOf ``FFI.Sample.between)).isSome
   if bounded || search.symbolic then
     if let some (v, proof) ← guardValue? b then return ← use v proof
+  unless search.split do failure
   let branch := fun v => withLocalDeclD `path (boolEq b v) fun h => do
     let next := k.beta #[v, h]
     if bounded then
@@ -395,8 +398,12 @@ private def finish (search : Search) : TacticM Unit := do
 
 -- Give the finite foreign-reply search its own budget. A symbolic
 -- input scan without an external oracle keeps the caller's limits.
-def verifyScan (program world : Expr) (external symbolic : Bool) : TacticM Unit := withMainContext do
-  let search := { program, world, symbolic, branches := ← IO.mkRef 64, histories := ← IO.mkRef {} : Search }
+def verifyScan (program world : Expr) (external symbolic : Bool) (split := true) :
+    TacticM Unit := withMainContext do
+  let search : Search := {
+    program, world, symbolic, split
+    branches := ← IO.mkRef 64
+    histories := ← IO.mkRef {} }
   unless external do return ← finish search
   let atLeast := fun (x minimum : Nat) => if x == 0 then x else max x minimum
   withTheReader Core.Context (fun ctx =>

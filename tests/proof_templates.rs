@@ -308,6 +308,9 @@ app = "main.lang"
 other = "other.lang"
 [dependencies.lib]
 path = "lib"
+[proof.entries.app]
+check = true
+check_dependencies = ["lib"]
 "#,
     )
     .unwrap();

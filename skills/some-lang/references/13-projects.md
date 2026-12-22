@@ -104,6 +104,19 @@ When no source file is specified, the compiler searches upward from the working 
 
 Project paths are resolved relative to `package.root`, which defaults to the manifest's directory. Project builds are written to `build/<entry-name>` by default. When compiling a file directly, the default output is named after the source file without its extension. Both forms accept `-o` to specify the output location.
 
+Each entry starts with Lean proof checking disabled. To enable it for
+`report`, add the following table to `some.toml`.
+
+```toml
+[proof.entries.report]
+check = true
+```
+
+Run `some-lang proof list --entry report` to see the selected policy.
+An explicit `.lang` argument without `--manifest-path` still requires
+proofs. Runtime assertions execute with either policy. See
+[entry proof settings](../../../docs/cli.md#select-proofs-for-an-entry).
+
 ## 13.3 Sharing a Local Library Across Projects
 
 If multiple projects need `Gauge`, `gauge.lang` can be packaged separately as a local library. The following example places the library in a `gauges` directory and the program that uses it in a `measure` directory.
@@ -139,6 +152,13 @@ path = "../gauges"
 ```
 
 Three names at different levels are used here. The dependency key `gauges` must match the library's package name. A package may export multiple modules; `gauge` is the module name specified in `[some.exports]`. `g` is the local alias chosen by `main.lang`, and changing it does not affect the package or module name.
+
+The library can also define `[project.entries]` for its own programs.
+The client selects its own proof policy. To check the library in the
+client's program, add `check_dependencies = ["gauges"]` to
+`[proof.entries.report]` in the client. To use the library's published
+theorems, leave automatic imports enabled. See
+[publishing library theorems](../../../docs/lean-mir.md#publish-library-theorems).
 
 To check which module the program uses, keep both copies of `gauge.lang`.
 

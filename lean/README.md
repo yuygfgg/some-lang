@@ -29,6 +29,12 @@ execute code on the build machine.
 
 ## Write a proof
 
+Standalone source files require proofs. In a project or a library, set
+`check = true` in `[proof.entries.NAME]` for each verification entry.
+Other entries still execute the assertions. See the
+[entry settings](../docs/cli.md#select-proofs-for-an-entry) to check
+dependencies or control automatic theorem imports.
+
 Every `proof_assert` covers visits from the executable entry. At each
 visit, the expression must finish with `true` in the same invocation.
 For a site in `f`, `f.entry` identifies the entry and `f.body` identifies
@@ -47,7 +53,11 @@ describe a proof over all function inputs. A library with assertions
 needs an executable caller that instantiates each body. See
 [proof templates](../docs/cli.md#proof-templates) for project entries.
 
-The generated `some_auto` tactic checks legal schedules. A
+The generated `some_auto` tactic checks legal schedules. It can use
+[backward slicing](../docs/lean-mir.md#choose-a-proof-method) to forget
+unused results and exclude paths that cannot visit the site again.
+Use `mir_slice` to try the built-in rules without case splits.
+Use `mir_assert` to scan the original steps. A
 [cycle proof](SomeLang/Runtime/Assertion/Cycle.lean) can cover an infinite
 loop when the complete state repeats with no pending check and each step
 has a single runnable task. For a separate theorem over every function
@@ -64,7 +74,8 @@ loads the SDK summaries for [sort_by](../std/algorithm/Proof/Auto/sort_by.lean)
 and [stable_sort_by](../std/algorithm/Proof/Auto/stable_sort_by.lean)
 when their functions occur in the assertion graph. `proof list` shows
 the available candidates separately from external assumptions.
-See [theorem reuse](../docs/lean-mir.md#reuse-a-theorem).
+Libraries can also [publish reusable proofs](../docs/lean-mir.md#publish-library-theorems)
+without requiring clients to check the library's own CLI.
 
 For external calls, the optional `model` block serves ownership analysis.
 For a C declaration in `device.lang`, the compiler automatically loads
@@ -143,6 +154,20 @@ assertion theorems from unchanged generated proof files. See
 The second command also checks the examples, the proof audit and the
 Lean tests. The Rust tests compare Rust and Lean at instruction boundaries
 and at exit.
+
+To [time assertion proofs](Bench/Assertions.lean) separately, run these
+commands after the build.
+
+```sh
+cd lean
+LEAN_NUM_THREADS=1 lake env lean Bench/Assertions.lean
+```
+
+The three times cover five discarded foreign replies with `mir_assert`,
+the same program with `some_auto`, and twenty replies with `some_auto`.
+Each call can return one of two values. The assertion checks an independent
+local variable. The times exclude module loading. The trace identifies
+the proofs that used slicing.
 
 The [example contract index](Examples/Contracts/README.md) links proofs
 for `/ascii`, `/bytes` and `/algorithm`. These examples build when you

@@ -120,18 +120,20 @@ external functions, including standard output and access to the argument
 vector. The Lean interpreter starts a parameterless `main` and uses its
 own storage checks. `--no-run-checks` controls the Rust interpreter.
 
-The compiler checks each [proof file](lean-mir.md) next to a loaded source
-module. A missing proof for `proof_assert` stops compilation. An invalid
-proof file also stops compilation when the module contains no assertions.
-Proof files can execute Lean code on the host. Use trusted projects.
+[Project entries](#select-proofs-for-an-entry) opt in to Lean proof
+checking. A standalone `.lang` file keeps proof checking enabled.
+The compiler checks each [proof file](lean-mir.md) in scope, including
+files with no assertions. A missing theorem for a required `proof_assert`
+or an invalid proof file stops compilation. Lean commands can execute
+code on the host. Use trusted projects and proof providers.
 
 Use `some-lang check --std` to build the selected SDK's proof modules
 in advance. A custom `--std-root` selects a separate cache for that SDK.
 The example contracts for `/ascii`, `/bytes` and `/algorithm` are separate
 Lean modules. An ordinary some-lang import does not load them. Import
 the relevant `Examples.Contracts` module in Lean to reuse an example.
-For assertions, the compiler also loads matching [SDK call summaries](lean-mir.md#reuse-a-theorem)
-from `Proof/Auto` beside the selected SDK source. The `candidate` lines
+For assertions, the compiler can load matching [call summaries](lean-mir.md#reuse-a-theorem)
+from `Proof/Auto` beside an exported source module. The `candidate` lines
 in `proof list` show which registered theorems match a source name.
 The `deferred` status means the template command stopped before an
 expensive proof search. Run `some-lang check` to verify the declaration.
@@ -147,6 +149,76 @@ The Rust interpreter checks the target program by default. With `run`,
 `--no-run-checks` skips those runtime ownership checks. Proof obligations,
 bounds checks, arithmetic checks, and instruction limits still apply.
 
+## Select proofs for an entry
+
+The executable entry controls proof checking for `check`, `run` and
+`build`. A library can ship a verification CLI beside its exports.
+For example, this `some.toml` selects a demonstration by default.
+Only the `verify` entry requires proofs.
+
+```toml
+manifest_version = 1
+
+[package]
+name = "gauges"
+kind = "library"
+
+[some.exports]
+gauge = "gauge.lang"
+
+[project]
+default = "demo"
+
+[project.entries]
+demo = "examples/demo.lang"
+verify = "examples/verify.lang"
+
+[proof.entries.verify]
+check = true
+```
+
+Run `some-lang check --entry verify` in the library. A client that
+imports `gauge` selects its own policy. The library's CLI never runs
+as part of that import.
+
+| Field in `[proof.entries.NAME]` | Default | Effect |
+| --- | --- | --- |
+| `check` | `false` | Require proofs for the loaded source modules of the entry package. Include sibling modules and ordinary Lean companions. |
+| `check_dependencies` | `[]` | Also check loaded modules from the listed dependencies against this executable. Requires `check = true`. |
+| `reuse_dependencies` | `true` | Discover matching automatic theorem modules while proving assertions. Set `false` to disable discovery in dependencies, or specify an array of dependency names. |
+
+Use direct dependency keys in both arrays. Use `"std"` for the SDK and
+its components unless a direct dependency already has that name. The
+short spelling `reuse` also selects automatic imports. An explicit Lean
+`import` still loads the requested module. The reuse setting does not
+change [FFI shadow selection](lean-ffi.md).
+
+For example, add this configuration to a client project that declares
+an `app` entry and a `gauges` dependency.
+
+```toml
+[proof.entries.app]
+check = true
+reuse_dependencies = ["gauges"]
+```
+
+This entry can use the library's published theorems. Add
+`check_dependencies = ["gauges"]` to require the library's own
+assertions and ordinary companions as well. A proof for a library's
+test CLI does not establish a theorem for a different caller.
+
+With checking disabled, normal builds skip proof files, automatic
+theorem modules and FFI shadows. The runtime still evaluates each
+`proof_assert` expression once and aborts on `false`. Static ownership
+checking still applies. An explicit `some-lang check file.lean` checks that
+file and its imports regardless of the target policy.
+
+An explicit `.lang` argument without `--manifest-path` checks all loaded
+modules, including dependencies. With `--manifest-path`, a matching
+source uses the named entry's settings. An unlisted source has checking
+disabled. If several entries use the same source, select one with
+`--entry` instead of passing the source path.
+
 ## Proof templates
 
 The `proof` commands generate two kinds of files beside the source.
@@ -156,8 +228,8 @@ The `proof` commands generate two kinds of files beside the source.
 | `proof_assert` sites | `device.lean` | Prove each site in the selected program. |
 | External functions | `device.ffi.lean` | Specify the behavior of each external function for Lean. |
 
-A module can have both companions. The compiler loads the shadow file
-automatically when the program uses the external declarations.
+A module can have both companions. When checking an assertion, the
+compiler loads shadows for the external declarations in the program.
 
 Each `proof_assert` covers all visits from the selected executable entry.
 For a site in a library, select a program that calls the function.
@@ -179,8 +251,10 @@ The generator selects loaded modules in the entry package. For example,
 assertions. If `helper.lang` declares an external function, the same
 command also creates `helper.ffi.lean`. Dependencies supply their own
 proofs and shadows. The template commands leave dependency files and
-imported SDK modules unchanged. The `list` command also reports assertions
-in dependencies and the specifications that their proofs use.
+imported SDK modules unchanged. Explicit `init`, `add` and `show` requests
+can prepare proofs before you enable checking. For project entries,
+`list` reports the policy and marks files as `required` or `skipped`.
+It lists skipped assertions without executing their proof files.
 
 Select the same executable entry for generation and verification.
 

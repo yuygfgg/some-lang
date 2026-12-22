@@ -588,18 +588,79 @@ fn a_terminal_output_call_does_not_block_the_proof_or_disappear_at_run_time() {
     let temp = program(
         r#"import /fmt as fmt;
         fn main() -> void {
-            proof_assert(true);
+            let x = 42;
+            proof_assert(x == 42);
             @(fmt::println) { "done" };
         }"#,
         "",
     );
     let dir = temp.path();
+    // This budget reaches the assertion, but cannot execute the formatter.
+    fs::write(
+        dir.join("main.lean"),
+        proof("").replace("some_auto", "some_auto fuel 48"),
+    )
+    .unwrap();
     let list = accept(cli(dir, &["proof", "list", "main.lang"]));
     assert!(!list.contains("assertion prefix"), "{list}");
-    assert!(list.contains("deferred  main.assertion0_proof"), "{list}");
+    assert!(list.contains("declared  main.assertion0_proof"), "{list}");
     assert!(list.contains("sl_std_fd_write (trusted:"), "{list}");
     assert_eq!(accept(cli(dir, &["run", "main.lang"])), "done\n");
     reopen(dir);
+}
+
+#[test]
+fn a_slice_can_forget_an_unused_quotient_of_an_external_reply() {
+    let temp = program(
+        r#"extern "C" fn raw() -> i32;
+        fn main() -> void {
+            let x: i32 = 42;
+            let y = unsafe { raw() };
+            let _ = 42 / y;
+            let _ = unsafe { raw() };
+            proof_assert(x == 42);
+        }"#,
+        "",
+    );
+    fs::write(
+        temp.path().join("main.lean"),
+        proof("").replace("some_auto", "mir_slice"),
+    )
+    .unwrap();
+    accept(cli(temp.path(), &["check", "main.lang"]));
+}
+
+#[test]
+fn a_later_shadow_can_read_a_discarded_reply() {
+    // The caller discards the first result. The second shadow can still read it.
+    let shadow = r#"
+def first : Int32 := 7
+def previous : SomeLang.FFI.Shadow [] (.int .i32) where
+  run input _ := match input.history with
+    | record :: _ => .ret record.result
+    | [] => .invalid
+some_lang refine "raw" using first
+some_lang refine "last" using previous"#;
+    let temp = program(
+        r#"extern "C" fn raw() -> i32;
+        extern "C" fn last() -> i32;
+        fn main() -> void {
+            let _ = unsafe { raw() };
+            proof_assert(unsafe { last() } == 7);
+        }"#,
+        shadow,
+    );
+    accept(cli(temp.path(), &["check", "main.lang"]));
+    fs::write(
+        temp.path().join("main.lean"),
+        proof(&shadow.replace(":= 7", ":= 8")),
+    )
+    .unwrap();
+    reject(
+        cli(temp.path(), &["check", "main.lang"]),
+        "P002",
+        "assertionFailed",
+    );
 }
 
 #[test]

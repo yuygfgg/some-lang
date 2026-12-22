@@ -69,6 +69,18 @@ private def updateBuffers (sig : FFI.Signature) (args : List Nat) (writes : FFI.
 theorem updateBuffers_nil (sig : FFI.Signature) (args : List Nat) (s : State) :
     updateBuffers sig args [] s = .ok ((), s) := rfl
 
+theorem updateBuffers_readOnly {sig : FFI.Signature} (readOnly : sig.params.all (· != .bytes true))
+    (args : List Nat) (index : Nat) (bytes : List UInt8) (writes : FFI.Writes) (s : State) :
+    updateBuffers sig args ((index, bytes) :: writes) s = .error .foreignContract := by
+  have invalid : (sig.params[index]? == some (.bytes true)) = false := by
+    cases found : sig.params[index]? with
+    | none => rfl
+    | some p =>
+      have allowed := List.all_eq_true.mp readOnly p (List.mem_of_getElem? found)
+      simpa [bne] using allowed
+  simp only [updateBuffers, List.forIn_cons, invalid, Bool.false_eq_true, ↓reduceIte]
+  rfl
+
 private def invoke (decl : Foreign) (args : List Nat) (index : Nat)
     (values : List FFI.Data) : Eval Unit := do
   let some targets := decl.callbacks.lookup index | throw .foreignContract
@@ -81,6 +93,12 @@ private def invoke (decl : Foreign) (args : List Nat) (index : Nat)
     put dst (← outputScalar (← cell dst).ty v)
   pushFrame f
 
+theorem invoke_noCallbacks {decl : Foreign} (empty : decl.callbacks = [])
+    (args : List Nat) (index : Nat) (values : List FFI.Data) (s : State) :
+    invoke decl args index values s = .error .foreignContract := by
+  simp only [invoke, empty, List.lookup_nil]
+  rfl
+
 def resume (f : Frame) (ret : Nat) : Eval Unit := do
   let value ← if (← cell ret).ty == .unit && (← cell ret).value.isNone then
       pure FFI.Data.unit
@@ -89,21 +107,10 @@ def resume (f : Frame) (ret : Nat) : Eval Unit := do
   releaseFrame f
   updateTop fun caller => { caller with replies := value :: caller.replies }
 
-/-- A waiting thread remains at its call. A later interaction can resume
-it. If no other thread can run, a finite delay is indistinguishable from
-a reply now. An infinite wait is a stopped path in that case. -/
-def execute (decl : Foreign) : Eval Unit := do
-  let f ← top
-  let world := (← get).world
-  modify fun s => { s with world.cursor := world.cursor + 1 }
-  let shadow := (world.bindings.lookup decl.symbol).getD ⟨FFI.unknown decl.signature, false⟩
-  unless shadow.total do
-    match world.oracle.progress world.cursor with
-    | .respond => pure ()
-    | .stop => throw (.abort .sourceAbort)
-    | .wait =>
-      if (← get).extra.ready.toList.isEmpty then throw .stalled
-      return
+/-- Apply the selected shadow after the runtime advances the cursor.
+The current request reads its history and sample from the old world. -/
+def respond (decl : Foreign) (f : Frame) (world : FFI.World)
+    (shadow : FFI.Implementation) : Eval Unit := do
   let args ← parameters f
   let values ← (decl.signature.params.zip args).mapM fun (t, id) => input t id
   let action := shadow.run ⟨values, f.replies, world.history⟩ (world.oracle.sample world.cursor)
@@ -120,5 +127,22 @@ def execute (decl : Foreign) : Eval Unit := do
     let record : FFI.Record := ⟨decl.symbol, values, result⟩
     modify fun s => { s with world.history := record :: world.history }
     jump 1
+
+/-- A waiting thread remains at its call. A later interaction can resume
+it. If no other thread can run, a finite delay is indistinguishable from
+a reply now. An infinite wait is a stopped path in that case. -/
+def execute (decl : Foreign) : Eval Unit := do
+  let f ← top
+  let world := (← get).world
+  modify fun s => { s with world.cursor := world.cursor + 1 }
+  let shadow := (world.bindings.lookup decl.symbol).getD ⟨FFI.unknown decl.signature, false⟩
+  unless shadow.total do
+    match world.oracle.progress world.cursor with
+    | .respond => pure ()
+    | .stop => throw (.abort .sourceAbort)
+    | .wait =>
+      if (← get).extra.ready.toList.isEmpty then throw .stalled
+      return
+  respond decl f world shadow
 
 end SomeLang.Runtime.Foreign

@@ -630,3 +630,56 @@ run_cmd Lean.Elab.Command.liftCoreM do
     fs::write(root.join("main.lang"), source.replace("42", "41")).unwrap();
     cli(root, &args, Some("assertionFailed"));
 }
+
+#[test]
+fn project_policy_selects_sdk_checks_separately_from_automatic_providers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    library(&root.join("sdk"), 7);
+    let module = root.join("sdk/lib/demo");
+    fs::write(
+        module.join("Demo.lean"),
+        "import SomeLang\n#check brokenIndex\n",
+    )
+    .unwrap();
+    let auto = module.join("Proof/Auto");
+    fs::create_dir_all(&auto).unwrap();
+    fs::write(
+        auto.join("number.lean"),
+        "import SomeLang\n#check brokenProvider\n",
+    )
+    .unwrap();
+
+    let manifest = |options: &str| {
+        fs::write(
+            root.join("some.toml"),
+            format!(
+                r#"manifest_version = 1
+[package]
+name = "app"
+kind = "project"
+[project.entries]
+app = "main.lang"
+[proof.entries.app]
+{options}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    fs::write(
+        root.join("main.lang"),
+        "import /demo; fn main() -> void { proof_assert(number() == 7); }",
+    )
+    .unwrap();
+    fs::write(root.join("main.lean"), "import SomeLang\nopen SomeLang.Proof\nsome_lang assertions\ntheorem main.assertion0_proof : main.assertion0 := by some_auto\n").unwrap();
+    let check = ["check", "--std-root", "sdk"];
+    manifest("check = false");
+    cli(root, &check, None);
+    manifest("check = true\nreuse_dependencies = false");
+    cli(root, &check, None);
+    manifest("check = true");
+    cli(root, &check, Some("brokenProvider"));
+    manifest("check = true\ncheck_dependencies = [\"std\"]");
+    cli(root, &check, Some("brokenIndex"));
+}

@@ -53,7 +53,7 @@ pub(crate) enum Check<'a> {
     File(&'a Path),
 }
 
-/// Only a registered top-level SDK export can own a proof library.
+/// SDK proof modules keep their existing capitalized names.
 fn libraries(sdk: &Sdk) -> impl Iterator<Item = (String, &Path)> {
     sdk.exports().filter_map(|(name, file)| {
         let stem = name.strip_prefix('/')?;
@@ -157,29 +157,43 @@ pub(super) struct Imports<'a> {
     _locks: Vec<fs::File>,
 }
 
-pub(super) fn require_imports<'a>(sdk: &'a Sdk, text: &str) -> Result<Imports<'a>, String> {
-    let mut builder = Builder::new(sdk);
+pub(super) fn require_imports<'a>(
+    program: &'a CompiledProgram,
+    text: &str,
+) -> Result<Imports<'a>, String> {
+    let mut builder = Builder::for_program(program);
     builder.imports(text)?;
     builder.resolved()
 }
 
-/// Only a body defined by the selected SDK export can request a provider.
+/// Only a body defined by an actual export can request a provider.
 /// A local module may have the same file stem and the same function name.
 fn assertion_providers(
     program: &CompiledProgram,
     instances: &capture::Instances,
+    local: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeSet<String>, String> {
     let sdk = &program.sdk;
-    let exports: BTreeMap<_, _> = libraries(sdk).map(|(title, path)| (path, title)).collect();
+    let exports: BTreeMap<_, _> = libraries(sdk)
+        .map(|(title, path)| (path, format!("SomeLang.Std.{title}")))
+        .chain(
+            local
+                .iter()
+                .map(|(name, path)| (path.as_path(), name.clone())),
+        )
+        .collect();
     let mut providers = BTreeSet::new();
     for &body in instances.keys() {
         let Some((file, function)) = program.function_identifier(body) else {
             continue;
         };
+        if !program.package_inputs.proofs.reuses(file) {
+            continue;
+        }
         let Some(path) = program.sources.file_name(file).map(Path::new) else {
             continue;
         };
-        let Some(title) = exports.get(path) else {
+        let Some(module) = exports.get(path) else {
             continue;
         };
         let proof = path
@@ -190,7 +204,7 @@ fn assertion_providers(
             .has_file(&proof)
             .map_err(|e| format!("{}: {e}", proof.display()))?
         {
-            providers.insert(format!("SomeLang.Std.{title}.Auto.{function}"));
+            providers.insert(format!("{module}.Auto.{function}"));
         }
     }
     Ok(providers)
@@ -202,9 +216,9 @@ pub(super) fn assertion_imports<'a>(
     instances: &capture::Instances,
     text: &str,
 ) -> Result<Imports<'a>, String> {
-    let mut builder = Builder::new(&program.sdk);
+    let mut builder = Builder::for_program(program);
     let tracked = builder.imports(text)?.iter().all(Option::is_some);
-    let providers = assertion_providers(program, instances)?;
+    let providers = assertion_providers(program, instances, &builder.local)?;
     for module in &providers {
         builder.ensure(module)?;
     }
@@ -243,23 +257,45 @@ struct Source {
 }
 
 impl Source {
-    fn for_module(sdk: &Sdk, name: &str) -> Result<Option<Self>, String> {
+    fn library(program: &Path, child: &str, index: PathBuf) -> Result<Self, String> {
+        let path = if child.is_empty() {
+            index
+        } else {
+            let mut path = program.with_file_name("Proof");
+            for part in child.split('.') {
+                if part.is_empty() || part.contains(['/', '\\']) {
+                    return Err(format!("invalid proof module name '{child}'"));
+                }
+                path.push(part);
+            }
+            path
+        };
+        Ok(Self {
+            path: path.with_extension("lean"),
+            program: Some(program.to_owned()),
+        })
+    }
+
+    fn for_module(builder: &Builder, name: &str) -> Result<Option<Self>, String> {
+        if name.starts_with("SomeLang.Packages.") {
+            // Use the longest matching export for a nested name such as a/b.
+            let mut prefix = name;
+            while !builder.local.contains_key(prefix) {
+                let Some((parent, _)) = prefix.rsplit_once('.') else {
+                    return Err(format!("no package exports a proof library for '{name}'"));
+                };
+                prefix = parent;
+            }
+            let program = &builder.local[prefix];
+            let child = name[prefix.len()..].strip_prefix('.').unwrap_or_default();
+            return Self::library(program, child, program.clone()).map(Some);
+        }
         if let Some(rest) = name.strip_prefix("SomeLang.Std.") {
             let (top, child) = rest.split_once('.').unwrap_or((rest, ""));
-            let (_, program) = libraries(sdk)
+            let (_, program) = libraries(builder.sdk)
                 .find(|(title, _)| title == top)
                 .ok_or_else(|| format!("the selected SDK has no proof library '{top}'"))?;
-            let proof = if child.is_empty() {
-                program.with_file_name(top)
-            } else {
-                program
-                    .with_file_name("Proof")
-                    .join(child.replace('.', "/"))
-            };
-            return Ok(Some(Self {
-                path: proof.with_extension("lean"),
-                program: Some(program.to_owned()),
-            }));
+            return Self::library(program, child, program.with_file_name(top)).map(Some);
         }
         if name == "SomeLang.Std" || name == "Examples" || name.starts_with("Examples.") {
             return Ok(Some(Self {
@@ -295,6 +331,8 @@ impl Source {
 struct Builder<'a> {
     sdk: &'a Sdk,
     objects: PathBuf,
+    local: BTreeMap<String, PathBuf>,
+    local_objects: PathBuf,
     built: BTreeMap<String, cache::Checked>,
     toolchain_overridden: bool,
     compiler: Option<&'a Path>,
@@ -306,11 +344,39 @@ impl<'a> Builder<'a> {
         Self {
             sdk,
             objects: cache::root(sdk),
+            local: BTreeMap::new(),
+            local_objects: PathBuf::new(),
             built: BTreeMap::new(),
             toolchain_overridden: toolchain_overridden(),
             compiler: None,
             messages: String::new(),
         }
+    }
+
+    fn for_program(program: &'a CompiledProgram) -> Self {
+        let mut builder = Self::new(&program.sdk);
+        let source = program
+            .sources
+            .file_name(program.file)
+            .unwrap_or("main.lang");
+        builder.set_libraries(Path::new(source), &program.package_inputs.libraries);
+        builder
+    }
+
+    fn set_libraries(&mut self, caller: &Path, exports: &BTreeMap<String, PathBuf>) {
+        self.local_objects = caller
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(".some-build/lean");
+        self.local = exports
+            .iter()
+            .map(|(name, path)| {
+                (
+                    format!("SomeLang.Packages.{}", name.replace('/', ".")),
+                    path.clone(),
+                )
+            })
+            .collect();
     }
 
     // Lean resolves a package by its root name. Supply the precise checked
@@ -382,21 +448,14 @@ impl<'a> Builder<'a> {
         deps.push(Some(decls.fingerprint));
         let scope = if decls.entry { "Entry" } else { "Library" };
         let name = format!("SomeLang.Foreign.{scope}.F{:016x}", cache::hash(path));
+        // Store project proofs beside the caller, including shadows from
+        // dependencies whose source trees can be read-only.
         let root = if self.sdk.bundled(path).is_some() || path.starts_with(&self.sdk.root) {
-            self.objects.clone()
+            &self.objects
         } else {
-            // Keep project artifacts with the caller, including shadows
-            // supplied by a read-only dependency.
-            let source = program
-                .sources
-                .file_name(program.file)
-                .unwrap_or("main.lang");
-            Path::new(source)
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join(".some-build/lean")
+            &self.local_objects
         };
-        let artifact = cache::Artifact::new(&root, &name, &text, &deps);
+        let artifact = cache::Artifact::new(root, &name, &text, &deps);
         let mut messages = String::new();
         let checked = artifact.build(&mut messages, |output| {
             let imports = self.resolved()?;
@@ -410,6 +469,7 @@ impl<'a> Builder<'a> {
     fn check_shadow(&mut self, path: &Path) -> Result<(), String> {
         let source = path.with_extension("").with_extension("lang");
         let program = load_with_sdk(&source, "", self.sdk)?;
+        self.set_libraries(path, &program.package_inputs.libraries);
         self.shadow(&program, program.file, path).map(|_| ())
     }
 
@@ -449,12 +509,7 @@ impl<'a> Builder<'a> {
         let companion = path.with_extension("lang");
         if adjacent(&companion).map_err(|e| e.to_string())? {
             let mut program = load_with_sdk(&companion, "", self.sdk)?;
-            let result = if program.entry_main().is_some() {
-                crate::driver::check_main(program, &crate::analysis::AnalysisLimits::default())
-                    .map(|_| String::new())
-            } else {
-                super::proof::verify_library(&mut program)
-            };
+            let result = super::proof::verify_companion(&mut program, &path);
             let messages = result.map_err(|errors| {
                 errors
                     .into_iter()
@@ -464,6 +519,15 @@ impl<'a> Builder<'a> {
             })?;
             self.messages.push_str(&messages);
             return Ok(());
+        }
+        if !path.starts_with(LEAN) && !path.starts_with(&self.sdk.root) {
+            let packages = Packages::for_module(&path, self.sdk.clone())?;
+            self.set_libraries(&path, &packages.library_exports());
+            for (module, program) in &self.local {
+                if let Ok(child) = path.strip_prefix(program.with_file_name("Proof")) {
+                    return self.ensure(&format!("{module}.{}", module_name(child)?));
+                }
+            }
         }
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.imports(&text)?;

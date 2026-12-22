@@ -1,9 +1,13 @@
 # some-lang
 
 some-lang is an experimental systems programming language with ownership
-inference and integrated program verification. The compiler tracks borrows
-without lifetime annotations and checks proofs with Lean. Programs can run
-in the Rust or Lean interpreter or compile to native code with LLVM.
+inference. The compiler tracks borrows without lifetime annotations.
+Programs can run in the Rust or Lean interpreter or compile to native
+code with LLVM.
+
+some-lang also provides [tools for proving specific program properties
+in Lean](docs/lean-mir.md). The project manifest specifies
+[which entries require proofs](docs/cli.md#select-proofs-for-an-entry).
 
 [Tutorial](skills/some-lang/SKILL.md) · [Quick reference](skills/some-lang/references/quick-reference.md) · [Examples](examples/README.md) · [Standard library](std/README.md) · [Compiler documentation](docs/README.md)
 
@@ -25,7 +29,7 @@ count=3, point=(10, 20)
 ready
 ```
 
-**Compile only projects you trust.** Source transformations, native
+**Compile only trusted projects.** Source transformations, native
 dependencies and Lean commands can execute code on the build machine.
 
 ## Build a native executable

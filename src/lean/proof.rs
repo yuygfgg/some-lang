@@ -10,10 +10,10 @@ use super::modules;
 use crate::analysis::AnalysisLimits;
 use crate::diagnostic::{Diagnostic, DiagnosticCode, ProofCode};
 use crate::driver::{
-    analyze_function, build_runtime_program, compile_project, compile_proof_file, normalize_calls,
-    AnalysisReport, CompiledProgram,
+    analyze_function, analyze_main, build_runtime_program, compile_project, compile_proof_file,
+    normalize_calls, AnalysisReport, CompiledProgram,
 };
-use crate::ids::{BodyId, Span};
+use crate::ids::{BodyId, FileId, Span};
 use crate::mir::OperationKind;
 use crate::package::sdk::Sdk;
 use crate::source::SourceMap;
@@ -36,8 +36,11 @@ pub(crate) fn verify(
     program: &mut CompiledProgram,
     report: &AnalysisReport,
 ) -> Result<(), Vec<Diagnostic>> {
+    if !program.package_inputs.proofs.enabled {
+        return Ok(());
+    }
     let entry = proof_entry(program, report)?;
-    verify_files(program, Some(entry)).map(|_| ())
+    verify_files(program, entry)
 }
 
 pub(crate) fn proof_entry(
@@ -59,15 +62,29 @@ pub(crate) fn proof_entry(
         .body)
 }
 
-/// Libraries can check explicit function contracts without an executable.
-/// Source assertions always need a selected program entry.
-pub(super) fn verify_library(program: &mut CompiledProgram) -> Result<String, Vec<Diagnostic>> {
-    verify_files(program, None)
+/// An explicit .lean request checks that file and its imports. It does not
+/// impose obligations on other source modules in the concrete program.
+pub(super) fn verify_companion(
+    program: &mut CompiledProgram,
+    path: &Path,
+) -> Result<String, Vec<Diagnostic>> {
+    let entry = if program.entry_main().is_some() {
+        let report = analyze_main(program, &AnalysisLimits::default())?;
+        Some(proof_entry(program, &report)?)
+    } else {
+        None
+    };
+    let files = assertion_files(program, entry, |id| id == program.file)?;
+    let sites = files.into_values().flatten().collect();
+    with_assertions(program, entry, |graph| {
+        Ok(graph.verify(path, &sites)?.messages)
+    })
 }
 
 fn assertion_files(
     program: &CompiledProgram,
     entry: Option<BodyId>,
+    include: impl Fn(FileId) -> bool,
 ) -> Result<BTreeMap<PathBuf, Sites>, Vec<Diagnostic>> {
     let mut files = BTreeMap::<PathBuf, Sites>::new();
     for body in &program.bodies {
@@ -77,6 +94,9 @@ fn assertion_files(
                     continue;
                 };
                 let span = op.source.primary;
+                if !include(span.file) {
+                    continue;
+                }
                 if entry.is_none() {
                     return Err(failure(
                         ProofCode::Invalid,
@@ -97,14 +117,15 @@ fn assertion_files(
     Ok(files)
 }
 
-fn verify_files(
-    program: &mut CompiledProgram,
-    entry: Option<BodyId>,
-) -> Result<String, Vec<Diagnostic>> {
-    let mut files = assertion_files(program, entry)?;
+fn verify_files(program: &mut CompiledProgram, entry: BodyId) -> Result<(), Vec<Diagnostic>> {
+    let plan = &program.package_inputs.proofs;
+    let mut files = assertion_files(program, Some(entry), |id| plan.checks(id))?;
     let sdk = &program.sdk;
     let mut packages = BTreeSet::new();
     for (id, source) in program.source_modules() {
+        if !plan.checks(id) {
+            continue;
+        }
         if let Some(module) = modules::standard_module(sdk, source)
             .map_err(|e| failure(ProofCode::Input, e, Span::empty(id, 0)))?
         {
@@ -123,18 +144,16 @@ fn verify_files(
         }
     }
     if files.is_empty() && packages.is_empty() {
-        return Ok(String::new());
+        return Ok(());
     }
-    with_assertions(program, entry, |graph| {
+    with_assertions(program, Some(entry), |graph| {
         let program = graph.program;
         modules::require(&program.sdk, &packages)
             .map_err(|e| failure(ProofCode::Invalid, e, Span::empty(program.file, 0)))?;
-        let mut messages = String::new();
         for (path, sites) in files {
-            let proof = graph.verify(&path, &sites)?;
-            messages.push_str(&proof.messages);
+            graph.verify(&path, &sites)?;
         }
-        Ok(messages)
+        Ok(())
     })
 }
 
@@ -174,7 +193,7 @@ struct Bindings {
 impl<'a> AssertionGraph<'a> {
     fn imports(&self, source: &str, sites: &Sites) -> Result<modules::Imports<'a>, String> {
         if sites.is_empty() {
-            return modules::require_imports(&self.program.sdk, source);
+            return modules::require_imports(self.program, source);
         }
         let image = self.image.as_ref().ok_or("missing assertion image")?;
         modules::assertion_imports(self.program, &image.indices, source)

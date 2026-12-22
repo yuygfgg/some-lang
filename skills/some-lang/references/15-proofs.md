@@ -1,9 +1,14 @@
 # 15 Program Proofs with Lean
 
-**The proof of every `proof_assert` starts at the selected executable
+**The proof of each required `proof_assert` starts at the selected executable
 entry.** Each time execution reaches the assertion, the expression must
 finish with `true` in the invocation that started it. Changing a caller
 can add new visits to an existing assertion.
+
+Standalone sources require proofs. In `some.toml`, use `check = true`
+under `[proof.entries.NAME]` to enable checking for one entry. With
+checking disabled, the program still evaluates the expression and aborts
+on a false result. See [project settings](../../../docs/cli.md#select-proofs-for-an-entry).
 
 For a property of a function on arbitrary inputs, select the function
 explicitly in Lean. This chapter shows both proofs for the same source
@@ -16,7 +21,7 @@ code. Both proofs use the same graph format, storage model and scheduler.
 | Check all visits from the program entry | [`Runtime.AssertionHoldsAt`](#155-the-runtime-proposition-and-schedule-search) |
 | Describe a foreign function | [Lean shadows and external assumptions](../../../docs/lean-ffi.md) |
 | Prove an additional assertion for every function input | [`Runtime.AssertionHolds`](#152-select-an-entry) |
-| Automate the proof for symbolic inputs | [`some_auto` and `mir_assert`](#153-choose-a-proof-method) |
+| Automate an assertion proof | [`some_auto`, `mir_slice` and `mir_assert`](#153-choose-a-proof-method) |
 | Apply a theorem inside a running program | [Checked calls](#154-use-a-call-theorem) |
 | Specify termination, return values or exclusive updates | [`Returns`, `Safe`, `Total` and `mir_vcg`](#156-function-contracts-and-proof-reuse) |
 | Work directly with states and traces | [Machine API](#157-machine-and-proof-api) |
@@ -31,10 +36,10 @@ check. The expression can mutate state. The check reads the computed
 operand once. See the [short-circuit example](../../../lean/Tests/assertions/effects.lang)
 and [its two obligations](../../../lean/Tests/assertions/effects.lean).
 
-After ownership analysis, the [driver](../../../src/driver.rs) calls
+For a checked entry, after ownership analysis the [driver](../../../src/driver.rs) calls
 [`verify_files`](../../../src/lean/proof.rs) through `lean::verify`.
 The verifier groups start markers by source file, MIR body and site.
-A site in `path/f.lang` requires `path/f.lean`. If a module has a
+A site in a checked module `path/f.lang` requires `path/f.lean`. If that module has a
 companion proof file, the verifier checks that file even when the module
 has no sites. The driver constructs the `CheckedProgram` for the execution
 backends only after verification succeeds.
@@ -142,12 +147,15 @@ that refer to all function inputs. To retain that guarantee, add the
 [explicit function proof](#152-select-an-entry) below.
 The compiler checks each theorem against the current MIR.
 
-For [project entries](../../../docs/cli.md#proof-templates), select the
+For [project entries](../../../docs/cli.md#select-proofs-for-an-entry), select the
 same manifest and entry for generation and verification. The template
 commands process loaded modules in the entry package, including sibling
-modules imported by a source file. Dependencies supply their own proofs.
-The `list` command includes dependency assertions and their assumptions.
-A library that contains assertions needs an executable caller. For a
+modules imported by a source file. The `list` command marks required
+and skipped files. Add a dependency key to `check_dependencies` to check
+the dependency in this program. The compiler can still load
+[published theorems](../../../docs/lean-mir.md#publish-library-theorems)
+and FFI shadows from packages outside this list.
+A library can declare its own CLI to check its assertions. For a
 library with only [explicit contracts](#156-function-contracts-and-proof-reuse),
 run `some-lang check lib.lean` directly.
 
@@ -159,7 +167,7 @@ some-lang check main.lang
 some-lang run --interpreter lean main.lang
 ```
 
-The compiler requires the proof with either interpreter and with LLVM.
+Both interpreters and LLVM apply the same proof policy.
 The line `some_lang assertions` also exposes the generated declarations to
 the [Lean language server](../../../lean/README.md#lean-in-vs-code).
 Omitting that line does not remove a compiler obligation.
@@ -224,7 +232,7 @@ uses the goal to choose a rule.
 
 | Goal | Action |
 | --- | --- |
-| Program assertion | Try matching theorems. Check each legal execution with the available call summaries. |
+| Program assertion | Try matching theorems. Use checked slices and call summaries. Search the original paths if necessary. |
 | `Returns`, `Aborts`, `Safe` or `Total` | Try entry theorems. Use `mir_vcg` to check a bounded runtime execution. |
 | Other Lean proposition | Try arithmetic, equality and local hypotheses. Use additional checked proof search if needed. |
 
@@ -235,11 +243,32 @@ for its default solver. The tactic forces proof reconstruction.
 The [automation tests](../../../lean/Tests/Automation.lean) check that
 a user option cannot turn a solver answer into a trusted axiom.
 
-Use `mir_assert` to follow individual runtime steps without the
+Use `mir_assert` to follow individual runtime steps without slices or
 registered call rules. Use `mir_vcg` for a standalone result.
 These tactics can expose obligations for a handwritten proof.
 Use `set_option trace.some_auto true in` before a theorem to inspect
 the choices that `some_auto` makes.
+
+### Backward slicing
+
+The [slice rules](../../../lean/SomeLang/Proof/Assertion/Slice.lean) reduce
+the work needed to prove one assertion. They leave the executable program
+unchanged. Use `mir_slice` to try only the built-in rules and a bounded
+scan without case splits. Use `mir_slice fuel 64` to set the step limit.
+
+For example, a program can divide an integer by an unknown external reply,
+discard the quotient and check an independent local. Division by zero
+ends the path before the visit. Every continuing path must still satisfy
+the assertion. The [slice tests](../../../lean/Tests/Slice.lean) check
+this case. They also check that reading the quotient or moving the
+division inside the assertion changes the obligation.
+
+The tactic uses a backward pass over local variables to propose unused
+results. It must prove the continuation for every replacement value.
+An alias or a later external call can still expose a value. If the proof
+needs a precise result, `some_auto` retries with the original operations.
+The tactic can also finish a path when a control-flow invariant excludes
+all later visits. Neither rule can discard a pending evaluation.
 
 ### Symbolic branches
 
@@ -442,9 +471,27 @@ after the start. Use `EvaluatesTo.ofStep` to cover multiple choices.
 
 A proof of `Accepted` covers one dispatch. A proof of `Visits` must
 cover every reachable dispatch, including later iterations.
+
 `AssertionHoldsAt.atRun` gives `Accepted` at any state reached on the
 default schedule. The [pair counterexample](../../../lean/Examples/Contracts/Algorithm/CheckPair.lean)
 uses `accepted_iff_value` to refute an assertion at such a state.
+
+### Reason backward from a visit
+
+[`Runtime.Assertion.Backward.assertion_iff`](../../../lean/SomeLang/Runtime/Assertion/Backward.lean)
+gives an equivalent proof rule for `AssertionHoldsAt`. Use the same
+entry conditions and one invariant for the states after initialization.
+For each legal choice, prove both obligations.
+
+1. Preserve the invariant on every running successor. The weakest
+   liberal precondition (`wlp`) permits a stopped path.
+2. At a start, prove that the step has a running successor. The weakest
+   precondition (`wp`) also requires a finite derivation of `Finish`
+   for each legal, fair continuation. The first matching event in the
+   same activation must return `true`.
+
+The [loop test](../../../lean/Tests/Backward.lean) proves that a silent
+loop satisfies the first obligation and cannot finish a pending visit.
 
 ### External calls
 

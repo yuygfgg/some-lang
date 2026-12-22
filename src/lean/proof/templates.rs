@@ -45,6 +45,24 @@ struct Companion {
     span: Span,
 }
 
+fn assertion_note(program: &CompiledProgram, span: Span) -> (String, String) {
+    let src = &program.sources;
+    let original = src.original_span(span);
+    let name = src.file_name(original.file).unwrap_or("main.lang");
+    let filename = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let mut location = display_name(filename);
+    if let Some(pos) = src.line_col(original.file, original.start) {
+        location.push_str(&format!(":{}:{}", pos.display_line(), pos.display_column()));
+    }
+    (
+        location,
+        src.span_text(span).unwrap_or("proof_assert").to_owned(),
+    )
+}
+
 impl Companion {
     fn read(
         program: &CompiledProgram,
@@ -118,21 +136,8 @@ impl Companion {
         let bindings = graph.bindings(sites)?;
         let imports = graph.imports(source, sites)?;
         let notes = list(bindings.locations.into_iter().map(|span| {
-            let src = &program.sources;
-            let original = src.original_span(span);
-            let name = src.file_name(original.file).unwrap_or("main.lang");
-            let filename = Path::new(name)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(name);
-            let mut location = display_name(filename);
-            if let Some(pos) = src.line_col(original.file, original.start) {
-                location.push_str(&format!(":{}:{}", pos.display_line(), pos.display_column()));
-            }
-            abi::source_note(
-                string(&location),
-                string(src.span_text(span).unwrap_or("proof_assert")),
-            )
+            let (location, source) = assertion_note(program, span);
+            abi::source_note(string(&location), string(&source))
         }));
         let state = abi::start_templates(
             string(&self.path.to_string_lossy()),
@@ -206,8 +211,10 @@ fn companions(
     program: &CompiledProgram,
     entry: Option<BodyId>,
     action: ProofAction,
+    report: &mut String,
 ) -> Result<Vec<Companion>, Vec<Diagnostic>> {
-    let mut sites = assertion_files(program, entry)?;
+    let mut sites = assertion_files(program, entry, |_| true)?;
+    let plan = &program.package_inputs.proofs;
     let mut declarations = BTreeMap::new();
     // A declaration can be unused in the selected program. Its shadow
     // belongs to the declaring module regardless of the executable graph.
@@ -221,12 +228,12 @@ fn companions(
             || (program.entry_modules.contains(&id)
                 && !source.starts_with(&program.sdk.root)
                 && program.sdk.bundled(source).is_none());
-        // A dependency can have its own assertion file and select its
-        // own assumptions. Include these in list, but never edit them.
+        // Opting in to a dependency's proofs never makes it editable.
         if !editable && action != ProofAction::List {
             continue;
         }
-        let assertions = sites.remove(&source.with_extension("lean"));
+        let proof = source.with_extension("lean");
+        let assertions = sites.remove(&proof);
         let input_error = |e: io::Error| {
             failure(
                 ProofCode::Input,
@@ -234,6 +241,35 @@ fn companions(
                 Span::empty(id, 0),
             )
         };
+        if action == ProofAction::List && plan.target.is_some() {
+            let required = plan.checks(id);
+            let status = if required { "required" } else { "skipped" };
+            if assertions.is_some() || program.sdk.has_file(&proof).map_err(input_error)? {
+                report.push_str(&format!(
+                    "{status}  {}\n",
+                    display_name(&proof.to_string_lossy())
+                ));
+            }
+            if let Some(module) = super::modules::standard_module(&program.sdk, source)
+                .map_err(|e| failure(ProofCode::Input, e, Span::empty(id, 0)))?
+            {
+                report.push_str(&format!("{status}  {module}\n"));
+            }
+            if !required {
+                // Report source locations without elaborating the skipped file.
+                // Selected FFI assumptions appear under the caller's proof.
+                let markers: BTreeSet<_> = assertions
+                    .iter()
+                    .flat_map(|sites| sites.values())
+                    .flat_map(|markers| markers.values())
+                    .collect();
+                for &span in markers {
+                    let (location, source) = assertion_note(program, span);
+                    report.push_str(&format!("{location}  skipped  {source}\n"));
+                }
+                continue;
+            }
+        }
         let mut foreign = declarations.remove(&id).filter(|_| editable);
         if action == ProofAction::List
             && id == program.file
@@ -294,13 +330,20 @@ pub(crate) fn templates(
     entry: Option<BodyId>,
     action: ProofAction,
 ) -> Result<String, Vec<Diagnostic>> {
-    let files = companions(program, entry, action)?;
+    let mut output = String::new();
+    let plan = &program.package_inputs.proofs;
+    if let Some(target) = &plan.target {
+        if action == ProofAction::List || (!plan.enabled && action != ProofAction::Show) {
+            let status = if plan.enabled { "enabled" } else { "disabled" };
+            output.push_str(&format!("entry  {target}  proof checking {status}\n"));
+        }
+    }
+    let files = companions(program, entry, action, &mut output)?;
     if files.is_empty() {
-        return Ok(if action == ProofAction::Show {
-            String::new()
-        } else {
-            "No proof assertions or external declarations.\n".into()
-        });
+        if action != ProofAction::Show && output.is_empty() {
+            output.push_str("No proof assertions or external declarations.\n");
+        }
+        return Ok(output);
     }
 
     // Detect conflicts and prepare every module before writing any proof.
@@ -313,7 +356,6 @@ pub(crate) fn templates(
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
-    let mut output = String::new();
     let mut edits = Vec::new();
     for (file, (text, notices)) in files.iter().zip(rendered) {
         output.push_str(&notices);

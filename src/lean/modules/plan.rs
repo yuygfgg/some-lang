@@ -66,7 +66,7 @@ impl Plan {
             ..Dependencies::default()
         };
         for name in names.lines() {
-            if let Some(source) = Source::for_module(builder.sdk, name)? {
+            if let Some(source) = Source::for_module(builder, name)? {
                 self.add(builder, name, source)?;
                 deps.names.push(name.to_owned());
             } else if !fixed_import(name) {
@@ -109,7 +109,7 @@ impl Builder<'_> {
 
     pub(super) fn ensure(&mut self, name: &str) -> Result<(), String> {
         let source =
-            Source::for_module(self.sdk, name)?.ok_or_else(|| format!("unknown module {name}"))?;
+            Source::for_module(self, name)?.ok_or_else(|| format!("unknown module {name}"))?;
         let mut plan = Plan::default();
         plan.add(self, name, source)?;
         self.build(plan.ordered)
@@ -214,9 +214,19 @@ impl Builder<'_> {
                     };
                     let module = pending.remove(i);
                     let index = module.index;
-                    let ids = module.deps.ids(&self.built);
-                    let artifact =
-                        cache::Artifact::new(&self.objects, &module.name, &module.text, &ids);
+                    let mut ids = module.deps.ids(&self.built);
+                    let objects = if module.name.starts_with("SomeLang.Packages.") {
+                        // Rebinding an export to another source changes the meaning
+                        // of relative selectors even if the proof text is identical.
+                        ids.push(Some(cache::hash((
+                            &module.source.path,
+                            &module.source.program,
+                        ))));
+                        &self.local_objects
+                    } else {
+                        &self.objects
+                    };
+                    let artifact = cache::Artifact::new(objects, &module.name, &module.text, &ids);
                     if let Some(id) = artifact.current() {
                         self.built
                             .insert(module.name, cache::Checked { id, artifact });

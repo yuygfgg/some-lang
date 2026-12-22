@@ -1,5 +1,6 @@
 //! Local package manifests and the public module names used by the driver.
 
+pub(crate) mod proof;
 pub(crate) mod sdk;
 
 use serde::Deserialize;
@@ -50,6 +51,8 @@ struct Manifest {
     manifest_version: u32,
     package: Package,
     project: Option<Entries>,
+    #[serde(default)]
+    proof: proof::Settings,
     some: Option<Exports>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
@@ -197,14 +200,14 @@ impl Manifest {
             return Err("invalid package.name".into());
         }
         let root = member(dir, &self.package.root)?;
-        if (self.package.kind == Kind::Project) != self.project.is_some() {
-            return Err(
-                "project.entries is required for projects and is invalid for other package kinds"
-                    .into(),
-            );
+        if self.package.kind == Kind::Project && self.project.is_none() {
+            return Err("project.entries is required for projects".into());
         }
         if let Some(project) = &mut self.project {
-            if self.some.is_some() {
+            if self.package.kind == Kind::Stdlib {
+                return Err("project.entries is invalid for a standard library package".into());
+            }
+            if self.package.kind == Kind::Project && self.some.is_some() {
                 return Err("only library and stdlib packages can export modules".into());
             }
             if project.entries.is_empty() {
@@ -222,6 +225,7 @@ impl Manifest {
                 }
             }
         }
+        self.proof.validate(&self)?;
         if let Some(some) = &mut self.some {
             for (name, path) in &mut some.exports {
                 if self.package.kind == Kind::Library && name.starts_with('/') {
@@ -326,6 +330,7 @@ pub(crate) struct Packages {
     owners: BTreeMap<PathBuf, PathBuf>,
     manifests: BTreeMap<PathBuf, Manifest>,
     active: BTreeSet<PathBuf>,
+    proof_target: Option<proof::Target>,
 }
 
 impl Packages {
@@ -336,6 +341,7 @@ impl Packages {
             owners: BTreeMap::new(),
             manifests: BTreeMap::new(),
             active: BTreeSet::new(),
+            proof_target: None,
         }
     }
 
@@ -377,7 +383,11 @@ impl Packages {
     }
 
     pub fn into_build_inputs(self, owners: &ModuleOwners) -> PackageInputs {
-        let mut inputs = PackageInputs::default();
+        let mut inputs = PackageInputs {
+            proofs: proof::Plan::new(&self, owners),
+            libraries: self.library_exports(),
+            ..Default::default()
+        };
         let mut packages = BTreeMap::new();
         for (path, mut package) in self.manifests {
             if self.active.contains(&path) && !package.native.cmake.is_empty() {
@@ -400,18 +410,30 @@ impl Packages {
         inputs
     }
 
+    pub fn library_exports(&self) -> BTreeMap<String, PathBuf> {
+        self.exports
+            .iter()
+            .filter(|(name, _)| !name.starts_with('/'))
+            .map(|(name, file)| (name.clone(), file.clone()))
+            .collect()
+    }
+
     fn register(
         &mut self,
         path: PathBuf,
         mut manifest: Manifest,
         source: PackageSource,
     ) -> Result<(), String> {
+        // Module loading follows directory links. Use the same root for
+        // ownership, native targets and the proof policy.
+        if !matches!(source, PackageSource::Bundled(_)) {
+            if let Ok(root) = manifest.package.root.canonicalize() {
+                manifest.package.root = root;
+            }
+        }
         for target in &mut manifest.native.cmake {
             target.source = source;
             target.package_root = manifest.package.root.clone();
-        }
-        if manifest.project.is_some() {
-            self.active.insert(path.clone());
         }
         if let Some(some) = &manifest.some {
             for (name, file) in &some.exports {
@@ -441,6 +463,8 @@ pub(crate) struct PackageInputs {
     manifests: BTreeSet<PathBuf>,
     native: Vec<CmakeTarget>,
     pub ffi_packages: BTreeMap<FileId, usize>,
+    pub proofs: proof::Plan,
+    pub libraries: BTreeMap<String, PathBuf>,
 }
 
 impl PackageInputs {
@@ -497,19 +521,25 @@ impl Selection {
                     .project
                     .as_ref()
                     .ok_or_else(|| format!("{}: expected a project package", path.display()))?;
-                let input = match file {
-                    Some(source) => (source, None),
+                let (source, output, name) = match file {
+                    Some(source) => {
+                        let name = entries.name_for_source(&source)?;
+                        (source, None, name)
+                    }
                     None => {
                         let (name, source) = entries.select(self.entry.as_deref())?;
                         (
                             source.to_owned(),
                             Some(project.package.root.join("build").join(name)),
+                            Some(name),
                         )
                     }
                 };
+                packages.proof_target = Some(proof::Target::select(&project, name)?);
                 libraries.extend(dependencies(&project, PackageSource::Local));
+                packages.active.insert(path.clone());
                 packages.register(path, project, PackageSource::Local)?;
-                input
+                (source, output)
             }
         };
         packages.load_dependencies(libraries)?;
@@ -579,6 +609,7 @@ impl Packages {
             let manifest = Manifest::load(&path)?;
             if manifest.package.kind != Kind::Stdlib {
                 libraries.extend(dependencies(&manifest, PackageSource::Local));
+                packages.active.insert(path.clone());
                 packages.register(path, manifest, PackageSource::Local)?;
             }
         }
@@ -650,6 +681,20 @@ impl Package {
 }
 
 impl Entries {
+    // With --manifest-path an explicit file can still select a proof policy.
+    // A source shared by several targets needs an unambiguous entry name.
+    fn name_for_source(&self, file: &Path) -> Result<Option<&str>, String> {
+        let file = canonical(file)?;
+        let mut matches = self.entries.iter().filter(|(_, p)| {
+            **p == file || p.canonicalize().is_ok_and(|resolved| resolved == file)
+        });
+        let name = matches.next().map(|(name, _)| name.as_str());
+        if matches.next().is_some() {
+            return Err("multiple project entries use this source; select one with --entry".into());
+        }
+        Ok(name)
+    }
+
     fn select(&self, entry: Option<&str>) -> Result<(&str, &Path), String> {
         if let Some(name) = entry.or(self.default.as_deref()) {
             return self
