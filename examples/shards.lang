@@ -1,0 +1,45 @@
+import /fmt as fmt;
+import /os as os;
+
+// Worker i gets the jobs in [boundary(i), boundary(i + 1)).
+// Distribute the remainder one job at a time, starting with worker zero.
+fn boundary(jobs: usize, workers: usize, i: usize) -> usize {
+    let base = jobs / workers;
+    let extra = jobs % workers;
+    let extras_before = if (i < extra) { i } else { extra };
+    base * i + extras_before
+}
+
+struct Batch {
+    first: usize;
+    end: usize;
+}
+
+fn batch(jobs: usize, workers: usize, i: usize) -> Batch {
+    Batch {
+        first: boundary(jobs, workers, i),
+        end: boundary(jobs, workers, i + 1),
+    }
+}
+
+fn report(jobs: usize, workers: usize) -> void {
+    @(fmt::println) { "{} jobs on {} workers", jobs, workers };
+    for (i in 0..workers) {
+        let b = batch(jobs, workers, i);
+        @(fmt::println) {
+            "worker {}: [{}, {})  {} jobs",
+            i, b.first, b.end, b.end - b.first
+        };
+    }
+}
+
+fn main() -> void {
+    let jobs: usize = 1000;
+    let workers = os::cpu_count();
+
+    // shards.lean also proves the exact batch sizes for any job count.
+    proof_assert(workers > 0);
+    proof_assert(boundary(jobs, workers, workers) == jobs);
+
+    report(jobs, workers);
+}

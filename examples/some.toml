@@ -13,9 +13,13 @@ println = "println.lang"
 destructors = "destructors/main.lang"
 crc = "metaprogramming/main.lang"
 rule90 = "rule90.lang"
+shards = "shards.lang"
 sql-report = "sql_report.lang"
 sqlite-demo = "sqlite_notes.lang"
 tcp-notes = "tcp_notes.lang"
 https-digest = "https_digest.lang"
 http-notes = "web_notes/http.lang"
 https-notes = "web_notes/https.lang"
+
+[proof.entries.shards]
+check = true

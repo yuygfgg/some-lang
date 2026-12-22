@@ -12,6 +12,7 @@ Use the name with `--entry` to select a program.
 | --- | --- | --- |
 | [`println`](println.lang) | Implement `fmt::format` for a point and print it with `@(fmt::println)` | `count=3, point=(10, 20)` followed by `ready` |
 | [`rule90`](rule90.lang) | Expand a seed at compile time and print one row while a generator computes the next | A 16-row triangle of `#` characters |
+| [`shards`](shards.lang) | Prove two assertions and a [general partition theorem](shards.lean) in Lean | One job range per online CPU |
 | [`destructors`](destructors/main.lang) | Compare explicit `drop` with scope exit for an imported [guard](destructors/guard.lang) | `1 2` |
 | [`crc`](metaprogramming/main.lang) | Generate a [CRC-32 lookup table](metaprogramming/crc.lang) at compile time | `CRC32 OK` |
 | [`row_pipeline`](row_pipeline.lang) | Partition matrix rows and update two groups in place | [Full output](row_pipeline.stdout) with checksum 798 |
