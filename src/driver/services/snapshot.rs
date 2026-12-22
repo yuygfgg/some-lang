@@ -176,8 +176,8 @@ impl Tree {
                 t.path(Role::Interface, &i.interface);
                 t.types(Role::TypeArgument, &i.arguments);
                 t.params(&i.function.params);
-                // Omitted result types use a placeholder on the opening brace.
-                if i.function.result.span.start < i.function.body.span.start {
+                // An omitted result uses a placeholder on the next token.
+                if i.function.result.span.start < i.function.body.parameter_scope().start {
                     t.ty(Role::ReturnType, &i.function.result);
                 }
                 t.block(Role::Body, &i.function.body);
@@ -333,8 +333,14 @@ impl Tree {
 
     fn block(&mut self, role: Role, b: &Block) {
         use StmtKind::*;
+        // The header and the brace-delimited body can be copied separately.
+        let mut prefix = 0;
+        for requirement in b.requirements() {
+            self.expr(Role::Condition, requirement);
+            prefix += 1;
+        }
         self.branch(role, Kind::Block, b.span, |t| {
-            for (i, s) in b.stmts.iter().enumerate() {
+            for (i, s) in b.stmts.iter().enumerate().skip(prefix) {
                 match &s.kind {
                     Let(l) => t.branch(Role::Statement, Kind::Let, s.span, |t| {
                         t.pattern(Role::Pattern, &l.pattern);
@@ -426,8 +432,8 @@ impl Tree {
             }),
             Block(b) => self.block(role, b),
             UnsafeBlock(b) => self.branch(role, Kind::Unsafe, span, |t| t.block(Role::Body, b)),
-            ProofAssert(condition) => self.branch(role, Kind::Call, span, |t| {
-                let keyword = crate::frontend::token::Keyword::ProofAssert;
+            Proof(kind, condition) => self.branch(role, Kind::Call, span, |t| {
+                let keyword = kind.keyword();
                 let name = Span::new(
                     span.file,
                     span.start,
@@ -436,7 +442,9 @@ impl Tree {
                 t.branch(Role::Callee, Kind::Path, name, |t| {
                     t.leaf(Role::Segment, Kind::Name, name)
                 });
-                t.expr(Role::Argument, condition);
+                if let Some(condition) = condition {
+                    t.expr(Role::Argument, condition);
+                }
             }),
             If(c) => self.condition(role, c),
             Match(m) => self.branch(role, Kind::Match, span, |t| {
@@ -598,6 +606,25 @@ mod tests {
 
     #[test]
     fn declaration_type_and_pattern_roots_preserve_roles_and_spans() {
+        assert_children(
+            "fn check(n: usize) -> void requires(n > 0) requires(n < 10) { local_reach(); }",
+            Category::Item,
+            Kind::Fn,
+            &[
+                ("check", Role::Name),
+                ("n: usize", Role::Parameter),
+                ("void", Role::ReturnType),
+                ("requires(n > 0)", Role::Condition),
+                ("requires(n < 10)", Role::Condition),
+                ("{ local_reach(); }", Role::Body),
+            ],
+        );
+        assert_children(
+            "local_reach()",
+            Category::Expr,
+            Kind::Call,
+            &[("local_reach", Role::Callee)],
+        );
         assert_children(
             "fn take<T: Copy>(x: T) -> T { x }",
             Category::Item,

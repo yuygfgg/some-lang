@@ -2963,8 +2963,8 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
                 self.lower_block_value(block, expected)
             }
             ast::ExprKind::If(if_expr) => self.lower_if(if_expr, expected),
-            ast::ExprKind::ProofAssert(condition) => {
-                self.lower_proof_assert(condition, expression.span, expected)
+            ast::ExprKind::Proof(kind, condition) => {
+                self.lower_proof(*kind, condition.as_deref(), expression.span, expected)
             }
             ast::ExprKind::Match(match_expr) => self.lower_match(match_expr, expected),
             ast::ExprKind::While(while_expr) => {
@@ -6941,18 +6941,27 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         }
     }
 
-    fn lower_proof_assert(&mut self, expr: &ast::Expr, span: Span, expected: TypeTerm) -> Value {
+    fn lower_proof(
+        &mut self,
+        kind: ast::ProofKind,
+        condition: Option<&ast::Expr>,
+        span: Span,
+        expected: TypeTerm,
+    ) -> Value {
+        debug_assert_eq!(kind.is_reach(), condition.is_none());
         let Ok(site) = self.builder.proof_sites.alloc() else {
             self.builder.overflowed = true;
             return self.poisoned(span);
         };
         self.builder
-            .emit_concrete(span, OperationKind::ProofStart { site });
-        let Some(condition) = self.lower_condition(expr) else {
-            return self.stop_with_never(span);
-        };
-        self.builder
-            .emit_concrete(span, OperationKind::ProofAssert { site, condition });
+            .emit_concrete(span, OperationKind::ProofStart { site, kind });
+        if let Some(expr) = condition {
+            let Some(condition) = self.lower_condition(expr) else {
+                return self.stop_with_never(span);
+            };
+            self.builder
+                .emit_concrete(span, OperationKind::ProofAssert { site, condition });
+        }
         self.lower_unit(span, expected)
     }
 

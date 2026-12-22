@@ -689,7 +689,7 @@ impl Graph<'_> {
     ) -> Result<Owned<lean::Op>> {
         let place = |p| self.place(body, bindings, p);
         Ok(match *op {
-            Op::ProofStart { site } => lean::proof_start(nat(site.index())),
+            Op::ProofStart { site, .. } => lean::proof_start(nat(site.index())),
             Op::ProofAssert { site, condition } => {
                 lean::proof_assert(nat(site.index()), self.operand(condition)?)
             }

@@ -11,9 +11,9 @@ use super::ast::{
     ClosureParam, CompoundOp, ElseBranch, EnumDef, EnumVariant, Expr, ExprKind, FieldDef,
     FieldExpr, FieldName, File, FnDef, ForExpr, GenDef, GenericExpr, GenericParam, IfExpr, Import,
     IndexExpr, Item, ItemKind, LetStmt, MatchArm, MatchExpr, Parameter, PathExpr, PathExprSegment,
-    PathType, Pattern, PatternField, PatternKind, PatternLiteral, RecordExpr, RecordField,
-    SliceExpr, Stmt, StmtKind, StructDef, Type, TypeKind, TypePathSegment, UnaryExpr, UnaryOp,
-    VariantPayload, WhileExpr,
+    PathType, Pattern, PatternField, PatternKind, PatternLiteral, ProofKind, RecordExpr,
+    RecordField, SliceExpr, Stmt, StmtKind, StructDef, Type, TypeKind, TypePathSegment, UnaryExpr,
+    UnaryOp, VariantPayload, WhileExpr,
 };
 use super::lexer;
 mod expansion;
@@ -733,7 +733,7 @@ impl Parser {
                     self.unexpected("expected `;` or a `model` block after the external signature");
                 }
             }
-            self.parse_callable_body()
+            self.parse_callable_body(keyword == Keyword::Fn && !foreign)
         };
         let span = Span::new(self.file, start.start, body.span.end);
         let kind = if keyword == Keyword::Gen {
@@ -1162,10 +1162,32 @@ impl Parser {
 
     // Count errors at the grammar boundary, independent of where a diagnostic
     // points. A missing token can point at the next declaration or at EOF.
-    fn parse_callable_body(&mut self) -> Block {
+    fn parse_callable_body(&mut self, allow_requires: bool) -> Block {
         let before = self.diagnostics.len();
-        let body = self.parse_block();
-        self.body_errors += self.diagnostics.len() - before + self.lexical_errors_in(body.span);
+        // A requirement runs in parameter scope before the first written
+        // statement. Keep its own span for diagnostics and proof templates.
+        let mut requirements = Vec::new();
+        while self.at_keyword(Keyword::Requires) {
+            if !allow_requires {
+                self.unexpected("`requires` needs an ordinary function body");
+            }
+            let expr = self.parse_proof(ProofKind::Requires);
+            requirements.push(Stmt {
+                span: expr.span,
+                kind: StmtKind::Expr {
+                    expr,
+                    semicolon: true,
+                },
+            });
+        }
+        let mut body = self.parse_block();
+        if !requirements.is_empty() {
+            body.stmts.splice(..0, requirements);
+        }
+        let errors =
+            self.diagnostics.len() - before + self.lexical_errors_in(body.parameter_scope());
+        body.invalid |= errors > 0;
+        self.body_errors += errors;
         body
     }
 
@@ -2311,14 +2333,10 @@ impl Parser {
                 }
             }
             TokenKind::LParen => self.parse_tuple_or_paren_expr(start),
-            TokenKind::Keyword(Keyword::ProofAssert) => {
-                self.bump();
-                let condition = self.parse_condition();
-                Expr {
-                    kind: ExprKind::ProofAssert(Box::new(condition)),
-                    span: self.span_from(start.start),
-                }
-            }
+            TokenKind::Keyword(Keyword::ProofAssert) => self.parse_proof(ProofKind::Assert),
+            TokenKind::Keyword(Keyword::LocalAssert) => self.parse_proof(ProofKind::LocalAssert),
+            TokenKind::Keyword(Keyword::ProofReach) => self.parse_proof(ProofKind::Reach),
+            TokenKind::Keyword(Keyword::LocalReach) => self.parse_proof(ProofKind::LocalReach),
             TokenKind::Keyword(Keyword::Unsafe) => {
                 self.bump();
                 let block = self.parse_block();
@@ -2451,6 +2469,21 @@ impl Parser {
         Expr {
             kind: ExprKind::Array(elements),
             span: Span::new(self.file, start.start, end),
+        }
+    }
+
+    fn parse_proof(&mut self, kind: ProofKind) -> Expr {
+        let start = self.bump().span.start;
+        let condition = if kind.is_reach() {
+            self.expect(&TokenKind::LParen, "`(`");
+            self.expect(&TokenKind::RParen, "`)`");
+            None
+        } else {
+            Some(Box::new(self.parse_condition()))
+        };
+        Expr {
+            kind: ExprKind::Proof(kind, condition),
+            span: self.span_from(start),
         }
     }
 

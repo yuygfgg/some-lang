@@ -8,7 +8,7 @@ its own assertion. The budget only needs to cover the caller's suffix.
 namespace SomeLang.Examples.Contracts.Algorithm
 open SomeLang.Proof
 
-some_lang checkLast from "other_pair.lang" function "check_last"
+some_lang checkLast from "../../../Tests/assertions/other_pair.lang" function "check_last"
 
 @[some_contract] theorem pair_ordered : Runtime.AssertionHoldsAt Sort.anyPair 0 0 := by
   some_auto fuel 24

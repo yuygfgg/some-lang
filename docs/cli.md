@@ -123,8 +123,8 @@ own storage checks. `--no-run-checks` controls the Rust interpreter.
 [Project entries](#select-proofs-for-an-entry) opt in to Lean proof
 checking. A standalone `.lang` file keeps proof checking enabled.
 The compiler checks each [proof file](lean-mir.md) in scope, including
-files with no assertions. A missing theorem for a required `proof_assert`
-or an invalid proof file stops compilation. Lean commands can execute
+files with no assertions. A missing required theorem or an invalid proof
+file stops compilation. Lean commands can execute
 code on the host. Use trusted projects and proof providers.
 
 Use `some-lang check --std` to build the selected SDK's proof modules
@@ -209,8 +209,9 @@ test CLI does not establish a theorem for a different caller.
 
 With checking disabled, normal builds skip proof files, automatic
 theorem modules and FFI shadows. The runtime still evaluates each
-`proof_assert` expression once and aborts on `false`. Static ownership
-checking still applies. An explicit `some-lang check file.lean` checks that
+`requires`, `proof_assert` and `local_assert` expression once per visit
+and aborts on `false`. Reach markers have no runtime check. Static
+ownership checking still applies. An explicit `some-lang check file.lean` checks that
 file and its imports regardless of the target policy.
 
 An explicit `.lang` argument without `--manifest-path` checks all loaded
@@ -225,18 +226,29 @@ The `proof` commands generate two kinds of files beside the source.
 
 | Source content in `device.lang` | Companion | Purpose |
 | --- | --- | --- |
-| `proof_assert` sites | `device.lean` | Prove each site in the selected program. |
+| `proof_assert`, `proof_reach` | `device.lean` | Prove each site from the selected executable. |
+| `local_assert`, `local_reach` | `device.lean` | Check all independent inputs of the enclosing function. |
+| `requires` | `device.lean` or a caller's companion | Check entry conditions and calls in each selected graph. |
 | External functions | `device.ffi.lean` | Specify the behavior of each external function for Lean. |
 
 A module can have both companions. When checking an assertion, the
 compiler loads shadows for the external declarations in the program.
 
-Each `proof_assert` covers all visits from the selected executable entry.
-For a site in a library, select a program that calls the function.
-Checking a site without an executable entry or a concrete instance of
-the body in the graph produces `P002`. For a library that has
-only [explicit function contracts](lean-mir.md#prove-a-separate-function-contract),
-use `some-lang check lib.lean` directly.
+Program sites cover executions from the selected executable entry.
+For a program site in a library, select a program that calls the function.
+A program site without an executable entry or a concrete instance of
+the body in the graph produces `P002`. For a library with only
+[independent entries](lean-mir.md#independent-entries), generate the
+companion with `some-lang proof init lib.lang`. Run
+`some-lang check lib.lean` to check the local sites and any explicit
+function contracts.
+
+The `independent` lines in `proof list` identify additional roots. For
+an entry named `f`, look for `f.independent.assertionN` and
+`f.independent.reachN`. An entry's `requiresN` permits a false result
+only in the initial invocation. A name such as
+`f.independent.call1.requires0` checks a precondition of body 1 in that
+graph. The template includes the callee's signature and source location.
 
 | Command | Effect |
 | --- | --- |

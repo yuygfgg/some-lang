@@ -60,6 +60,7 @@ pub enum BodyInfo {}
 pub enum LayoutInfo {}
 pub enum VariantName {}
 pub enum Binding {}
+pub enum Marker {}
 pub enum ImportArtifact {}
 pub enum Session {}
 pub enum Templates {}
@@ -307,8 +308,12 @@ constructors! {
     ffi_templates(session: Owned<Session>, declarations: List<External>, listing: u8) -> IoResult<String>;
     ffi_body(symbol: Owned<String>, signature: Owned<FfiSignature>, callbacks: List<(Nat, Vec<Nat>)>, args: List<Ty>, ret: Owned<Ty>) -> Body;
     imports(text: Owned<String>) -> IoResult<String>;
-    runtime_binding(name: Owned<String>, image: Owned<Image>, sites: List<Nat>, body: Owned<Nat>) -> Binding;
+    assertion_site(body: Owned<Nat>, site: Owned<Nat>) -> Marker;
+    require_site(body: Owned<Nat>, site: Owned<Nat>) -> Marker;
+    reach_site(body: Owned<Nat>, site: Owned<Nat>) -> Marker;
+    runtime_binding(name: Owned<String>, image: Owned<Image>, sites: List<Marker>, body: Owned<Nat>, independent: u8) -> Binding;
     import_artifact(module: Owned<String>, path: Owned<String>, automatic: u8) -> ImportArtifact;
+    first_goal(binding: Owned<Binding>) -> String;
     certificate_key(bindings: List<Binding>) -> String;
     start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>, certificate: Owned<String>) -> IoResult<Session>;
     start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>) -> IoResult<Session>;

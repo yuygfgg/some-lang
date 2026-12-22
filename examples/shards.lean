@@ -1,6 +1,6 @@
 import SomeLang
 
-some_lang assertions
+some_lang assertions cached
 
 open SomeLang SomeLang.Proof
 
@@ -10,7 +10,7 @@ open SomeLang SomeLang.Proof
 
 -- The standard library's cpu_count shadow always returns a positive number.
 set_option maxHeartbeats 1800000 in
--- shards.lang:41:5
+-- shards.lang:40:5
 -- proof_assert(workers > 0)
 -- fn shards::main() -> void
 -- Cover all legal schedules from shards::main.
@@ -37,7 +37,7 @@ private theorem division (jobs w : Int) (hj : IntTy.usize.inRange jobs)
 
 -- Use the arithmetic proof for every worker count allowed by cpu_count.
 set_option maxHeartbeats 1800000 in
--- shards.lang:42:5
+-- shards.lang:41:5
 -- proof_assert(boundary(jobs, workers, workers) == jobs)
 -- fn shards::main() -> void
 -- Cover all legal schedules from shards::main.
@@ -45,6 +45,51 @@ set_option maxHeartbeats 1800000 in
 theorem main.assertion1_proof : main.assertion1 := by
   have parts := division
   some_auto
+
+-- shards.lang:48:5
+-- requires(i < workers)
+-- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
+-- Start shards::check_partition independently with all legal inputs and schedules.
+-- The initial call can reject an input. Recursive calls must pass.
+-- Prove Runtime.RequireHoldsAt check_partition.independent check_partition.independent.body 0
+theorem check_partition.independent.requires0_proof : check_partition.independent.requires0 := by
+  some_auto
+
+-- shards.lang:52:5
+-- local_reach()
+-- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
+-- Start shards::check_partition independently with all legal inputs and schedules.
+-- The initial activation must reach this point for each admitted input.
+-- Prove Runtime.ReachHoldsAt check_partition.independent check_partition.independent.body 1 (some [0])
+theorem check_partition.independent.reach1_proof : check_partition.independent.reach1 := by
+  have parts := division
+  some_auto
+
+-- For the first i + 1 workers, the base jobs cannot exceed the total.
+set_option maxHeartbeats 1800000 in
+-- shards.lang:53:5
+-- local_assert({
+--         let first = boundary(jobs, workers, i);
+--         let end = boundary(jobs, workers, i + 1);
+--         (i != 0 || first == 0)
+--             && (i + 1 != workers || end == jobs)
+--             && end - first == base + extra
+--     })
+-- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
+-- Start shards::check_partition independently with all legal inputs and schedules.
+-- Prove Runtime.AssertionHoldsAt check_partition.independent check_partition.independent.body 2
+theorem check_partition.independent.assertion2_proof : check_partition.independent.assertion2 := by
+  refine Runtime.Assertion.ofInputScans (.none _ _) 512 ?_ rfl
+  intro jobs hj workers hw i hi
+  have nonneg : 0 ≤ i := hi.1
+  by_cases valid : i < workers
+  · obtain ⟨q, r, _, rem, total⟩ := division jobs workers hj hw (by omega)
+    have lower := Int.mul_nonneg q.1 hi.1
+    have upper := Int.mul_le_mul_of_nonneg_left (show i + 1 ≤ workers by omega) q.1
+    have next := Int.mul_add (jobs.tdiv workers) i 1
+    simp only [Int.mul_one] at next
+    some_auto
+  · some_auto
 
 namespace Shards
 
@@ -68,26 +113,5 @@ theorem boundary_returns (jobs workers i : Int)
     mir_vcg
   · rw [Int.min_eq_right (Int.le_of_not_gt more)]
     mir_vcg
-
-/-- The ranges cover all jobs. The first workers share the remainder equally. -/
-def Balanced (jobs workers : Int) : Prop :=
-  ∃ b : Int → Int,
-    (∀ i, 0 ≤ i → i ≤ workers →
-      Returns boundary [.int .usize jobs, .int .usize workers, .int .usize i]
-        (.int .usize (b i))) ∧
-    b 0 = 0 ∧ b workers = jobs ∧
-    ∀ i, 0 ≤ i → i < workers →
-      b (i + 1) - b i = jobs.tdiv workers + (if i < jobs.tmod workers then 1 else 0)
-
-theorem balanced (jobs workers : Int) (hj : IntTy.usize.inRange jobs)
-    (hw : IntTy.usize.inRange workers) (pos : 0 < workers) : Balanced jobs workers := by
-  refine ⟨cut jobs workers, fun i => boundary_returns jobs workers i hj hw pos, ?_, ?_, ?_⟩
-  · have := Int.tmod_nonneg workers hj.1
-    simp [cut, Int.min_eq_left this]
-  · have := Int.tmod_lt_of_pos jobs pos
-    rw [cut, Int.min_eq_right (Int.le_of_lt this), Int.tdiv_mul_add_tmod]
-  · intro i _ _
-    simp only [cut, Int.mul_add, Int.mul_one]
-    split <;> omega
 
 end Shards

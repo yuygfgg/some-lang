@@ -554,7 +554,8 @@ once promises a single call on that path. A constant success code promises
 that callers can discard the failure branch.
 
 Neither model executes at run time or defines a Lean implementation.
-The compiler rejects `proof_assert` in models, including nested closures.
+The compiler rejects [proof assertions and reach markers](syntax.md#proof-assertions)
+in models, including nested closures.
 
 The binding author must cover every behavior of the C implementation that
 the resource checker can observe. The checker verifies the model and its use

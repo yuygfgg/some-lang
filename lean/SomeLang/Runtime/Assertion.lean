@@ -181,10 +181,13 @@ private theorem select_current {task : TaskInfo} (found : s.extra.tasks.get? s.e
 
 def choices (s : State) : List (Option Nat) := none :: s.extra.ready.toList.map some
 
-theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoice s choice) :
-    ∃ c ∈ choices s, step s choice = step s c ∧ event body site s choice = event body site s c := by
+-- The same representative must agree on all sites. A reachability
+-- obligation can observe a marker and several preconditions at once.
+private theorem coverAll {choice : Option Nat} (legal : LegalChoice s choice) :
+    ∃ c ∈ choices s, step s choice = step s c ∧
+      ∀ body site, event body site s choice = event body site s c := by
   cases choice with
-  | none => exact ⟨none, by simp [choices], rfl, rfl⟩
+  | none => exact ⟨none, by simp [choices], rfl, fun _ _ => rfl⟩
   | some id =>
     have queued (h : id ∈ s.extra.ready.toList) : some id ∈ choices s := by simp [choices, h]
     simp only [LegalChoice, Extra.runnable] at legal
@@ -196,9 +199,15 @@ theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoice s cho
         simp only [Option.any_some] at current
         refine ⟨none, by simp [choices], ?_, ?_⟩
         · simp [step, select_current found current]
-        · simp [event, select_current found current]
-      exact ⟨some id, queued pending, rfl, rfl⟩
-    exact ⟨some id, queued legal, rfl, rfl⟩
+        · intro body site
+          simp [event, select_current found current]
+      exact ⟨some id, queued pending, rfl, fun _ _ => rfl⟩
+    exact ⟨some id, queued legal, rfl, fun _ _ => rfl⟩
+
+theorem cover (body site : Nat) {choice : Option Nat} (legal : LegalChoice s choice) :
+    ∃ c ∈ choices s, step s choice = step s c ∧ event body site s choice = event body site s c := by
+  obtain ⟨c, mem, move, seen⟩ := coverAll legal
+  exact ⟨c, mem, move, seen body site⟩
 
 inductive Issue where
   | initialization
@@ -231,22 +240,20 @@ theorem Tracks.accepted {pending : List Nat} {choice : Option Nat}
   cases record
   exact finish id (by simp)
 
-theorem MustFinish.ofTrack {pending : List Nat} (active : activation ∈ pending)
-    (next : ∀ choice, LegalChoice s choice → Tracks body site pending s choice) :
-    MustFinish body site activation s := by
-  apply EvaluatesTo.ofStep
-  intro choice legal
-  obtain ⟨_, record, finish⟩ := next choice legal
-  cases observed : event body site s choice with
+/-- A tracked evaluation either completes in this activation or remains
+pending until the next event for that activation. -/
+theorem track.progress {pending owed : List Nat} {e : Event}
+    (active : activation ∈ pending) (record : track site pending e = .ok owed) :
+    e = .result activation true ∨ (e.activation? ≠ some activation ∧ activation ∈ owed) := by
+  cases e with
   | start other =>
-    rw [observed, track] at record
+    rw [track] at record
     split at record <;> try contradiction
     rename_i fresh
     cases record
     exact .inr ⟨fun eq => fresh ((Option.some.inj eq).symm ▸ active),
-      finish _ (List.mem_cons_of_mem _ active)⟩
+      List.mem_cons_of_mem _ active⟩
   | result other value =>
-    rw [observed] at record
     by_cases eq : activation = other
     · subst other
       cases value
@@ -257,32 +264,51 @@ theorem MustFinish.ofTrack {pending : List Nat} (active : activation ∈ pending
     · rw [track] at record
       split at record <;> try contradiction
       cases record
-      exact finish _ active
+      exact active
     · cases record
-      exact finish _ ((List.mem_erase_of_ne eq).mpr active)
+      exact (List.mem_erase_of_ne eq).mpr active
   | other =>
-    rw [observed] at record
     cases record
-    exact .inr ⟨by simp [Event.activation?], finish _ active⟩
+    exact .inr ⟨by simp [Event.activation?], active⟩
 
-private def interrupted : Outcome → Issue
+theorem MustFinish.ofTrack {pending : List Nat} (active : activation ∈ pending)
+    (next : ∀ choice, LegalChoice s choice → Tracks body site pending s choice) :
+    MustFinish body site activation s := by
+  apply EvaluatesTo.ofStep
+  intro choice legal
+  obtain ⟨_, record, finish⟩ := next choice legal
+  rcases track.progress active record with hit | ⟨fresh, keep⟩
+  · exact .inl hit
+  · exact .inr ⟨fresh, finish _ keep⟩
+
+def Issue.interrupted : Outcome → Issue
   | .returned .. => .earlyReturn
   | .failed _ f => .failed f
 
 -- A single runnable task needs no continuation to search for a second
 -- choice. Keep that path tail recursive when the next step is symbolic.
-private def search (s : State) (visit : Option Nat → Option Issue) : Option Issue :=
+def searchChoices (s : State) (visit : Option Nat → Option Issue) : Option Issue :=
   match s.extra.ready.toList with
   | [] => visit none
   | _ :: _ => (choices s).findSome? visit
 
-private theorem search_eq (s : State) (visit : Option Nat → Option Issue) :
-    search s visit = (choices s).findSome? visit := by
-  unfold search
+private theorem searchChoices_eq (s : State) (visit : Option Nat → Option Issue) :
+    searchChoices s visit = (choices s).findSome? visit := by
+  unfold searchChoices
   split
   · rename_i empty
     cases h : visit none <;> simp [choices, empty, h]
   · rfl
+
+/-- A successful search covers each legal dispatch, including an explicit
+choice of the current task represented by the default dispatch. -/
+theorem searchChoices.cover {visit : Option Nat → Option Issue} {choice : Option Nat}
+    (ok : searchChoices s visit = none) (legal : LegalChoice s choice) :
+    ∃ c, step s choice = step s c ∧ (∀ body site, event body site s choice = event body site s c) ∧
+      visit c = none := by
+  obtain ⟨c, mem, move, seen⟩ := coverAll legal
+  rw [searchChoices_eq] at ok
+  exact ⟨c, move, seen, List.findSome?_eq_none_iff.mp ok c mem⟩
 
 /-- All later visits and all unfinished evaluations are obligations. -/
 def Continuation (body site : Nat) (pending : List Nat) (s : State) : Prop :=
@@ -313,14 +339,14 @@ to a stop. A timeout, a duplicate visit, or an unfinished evaluation fails
 the check. The general assertion does not require this bound. -/
 def scanWith {body site : Nat} (rule : Shortcut body site) : Nat → List Nat → Status → Option Issue
   | _, pending, .stopped o =>
-    if pending.isEmpty then none else some (interrupted o)
+    if pending.isEmpty then none else some (.interrupted o)
   | 0, _, .running _ => some .exhausted
   | n + 1, pending, .running u =>
     match rule.apply pending u with
     | some .done => none
     | some (.resume t) => scanWith rule n pending (.running t)
     | none =>
-      search u fun choice =>
+      searchChoices u fun choice =>
         match track site pending (event body site u choice) with
         | .error issue => some issue
         | .ok next => scanWith rule n next (step u choice)
@@ -375,10 +401,8 @@ private theorem scanned {fuel : Nat} {pending : List Nat} {status : Status}
       have next (choice) (legal : LegalChoice u choice) :
           ∃ owed, track site pending (event body site u choice) = .ok owed ∧
             Checked body site owed (step u choice) := by
-        obtain ⟨c, hc, move, seen⟩ := cover body site legal
+        obtain ⟨c, move, seen, accepted⟩ := searchChoices.cover valid legal
         rw [move, seen]
-        rw [search_eq] at valid
-        have accepted := List.findSome?_eq_none_iff.mp valid c hc
         cases record : track site pending (event body site u c) with
         | error => simp [record] at accepted
         | ok owed =>

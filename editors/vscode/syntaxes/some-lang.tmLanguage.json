@@ -58,7 +58,7 @@
     },
     {
       "name": "keyword.other.some-lang",
-      "match": "\\b(as|drop|dyn|enum|export|fn|gen|impl|import|interface|let|move|mut|proof_assert|struct|unsafe|vacant|with)\\b"
+      "match": "\\b(as|drop|dyn|enum|export|fn|gen|impl|import|interface|let|local_assert|local_reach|move|mut|proof_assert|proof_reach|requires|struct|unsafe|vacant|with)\\b"
     },
     {
       "name": "storage.modifier.some-lang",

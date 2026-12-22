@@ -11,8 +11,9 @@ Standalone sources require these proofs. In a project, select the
 [entries and packages to check](cli.md#select-proofs-for-an-entry).
 Skipping a dependency's proof obligations leaves its instructions,
 including its runtime assertions, in the caller's MIR.
-Use a [separate function contract](#prove-a-separate-function-contract)
-to specify a property for inputs the current program never supplies.
+Use [independent entries](#independent-entries) to state properties in
+some-lang for inputs the executable never supplies. A [function contract](#prove-a-separate-function-contract)
+can also specify return values and heap updates directly in Lean.
 
 For the Lean API and proof rules, read [Chapter 15](../skills/some-lang/references/15-proofs.md).
 For setup, see the [toolchain](cli.md#toolchain), [quick start](../lean/README.md#quick-start)
@@ -45,6 +46,69 @@ reach a site.
 It uses `mir_vcg` for separate return and abort contracts.
 See [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search)
 for the solver order.
+
+## Independent entries
+
+Each `local_assert` or `local_reach` selects its enclosing function as a
+separate entry. The compiler checks the function even if the executable
+never calls it. A function can contain both program and local sites.
+[Chapter 15](../skills/some-lang/references/15-proofs.md#152-select-an-entry)
+includes a complete source and proof pair.
+
+| Source | Initial state | Obligation |
+| --- | --- | --- |
+| `proof_assert(e)` | Executable entry | At every visit, finish evaluating `e` with `true`. |
+| `proof_reach()` | Executable entry | Visit the site in some invocation on each fair execution. |
+| `local_assert(e)` | Independent entry | At every visit, finish evaluating `e` with `true`. |
+| `local_reach()` | Independent entry | Reach the site in the initial invocation on each admitted fair execution. |
+
+All four goals use the same [machine](../lean/SomeLang/Runtime/Step.lean).
+The compiler [captures each root](../src/lean/proof/roots.rs) with its
+callees. For `f.independent`, `Runtime.init` starts with one task, fresh
+storage and an empty external history. The proof quantifies over every
+valid input and every allowed external oracle. The function can create
+other tasks. A reach marker in a recursive call cannot discharge the
+initial invocation's local reach goal.
+
+Each input reference has its own fresh backing storage. To describe two
+views of the same array, construct both views inside the function.
+For a live task, generator or foreign handle, construct the owner there
+as well. Select an ordinary non-generic function as the independent entry.
+A wrapper can instantiate generic code or supply a closure environment.
+
+A local theorem carries its captured program. Applying it to a different
+caller requires a proof that transfers the property to that caller.
+For example, a worker can always reach a marker in isolation. Another
+task can abort the whole program before the worker runs.
+The [Lean counterexample](../lean/Tests/AssertionScope.lean) proves both
+statements about the same worker.
+
+### Preconditions and progress
+
+A `requires(e)` clause runs once in parameter scope before the body.
+The compiler numbers clauses, assertions and reach markers in a body
+from zero in source order. An independent root gets a separate
+`Runtime.RequireHoldsAt` obligation for each clause. Each evaluation
+must produce a Boolean. Only a normal `false` result in the initial
+invocation can exclude an input. A fault or a diverging expression
+fails that obligation. Later clauses and the body observe the effects
+of earlier successful clauses.
+
+A check from the executable requires each visited clause to succeed.
+The same rule applies to checked callees of an independent entry,
+including recursive calls. A function with only preconditions needs a
+caller to generate these obligations. An unsatisfiable precondition can
+exclude every input. A local proof does not establish that any input passes.
+
+A [reach theorem](../lean/SomeLang/Runtime/Assertion/Scope.lean) uses
+`Runtime.ReachHoldsAt` with `none` for the executable, or `some guards`
+for an independent entry. The latter lists the initial precondition sites.
+For each legal, fair execution the theorem supplies a finite visit or a
+permitted rejection. A return, abort, deadlock or infinite loop before the
+marker cannot establish a visit. Reaching a marker once says nothing
+about later iterations or subsequent code. Place a marker after a call
+to require that the call return. The `With` forms of both predicates
+quantify over the selected external bindings.
 
 ## Require a proof
 
@@ -115,8 +179,9 @@ at `id.program` and keeps `id.assertion0` as the proposition.
 
 ### Check every function input
 
-Restore the guard. Add the following declaration and theorem to the proof
-file to check `successor` independently on every byte.
+Restore the guard. Use `local_assert` to select the independent entry in
+source. To keep the program assertion and prove an additional property
+of the same site, add this binding and theorem to the Lean file.
 
 ```lean
 some_lang successorAll function "successor"
@@ -175,8 +240,9 @@ establishes that the counter is 1. The right operand never runs.
 
 ### Choose a proof method
 
-Try `some_auto` first. It proves the [counting program](../lean/Tests/assertions/loop.lang)
-with the [generated proof](../lean/Tests/assertions/loop.lean). The
+Try `some_auto` first. The [counting example](../lean/Tests/assertions/loop.lang)
+uses it for two concrete calls. The [independent proof](../lean/Tests/assertions/loop.lean)
+applies an induction theorem for all signed 64-bit inputs. The
 [runtime proposition](../lean/SomeLang/Runtime/Assertion.lean) covers
 every finite prefix of legal choices. A pending assertion must succeed
 under every weakly fair continuation. It must also succeed if the
@@ -383,13 +449,24 @@ every proposition against the imported theorems. The kernel checks the
 references and the host audits their dependencies. A cache hit does not
 suppress program execution or any C call at run time.
 
-The compiler uses this cache with its bundled SDK and the standard
-`some_lang assertions` template. The file can contain comments and a
-`some_auto` fuel bound. The compiler checks files with extra commands,
-custom tactics, project shadows or untracked imports through the ordinary
-frontend. An edit to the proof, a different MIR graph, a changed SDK
-dependency or a changed proof runtime invalidates the old result.
-Moving a project without changing the code or proof can retain a hit.
+The standard `some_lang assertions` template uses this cache automatically
+with the bundled SDK. The file can contain comments and a `some_auto`
+fuel bound.
+
+For a file with handwritten proofs, use `some_lang assertions cached` as
+the first command after the imports. The [partition example](../examples/shards.lean)
+uses this form. The compiler can reuse a theorem of the form
+`theorem f.assertion0_proof : f.assertion0 := by ...` at its original
+position. Keep effects out of those proof bodies. The compiler still
+processes helper declarations, explicit MIR bindings, other theorems and
+top-level commands. The Lean editor always checks the source.
+
+The certificate must close over the generated program data, checked
+theorems and tracked imports. A dependency on another local definition,
+a project shadow or an untracked import can prevent reuse. An edit to
+the proof, a different MIR graph, a changed SDK dependency or a changed
+proof runtime invalidates the old result. Moving a project without
+changing the code or proof can retain a hit.
 
 The compiler owns the checked modules under `lean/.lake/build/lib/lean`.
 The `.assertions` subdirectory retains up to 256 certificates and

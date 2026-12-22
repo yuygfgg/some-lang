@@ -129,7 +129,8 @@ impl Collector<'_> {
     }
 
     fn parameters(&mut self, params: &[ast::Parameter], body: &ast::Block) {
-        let scope = self.block_scope(body);
+        let mut scope = self.block_scope(body);
+        scope.start = body.parameter_scope().start;
         for p in params {
             self.parameter(&p.name, p.name_span, p.span, Some(&p.ty), scope);
         }
@@ -331,8 +332,8 @@ impl Collector<'_> {
                     .insert(u.op_span, ast::Operator::Unary(u.op));
                 self.expr(&u.expr);
             }
-            ProofAssert(e) | Try(e) | Paren(e) => self.expr(e),
-            Int(_) | Float(_) | String(_) | Bool(_) | Path(_) | Invalid => {}
+            Proof(_, Some(e)) | Try(e) | Paren(e) => self.expr(e),
+            Proof(_, None) | Int(_) | Float(_) | String(_) | Bool(_) | Path(_) | Invalid => {}
         }
     }
 }

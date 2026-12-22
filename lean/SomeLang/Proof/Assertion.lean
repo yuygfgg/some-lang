@@ -11,16 +11,12 @@ must cover all further visits and all unfinished evaluations.
 namespace SomeLang.Proof
 open Lean Elab Tactic Meta
 
-private def runtimeGoal (target : Expr) : Bool :=
-  target.isAppOf ``Runtime.AssertionHoldsAt || target.isAppOf ``Runtime.AssertionHoldsWith ||
-    target.isAppOf ``Runtime.AssertionHolds
-
 -- An external reply can lead to several more calls in the same
 -- operation. An explicit bound always takes precedence.
 private def scanBudget (target : Expr) (requested : Option NumLit) : Nat :=
   match requested with
   | some n => n.getNat
-  | none => if target.isAppOf ``Runtime.AssertionHoldsWith then 1536 else 256
+  | none => if VCG.externalGoal target then 1536 else 256
 
 -- The fast pass can discharge a symbolic guard from the context. Leave
 -- all case splits to the ordinary search on precise states.
@@ -91,16 +87,42 @@ private def proposed (test : Expr) : MetaM Bool := do
   let .ok value := Kernel.whnf (← getEnv) (← getLCtx) test | return false
   return value.isConstOf ``Bool.true
 
-private def runtimeAssertion (target : Expr) (fuel : Nat) (rules : VCG.CallRules)
-    (strategy : Strategy) : TacticM Unit := do
-  unless runtimeGoal target do throwError "expected a runtime assertion"
+-- Reachability stops at the requested event. An assertion shortcut only
+-- preserves visits, so it cannot justify reaching a new program point.
+private def checkScope (goal : MVarId) (target : Expr) (fuel : Nat)
+    (external : Bool) (strategy : Strategy) : TacticM Unit := do
+  let (p, world, rule) ← match_expr target with
+    | Runtime.RequireHoldsAt p body site world => do
+      let tail ← match strategy with
+        | .scan => pure false
+        | _ => proposed (mkApp3 (mkConst ``Slice.hasTail) p body site)
+      let shortcut ← shortcut p body site tail false []
+      pure (p, world, mkApp6 (mkConst ``Runtime.RequireHoldsAt.ofInputScans)
+        p body site world shortcut (toExpr fuel))
+    | Runtime.ReachHoldsAt p body site root world =>
+      pure (p, world, mkApp6 (mkConst ``Runtime.ReachHoldsAt.ofInputScans)
+        p body site root world (toExpr fuel))
+    | _ => throwError "expected a precondition or reachability goal"
+  Inputs.enterScan goal rule
+  let types ← External.reduce (mkApp (mkConst ``Runtime.Assertion.parameterTypes) p)
+  let split := match strategy with | .slice => false | _ => true
+  External.verifyScan p world external (!types.isAppOf ``List.nil) split
+
+private def runtimeAssertion (target : Expr) (fuel : Nat) (strategy : Strategy)
+    (explicit : Array Expr := #[]) : TacticM Unit := do
+  unless VCG.assertionType target do throwError "expected a runtime assertion"
   let initial ← saveState
-  let external := target.isAppOf ``Runtime.AssertionHoldsWith
-  if external then evalTactic (← `(tactic| apply External.allOracles))
+  let external := VCG.externalGoal target
+  if external then External.specializeOracle
   withMainContext do
     let goal ← getMainGoal
-    let_expr Runtime.AssertionHoldsAt p body site world := (← instantiateMVars (← whnf (← goal.getType)))
-      | throwError "expected a runtime assertion"
+    let statement ← instantiateMVars (← whnf (← goal.getType))
+    let_expr Runtime.AssertionHoldsAt p body site world := statement
+      | return ← checkScope goal statement fuel external strategy
+    let rules : VCG.CallRules ← match strategy with
+      | .auto => VCG.callRules p explicit
+      | _ => pure {}
+    unless rules.all.isEmpty do Inspection.requireVerification
     let (tail, frames) ← match strategy with
       | .scan => pure (false, false)
       | .slice => pure (true, true)
@@ -157,7 +179,7 @@ syntax "mir_assert" (ppSpace colGt &"fuel" num)? : tactic
 elab_rules : tactic
 | `(tactic| mir_assert $[fuel $fuel:num]?) => withMainContext do
   let target ← VCG.contractTarget (← getMainTarget)
-  runtimeAssertion target (scanBudget target fuel) {} .scan
+  runtimeAssertion target (scanBudget target fuel) .scan
 
 /-- Try the built-in slice rules without splitting symbolic branches. -/
 syntax "mir_slice" (ppSpace colGt &"fuel" num)? : tactic
@@ -165,7 +187,7 @@ syntax "mir_slice" (ppSpace colGt &"fuel" num)? : tactic
 elab_rules : tactic
 | `(tactic| mir_slice $[fuel $fuel:num]?) => withMainContext do
   let target ← VCG.contractTarget (← getMainTarget)
-  runtimeAssertion target (scanBudget target fuel) {} .slice
+  runtimeAssertion target (scanBudget target fuel) .slice
 
 /-- Prefer explicitly supplied theorems, then registered contracts.
 A failed match always leaves the ordinary runtime check available. -/
@@ -182,13 +204,11 @@ elab_rules : tactic
     if ← VCG.tryEntry goal target explicit budget then return ← replaceMainGoal []
     if target.isAppOf ``Runtime.Assertion.Accepted then
       return ← replaceMainGoal (← VCG.solveVisit (← goal.change target) budget)
-    if runtimeGoal target then
-      let rules ← VCG.callRules target.getAppArgs[0]! explicit
-      unless rules.all.isEmpty do Inspection.requireVerification
-      return ← runtimeAssertion target budget rules .auto
+    if VCG.assertionType target then return ← runtimeAssertion target budget .auto explicit
     if VCG.resultGoal target then
       replaceMainGoal [← goal.change target]
       return ← evalTactic (← `(tactic| mir_vcg $[fuel $fuel:num]?))
+    if fuel.isNone && (← Inputs.resumeScan target) then return
     if fuel.isSome then throwError "fuel requires a runtime goal"
     let [] ← VCG.solve goal (← `(tactic| first | omega | grind | skip))
       | throwError "some_auto could not prove the goal"

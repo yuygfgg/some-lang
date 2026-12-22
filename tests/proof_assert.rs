@@ -7,7 +7,7 @@ use some_lang::analysis::AnalysisLimits;
 use some_lang::diagnostic::DiagnosticCode;
 use some_lang::driver::{analyze_function, build_runtime_program, compile_source, CompiledProgram};
 use some_lang::ids::{LocalId, ProofSiteId};
-use some_lang::mir::{Operand, OperationKind, TypedBody, VerifyContext};
+use some_lang::mir::{Operand, OperationKind, ProofKind, TypedBody, VerifyContext};
 use some_lang::runtime::{
     AbortReasonKind, ExecutionLimits, ExecutionOutcome, Machine, ObservedValue,
 };
@@ -38,6 +38,14 @@ fn accepts_one_boolean_and_returns_void() {
         "fn test() -> void { proof_assert(true, false); }",
         "fn test() -> void { proof_assert(1); }",
         "fn test(x: i64) -> void { proof_assert(x); }",
+        "fn test() -> void { local_assert(1); }",
+        "fn test() -> void { local_assert(); }",
+        "fn test() -> void { proof_reach(true); }",
+        "fn test() -> void { local_reach(false); }",
+        "fn test() -> void { requires(true); }",
+        "fn test() -> void requires() {}",
+        "fn test(x: usize) -> void requires(x) {}",
+        "fn test() -> void requires(missing) {}",
         "fn test() -> void { proof_assert(proof_assert(true)); }",
         "fn test() -> bool { proof_assert(true) }",
         "fn test() -> void { proof_assert(missing); }",
@@ -52,6 +60,52 @@ fn accepts_one_boolean_and_returns_void() {
             "{source}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn requirements_run_once_in_order_before_the_body() {
+    let program = compile(
+        r#"
+        fn checked(@n: i64) -> i64
+            requires({ n += 1; true })
+            requires(n == 1)
+        {
+            local_assert(n == 1);
+            local_reach();
+            n
+        }
+        fn test() -> i64 {
+            let n = checked(0);
+            proof_reach();
+            n
+        }
+        "#,
+    );
+    assert_eq!(
+        program::returned(execute(&program)),
+        ObservedValue::Integer {
+            ty: IntType::I64,
+            bits: 1
+        }
+    );
+}
+
+#[test]
+fn reach_sites_survive_early_return_without_boolean_checks() {
+    let program = compile("fn test() -> void { return; proof_reach(); local_reach(); }");
+    let mut sites = Vec::new();
+    for (_, block) in body(&program).iter_blocks() {
+        for op in &block.operations {
+            match op.kind {
+                OperationKind::ProofStart { site, kind } => sites.push((site.index(), kind)),
+                OperationKind::ProofAssert { .. } => panic!("unexpected condition"),
+                _ => (),
+            }
+        }
+    }
+    sites.sort();
+    assert_eq!(sites, [(0, ProofKind::Reach), (1, ProofKind::LocalReach)]);
+    assert_eq!(program::returned(execute(&program)), ObservedValue::Unit);
 }
 
 #[test]
@@ -75,7 +129,7 @@ fn effects_short_circuiting_and_nested_checks_run_once_per_visit() {
     let mut sites = Vec::new();
     for (_, block) in root.iter_blocks() {
         for op in &block.operations {
-            if let OperationKind::ProofStart { site } = op.kind {
+            if let OperationKind::ProofStart { site, .. } = op.kind {
                 sites.push((
                     site.index(),
                     program.sources.span_text(op.source.primary).unwrap(),
@@ -98,12 +152,27 @@ fn effects_short_circuiting_and_nested_checks_run_once_per_visit() {
 
 #[test]
 fn a_failed_check_has_its_own_reason_and_source() {
-    let program = compile("fn test() -> void { proof_assert(2 < 1); abort(); }");
-    let ExecutionOutcome::Aborted { reason, span, .. } = execute(&program) else {
-        panic!("a false assertion must stop execution")
-    };
-    assert_eq!(reason.kind, AbortReasonKind::ProofAssertion);
-    assert_eq!(program.sources.span_text(span), Some("proof_assert(2 < 1)"));
+    for (source, expected) in [
+        (
+            "fn test() -> void { proof_assert(2 < 1); abort(); }",
+            "proof_assert(2 < 1)",
+        ),
+        (
+            "fn test() -> void { local_assert(false); abort(); }",
+            "local_assert(false)",
+        ),
+        (
+            "fn test() -> void requires(false) requires(abort()) {}",
+            "requires(false)",
+        ),
+    ] {
+        let program = compile(source);
+        let ExecutionOutcome::Aborted { reason, span, .. } = execute(&program) else {
+            panic!("a false assertion must stop execution")
+        };
+        assert_eq!(reason.kind, AbortReasonKind::ProofAssertion);
+        assert_eq!(program.sources.span_text(span), Some(expected));
+    }
 }
 
 #[test]
@@ -194,7 +263,7 @@ fn a_diverging_projection_does_not_repeat_its_inner_index() {
         .iter_blocks()
         .flat_map(|(_, block)| &block.operations)
         .filter_map(|op| match op.kind {
-            OperationKind::ProofStart { site } => Some((
+            OperationKind::ProofStart { site, .. } => Some((
                 site.index(),
                 program.sources.span_text(op.source.primary).unwrap(),
             )),
@@ -279,9 +348,19 @@ fn the_verifier_checks_identity_order_and_type() {
         |ops, start, _| {
             ops[start].kind = OperationKind::ProofStart {
                 site: ProofSiteId::from_u32(99),
+                kind: ProofKind::Assert,
             }
         },
         "missing start",
+    );
+    rejects(
+        |ops, start, _| {
+            ops[start].kind = OperationKind::ProofStart {
+                site: ProofSiteId::from_u32(0),
+                kind: ProofKind::Reach,
+            }
+        },
+        "cannot have a condition",
     );
     rejects(
         |ops, _, end| {

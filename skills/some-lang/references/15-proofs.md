@@ -10,9 +10,10 @@ under `[proof.entries.NAME]` to enable checking for one entry. With
 checking disabled, the program still evaluates the expression and aborts
 on a false result. See [project settings](../../../docs/cli.md#select-proofs-for-an-entry).
 
-For a property of a function on arbitrary inputs, select the function
-explicitly in Lean. This chapter shows both proofs for the same source
-code. Both proofs use the same graph format, storage model and scheduler.
+Use `local_assert` and `local_reach` to [select an independent function
+entry](#152-select-an-entry) directly in some-lang. Both entries use
+the same heap, instruction semantics and scheduler. The entry determines
+which initial states the proof covers.
 
 | Task | Lean interface |
 | --- | --- |
@@ -45,12 +46,13 @@ has no sites. The driver constructs the `CheckedProgram` for the execution
 backends only after verification succeeds.
 
 The Rust driver embeds Lean. The [bridge](../../../src/lean/capture.rs)
-captures a graph of concrete instances from the executable entry. All
-assertions in the program use this graph. The [frontend](../../../lean/SomeLang/Host/Frontend.lean)
+captures a graph of concrete instances for each entry. All `proof_assert`
+and `proof_reach` sites use the executable graph. Each function with a local
+site has its own graph. The [frontend](../../../lean/SomeLang/Host/Frontend.lean)
 installs the graph as ordinary Lean definitions. A proof reduces these
 definitions without a compiler callback.
 
-For the first assertion in `f`, the compiler provides `f.assertion0 : Prop`
+For a `proof_assert` at site zero in `f`, the compiler provides `f.assertion0 : Prop`
 and requires a theorem named `f.assertion0_proof`. The type of the theorem
 must be definitionally equal to the generated proposition. Use `#print f`
 to inspect the program and `#print f.assertion0` to inspect the proposition.
@@ -69,8 +71,9 @@ The [runtime step](../../../lean/SomeLang/Runtime/Step.lean) defines
 the effect of each instruction.
 
 The graph includes calls in branches that execution might never take.
-A site in such a branch still needs a theorem. If no concrete instance
-of the body occurs in the graph, the compiler reports `P002`. This also
+A site in such a branch still needs a theorem. If the executable graph
+has no concrete body for a program assertion or reach marker, the compiler
+reports `P002`. This also
 applies to a generic function with no instantiation. Select an entry
 that calls the function.
 
@@ -132,9 +135,9 @@ The [template generator](../../../lean/SomeLang/Host/Templates.lean)
 uses the declarations that the Lean frontend installs for verification.
 Each theorem starts with `by some_auto`. Source comments record the
 expression, concrete signature, entry and goal.
-Both the [scalar proof](../../../lean/Tests/assertions/scalar.lean)
-and the [loop proof](../../../lean/Tests/assertions/loop.lean) use the
-generated tactic unchanged.
+The [scalar proof](../../../lean/Tests/assertions/scalar.lean) uses the
+generated tactic unchanged. The [loop proof](../../../lean/Tests/assertions/loop.lean)
+uses an induction theorem for the independent entry.
 
 The template is ordinary Lean source. Keep the file under version control.
 Use `some-lang proof list main.lang` to inspect declarations and
@@ -156,7 +159,7 @@ the dependency in this program. The compiler can still load
 [published theorems](../../../docs/lean-mir.md#publish-library-theorems)
 and FFI shadows from packages outside this list.
 A library can declare its own CLI to check its assertions. For a
-library with only [explicit contracts](#156-function-contracts-and-proof-reuse),
+library with only local sites or [explicit contracts](#156-function-contracts-and-proof-reuse),
 run `some-lang check lib.lean` directly.
 
 Each example below is a separate pair of files. Run the following commands
@@ -173,6 +176,78 @@ the [Lean language server](../../../lean/README.md#lean-in-vs-code).
 Omitting that line does not remove a compiler obligation.
 
 ## 15.2 Select an entry
+
+### State a property in some-lang
+
+An assertion checks each visit. A reach marker requires a visit. Both
+expressions have type `void`. Use the prefix to choose where execution starts.
+
+| Start | Check each visit | Require a visit on every fair execution |
+| --- | --- | --- |
+| Selected executable | `proof_assert(expr)` | `proof_reach()` |
+| Enclosing function | `local_assert(expr)` | `local_reach()` |
+
+The function below states a property for every byte below 255. The program
+never calls `check_successor`. The compiler still generates its obligations.
+
+```some-lang main.lang
+fn successor(x: u8) -> u8 { x + 1 }
+
+fn check_successor(x: u8) -> void
+    requires(x < 255)
+{
+    let y = successor(x);
+    local_assert(y > x);
+    local_reach();
+}
+
+fn main() -> void {
+    let y = successor(41);
+    proof_assert(y == 42);
+    proof_reach();
+}
+```
+
+```lean main.lean
+import SomeLang
+
+some_lang assertions
+open SomeLang SomeLang.Proof
+
+theorem main.assertion0_proof : main.assertion0 := by some_auto
+theorem main.reach1_proof : main.reach1 := by some_auto
+
+theorem check_successor.independent.requires0_proof : check_successor.independent.requires0 := by
+  some_auto
+theorem check_successor.independent.assertion1_proof : check_successor.independent.assertion1 := by
+  some_auto
+theorem check_successor.independent.reach2_proof : check_successor.independent.reach2 := by
+  some_auto
+```
+
+```output
+```
+
+Consider replacing `successor(x)` with a call that never returns. The assertion
+after the call has no visit on that path. The reach proof fails because
+execution never reaches the marker. Writing `local_assert(successor(x) > x)`
+also requires the call to finish, since the call runs inside the assertion.
+
+Only the initial invocation of `check_successor` can reject 255. A caller of
+`check_successor`, including a recursive call, must establish `x < 255`.
+Preconditions run once in source order. Each condition that starts must
+produce a Boolean. A false result stops the function before the next
+condition. An abort or an infinite loop in the condition fails its proof.
+The body observes the effects of the checks that passed.
+
+The independent entry starts with a single task. References receive fresh
+backing storage. Construct shared storage, live handles or additional tasks
+inside an ordinary function to describe a specific environment. The
+[partition example](../../../examples/shards.lang) uses a worker index as
+a parameter to check every batch. Its [proof](../../../examples/shards.lean)
+combines scalar input proofs with a handwritten division lemma.
+
+### Select a function explicitly in Lean
 
 The following example proves two different statements about one site.
 The first theorem checks calls from `main`. The second selects `advance`

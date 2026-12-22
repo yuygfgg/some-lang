@@ -390,6 +390,26 @@ fn hints_do_not_guess_types_when_lowering_failed() {
 }
 
 #[test]
+fn function_parameters_are_visible_in_preconditions() {
+    let snapshot = check(
+        "fn check(n: usize) -> void requires(n > 0) { local_assert(n > 0); local_reach(); }
+         fn main() -> void { check(1); proof_reach(); }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert_eq!(hover(&snapshot, "requires(n"), "n: usize");
+    assert_eq!(hover(&snapshot, "local_assert(n"), "n: usize");
+    assert_eq!(
+        hover(&snapshot, "{ check"),
+        "fn check(n: usize) -> void requires(n > 0)"
+    );
+}
+
+#[test]
 fn lookup_obeys_local_scopes_and_initializer_order() {
     let snapshot = check(
         "fn read(x: i64) -> i64 {

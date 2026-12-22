@@ -6,9 +6,9 @@ mod certificate;
 mod plan;
 
 use super::proof::{elaborate, frontend, load_with_sdk};
-use super::{abi, capture, foreign};
+use super::{abi, foreign};
 use crate::driver::CompiledProgram;
-use crate::ids::FileId;
+use crate::ids::{BodyId, FileId};
 use crate::package::sdk::{adjacent, Sdk};
 use crate::package::Packages;
 pub(super) use cache::Inputs;
@@ -170,7 +170,7 @@ pub(super) fn require_imports<'a>(
 /// A local module may have the same file stem and the same function name.
 fn assertion_providers(
     program: &CompiledProgram,
-    instances: &capture::Instances,
+    bodies: &BTreeSet<BodyId>,
     local: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeSet<String>, String> {
     let sdk = &program.sdk;
@@ -183,7 +183,7 @@ fn assertion_providers(
         )
         .collect();
     let mut providers = BTreeSet::new();
-    for &body in instances.keys() {
+    for &body in bodies {
         let Some((file, function)) = program.function_identifier(body) else {
             continue;
         };
@@ -213,18 +213,18 @@ fn assertion_providers(
 /// Load checked call theorems independently from foreign specifications.
 pub(super) fn assertion_imports<'a>(
     program: &'a CompiledProgram,
-    instances: &capture::Instances,
+    bodies: &BTreeSet<BodyId>,
     text: &str,
 ) -> Result<Imports<'a>, String> {
     let mut builder = Builder::for_program(program);
     let tracked = builder.imports(text)?.iter().all(Option::is_some);
-    let providers = assertion_providers(program, instances, &builder.local)?;
+    let providers = assertion_providers(program, bodies, &builder.local)?;
     for module in &providers {
         builder.ensure(module)?;
     }
     let mut owners: BTreeSet<_> = program
         .foreign_functions()
-        .filter(|(id, _, _)| instances.contains_key(id))
+        .filter(|(id, _, _)| bodies.contains(id))
         .map(|(_, _, def)| def.span.file)
         .collect();
     if !owners.is_empty() {

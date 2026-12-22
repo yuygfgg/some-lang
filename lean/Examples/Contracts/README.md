@@ -77,7 +77,7 @@ some-lang check lean/Examples/Contracts/Algorithm/CheckStablePair.lean
 
 The [byte certificate](Algorithm/Sort/Pair.lean) proves the call once
 for arbitrary byte keys and continuation blocks. Both `order_pair`
-and [`check_last`](Algorithm/other_pair.lang) use the same theorem.
+and [`check_last`](../../Tests/assertions/other_pair.lang) use the same theorem.
 The caller budget covers only the instructions after the call.
 A strict comparison fails when the keys are equal.
 

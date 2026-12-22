@@ -51,7 +51,8 @@ private def implementation (e : External) (name : Name) : CommandElabM (Option E
   if let .ok true := Kernel.isDefEq (← getEnv) {} shadow unknown then return none
   return some (mkApp3 (mkConst ``FFI.Shadow.erase) params result shadow)
 
-def resolveRefinements (entries : List External) (ownerFile := false) : CommandElabM Assumptions := do
+def resolveRefinements (entries : List External) (ownerFile := false)
+    (scope : Option (List External) := none) : CommandElabM Assumptions := do
   let env ← getEnv
   let localSpecs := FFI.refinements.getEntries env
   let allSpecs := FFI.refinements.getState env
@@ -60,7 +61,7 @@ def resolveRefinements (entries : List External) (ownerFile := false) : CommandE
   let required := if ownerFile then allSpecs else localSpecs
   for spec in required do
     let selector := spec.selector
-    unless entries.any (·.matchesName selector) do
+    unless (scope.getD entries).any (·.matchesName selector) do
       if ownerFile then
         throwError "unknown foreign function '{selector}' in the adjacent source module"
       throwError "unknown foreign function '{selector}' in this program"

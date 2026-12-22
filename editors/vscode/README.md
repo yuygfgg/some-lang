@@ -55,7 +55,7 @@ Open **Output** and select **some-lang** to read startup errors.
 ## Generate Lean proofs
 
 1. Save the source file and any open Lean companions in its package.
-2. Place the cursor on `proof_assert` or an `extern "C" fn` declaration.
+2. Place the cursor on a proof keyword or an `extern "C" fn` declaration.
 3. Select **Create or Update Lean Proofs** from **Quick Fix**.
 4. Review the companion in the adjacent editor.
 
@@ -63,7 +63,7 @@ For `main.lang`, the cursor selects the companion to open.
 
 | Cursor | Companion | Check |
 | --- | --- | --- |
-| `proof_assert` | `main.lean` | `some-lang check main.lang` |
+| `proof_assert`, `proof_reach`, `local_assert`, `local_reach` or `requires` | `main.lean` | `some-lang check main.lang` |
 | `extern "C" fn` | `main.ffi.lean` | `some-lang check main.ffi.lean` |
 
 New [FFI shadows](../../docs/lean-ffi.md) start with `.unknown`.

@@ -506,3 +506,55 @@ fn a_closed_proof_reuses_its_program_but_never_hides_an_edit() {
     fs::write(&companion, proof.replace("some_auto", "some_auto fuel 0")).unwrap();
     reject(check(dir), "P002", "step bound");
 }
+
+#[test]
+fn cached_handwritten_proofs_keep_the_rest_of_the_file_live() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let code = dir.join("main.lang");
+    let companion = dir.join("main.lean");
+    fs::write(&code, "fn main() -> void { proof_assert(true); }").unwrap();
+    let proof = r#"import SomeLang
+some_lang assertions cached
+open SomeLang SomeLang.Proof
+
+private theorem helper : True := trivial
+
+set_option maxHeartbeats 1800000 in
+theorem main.assertion0_proof : main.assertion0 := by
+  run_tac IO.FS.withFile "body" .append fun h => h.putStrLn "checked"
+  have h := helper
+  some_auto
+
+some_lang entryBody function "main"
+theorem independent : True := helper
+run_cmd IO.FS.withFile "commands" .append fun h => h.putStrLn "executed"
+"#;
+    fs::write(&companion, format!("{proof}\n-- {}\n", dir.display())).unwrap();
+    let check = || {
+        proofs::configured(dir, &["check", "main.lang"], |cmd| {
+            cmd.env("SOME_PROOF_TRACE", "1");
+        })
+    };
+    for status in ["saved", "reused"] {
+        let output = check();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        accept(output);
+        assert!(log.contains(&format!("proof: {status} ")), "{log}");
+    }
+    assert_eq!(fs::read_to_string(dir.join("body")).unwrap(), "checked\n");
+    assert_eq!(
+        fs::read_to_string(dir.join("commands")).unwrap(),
+        "executed\nexecuted\n"
+    );
+
+    fs::write(&code, "fn main() -> void { proof_assert(false); }").unwrap();
+    reject(check(), "P002", "assertionFailed");
+    fs::write(&code, "fn main() -> void { proof_assert(true); }").unwrap();
+    fs::write(
+        &companion,
+        proof.replace("  some_auto", "  fail \"edited proof\""),
+    )
+    .unwrap();
+    reject(check(), "P002", "edited proof");
+}

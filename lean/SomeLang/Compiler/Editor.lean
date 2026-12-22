@@ -32,9 +32,7 @@ private def isBinding (name : Name) (d : DefinitionVal) : Bool :=
   name.isPrefixOf d.name &&
     (d.name == name || d.name == name ++ `sources || d.type.isConstOf ``Nat)
 
-private def isAssertion (prop : Expr) : Bool :=
-    prop.isAppOf `SomeLang.Runtime.AssertionHoldsAt ||
-    prop.isAppOf `SomeLang.Runtime.AssertionHoldsWith
+private def isAssertion := Proof.VCG.assertionType
 
 private def isShadowModule : Name → Bool
   | .str parent name => parent.getPrefix == `SomeLang.Foreign && name.startsWith "F"
@@ -108,8 +106,8 @@ private def dependencies (decls : Array ConstantInfo) (lookup : Name → Option 
     let .defnInfo d := decl | continue
     if labelRoot.isPrefixOf d.name then
       roots := roots.insert (d.name.replacePrefix labelRoot .anonymous)
-    -- The last argument of AssertionHoldsWith selects the foreign implementations.
-    if d.value.isAppOfArity `SomeLang.Runtime.AssertionHoldsWith 4 then
+    -- The last argument of each external goal selects the foreign implementations.
+    if Proof.VCG.externalGoal d.value then
       roots := roots ++ d.value.appArg!.getUsedConstantsAsSet
   let walk := do for name in roots do visit lookup name
   return (walk.run ({}, #[])).2.2
@@ -289,6 +287,10 @@ elab "some_lang " &"assertions" : command => do
       programs := programs.insert program
     liftCoreM <| checked info
   if programs.isEmpty then throwError "no assertion goals in the last checked module"
+
+/-- The compiler can reuse checked proofs of the generated declarations.
+The editor always elaborates the proof bodies from source. -/
+macro "some_lang " &"assertions" &"cached" : command => `(command| some_lang assertions)
 
 elab_rules : command
   | `(command| some_lang $id:ident function $_:str) => do

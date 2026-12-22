@@ -17,20 +17,36 @@ open Lean Elab Meta Tactic Runtime.Assertion
 -- The reduced machine states in a scan share their prefixes. Abstracting a
 -- free oracle under every branch would copy these prefixes at each binder
 -- depth. Use a closed term that selects a counterexample if one exists.
+private noncomputable def witness (statement : FFI.Oracle → Prop) : FFI.Oracle :=
+  Classical.epsilon fun oracle => ¬ statement oracle
+
+private theorem all (statement : FFI.Oracle → Prop)
+    (proof : statement (witness statement)) : ∀ oracle, statement oracle := by
+  intro oracle
+  apply Classical.byContradiction
+  intro fail
+  have bad : ∃ other, ¬ statement other := ⟨oracle, fail⟩
+  exact Classical.epsilon_spec bad proof
+
 noncomputable def counterexample (p : Runtime.Program) (body site : Nat)
     (bindings : FFI.Bindings) : FFI.Oracle :=
-  Classical.epsilon fun oracle => ¬ Runtime.AssertionHoldsAt p body site { bindings, oracle }
+  witness fun oracle => Runtime.AssertionHoldsAt p body site { bindings, oracle }
 
 theorem allOracles {p : Runtime.Program} {body site : Nat} {bindings : FFI.Bindings}
     (proof : Runtime.AssertionHoldsAt p body site
       { bindings, oracle := counterexample p body site bindings }) :
-    Runtime.AssertionHoldsWith p body site bindings := by
-  intro oracle
-  apply Classical.byContradiction
-  intro fail
-  have bad : ∃ other, ¬ Runtime.AssertionHoldsAt p body site { bindings, oracle := other } :=
-    ⟨oracle, fail⟩
-  exact Classical.epsilon_spec bad proof
+    Runtime.AssertionHoldsWith p body site bindings :=
+  all (fun oracle => Runtime.AssertionHoldsAt p body site { bindings, oracle }) proof
+
+/-- Use the same closed-oracle argument for assertions, preconditions and reachability. -/
+def specializeOracle : TacticM Unit := withMainContext do
+  let .forallE name ty body info ← whnf (← getMainTarget)
+    | throwError "expected a proof for every external oracle"
+  let statement := Expr.lam name ty body info
+  let chosen := mkApp (mkConst ``witness) statement
+  let proof ← mkFreshExprSyntheticOpaqueMVar (body.instantiate1 chosen)
+  (← getMainGoal).assign (mkApp2 (mkConst ``all) statement proof)
+  replaceMainGoal [proof.mvarId!]
 
 private theorem onBool (b : Bool) (k : (x : Bool) → b = x → Option Issue)
     (yes : ∀ h, k true h = none) (no : ∀ h, k false h = none) : k b rfl = none := by
@@ -108,7 +124,8 @@ def compact (e : Expr) : MetaM Expr :=
     if e.isAppOfArity ``List.length 2 then
       let n ← reduce e
       if n.rawNatLit?.isSome then return .done n
-    if !e.isApp || e.isAppOf ``Runtime.State.mk || e.isAppOf ``counterexample then return .done e
+    if !e.isApp || e.isAppOf ``Runtime.State.mk || e.isAppOf ``witness || e.isAppOf ``counterexample then
+      return .done e
     return .continue (some e))
 
 private def fromWord? (b : Expr) : Option (Expr × Expr) := do

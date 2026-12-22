@@ -1,4 +1,4 @@
-//! Check that each proof assertion reads a condition evaluated after its start.
+//! Check marker identity and the dominance of each condition's start.
 
 use super::{Issue, OperationKind, TypedBody};
 use crate::ids::{ProgramPoint, ProofSiteId, SourceRef};
@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Site {
+    reach: bool,
     start: Option<(ProgramPoint, SourceRef)>,
     check: Option<(ProgramPoint, SourceRef)>,
 }
@@ -15,8 +16,10 @@ pub(super) fn verify(body: &TypedBody, issues: &mut Vec<Issue>) {
     for (block, data) in body.iter_blocks() {
         for (i, op) in data.operations.iter().enumerate() {
             let (id, marker) = match op.kind {
-                OperationKind::ProofStart { site } => {
-                    (site, &mut sites.entry(site).or_default().start)
+                OperationKind::ProofStart { site, kind } => {
+                    let markers = sites.entry(site).or_default();
+                    markers.reach = kind.is_reach();
+                    (site, &mut markers.start)
                 }
                 OperationKind::ProofAssert { site, .. } => {
                     (site, &mut sites.entry(site).or_default().check)
@@ -35,7 +38,8 @@ pub(super) fn verify(body: &TypedBody, issues: &mut Vec<Issue>) {
         }
     }
     for (id, site) in sites {
-        // A diverging condition has a start but no normal value to check.
+        // A reach marker has no condition. A diverging condition also
+        // has a start but no normal value to check.
         let Some((check, source)) = site.check else {
             continue;
         };
@@ -46,6 +50,12 @@ pub(super) fn verify(body: &TypedBody, issues: &mut Vec<Issue>) {
             ));
             continue;
         };
+        if site.reach {
+            issues.push(Issue::new(
+                source,
+                format!("reach site {id} cannot have a condition"),
+            ));
+        }
         if source != origin {
             issues.push(Issue::new(
                 source,

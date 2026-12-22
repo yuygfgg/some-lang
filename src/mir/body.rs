@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub use crate::frontend::ast::ProofKind;
 use crate::ids::{
     BlockId, BodyId, CallSiteId, CleanupSetId, ConstantId, FrameStateId, GenericParamId,
     IdOverflow, IntrinsicId, LocalId, PlaceId, ProofSiteId, ScopeId, SignatureId, SourceRef,
@@ -213,9 +214,9 @@ impl Operation {
 /// There are deliberately no unresolved or draft variants in this type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperationKind {
-    /// Start evaluating a proof assertion. The body-local ID is independent
-    /// of block order and remains stable when cleanup inserts operations.
-    ProofStart { site: ProofSiteId },
+    /// Start evaluating a condition or mark a reach site. The body-local
+    /// ID stays stable when cleanup inserts operations or reorders blocks.
+    ProofStart { site: ProofSiteId, kind: ProofKind },
     /// Read the result of the assertion exactly once. A false value stops execution.
     ProofAssert {
         site: ProofSiteId,

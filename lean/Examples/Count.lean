@@ -27,7 +27,7 @@ some_lang recursive from "count.lang" function "recursive"
 -- fn nested(n: i64) -> i64
 some_lang nested from "count.lang" function "nested"
 
--- Use the loop fixture that also supplies the whole-program assertion.
+-- The local assertion in the loop must hold for every i64 input.
 some_lang checkedCount from "../Tests/assertions/loop.lang" function "count"
 
 -- Start with the layout of the zero-input run. Fill in the two locals

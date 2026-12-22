@@ -134,7 +134,10 @@ impl Companion {
         let fresh = existing.trim().is_empty();
         let source = if fresh { HEADER } else { existing };
         let bindings = graph.bindings(sites)?;
-        let imports = graph.imports(source, sites)?;
+        if bindings.values.is_empty() {
+            return Ok(Default::default());
+        }
+        let imports = bindings.imports(program, source)?;
         let notes = list(bindings.locations.into_iter().map(|span| {
             let (location, source) = assertion_note(program, span);
             abi::source_note(string(&location), string(&source))
@@ -261,9 +264,9 @@ fn companions(
                 let markers: BTreeSet<_> = assertions
                     .iter()
                     .flat_map(|sites| sites.values())
-                    .flat_map(|markers| markers.values())
+                    .flat_map(|markers| markers.values().map(|m| m.span))
                     .collect();
-                for &span in markers {
+                for span in markers {
                     let (location, source) = assertion_note(program, span);
                     report.push_str(&format!("{location}  skipped  {source}\n"));
                 }
@@ -318,7 +321,12 @@ fn companions(
             add(Template::Foreign(source.to_owned()), span)?;
         }
         if let Some(markers) = assertions {
-            let span = *markers.values().flat_map(|m| m.values()).next().unwrap();
+            let span = markers
+                .values()
+                .flat_map(|m| m.values())
+                .next()
+                .unwrap()
+                .span;
             add(Template::Assertions(markers), span)?;
         }
     }

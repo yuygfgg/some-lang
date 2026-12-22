@@ -6,7 +6,7 @@
 
 use crate::ids::Span;
 
-use super::token::{FloatLiteral, IntLiteral, PrimitiveType, StringLiteral};
+use super::token::{FloatLiteral, IntLiteral, Keyword, PrimitiveType, StringLiteral};
 
 /// A parsed source file.
 #[derive(Debug, Clone, PartialEq)]
@@ -305,11 +305,36 @@ pub struct TypePathSegment {
 /// [`StmtKind::Expr`] with `semicolon == false`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
+    /// A function's entry checks precede its brace-delimited statements.
     pub stmts: Vec<Stmt>,
+    /// The source block itself, excluding any checks in the signature.
     pub span: Span,
     /// True if parsing or binding failed in this block. The driver can
     /// retain the signature but omit the statements of an invalid body.
     pub invalid: bool,
+}
+
+impl Block {
+    /// The header clauses, in execution order.
+    pub fn requirements(&self) -> impl Iterator<Item = &Expr> {
+        self.stmts.iter().map_while(|stmt| match &stmt.kind {
+            StmtKind::Expr { expr, .. }
+                if matches!(expr.kind, ExprKind::Proof(ProofKind::Requires, _)) =>
+            {
+                Some(expr)
+            }
+            _ => None,
+        })
+    }
+
+    /// Parameters are in scope in the header checks and in the body.
+    pub fn parameter_scope(&self) -> Span {
+        let mut scope = self.span;
+        if let Some(first) = self.requirements().next() {
+            scope.start = first.span.start;
+        }
+        scope
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -370,6 +395,32 @@ pub struct Expr {
     pub span: Span,
 }
 
+/// The proof obligation selected by a source marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProofKind {
+    Assert,
+    LocalAssert,
+    Requires,
+    Reach,
+    LocalReach,
+}
+
+impl ProofKind {
+    pub fn keyword(self) -> Keyword {
+        match self {
+            Self::Assert => Keyword::ProofAssert,
+            Self::LocalAssert => Keyword::LocalAssert,
+            Self::Requires => Keyword::Requires,
+            Self::Reach => Keyword::ProofReach,
+            Self::LocalReach => Keyword::LocalReach,
+        }
+    }
+
+    pub fn is_reach(self) -> bool {
+        matches!(self, Self::Reach | Self::LocalReach)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Int(IntLiteral),
@@ -382,7 +433,8 @@ pub enum ExprKind {
     Record(RecordExpr),
     Block(Block),
     UnsafeBlock(Block),
-    ProofAssert(Box<Expr>),
+    /// Only reach markers omit the condition.
+    Proof(ProofKind, Option<Box<Expr>>),
     If(Box<IfExpr>),
     Match(Box<MatchExpr>),
     While(Box<WhileExpr>),

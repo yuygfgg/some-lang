@@ -12,15 +12,28 @@ private def comment (text : String) : String :=
 private def context (goal : Goal) : List String := Id.run do
   let image := goal.binding.image
   let entry := image.program.entry
-  let target := goal.binding.target
+  let target := goal.site.body
   let some body := image.program.bodies[target]? | return []
   let some info := image.sources[target]? | return []
   let signature := Compiler.Capture.signature image.layoutInfo body.locals body.returnLocal info
   let caller := (image.sources[entry]?.map (·.name)).getD "main"
-  let predicate := if goal.proposition.isAppOf ``Runtime.AssertionHoldsWith then
-      "Runtime.AssertionHoldsWith" else "Runtime.AssertionHoldsAt"
-  return [signature, s!"Cover all legal schedules from {caller}.",
-    s!"Prove {predicate} {goal.program} {goal.program}.body {goal.site}"]
+  let predicate := goal.proposition.getAppFn.constName!.replacePrefix `SomeLang .anonymous
+  let scope := if goal.binding.independent then
+      s!"Start {caller} independently with all legal inputs and schedules."
+    else s!"Cover all legal schedules from {caller}."
+  let body := if target == goal.binding.target then s!"{goal.program}.body" else toString target
+  let detail := match goal.site.kind with
+    | .requirement =>
+      if goal.binding.independent && target == entry then
+        ["The initial call can reject an input. Recursive calls must pass."]
+      else ["Every call must satisfy this precondition."]
+    | .reach =>
+      if goal.binding.independent then ["The initial activation must reach this point for each admitted input."]
+      else ["Every fair execution must reach this point at least once."]
+    | .assertion => []
+  let guards := if goal.site.kind == .reach then s!" ({repr goal.binding.guards})" else ""
+  return [signature, scope] ++ detail ++
+    [s!"Prove {predicate} {goal.program} {body} {goal.site.id}{guards}"]
 
 private def status (env : Environment) (goal : Goal) : String :=
   match env.constants.map₂.find? goal.name with
@@ -62,15 +75,19 @@ private def review (source header origin : String) : Option String := Id.run do
   let mut text := ""
   let mut notices := ""
   if listing then
-    for assumption in s.assumptions do
-      text := text ++ s!"external  {assumption}\n"
-    if let some first := s.goals.head? then
-      let labels := first.binding.image.sources.map (·.name)
-      let candidates := Proof.VCG.registeredCalls cs.env
-      for source in labels.eraseDups do
+    let roots := s.goals.eraseDupsBy (fun a b => a.binding.root == b.binding.root)
+    let candidates := Proof.VCG.registeredCalls cs.env
+    for root in roots do
+      if root.binding.independent then
+        text := text ++ s!"independent  {root.program}  all independent inputs and legal schedules\n"
+      let indent := if root.binding.independent then "  " else ""
+      for assumption in root.assumptions do
+        text := text ++ s!"{indent}external  {assumption}\n"
+      let labels := root.binding.image.sources.map (·.name)
+      for src in labels.eraseDups do
         for (label, theoremName) in candidates do
-          if source == label then
-            text := text ++ s!"candidate  {source}  {theoremName}\n"
+          if src == label then
+            text := text ++ s!"{indent}candidate  {src}  {theoremName}\n"
   for (goal, (location, source)) in s.goals.zip notes do
     let state := status cs.env goal
     let header := s!"theorem {goal.name} : {goal.label} := by"
@@ -87,7 +104,7 @@ private def review (source header origin : String) : Option String := Id.run do
     let details := (context goal).map comment
     -- A symbolic scan checks several branches of the same runtime graph.
     -- Scope the increased elaboration budget to the generated theorem.
-    if !s.assumptions.isEmpty then
+    if !goal.assumptions.isEmpty then
       text := text ++ "set_option maxHeartbeats 1800000 in\n"
     text := text ++ String.intercalate "\n" (origin :: details) ++ s!"\n{header}\n  some_auto\n\n"
   if !listing && !text.isEmpty then
@@ -96,9 +113,7 @@ private def review (source header origin : String) : Option String := Id.run do
     if !s.assumptions.isEmpty then
       let notes := s.assumptions.map fun spec => comment s!"External: {spec}"
       text := String.intercalate "\n" notes ++ "\n\n" ++ text
-    if !s.state.commands.any (fun cmd => match cmd with
-        | `(command| some_lang assertions) => true
-        | _ => false) then
+    if !s.state.commands.any assertionCommand then
       text := "some_lang assertions\n\n" ++ text
   if write then
     try Compiler.Editor.cache s.input.fileName cs.env

@@ -62,6 +62,10 @@ The server checks types in library modules without requiring `main`.
 Ownership analysis starts at `main` when the root defines it. Open the
 entry file to check ownership across the functions it calls.
 
+Hover on a function to see its [preconditions](../../docs/syntax.md#function-preconditions).
+The server resolves parameter names in each `requires` clause. Use the
+[compiler](../../docs/cli.md#proof-templates) to generate and verify Lean proofs.
+
 The parser retains partial declarations during edits. A broken import can
 limit the available modules. Incomplete expressions and generic receivers
 can yield broader suggestions. Inferred types require successful lowering.

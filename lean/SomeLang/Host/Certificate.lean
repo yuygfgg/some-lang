@@ -62,15 +62,18 @@ def template (env : Environment) (input : Parser.InputContext) (header : HeaderS
 private def bind? (env : Environment) (t : Target) (bindings : NameMap Expr) :
     Option (NameMap Expr) := do
   let p := t.proposition
-  guard (p.isAppOfArity ``Runtime.AssertionHoldsAt 4 || p.isAppOfArity ``Runtime.AssertionHoldsWith 4)
-  let #[program, body, site, world] := p.getAppArgs | none
+  guard (Proof.VCG.assertionType p)
+  let args := p.getAppArgs
+  let some program := args[0]? | none
+  let some world := args.back? | none
   let name ← program.constName?
   let some (.defnInfo data) := env.find? name | none
   guard (data.type.isConstOf ``Runtime.Program)
   -- A local implementation would require replaying the user's preamble.
   for n in world.getUsedConstantsAsSet do guard (env.getModuleIdxFor? n).isSome
-  let statement := mkApp4 p.getAppFn data.value body site world
-  return ((bindings.insert name data.value).insert (name ++ `body) body).insert t.label statement
+  let some (.defnInfo body) := env.find? (name ++ `body) | none
+  let statement := mkAppN p.getAppFn (args.set! 0 data.value)
+  return ((bindings.insert name data.value).insert body.name body.value).insert t.label statement
 
 private def exported (moduleName : Name) (index : Nat) := Name.str moduleName s!"goal{index}"
 
@@ -143,15 +146,14 @@ def prepare? (env : Environment) (moduleName : Name) (targets : List Target)
   let mut replay := decls
   let mut saved := #[]
   let close := rename bindings names
-  let rootCount := targets.length
   for thm in pending do
     let name ← names.find? thm.name
     guard (!env.contains name)
     let proof := ConstantInfo.thmInfo {
       name, type := close thm.type, levelParams := thm.levelParams, value := close thm.value }
-    replay := (replay.erase thm.name).insert name proof
-    if saved.size < rootCount then
-      replay := replay.insert thm.name (.thmInfo { thm with value := mkConst name })
+    -- Keep helper names for ordinary theorems later in the same file.
+    let reference := mkConst name (thm.levelParams.map Level.param)
+    replay := (replay.insert name proof).insert thm.name (.thmInfo { thm with value := reference })
     saved := saved.push name
   return ⟨replay, moduleName, saved⟩
 
@@ -169,24 +171,36 @@ def Batch.publish (b : Batch) (checked : Environment) (path : System.FilePath) :
   saveModuleDataParts b.moduleName #[(pending, data)]
   IO.FS.rename pending path
 
-/-- The host supplies an already imported, compiler-owned module. Check all
-statements before adding any declarations to the caller's environment. -/
-def reuse (moduleName : Name) (targets : List Target) : CoreM Bool := do
-  let env ← getEnv
-  let some idx := env.getModuleIdx? moduleName | return false
-  unless !targets.isEmpty && env.header.moduleData[idx]!.constants.size >= targets.length do return false
-  let mut aliases := #[]
-  for t in targets do
-    let cert := exported moduleName aliases.size
-    unless env.getModuleIdxFor? cert == some idx do return false
-    let some (.thmInfo thm) := env.find? cert | return false
-    let some bindings := bind? env t {} | return false
-    let some statement := bindings.find? t.label | return false
-    unless thm.levelParams.isEmpty && thm.type == statement do return false
-    aliases := aliases.push (Declaration.thmDecl {
+/-- Validate all statements before reusing any of the saved proofs. -/
+def aliases? (env : Environment) (moduleName : Name) (targets : List Target) :
+    Option (NameMap Declaration) := do
+  let idx ← env.getModuleIdx? moduleName
+  guard (!targets.isEmpty && env.header.moduleData[idx]!.constants.size >= targets.length)
+  let mut aliases := {}
+  for t in targets, i in [:targets.length] do
+    let cert := exported moduleName i
+    guard (env.getModuleIdxFor? cert == some idx)
+    let some (.thmInfo thm) := env.find? cert | none
+    let bindings ← bind? env t {}
+    let statement ← bindings.find? t.label
+    guard (thm.levelParams.isEmpty && thm.type == statement)
+    aliases := NameMap.insert aliases t.name (.thmDecl {
       name := t.name, type := mkConst t.label, levelParams := [], value := mkConst cert })
-  withOptions (debug.skipKernelTC.set · false) do
-    for alias in aliases do addDecl alias
-  return true
+  return aliases
+
+/-- In a mixed file replace only the designated theorem at its original
+position. Other commands, including MIR requests, must still run. -/
+def alias? (aliases : NameMap Declaration) (cmd : Syntax) : Option Declaration := do
+  guard (!aliases.isEmpty)
+  let cmd := match cmd with
+    | `(command| set_option maxHeartbeats $_:num in $decl:command) => decl.raw
+    | _ => cmd
+  let `(command| theorem $name:ident : $label:ident := by $_:tacticSeq) := cmd | none
+  let some (.thmDecl thm) := aliases.find? name.getId | none
+  guard (thm.type.isConstOf label.getId)
+  return .thmDecl thm
+
+def install (decl : Declaration) : CoreM Unit :=
+  withOptions (debug.skipKernelTC.set · false) (addDecl decl)
 
 end SomeLang.Host.Certificate

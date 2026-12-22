@@ -421,18 +421,23 @@ impl SourceChecker<'_> {
                 self.walk_expr(&cast.expr);
                 Some(Shape::Plain)
             }
-            ExprKind::ProofAssert(condition) => {
+            ExprKind::Proof(kind, condition) => {
                 if self.in_foreign_model {
                     self.diagnostics.push(
                         Diagnostic::new(
                             DiagnosticCode::Type(TypeCode::Mismatch),
-                            "`proof_assert` is not allowed in a foreign model",
+                            format!(
+                                "`{}` is not allowed in a foreign model",
+                                kind.keyword().as_str()
+                            ),
                             expr.span,
                         )
                         .with_note("models describe ownership effects and never execute"),
                     );
                 }
-                self.walk_expr(condition);
+                if let Some(condition) = condition {
+                    self.walk_expr(condition);
+                }
                 Some(Shape::Plain)
             }
             ExprKind::Try(inner) => {

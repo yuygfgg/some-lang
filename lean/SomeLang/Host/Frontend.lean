@@ -13,19 +13,35 @@ and resumes the same parser. No command executes a compiler callback.
 namespace SomeLang.Host
 open Lean Elab Frontend
 
+inductive SiteKind where
+  | assertion | requirement | reach
+  deriving BEq, Hashable
+
+structure Site where
+  body : Nat
+  id : Nat
+  kind : SiteKind
+  deriving Hashable
+
+@[export sl_assertion_site] def assertionSite (body id : Nat) : Site := ⟨body, id, .assertion⟩
+@[export sl_require_site] def requireSite (body id : Nat) : Site := ⟨body, id, .requirement⟩
+@[export sl_reach_site] def reachSite (body id : Nat) : Site := ⟨body, id, .reach⟩
+
 structure Binding where
   name : String
   image : Compiler.Capture
-  sites : List Nat
+  sites : List Site
   target : Nat
+  independent : Bool
 
 @[export sl_runtime_binding] def runtimeBinding (name : String) (image : Compiler.Capture)
-    (sites : List Nat) (body : Nat) : Binding := ⟨name, image, sites, body⟩
+    (sites : List Site) (body : Nat) (independent : Bool) : Binding :=
+  ⟨name, image, sites, body, independent⟩
 
 -- This key selects a candidate. Only the current goal can accept it.
 @[export sl_certificate_key] def certificateKey (bindings : List Binding) : String :=
   toString <| hash <| bindings.map fun b =>
-    (b.name, (toExpr b.image.program).hash, b.image.sources.map (·.name), b.sites, b.target)
+    (b.name, (toExpr b.image.program).hash, b.image.sources.map (·.name), b.sites, b.target, b.independent)
 
 @[export sl_imports] def imports (source : String) : IO String := do
   let (modules, _, _) ← Elab.parseImports source
@@ -37,7 +53,8 @@ structure Goal where
   label : Name
   program : Name
   binding : Binding
-  site : Nat
+  site : Site
+  assumptions : List String
 
 private def Goal.target (g : Goal) : Certificate.Target := ⟨g.name, g.label, g.proposition⟩
 
@@ -51,6 +68,7 @@ structure Session where
   requested : Bool
   inspecting : Bool
   certificate : Option Name
+  aliases : NameMap Declaration := {}
 
 def checkMessages (log : MessageLog) : IO Unit := do
   if log.hasErrors then
@@ -64,8 +82,29 @@ already a Lean declaration. The MIR and its metadata share one prefix. -/
 def assertionProgramName (env : Environment) (symbol : Name) : Name :=
   if env.contains symbol then symbol ++ `program else symbol
 
--- Every assertion in the file sees one executable image. Preserve each
--- target's conventional name, even when it is a concrete generic instance.
+-- Reject an input shape for which Assertion.Independent has no constructor.
+-- The theorem still has to establish independence and successful installation.
+private partial def independentType (p : Runtime.Program) (path : List Nat) : Ty → Bool
+  | .int _ | .float _ | .bool | .unit => true
+  | .array t | .boxed t | .shared t | .exclusive t | .sharedSlice t | .exclusiveSlice t =>
+    independentType p path t
+  | .aggregate id =>
+    !path.contains id && (p.resources.lookup id).isNone &&
+      p.layouts[id]?.any fun layout => layout.fieldTypes.all (independentType p (id :: path))
+  | .never | .buffer _ => false
+
+private def checkIndependentInputs (b : Binding) : IO Unit := do
+  unless b.independent do return
+  let p := b.image.program
+  unless b.target == p.entry do throw <| IO.userError s!"invalid independent entry {b.name}"
+  for ty in Runtime.Assertion.parameterTypes p do
+    unless independentType p [] ty do
+      let name := (b.image.sources[p.entry]?.map (·.name)).getD b.name
+      throw <| IO.userError s!"cannot construct independent input '{b.image.typeName ty}' for '{name}'. \
+        Construct the value inside a wrapper function."
+
+-- The program value includes its entry. Never substitute a caller's
+-- image for a function selected as an independent root.
 private def bindPrograms (bindings : List Binding) : Command.CommandElabM (List (Name × Binding)) := do
   let mut programs := []
   for b in bindings do
@@ -76,37 +115,77 @@ private def bindPrograms (bindings : List Binding) : Command.CommandElabM (List 
     programs := (name, b) :: programs
   return programs.reverse
 
-private def bindAssertions (programs : List (Name × Binding)) (specs : Assumptions) :
+-- All executable goals share a graph. Each independent root has its own
+-- graph, even when its function is also reachable from the executable.
+def Binding.root (b : Binding) : String :=
+  if b.independent then b.name else ""
+
+def Binding.guards (b : Binding) : Option (List Nat) :=
+  if b.independent then
+    some <| b.sites.filterMap fun s =>
+      if s.body == b.target && s.kind == .requirement then some s.id else none
+  else none
+
+private def Site.label (s : Site) (b : Binding) : Name :=
+  let scope := if s.body == b.target then b.name.toName
+    else Name.str b.name.toName s!"call{s.body}"
+  let kind := match s.kind with
+    | .assertion => "assertion"
+    | .requirement => "requires"
+    | .reach => "reach"
+  Name.str scope s!"{kind}{s.id}"
+
+@[export sl_first_goal] def firstGoal (b : Binding) : String :=
+  match b.sites with
+  | site :: _ => toString ((site.label b).appendAfter "_proof")
+  | [] => ""
+
+private def Site.proposition (s : Site) (name : Name) (b : Binding) (specs : Assumptions) : Expr :=
+  let args := #[mkConst name, toExpr s.body, toExpr s.id]
+  let make := fun plain foreign args =>
+    if specs.descriptions.isEmpty then
+      mkApp (mkAppN (mkConst plain) args) (mkConst ``FFI.World.empty)
+    else mkApp (mkAppN (mkConst foreign) args) specs.bindings
+  match s.kind with
+  | .reach => make ``Runtime.ReachHoldsAt ``Runtime.ReachHoldsWith (args.push (toExpr b.guards))
+  | .requirement | .assertion =>
+    if s.kind == .requirement && b.independent && s.body == b.target then
+      make ``Runtime.RequireHoldsAt ``Runtime.RequireHoldsWith args
+    else make ``Runtime.AssertionHoldsAt ``Runtime.AssertionHoldsWith args
+
+private def bindAssertions (programs : List (Name × Binding)) (specs : List (String × Assumptions)) :
     Command.CommandElabM (List Goal) := do
   let mut goals := []
   for (name, b) in programs do
-    let symbol := b.name.toName
+    let some selected := specs.lookup b.root | throwError "missing proof environment for {name}"
     for site in b.sites do
-      let (predicate, world) := if specs.descriptions.isEmpty then
-          (``Runtime.AssertionHoldsAt, mkConst ``FFI.World.empty)
-        else (``Runtime.AssertionHoldsWith, specs.bindings)
-      let proposition := mkApp4 (mkConst predicate) (mkConst name) (toExpr b.target) (toExpr site) world
-      let goal := Name.str symbol s!"assertion{site}"
+      let proposition := site.proposition name b selected
+      let label := site.label b
       Command.liftCoreM do
         addDecl <| .defnDecl {
-          name := goal, levelParams := [], type := mkSort .zero
+          name := label, levelParams := [], type := mkSort .zero
           value := proposition, hints := .abbrev, safety := .safe
         }
-      goals := ⟨Name.str symbol s!"assertion{site}_proof", proposition, goal, name, b, site⟩ :: goals
+      goals := ⟨label.appendAfter "_proof", proposition, label, name, b, site, selected.descriptions⟩ :: goals
   if !programs.isEmpty then modifyEnv fun e => FFI.sealedBindings.setState e true
   return goals.reverse
 
 -- Local shadows can use helper theorems. In an older proof without the
 -- assertion command, the first assertion theorem closes the preamble.
+def assertionCommand : Syntax → Bool
+  | `(command| some_lang assertions) | `(command| some_lang assertions cached) => true
+  | _ => false
+
 private def endPreamble (cmd : Syntax) : Bool := Id.run do
-  if let `(command| some_lang assertions) := cmd then return true
+  if assertionCommand cmd then return true
   if Parser.isTerminalCommand cmd then return true
   unless cmd.isOfKind ``Parser.Command.declaration &&
       cmd[1].isOfKind ``Parser.Command.«theorem» do return false
   let .str _ name := cmd[1][1][0].getId | return false
-  return name.startsWith "assertion" && name.endsWith "_proof"
+  return name.endsWith "_proof" && ["assertion", "requires", "reach"].any (name.startsWith ·)
 
-private partial def advance (inspecting : Bool) (preamble := false) : FrontendM (Option Compiler.Request) := do
+private partial def advance (inspecting : Bool) (preamble := false)
+    (aliases : NameMap Declaration := {}) : FrontendM (Option Compiler.Request) := do
   updateCmdPos
   let cs ← getCommandState
   let scope := cs.scopes.head!
@@ -121,13 +200,17 @@ private partial def advance (inspecting : Bool) (preamble := false) : FrontendM 
   setMessages messages
   if let some req := request then
     return some req
+  if scope.currNamespace.isAnonymous then
+    if let some alias := Certificate.alias? aliases cmd then
+      runCommandElabM (Command.liftCoreM <| Certificate.install alias)
+      return ← advance inspecting preamble aliases
   if inspecting then
     if cmd.isOfKind ``Parser.Command.exit then
       throw <| IO.userError "cannot inspect declarations beyond #exit"
-    if let `(command| some_lang assertions) := cmd then
+    if assertionCommand cmd then
       -- Remember the editor command without writing a cache during proof list.
       modify fun state => { state with commands := state.commands.push cmd }
-      return ← advance inspecting preamble
+      return ← advance inspecting preamble aliases
     -- An arbitrary later command may inspect this proof term. Only
     -- independent template commands and the last command can defer work.
     if !Proof.Inspection.active cs.env && !Parser.isTerminalCommand cmd &&
@@ -146,13 +229,13 @@ private partial def advance (inspecting : Bool) (preamble := false) : FrontendM 
       (fun (n, d) => d.isTheorem && !cs.env.contains n) then
     let env := Proof.Inspection.record cs.env done.env current
     setCommandState { done with env, messages, snapshotTasks := #[], codeQualityEntryTasks := #[] }
-    return ← advance inspecting preamble
+    return ← advance inspecting preamble aliases
   checkMessages current
   let log := current.toArray.foldl
     (fun log m => if m.isSilent then log else log.add m) messages
   setCommandState { done with messages := log, snapshotTasks := #[], codeQualityEntryTasks := #[] }
   if Parser.isTerminalCommand cmd then return none
-  advance inspecting preamble
+  advance inspecting preamble aliases
 
 -- An import that executes initializers must keep its compacted regions
 -- alive. Share the toolchain import graph between files. Add each file's
@@ -205,6 +288,7 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
 
 private def start (file source modName : String) (bindings : List Binding)
     (artifacts : List ImportArtifact) (inspecting : Bool) (certificate := "") : IO Session := do
+  bindings.forM checkIndependentInputs
   let input := Parser.mkInputContext source file
   let (header, ps, messages) ← Parser.parseHeader input
   checkMessages messages
@@ -221,40 +305,51 @@ private def start (file source modName : String) (bindings : List Binding)
     -- Only compiler data is trusted. Replay the whole preamble as well as
     -- the generated goal labels, each shadow, and each theorem.
     let initial := (← getCommandState).env.toKernelEnv
-    let entries := bindings.head?.map (externals ·.image) |>.getD []
+    let roots := (bindings.eraseDupsBy (·.root == ·.root)).map fun b => (b.root, externals b.image)
+    let entries := roots.flatMap Prod.snd
     unless entries.isEmpty do discard <| advance inspecting true
     let result ← runCommandElabM do
-      try return some (← resolveRefinements entries)
+      try
+        return some (← roots.mapM fun (name, calls) => do
+          return (name, ← resolveRefinements calls (scope := some entries)))
       catch e => logException e; return none
     checkMessages (← getCommandState).messages
     let some specs := result | throw <| IO.userError "cannot resolve foreign specifications"
     let goals ← runCommandElabM (bindAssertions programs specs)
-    if inspecting || !certificate.isEmpty then
-      let targets := goals.map Goal.target
-      let current ← getCommandState
-      let fresh := current.env
-      if Certificate.template fresh input header ps targets then
-        if inspecting then
-          -- No other command can inspect the result of an earlier
-          -- theorem in this file. Defer expensive searches at all sites.
-          let env := Proof.Inspection.deferred.setState fresh (some {})
-          setCommandState { current with env }
-          return (goals, specs.descriptions, initial, ← advance inspecting, none)
-        let name := certificate.toName
-        if artifacts.any (fun a => a.automatic && a.moduleName == name) then
-          if ← runCommandElabM (Command.liftCoreM <| Certificate.reuse name targets) then
-            -- Recreate the editor's bindings from this program, including
-            -- the source positions and shadow selection of the current file.
+    let assumptions := (specs.flatMap fun (_, s) => s.descriptions).eraseDups
+    let targets := goals.map Goal.target
+    let current ← getCommandState
+    let fresh := current.env
+    let plain := (inspecting || !certificate.isEmpty) &&
+      Certificate.template fresh input header ps targets
+    if inspecting && plain then
+      -- A template has no other commands that inspect a proof.
+      let env := Proof.Inspection.deferred.setState fresh (some {})
+      setCommandState { current with env }
+    let mixed := !certificate.isEmpty && !plain && !targets.isEmpty && Id.run do
+      let (cmd, _, _) := Parser.parseCommand input { env := fresh, options := {} } ps {}
+      return cmd matches `(command| some_lang assertions cached)
+    let mut aliases := {}
+    let mut candidate := none
+    if !certificate.isEmpty && (plain || mixed) then
+      let name := certificate.toName
+      if artifacts.any (fun a => a.automatic && a.moduleName == name) then
+        if let some checked := Certificate.aliases? fresh name targets then
+          Certificate.report s!"reused {name}"
+          if plain then
+            runCommandElabM <| Command.liftCoreM do
+              for t in targets do
+                if let some decl := checked.find? t.name then Certificate.install decl
             try Compiler.Editor.cache input.fileName fresh
             catch e => runCommandElabM do
-              logWarning m!"could not cache MIR bindings for the editor: {toString e}"
-            Certificate.report s!"reused {name}"
-            return (goals, specs.descriptions, initial, none, none)
-        else
-          return (goals, specs.descriptions, initial, ← advance inspecting, some name)
-    return (goals, specs.descriptions, initial, ← advance inspecting, none)
-  let ((goals, assumptions, initial, pending, candidate), state) ← (action.run ⟨input⟩).run state
-  return ⟨input, initial, state, pending, goals, assumptions, pending.isSome, inspecting, candidate⟩
+              logWarning m!"could not cache MIR bindings for the editor: {e}"
+            return (goals, assumptions, initial, none, none, {})
+          aliases := checked
+      else candidate := some name
+    let pending ← advance inspecting (aliases := aliases)
+    return (goals, assumptions, initial, pending, candidate, aliases)
+  let ((goals, assumptions, initial, pending, candidate, aliases), state) ← (action.run ⟨input⟩).run state
+  return ⟨input, initial, state, pending, goals, assumptions, pending.isSome, inspecting, candidate, aliases⟩
 
 @[export sl_start_file] def startFile (file source modName : String) (bindings : List Binding)
     (artifacts : List ImportArtifact) (certificate : String) : IO Session :=
@@ -275,7 +370,7 @@ private def start (file source modName : String) (bindings : List Binding)
   let some req := s.pending | throw <| IO.userError "unexpected MIR binding"
   let action : FrontendM _ := do
     discard <| runCommandElabM (Compiler.registerProgram req.name data)
-    advance s.inspecting
+    advance s.inspecting (aliases := s.aliases)
   let (pending, state) ← (action.run ⟨s.input⟩).run s.state
   return { s with state, pending }
 

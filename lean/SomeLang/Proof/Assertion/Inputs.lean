@@ -1,4 +1,5 @@
 import SomeLang.Proof.Assertion.External
+import SomeLang.Runtime.Assertion.Scope
 
 /-! Introduce symbolic scalar arguments at the selected runtime entry.
 The scan observes the whole execution starting from those arguments. -/
@@ -94,6 +95,29 @@ theorem ofInputScans {p : Program} {body site : Nat} {world : FFI.World}
 
 end SomeLang.Runtime.Assertion
 
+namespace SomeLang.Runtime
+open Assertion
+
+/-- Prove a precondition at every visit from an independent scalar entry.
+Only the initial activation can use a false precondition to exclude an input. -/
+theorem RequireHoldsAt.ofInputScans {p : Program} {body site : Nat} {world : FFI.World}
+    (rule : Shortcut body site) (fuel : Nat)
+    (checked : inputs (parameterTypes p) (fun args => inspectRequire rule p fuel world args = none))
+    (present : existsStart p body site = true := by rfl) : RequireHoldsAt p body site world := by
+  obtain ⟨independent, inhabited, all⟩ := inputs_domain p checked
+  exact .ofChecks rule fuel independent inhabited all present
+
+/-- Prove that all scalar inputs reach the marker or exit through a
+permitted root precondition. The execution bound belongs to this proof. -/
+theorem ReachHoldsAt.ofInputScans {p : Program} {body site : Nat}
+    {root : Option (List Nat)} {world : FFI.World} (fuel : Nat)
+    (checked : inputs (parameterTypes p) (fun args => inspectReach p body site root fuel world args = none))
+    (present : existsStart p body site = true := by rfl) : ReachHoldsAt p body site root world := by
+  obtain ⟨independent, inhabited, all⟩ := inputs_domain p checked
+  exact .ofChecks fuel independent inhabited all present
+
+end SomeLang.Runtime
+
 namespace SomeLang.Proof.Inputs
 open Lean Elab Meta Tactic Runtime.Assertion
 
@@ -103,6 +127,29 @@ private partial def introduce (goal : MVarId) : MetaM MVarId := goal.withContext
   unless type.isAppOf ``Eq do throwError "expected integer or Boolean entry parameters"
   goal.change type
 
+def enterScan (goal : MVarId) (rule : Expr) : TacticM Unit := do
+  let [all, present] ← goal.apply rule
+    | throwError "expected a symbolic input proof"
+  let [] ← evalTacticAt (← `(tactic| rfl)) present
+    | throwError "the selected proof site has no start in this body"
+  replaceMainGoal [← introduce all]
+
+/-- Resume an input scan after a handwritten proof has split the input
+domain or established arithmetic facts for the current branch. -/
+def resumeScan (target : Expr) : TacticM Bool := do
+  unless target.isAppOf ``inputs || target.isAppOf ``Eq do return false
+  let type ← whnf target
+  let_expr Eq _ lhs rhs := type | return false
+  unless rhs.isAppOf ``Option.none do return false
+  let (program, world) ← match_expr lhs with
+    | inspectWith _ _ _ p _ w _ => pure (p, w)
+    | inspectRequire _ _ _ p _ w _ => pure (p, w)
+    | inspectReach p _ _ _ _ w _ => pure (p, w)
+    | _ => return false
+  replaceMainGoal [← (← getMainGoal).change type]
+  External.verifyScan program world false true
+  return true
+
 /-- Enter one universally quantified argument at a time. A parameterless
 entry keeps the concrete scan and its cycle detection. -/
 def introduceInputs (shortcut : Expr) (fuel : Nat) : TacticM Bool := withMainContext do
@@ -111,11 +158,7 @@ def introduceInputs (shortcut : Expr) (fuel : Nat) : TacticM Bool := withMainCon
     | throwError "expected a runtime assertion"
   let types ← External.reduce (mkApp (mkConst ``parameterTypes) p)
   if types.isAppOf ``List.nil then return false
-  let [all, present] ← goal.apply (mkApp6 (mkConst ``ofInputScans) p body site world shortcut (toExpr fuel))
-    | throwError "expected a symbolic input proof"
-  let [] ← evalTacticAt (← `(tactic| rfl)) present
-    | throwError "the selected assertion has no start in this body"
-  replaceMainGoal [← introduce all]
+  enterScan goal (mkApp6 (mkConst ``ofInputScans) p body site world shortcut (toExpr fuel))
   return true
 
 end SomeLang.Proof.Inputs

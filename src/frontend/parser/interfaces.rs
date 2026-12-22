@@ -262,7 +262,7 @@ impl Parser {
                     invalid: false,
                 }
             } else {
-                self.parse_callable_body()
+                self.parse_callable_body(true)
             };
             let span = Span::new(self.file, start.start, body.span.end);
             let name = format!("<impl@{}:{}>", self.file.index(), start.start);

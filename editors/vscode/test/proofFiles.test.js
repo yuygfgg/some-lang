@@ -8,6 +8,9 @@ test("the cursor selects the assertion or the external declaration on the line",
     assert.equal(proofAt(line, line.indexOf("read")), "foreign");
     assert.equal(proofAt(line, line.indexOf("proof_assert")), "assertion");
     assert.equal(proofAt("    proof_assert(true);", 0), "assertion");
+    for (const marker of ["requires(n > 0)", "local_assert(ok)", "proof_reach()", "local_reach()"]) {
+        assert.equal(proofAt(marker, 0), "assertion");
+    }
     for (const other of ['extern "C" type Device;', 'extern "Rust" fn read()', "proof_assertion()"]) {
         assert.equal(proofAt(other, 0), undefined);
     }

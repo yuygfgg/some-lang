@@ -54,7 +54,7 @@ establish that the conversion formula is correct.
 
 To give the ownership checker more precise information, replace the
 semicolon with a `model` block. The block never executes. The compiler
-rejects `proof_assert` inside a model, including its closures.
+rejects assertions and reach markers inside a model, including its closures.
 [Lean proofs](15-proofs.md) use separate specifications for external calls.
 
 `unsafe` marks a call whose correctness the wrapper author must verify. Check the widths of the parameters and the return value on both sides. Check the range of each computation too. The C macro widens the seconds to 64 bits before it multiplies by 1000. Even the largest `u32` input gives a result that fits in `u64`. The formatter displays that result directly. If you change the input type to `u64`, check the multiplication for overflow.

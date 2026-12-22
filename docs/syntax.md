@@ -22,7 +22,8 @@ Reserved words:
 
 ```text
 as break continue drop dyn else enum export extern false fn for gen if impl import in
-interface let match move mut proof_assert return struct true unsafe vacant while with yield
+interface let local_assert local_reach match move mut proof_assert proof_reach
+requires return struct true unsafe vacant while with yield
 ```
 
 `private` marks a struct field when it precedes the field name.
@@ -407,22 +408,36 @@ restriction depends on line breaks.
 
 ### Proof assertions
 
-`proof_assert(expr)` takes one Boolean expression and has type `void`.
-When the [entry requires proofs](cli.md#select-proofs-for-an-entry)
-for this module, the compiler generates a [Lean proposition](lean-mir.md).
-Each visit from the selected executable entry must finish with `true`
-in the same invocation. The proof covers every legal task schedule and
-every [external reply](lean-ffi.md) that the program permits. A caller
-can restrict which arguments reach the site. Use an explicit Lean
-function contract to cover inputs that the program never supplies.
-Supply each required Lean proof in the file next to the source module.
-A missing or invalid required proof prevents execution and native code
-generation. Standalone source files require proofs by default.
+The following expressions have type `void`. The prefix selects the entry
+for the [Lean proposition](lean-mir.md).
 
-An assertion follows the normal evaluation and ownership rules. The
-expression can call functions, move values and update state. Each visit
-evaluates the expression once. Boolean operands still short-circuit.
-A false result aborts execution even when proof checking is disabled.
+| Entry | Check each visit | Require a visit |
+| --- | --- | --- |
+| Selected executable | `proof_assert(expr)` | `proof_reach()` |
+| Enclosing function as an independent entry | `local_assert(expr)` | `local_reach()` |
+
+An assertion takes one Boolean expression. At each visit, the expression
+must finish with `true` in the same invocation. Normal ownership rules
+apply. The expression can call functions, move values and update state.
+Each visit evaluates it once.
+Boolean operands still short-circuit. A false result aborts execution
+even when proof checking is disabled.
+
+A reach marker takes no arguments and performs no runtime check. Every
+legal, fair execution in scope must reach it at least once. A program marker
+can run in any invocation. A local marker must run in the initial invocation.
+An earlier abort, return or infinite loop can prevent this. The marker
+places no obligation on subsequent instructions.
+
+An independent entry starts with fresh storage for its inputs and one task.
+The proof covers every supported input that passes the function's
+[preconditions](#function-preconditions). The function can create more tasks.
+The proof does not cover arbitrary calling environments. Both kinds of entry
+use the same scheduler and the selected [external specifications](lean-ffi.md).
+
+Supply each [required proof](cli.md#select-proofs-for-an-entry) next to
+the source module. A missing or invalid required proof prevents execution
+and native code generation. Standalone source files require proofs by default.
 
 ## 5. Functions, Calls, and Borrow Contracts
 
@@ -489,6 +504,32 @@ are covariant, and `never` is bottom. A function returning `never` can satisfy a
 expected callable with any result type, and a function accepting an ordinary
 value can satisfy an expected callable with a `never` parameter. The reverse
 directions are rejected.
+
+### Function preconditions
+
+Write each `requires(expr)` after the result type and any receiver selector,
+before the opening brace of a function or implementation. Omit the semicolon.
+
+```text
+fn check_division(n: usize, d: usize) -> void
+    requires(d > 0)
+    requires(n / d > 0)
+{
+    local_assert(n >= d);
+    local_reach();
+}
+```
+
+The function evaluates the Boolean conditions once in source order before
+the first body statement. The first false result aborts the call. For example,
+when `d` is zero the function stops before evaluating `n / d`.
+
+Only the initial invocation of an independent entry can exclude an input
+from its local obligations by returning `false` from a precondition.
+Each condition that starts must produce a Boolean result. An abort or an
+infinite loop in the condition cannot exclude an input. The body starts
+with the effects of the successful checks. Every checked call from a caller,
+including a recursive call, must satisfy the callee's preconditions.
 
 ### Interfaces, implementations, and receiver selectors
 
@@ -641,8 +682,9 @@ The default model permits any result of the declared type, any byte changes
 within each writable slice and any sequence of synchronous callbacks.
 Replace the semicolon with `model { ... }` when the checker needs a tighter
 description. In the second declaration, the shim must call `f` exactly once.
-Models never execute. They cannot contain `proof_assert` or supply facts
-to a Lean proof.
+Models never execute. They cannot contain assertions or reach markers.
+External declarations cannot have `requires` clauses. A model supplies
+no facts to a Lean proof.
 
 Insert `no_park` after the result type to promise that the foreign
 implementation itself never parks the calling task. Otherwise the compiler

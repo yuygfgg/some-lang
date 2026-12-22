@@ -4,6 +4,7 @@ import SomeLang.Proof.Result
 import SomeLang.Proof.Tactic.Reduction
 import SomeLang.Runtime.Assertion.Evaluation
 import SomeLang.Runtime.Assertion.Frame
+import SomeLang.Runtime.Assertion.Scope
 import SomeLang.Source
 import Lean.ScopedEnvExtension
 
@@ -35,6 +36,13 @@ private initialize contracts : SimpleScopedEnvExtension (Key × Name) Registry �
 def resultGoal (type : Expr) : Bool :=
   [``Returns, ``Aborts, ``Total, ``Safe].any type.isAppOf
 
+def externalGoal (type : Expr) : Bool :=
+  [``Runtime.AssertionHoldsWith, ``Runtime.RequireHoldsWith, ``Runtime.ReachHoldsWith].any type.isAppOf
+
+def assertionType (type : Expr) : Bool :=
+  externalGoal type || [``Runtime.AssertionHoldsAt, ``Runtime.AssertionHolds,
+    ``Runtime.RequireHoldsAt, ``Runtime.ReachHoldsAt].any type.isAppOf
+
 /-- Expand a compiler-generated assertion label without unfolding the
 program, its state, or the external quantifier. -/
 def contractTarget (type : Expr) : MetaM Expr := do
@@ -55,8 +63,7 @@ private def entry? (type : Expr) : Option (Name × Name) := do
     guard (!(args[0]!.hasLooseBVars || args[1]!.hasLooseBVars))
     pure result
   else do
-    guard (resultGoal type || [``Runtime.AssertionHolds, ``Runtime.AssertionHoldsAt,
-      ``Runtime.AssertionHoldsWith].contains kind)
+    guard (resultGoal type || assertionType type)
     pure type
   let program := statement.getAppArgs[0]!.consumeMData
   -- AssertionHolds abbreviates AssertionHoldsAt for the entry body.
@@ -68,9 +75,6 @@ def callBuilder? (type : Expr) : Option Name :=
   else if type.isAppOf ``TerminalSummary then some ``Rule.ofTerminal
   else if type.isAppOf ``FrameSummary then some ``Rule.ofFrame
   else none
-
-private def assertionType (type : Expr) :=
-  [``Runtime.AssertionHoldsAt, ``Runtime.AssertionHoldsWith, ``Runtime.AssertionHolds].any type.isAppOf
 
 /-- A qualified source name can narrow either an entry theorem or a
 summary to programs that contain the corresponding SDK function. -/

@@ -40,6 +40,12 @@ visit, the expression must finish with `true` in the same invocation.
 For a site in `f`, `f.entry` identifies the entry and `f.body` identifies
 the target function. A new caller can add visits.
 
+Use `local_assert` to check a function with independent inputs. Add
+`requires` clauses to restrict the inputs. Use `local_reach()` to require a
+visit in the initial invocation, or `proof_reach()` to require a visit from
+the executable entry. See [proof scopes](../docs/lean-mir.md#independent-entries)
+and the [partition example](../examples/shards.lang).
+
 1. Run `some-lang proof init main.lang` to create companion files for
    assertions and external declarations in the entry package.
 2. Run `some-lang proof list main.lang` to inspect external assumptions
@@ -99,7 +105,7 @@ the limits of the proof rules.
 | Source | Proof | Property |
 | --- | --- | --- |
 | [Scalar](Tests/assertions/scalar.lang) | [Scalar proof](Tests/assertions/scalar.lean) | The call with 41 reaches a true check. The call with 255 returns before the site. |
-| [Loop](Tests/assertions/loop.lang) | [Loop proof](Tests/assertions/loop.lean) | Each iteration starts with an index inside its bounds. |
+| [Loop](Tests/assertions/loop.lang) | [Loop proof](Tests/assertions/loop.lean) | The index stays in bounds for every independent input. The program also checks two return values. |
 | [Generic](Tests/assertions/generic.lang) | [Concrete instances](Tests/assertions/generic.lean) | Every instantiated body meets its obligation. |
 | [Closure](Tests/assertions/closure.lang) | [Closure proof](Tests/assertions/closure.lean) | Calls share a mutable capture. |
 | [Generator](Tests/assertions/generator.lang) | [Generator proof](Tests/assertions/generator.lean) | A second resume uses the suspended frame. |
@@ -118,7 +124,7 @@ and [floating point](Examples/Floating.lean).
 3. Run **Tasks: Run Task** from the Command Palette.
 4. Select **some-lang: Build Lean proofs and check examples**.
 5. Open [the loop proof](Tests/assertions/loop.lean).
-6. Hover over `count.assertion0` to inspect the generated proposition.
+6. Hover over `count.independent.assertion0` to inspect the generated proposition.
 
 The [root Lake project](../lakefile.lean) and the
 [compiler package](lakefile.lean) use the same library. This makes
