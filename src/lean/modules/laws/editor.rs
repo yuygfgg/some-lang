@@ -21,7 +21,7 @@ struct Index {
 }
 
 fn version() -> u64 {
-    cache::hash((env!("SOME_PROOF_LOGIC_ID"), env!("SOME_PROOF_COMPILER_ID")))
+    cache::hash((cache::logic_id(), env!("SOME_PROOF_COMPILER_ID")))
 }
 
 fn index_path(builder: &Builder, name: &str) -> PathBuf {

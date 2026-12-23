@@ -79,8 +79,8 @@ has a single runnable task. For a separate theorem over every function
 input, use an [explicit function binding](../skills/some-lang/references/15-proofs.md#check-every-function-input).
 Both entries use `Runtime.step`. The tactic introduces symbolic
 integer and Boolean parameters for an explicit function entry.
-The [counter example](Examples/Count.lean) uses `mir_step` and induction
-to cover all loop lengths and all legal signed inputs.
+The [counting example](Examples/Count.lean) uses automatic loop induction
+to check an assertion and to prove precise return values.
 
 Use `@[some_contract]` to register an entry theorem or a law theorem.
 A [call summary](SomeLang/Runtime/Assertion/Summary.lean) also proves
@@ -128,6 +128,75 @@ For standalone contracts, see [entry theorems](Examples/Manual.lean),
 [loops and recursion](Examples/Count.lean), [exclusive updates](Examples/Arrays.lean),
 [owner moves](Examples/Owned.lean), [nested storage](Examples/Nested.lean)
 and [floating point](Examples/Floating.lean).
+
+## Automatic proof search
+
+For a closed scan with no symbolic inputs or external replies, `some_auto`
+can execute the scan with `native_decide`. The tactic skips this step if
+the program can spawn a task. The host repeats the decision during the
+audit. Set `SOME_PROOF_NATIVE_DECIDE=0` to use kernel reduction for these
+scans. A failed decision leaves the runtime diagnostic available.
+
+`some_auto` records each branch decision on the current path. At a
+checked integer operation, it can prove facts about the result and
+reuse them until the search returns to the parent path. For example,
+the [partition proof](../examples/shards.lean) uses the quotient and
+remainder of a nonnegative dividend with a positive divisor. The
+[arithmetic rules](SomeLang/Proof/Tactic/Arithmetic.lean) check the
+premises against the current inputs and guards.
+
+When a precise scan finds a failure, the tactic first tries to derive a
+contradiction locally. It can then ask Crush to refute the path. Only a
+proof of the contradiction lets the scan discard that path. A timeout,
+an unknown result or a failed reconstruction leaves the runtime issue
+available for diagnosis. Use `mir_assert` or `mir_vcg` for a manual proof
+without automatic SMT search.
+
+| Lean setting | Effect on `some_auto` |
+| --- | --- |
+| `set_option trace.some_auto true` | Show derived facts, solver attempts and the remaining SMT budget. |
+| `set_option crush.backend "z3"` | Select Z3 explicitly. The default prefers cvc5 on `PATH` and uses Z3 if cvc5 is absent. |
+| `set_option crush.reconstruct "core"` | Use core-guided proof reconstruction. With cvc5, the default `"auto"` tries CPC replay, core reconstruction and then Alethe replay. |
+| `set_option crush.timeout 2` | Set the solver timeout in seconds. The default for automatic search is two seconds. Crush can request a certificate in a separate call. |
+| `set_option someLang.proof.smtBudgetMs 5000` | Set the budget for one `some_auto` invocation in milliseconds. Use zero to disable SMT. |
+
+By default, `some_auto` passes `--macros-quant --macros-quant-mode=ground`
+to cvc5. This lets the solver eliminate defining equations before it
+instantiates quantifiers. An explicit `crush.additionalArgs` setting
+replaces these arguments.
+
+The budget counts elapsed time in solver attempts, including translation
+and replay. An active attempt can finish after the budget runs out.
+Backtracking does not refund time. The runtime step bound still applies
+separately. See [native proof decisions](../docs/cli.md#native-proof-decisions)
+for the host policy.
+
+For an independent integer entry, `some_auto` can also prove a
+[counted loop](SomeLang/Proof/Tactic/Loop.lean) without unrolling every
+iteration. A sample run suggests a branch, counter slot and stride. The
+proof checks the entire entry state on symbolic inputs. For every counter
+in the proposed range, the proof must verify the exit or reach the next
+header with no pending assertion. The check compares the whole machine
+state. A failed proposal leaves the ordinary scan available. This rule
+proves `holds`. It makes no termination or reachability claim.
+
+For a `Returns` goal that gives the final counter value, the tactic
+also proves termination. Every iteration must keep the counter between
+its initial value and the requested result. The nonzero stride must
+decrease the distance to that result. The exit must return the exact
+value and updates in the contract.
+
+To time two proofs on the same signed multiplication, install cvc5.
+Run the [SMT benchmark](Bench/SMT.lean) from the compiler repository.
+
+```sh
+cd lean
+lake env lean -j1 -Dtrace.crush.result=true Bench/SMT.lean
+```
+
+The first assertion uses interval bounds with SMT disabled. The second
+shows that the product of two consecutive integers is nonnegative. The
+final checks keep the failure at zero when the lower bound changes to one.
 
 ## Lean in VS Code
 
@@ -225,5 +294,5 @@ Lake inherits `LEAN_NUM_THREADS` from the build environment.
 The [Lake project](lakefile.lean) fetches [lean-crush](https://github.com/AD1024/lean-crush)
 at a fixed Git revision into `.lake/build/crush`. The
 [Lean 4.37 patch](crush-4.37.patch) updates the bit-vector expression
-type and the class lookup API. Lake links Crush into the host library.
-The default SMT backend uses the `z3` executable on `PATH`.
+type, a `grind` option and the class lookup API. Lake links Crush into the host library.
+The [SMT solver](#automatic-proof-search) runs in a separate process.

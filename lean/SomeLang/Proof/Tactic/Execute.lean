@@ -1,6 +1,5 @@
 import SomeLang.Proof.Result
 import SomeLang.Proof.Assertion.External
-import SomeLang.Proof.Tactic.Reduction
 
 /-!
 Check the program in the runtime that executes assertions. At a symbolic
@@ -66,6 +65,12 @@ private theorem splitBool (post : Outcome → Prop) (b : Bool)
   · exact no rfl
   · exact yes rfl
 
+private theorem knownBool (post : Outcome → Prop) (b v : Bool)
+    (k : (x : Bool) → b = x → Observation)
+    (h : b = v) (ok : Accepts post (k v h)) : Accepts post (k b rfl) := by
+  cases h
+  exact ok
+
 open Lean Elab Meta Tactic
 
 private theorem shiftLeft (x : Int) (n : Nat) : x <<< n = x.shiftLeft n := rfl
@@ -105,7 +110,7 @@ private def contradiction? : TacticM (Option Expr) := observing? <| withoutRecov
 
 -- The proof term branches only where evaluation of the real runtime
 -- blocks. Keep unsolved postconditions in their branch's local context.
-private partial def path (post action : Expr) (goals : IO.Ref (Array MVarId)) :
+private partial def path (post action : Expr) (goals : IO.Ref (Array MVarId)) (ctx : Path.Context) :
     TacticM Expr := withIncRecDepth do
   checkSystem "runtime contract"
   let value ← External.reduce action
@@ -121,15 +126,22 @@ private partial def path (post action : Expr) (goals : IO.Ref (Array MVarId)) :
   let (kind, choice, k) ← External.nextChoice value
   unless kind == ``Bool do throwError "expected a Boolean guard"
   let b ← External.compact choice
-  let branch := fun v => withLocalDeclD `path (External.boolEq b v) fun h => do
-    let next := k.beta #[v, h]
-    let proof ← match ← contradiction? with
-      | some absurd => pure (mkApp2 (mkConst ``False.elim [0])
-          (mkApp2 (mkConst ``Accepts) post next) absurd)
-      | none => path post next goals
-    mkLambdaFVars #[h] proof
-  return mkApp5 (mkConst ``splitBool) post b k (← branch (mkConst ``Bool.true))
-    (← branch (mkConst ``Bool.false))
+  let use := fun v h => do
+    let proof ← path post (k.beta #[v, h]) goals (ctx.record b v h)
+    return mkApp6 (mkConst ``knownBool) post b v k h proof
+  if let some (v, h) := ctx.known[b]? then return ← use v h
+  Path.withFacts b do
+    if ← searchEnabled then
+      if let some (v, h) ← Path.guardValue? b then return ← use v h
+    let branch := fun v => withLocalDeclD `path (Path.boolEq b v) fun h => do
+      let next := k.beta #[v, h]
+      let proof ← match ← contradiction? with
+        | some absurd => pure (mkApp2 (mkConst ``False.elim [0])
+            (mkApp2 (mkConst ``Accepts) post next) absurd)
+        | none => path post next goals (ctx.branch b v h)
+      mkLambdaFVars #[h] proof
+    return mkApp5 (mkConst ``splitBool) post b k (← branch (mkConst ``Bool.true))
+      (← branch (mkConst ``Bool.false))
 
 private theorem checkedBranch {α : Sort u} (b v : Bool) (k : (x : Bool) → b = x → α)
     (result : α) (h : b = v) (proof : k v h = result) : k b rfl = result := by
@@ -148,10 +160,9 @@ private partial def segment (type lhs rhs : Expr) : TacticM Expr := withIncRecDe
   let (kind, choice, k) ← External.nextChoice value
   unless kind == ``Bool do throwError "the segment depends on external progress"
   let guard ← External.compact choice
-  let some (v, h) ← External.guardValue? guard
-    | throwError "the current hypotheses do not determine the branch {guard}"
-  let proof ← segment type (k.beta #[v, h]) rhs
-  return mkApp7 (mkConst ``checkedBranch [← getLevel type]) type guard v k rhs h proof
+  Path.withFacts guard <| Path.requireGuard guard fun v h => do
+    let proof ← segment type (k.beta #[v, h]) rhs
+    return mkApp7 (mkConst ``checkedBranch [← getLevel type]) type guard v k rhs h proof
 
 /-- Check an equation for a finite segment. The proof must determine
 each symbolic guard and establish the exact endpoint. -/
@@ -182,7 +193,7 @@ elab_rules : tactic
   let_expr Accepts post action := (← instantiateMVars (← goal.getType))
     | throwError "expected a checked runtime result"
   let pending ← IO.mkRef #[]
-  let proof ← path post action pending
+  let proof ← path post action pending {}
   goal.assign proof
   let discharge ← `(tactic| first
     | rfl

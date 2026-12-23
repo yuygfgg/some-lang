@@ -15,8 +15,7 @@ private def contract (decl : ConstantInfo) : Bool :=
     | _ => false
   !decl.name.isInternal && (direct || witness)
 
--- Check transitive dependencies. This rejects sorry, custom axioms and
--- compiler-assisted proofs, even when a dependency uses one indirectly.
+-- Check transitive dependencies under the current native decision policy.
 run_cmd do
   let env ← getEnv
   let mut examples : Nat := 0
@@ -47,6 +46,10 @@ open SomeLang SomeLang.Proof
 #check_mir_proof SomeLang.Examples.Count.count_correct :
   ∀ n : Int, IntTy.i64.inRange n →
     Returns SomeLang.Examples.Count.count [.int .i64 n] (.int .i64 (max n 0))
+
+#check_mir_proof SomeLang.Examples.Count.drain_nonnegative :
+  ∀ n : Int, IntTy.i64.inRange n → 0 ≤ n →
+    Returns SomeLang.Examples.Count.drain [.int .i64 n] (.int .i64 0)
 
 #check_mir_proof SomeLang.Examples.Count.Marked.all_inputs :
   Runtime.AssertionHolds SomeLang.Examples.Count.checkedCount 0

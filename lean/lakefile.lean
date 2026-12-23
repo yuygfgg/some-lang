@@ -3,7 +3,7 @@ open Lake DSL System
 
 package someLang
 
--- Upstream targets Lean 4.36. Build its sources with the two API changes
+-- Upstream targets Lean 4.36. Build its sources with the API changes
 -- for 4.37 until we can use a regular Lake dependency.
 private def crushRev := "c021b7348aa70fbc52884655702e83b9022fef5e"
 

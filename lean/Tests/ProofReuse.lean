@@ -15,6 +15,14 @@ private def uses (name expected : Name) : CoreM Unit := do
 theorem checkedLoop : Runtime.AssertionHoldsAt Count.checkedCount Count.checkedCount.entry 0 := by
   some_auto fuel 0
 
+-- A negative counter never reaches zero. A return proof needs the
+-- nonnegative premise even if the sample execution terminates.
+set_option someLang.proof.smtBudgetMs 0 in
+example (n : Int) (_valid : IntTy.i64.inRange n) : True := by
+  fail_if_success
+    have : Returns Count.drain [.int .i64 n] (.int .i64 0) := by some_auto fuel 64
+  trivial
+
 run_cmd Elab.Command.liftCoreM do
   uses ``Reuse.keep_byte ``Manual.keep_correct
   uses ``Reuse.lower_digit ``Contracts.Ascii.lower_correct

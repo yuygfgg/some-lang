@@ -443,10 +443,6 @@ fn anonymous_examples_and_definitions_cannot_hide_unfinished_proofs() {
             "def incomplete : False := by sorry",
             "unfinished declaration",
         ),
-        (
-            "theorem computed : 1 = 1 := by native_decide",
-            "nonstandard axioms",
-        ),
     ] {
         fs::write(
             dir.join("main.lean"),
@@ -455,6 +451,140 @@ fn anonymous_examples_and_definitions_cannot_hide_unfinished_proofs() {
         .unwrap();
         reject(cli(dir, &["check", "main.lang"]), "P002", message);
     }
+}
+
+#[test]
+fn native_decisions_follow_the_host_policy_and_must_recompute() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("main.lean");
+    fs::write(dir.join("main.lang"), "fn main() -> void {}").unwrap();
+    fs::write(
+        &path,
+        r#"import SomeLang
+def total (n : Nat) := (List.range n).sum
+theorem computed : total 5 = 10 := by native_decide
+theorem again : total 3 = 3 := by decide +native
+theorem dependency : total 5 = 10 := computed
+#check_mir_proof dependency : total 5 = 10
+"#,
+    )
+    .unwrap();
+    let check = |policy: Option<&str>| {
+        proofs::configured(dir, &["check", "main.lang"], |cmd| {
+            cmd.env_remove("SOME_PROOF_NATIVE_DECIDE");
+            if let Some(value) = policy {
+                cmd.env("SOME_PROOF_NATIVE_DECIDE", value);
+            }
+        })
+    };
+    accept(check(None));
+    accept(check(Some("1")));
+    reject(check(Some("0")), "P002", "nonstandard axioms");
+    reject(check(Some("invalid")), "P002", "SOME_PROOF_NATIVE_DECIDE");
+
+    for (declaration, message) in [
+        (
+            "axiom fake._native.native_decide.ax_1 : False",
+            "unexpected axiom",
+        ),
+        (
+            "axiom fake._native.native_decide.ax_1 : decide (1 = 2) = true",
+            "evaluated to false",
+        ),
+        (
+            "axiom fake._native.bv_decide.ax_1 : decide (1 = 1) = true",
+            "unexpected axiom",
+        ),
+        (
+            "theorem oracle : True := Crush.crushSorry True",
+            "Crush.crushSorry",
+        ),
+    ] {
+        fs::write(&path, format!("import SomeLang\n{declaration}\n")).unwrap();
+        reject(check(None), "P002", message);
+    }
+}
+
+#[test]
+fn strict_search_never_attempts_native_evaluation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.lang"),
+        "fn main() -> void { #ok assert true; } prove { holds main#ok; }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lean"),
+        r#"import SomeLang
+some_lang assertions
+set_option trace.some_auto true
+set_option someLang.proof.smtBudgetMs 0
+theorem main.program.assertion_ok_proof : main.program.assertion_ok := by some_auto
+#print axioms main.program.assertion_ok_proof
+example : True := by
+  fail_if_success have : (List.range 3).sum = 0 := by some_auto
+  trivial
+"#,
+    )
+    .unwrap();
+    let check = |policy: &str| {
+        accept(proofs::configured(dir, &["check", "main.lean"], |cmd| {
+            cmd.env("SOME_PROOF_NATIVE_DECIDE", policy);
+        }))
+    };
+    let enabled = check("1");
+    assert!(enabled.contains("_native.native_decide.ax"), "{enabled}");
+    let strict = check("0");
+    assert!(strict.contains("decide +kernel"), "{strict}");
+    assert!(!strict.contains("native_decide"), "{strict}");
+}
+
+#[test]
+fn certificates_replay_direct_and_transitive_native_premises() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.lang"),
+        "fn main() -> void { #ok assert true; } prove { holds main#ok; }",
+    )
+    .unwrap();
+    let source = r#"import SomeLang
+some_lang assertions cached
+open SomeLang
+private theorem steps : (List.range 30).length = 30 := by native_decide
+private theorem bound : (List.range 30).length = 30 := steps
+theorem main.program.assertion_ok_proof : main.program.assertion_ok := by
+  apply Runtime.AssertionHoldsAt.ofScan 30
+  rw [← bound]
+  native_decide
+#check_mir_proof main.program.assertion_ok_proof : main.program.assertion_ok
+#print axioms main.program.assertion_ok_proof
+"#;
+    fs::write(
+        dir.join("main.lean"),
+        format!("{source}\n-- {}\n", dir.display()),
+    )
+    .unwrap();
+    let check = |policy: &str| {
+        proofs::configured(dir, &["check", "main.lean"], |cmd| {
+            cmd.env("SOME_PROOF_TRACE", "1")
+                .env("SOME_PROOF_NATIVE_DECIDE", policy);
+        })
+    };
+    for status in ["saved", "reused"] {
+        let output = check("1");
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        let axioms = accept(output);
+        assert!(log.contains(&format!("proof: {status} ")), "{log}");
+        assert_eq!(
+            axioms.matches("_native.native_decide.ax").count(),
+            2,
+            "{axioms}"
+        );
+    }
+    reject(check("0"), "P002", "nonstandard axioms");
 }
 
 #[test]
@@ -468,11 +598,13 @@ fn a_closed_proof_reuses_its_program_but_never_hides_an_edit() {
     let generated = fs::read_to_string(first.path().join("main.lean")).unwrap();
     // A unique comment gives this run a cold, isolated key.
     let proof = format!("{generated}\n-- {}\n", first.path().display());
-    let check = |dir: &std::path::Path| {
+    let check_with_policy = |dir: &std::path::Path, policy: &str| {
         proofs::configured(dir, &["check", "main.lang"], |cmd| {
-            cmd.env("SOME_PROOF_TRACE", "1");
+            cmd.env("SOME_PROOF_TRACE", "1")
+                .env("SOME_PROOF_NATIVE_DECIDE", policy);
         })
     };
+    let check = |dir: &std::path::Path| check_with_policy(dir, "1");
     fs::write(first.path().join("main.lean"), &proof).unwrap();
     let cold = check(first.path());
     let log = String::from_utf8_lossy(&cold.stderr).into_owned();
@@ -487,11 +619,28 @@ fn a_closed_proof_reuses_its_program_but_never_hides_an_edit() {
     let mirror = dir.join(".some-build/lean/main.olean");
     fs::create_dir_all(mirror.parent().unwrap()).unwrap();
     fs::write(&mirror, b"invalid editor data").unwrap();
+    // Inspection can import a checked proof without publishing editor data.
+    let listed = proofs::configured(dir, &["proof", "list", "main.lang"], |cmd| {
+        cmd.env("SOME_PROOF_TRACE", "1")
+            .env("SOME_PROOF_NATIVE_DECIDE", "1");
+    });
+    let log = String::from_utf8_lossy(&listed.stderr).into_owned();
+    assert!(accept(listed).contains("declared  verify.program.assertion_ok_proof"));
+    assert!(log.contains("proof: reused "), "{log}");
+    assert_eq!(fs::read(&mirror).unwrap(), b"invalid editor data");
+
     let warm = check(dir);
     let log = String::from_utf8_lossy(&warm.stderr).into_owned();
     accept(warm);
     assert!(log.contains("proof: reused "), "{log}");
     assert_ne!(fs::read(mirror).unwrap(), b"invalid editor data");
+
+    // A stricter policy gets its own certificate for the same text and MIR.
+    let strict = check_with_policy(dir, "0");
+    let log = String::from_utf8_lossy(&strict.stderr).into_owned();
+    accept(strict);
+    assert!(log.contains("proof: saved "), "{log}");
+    assert!(!log.contains("proof: reused "), "{log}");
 
     // The existing label now belongs to another execution.
     fs::write(&code, source.replace("verify(7)", "verify(8)")).unwrap();
@@ -556,10 +705,13 @@ run_cmd IO.FS.withFile "commands" .append fun h => h.putStrLn "executed"
         accept(output);
         assert!(log.contains(&format!("proof: {status} ")), "{log}");
     }
+    let listed = accept(cli(dir, &["proof", "list", "main.lang"]));
+    assert!(listed.contains("declared  main.program.assertion_ok_proof"));
+    accept(cli(dir, &["proof", "add", "main.lang"]));
     assert_eq!(fs::read_to_string(dir.join("body")).unwrap(), "checked\n");
     assert_eq!(
         fs::read_to_string(dir.join("commands")).unwrap(),
-        "executed\nexecuted\n"
+        "executed\n".repeat(4)
     );
 
     fs::write(

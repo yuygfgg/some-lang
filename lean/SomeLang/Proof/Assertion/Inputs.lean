@@ -204,23 +204,26 @@ end SomeLang.Runtime
 namespace SomeLang.Proof.Inputs
 open Lean Elab Meta Tactic Runtime.Assertion
 
-private partial def introduce (goal : MVarId) : MetaM MVarId := goal.withContext do
+private partial def introduce (goal : MVarId) (result : Name) : MetaM MVarId := goal.withContext do
   -- The kernel shares the instantiated body table while selecting the
   -- first parameter. Meta.whnf can exhaust its budget on a large family.
   let type ← External.reduce (← instantiateMVars (← goal.getType))
-  if type.isForall then return ← introduce (← goal.intro1P).2
-  unless type.isAppOf ``Eq do throwError "expected integer, Boolean or fixed callable entry parameters"
+  if type.isForall then return ← introduce (← goal.intro1P).2 result
+  unless type.isAppOf result do throwError "expected integer, Boolean or fixed callable entry parameters"
   goal.change type
 
-def enterScan (goal : MVarId) (rule : Expr) : TacticM Unit := do
+def enter (goal : MVarId) (rule : Expr) (result : Name) : TacticM MVarId := do
   let [all, present] ← goal.apply rule
     | throwError "expected a symbolic input proof"
   -- Check that the input domain is supported before reducing a possibly
   -- large program to find the start of the requested assertion.
-  let scan ← introduce all
+  let scan ← introduce all result
   let [] ← evalTacticAt (← `(tactic| rfl)) present
     | throwError "the selected proof site has no start in this body"
-  replaceMainGoal [scan]
+  return scan
+
+def enterScan (goal : MVarId) (rule : Expr) : TacticM Unit := do
+  replaceMainGoal [← enter goal rule ``Eq]
 
 /-- Resume an input scan after a handwritten proof has split the input
 domain or established arithmetic facts for the current branch. -/

@@ -22,6 +22,11 @@ pub(in crate::lean) struct Certificate {
     staging: Option<tempfile::TempDir>,
 }
 
+pub(in crate::lean) enum CertificateMode {
+    ReadOnly,
+    ReadWrite,
+}
+
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 256;
 
@@ -38,7 +43,7 @@ fn key(source: &str, bindings: &str, dependencies: &[Dependency]) -> io::Result<
         hash.update((s.len() as u64).to_le_bytes());
         hash.update(s.as_bytes());
     };
-    field(env!("SOME_PROOF_LOGIC_ID"));
+    field(super::cache::logic_id());
     field(env!("SOME_PROOF_COMPILER_ID"));
     field(env!("SOME_LANG_SDK_ID"));
     field(env!("SOME_LEAN_SYSROOT"));
@@ -121,6 +126,7 @@ impl Imports<'_> {
         &mut self,
         source: &str,
         bindings: &abi::List<abi::Binding>,
+        mode: CertificateMode,
     ) -> Certificate {
         let Some(deps) = &self.dependencies else {
             return Certificate::default();
@@ -142,7 +148,7 @@ impl Imports<'_> {
                 staging: None,
             };
         }
-        if fs::create_dir_all(&dir).is_ok() {
+        if matches!(mode, CertificateMode::ReadWrite) && fs::create_dir_all(&dir).is_ok() {
             if let Ok(staging) = tempfile::tempdir_in(dir) {
                 return Certificate {
                     name,

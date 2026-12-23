@@ -110,7 +110,7 @@ structure Session where
   requested : Bool
   inspecting : Bool
   certificate : Option Name
-  aliases : NameMap Declaration := {}
+  aliases : NameMap Certificate.Alias := {}
 
 def checkMessages (log : MessageLog) : IO Unit := do
   if log.hasErrors then
@@ -303,7 +303,7 @@ private def endPreamble (targets : NameSet) (ns : Name) (cmd : Syntax) : Bool :=
 
 private partial def advance (failure : FailureSite) (inspecting : Bool) (preamble : Option NameSet := none)
     (goals : List Goal := [])
-    (aliases : NameMap Declaration := {}) : FrontendM (Option Compiler.Request) := do
+    (aliases : NameMap Certificate.Alias := {}) : FrontendM (Option Compiler.Request) := do
   updateCmdPos
   let cs ← getCommandState
   let scope := cs.scopes.head!
@@ -481,9 +481,10 @@ private def start (file source modName : String) (bindings : List Binding)
             runCommandElabM <| Command.liftCoreM do
               for t in targets do
                 if let some decl := checked.find? t.name then Certificate.install decl
-            try Compiler.Editor.cache input.fileName fresh
-            catch e => runCommandElabM do
-              logWarning m!"could not cache MIR bindings for the editor: {e}"
+            unless inspecting do
+              try Compiler.Editor.cache input.fileName fresh
+              catch e => runCommandElabM do
+                logWarning m!"could not cache MIR bindings for the editor: {e}"
             return (goals, assumptions, initial, none, none, {})
           aliases := checked
       else candidate := some name
@@ -497,8 +498,8 @@ private def start (file source modName : String) (bindings : List Binding)
   start file source modName bindings artifacts failure false certificate
 
 @[export sl_start_templates] def startTemplates (file source modName : String) (bindings : List Binding)
-    (artifacts : List ImportArtifact) : IO Session := do
-  start file source modName bindings artifacts (← failureSite) true
+    (artifacts : List ImportArtifact) (certificate : String) : IO Session := do
+  start file source modName bindings artifacts (← failureSite) true certificate
 
 @[export sl_request_file] def requestFile (s : Session) :=
   (s.pending.map (·.file)).getD ""
@@ -527,14 +528,17 @@ private def audit (s : Session) : Command.CommandElabM Unit := Command.liftCoreM
       | throwError "{goal.name} has type\n  {info.type}\nexpected\n  {goal.proposition}"
   s.failure.set none
   let declarations := env.constants.map₂.toList
+  let compiled := some s.state.commandState.env
   for (name, info) in declarations do
     if info.isTheorem then
-      try Audit.checkTheorem name
+      try Audit.checkTheorem name compiled
       catch e =>
         s.failure.set (s.goals.findIdx? (·.name == name))
         throw e
   for (name, info) in declarations do
-    if info.isAxiom then throwError "unexpected axiom {name} in a proof file"
+    if info.isAxiom then
+      unless ← Audit.checkNativeDecision name compiled do
+        throwError "unexpected axiom {name} in a proof file"
     unless info.isTheorem do
       if info.type.hasSorry || (info.value? true).any Expr.hasSorry then
         throwError "unfinished declaration {name} uses sorry"

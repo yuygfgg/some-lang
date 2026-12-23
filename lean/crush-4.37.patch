@@ -9,6 +9,16 @@ index 0429914..444e2ff 100644
 +    name == ``Std.Tactic.BVDecide.BVLogicalExpr || name == ``Std.Tactic.BVDecide.BVBinOp ||
      name == ``Std.Tactic.BVDecide.BVUnOp || name == ``Std.Tactic.BVDecide.BVBinPred ||
      name == ``Std.Tactic.BVDecide.Gate
+diff --git a/Crush/Solver/Replay/PropSkeleton.lean b/Crush/Solver/Replay/PropSkeleton.lean
+--- a/Crush/Solver/Replay/PropSkeleton.lean
++++ b/Crush/Solver/Replay/PropSkeleton.lean
+@@ -227,5 +227,5 @@
+ /-- The default decision procedure for skeletons. -/
+ def skeletonDecide : TacticM (TSyntax `tactic) :=
+-  `(tactic| first | (simp_all; done) | grind (splits := 64))
++  `(tactic| first | (simp_all; done) | grind (branches := 64))
+
+ /-- Prove the main goal as a propositional tautology over its atoms. -/
 diff --git a/Crush/Translation/Instantiate.lean b/Crush/Translation/Instantiate.lean
 index bc82052..e7bec03 100644
 --- a/Crush/Translation/Instantiate.lean

@@ -320,7 +320,7 @@ pub(super) fn elaborate(
     let assertions = !bindings.is_empty();
     let bindings = list(bindings.into_iter());
     let certificate = if assertions && output.is_none() {
-        imports.certificate(source, &bindings)
+        imports.certificate(source, &bindings, modules::CertificateMode::ReadWrite)
     } else {
         Default::default()
     };

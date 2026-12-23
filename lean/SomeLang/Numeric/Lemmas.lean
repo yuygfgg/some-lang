@@ -103,6 +103,21 @@ theorem inRange_tmod (hx : t.inRange x) (hy : t.inRange y) : t.inRange (x.tmod y
     rw [← signed_word ht hx, ← signed_word ht hy, ← BitVec.toInt_srem]
     exact signed_range ht _
 
+/-- Truncation puts the product of the quotient and divisor between
+the dividend and zero. This also holds for a negative dividend. -/
+theorem inRange_tdiv_mul (hx : t.inRange x) (y : Int) : t.inRange (x.tdiv y * y) := by
+  have origin : t.inRange 0 := by cases t <;> decide
+  have bound := Nat.mod_le x.natAbs y.natAbs
+  rw [← Int.natAbs_tmod] at bound
+  rw [Int.tdiv_mul_self]
+  unfold inRange at *
+  rcases Int.le_total 0 x with pos | neg
+  · have := Int.tmod_nonneg y pos
+    omega
+  · have := Int.tmod_nonneg y (Int.neg_nonneg.mpr neg)
+    rw [Int.neg_tmod] at this
+    omega
+
 theorem inRange_shr (hx : t.inRange x) (n : Nat) : t.inRange (x >>> n) := by
   cases ht : t.signed with
   | false =>

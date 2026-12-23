@@ -8,7 +8,17 @@ These continuations force the concrete parts of a state in one reduction.
 The result is only a candidate. Use it only after kernel conversion.
 -/
 
-namespace SomeLang.Proof.External
+namespace SomeLang.Proof
+
+/-- Propose a new value for an integer slot at a checkpoint. The caller
+still has to prove that execution reaches the entire proposed state. -/
+def Checkpoint.setInt (s : Runtime.State) (slot : Nat) (ty : IntTy) (x : Int) : Runtime.State := Id.run do
+  let some frame := s.stack.head? | return s
+  let some id := frame.locals[slot]? | return s
+  let some c := s.cells.get? id | return s
+  return { s with cells := s.cells.insert id { c with value := some (.scalar (.int ty x)) } }
+
+namespace External
 open Lean Meta SomeLang.Runtime
 open NatIndex (Force)
 
@@ -170,6 +180,12 @@ private def reify? (env : Environment) (ctx : LocalContext) (reify s : Expr) : O
   let .ok true := Kernel.isDefEq env ctx candidate s | none
   return candidate
 
+/-- Keep symbolic cell values while removing the execution prefix from a
+loop header. Every iteration must compare against this same state. -/
+def checkpoint? (p w s : Expr) : MetaM (Option Expr) := do
+  let reify := mkApp3 (mkConst ``build) (toExpr true) p w
+  return reify? (← getEnv) (← getLCtx) reify s
+
 open Elab Term in
 /-- Store an evaluated checkpoint in a library definition. The extracted
 state must be definitionally equal to the complete proposed state. The
@@ -188,7 +204,10 @@ state. Replace only complete states, never the projections inside a state.
 The kernel must confirm every replacement in the current context. -/
 def compact (p w scan : Expr) (symbolic : Bool) : MetaM Expr := do
   let size ← scan.numObjs
-  if size < 8192 then return scan
+  -- Symbolic guards share their store across several reductions. Concrete
+  -- external calls usually benefit only from a longer shared prefix.
+  let threshold := if symbolic then 4096 else 8192
+  if size < threshold then return scan
   let fields := (← getConstInfoCtor ``Runtime.State.mk).numFields
   let env ← getEnv
   let ctx ← getLCtx
@@ -205,4 +224,5 @@ def compact (p w scan : Expr) (symbolic : Bool) : MetaM Expr := do
   return if (← smaller.numObjs) < size then smaller else scan
 
 end Snapshot
-end SomeLang.Proof.External
+end External
+end SomeLang.Proof

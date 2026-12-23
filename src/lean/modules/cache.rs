@@ -65,6 +65,16 @@ pub(super) fn hash(value: impl Hash) -> u64 {
     state.finish()
 }
 
+// SomeLang.Audit reads this policy at startup. A strict check must also
+// rebuild imported proofs, even when it finds a matching assertion file.
+pub(super) fn logic_id() -> &'static str {
+    if std::env::var_os("SOME_PROOF_NATIVE_DECIDE").is_some_and(|s| s == "0") {
+        concat!(env!("SOME_PROOF_LOGIC_ID"), "-kernel")
+    } else {
+        env!("SOME_PROOF_LOGIC_ID")
+    }
+}
+
 /// Each SDK owns its checked modules. A custom package can use the same
 /// logical names as the bundled SDK without replacing its object files.
 pub(super) fn root(sdk: &Sdk) -> PathBuf {
@@ -114,7 +124,7 @@ impl Artifact {
         let tracked = imports.iter().copied().collect::<Option<Vec<_>>>();
         Self {
             object: object(root, name),
-            logic: tracked.map(|ids| hash((env!("SOME_PROOF_LOGIC_ID"), name, source, ids))),
+            logic: tracked.map(|ids| hash((logic_id(), name, source, ids))),
             compiler: hash((
                 env!("SOME_PROOF_COMPILER_ID"),
                 env!("SOME_LANG_SDK_ID"),

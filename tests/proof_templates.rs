@@ -6,6 +6,18 @@ use std::fs;
 mod proofs;
 use proofs::{accept, cli, reject};
 
+fn template_with_options(dir: &std::path::Path, options: &str) {
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let companion = dir.join("main.lean");
+    let proof = fs::read_to_string(&companion).unwrap();
+    let (header, body) = proof.split_once("some_lang assertions").unwrap();
+    fs::write(
+        companion,
+        format!("{header}some_lang assertions\n{options}{body}"),
+    )
+    .unwrap();
+}
+
 #[test]
 fn generated_proofs_check_the_product_and_its_machine_range() {
     let root = tempfile::tempdir().unwrap();
@@ -29,6 +41,105 @@ fn main() -> void { square(1); }"#;
         cli(dir, &["check", "main.lang"]),
         "P002",
         "arithmeticOverflow",
+    );
+}
+
+#[test]
+fn independent_products_reuse_bounds_without_a_solver() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("main.lang");
+    let source = r#"fn bounded(x: u8, y: u8) -> void {
+    if (x < 16 && y < 16) { #ok assert x * y <= 225; }
+}
+prove bounded { holds #ok; }
+fn main() -> void {}"#;
+    fs::write(&path, source).unwrap();
+    template_with_options(dir, "set_option someLang.proof.smtBudgetMs 0");
+    let check = || cli(dir, &["check", "main.lang"]);
+    accept(check());
+    fs::write(&path, source.replace("225", "224")).unwrap();
+    reject(check(), "P002", "assertionFailed");
+    // Make the product the only possible failure, at (16, 16).
+    fs::write(&path, source.replace("16", "17").replace("225", "255")).unwrap();
+    reject(check(), "P002", "arithmeticOverflow");
+}
+
+#[test]
+fn signed_division_uses_a_truncating_remainder_without_a_solver() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("main.lang");
+    let source = r#"fn check(x: i8, y: i8) -> void {
+    if (y > 0) {
+        #ok assert y * (x / y) + x % y == x && x % y < y && (x < 0 || x % y >= 0);
+    }
+}
+prove check { holds #ok; }
+fn main() -> void {}"#;
+    fs::write(&path, source).unwrap();
+    template_with_options(dir, "set_option someLang.proof.smtBudgetMs 0");
+    let check = || cli(dir, &["check", "main.lang"]);
+    accept(check());
+    // The remainder of -1 divided by 2 is -1.
+    fs::write(&path, source.replace("x % y < y", "x % y >= 0")).unwrap();
+    reject(check(), "P002", "assertionFailed");
+}
+
+#[test]
+fn cvc5_replays_one_guard_for_the_whole_induction_step() {
+    if std::process::Command::new("cvc5")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"fn consecutive(n: i8) -> void {
+    let @i: i8 = -10;
+    while (i < n) {
+        #ok assert (i as i16) * ((i + 1) as i16) >= 0;
+        i += 1;
+    }
+}
+prove consecutive { holds #ok; }
+fn main() -> void {}"#;
+    fs::write(dir.join("main.lang"), source).unwrap();
+    template_with_options(
+        dir,
+        "set_option trace.some_auto true
+set_option trace.crush.result true
+set_option maxHeartbeats 1800000",
+    );
+    // The generated theorem uses the default backend. Check the same
+    // induction step again with only Alethe reconstruction available.
+    let path = dir.join("main.lean");
+    let mut proof = fs::read_to_string(&path).unwrap();
+    proof.push_str(
+        r#"
+set_option crush.reconstruct "alethe"
+set_option crush.reconstruct.fallback false
+example : consecutive.independent.assertion_ok := by some_auto
+"#,
+    );
+    fs::write(path, proof).unwrap();
+    let trace = accept(proofs::configured(dir, &["check", "main.lean"], |cmd| {
+        cmd.env("SOME_PROOF_NATIVE_DECIDE", "0");
+    }));
+    assert_eq!(
+        trace
+            .matches("proved all loop iterations by induction")
+            .count(),
+        2,
+        "{trace}"
+    );
+    assert_eq!(trace.matches("cpc replay: succeeded").count(), 1, "{trace}");
+    assert_eq!(
+        trace.matches("alethe replay: succeeded").count(),
+        1,
+        "{trace}"
     );
 }
 
@@ -65,6 +176,41 @@ fn main() -> void { walk(0, 0); stride(2, 1); countdown(1); early(0); }"#;
     let generated = fs::read_to_string(dir.join("main.lean")).unwrap();
     assert_eq!(generated.matches(":= by\n  some_auto").count(), 4);
     accept(cli(dir, &["check", "main.lang"]));
+}
+
+#[test]
+fn loop_induction_checks_every_counter_value_and_both_directions() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("main.lang");
+    let source = r#"fn walk(lo: i64, hi: i64) -> void {
+    let @i = lo;
+    while (i < hi) {
+        #ok assert lo <= i && i < hi;
+        i += 1;
+    }
+}
+fn drain(n: i64) -> void {
+    let @i = n;
+    while (i > 4) {
+        #ok assert 4 < i && i <= n;
+        i -= 1;
+    }
+}
+prove walk { holds #ok; }
+prove drain { holds #ok; }
+fn main() -> void {}"#;
+    fs::write(&path, source).unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let check = || {
+        proofs::configured(dir, &["check", "main.lang"], |cmd| {
+            cmd.env("SOME_PROOF_NATIVE_DECIDE", "0");
+        })
+    };
+    accept(check());
+    // The first iteration satisfies this assertion. The next one can fail.
+    fs::write(&path, source.replace("lo <= i", "lo == i")).unwrap();
+    reject(check(), "P002", "assertionFailed");
 }
 
 #[test]

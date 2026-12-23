@@ -8,6 +8,7 @@ use crate::diagnostic::{Diagnostic, ProofCode};
 use crate::driver::CompiledProgram;
 use crate::ids::{BodyId, FileId, Span};
 use crate::lean::foreign;
+use crate::lean::modules::CertificateMode;
 use crate::source::display_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -145,7 +146,13 @@ impl Companion {
         if bindings.values.is_empty() {
             return Ok((report, String::new()));
         }
-        let imports = bindings.imports(program, source)?;
+        let mut imports = bindings.imports(program, source)?;
+        let values = list(bindings.values.into_iter());
+        let certificate = if fresh {
+            Default::default()
+        } else {
+            imports.certificate(source, &values, CertificateMode::ReadOnly)
+        };
         let notes = list(bindings.locations.into_iter().map(|span| {
             let (location, source) = assertion_note(program, span);
             abi::source_note(string(&location), string(&source))
@@ -154,8 +161,9 @@ impl Companion {
             string(&self.path.to_string_lossy()),
             string(source),
             string("SomeLangProof"),
-            list(bindings.values.into_iter()),
+            values,
             list(imports.paths.into_iter()),
+            string(&certificate.name),
         )
         .result()?;
         let state = resolve_requests(state, &self.path, Some(program), imports.sdk, None)?;

@@ -2,7 +2,6 @@ import SomeLang.Audit
 import SomeLang.Proof.Assertion.External
 import SomeLang.Proof.Result
 import SomeLang.Proof.Law
-import SomeLang.Proof.Tactic.Reduction
 import SomeLang.Runtime.Assertion.Evaluation
 import SomeLang.Runtime.Assertion.Frame
 import SomeLang.Proof.Selection
@@ -224,7 +223,7 @@ def solveVisit (goal : MVarId) (fuel : Nat) : TacticM (List MVarId) := goal.with
   let computed ← mkEqRefl (← mkAppM ``Option.some #[value])
   let iff := mkAppN (mkConst ``Runtime.Assertion.accepted_iff_value)
     #[body, site, toExpr fuel, state, choice, value, computed]
-  let eq ← mkFreshExprSyntheticOpaqueMVar (External.boolEq value (mkConst ``Bool.true))
+  let eq ← mkFreshExprSyntheticOpaqueMVar (Path.boolEq value (mkConst ``Bool.true))
   goal.assign (← mkAppM ``Iff.mpr #[iff, eq])
   solve eq.mvarId! (← `(tactic| first | rfl | omega | grind | skip))
 

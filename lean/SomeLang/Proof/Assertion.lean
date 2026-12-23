@@ -1,5 +1,6 @@
 import SomeLang.Proof.Tactic.Contracts
 import SomeLang.Proof.Tactic.Execute
+import SomeLang.Proof.Tactic.Loop
 import SomeLang.Proof.Assertion.Inputs
 import SomeLang.Proof.Assertion.Slice
 import SomeLang.Proof.Family
@@ -60,9 +61,10 @@ private def trySummaries (run : List Expr → TacticM (Option Expr)) :
     let saved ← saveState
     try
       let some issue ← withoutRecover <| run rules | return none
-      if !rules.any (·.isAppOf ``Runtime.Assertion.Rule.ofFrame) &&
-          (rest.isEmpty || !(← External.reduce issue).isAppOf ``Runtime.Assertion.Issue.exhausted) then
-        return some issue
+      unless rules.any (·.isAppOf ``Runtime.Assertion.Rule.ofFrame) do
+        if rest.isEmpty then return some issue
+        unless (← External.reduce issue).isAppOf ``Runtime.Assertion.Issue.exhausted do
+          return some issue
     catch err =>
       trace[some_auto] "call summaries did not close the goal: {err.toMessageData}"
     saved.restore
@@ -87,6 +89,23 @@ private def shortcut (p body site : Expr) (tail fast : Bool) (rules : List Expr)
 private def proposed (test : Expr) : MetaM Bool := do
   let .ok value := Kernel.whnf (← getEnv) (← getLCtx) test | return false
   return value.isConstOf ``Bool.true
+
+-- A step bound limits one schedule. Avoid a native enumeration of the
+-- entire schedule tree when a program can create another runnable task.
+private def singleTaskEntry (p : Runtime.Program) : Bool :=
+  (Runtime.Assertion.parameterTypes p).isEmpty && p.bodies.all fun b =>
+    b.blocks.all fun block =>
+      match block.term with
+      | .call (.spawn ..) .. | .call (.spawnIn ..) .. => false
+      | _ => true
+
+-- Execute a closed scan before adding noncomputable frame rules. A
+-- failure still gets the ordinary path and runtime diagnostic.
+private def tryNativeScan (goal : MVarId) (statement p : Expr) (fuel : Nat) : TacticM Bool := do
+  unless Audit.nativeDecideEnabled do return false
+  if statement.hasFVar || statement.hasMVar then return false
+  unless ← proposed (mkApp (mkConst ``singleTaskEntry) p) do return false
+  VCG.closes goal (← `(tactic| (apply Runtime.AssertionHoldsAt.ofScan $(quote fuel); native_decide)))
 
 -- Reachability stops at the requested event. An assertion shortcut only
 -- preserves visits, so it cannot justify reaching a new program point.
@@ -128,6 +147,11 @@ private def runtimeAssertion (target : Expr) (fuel : Nat) (strategy : Strategy)
       | .auto => VCG.callRules p explicit
       | _ => pure {}
     unless rules.all.isEmpty do Inspection.requireVerification
+    if let .auto := strategy then
+      -- Preserve explicit and registered call summaries in the proof.
+      if !external && rules.all.isEmpty then
+        if ← tryNativeScan goal statement p fuel then return ← replaceMainGoal []
+        if ← Loop.tryAssertion goal p body site world fuel then return ← replaceMainGoal []
     let (tail, frames) ← match strategy with
       | .scan => pure (false, false)
       | .slice => pure (true, true)
@@ -224,12 +248,15 @@ elab_rules : tactic
       return ← replaceMainGoal (← VCG.solveVisit (← goal.change target) budget)
     if VCG.assertionType target then return ← runtimeAssertion target budget .auto explicit
     if VCG.resultGoal target then
-      replaceMainGoal [← goal.change target]
+      let result ← goal.change target
+      if ← Loop.tryReturn result target budget then return ← replaceMainGoal []
+      replaceMainGoal [result]
       return ← evalTactic (← `(tactic| mir_vcg $[fuel $fuel:num]?))
-    if fuel.isNone && (← Inputs.resumeScan target) then return
-    if fuel.isSome && VCG.lawGoal (← getEnv) target then
-      throwError "some_auto could not prove the law from the available theorems"
-    if fuel.isSome then throwError "fuel requires a runtime goal"
+    if fuel.isSome then
+      if VCG.lawGoal (← getEnv) target then
+        throwError "some_auto could not prove the law from the available theorems"
+      throwError "fuel requires a runtime goal"
+    if ← Inputs.resumeScan target then return
     let [] ← VCG.solve goal (← `(tactic| first | omega | grind | skip))
       | throwError "some_auto could not prove the goal"
     replaceMainGoal []

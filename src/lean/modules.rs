@@ -13,6 +13,7 @@ use crate::ids::{BodyId, FileId};
 use crate::package::sdk::{adjacent, Sdk};
 use crate::package::Packages;
 pub(super) use cache::Inputs;
+pub(super) use certificate::CertificateMode;
 pub(crate) use laws::editor_laws;
 pub(super) use laws::{Export as LawExport, LawImports, LawLoader};
 use std::collections::{BTreeMap, BTreeSet};

@@ -589,9 +589,12 @@ establishes that the counter is 1. The right operand never runs.
 
 Try `some_auto` first. The [counting example](../../../lean/Tests/assertions/loop.lang)
 uses it for two concrete calls. The [independent proof](../../../lean/Tests/assertions/loop.lean)
-applies an induction theorem for all signed 64-bit inputs. When the
-tactic uses the [optional Z3 executable](../../../docs/cli.md#toolchain),
-Lean checks the reconstructed proof.
+applies an induction theorem for all signed 64-bit inputs.
+The tactic reuses proved guards and integer bounds on each path.
+If a local proof fails, the tactic can ask
+[cvc5 or Z3](../../../docs/cli.md#toolchain) for help. Lean checks the
+reconstructed proof. See [automatic proof search](../../../lean/README.md#automatic-proof-search)
+for solver selection and limits.
 
 `some_auto` can [slice an assertion proof](../../../lean/SomeLang/Proof/Assertion/Slice.lean).
 It follows the dependencies of the selected result backward through MIR.
@@ -636,12 +639,19 @@ A timeout leaves the obligation open.
 
 The [counter proofs](../../../lean/Examples/Count.lean) cover all signed
 64-bit inputs without a fixed bound on the number of iterations.
-`mir_step` proves an equation for a finite execution segment. The
-entry proof reaches a checkpoint. The iteration proof reaches the
-next checkpoint with the counter increased by one. Both equations
-include the complete heap and stack. For the marked loop,
-`Runtime.Assertion.approach` also tracks unfinished evaluations.
-Induction on the remaining increments proves the assertion at every visit.
+For `holds`, `some_auto` can infer a monotone integer counter and a fixed
+stride. A sample run proposes a loop header. Lean checks the entry,
+iteration and exit on symbolic inputs. Each back edge must reach the
+proposed state with no unfinished evaluation. The step bound limits the
+search for a header and the exit scan. The loop can repeat any number
+of times. If the proposal fails, the tactic tries the ordinary scan.
+
+For a `Returns` contract that specifies the final counter value,
+`some_auto` also proves that each iteration reduces the distance to
+that value. It uses `mir_step` to check finite execution segments.
+Each equation includes the complete heap and stack. In the countdown
+example a negative counter never changes. The return proof needs the
+premise `0 ≤ n`.
 
 | Case | Binding |
 | --- | --- |
@@ -790,15 +800,18 @@ SOME_PROOF_TRACE=1 some-lang check main.lang
 
 A `saved` message identifies a new certificate. A `reused` message
 identifies a matching certificate. Each certificate contains only
-theorems. The kernel checks them before publication. On reuse the host
-binds the current MIR, resolves the foreign specifications and matches
-every proposition against the imported theorems. The kernel checks the
-references and the host audits their dependencies. A cache hit does not
-suppress program execution or any C call at run time.
+theorems. The kernel checks them before publication. Theorems that use
+local native decisions take the results as explicit premises. On reuse
+the host binds the current MIR, resolves the foreign specifications and
+matches every proposition against the imported theorems. The host
+recomputes the native decisions. The kernel checks the applications and
+the host audits their dependencies. A cache hit does not suppress program
+execution or any C call at run time.
 
 The standard `some_lang assertions` template uses this cache automatically
 with the bundled SDK. The file can contain comments and a `some_auto`
-fuel bound.
+fuel bound. For an existing proof file, `proof list` and `proof add`
+can read a matching certificate. Neither command publishes a certificate.
 
 For a file with handwritten proofs, use `some_lang assertions cached` as
 the first command after the imports. The [partition example](../../../examples/shards.lean)
@@ -1073,8 +1086,11 @@ interpreter rejects external implementations and expansion services.
    ordinary Lean definitions. It replays new declarations in the kernel.
    It checks each required theorem against the complete generated type.
    The [audit](../../../lean/SomeLang/Audit.lean) accepts `propext`,
-   `Classical.choice` and `Quot.sound`. It rejects dependencies on `sorry`,
-   additional axioms and `native_decide`.
+   `Classical.choice` and `Quot.sound`. By default it also rechecks and
+   accepts Lean native decisions. These computations depend on the Lean
+   compiler and runtime. Set `SOME_PROOF_NATIVE_DECIDE=0` for
+   [kernel-only checking](../../../docs/cli.md#native-proof-decisions).
+   Both policies reject `sorry` and unverified solver answers.
 5. A successful check produces a read-only program for the interpreters
    and LLVM. Both interpreters and generated code retain the assertion
    check. A false value aborts execution.

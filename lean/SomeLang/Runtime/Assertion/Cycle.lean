@@ -44,27 +44,45 @@ private theorem pending_finishes {id : Nat} (h : segment body site n pending s =
     obtain ⟨next, t, record, move, rest⟩ := segment_step h legal
     exact ⟨next, record, fun _ owed => ⟨t, move, ih rest owed⟩⟩
 
-/-- At the end of a segment, the cycle supplies the next nonempty segment. -/
-theorem Visits.ofCycle {period : Nat} (beforeCut : segment body site n [] s = some cut)
-    (cycle : segment body site (period + 1) [] cut = some cut) : Visits body site s := by
-  let inv (u : State) := ∃ count active, segment body site (count + 1) active u = some cut
-  have enter {u : State} {k : Nat} {active : List Nat} (h : segment body site k active u = some cut) :
-      inv u := by
-    cases k with
-    | zero =>
-      rw [segment_iff, approach] at h
-      cases h
-      exact ⟨_, _, cycle⟩
-    | succ => exact ⟨_, _, h⟩
-  apply Visits.ofInvariant inv (enter beforeCut)
-  · rintro u choice v ⟨_, _, h⟩ legal moved
-    obtain ⟨_, t, _, move, rest⟩ := segment_step h legal
+/-- A loop header can lead to a verified exit or another header. Each
+back edge must take at least one step and finish every pending check. -/
+theorem Visits.ofLoop (header : State → Prop) (start : header s)
+    (advance : ∀ u, header u → Visits body site u ∨
+      ∃ k t, approach body site (k + 1) [] u = some ([], t) ∧ header t) :
+    Visits body site s := by
+  let inv (u : State) := Visits body site u ∨
+    ∃ k active t, segment body site (k + 1) active u = some t ∧ header t
+  have enter {u} (h : header u) : inv u := by
+    rcases advance u h with done | ⟨k, t, step, next⟩
+    · exact .inl done
+    · exact .inr ⟨k, [], t, segment_iff.mpr step, next⟩
+  apply Visits.ofInvariant inv (enter start)
+  · rintro u choice v (done | ⟨k, active, t, path, next⟩) legal moved
+    · exact .inl fun w reached => done w (Reachable.trans (.next .refl legal moved) reached)
+    obtain ⟨pending, w, _, move, rest⟩ := segment_step path legal
     rw [move] at moved
     cases moved
-    exact enter rest
-  · rintro u choice ⟨_, _, h⟩ legal
+    cases k with
+    | zero =>
+      rw [segment_iff, approach] at rest
+      cases rest
+      exact enter next
+    | succ k => exact .inr ⟨k, pending, t, rest, next⟩
+  · rintro u choice (done | ⟨_, _, _, h, _⟩) legal
+    · exact done u .refl choice legal
     obtain ⟨_, t, record, move, rest⟩ := segment_step h legal
     exact Tracks.accepted ⟨_, record, fun _ owed => ⟨t, move, pending_finishes rest owed⟩⟩
+
+/-- A repeated state is a loop with one possible header. -/
+theorem Visits.ofCycle {period : Nat} (beforeCut : segment body site n [] s = some cut)
+    (cycle : segment body site (period + 1) [] cut = some cut) : Visits body site s := by
+  have visits : Visits body site cut := by
+    apply Visits.ofLoop (· = cut) rfl
+    intro u same
+    subst u
+    exact .inr ⟨period, cut, segment_iff.mp cycle, rfl⟩
+  exact (Continuation.ofApproach (segment_iff.mp beforeCut)
+    ⟨visits, by simp⟩).1
 
 def cutAfter (p : Program) (body site : Nat) (world : FFI.World) (steps : Nat) : Option State :=
   match init p [] world with

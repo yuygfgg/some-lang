@@ -9,11 +9,6 @@ the machine or supplies evidence of reachability.
 
 namespace SomeLang.Examples.Checkpoint
 
-/-- Replace the contents of one existing local in a state template. -/
-def setInt (s : Runtime.State) (slot : Nat) (ty : IntTy) (x : Int) : Runtime.State := Id.run do
-  let some frame := s.stack.head? | return s
-  let some id := frame.locals[slot]? | return s
-  let some c := s.cells.get? id | return s
-  return { s with cells := s.cells.insert id { c with value := some (.scalar (.int ty x)) } }
+export SomeLang.Proof.Checkpoint (setInt)
 
 end SomeLang.Examples.Checkpoint

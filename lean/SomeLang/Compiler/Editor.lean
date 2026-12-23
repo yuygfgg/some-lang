@@ -226,10 +226,20 @@ private def checked (d : ConstantInfo) (compile := false) : CoreM Unit := do
     match d with
     | .defnInfo val =>
       if compile then addAndCompile (.defnDecl val) else addDecl (.defnDecl val)
-    | .opaqueInfo val => addDecl (.opaqueDecl val)
+    | .opaqueInfo val =>
+      if compile then addAndCompile (.opaqueDecl val) else addDecl (.opaqueDecl val)
     | .thmInfo val =>
       addDecl (.thmDecl val)
       Audit.checkTheorem val.name
+    | .axiomInfo val =>
+      let env ← getEnv
+      try
+        addDecl (.axiomDecl val)
+        unless ← Audit.checkNativeDecision val.name do
+          throwError "unexpected cached axiom {val.name}"
+      catch e =>
+        setEnv env
+        throw e
     | _ => throwError "unsupported cached declaration {d.name}"
 
 private def install (name : Name) : CommandElabM Unit := do
@@ -291,9 +301,15 @@ private def restore (snapshot : ModuleData) : CoreM Unit := do
     let some (.thmInfo thm) := table.find? name | throwError "missing call theorem {name}"
     unless Proof.VCG.namedContract thm.type do
       throwError "invalid cached call theorem {name}"
-  let defs := dependencies snapshot.constants fun name =>
+  let lookup := fun name =>
     if env.contains name then none else table.find? name
+  let defs := dependencies snapshot.constants lookup
+  -- Compile only the local definitions needed to repeat a native check.
+  -- The snapshot supplies kernel declarations, never executable code.
+  let (_, (native, _)) := ((defs.filter (·.isAxiom)).forM fun d =>
+    visit lookup d.name).run ({}, #[])
   for d in defs do
+    if d.isAxiom && !Audit.nativeDecideEnabled then throwError "unexpected cached axiom {d.name}"
     if required.contains d.name then throwError "cannot restore a proof of {d.name} from the cache"
     if d.isUnsafe || d.isPartial || d.type.hasSorry then throwError "invalid cached declaration {d.name}"
   for d in defs do
@@ -310,7 +326,7 @@ private def restore (snapshot : ModuleData) : CoreM Unit := do
         addDecl (.inductDecl ind.levelParams ind.numParams blocks false)
         compileDecls ind.all.toArray
     | .ctorInfo _ | .recInfo _ => pure () -- The kernel generates both.
-    | _ => checked d
+    | _ => checked d (compile := native.contains d.name)
   for d in defs do
     if d.isInductive then restoreRecord d.name
   for (source, name) in calls do Proof.VCG.restoreCall source name

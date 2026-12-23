@@ -486,3 +486,80 @@ example : Returns readNumber [] (.int .i64 7) := numberCorrect
     write(dir, "lib/src/api.lang", "export fn number() -> i64 { 8 }");
     reject(cli(dir, &check), "P002", "SomeLang.Packages.api");
 }
+
+#[test]
+fn the_editor_rechecks_native_decisions_in_automatic_providers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    project(dir, "");
+    write(dir, "lib/src/api.lang", "export fn number() -> i64 { 7 }");
+    write(
+        dir,
+        "lib/src/Proof/Auto/number.lean",
+        r#"import SomeLang
+open SomeLang.Runtime.Assertion
+def steps (n : Nat) := (List.range n).length
+@[some_contract "api::number"]
+theorem numberSteps : Summary (replay 32) (fun _ _ => True) := by
+  have eq : steps 32 = 32 := by native_decide
+  rw [← eq]
+  exact replay_sound (steps 32)
+"#,
+    );
+    write(
+        dir,
+        "verify.lang",
+        "import api; fn main() -> void { #ok assert number() == 7; } prove { holds main#ok; }",
+    );
+    for args in [
+        &["proof", "init", "--entry", "verify"][..],
+        &["check", "--entry", "verify"],
+    ] {
+        accept(proofs::configured(dir, args, |cmd| {
+            cmd.env("SOME_PROOF_NATIVE_DECIDE", "1");
+        }));
+    }
+    let editor = |policy: &str| {
+        Command::new(Path::new(env!("SOME_LEAN_SYSROOT")).join("bin/lean"))
+            .current_dir(dir)
+            .env("LEAN_PATH", env!("SOME_LEAN_MODULES"))
+            .env("LEAN_NUM_THREADS", "1")
+            .env("SOME_PROOF_NATIVE_DECIDE", policy)
+            .arg("verify.lean")
+            .output()
+            .unwrap()
+    };
+    let enabled = editor("1");
+    assert!(enabled.status.success(), "{enabled:?}");
+    let strict = editor("0");
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("unexpected cached axiom"));
+}
+
+#[test]
+fn strict_checks_rebuild_modules_that_used_native_decide() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    project(dir, "reuse_dependencies = false");
+    write(dir, "lib/src/api.lang", "export fn number() -> i64 { 7 }");
+    write(
+        dir,
+        "lib/src/api.lean",
+        "import SomeLang\ntheorem seven : (List.range 7).length = 7 := by native_decide",
+    );
+    write(
+        dir,
+        "verify.lang",
+        "import api; fn main() -> void { let _ = number(); }",
+    );
+    // Even an unused theorem must pass the audit of the imported module.
+    write(dir, "verify.lean", "import SomeLang.Packages.api\n");
+    let check = |native| {
+        proofs::configured(dir, &["check", "--entry", "verify"], |cmd| {
+            cmd.env("SOME_PROOF_NATIVE_DECIDE", if native { "1" } else { "0" });
+        })
+    };
+    accept(check(true));
+    reject(check(false), "P002", "nonstandard axioms");
+    accept(check(true));
+}

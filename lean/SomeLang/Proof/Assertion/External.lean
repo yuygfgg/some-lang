@@ -1,6 +1,6 @@
 import Lean
 import SomeLang.Runtime.Assertion.Cycle
-import SomeLang.Numeric.Lemmas
+import SomeLang.Proof.Tactic.Path
 import SomeLang.Proof.Assertion.Snapshot
 import SomeLang.Proof.Inspection
 
@@ -12,7 +12,7 @@ Every split constructs an ordinary proof term for the original equation.
 -/
 
 namespace SomeLang.Proof.External
-open Lean Elab Meta Tactic Runtime.Assertion
+open Lean Elab Meta Tactic Runtime.Assertion Path
 
 -- The reduced machine states in a scan share their prefixes. Abstracting a
 -- free oracle under every branch would copy these prefixes at each binder
@@ -68,8 +68,6 @@ def reduce (v : Expr) : MetaM Expr := do
   let .ok r := Kernel.whnf (← getEnv) (← getLCtx) v
     | throwError "cannot reduce the runtime scan. Use a smaller proof segment or a hand-written invariant"
   return r
-
-def boolEq (a b : Expr) := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) a b
 
 /-- A stuck recursor exposes the next choice through its major premise.
 Keep the other arguments intact. Abstracting a decision also transports
@@ -135,32 +133,15 @@ private def fromWord? (b : Expr) : Option (Expr × Expr) := do
   let h := mkApp2 (mkConst ``IntTy.fromBits_inRange) ty bits
   return (prop, mkApp3 (mkConst ``decide_eq_true) prop d h)
 
-private def impossible? : TacticM (Option Expr) := do
-  let goal ← mkFreshExprMVar (mkConst ``False)
-  observing? <| withoutRecover do
-    let solve ← `(tactic| first
-      | (simp_all <;> first | omega | split at * <;> (try simp_all) <;> omega)
-      | (try simp +decide [Value.valid, Value.ty, Value.matchesLayout,
-          Numeric.adapt, IntTy.width, IntTy.signed, IntTy.minValue] at *)
-        <;> first | omega | grind)
-    let [] ← evalTacticAt solve goal.mvarId! | failure
-    instantiateMVars goal
-
 private def empty : Expr := mkApp (mkConst ``Option.none [0]) (mkConst ``Issue)
 private def resultType : Expr := mkApp (mkConst ``Option [0]) (mkConst ``Issue)
 
-private def pathDescription (facts : List (Expr × Expr × Expr)) : TacticM MessageData := do
-  withLocalDeclD `oracle (mkConst ``FFI.Oracle) fun oracle => do
-    let mut path := m!""
-    for (condition, result, _) in facts.reverse do
-      let formula := condition.replace fun e =>
-        if e.isAppOfArity ``FFI.Oracle.sample 2 then
-          some (mkApp2 e.getAppFn oracle e.appArg!)
-        else none
-      -- A stuck projection can retain the whole interpreter store.
-      if (← formula.numObjs) > 512 then continue
-      path := path ++ m!"\n  {← ppExpr formula} = {result}"
-    return path
+private def pathDescription (ctx : Path.Context) : TacticM MessageData := do
+  let mut path := m!""
+  for (condition, result) in ctx.branches.reverse do
+    if let some formula ← describe? condition then
+      path := path ++ m!"\n  {formula} = {result}"
+  return path
 
 -- Keep an arbitrary negative reply symbolic. Enumerate the small
 -- nonnegative part so it can drive indexing, slicing and a retry loop.
@@ -299,36 +280,7 @@ private def bounded? (search : Search) (choice k : Expr) (verify : Expr → Tact
     good := mkApp4 (mkConst ``And.intro) (eqNone step) rest (← verify step) good
   return some (mkApp6 (mkConst ``onBounded) sample lower (mkRawNatLit cap) body negative good)
 
--- A summary can test a decidable proposition through a named predicate.
--- Expose the proposition without unfolding the interpreter in the goal.
-private def exposeDecision (b : Expr) : MetaM Expr := do
-  let_expr Decidable.decide prop _ := b | return b
-  let_expr Eq _ test _ := prop | return b
-  if test.isAppOf ``Decidable.decide then return b
-  let some checked ← unfoldDefinition? test | return b
-  unless checked.isAppOf ``Decidable.decide do return b
-  return b.replace fun e => if e == test then some checked else none
-
-/-- Prove a symbolic guard from the current path. -/
-def guardValue? (b : Expr) : TacticM (Option (Expr × Expr)) := do
-  let predicate ← exposeDecision b
-  -- A summary can compare whole sequences. Only try congruence and
-  -- case splitting after exposing a predicate behind such a check.
-  let solve ← if predicate == b then `(tactic| omega) else `(tactic| first | omega | grind)
-  for v in [mkConst ``Bool.true, mkConst ``Bool.false] do
-    let attempt ← observing? <| withoutRecover do
-      let test ← mkFreshExprSyntheticOpaqueMVar (boolEq predicate v)
-      let [] ← evalTacticAt (← `(tactic| first
-        | assumption
-        | (try simp +decide [Value.valid, Fields.valid, Fields.ofList, IntTy.inRange,
-            IntTy.width, IntTy.signed, IntTy.minValue, IntTy.maxValue, List.Perm.swap,
-            List.filter_cons] at *)
-          <;> $solve:tactic)) test.mvarId! | failure
-      instantiateMVars test
-    if let some proof := attempt then return some (v, proof)
-  return none
-
-private partial def checkPath (search : Search) (scan : Expr) (facts : List (Expr × Expr × Expr)) :
+private partial def checkPath (search : Search) (scan : Expr) (ctx : Path.Context) :
     TacticM Expr := withIncRecDepth do
   checkSystem "external assertion scan"
   if search.compacted && !search.symbolic && !Inspection.active (← getEnv) then
@@ -337,14 +289,14 @@ private partial def checkPath (search : Search) (scan : Expr) (facts : List (Exp
   if value.isAppOf ``Option.none then return mkApp2 (mkConst ``Eq.refl [1]) resultType empty
   if value.isAppOf ``Option.some then
     let issue := value.appArg!
-    if !facts.isEmpty then
-      if let some h ← impossible? then
+    if let (last, _) :: _ := ctx.branches then
+      if let some h ← refute? (if search.split then some last else none) then
         let eq := mkApp3 (mkConst ``Eq [1]) resultType value empty
         return mkApp2 (mkConst ``False.elim [0]) eq h
     let reason ← reduce issue
     if reason.isAppOf ``Issue.exhausted then
       throwError "a symbolic path reached the step bound. Increase `mir_assert fuel n` or supply a proof in Lean"
-    let path ← pathDescription facts
+    let path ← pathDescription ctx
     if reason.isAppOf ``Issue.failed then
       let fault ← reduce reason.appArg!
       if fault.isConstOf ``Fault.foreignContract then
@@ -353,14 +305,19 @@ private partial def checkPath (search : Search) (scan : Expr) (facts : List (Exp
         A call during evaluation must also finish.{path}"
     throwError "could not prove the assertion for all inputs and external replies ({← ppExpr reason})"
   let visit := checkPath search
-  let (kind, choice, k) ← nextChoice value
+  -- Each layer of a stuck runtime operation can read the same store.
+  -- Compact the prefix once before descending to the symbolic guard.
+  let prepared ← if search.symbolic then Snapshot.compact search.program search.world value true
+    else pure value
+  let (kind, choice, k) ← nextChoice prepared
   if kind == ``FFI.Progress then
     unless search.split do failure
-    let smaller ← Snapshot.compact search.program search.world value search.symbolic
+    let smaller ← if search.symbolic then pure prepared
+      else Snapshot.compact search.program search.world value false
     let compressed := smaller != value
-    let (_, tag, cont) ← if compressed then nextChoice smaller else pure (kind, choice, k)
+    let (_, tag, cont) ← if smaller != prepared then nextChoice smaller else pure (kind, choice, k)
     let search := { search with compacted := search.compacted || compressed }
-    let branch := fun tag => checkPath search (cont.beta #[mkConst tag]) facts
+    let branch := fun tag => checkPath search (cont.beta #[mkConst tag]) ctx
     let build : TacticM Expr := do
       return mkApp5 (mkConst ``onProgress) tag cont (← branch ``FFI.Progress.respond)
         (← branch ``FFI.Progress.stop) (← branch ``FFI.Progress.wait)
@@ -369,43 +326,40 @@ private partial def checkPath (search : Search) (scan : Expr) (facts : List (Exp
     if compressed then return ← History.prove search.histories smaller build
     return ← build
   if search.compacted then
-    if let some h ← bounded? search choice k (visit · facts) then return h
-  let k ← if search.symbolic then Snapshot.compact search.program search.world k true else pure k
+    if let some h ← bounded? search choice k (visit · ctx) then return h
   let b ← compact choice
   let use := fun v h => do
-    let proof ← visit (k.beta #[v, h]) facts
+    let proof ← visit (k.beta #[v, h]) (ctx.record b v h)
     return mkApp5 (mkConst ``known) b v k h proof
-  for (old, v, h) in facts do
-    -- Comparing two different integer widths by conversion can unfold
-    -- their full numeric bounds. A cache miss only repeats a branch check.
-    if old == b then return ← use v h
+  if let some (v, h) := ctx.known[b]? then return ← use v h
   if let some (range, h) := fromWord? b then
     let val := mkConst ``Bool.true
     let proof ← withLocalDeclD `valid range fun bound => do
-      let sub ← visit (k.beta #[val, h]) ((b, val, h) :: facts)
+      let sub ← visit (k.beta #[val, h]) (ctx.record b val h)
       mkLambdaFVars #[bound] sub
     let valid := mkApp3 (mkConst ``of_decide_eq_true) range b.appArg! h
     return mkApp5 (mkConst ``known) b val k h (mkApp proof valid)
-  let bounded := search.compacted && (b.find? (·.isAppOf ``FFI.Sample.between)).isSome
-  if bounded || search.symbolic then
-    if let some (v, proof) ← guardValue? b then return ← use v proof
-  unless search.split do failure
-  let branch := fun v => withLocalDeclD `path (boolEq b v) fun h => do
-    let next := k.beta #[v, h]
-    if bounded then
-      if let some contradiction ← impossible? then
-        let proof := mkApp2 (mkConst ``False.elim [0]) (eqNone next) contradiction
-        return ← mkLambdaFVars #[h] proof
-    let proof ← visit next ((b, v, h) :: facts)
-    mkLambdaFVars #[h] proof
-  return mkApp4 (mkConst ``onBool) b k (← branch (mkConst ``Bool.true))
-    (← branch (mkConst ``Bool.false))
+  withFacts b do
+    let bounded := search.compacted && (b.find? (·.isAppOf ``FFI.Sample.between)).isSome
+    if bounded || search.symbolic then
+      if let some (v, proof) ← guardValue? b then return ← use v proof
+    unless search.split do failure
+    let branch := fun v => withLocalDeclD `path (boolEq b v) fun h => do
+      let next := k.beta #[v, h]
+      if bounded then
+        if let some contradiction ← refute? then
+          let proof := mkApp2 (mkConst ``False.elim [0]) (eqNone next) contradiction
+          return ← mkLambdaFVars #[h] proof
+      let proof ← visit next (ctx.branch b v h)
+      mkLambdaFVars #[h] proof
+    return mkApp4 (mkConst ``onBool) b k (← branch (mkConst ``Bool.true))
+      (← branch (mkConst ``Bool.false))
 
 private def finish (search : Search) : TacticM Unit := do
   let goal ← getMainGoal
   let expected ← instantiateMVars (← getMainTarget)
   let_expr Eq _ lhs _ := expected | throwError "expected a runtime scan equation"
-  let proof ← checkPath search lhs []
+  let proof ← checkPath search lhs {}
   -- Check the large term once here. The caller uses the small theorem,
   -- and the host replays this declaration with the rest of the file.
   let checked ← withOptions (fun o => Elab.async.set (debug.skipKernelTC.set o false) false) do

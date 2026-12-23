@@ -118,12 +118,24 @@ structure Batch where
   private moduleName : Name
   private names : Array Name
 
+-- Keep native decisions out of the saved module. Abstract each decision
+-- over exactly the theorems that use it, including indirect uses.
+private def parameters (env : Environment) (decisions : NameMap Expr) (name : Name) : Array Name :=
+  if decisions.isEmpty then #[] else
+  letI : MonadEnv (StateM Environment) := ⟨get, modify⟩
+  ((collectAxioms name : StateM Environment _).run' env).filter decisions.contains
+
+private def parameter (name : Name) := mkFVar ⟨name⟩
+
 -- Keep the proof graph shared. Inlining a theorem for each incoming edge
 -- would repeatedly check the same paths of a symbolic external call.
-private def rename (bindings : NameMap Expr) (names : NameMap Name) (e : Expr) : Expr :=
+private def rename (bindings : NameMap Expr) (names : NameMap Name)
+    (args : NameMap (Array Name)) (e : Expr) : Expr :=
   e.replace fun
     | .const n us => match names.find? n with
-      | some newName => some (mkConst newName us)
+      | some newName =>
+        let deps := (args.find? n).getD #[]
+        some (mkAppN (mkConst newName us) (deps.map parameter))
       | none => bindings.find? n
     | _ => none
 
@@ -135,6 +147,7 @@ def prepare? (env : Environment) (moduleName : Name) (targets : List Target)
   guard (!targets.isEmpty)
   let mut bindings : NameMap Expr := {}
   let mut names : NameMap Name := {}
+  let mut decisions : NameMap Expr := {}
   let mut pending := #[]
   for t in targets do
     let some (.thmInfo thm) := decls[t.name]? | none
@@ -148,19 +161,35 @@ def prepare? (env : Environment) (moduleName : Name) (targets : List Target)
     let some thm := pending[i]? | break
     for dep in (ConstantInfo.thmInfo thm).getUsedConstantsAsSet do
       if bindings.contains dep || names.contains dep || (env.getModuleIdxFor? dep).isSome then continue
+      if let some (.axiomInfo ax) := decls[dep]? then
+        guard (ax.levelParams.isEmpty && (Audit.nativeAxiom? ax).isSome)
+        let premise := rename bindings {} {} ax.type
+        guard (!premise.hasFVar && premise.getUsedConstantsAsSet.all fun n =>
+          (env.getModuleIdxFor? n).isSome)
+        decisions := decisions.insert dep premise
+        bindings := bindings.insert dep (parameter dep)
+        continue
       let some (.thmInfo helper) := decls[dep]? | none
       names := names.insert dep (exported moduleName pending.size)
       pending := pending.push helper
   let mut replay := decls
   let mut saved := #[]
-  let close := rename bindings names
+  let args : NameMap (Array Name) := pending.foldl (init := {}) fun args thm =>
+    NameMap.insert args thm.name (parameters env decisions thm.name)
+  let close := rename bindings names args
   for thm in pending do
     let name ← names.find? thm.name
     guard (!env.contains name)
-    let proof := ConstantInfo.thmInfo {
-      name, type := close thm.type, levelParams := thm.levelParams, value := close thm.value }
+    let deps ← args.find? thm.name
+    let mut type := close thm.type
+    let mut value := close thm.value
+    for dep in deps.reverse do
+      let premise ← decisions.find? dep
+      type := mkForall `decision .default premise (type.abstract #[parameter dep])
+      value := mkLambda `decision .default premise (value.abstract #[parameter dep])
+    let proof := ConstantInfo.thmInfo { name, type, levelParams := thm.levelParams, value }
     -- Keep helper names for ordinary theorems later in the same file.
-    let reference := mkConst name (thm.levelParams.map Level.param)
+    let reference := mkAppN (mkConst name (thm.levelParams.map Level.param)) (deps.map (mkConst ·))
     replay := (replay.insert name proof).insert thm.name (.thmInfo { thm with value := reference })
     saved := saved.push name
   return ⟨replay, moduleName, saved⟩
@@ -179,9 +208,15 @@ def Batch.publish (b : Batch) (checked : Environment) (path : System.FilePath) :
   saveModuleDataParts b.moduleName #[(pending, data)]
   IO.FS.rename pending path
 
+structure Alias where
+  name : Name
+  label : Name
+  proof : Name
+  decisions : Array Expr
+
 /-- Validate all statements before reusing any of the saved proofs. -/
 def aliases? (env : Environment) (moduleName : Name) (targets : List Target) :
-    Option (NameMap Declaration) := do
+    Option (NameMap Alias) := do
   let idx ← env.getModuleIdx? moduleName
   guard (!targets.isEmpty && env.header.moduleData[idx]!.constants.size >= targets.length)
   let mut aliases := {}
@@ -191,24 +226,37 @@ def aliases? (env : Environment) (moduleName : Name) (targets : List Target) :
     let some (.thmInfo thm) := env.find? cert | none
     let bindings ← bind? env t {}
     let statement ← bindings.find? t.label
-    guard (thm.levelParams.isEmpty && thm.type == statement)
-    aliases := NameMap.insert aliases t.name (.thmDecl {
-      name := t.name, type := mkConst t.label, levelParams := [], value := mkConst cert })
+    guard thm.levelParams.isEmpty
+    let mut type := thm.type
+    let mut decisions := #[]
+    while type != statement do
+      guard type.isArrow
+      decisions := decisions.push (← Audit.decision? type.bindingDomain!)
+      type := type.bindingBody!
+    aliases := NameMap.insert aliases t.name ⟨t.name, t.label, cert, decisions⟩
   return aliases
 
 /-- In a mixed file replace only the designated theorem at its original
 position. Other commands, including MIR requests, must still run. -/
-def alias? (aliases : NameMap Declaration) (cmd : Syntax) : Option Declaration := do
+def alias? (aliases : NameMap Alias) (cmd : Syntax) : Option Alias := do
   guard (!aliases.isEmpty)
   let cmd := match cmd with
     | `(command| set_option maxHeartbeats $_:num in $decl:command) => decl.raw
     | _ => cmd
   let `(command| theorem $name:ident : $label:ident := by $_:tacticSeq) := cmd | none
-  let some (.thmDecl thm) := aliases.find? name.getId | none
-  guard (thm.type.isConstOf label.getId)
-  return .thmDecl thm
+  let thm ← aliases.find? name.getId
+  guard (thm.label == label.getId)
+  return thm
 
-def install (decl : Declaration) : CoreM Unit :=
-  withOptions (debug.skipKernelTC.set · false) (addDecl decl)
+-- Recompute the premises in the current session. The ordinary theorem
+-- audit checks the resulting decisions again after kernel replay.
+def install (alias : Alias) : CoreM Unit :=
+  withOptions (debug.skipKernelTC.set · false) do
+    let mut value := mkConst alias.proof
+    for decision in alias.decisions do
+      let .success proof ← (Meta.nativeEqTrue `native_decide decision).run'
+        | throwError "native decision for {alias.name} evaluated to false"
+      value := mkApp value proof
+    addDecl (.thmDecl { name := alias.name, type := mkConst alias.label, levelParams := [], value })
 
 end SomeLang.Host.Certificate

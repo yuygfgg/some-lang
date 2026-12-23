@@ -7,6 +7,40 @@ mod proofs;
 use proofs::{accept, cli, reject};
 
 #[test]
+fn expansion_preserves_the_module_that_owns_a_precondition() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("some.toml"),
+        r#"manifest_version = 1
+[package]
+name = "expansion"
+kind = "project"
+[project.entries]
+app = "main.lang"
+[proof.entries.app]
+check = true
+"#,
+    )
+    .unwrap();
+    let source = r#"import /meta as m;
+fn consume(ok: bool) -> void requires(ok) {}
+fn main() -> void { consume(@(|input| m::replace(m::text("false"))) {}); }"#;
+    fs::write(dir.join("main.lang"), source).unwrap();
+    let entry = ["check", "--entry", "app"];
+    reject(cli(dir, &entry), "P001", "proof init");
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let proof = fs::read_to_string(dir.join("main.lean")).unwrap();
+    assert!(proof.contains("-- main.lang:2:"), "{proof}");
+    assert!(proof.contains("theorem consume.requires0_proof"), "{proof}");
+    reject(cli(dir, &entry), "P002", "assertionFailed");
+    reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
+    fs::write(dir.join("main.lang"), source.replace("false", "true")).unwrap();
+    accept(cli(dir, &entry));
+    accept(cli(dir, &["check", "main.lang"]));
+}
+
+#[test]
 fn named_goals_share_one_effectful_assertion_and_its_source_location() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

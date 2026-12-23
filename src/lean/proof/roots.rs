@@ -65,7 +65,9 @@ pub(super) fn assertion_files(
             if marker.kind != ProofKind::Requires {
                 continue;
             }
-            let owner = program.sources.original_span(marker.span).file;
+            // Module ownership and proof selection use the expanded file.
+            // Map the span back to the source only when displaying it.
+            let owner = marker.span.file;
             if include(owner) {
                 files
                     .entry(owner)

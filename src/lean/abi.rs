@@ -335,7 +335,7 @@ constructors! {
     failure_site() -> IoResult<FailureSite>;
     failed_goal(site: Owned<FailureSite>) -> IoResult<Nat>;
     start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>, certificate: Owned<String>, failure: Owned<FailureSite>) -> IoResult<Session>;
-    start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>) -> IoResult<Session>;
+    start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>, certificate: Owned<String>) -> IoResult<Session>;
     source_note(location: Owned<String>, source: Owned<String>) -> (String, String);
     templates(session: Owned<Session>, notes: List<(String, String)>, listing: u8, write: u8) -> IoResult<Templates>;
     template_text(templates: Owned<Templates>) -> String;

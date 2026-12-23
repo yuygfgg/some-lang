@@ -40,8 +40,7 @@ theorem narrow_out_of_range (x : Int) (hx : IntTy.i64.inRange x) (h : ¬IntTy.u8
 /-- Reinterpreting all eight bits twice recovers even a negative input. -/
 theorem restoreBits_correct (x : Int) (hx : IntTy.i8.inRange x) :
     Returns restoreBits [.int .i8 x] (.int .i8 x) := by
-  mir_vcg
-  exact IntTy.reinterpret_twice (t := .i8) (u := .u8) rfl hx
+  some_auto
 
 /-- Division and remainder reject exactly the same two exceptional cases. -/
 theorem division_failure (x y : Int) (hx : IntTy.i8.inRange x) (hy : IntTy.i8.inRange y)
@@ -54,14 +53,12 @@ theorem division_failure (x y : Int) (hx : IntTy.i8.inRange x) (hy : IntTy.i8.in
 theorem quotient_correct (x y : Int) (hx : IntTy.i8.inRange x) (hy : IntTy.i8.inRange y)
     (nonzero : y ≠ 0) (safe : x ≠ -128 ∨ y ≠ -1) :
     Returns quotient [.int .i8 x, .int .i8 y] (.int .i8 (x.tdiv y)) := by
-  have fits := IntTy.inRange_tdiv hx hy safe
-  mir_vcg
+  some_auto
 
 theorem residue_correct (x y : Int) (hx : IntTy.i8.inRange x) (hy : IntTy.i8.inRange y)
     (nonzero : y ≠ 0) (safe : x ≠ -128 ∨ y ≠ -1) :
     Returns residue [.int .i8 x, .int .i8 y] (.int .i8 (x.tmod y)) := by
-  have fits := IntTy.inRange_tmod hx hy
-  mir_vcg
+  some_auto
 
 theorem reconstruct_dividend (x y : Int) (hx : IntTy.i8.inRange x) (hy : IntTy.i8.inRange y)
     (nonzero : y ≠ 0) (safe : x ≠ -128 ∨ y ≠ -1) :
@@ -79,8 +76,7 @@ theorem invalid_shift (x count : Int) (hx : IntTy.i8.inRange x) (hc : IntTy.i8.i
 theorem shiftRight_correct (x count : Int) (hx : IntTy.i8.inRange x)
     (valid : 0 ≤ count ∧ count < 8) :
     Returns shiftRight [.int .i8 x, .int .i8 count] (.int .i8 (x >>> count.toNat)) := by
-  have fits : IntTy.i8.inRange (x.shiftRight count.toNat) := IntTy.inRange_shr hx count.toNat
-  mir_vcg
+  some_auto
 
 theorem shiftLeft_correct (x count : Int) (hx : IntTy.i8.inRange x)
     (valid : 0 ≤ count ∧ count < 8) (fits : IntTy.i8.inRange (x.shiftLeft count.toNat)) :

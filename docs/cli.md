@@ -30,11 +30,13 @@ installed version. If Z3 is in a custom prefix, add the directory that
 contains `z3.pc` to `PKG_CONFIG_PATH`. The compiler uses Z3 during analysis.
 Generated programs have no Z3 dependency from these checks.
 
-For the SMT step of `some_auto`, install the Z3 executable on `PATH`.
-Check that `z3 --version` reports 4.15.4 or later. The compiler can
-use the earlier proof strategies without the executable. An unresolved
-proof still blocks compilation. See
-[proof methods](../skills/some-lang/references/15-proofs.md#choose-a-proof-method).
+For SMT proofs, put [cvc5](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0)
+on `PATH`. Check the installation with `cvc5 --version`. The tested
+version is 1.5.0. If `some_auto` cannot find cvc5, it tries the Z3
+executable (4.15.4 or later). Only cvc5 supports CPC and Alethe replay
+in this integration. Local proof rules work without either executable.
+An unresolved proof blocks compilation.
+See [solver selection and limits](../lean/README.md#automatic-proof-search).
 
 The native backend needs LLVM 23.1 development files, LLVM command-line
 tools, and Clang 23. Put `llvm-config` and Clang on `PATH`, or set
@@ -128,6 +130,30 @@ files with no assertions. A missing required theorem or an invalid proof
 file stops compilation. Lean commands can execute
 code on the host. Use trusted projects and proof providers.
 
+### Native proof decisions
+
+By default, the proof checker allows Lean's `native_decide` and
+`decide +native`. The checker evaluates the recorded Boolean decision
+again. These proofs rely on the Lean compiler, its runtime and the
+executable implementations used in the decision.
+
+Set `SOME_PROOF_NATIVE_DECIDE=0` to require proofs that use only
+`propext`, `Classical.choice` and `Quot.sound` as axioms.
+
+```sh
+SOME_PROOF_NATIVE_DECIDE=0 some-lang check examples/shards.lang
+```
+
+The setting applies to the whole process, including imported proof
+modules and proof workers. A change of policy invalidates cached proof
+modules and selects a separate assertion certificate. Set the variable
+to `1` or unset it to restore the default. Both modes reject unfinished
+proofs, unverified SMT answers and `bv_decide` axioms. The setting controls
+which proofs the compiler accepts. Lean commands can execute host code
+in either mode.
+
+### Checked proof modules
+
 Use `some-lang check --std` to build the selected SDK's proof modules
 in advance. A custom `--std-root` selects a separate cache for that SDK.
 The example contracts for `/ascii`, `/bytes` and `/algorithm` are separate
@@ -140,9 +166,10 @@ The `deferred` status means the template command stopped before an
 expensive proof search. This includes automatic templates for generic
 programs. Run `some-lang check` to verify the declaration.
 
-The compiler builds missing modules on demand. For generated assertion
-files, set `SOME_PROOF_TRACE=1` to see when the
-compiler saves or reuses a checked assertion theorem. See
+The compiler builds missing modules on demand. Use `SOME_PROOF_TRACE=1`
+to see when the compiler saves or reuses a checked assertion theorem.
+`proof list` and `proof add` can reuse a matching certificate. Only
+verification can publish a new certificate. See
 [proof reuse and invalidation](../skills/some-lang/references/15-proofs.md#156-precompute-and-reuse-proofs)
 for the supported templates and trust boundary.
 
@@ -398,6 +425,7 @@ arguments. Compiler options and source paths must be valid UTF-8.
 | `SOME_LANG_CLANG` | Choose Clang for the interpreter's C host, direct native linking, or CMake builds. |
 | `SOME_LANG_BITCODE_CLANG` | Override Clang for native FFI bitcode compilation. |
 | `CMAKE_PREFIX_PATH` | Search these installation prefixes for native packages such as Botan. Separate paths with a colon. |
+| `SOME_PROOF_NATIVE_DECIDE` | Set to `0` to reject [native proof decisions](#native-proof-decisions). The default is `1`. |
 | `SOME_WORKERS` | Set the number of native workers or interpreter C host lanes from 1 to 256. The default is 2. Each worker can serve many tasks. |
 | `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. `budget_yields` counts handoffs after a task spent its scheduling budget. `direct_jobs` counts children that ran without a private stack. |
 
