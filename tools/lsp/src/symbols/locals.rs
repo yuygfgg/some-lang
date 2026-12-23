@@ -38,7 +38,7 @@ impl Collector<'_> {
         }
     }
 
-    fn generics(&mut self, params: &[ast::GenericParam], scope: Span) {
+    pub(super) fn generics(&mut self, params: &[ast::GenericParam], scope: Span) {
         for p in ast::GenericParam::with_hidden(params) {
             let end = p.bounds.last().map_or(p.span.end, |b| b.span.end);
             let span = Span { end, ..p.span };
@@ -105,7 +105,7 @@ impl Collector<'_> {
         self.add(symbol);
     }
 
-    fn parameter(
+    pub(super) fn parameter(
         &mut self,
         name: &str,
         name_span: Span,

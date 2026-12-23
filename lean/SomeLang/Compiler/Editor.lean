@@ -1,5 +1,7 @@
 import SomeLang.Audit
 import SomeLang.Compiler.API
+import SomeLang.Proof.Family
+import SomeLang.Proof.Law
 import SomeLang.Proof.Tactic.Contracts
 import SomeLang.Source
 
@@ -29,23 +31,43 @@ private def isProgram (d : DefinitionVal) : Bool :=
   d.type.isConstOf ``Runtime.Program
 
 private def isBinding (name : Name) (d : DefinitionVal) : Bool :=
-  name.isPrefixOf d.name &&
-    (d.name == name || d.name == name ++ `sources || d.type.isConstOf ``Nat)
+  if !name.isPrefixOf d.name then false
+  else if d.type.isConstOf ``Nat then
+    -- A program and an independent entry can have nested names. Avoid
+    -- installing the second entry's metadata along with the first one.
+    d.name.getPrefix == name || [`locals, `functions, `layouts, `tags, `callbacks, `sites].any
+      (fun part => (name ++ part).isPrefixOf d.name)
+  else d.name == name || d.name == name ++ `sources ||
+    (d.name == name ++ `family && d.type.isConstOf ``Proof.Family)
 
-private def isAssertion := Proof.VCG.assertionType
+/-- Find the compiler-owned program under the generic binders or a chain of
+law assumptions. A standalone law uses the same program in each argument. -/
+def goalProgram? (p : Expr) : Option Name := do
+  let claim := p.getForallBody.consumeMData
+  let graph ← if Proof.VCG.assertionType claim then claim.getAppArgs[0]? else
+    Proof.VCG.lawProgram? claim
+  let template ← if graph.isAppOf ``Proof.Family.Instance.program then graph.getAppArgs[1]? else some graph
+  template.constName?
+
+private def isAssertion (d : DefinitionVal) : Bool :=
+  d.type.isProp && (goalProgram? d.value).isSome
 
 private def isShadowModule : Name → Bool
   | .str parent name => parent.getPrefix == `SomeLang.Foreign && name.startsWith "F"
   | _ => false
 
 private def isLibrary (name : Name) : Bool :=
-  (`SomeLang.Std).isPrefixOf name || (`SomeLang.Packages).isPrefixOf name
+  (`SomeLang.Std).isPrefixOf name || (`SomeLang.Packages).isPrefixOf name ||
+    (`SomeLang.Local).isPrefixOf name
 
 def isAutoModule : Name → Bool
   | .str (.str parent "Auto") _ => isLibrary parent
   | _ => false
 
-private def automatic (m : Import) := isShadowModule m.module || isAutoModule m.module
+private def automatic (env : Environment) (m : Import) : Bool := Id.run do
+  if isShadowModule m.module || isAutoModule m.module then return true
+  let some i := env.getModuleIdx? m.module | return false
+  return isLibrary m.module && !(PersistentEnvExtension.getModuleEntries Law.exports env i).isEmpty
 
 -- A provider can re-export a theorem from another proof module.
 private partial def addProvider (env : Environment) (seen : NameSet) (m : Name) : NameSet :=
@@ -58,10 +80,12 @@ private partial def addProvider (env : Environment) (seen : NameSet) (m : Name) 
 -- A string literal records each source label. The editor reads these
 -- names as data. It never adds the labels themselves to the environment.
 private def labelRoot := `SomeLang.Compiler.Editor.cachedCall
+private def lawRoot := `SomeLang.Compiler.Editor.cachedLaw
+private def lawProofRoot := `SomeLang.Compiler.Editor.cachedLawProof
 
-private def label (source : String) (name : Name) : ConstantInfo :=
+private def label (root : Name) (source : String) (name : Name) : ConstantInfo :=
   .defnInfo {
-    name := labelRoot ++ name, levelParams := [], type := mkConst ``String,
+    name := root ++ name, levelParams := [], type := mkConst ``String,
     value := mkStrLit source, hints := .abbrev, safety := .safe }
 
 private def recordFields (ctor : ConstructorVal) : Option (Array StructureFieldInfo) := do
@@ -89,7 +113,12 @@ private partial def visit (lookup : Name → Option ConstantInfo) (name : Name) 
   for dep in info.getUsedConstantsAsSet do
     visit lookup dep
   modify fun (seen, defs) => (seen, defs.push info)
-  -- A caller can construct a record even if a summary reads one field.
+
+-- A caller can construct a record even if a summary reads only one field.
+-- Add the remaining projections after the initial traversal. A later field
+-- can depend on the projection that first led us to the record.
+private def visitRecord (lookup : Name → Option ConstantInfo) (info : ConstantInfo) :
+    StateM (NameSet × Array ConstantInfo) Unit := do
   let .inductInfo ind := info | return
   let [ctor] := ind.ctors | return
   let flat := mkFlatCtorOfStructCtorName ctor
@@ -104,32 +133,47 @@ private def dependencies (decls : Array ConstantInfo) (lookup : Name → Option 
   let mut roots : NameSet := {}
   for decl in decls do
     let .defnInfo d := decl | continue
-    if labelRoot.isPrefixOf d.name then
-      roots := roots.insert (d.name.replacePrefix labelRoot .anonymous)
-    -- The last argument of each external goal selects the foreign implementations.
-    if Proof.VCG.externalGoal d.value then
-      roots := roots ++ d.value.appArg!.getUsedConstantsAsSet
-  let walk := do for name in roots do visit lookup name
+    for root in [labelRoot, lawRoot, lawProofRoot] do
+      if root.isPrefixOf d.name then roots := roots.insert (d.name.replacePrefix root .anonymous)
+    if d.type.isProp then
+      if let some program := goalProgram? d.value then
+        -- A goal can reference selected shadows and imported law definitions.
+        -- The editor installs the program separately with its source labels.
+        for n in d.value.getUsedConstantsAsSet do
+          if n != program then roots := roots.insert n
+  let walk : StateM (NameSet × Array ConstantInfo) Unit := do
+    for name in roots do visit lookup name
+    let mut index := 0
+    repeat
+      let some info := (← get).2[index]? | break
+      index := index + 1
+      visitRecord lookup info
   return (walk.run ({}, #[])).2.2
 
 -- The editor has no SDK search path. Store only imported dependencies
--- of selected shadows and automatic call theorems. Omit local proofs.
+-- of selected shadows, law definitions and checked rules. Omit local proofs.
 private def snapshot? (env : Environment) : Option ModuleData := do
-  let imports := env.imports.filter automatic
+  let imports := env.imports.filter (automatic env)
   guard (!imports.isEmpty)
   let moduleOf := fun name => (env.getModuleIdxFor? name).map (env.header.moduleNames[·]!)
   let providers := imports.foldl (fun seen m => addProvider env seen m.module) {}
-  let labels := (Proof.VCG.registeredCalls env).filterMap fun (source, name) => do
+  let calls := (Proof.VCG.registeredCalls env).filterMap fun (source, name) => do
     guard (providers.contains (← moduleOf name))
-    return label source name
+    return label labelRoot source name
+  let laws := (Law.exports.getState env).toArray.filterMap fun name => do
+    guard (providers.contains (← moduleOf name))
+    return label lawRoot "" name
+  let proofs := (Proof.VCG.registeredLaws env).reverse.toArray.filterMap fun name => do
+    guard (providers.contains (← moduleOf name))
+    return label lawProofRoot "" name
   let decls := env.toKernelEnv.constants.foldStage2 (fun cs _ c => cs.push c) #[]
   let programs := decls.filterMap fun
     | .defnInfo d => if isProgram d then some d.name else none
     | _ => none
   let bindings := decls.filter fun
-    | .defnInfo d => isAssertion d.value || programs.any (isBinding · d)
+    | .defnInfo d => isAssertion d || programs.any (isBinding · d)
     | _ => false
-  let roots := bindings ++ labels
+  let roots := bindings ++ calls ++ laws ++ proofs
   let defs := dependencies roots fun name => do
     let m ← moduleOf name
     guard (isShadowModule m || isLibrary m)
@@ -224,18 +268,25 @@ private def restoreRecord (name : Name) : CoreM Unit := do
 -- Read declarations as kernel terms. Never import the modules, replay
 -- their extension tables or execute initializers from an editor cache.
 private def restore (snapshot : ModuleData) : CoreM Unit := do
-  if snapshot.imports.isEmpty || !snapshot.imports.all automatic then return
+  if snapshot.imports.isEmpty ||
+      !snapshot.imports.all (fun m => isShadowModule m.module || isLibrary m.module) then return
   let env ← getEnv
   let mut required : NameSet := {}
   let mut calls := #[]
+  let mut laws := #[]
+  let mut proofs := #[]
   let mut table : NameMap ConstantInfo := {}
   for info in snapshot.constants do
     table := table.insert info.name info
     let .defnInfo goal := info | continue
-    if isAssertion goal.value then required := required.insert (goal.name.appendAfter "_proof")
+    if isAssertion goal then required := required.insert (goal.name.appendAfter "_proof")
     if labelRoot.isPrefixOf goal.name then
       let .lit (.strVal source) := goal.value | throwError "invalid cached contract label"
       calls := calls.push (source, goal.name.replacePrefix labelRoot .anonymous)
+    if lawRoot.isPrefixOf goal.name then
+      laws := laws.push (goal.name.replacePrefix lawRoot .anonymous)
+    if lawProofRoot.isPrefixOf goal.name then
+      proofs := proofs.push (goal.name.replacePrefix lawProofRoot .anonymous)
   for (_, name) in calls do
     let some (.thmInfo thm) := table.find? name | throwError "missing call theorem {name}"
     unless Proof.VCG.namedContract thm.type do
@@ -263,6 +314,11 @@ private def restore (snapshot : ModuleData) : CoreM Unit := do
   for d in defs do
     if d.isInductive then restoreRecord d.name
   for (source, name) in calls do Proof.VCG.restoreCall source name
+  for name in laws do
+    if let .error msg := Law.argumentKinds (← getConstInfo name) then
+      throwError "invalid cached law {name}: {msg}"
+    modifyEnv fun e => Law.exports.modifyState e (·.insert name)
+  for name in proofs do Proof.VCG.restoreLaw name
 
 /-- Expose the generated propositions to a standalone Lean language server.
 The driver has already installed these definitions during a normal check. -/
@@ -278,10 +334,8 @@ elab "some_lang " &"assertions" : command => do
   let mut programs : NameSet := {}
   for info in module.constants do
     let .defnInfo goal := info | continue
-    let prop := goal.value
-    unless isAssertion prop do continue
-    let some graph := prop.getAppArgs[0]? | continue
-    let some program := graph.constName? | continue
+    unless goal.type.isProp do continue
+    let some program := goalProgram? goal.value | continue
     unless programs.contains program do
       install program
       programs := programs.insert program

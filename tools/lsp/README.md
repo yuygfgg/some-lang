@@ -34,6 +34,13 @@ full document changes, and UTF-16 positions.
 - Inlay hints show inferred types after unannotated `let` bindings, including
   individual names in destructuring patterns. Explicit annotations suppress hints.
 - Signature help tracks the active argument and omits the receiver from the argument list.
+- Proof blocks can refer to markers, type parameters and callable parameters
+  in the selected function. Type `#` after `reach` or `holds` for matching
+  markers. The server indexes composite law declarations and can open a
+  Lean module from its `import law` path. After a proof command reads the
+  module, the server uses cached signatures for completion, hover, signature
+  help, and navigation to its exported laws. It skips stale entries and
+  never runs Lean.
 - Go to Definition follows declarations in the current file and imported modules.
   For built-in functions and types, it opens the matching declaration under
   `DIR/prelude/builtins/`. If the SDK omits that declaration, the compiler
@@ -54,6 +61,8 @@ Each open document is a compilation root. The server uses the nearest
 `some.toml` to resolve dependencies. Open buffers override files on disk,
 including imported modules. Forward `workspace/didChangeWatchedFiles` events
 for `*.lang` and `some.toml` to refresh dependencies edited outside the client.
+Forward `*.lean` and `**/.some-build/lean/laws/*.json` events to refresh law
+signatures when a module changes or the compiler writes its index.
 
 Go to Implementation searches all open documents and their imports.
 Open the project entry file to include implementations from sibling modules.

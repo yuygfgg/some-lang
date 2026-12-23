@@ -146,6 +146,34 @@ fn a_dependency_change_preserves_the_refresh_for_an_unchanged_buffer() {
 }
 
 #[test]
+fn law_events_only_refresh_documents_that_read_the_changed_input() {
+    let (mut server, _client, path, _) = open(false);
+    let source = path.with_file_name("Order.lean");
+    let index = path.parent().unwrap().join(".some-build/lean/laws/a.json");
+    let other = path.with_file_name("Unrelated.lean");
+    let job = |server: &mut Server| {
+        let check = server.start(path.clone(), Job::Check).unwrap();
+        let (_, result) = check.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut snapshot = result.unwrap();
+        snapshot.law_inputs.extend([source.clone(), index.clone()]);
+        Some(snapshot)
+    };
+
+    let first = job(&mut server);
+    server.invalidate(&other, Instant::now(), true);
+    server.finish(&path, Job::Check, first).unwrap();
+    server.invalidate(&other, Instant::now(), true);
+    assert!(matches!(server.documents[&path].state, State::Ready(_)));
+    server.invalidate(&index, Instant::now(), true);
+    assert!(matches!(server.documents[&path].state, State::Pending(_)));
+
+    let stale = job(&mut server);
+    server.invalidate(&source, Instant::now(), false);
+    server.finish(&path, Job::Check, stale).unwrap();
+    assert!(matches!(server.documents[&path].state, State::Pending(_)));
+}
+
+#[test]
 fn a_client_without_refresh_support_receives_one_final_token_stream() {
     let (mut server, client, path, uri) = open(false);
     let syntax = server.start(path.clone(), Job::Index).unwrap();

@@ -1,0 +1,33 @@
+import /algorithm as alg;
+import /algorithm/laws as rules;
+
+fn asc(a: &u8, b: &u8) -> bool { *a < *b }
+
+// Prove the comparison on every pair of bytes. Reuse it for the order laws.
+prove rules::Ascending(u8, asc);
+prove rules::StrictWeakOrder(u8, asc);
+
+fn check_sorted<T: Ord>(xs: &[T]) -> bool {
+    for (i in 1..len(xs)) {
+        if (xs[i] < xs[i - 1]) { return false; }
+    }
+    true
+}
+
+fn check_pair(less: fn(&u8, &u8) -> bool) -> void {
+    let @data: [u8; 2] = [9, 2];
+    #ordered assert {
+        alg::sort_by(&mut data[..], move less);
+        check_sorted(&data[..])
+    };
+}
+
+// The assertion includes both the sort and the check on this input.
+prove check_pair[less = asc] {
+    reach #ordered;
+    holds #ordered;
+}
+
+fn main() -> void {
+    check_pair(asc);
+}

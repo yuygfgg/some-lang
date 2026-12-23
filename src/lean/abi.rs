@@ -61,8 +61,13 @@ pub enum LayoutInfo {}
 pub enum VariantName {}
 pub enum Binding {}
 pub enum Marker {}
+pub enum NamedOp {}
+pub enum LawArg {}
+pub enum LawApp {}
+pub enum Family {}
 pub enum ImportArtifact {}
 pub enum Session {}
+pub enum FailureSite {}
 pub enum Templates {}
 pub struct IoResult<T>(PhantomData<T>);
 
@@ -308,14 +313,28 @@ constructors! {
     ffi_templates(session: Owned<Session>, declarations: List<External>, listing: u8) -> IoResult<String>;
     ffi_body(symbol: Owned<String>, signature: Owned<FfiSignature>, callbacks: List<(Nat, Vec<Nat>)>, args: List<Ty>, ret: Owned<Ty>) -> Body;
     imports(text: Owned<String>) -> IoResult<String>;
-    assertion_site(body: Owned<Nat>, site: Owned<Nat>) -> Marker;
+    law_exports(modules: List<String>, artifacts: List<ImportArtifact>) -> IoResult<String>;
+    marker_goal(body: Owned<Nat>, site: Owned<Nat>, name: Owned<String>, reach: u8) -> Marker;
+    site_laws(marker: Owned<Marker>, givens: List<LawApp>) -> Marker;
+    law_site(name: Owned<String>, atoms: List<LawApp>) -> Marker;
+    named_op(name: Owned<String>, body: Owned<Nat>) -> NamedOp;
+    law_type(ty: Owned<Ty>, ops: List<NamedOp>) -> LawArg;
+    law_operation(body: Owned<Nat>) -> LawArg;
+    law_callback(layout: Owned<Nat>, tag: Owned<Nat>, body: Owned<Nat>, name: Owned<String>) -> LawArg;
+    law_app(module: Owned<String>, name: Owned<String>, args: List<LawArg>) -> LawApp;
+    family(types: List<Nat>, operations: List<Nat>) -> Family;
+    family_callback(f: Owned<Family>, layout: Owned<Nat>, tag: Owned<Nat>, body: Owned<Nat>) -> Family;
+    fixed_parameters(binding: Owned<Binding>, fixed: Owned<String>) -> Binding;
+    select_callback(binding: Owned<Binding>, position: Owned<Nat>, tag: Owned<Nat>) -> Binding;
+    family_binding(binding: Owned<Binding>, family: Owned<Family>) -> Binding;
     require_site(body: Owned<Nat>, site: Owned<Nat>) -> Marker;
-    reach_site(body: Owned<Nat>, site: Owned<Nat>) -> Marker;
     runtime_binding(name: Owned<String>, image: Owned<Image>, sites: List<Marker>, body: Owned<Nat>, independent: u8) -> Binding;
     import_artifact(module: Owned<String>, path: Owned<String>, automatic: u8) -> ImportArtifact;
     first_goal(binding: Owned<Binding>) -> String;
     certificate_key(bindings: List<Binding>) -> String;
-    start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>, certificate: Owned<String>) -> IoResult<Session>;
+    failure_site() -> IoResult<FailureSite>;
+    failed_goal(site: Owned<FailureSite>) -> IoResult<Nat>;
+    start_file(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>, certificate: Owned<String>, failure: Owned<FailureSite>) -> IoResult<Session>;
     start_templates(path: Owned<String>, text: Owned<String>, module: Owned<String>, bindings: List<Binding>, artifacts: List<ImportArtifact>) -> IoResult<Session>;
     source_note(location: Owned<String>, source: Owned<String>) -> (String, String);
     templates(session: Owned<Session>, notes: List<(String, String)>, listing: u8, write: u8) -> IoResult<Templates>;
@@ -524,12 +543,28 @@ constants! {
 }
 
 extern "C" {
+    fn sl_goal_index(index: Owned<Nat>) -> usize;
+    fn sl_same_obligation(a: Owned<Binding>, b: Owned<Binding>) -> u8;
     fn sl_ready(cursor: Owned<Cursor>) -> u8;
     fn sl_input_size(values: Owned<ValueArray>) -> usize;
     fn sl_input_at(values: Owned<ValueArray>, index: usize) -> Owned<Value>;
     fn sl_input_bits(value: Owned<Value>) -> u64;
     fn sl_input_tag(value: Owned<Value>) -> u32;
     fn sl_input_capacity(value: Owned<Value>) -> u64;
+}
+
+impl Owned<FailureSite> {
+    pub fn index(&self) -> Option<usize> {
+        let index = failed_goal(self.share()).result().ok()?;
+        // Zero denotes a failure outside any source obligation.
+        unsafe { sl_goal_index(index) }.checked_sub(1)
+    }
+}
+
+impl Owned<Binding> {
+    pub fn same_obligation(&self, other: &Self) -> bool {
+        unsafe { sl_same_obligation(self.share(), other.share()) != 0 }
+    }
 }
 
 impl Owned<Cursor> {

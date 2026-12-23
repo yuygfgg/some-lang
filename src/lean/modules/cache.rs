@@ -11,6 +11,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[derive(Clone)]
 pub(super) struct Artifact {
     object: PathBuf,
     // A module that depends on an external Lean search path has no stable
@@ -19,6 +20,7 @@ pub(super) struct Artifact {
     compiler: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct Checked {
     pub id: u64,
     pub artifact: Artifact,
@@ -73,7 +75,7 @@ pub(super) fn root(sdk: &Sdk) -> PathBuf {
     }
 }
 
-fn object(root: &Path, name: &str) -> PathBuf {
+pub(super) fn object(root: &Path, name: &str) -> PathBuf {
     root.join(name.replace('.', "/")).with_extension("olean")
 }
 

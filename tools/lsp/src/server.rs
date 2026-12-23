@@ -2,7 +2,7 @@
 //! latest revision. The protocol loop stays responsive during ownership checks.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -30,7 +30,8 @@ enum Job {
 
 enum State {
     Pending(Instant),
-    Running(Job),
+    // Reconcile law file events once the job reports its dependencies.
+    Running(Job, BTreeSet<PathBuf>),
     Indexed,
     Ready(Box<Snapshot>),
     Failed,
@@ -38,7 +39,7 @@ enum State {
 
 impl State {
     fn busy(&self) -> bool {
-        matches!(self, Self::Running(_) | Self::Indexed | Self::Pending(_))
+        matches!(self, Self::Running(..) | Self::Indexed | Self::Pending(_))
     }
 }
 
@@ -215,7 +216,7 @@ impl Server {
 
     fn start(&mut self, path: PathBuf, job: Job) -> Result<Worker> {
         let (tx, rx) = bounded(1);
-        self.documents.get_mut(&path).unwrap().state = State::Running(job);
+        self.documents.get_mut(&path).unwrap().state = State::Running(job, BTreeSet::new());
         let mut buffers = BTreeMap::new();
         let mut uris = BTreeMap::new();
         for (key, doc) in &self.documents {
@@ -243,7 +244,18 @@ impl Server {
         let Some(doc) = self.documents.get_mut(path) else {
             return Ok(());
         };
-        if !matches!(doc.state, State::Running(active) if active == job) {
+        let State::Running(active, changes) = &doc.state else {
+            return Ok(());
+        };
+        if *active != job {
+            return Ok(());
+        }
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| !s.law_inputs.is_disjoint(changes))
+        {
+            doc.syntax = None;
+            doc.state = State::Pending(Instant::now());
             return Ok(());
         }
         if job == Job::Index {
@@ -447,8 +459,20 @@ impl Server {
 
     fn invalidate(&mut self, path: &Path, deadline: Instant, created: bool) {
         let manifest = path.ends_with("some.toml");
+        let law = matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("lean" | "json")
+        );
         for (key, doc) in &mut self.documents {
-            let depends = match &doc.state {
+            let depends = match &mut doc.state {
+                // A Lean build can change many unrelated files. Only a
+                // listed law input or its optional index affects this job.
+                State::Ready(snapshot) if law => snapshot.law_inputs.contains(path),
+                State::Running(Job::Check, changes) if law => {
+                    changes.insert(path.to_owned());
+                    false
+                }
+                _ if law => false,
                 State::Ready(snapshot) => {
                     // A newly available module may have failed to load earlier.
                     (created && !snapshot.diagnostics.is_empty())
@@ -458,7 +482,7 @@ impl Server {
                             .any(|(_, file)| Path::new(file.name()) == path)
                 }
                 // A running check has not reported its dependency graph yet.
-                State::Running(_) | State::Indexed | State::Failed => true,
+                State::Running(..) | State::Indexed | State::Failed => true,
                 State::Pending(_) => false,
             };
             if key == path || manifest || depends {

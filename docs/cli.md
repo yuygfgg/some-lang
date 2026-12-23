@@ -136,7 +136,8 @@ For assertions, the compiler can load matching [call summaries](lean-mir.md#reus
 from `Proof/Auto` beside an exported source module. The `candidate` lines
 in `proof list` show which registered theorems match a source name.
 The `deferred` status means the template command stopped before an
-expensive proof search. Run `some-lang check` to verify the declaration.
+expensive proof search. This includes automatic templates for generic
+programs. Run `some-lang check` to verify the declaration.
 
 The compiler builds missing modules on demand. For generated assertion
 files, set `SOME_PROOF_TRACE=1` to see when the
@@ -207,10 +208,10 @@ This entry can use the library's published theorems. Add
 assertions and ordinary companions as well. A proof for a library's
 test CLI does not establish a theorem for a different caller.
 
-With checking disabled, normal builds skip proof files, automatic
+With checking disabled, normal builds skip law imports, proof files, automatic
 theorem modules and FFI shadows. The runtime still evaluates each
-`requires`, `proof_assert` and `local_assert` expression once per visit
-and aborts on `false`. Reach markers have no runtime check. Static
+`#name assert expr;` and `requires(expr)` once per visit and aborts on
+`false`. A bare marker has no runtime check. Static
 ownership checking still applies. An explicit `some-lang check file.lean` checks that
 file and its imports regardless of the target policy.
 
@@ -226,13 +227,24 @@ The `proof` commands generate two kinds of files beside the source.
 
 | Source content in `device.lang` | Companion | Purpose |
 | --- | --- | --- |
-| `proof_assert`, `proof_reach` | `device.lean` | Prove each site from the selected executable. |
-| `local_assert`, `local_reach` | `device.lean` | Check all independent inputs of the enclosing function. |
+| `prove { ... }` | `device.lean` | Prove visits or reachability from the executable. |
+| `prove f { ... }` | `device.lean` | Prove the selected goals for an independent function or a family of instances. |
+| `prove Law(...);` | `device.lean` | Prove all members of the named law on the specified types and implementations. |
 | `requires` | `device.lean` or a caller's companion | Check entry conditions and calls in each selected graph. |
 | External functions | `device.ffi.lean` | Specify the behavior of each external function for Lean. |
 
-A module can have both companions. When checking an assertion, the
-compiler loads shadows for the external declarations in the program.
+A [law import](lean-mir.md#law-bindings-and-composition) selects a Lean
+module explicitly. The module can live in another package. The template
+commands never create or edit it. `proof list` shows the source of each law,
+the members of each composition and the premises of each goal. A `family`
+entry quantifies over compatible instances. A `fixed` line lists the
+selected types and functions, such as `T = u8, less = asc`.
+A `given` line is a hypothesis, a `prove` line requests evidence and
+an `external` line identifies an FFI assumption.
+
+A marker alone creates no proof file. A module can have both companions.
+When checking an assertion, the compiler loads shadows for the external
+declarations in the program.
 
 Program sites cover executions from the selected executable entry.
 For a program site in a library, select a program that calls the function.
@@ -240,12 +252,14 @@ A program site without an executable entry or a concrete instance of
 the body in the graph produces `P002`. For a library with only
 [independent entries](lean-mir.md#independent-entries), generate the
 companion with `some-lang proof init lib.lang`. Run
-`some-lang check lib.lean` to check the local sites and any explicit
+`some-lang check lib.lean` to check the independent goals and any explicit
 function contracts.
 
 The `independent` lines in `proof list` identify additional roots. For
-an entry named `f`, look for `f.independent.assertionN` and
-`f.independent.reachN`. An entry's `requiresN` permits a false result
+a marker `#ready` in `f`, look for `f.independent.assertion_ready` and
+`f.independent.reach_ready`. Each input reference has
+[separate backing storage](lean-mir.md#input-storage-and-aliasing).
+An entry's `requiresN` permits a false result
 only in the initial invocation. A name such as
 `f.independent.call1.requires0` checks a precondition of body 1 in that
 graph. The template includes the callee's signature and source location.
@@ -260,13 +274,15 @@ graph. The template includes the callee's signature and source location.
 The generator selects loaded modules in the entry package. For example,
 `proof init main.lang` creates
 `helper.lean` if `main.lang` imports `./helper` and the helper contains
-assertions. If `helper.lang` declares an external function, the same
+proof declarations. If `helper.lang` declares an external function, the same
 command also creates `helper.ffi.lean`. Dependencies supply their own
 proofs and shadows. The template commands leave dependency files and
 imported SDK modules unchanged. Explicit `init`, `add` and `show` requests
 can prepare proofs before you enable checking. For project entries,
 `list` reports the policy and marks files as `required` or `skipped`.
-It lists skipped assertions without executing their proof files.
+It lists skipped preconditions and proof requests without executing their
+proof files. A module that only exports laws needs no companion file.
+The caller's goals list the law definitions they use.
 
 Select the same executable entry for generation and verification.
 
@@ -281,10 +297,11 @@ template gives each theorem an elaboration budget of 1,800,000 Lean
 heartbeats. The budget does not change the number of execution steps
 that the proof must cover. Each generated shadow uses
 `.unknown` and adds no assumptions about the result or progress of the
-external call. If a site moves, review the matching theorem and its comments.
-The `list` and `add` commands elaborate existing Lean files and flag
-old templates whose comments describe all function inputs.
-To keep that guarantee, [check every function input](lean-mir.md#check-every-function-input).
+external call. The `list` and `add` commands elaborate existing Lean
+files. If the source, location or proof context in the generated comments
+changes, the commands request a review. Check the proof against the
+current goal. Use `proof show` to obtain the new comments. Neither
+command replaces existing proof bodies.
 Run these commands only in trusted projects.
 
 `missing` means the file lacks a declaration. `conflict` means the name has

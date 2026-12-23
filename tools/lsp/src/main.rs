@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "capabilities": {
                 "positionEncoding": "utf-16",
                 "textDocumentSync": {"openClose": true, "change": 1, "save": true},
-                "completionProvider": {"triggerCharacters": [".", ":"]},
+                "completionProvider": {"triggerCharacters": [".", ":", "#"]},
                 "hoverProvider": true,
                 "inlayHintProvider": true,
                 "signatureHelpProvider": {"triggerCharacters": ["(", ",", "`"]},

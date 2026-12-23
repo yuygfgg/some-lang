@@ -1,7 +1,7 @@
 //! Resolve a named callable once its signature and type arguments are known.
 use super::*;
 
-fn signature(f: &FnDef) -> Type {
+pub(super) fn signature(f: &FnDef) -> Type {
     ty(
         TypeKind::Function {
             params: f
@@ -67,7 +67,12 @@ impl Elaborator {
         );
         self.registry
             .check_bounds_in(&f.generics, env, &scope.assumptions, span)?;
-        let Some(selected) = selection else {
+        let registry::Dispatch::Concrete(selected) = selection else {
+            if let registry::Dispatch::ByMarker(key) = selection {
+                if !self.proof_parameters.is_empty() {
+                    self.split.get_or_insert(key);
+                }
+            }
             self.witnesses.insert(witness(&f.name));
             return Ok(set_callee(
                 &witness(&f.name),
@@ -112,9 +117,10 @@ impl Elaborator {
             .into_iter()
             .map(|p| p.name)
             .collect();
-        if env
-            .values()
-            .any(|t| expressions::unbound(t, &outer, &Bindings::new()))
+        if self.proof_parameters.is_empty()
+            && env
+                .values()
+                .any(|t| expressions::unbound(t, &outer, &Bindings::new()))
         {
             let all = generics_with_hidden(&f.generics);
             let args = type_arguments(&all, env, span)?
@@ -123,7 +129,8 @@ impl Elaborator {
                 .collect::<Outcome<_>>()?;
             Ok(set_callee(&f.name, args, span))
         } else {
-            Ok(expr_path(&self.instance(f, env.clone(), span)?, span))
+            let name = self.instance(f, env.clone(), span)?;
+            Ok(set_callee(&name, self.proof_type_args(), span))
         }
     }
 

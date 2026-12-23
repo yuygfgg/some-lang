@@ -37,8 +37,8 @@ fn main() -> void {
     let jobs: usize = 1000;
     let workers = os::cpu_count();
 
-    proof_assert(workers > 0);
-    proof_assert(boundary(jobs, workers, workers) == jobs);
+    #available assert workers > 0;
+    #complete assert boundary(jobs, workers, workers) == jobs;
 
     report(jobs, workers);
 }
@@ -49,12 +49,21 @@ fn check_partition(jobs: usize, workers: usize, i: usize) -> void
 {
     let base = jobs / workers;
     let extra: usize = if (i < jobs % workers) { 1 } else { 0 };
-    local_reach();
-    local_assert({
+    #balanced assert {
         let first = boundary(jobs, workers, i);
         let end = boundary(jobs, workers, i + 1);
         (i != 0 || first == 0)
             && (i + 1 != workers || end == jobs)
             && end - first == base + extra
-    });
+    };
+}
+
+prove {
+    holds main#available;
+    holds main#complete;
+}
+
+prove check_partition {
+    reach #balanced;
+    holds #balanced;
 }

@@ -63,12 +63,22 @@ For `main.lang`, the cursor selects the companion to open.
 
 | Cursor | Companion | Check |
 | --- | --- | --- |
-| `proof_assert`, `proof_reach`, `local_assert`, `local_reach` or `requires` | `main.lean` | `some-lang check main.lang` |
+| `import law`, `law`, `prove`, `given`, `#marker` or `requires` | `main.lean` | `some-lang check main.lang` |
 | `extern "C" fn` | `main.ffi.lean` | `some-lang check main.ffi.lean` |
 
 New [FFI shadows](../../docs/lean-ffi.md) start with `.unknown`.
 A module with only C declarations can generate shadows without `main`.
-For assertions in imported modules, run the command from the executable entry.
+For program goals in imported modules, run the command from the executable
+entry. A marker or law definition alone creates no proof file.
+
+Use **Go to Definition** on a marker in a `prove` block to open its
+statement. Completion after `holds #` shows only assertions. Completion
+after `reach #` also includes markers without assertions.
+Use **Go to Definition** on an `import law` path to open its Lean module.
+Run **Create or Update Lean Proofs** on the import to load its exported
+laws for completion and signature help. An import alone does not create
+an empty companion. Use **Go to Definition** on a law to open the Lean
+declaration. If the module changes, run the command again.
 
 The same command is available in the Command Palette. It runs
 [`some-lang proof add`](../../docs/cli.md#proof-templates) on the saved

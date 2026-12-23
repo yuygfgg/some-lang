@@ -1,7 +1,8 @@
 # Prove assertions across C calls
 
-A [proof assertion](lean-mir.md) covers every visit from the selected
-executable entry. A visit must finish with `true` in the same invocation.
+A [program goal](lean-mir.md#proof-declarations) such as `prove { holds main#ok; }`
+covers every visit to `#ok` from the selected executable entry. A visit
+must finish with `true` in the same invocation.
 The proof covers all legal schedules and all permitted external replies.
 When [entry proof checking](cli.md#select-proofs-for-an-entry) is disabled,
 normal builds skip shadow files. A checked assertion still uses shadows
@@ -44,17 +45,29 @@ extern "C" fn read_sample() -> i32;
 
 fn main() -> void {
     let n = unsafe { read_sample() };
-    if (n > 0) { proof_assert(n >= 0); }
+    if (n > 0) { #nonnegative assert n >= 0; }
 }
+
+prove { holds main#nonnegative; }
 ```
 
 ```lean main.lean
 import SomeLang
 
 some_lang assertions
+
 open SomeLang SomeLang.Proof
 
-theorem main.assertion0_proof : main.assertion0 := by
+-- External: read_sample (unconstrained)
+
+set_option maxHeartbeats 1800000 in
+-- main.lang:5:18
+-- #nonnegative assert n >= 0
+-- fn main() -> void
+-- Cover all legal schedules from main.
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 0
+theorem main.program.assertion_nonnegative_proof : main.program.assertion_nonnegative := by
   some_auto
 ```
 
@@ -126,8 +139,10 @@ uint64_t interval_ms(uint32_t seconds) {
 extern "C" fn interval_ms(seconds: u32) -> u64 no_park;
 
 fn main() -> void {
-    proof_assert(unsafe { interval_ms(3) } == 3000);
+    #converted assert unsafe { interval_ms(3) } == 3000;
 }
+
+prove { holds main#converted; }
 ```
 
 ```lean main.ffi.lean
@@ -141,11 +156,21 @@ some_lang refine "interval_ms" using milliseconds
 
 ```lean main.lean
 import SomeLang
-open SomeLang SomeLang.Proof
 
 some_lang assertions
 
-theorem main.assertion0_proof : main.assertion0 := by
+open SomeLang SomeLang.Proof
+
+-- External: interval_ms (trusted: milliseconds) [entry]
+
+set_option maxHeartbeats 1800000 in
+-- main.lang:4:5
+-- #converted assert unsafe { interval_ms(3) } == 3000
+-- fn main() -> void
+-- Cover all legal schedules from main.
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 0
+theorem main.program.assertion_converted_proof : main.program.assertion_converted := by
   some_auto
 ```
 
@@ -223,8 +248,10 @@ extern "C" fn mark(dst: &mut [u8]) -> i32;
 fn main() -> void {
     let @dst: [u8; 3] = [1, 2, 3];
     let n = unsafe { mark(&mut dst[1..]) };
-    proof_assert(n == 1 && dst[0] == 1 && dst[1] == 65 && dst[2] == 3);
+    #updated assert n == 1 && dst[0] == 1 && dst[1] == 65 && dst[2] == 3;
 }
+
+prove { holds main#updated; }
 ```
 
 ```lean main.lean
@@ -239,7 +266,16 @@ def mark : FFI.Shadow [.bytes true] (.int .i32) where
 some_lang refine "mark" using mark
 some_lang assertions
 
-theorem main.assertion0_proof : main.assertion0 := by
+-- External: mark (trusted: mark) [proof file]
+
+set_option maxHeartbeats 1800000 in
+-- main.lang:6:5
+-- #updated assert n == 1 && dst[0] == 1 && dst[1] == 65 && dst[2] == 3
+-- fn main() -> void
+-- Cover all legal schedules from main.
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 0
+theorem main.program.assertion_updated_proof : main.program.assertion_updated := by
   some_auto
 ```
 
@@ -296,17 +332,29 @@ changes which implementation the proof must justify.
 import /os as os;
 
 fn main() -> void {
-    proof_assert(os::pid() == os::pid());
+    #stable assert os::pid() == os::pid();
 }
+
+prove { holds main#stable; }
 ```
 
 ```lean main.lean
 import SomeLang
+
 open SomeLang SomeLang.Proof
 
 some_lang assertions
 
-theorem main.assertion0_proof : main.assertion0 := by
+-- External: some_os_pid (trusted: SomeLang.FFI.OS.pid) [declaration]
+
+set_option maxHeartbeats 1800000 in
+-- main.lang:4:5
+-- #stable assert os::pid() == os::pid()
+-- fn main::main() -> void
+-- Cover all legal schedules from main::main.
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 0
+theorem main.program.assertion_stable_proof : main.program.assertion_stable := by
   some_auto
 ```
 
@@ -341,20 +389,32 @@ import /io as io;
 
 fn main() -> void {
     match (io::write(io::stdout(), "test\n")) {
-        Result::Ok(n) => { proof_assert(n <= 5); },
+        Result::Ok(n) => { #length assert n <= 5; },
         Result::Err(_) => {},
     };
 }
+
+prove { holds main#length; }
 ```
 
 ```lean main.lean
 import SomeLang
-open SomeLang SomeLang.Proof
 
 some_lang assertions
 
+open SomeLang SomeLang.Proof
+
+-- External: sl_std_fd_close (trusted: SomeLang.FFI.IO.fdStatus) [declaration]
+-- External: sl_std_fd_write (trusted: SomeLang.FFI.IO.write) [declaration]
+
 set_option maxHeartbeats 1800000 in
-theorem main.assertion0_proof : main.assertion0 := by
+-- main.lang:5:28
+-- #length assert n <= 5
+-- fn main::main() -> void
+-- Cover all legal schedules from main::main.
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 0
+theorem main.program.assertion_length_proof : main.program.assertion_length := by
   some_auto
 ```
 
@@ -392,8 +452,9 @@ invalid callback or a forbidden write stops the modeled execution.
 | During evaluation | The expression cannot finish. The assertion fails. |
 | After the expression returns `true` | The completed visit stays valid. Check later visits on every path that continues. |
 
-For example, if a trusted shadow always stops before `proof_assert(false)`,
-that assertion holds vacuously. If the real C function returns, the proof
+If a trusted shadow always stops before `#fail assert false;`, the goal
+`holds main#fail;` holds vacuously. The goal `reach main#fail;` fails.
+If the real C function returns, the proof
 does not apply to that execution. Review the trusted bindings with
 `some-lang proof list` before relying on the proof.
 

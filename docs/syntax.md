@@ -22,7 +22,7 @@ Reserved words:
 
 ```text
 as break continue drop dyn else enum export extern false fn for gen if impl import in
-interface let local_assert local_reach match move mut proof_assert proof_reach
+interface let match move mut
 requires return struct true unsafe vacant while with yield
 ```
 
@@ -30,6 +30,9 @@ requires return struct true unsafe vacant while with yield
 `no_park` and `no_affinity` modify external functions after the result type.
 `owned` restricts who can implement an interface operation when it precedes
 `interface`. These spellings can serve as identifiers elsewhere.
+`law` and `prove` introduce proof declarations. A proof block recognizes
+`given`, `holds` and `reach`. A named assertion recognizes `assert` after
+the marker name. These words keep their usual use as identifiers elsewhere.
 
 Primitive type names are also reserved:
 
@@ -408,36 +411,105 @@ restriction depends on line breaks.
 
 ### Proof assertions
 
-The following expressions have type `void`. The prefix selects the entry
-for the [Lean proposition](lean-mir.md).
+Name a position with `#name;` or a Boolean check with `#name assert expr;`.
+Names must be unique within a function. The latter evaluates the expression
+once and aborts on `false`, even if the entry skips proof checking. A marker
+alone does not request a theorem. Use a module-level `prove` block to select
+the obligations.
 
-| Entry | Check each visit | Require a visit |
-| --- | --- | --- |
-| Selected executable | `proof_assert(expr)` | `proof_reach()` |
-| Enclosing function as an independent entry | `local_assert(expr)` | `local_reach()` |
+```text
+fn successor(x: u8) -> u8 requires(x < 255) {
+    let y = x + 1;
+    #larger assert y > x;
+    #done;
+    y
+}
 
-An assertion takes one Boolean expression. At each visit, the expression
-must finish with `true` in the same invocation. Normal ownership rules
-apply. The expression can call functions, move values and update state.
-Each visit evaluates it once.
-Boolean operands still short-circuit. A false result aborts execution
-even when proof checking is disabled.
+prove successor {
+    reach #done;
+    holds #larger;
+}
 
-A reach marker takes no arguments and performs no runtime check. Every
-legal, fair execution in scope must reach it at least once. A program marker
-can run in any invocation. A local marker must run in the initial invocation.
-An earlier abort, return or infinite loop can prevent this. The marker
-places no obligation on subsequent instructions.
+prove {
+    holds successor#larger;
+}
+```
 
-An independent entry starts with fresh storage for its inputs and one task.
-The proof covers every supported input that passes the function's
-[preconditions](#function-preconditions). The function can create more tasks.
-The proof does not cover arbitrary calling environments. Both kinds of entry
-use the same scheduler and the selected [external specifications](lean-ffi.md).
+- `prove f { ... }` starts at `f` with independent inputs. Use `#name`
+  inside the block.
+- `prove { ... }` starts at the selected executable. Use `f#name` inside
+  the block. Qualify imported functions with their module alias.
+- `reach` requires a visit. `holds` requires each evaluation to finish
+  with `true`. Both can select the same assertion. Its position is the
+  start of evaluation. A bare marker accepts only `reach`.
+
+A proof block can bind type and function parameters by name, as in
+`prove check_sort[T = u8, less = asc] { holds #sorted; }`. Omitted type
+and function parameters remain universally quantified. Ordinary value
+parameters always range over the admitted inputs.
+
+#### Laws and proof premises
+
+```text
+import law /algorithm/Order as ord;
+
+law Ascending(T: type, less: fn(&T, &T) -> bool) =
+    ord::AcceptsSmaller(T, less) + ord::RejectsEqualOrLarger(T, less);
+
+prove Ascending(u8, asc);
+
+prove check_sort {
+    given Ascending(T, less);
+    reach #sorted;
+    holds #sorted;
+}
+```
+
+`import law` imports explicitly exported Lean predicates. A some-lang
+`law` combines them with `+` (conjunction). Each parameter denotes a type
+or an operation. `T` and `T: type` both denote an unconstrained type.
+A bound such as `T: Ord` selects the operations required by the predicate.
+A callable parameter specifies the signature of the selected implementation.
+Law arguments are names, including primitive types and module-qualified
+names. They cannot be arbitrary runtime expressions.
+
+`prove Ascending(u8, asc);` requires a theorem. Each `given` introduces a
+premise of the independent block's goals. Put all premises before the first
+goal. A program block accepts no premises. A premise has no runtime effect
+and cannot satisfy an interface bound during compilation. Import
+[`/algorithm/laws`](../std/algorithm/README.md#comparison-laws) to use
+standard combinations. See
+[law bindings and composition](lean-mir.md#law-bindings-and-composition).
+
+#### Visits, reachability and input storage
+
+A marked assertion takes a Boolean expression. A `holds` goal requires
+the expression to finish with `true` in the same invocation at each visit.
+The expression can call functions, move values and update state. Normal
+ownership rules and short-circuit evaluation apply. A program can return
+before the assertion without violating `holds`.
+
+A `reach` goal requires a visit on each fair execution. A program goal
+accepts a visit in any invocation. An independent goal requires a visit
+in the initial invocation for each input that passes its [preconditions](#function-preconditions).
+An earlier abort, return or infinite loop can prevent that visit.
+
+An independent invocation starts with one task. Each input reference gets
+separate backing storage, including references inside aggregates. The
+domain excludes references to the same location and slices of one shared
+allocation. To model those calls, construct the references inside an entry
+function. See [input storage and aliasing](lean-mir.md#input-storage-and-aliasing).
+
+For a program goal inside a closure, use the name of the enclosing
+function. For a site in an `impl`, use the interface operation name. A
+goal such as `holds level#ok;` checks each concrete implementation in the
+graph that declares `#ok`. A declaration needs a concrete target.
+An independent proof selects a named ordinary function.
 
 Supply each [required proof](cli.md#select-proofs-for-an-entry) next to
-the source module. A missing or invalid required proof prevents execution
-and native code generation. Standalone source files require proofs by default.
+the module that contains the `prove` declaration. A missing or invalid
+required proof prevents execution and native code generation. Standalone
+source files require proofs by default.
 
 ## 5. Functions, Calls, and Borrow Contracts
 
@@ -515,8 +587,12 @@ fn check_division(n: usize, d: usize) -> void
     requires(d > 0)
     requires(n / d > 0)
 {
-    local_assert(n >= d);
-    local_reach();
+    #valid assert n >= d;
+}
+
+prove check_division {
+    reach #valid;
+    holds #valid;
 }
 ```
 

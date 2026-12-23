@@ -2,10 +2,12 @@
 //! Each Lean frontend retains its parser and elaborator state. The host
 //! resolves MIR requests from that frontend in memory.
 
+mod instance;
+mod laws;
 mod roots;
 pub(crate) mod templates;
 
-use roots::{assertion_files, AssertionGraph, Sites};
+use roots::{assertion_files, AssertionGraph, Requirements};
 
 use super::abi::{self, list, nat, string, Owned};
 use super::capture;
@@ -16,19 +18,14 @@ use crate::driver::{
     analyze_function, analyze_main, build_runtime_program, compile_project, compile_proof_file,
     normalize_calls, AnalysisReport, CompiledProgram,
 };
-use crate::ids::{BodyId, Span};
+use crate::ids::{BodyId, FileId, Span};
 use crate::package::sdk::Sdk;
 use crate::source::SourceMap;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn failure(code: ProofCode, message: impl Into<String>, span: Span) -> Vec<Diagnostic> {
     vec![Diagnostic::new(DiagnosticCode::Proof(code), message, span)]
-}
-
-fn source_of(program: &CompiledProgram, span: Span) -> PathBuf {
-    let file = program.sources.original_span(span).file;
-    PathBuf::from(program.sources.file_name(file).unwrap_or("main.lang"))
 }
 
 pub(crate) fn verify(
@@ -73,16 +70,19 @@ pub(super) fn verify_companion(
     } else {
         None
     };
-    let files = assertion_files(program, entry, |id| id == program.file)?;
-    let sites = files.into_values().flatten().collect();
+    let file = program.file;
+    let sites = assertion_files(program, |id| id == file)
+        .remove(&file)
+        .unwrap_or_default();
     with_assertions(program, entry, |graph| {
-        Ok(graph.verify(path, &sites)?.messages)
+        Ok(graph.verify(file, path, &sites)?.messages)
     })
 }
 
 fn verify_files(program: &mut CompiledProgram, entry: BodyId) -> Result<(), Vec<Diagnostic>> {
     let plan = &program.package_inputs.proofs;
-    let mut files = assertion_files(program, Some(entry), |id| plan.checks(id))?;
+    let mut sites = assertion_files(program, |id| plan.checks(id));
+    let mut files = BTreeMap::new();
     let sdk = &program.sdk;
     let mut packages = BTreeSet::new();
     for (id, source) in program.source_modules() {
@@ -102,9 +102,30 @@ fn verify_files(program: &mut CompiledProgram, entry: BodyId) -> Result<(), Vec<
                 Span::empty(id, 0),
             )
         })?;
-        if present {
-            files.entry(file).or_default();
+        let markers = sites.remove(&id);
+        if !present && markers.is_none() {
+            continue;
         }
+        if files
+            .insert(file.clone(), (id, markers.unwrap_or_default()))
+            .is_some()
+        {
+            return Err(failure(
+                ProofCode::Input,
+                format!(
+                    "multiple sources need the same proof file '{}'",
+                    file.display()
+                ),
+                Span::empty(id, 0),
+            ));
+        }
+    }
+    if let Some((&id, _)) = sites.first_key_value() {
+        return Err(failure(
+            ProofCode::Input,
+            "cannot locate the source module for a proof declaration",
+            roots::first_span(program, id),
+        ));
     }
     if files.is_empty() && packages.is_empty() {
         return Ok(());
@@ -113,8 +134,8 @@ fn verify_files(program: &mut CompiledProgram, entry: BodyId) -> Result<(), Vec<
         let program = graph.program;
         modules::require(&program.sdk, &packages)
             .map_err(|e| failure(ProofCode::Invalid, e, Span::empty(program.file, 0)))?;
-        for (path, sites) in files {
-            graph.verify(&path, &sites)?;
+        for (path, (id, sites)) in files {
+            graph.verify(id, &path, &sites)?;
         }
         Ok(())
     })
@@ -136,19 +157,25 @@ fn with_assertions<T: Send>(
 }
 
 impl AssertionGraph<'_> {
-    fn verify(&mut self, path: &Path, sites: &Sites) -> Result<Elaboration, Vec<Diagnostic>> {
+    fn verify(
+        &mut self,
+        file: FileId,
+        path: &Path,
+        sites: &Requirements,
+    ) -> Result<Elaboration, Vec<Diagnostic>> {
         let program = self.program;
         let first = sites.values().flat_map(|markers| markers.values()).next();
-        let span = first.map_or_else(|| Span::empty(program.file, 0), |marker| marker.span);
+        let span = first
+            .copied()
+            .unwrap_or_else(|| roots::first_span(program, file));
         let bindings = self
-            .bindings(sites)
+            .bindings(file, sites)
             .map_err(|e| failure(ProofCode::Invalid, e, span))?;
         let span = bindings.locations.first().copied().unwrap_or(span);
         let invalid = |e: String| failure(ProofCode::Invalid, e, span);
         // A requires clause with no caller in this graph creates no
         // whole-program goal. Still check a companion if one exists.
-        if !sites.is_empty()
-            && bindings.values.is_empty()
+        if bindings.values.is_empty()
             && !program
                 .sdk
                 .has_file(path)
@@ -185,7 +212,14 @@ impl AssertionGraph<'_> {
             None,
             imports,
         )
-        .map_err(invalid)
+        .map_err(|err| {
+            let source = err.goal.and_then(|i| bindings.locations.get(i));
+            failure(
+                ProofCode::Invalid,
+                err.message,
+                source.copied().unwrap_or(span),
+            )
+        })
     }
 }
 
@@ -267,6 +301,12 @@ pub(super) struct Elaboration {
     pub inputs: modules::Inputs,
 }
 
+/// The optional goal index refers to the source spans in `Bindings`.
+pub(super) struct ElaborationError {
+    pub message: String,
+    goal: Option<usize>,
+}
+
 pub(super) fn elaborate(
     path: &Path,
     source: &str,
@@ -275,7 +315,7 @@ pub(super) fn elaborate(
     bindings: Vec<Owned<abi::Binding>>,
     output: Option<&Path>,
     mut imports: modules::Imports<'_>,
-) -> Result<Elaboration, String> {
+) -> Result<Elaboration, ElaborationError> {
     let mut inputs = modules::Inputs::default();
     let assertions = !bindings.is_empty();
     let bindings = list(bindings.into_iter());
@@ -284,6 +324,16 @@ pub(super) fn elaborate(
     } else {
         Default::default()
     };
+    let site = abi::failure_site()
+        .result()
+        .map_err(|message| ElaborationError {
+            message,
+            goal: None,
+        })?;
+    let failed = |message| ElaborationError {
+        message,
+        goal: site.index(),
+    };
     let state = abi::start_file(
         string(&path.to_string_lossy()),
         string(source),
@@ -291,8 +341,10 @@ pub(super) fn elaborate(
         bindings,
         list(imports.paths.into_iter()),
         string(&certificate.name),
+        site.share(),
     )
-    .result()?;
+    .result()
+    .map_err(failed)?;
     let requested_mir = !abi::request_selector(state.share()).text().is_empty();
     let state = resolve_requests(
         state,
@@ -300,10 +352,12 @@ pub(super) fn elaborate(
         current,
         imports.sdk,
         output.is_some().then_some(&mut inputs),
-    )?;
+    )
+    .map_err(failed)?;
     let dest = output.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
     let messages = abi::finish_file(state, string(&dest), string(&certificate.output()))
-        .result()?
+        .result()
+        .map_err(failed)?
         .text();
     // An unwritable cache must not change a completed verification.
     let _ = certificate.publish();

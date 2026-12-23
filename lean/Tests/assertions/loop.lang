@@ -1,12 +1,20 @@
 fn count(n: i64) -> i64 {
     let @i = 0;
     while (i < n) {
-        local_assert(0 <= i && i < n);
+        #in_range assert 0 <= i && i < n;
         i += 1;
     }
     i
 }
 
 fn main() -> void {
-    proof_assert(count(-1) == 0 && count(4) == 4);
+    #counts assert count(-1) == 0 && count(4) == 4;
+}
+
+prove {
+    holds main#counts;
+}
+
+prove count {
+    holds #in_range;
 }

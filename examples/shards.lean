@@ -11,11 +11,12 @@ open SomeLang SomeLang.Proof
 -- The standard library's cpu_count shadow always returns a positive number.
 set_option maxHeartbeats 1800000 in
 -- shards.lang:40:5
--- proof_assert(workers > 0)
+-- #available assert workers > 0
 -- fn shards::main() -> void
 -- Cover all legal schedules from shards::main.
--- Prove Runtime.AssertionHoldsWith main main.body 0
-theorem main.assertion0_proof : main.assertion0 := by
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 0
+theorem main.program.assertion_available_proof : main.program.assertion_available := by
   some_auto
 
 -- At the last boundary, the base jobs and the remainder must add up to jobs.
@@ -38,47 +39,55 @@ private theorem division (jobs w : Int) (hj : IntTy.usize.inRange jobs)
 -- Use the arithmetic proof for every worker count allowed by cpu_count.
 set_option maxHeartbeats 1800000 in
 -- shards.lang:41:5
--- proof_assert(boundary(jobs, workers, workers) == jobs)
+-- #complete assert boundary(jobs, workers, workers) == jobs
 -- fn shards::main() -> void
 -- Cover all legal schedules from shards::main.
--- Prove Runtime.AssertionHoldsWith main main.body 1
-theorem main.assertion1_proof : main.assertion1 := by
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsWith main.program main.program.body 1
+theorem main.program.assertion_complete_proof : main.program.assertion_complete := by
   have parts := division
   some_auto
 
 -- shards.lang:48:5
 -- requires(i < workers)
 -- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
--- Start shards::check_partition independently with all legal inputs and schedules.
+-- Start shards::check_partition independently with all fresh inputs and legal schedules.
 -- The initial call can reject an input. Recursive calls must pass.
 -- Prove Runtime.RequireHoldsAt check_partition.independent check_partition.independent.body 0
 theorem check_partition.independent.requires0_proof : check_partition.independent.requires0 := by
   some_auto
 
 -- shards.lang:52:5
--- local_reach()
--- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
--- Start shards::check_partition independently with all legal inputs and schedules.
--- The initial activation must reach this point for each admitted input.
--- Prove Runtime.ReachHoldsAt check_partition.independent check_partition.independent.body 1 (some [0])
-theorem check_partition.independent.reach1_proof : check_partition.independent.reach1 := by
-  have parts := division
-  some_auto
-
--- For the first i + 1 workers, the base jobs cannot exceed the total.
-set_option maxHeartbeats 1800000 in
--- shards.lang:53:5
--- local_assert({
+-- #balanced assert {
 --         let first = boundary(jobs, workers, i);
 --         let end = boundary(jobs, workers, i + 1);
 --         (i != 0 || first == 0)
 --             && (i + 1 != workers || end == jobs)
 --             && end - first == base + extra
---     })
+--     }
 -- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
--- Start shards::check_partition independently with all legal inputs and schedules.
--- Prove Runtime.AssertionHoldsAt check_partition.independent check_partition.independent.body 2
-theorem check_partition.independent.assertion2_proof : check_partition.independent.assertion2 := by
+-- Start shards::check_partition independently with all fresh inputs and legal schedules.
+-- The initial activation must reach this point for each admitted input.
+-- Prove Runtime.ReachHoldsAt check_partition.independent check_partition.independent.body 1 (some [0])
+theorem check_partition.independent.reach_balanced_proof : check_partition.independent.reach_balanced := by
+  have parts := division
+  some_auto
+
+-- For the first i + 1 workers, the base jobs cannot exceed the total.
+set_option maxHeartbeats 1800000 in
+-- shards.lang:52:5
+-- #balanced assert {
+--         let first = boundary(jobs, workers, i);
+--         let end = boundary(jobs, workers, i + 1);
+--         (i != 0 || first == 0)
+--             && (i + 1 != workers || end == jobs)
+--             && end - first == base + extra
+--     }
+-- fn shards::check_partition(jobs: usize, workers: usize, i: usize) -> void
+-- Start shards::check_partition independently with all fresh inputs and legal schedules.
+-- At each visit, the assertion must finish with true.
+-- Prove Runtime.AssertionHoldsAt check_partition.independent check_partition.independent.body 1
+theorem check_partition.independent.assertion_balanced_proof : check_partition.independent.assertion_balanced := by
   refine Runtime.Assertion.ofInputScans (.none _ _) 512 ?_ rfl
   intro jobs hj workers hw i hi
   have nonneg : 0 ≤ i := hi.1

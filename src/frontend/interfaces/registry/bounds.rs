@@ -369,6 +369,12 @@ impl Registry {
                 .map(|p| p.name.clone())
                 .collect(),
             assumptions: self.requirements(params)?,
+            marker_cases: self
+                .erased_markers
+                .iter()
+                .cloned()
+                .map(|key| (key, None))
+                .collect(),
             ..Context::default()
         })
     }
@@ -552,17 +558,22 @@ impl Registry {
         assumptions: &[GenericParam],
         span: Span,
     ) -> Result<(Option<Selection>, Vec<Type>), Diagnostic> {
-        self.select_with_hint(op, args, None, assumptions, span)
+        let (target, types) = self.select_with_hint(op, args, None, assumptions, span)?;
+        let implementation = match target {
+            Dispatch::Concrete(s) => Some(s),
+            Dispatch::Assumed | Dispatch::ByMarker(_) => None,
+        };
+        Ok((implementation, types))
     }
 
-    pub(crate) fn select_with_hint(
+    pub(in crate::frontend::interfaces) fn select_with_hint(
         &self,
         op: &str,
         args: &[Option<Type>],
         hinted: Option<&[Option<Type>]>,
         assumptions: &[GenericParam],
         span: Span,
-    ) -> Result<(Option<Selection>, Vec<Type>), Diagnostic> {
+    ) -> Result<(Dispatch, Vec<Type>), Diagnostic> {
         let ctx = &mut self.context(assumptions)?;
         if let Some(hinted) = hinted {
             // A unique implementation may return a coercible payload such
@@ -591,7 +602,7 @@ impl Registry {
         args: &[Option<Type>],
         span: Span,
         ctx: &mut Context,
-    ) -> Result<(Option<Selection>, Vec<Type>), Failure> {
+    ) -> Result<(Dispatch, Vec<Type>), Failure> {
         let Some(key) = ctx.enter(op, args.iter().map(Option::as_ref)) else {
             return Err(Failure::Invalid(error(
                 span,
@@ -612,9 +623,11 @@ impl Registry {
         span: Span,
         ctx: &mut Context,
         depth: usize,
-    ) -> Result<(Option<Selection>, Vec<Type>), Failure> {
+    ) -> Result<(Dispatch, Vec<Type>), Failure> {
         let outer = ctx.undecided.take();
-        let result = self.candidates(op, args, span, ctx);
+        let result = self
+            .candidates(op, args, span, ctx)
+            .map(|(target, types)| (target.map_or(Dispatch::Assumed, Dispatch::Concrete), types));
         let question = std::mem::replace(&mut ctx.undecided, outer);
         let Some(question) = question else {
             return result;
@@ -630,12 +643,7 @@ impl Registry {
             )));
         }
         let mut answer: Option<Vec<Type>> = None;
-        // Structural markers can also lack evidence for either polarity, for
-        // example when a function signature erases the closure environment.
-        let cases = [Some(true), Some(false), None];
-        for evidence in cases.into_iter().filter(|v| {
-            v.is_some() || crate::types::markers::Marker::from_name(&question.1).is_some()
-        }) {
+        for evidence in marker_cases(&question.1) {
             ctx.marker_cases.insert(question.clone(), evidence);
             let branch = self.covered_candidates(op, args, span, ctx, depth + 1);
             ctx.marker_cases.remove(&question);
@@ -659,7 +667,7 @@ impl Registry {
             }
         }
         Ok((
-            None,
+            Dispatch::ByMarker(question),
             answer.expect("every marker case has an implementation"),
         ))
     }

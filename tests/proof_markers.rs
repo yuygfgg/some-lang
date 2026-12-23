@@ -30,27 +30,25 @@ fn execute(program: &CompiledProgram) -> ExecutionOutcome {
 }
 
 #[test]
-fn accepts_one_boolean_and_returns_void() {
-    let program = compile("fn test() -> void { proof_assert(true) }");
+fn markers_are_statements_and_assertions_need_one_boolean() {
+    let program = compile("fn test() -> void { #ok assert true; }");
     assert_eq!(program::returned(execute(&program)), ObservedValue::Unit);
     for source in [
-        "fn test() -> void { proof_assert(); }",
-        "fn test() -> void { proof_assert(true, false); }",
-        "fn test() -> void { proof_assert(1); }",
-        "fn test(x: i64) -> void { proof_assert(x); }",
-        "fn test() -> void { local_assert(1); }",
-        "fn test() -> void { local_assert(); }",
-        "fn test() -> void { proof_reach(true); }",
-        "fn test() -> void { local_reach(false); }",
+        "fn test() -> void { #ok assert; }",
+        "fn test() -> void { #ok assert true, false; }",
+        "fn test() -> void { #ok assert 1; }",
+        "fn test(x: i64) -> void { #ok assert x; }",
+        "fn test() -> void { #ok assert true }",
+        "fn test() -> void { #ok(true); }",
+        "fn test() -> void { #ok; #ok; }",
         "fn test() -> void { requires(true); }",
         "fn test() -> void requires() {}",
         "fn test(x: usize) -> void requires(x) {}",
         "fn test() -> void requires(missing) {}",
-        "fn test() -> void { proof_assert(proof_assert(true)); }",
-        "fn test() -> bool { proof_assert(true) }",
-        "fn test() -> void { proof_assert(missing); }",
-        "fn proof_assert(x: bool) -> void {}",
-        "fn test() -> void { let proof_assert = true; }",
+        "fn test() -> void { #ok assert #nested assert true; }",
+        "fn test() -> bool { #ok assert true; }",
+        "fn test() -> void { #ok assert missing; }",
+        "fn test() -> void { let x = #ok; }",
     ] {
         let errors = compile_source("assert.lang", source).expect_err(source);
         assert!(
@@ -63,6 +61,24 @@ fn accepts_one_boolean_and_returns_void() {
 }
 
 #[test]
+fn former_proof_keywords_are_ordinary_names() {
+    for (name, params, args) in [
+        ("proof_assert", "b: bool", "true"),
+        ("local_assert", "b: bool", "true"),
+        ("proof_reach", "", ""),
+        ("local_reach", "", ""),
+    ] {
+        let source = format!("fn test() -> void {{ {name}({args}); }}");
+        assert!(compile_source("removed.lang", &source).is_err());
+        let program = compile(&format!("fn {name}({params}) -> void {{}} {source}"));
+        assert!(body(&program).iter_blocks().all(|(_, block)| block
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OperationKind::ProofStart { .. }))));
+    }
+}
+
+#[test]
 fn requirements_run_once_in_order_before_the_body() {
     let program = compile(
         r#"
@@ -70,13 +86,13 @@ fn requirements_run_once_in_order_before_the_body() {
             requires({ n += 1; true })
             requires(n == 1)
         {
-            local_assert(n == 1);
-            local_reach();
+            #ok assert n == 1;
+            #done;
             n
         }
         fn test() -> i64 {
             let n = checked(0);
-            proof_reach();
+            #start;
             n
         }
         "#,
@@ -91,8 +107,8 @@ fn requirements_run_once_in_order_before_the_body() {
 }
 
 #[test]
-fn reach_sites_survive_early_return_without_boolean_checks() {
-    let program = compile("fn test() -> void { return; proof_reach(); local_reach(); }");
+fn bare_markers_survive_early_return_without_boolean_checks() {
+    let program = compile("fn test() -> void { return; #start; #done; }");
     let mut sites = Vec::new();
     for (_, block) in body(&program).iter_blocks() {
         for op in &block.operations {
@@ -104,7 +120,7 @@ fn reach_sites_survive_early_return_without_boolean_checks() {
         }
     }
     sites.sort();
-    assert_eq!(sites, [(0, ProofKind::Reach), (1, ProofKind::LocalReach)]);
+    assert_eq!(sites, [(0, ProofKind::Marker), (1, ProofKind::Marker)]);
     assert_eq!(program::returned(execute(&program)), ObservedValue::Unit);
 }
 
@@ -116,10 +132,10 @@ fn effects_short_circuiting_and_nested_checks_run_once_per_visit() {
         fn test() -> i64 {
             let @count = 0;
             for (i in 0..3) {
-                proof_assert({
-                    proof_assert(count == i);
+                #step assert {
+                    #before assert count == i;
                     bump(&mut count) || bump(&mut count)
-                });
+                };
             }
             count
         }
@@ -139,8 +155,8 @@ fn effects_short_circuiting_and_nested_checks_run_once_per_visit() {
     }
     sites.sort();
     assert_eq!(sites.len(), 2);
-    assert!(sites[0].0 == 0 && sites[0].1.starts_with("proof_assert({"));
-    assert_eq!(sites[1], (1, "proof_assert(count == i)"));
+    assert!(sites[0].0 == 0 && sites[0].1.starts_with("#step assert {"));
+    assert_eq!(sites[1], (1, "#before assert count == i"));
     assert_eq!(
         program::returned(execute(&program)),
         ObservedValue::Integer {
@@ -154,12 +170,12 @@ fn effects_short_circuiting_and_nested_checks_run_once_per_visit() {
 fn a_failed_check_has_its_own_reason_and_source() {
     for (source, expected) in [
         (
-            "fn test() -> void { proof_assert(2 < 1); abort(); }",
-            "proof_assert(2 < 1)",
+            "fn test() -> void { #ok assert 2 < 1; abort(); }",
+            "#ok assert 2 < 1",
         ),
         (
-            "fn test() -> void { local_assert(false); abort(); }",
-            "local_assert(false)",
+            "fn test() -> void { #ok assert false; abort(); }",
+            "#ok assert false",
         ),
         (
             "fn test() -> void requires(false) requires(abort()) {}",
@@ -177,7 +193,7 @@ fn a_failed_check_has_its_own_reason_and_source() {
 
 #[test]
 fn an_aborting_condition_preserves_the_original_failure() {
-    let program = compile("fn test() -> void { proof_assert(abort()); }");
+    let program = compile("fn test() -> void { #ok assert abort(); }");
     assert!(body(&program).iter_blocks().any(|(_, block)| block
         .operations
         .iter()
@@ -191,28 +207,28 @@ fn an_aborting_condition_preserves_the_original_failure() {
 #[test]
 fn unreachable_branches_keep_their_types_and_sites_without_running() {
     for statements in [
-        "return; proof_assert(false);",
-        "if (abort()) { proof_assert(false); }",
-        "if (abort()) {} else { proof_assert(false); }",
-        "if (abort() && { proof_assert(false); true }) {}",
-        "while (abort()) { proof_assert(false); }",
-        "for (i in abort()..2) { proof_assert(false); }",
-        "for (i in 0..abort()) { proof_assert(false); }",
-        "for (i in abort()..abort()) { proof_assert(false); }",
-        "for (i in abort()) { proof_assert(false); }",
-        "for ((i, j) in abort()) { proof_assert(false); }",
-        "match (abort()) { _ => proof_assert(false), }",
-        "let _ = match (abort()) { _ => { proof_assert(false); 1 }, };",
-        "match (abort()) { true => proof_assert(false), false => {}, }",
-        "match (abort()) { 42 => proof_assert(false), _ => {}, }",
-        "match (abort()) { Option::Some(42) => proof_assert(false), Option::None => {}, _ => {}, }",
-        "(abort())(proof_assert(false));",
-        "let _ = abort()[{ proof_assert(false); 0 }];",
-        "let _ = &abort()[{ proof_assert(false); 0 }..];",
-        "let a = [1, 2]; let _ = &a[abort()..{ proof_assert(false); 1 }];",
-        "let @a = [1, 2]; a[abort()] = { proof_assert(false); 1 };",
-        "let _ = || with (x = abort(), y = proof_assert(false)) {};",
-        "let _ = || with (x = abort()) { proof_assert(false); };",
+        "return; #ok assert false;",
+        "if (abort()) { #ok assert false; }",
+        "if (abort()) {} else { #ok assert false; }",
+        "if (abort() && { #ok assert false; true }) {}",
+        "while (abort()) { #ok assert false; }",
+        "for (i in abort()..2) { #ok assert false; }",
+        "for (i in 0..abort()) { #ok assert false; }",
+        "for (i in abort()..abort()) { #ok assert false; }",
+        "for (i in abort()) { #ok assert false; }",
+        "for ((i, j) in abort()) { #ok assert false; }",
+        "match (abort()) { _ => { #ok assert false; }, }",
+        "let _ = match (abort()) { _ => { #ok assert false; 1 }, };",
+        "match (abort()) { true => { #ok assert false; }, false => {}, }",
+        "match (abort()) { 42 => { #ok assert false; }, _ => {}, }",
+        "match (abort()) { Option::Some(42) => { #ok assert false; }, Option::None => {}, _ => {}, }",
+        "(abort())({ #ok assert false; });",
+        "let _ = abort()[{ #ok assert false; 0 }];",
+        "let _ = &abort()[{ #ok assert false; 0 }..];",
+        "let a = [1, 2]; let _ = &a[abort()..{ #ok assert false; 1 }];",
+        "let @a = [1, 2]; a[abort()] = { #ok assert false; 1 };",
+        "let _ = || with (x = abort(), y = { #ok assert false; }) {};",
+        "let _ = || with (x = abort()) { #ok assert false; };",
     ] {
         let source = format!("fn test() -> void {{ {statements} }}");
         let program = compile(&source);
@@ -238,7 +254,7 @@ fn unreachable_branches_keep_their_types_and_sites_without_running() {
             }
             other => panic!("{source}: {other:?}"),
         }
-        let invalid = source.replace("proof_assert(false)", "proof_assert(0)");
+        let invalid = source.replace("#ok assert false", "#ok assert 0");
         let errors = compile_source("assert.lang", &invalid).expect_err(&invalid);
         assert!(
             errors
@@ -255,7 +271,7 @@ fn a_diverging_projection_does_not_repeat_its_inner_index() {
         r#"
         fn test() -> void {
             let a = [[1, 2], [3, 4]];
-            let _ = a[{ proof_assert(true); abort() }][{ proof_assert(false); 0 }];
+            let _ = a[{ #outer assert true; abort() }][{ #inner assert false; 0 }];
         }
     "#,
     );
@@ -272,7 +288,7 @@ fn a_diverging_projection_does_not_repeat_its_inner_index() {
         .collect();
     assert_eq!(
         starts,
-        [(0, "proof_assert(true)"), (1, "proof_assert(false)")]
+        [(0, "#outer assert true"), (1, "#inner assert false")]
     );
     let ExecutionOutcome::Aborted { reason, .. } = execute(&program) else {
         panic!("the first index must abort")
@@ -283,7 +299,7 @@ fn a_diverging_projection_does_not_repeat_its_inner_index() {
 #[test]
 fn a_dead_break_cannot_turn_a_diverging_loop_into_a_void_result() {
     let program =
-        compile("fn test() -> i64 { while (true) { return 9; proof_assert(false); break; } }");
+        compile("fn test() -> i64 { while (true) { return 9; #ok assert false; break; } }");
     assert_eq!(
         program::returned(execute(&program)),
         ObservedValue::Integer {
@@ -291,9 +307,8 @@ fn a_dead_break_cannot_turn_a_diverging_loop_into_a_void_result() {
             bits: 9
         }
     );
-    let program = compile(
-        "fn test() -> i64 { while (true) { if (abort()) { proof_assert(false); break; } } }",
-    );
+    let program =
+        compile("fn test() -> i64 { while (true) { if (abort()) { #ok assert false; break; } } }");
     let ExecutionOutcome::Aborted { reason, .. } = execute(&program) else {
         panic!("the original guard must abort")
     };
@@ -303,8 +318,8 @@ fn a_dead_break_cannot_turn_a_diverging_loop_into_a_void_result() {
 #[test]
 fn ownership_checks_apply_inside_and_after_the_condition() {
     for source in [
-        "fn test() -> void { let @ready: bool; proof_assert(ready); }",
-        "fn test() -> void { let a = boxed(5); proof_assert({ let b = move a; *b == 5 }); let _ = *a; }",
+        "fn test() -> void { let @ready: bool; #ok assert ready; }",
+        "fn test() -> void { let a = boxed(5); #ok assert { let b = move a; *b == 5 }; let _ = *a; }",
     ] {
         let program = compile(source);
         let entry = program.entry_value("test").unwrap().def_id;
@@ -315,7 +330,7 @@ fn ownership_checks_apply_inside_and_after_the_condition() {
 
 #[test]
 fn the_verifier_checks_identity_order_and_type() {
-    let program = compile("fn test(x: i64) -> void { proof_assert(x == 0); }");
+    let program = compile("fn test(x: i64) -> void { #ok assert x == 0; }");
     let original = body(&program);
     let verifier = VerifyContext::new(&program.signatures)
         .with_constants(&program.constants)
@@ -357,7 +372,7 @@ fn the_verifier_checks_identity_order_and_type() {
         |ops, start, _| {
             ops[start].kind = OperationKind::ProofStart {
                 site: ProofSiteId::from_u32(0),
-                kind: ProofKind::Reach,
+                kind: ProofKind::Marker,
             }
         },
         "cannot have a condition",
@@ -375,7 +390,7 @@ fn the_verifier_checks_identity_order_and_type() {
 
 #[test]
 fn a_short_circuit_path_cannot_bypass_the_start() {
-    let program = compile("fn test(x: bool) -> void { proof_assert(x && true); }");
+    let program = compile("fn test(x: bool) -> void { #ok assert x && true; }");
     let mut invalid = body(&program).clone();
     let first = &mut invalid.blocks[invalid.entry];
     let some_lang::mir::TerminatorKind::Branch { then_block, .. } = first.terminator.kind else {

@@ -6,6 +6,7 @@ kind = "stdlib"
 
 [some.exports]
 "/algorithm" = "algorithm/algorithm.lang"
+"/algorithm/laws" = "algorithm/laws.lang"
 "/ascii" = "ascii/ascii.lang"
 "/bytes" = "bytes/bytes.lang"
 "/clone" = "prelude/clone.lang"

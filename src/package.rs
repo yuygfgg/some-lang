@@ -286,7 +286,7 @@ impl Manifest {
 }
 
 /// Package identity for source declarations, independent of module aliases.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ModuleOwners(BTreeMap<FileId, PathBuf>);
 
 impl ModuleOwners {
@@ -458,7 +458,7 @@ impl Packages {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PackageInputs {
     manifests: BTreeSet<PathBuf>,
     native: Vec<CmakeTarget>,

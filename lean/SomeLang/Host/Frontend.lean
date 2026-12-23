@@ -2,6 +2,7 @@ import Lean.Replay
 import SomeLang
 import SomeLang.Runtime
 import SomeLang.Host.Certificate
+import SomeLang.Host.Laws
 import SomeLang.Host.Refinements
 
 /-!
@@ -14,18 +15,24 @@ namespace SomeLang.Host
 open Lean Elab Frontend
 
 inductive SiteKind where
-  | assertion | requirement | reach
+  | assertion | requirement | reach | law
   deriving BEq, Hashable
 
 structure Site where
   body : Nat
   id : Nat
   kind : SiteKind
-  deriving Hashable
+  marker : String := ""
+  givens : List LawApp := []
+  atoms : List LawApp := []
+  deriving Hashable, BEq
 
-@[export sl_assertion_site] def assertionSite (body id : Nat) : Site := ⟨body, id, .assertion⟩
-@[export sl_require_site] def requireSite (body id : Nat) : Site := ⟨body, id, .requirement⟩
-@[export sl_reach_site] def reachSite (body id : Nat) : Site := ⟨body, id, .reach⟩
+@[export sl_require_site] def requireSite (body id : Nat) : Site := {body, id, kind := .requirement}
+@[export sl_marker_goal] def markerGoal (body id : Nat) (marker : String) (reach : Bool) : Site :=
+  {body, id, marker, kind := if reach then .reach else .assertion}
+@[export sl_site_laws] def siteLaws (s : Site) (givens : List LawApp) : Site := {s with givens}
+@[export sl_law_site] def lawSite (name : String) (atoms : List LawApp) : Site :=
+  {body := 0, id := 0, kind := .law, marker := name, atoms}
 
 structure Binding where
   name : String
@@ -33,15 +40,38 @@ structure Binding where
   sites : List Site
   target : Nat
   independent : Bool
+  family : Option Proof.Family := none
+  callbacks : List (Nat × Nat) := []
+  /-- Display names only. The captured program already selects the implementations. -/
+  fixed : String := ""
+  deriving BEq
+
+-- Different marker assignments can select exactly the same code. Compare
+-- every field of the obligation except the generated branch name.
+@[export sl_same_obligation] def sameObligation (a b : Binding) : Bool :=
+  a == {b with name := a.name}
 
 @[export sl_runtime_binding] def runtimeBinding (name : String) (image : Compiler.Capture)
     (sites : List Site) (body : Nat) (independent : Bool) : Binding :=
-  ⟨name, image, sites, body, independent⟩
+  { name, image, sites, target := body, independent }
+
+@[export sl_family_binding] def familyBinding (b : Binding) (f : Proof.Family) : Binding :=
+  {b with family := some f}
+
+@[export sl_fixed_parameters] def fixedParameters (b : Binding) (fixed : String) : Binding :=
+  {b with fixed}
+
+@[export sl_select_callback] def selectCallback (b : Binding) (parameter tag : Nat) : Binding :=
+  { b with callbacks := (parameter, tag) :: b.callbacks }
+
+def Binding.tags (b : Binding) : Runtime.Selection.Tags :=
+  (Runtime.Assertion.parameterTypes b.image.program).mapIdx fun i _ => b.callbacks.lookup i
 
 -- This key selects a candidate. Only the current goal can accept it.
 @[export sl_certificate_key] def certificateKey (bindings : List Binding) : String :=
   toString <| hash <| bindings.map fun b =>
-    (b.name, (toExpr b.image.program).hash, b.image.sources.map (·.name), b.sites, b.target, b.independent)
+    (b.name, (toExpr b.image.program).hash, b.image.sources.map (·.name), b.sites, b.target,
+      b.independent, b.family, b.callbacks, b.image.sources[b.target]?.map (·.bindings))
 
 @[export sl_imports] def imports (source : String) : IO String := do
   let (modules, _, _) ← Elab.parseImports source
@@ -55,8 +85,19 @@ structure Goal where
   binding : Binding
   site : Site
   assumptions : List String
+  aliases : Array Name
 
-private def Goal.target (g : Goal) : Certificate.Target := ⟨g.name, g.label, g.proposition⟩
+private def Goal.target (g : Goal) : Certificate.Target :=
+  ⟨g.name, g.label, g.proposition, g.aliases⟩
+
+-- The source locations stay in the driver. Keep the failed goal's index
+-- across a frontend exception, including one after a MIR binding request.
+abbrev FailureSite := IO.Ref (Option Nat)
+
+@[export sl_failure_site] def failureSite : IO FailureSite := IO.mkRef none
+@[export sl_failed_goal] def failedGoal (site : FailureSite) : IO Nat := do
+  return ((← site.get).map Nat.succ).getD 0
+@[export sl_goal_index] def goalIndex (n : Nat) := n.toUSize
 
 structure Session where
   input : Parser.InputContext
@@ -64,6 +105,7 @@ structure Session where
   state : Frontend.State
   pending : Option Compiler.Request
   goals : List Goal
+  failure : FailureSite
   assumptions : List String
   requested : Bool
   inspecting : Bool
@@ -94,25 +136,79 @@ private partial def independentType (p : Runtime.Program) (path : List Nat) : Ty
   | .never | .buffer _ => false
 
 private def checkIndependentInputs (b : Binding) : IO Unit := do
-  unless b.independent do return
   let p := b.image.program
+  unless b.callbacks.isEmpty do
+    unless b.independent && b.sites.all (·.kind != .law) do
+      throw <| IO.userError s!"callback selection requires an independent function in {b.name}"
+    let mut seen := #[]
+    for (i, tag) in b.callbacks do
+      if seen.contains i then throw <| IO.userError s!"duplicate selection for parameter {i} of {b.name}"
+      seen := seen.push i
+      let some (.aggregate id) := (Runtime.Assertion.parameterTypes p)[i]?
+        | throw <| IO.userError s!"invalid callable parameter {i} of {b.name}"
+      let some (.callable envs) := p.layouts[id]?
+        | throw <| IO.userError s!"expected a callable parameter at {i} of {b.name}"
+      unless tag < envs.length do throw <| IO.userError s!"unknown callable for parameter {i} of {b.name}"
+  unless b.independent && b.sites.any (·.kind != .law) do return
   unless b.target == p.entry do throw <| IO.userError s!"invalid independent entry {b.name}"
+  -- The template represents type parameters by empty plain layouts. Check
+  -- its fixed inputs here. Family.Instance checks all substituted inputs too.
   for ty in Runtime.Assertion.parameterTypes p do
     unless independentType p [] ty do
       let name := (b.image.sources[p.entry]?.map (·.name)).getD b.name
       throw <| IO.userError s!"cannot construct independent input '{b.image.typeName ty}' for '{name}'. \
         Construct the value inside a wrapper function."
 
+-- Derive names from the actual parameter slots. Disambiguate callbacks
+-- sharing a layout by the same tag selection used by the proposition.
+private def Binding.callbackAliases (b : Binding) (family : Proof.Family) (root : Name)
+    (names : NameMap (Option Nat)) : NameMap (Option Nat) := Id.run do
+  let some caller := b.image.program.bodies[b.target]? | return names
+  let some source := b.image.sources[b.target]? | return names
+  let params := caller.locals.zipIdx.filter (·.1.role.isParameter)
+  let mut result := names
+  for ((decl, slot), i) in params.zipIdx do
+    let .aggregate layout := decl.ty | continue
+    let some param := source.localName? slot | continue
+    let [(_, tag, body)] := family.captures.filter fun (id, tag, _) =>
+      layout == id && (b.callbacks.lookup i).all (· == tag) | continue
+    let name := Name.str (root ++ `callbacks) param
+    result := result.insert (name ++ `body) (some body)
+    result := result.insert (name ++ `layout) (some layout)
+    result := result.insert (name ++ `tag) (some tag)
+  return result
+
+-- Metadata names are definitions of compiler data. They do not add any
+-- hypotheses to the proposition. Record the installed names for certificates.
+private def Binding.defineAliases (b : Binding) (root : Name) : Command.CommandElabM (Array Name) := do
+  let mut aliases := #[]
+  let mut indices := if b.family.isSome || b.sites.any (fun s => !s.givens.isEmpty || s.kind == .law)
+    then Compiler.functionAliases root b.image else {}
+  indices := indices.insert (root ++ `body) (some b.target)
+  for site in b.sites do
+    -- A called function can use the same marker name as the root.
+    if site.kind != .law && site.body == b.target && !site.marker.isEmpty then
+      indices := indices.insert (Name.str (root ++ `sites) site.marker) (some site.id)
+  if let some f := b.family then
+    Compiler.defineData (root ++ `family) f
+    aliases := aliases.push (root ++ `family)
+    indices := b.callbackAliases f root indices
+  for (key, value) in indices do
+    let some n := value | continue
+    Compiler.defineData key n
+    aliases := aliases.push key
+  return aliases
+
 -- The program value includes its entry. Never substitute a caller's
 -- image for a function selected as an independent root.
-private def bindPrograms (bindings : List Binding) : Command.CommandElabM (List (Name × Binding)) := do
+private def bindPrograms (bindings : List Binding) :
+    Command.CommandElabM (List (Name × Binding × Array Name)) := do
   let mut programs := []
   for b in bindings do
     let name := assertionProgramName (← getEnv) b.name.toName
     Compiler.defineData name b.image.program
     Compiler.defineData (name ++ `sources) b.image.sources
-    Compiler.defineData (name ++ `body) b.target
-    programs := (name, b) :: programs
+    programs := (name, b, ← b.defineAliases name) :: programs
   return programs.reverse
 
 -- All executable goals share a graph. Each independent root has its own
@@ -126,65 +222,87 @@ def Binding.guards (b : Binding) : Option (List Nat) :=
       if s.body == b.target && s.kind == .requirement then some s.id else none
   else none
 
+def Site.selectedKind (s : Site) (b : Binding) : Runtime.Selection.Kind :=
+  match s.kind with
+  | .reach => .reach (b.guards.getD [])
+  | .requirement => if s.body == b.target then .requirement else .assertion
+  | _ => .assertion
+
 private def Site.label (s : Site) (b : Binding) : Name :=
   let scope := if s.body == b.target then b.name.toName
     else Name.str b.name.toName s!"call{s.body}"
-  let kind := match s.kind with
-    | .assertion => "assertion"
-    | .requirement => "requires"
-    | .reach => "reach"
-  Name.str scope s!"{kind}{s.id}"
+  Name.str scope <| match s.kind with
+    | .assertion => s!"assertion_{s.marker}"
+    | .requirement => s!"requires{s.id}"
+    | .reach => s!"reach_{s.marker}"
+    | .law => s.marker
+
+private def Site.theoremName (s : Site) (b : Binding) : Name :=
+  (s.label b).appendAfter "_proof"
 
 @[export sl_first_goal] def firstGoal (b : Binding) : String :=
   match b.sites with
-  | site :: _ => toString ((site.label b).appendAfter "_proof")
+  | site :: _ => toString (site.theoremName b)
   | [] => ""
 
-private def Site.proposition (s : Site) (name : Name) (b : Binding) (specs : Assumptions) : Expr :=
-  let args := #[mkConst name, toExpr s.body, toExpr s.id]
+private def Site.proposition (s : Site) (name : Name) (b : Binding) (specs : Assumptions) :
+    MetaM Expr :=
+  lawStatement (mkConst name) specs.bindings b.image.program.bodies.length b.family s.givens fun ctx => do
+  let args := #[ctx.program, toExpr s.body, toExpr s.id]
   let make := fun plain foreign args =>
-    if specs.descriptions.isEmpty then
+    -- A quantified implementation can call external code even if none
+    -- of the concrete blocks in the template has an external instruction.
+    if specs.descriptions.isEmpty && b.family.isNone then
       mkApp (mkAppN (mkConst plain) args) (mkConst ``FFI.World.empty)
     else mkApp (mkAppN (mkConst foreign) args) specs.bindings
+  unless b.callbacks.isEmpty do
+    return make ``Runtime.SelectedHoldsAt ``Runtime.SelectedHoldsWith
+      (args.push (toExpr b.tags) |>.push (toExpr (s.selectedKind b)))
   match s.kind with
-  | .reach => make ``Runtime.ReachHoldsAt ``Runtime.ReachHoldsWith (args.push (toExpr b.guards))
+  | .law => lawConclusion s.atoms ctx
+  | .reach => return make ``Runtime.ReachHoldsAt ``Runtime.ReachHoldsWith (args.push (toExpr b.guards))
   | .requirement | .assertion =>
-    if s.kind == .requirement && b.independent && s.body == b.target then
+    return if s.kind == .requirement && b.independent && s.body == b.target then
       make ``Runtime.RequireHoldsAt ``Runtime.RequireHoldsWith args
     else make ``Runtime.AssertionHoldsAt ``Runtime.AssertionHoldsWith args
 
-private def bindAssertions (programs : List (Name × Binding)) (specs : List (String × Assumptions)) :
+private def bindAssertions (programs : List (Name × Binding × Array Name))
+    (specs : List (String × Assumptions)) :
     Command.CommandElabM (List Goal) := do
   let mut goals := []
-  for (name, b) in programs do
+  for (name, b, aliases) in programs do
     let some selected := specs.lookup b.root | throwError "missing proof environment for {name}"
     for site in b.sites do
-      let proposition := site.proposition name b selected
+      let proposition ← Command.liftTermElabM <| site.proposition name b selected
       let label := site.label b
       Command.liftCoreM do
         addDecl <| .defnDecl {
           name := label, levelParams := [], type := mkSort .zero
           value := proposition, hints := .abbrev, safety := .safe
         }
-      goals := ⟨label.appendAfter "_proof", proposition, label, name, b, site, selected.descriptions⟩ :: goals
+      goals := ⟨site.theoremName b, proposition, label, name, b, site,
+        selected.descriptions, aliases⟩ :: goals
   if !programs.isEmpty then modifyEnv fun e => FFI.sealedBindings.setState e true
   return goals.reverse
 
--- Local shadows can use helper theorems. In an older proof without the
--- assertion command, the first assertion theorem closes the preamble.
+-- Local shadows can use helper theorems. Only the binding command or an
+-- actual goal declaration closes the preamble before the end of the file.
 def assertionCommand : Syntax → Bool
   | `(command| some_lang assertions) | `(command| some_lang assertions cached) => true
   | _ => false
 
-private def endPreamble (cmd : Syntax) : Bool := Id.run do
+private def endPreamble (targets : NameSet) (ns : Name) (cmd : Syntax) : Bool := Id.run do
   if assertionCommand cmd then return true
   if Parser.isTerminalCommand cmd then return true
+  let cmd := match cmd with
+    | `(command| set_option maxHeartbeats $_:num in $decl:command) => decl.raw
+    | _ => cmd
   unless cmd.isOfKind ``Parser.Command.declaration &&
       cmd[1].isOfKind ``Parser.Command.«theorem» do return false
-  let .str _ name := cmd[1][1][0].getId | return false
-  return name.endsWith "_proof" && ["assertion", "requires", "reach"].any (name.startsWith ·)
+  return targets.contains (ns ++ cmd[1][1][0].getId)
 
-private partial def advance (inspecting : Bool) (preamble := false)
+private partial def advance (failure : FailureSite) (inspecting : Bool) (preamble : Option NameSet := none)
+    (goals : List Goal := [])
     (aliases : NameMap Declaration := {}) : FrontendM (Option Compiler.Request) := do
   updateCmdPos
   let cs ← getCommandState
@@ -195,7 +313,8 @@ private partial def advance (inspecting : Bool) (preamble := false)
     (← getParserState) cs.messages
   checkMessages messages
   let request := Compiler.request? scope.currNamespace cmd
-  if preamble && (request.isSome || endPreamble cmd) then return none
+  if let some targets := preamble then
+    if request.isSome || endPreamble targets scope.currNamespace cmd then return none
   setParserState ps
   setMessages messages
   if let some req := request then
@@ -203,14 +322,14 @@ private partial def advance (inspecting : Bool) (preamble := false)
   if scope.currNamespace.isAnonymous then
     if let some alias := Certificate.alias? aliases cmd then
       runCommandElabM (Command.liftCoreM <| Certificate.install alias)
-      return ← advance inspecting preamble aliases
+      return ← advance failure inspecting preamble goals aliases
   if inspecting then
     if cmd.isOfKind ``Parser.Command.exit then
       throw <| IO.userError "cannot inspect declarations beyond #exit"
     if assertionCommand cmd then
       -- Remember the editor command without writing a cache during proof list.
       modify fun state => { state with commands := state.commands.push cmd }
-      return ← advance inspecting preamble aliases
+      return ← advance failure inspecting preamble goals aliases
     -- An arbitrary later command may inspect this proof term. Only
     -- independent template commands and the last command can defer work.
     if !Proof.Inspection.active cs.env && !Parser.isTerminalCommand cmd &&
@@ -229,13 +348,17 @@ private partial def advance (inspecting : Bool) (preamble := false)
       (fun (n, d) => d.isTheorem && !cs.env.contains n) then
     let env := Proof.Inspection.record cs.env done.env current
     setCommandState { done with env, messages, snapshotTasks := #[], codeQualityEntryTasks := #[] }
-    return ← advance inspecting preamble aliases
+    return ← advance failure inspecting preamble goals aliases
+  if current.hasErrors then
+    -- An elaboration error can leave a theorem with an incomplete proof.
+    -- Find it by its Lean name. The file can declare theorems in any order.
+    failure.set <| goals.findIdx? fun g => !cs.env.contains g.name && done.env.contains g.name
   checkMessages current
   let log := current.toArray.foldl
     (fun log m => if m.isSilent then log else log.add m) messages
   setCommandState { done with messages := log, snapshotTasks := #[], codeQualityEntryTasks := #[] }
   if Parser.isTerminalCommand cmd then return none
-  advance inspecting preamble aliases
+  advance failure inspecting preamble goals aliases
 
 -- An import that executes initializers must keep its compacted regions
 -- alive. Share the toolchain import graph between files. Add each file's
@@ -286,8 +409,22 @@ private def importHeader (header : HeaderSyntax) (options : Options) (messages :
     messages (some header)
   return (env, messages)
 
+/-- Read only the declarations exported by the requested modules. The
+artifact list includes paths to transitive dependencies, which may not
+contribute additional public names or unrequested FFI refinements. -/
+@[export sl_law_exports] def lawExports (modules : List String) (artifacts : List ImportArtifact) :
+    IO String := do
+  let input := Parser.mkInputContext "" "<law imports>"
+  let (header, _, messages) ← Parser.parseHeader input
+  let files := artifacts.map fun a => {a with automatic := modules.contains a.moduleName.toString}
+  let (env, log) ← importHeader header {} messages input `SomeLangLawImport files ""
+  checkMessages log
+  if let spec :: _ := FFI.refinements.getState env then
+    throw <| IO.userError s!"law import includes a foreign refinement for '{spec.selector}' from {spec.source}"
+  IO.ofExcept <| lawMetadata env modules
+
 private def start (file source modName : String) (bindings : List Binding)
-    (artifacts : List ImportArtifact) (inspecting : Bool) (certificate := "") : IO Session := do
+    (artifacts : List ImportArtifact) (failure : FailureSite) (inspecting : Bool) (certificate := "") : IO Session := do
   bindings.forM checkIndependentInputs
   let input := Parser.mkInputContext source file
   let (header, ps, messages) ← Parser.parseHeader input
@@ -307,7 +444,11 @@ private def start (file source modName : String) (bindings : List Binding)
     let initial := (← getCommandState).env.toKernelEnv
     let roots := (bindings.eraseDupsBy (·.root == ·.root)).map fun b => (b.root, externals b.image)
     let entries := roots.flatMap Prod.snd
-    unless entries.isEmpty do discard <| advance inspecting true
+    unless entries.isEmpty do
+      let mut targets : NameSet := {}
+      for b in bindings do
+        for site in b.sites do targets := targets.insert (site.theoremName b)
+      discard <| advance failure inspecting (some targets)
     let result ← runCommandElabM do
       try
         return some (← roots.mapM fun (name, calls) => do
@@ -346,18 +487,18 @@ private def start (file source modName : String) (bindings : List Binding)
             return (goals, assumptions, initial, none, none, {})
           aliases := checked
       else candidate := some name
-    let pending ← advance inspecting (aliases := aliases)
+    let pending ← advance failure inspecting (goals := goals) (aliases := aliases)
     return (goals, assumptions, initial, pending, candidate, aliases)
   let ((goals, assumptions, initial, pending, candidate, aliases), state) ← (action.run ⟨input⟩).run state
-  return ⟨input, initial, state, pending, goals, assumptions, pending.isSome, inspecting, candidate, aliases⟩
+  return ⟨input, initial, state, pending, goals, failure, assumptions, pending.isSome, inspecting, candidate, aliases⟩
 
 @[export sl_start_file] def startFile (file source modName : String) (bindings : List Binding)
-    (artifacts : List ImportArtifact) (certificate : String) : IO Session :=
-  start file source modName bindings artifacts false certificate
+    (artifacts : List ImportArtifact) (certificate : String) (failure : FailureSite) : IO Session :=
+  start file source modName bindings artifacts failure false certificate
 
 @[export sl_start_templates] def startTemplates (file source modName : String) (bindings : List Binding)
-    (artifacts : List ImportArtifact) : IO Session :=
-  start file source modName bindings artifacts true
+    (artifacts : List ImportArtifact) : IO Session := do
+  start file source modName bindings artifacts (← failureSite) true
 
 @[export sl_request_file] def requestFile (s : Session) :=
   (s.pending.map (·.file)).getD ""
@@ -370,22 +511,28 @@ private def start (file source modName : String) (bindings : List Binding)
   let some req := s.pending | throw <| IO.userError "unexpected MIR binding"
   let action : FrontendM _ := do
     discard <| runCommandElabM (Compiler.registerProgram req.name data)
-    advance s.inspecting (aliases := s.aliases)
+    advance s.failure s.inspecting (goals := s.goals) (aliases := s.aliases)
   let (pending, state) ← (action.run ⟨s.input⟩).run s.state
   return { s with state, pending }
 
-private def audit (goals : List Goal) : Command.CommandElabM Unit := Command.liftCoreM do
+private def audit (s : Session) : Command.CommandElabM Unit := Command.liftCoreM do
   let env ← getEnv
-  for goal in goals do
+  for goal in s.goals, i in [:s.goals.length] do
+    s.failure.set (some i)
     let some info := env.constants.map₂.find? goal.name
       | throwError "missing theorem {goal.name} : {goal.proposition}\nUse `some-lang proof add` on the source or project entry."
     unless info.isTheorem && info.levelParams.isEmpty do
       throwError "expected a theorem {goal.name} : {goal.proposition}"
     let .ok true := Kernel.isDefEq env {} info.type goal.proposition
       | throwError "{goal.name} has type\n  {info.type}\nexpected\n  {goal.proposition}"
+  s.failure.set none
   let declarations := env.constants.map₂.toList
   for (name, info) in declarations do
-    if info.isTheorem then Audit.checkTheorem name
+    if info.isTheorem then
+      try Audit.checkTheorem name
+      catch e =>
+        s.failure.set (s.goals.findIdx? (·.name == name))
+        throw e
   for (name, info) in declarations do
     if info.isAxiom then throwError "unexpected axiom {name} in a proof file"
     unless info.isTheorem do
@@ -398,7 +545,7 @@ private def verify (s : Session) (declarations : Certificate.Declarations) : IO 
   let checked := Environment.ofKernelEnv (← s.initial.replay declarations)
   let start := { s.state with commandState := { s.state.commandState with env := checked } }
   let check := runCommandElabM do
-    try audit s.goals catch e => logException e
+    try audit s catch e => logException e
   let (_, verified) ← (check.run ⟨s.input⟩).run start
   checkMessages verified.commandState.messages
   return checked

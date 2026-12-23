@@ -1,0 +1,29 @@
+import /algorithm as alg;
+import law ./Proof/Compare as cmp;
+
+fn earlier(a: &u8, b: &u8) -> bool { *a < *b }
+
+// Use a closed callback that behaves like earlier inside the caller.
+law ByTime(less: fn(&u8, &u8) -> bool) =
+    cmp::Plain(less) + cmp::Refines(less, earlier);
+
+fn check_next(less: fn(&u8, &u8) -> bool) -> void {
+    let hours: [u8; 2] = [14, 9];
+    #earliest assert match (alg::min_by(&hours[..], move less)) {
+        Option::Some(hour) => *hour == 9,
+        Option::None => false,
+    };
+}
+
+prove check_next {
+    given ByTime(less);
+    reach #earliest;
+    holds #earliest;
+}
+
+fn main() -> void {
+    check_next(earlier);
+}
+
+// Check the call from main without assuming ByTime.
+prove { holds check_next#earliest; }

@@ -5,13 +5,14 @@ use super::MAX_PACKET;
 use crate::diagnostic::DiagnosticCode;
 use crate::frontend::{
     ast::*,
-    parser::{parse_fragment, Category, FragmentSyntax},
+    parser::{parse_fragment_with_markers, Category, FragmentSyntax},
 };
 use crate::ids::{FileId, Span};
+use std::collections::BTreeMap;
 
 pub(super) fn parse(text: &str, category: Category) -> Result<Vec<u8>, String> {
     let file = FileId::from_u32(0);
-    let syntax = match parse_fragment(file, text, category) {
+    let (syntax, markers) = match parse_fragment_with_markers(file, text, category) {
         Ok(syntax) => syntax,
         Err(errors) => {
             if let Some(limit) = errors
@@ -30,17 +31,19 @@ pub(super) fn parse(text: &str, category: Category) -> Result<Vec<u8>, String> {
             return Ok(bytes);
         }
     };
-    let mut tree = Tree::default();
-    match syntax {
-        FragmentSyntax::Item(f) if f.items.len() + f.imports.len() == 1 => {
-            tree.file(Role::Root, &f)
-        }
-        FragmentSyntax::Item(f) => {
-            tree.branch(Role::Root, Kind::File, f.span, |t| t.file(Role::Item, &f))
-        }
-        FragmentSyntax::Expr(e) => tree.expr(Role::Root, &e),
-        FragmentSyntax::Type(ty) => tree.ty(Role::Root, &ty),
-        FragmentSyntax::Pattern(p) => tree.pattern(Role::Root, &p),
+    let markers = match &syntax {
+        FragmentSyntax::Item(f) => &f.proofs.markers,
+        _ => &markers,
+    };
+    let mut tree = Tree {
+        marker_names: markers.iter().map(|m| (m.span, m.name_span)).collect(),
+        ..Tree::default()
+    };
+    match &syntax {
+        FragmentSyntax::Item(f) => tree.file(f),
+        FragmentSyntax::Expr(e) => tree.expr(Role::Root, e),
+        FragmentSyntax::Type(ty) => tree.ty(Role::Root, ty),
+        FragmentSyntax::Pattern(p) => tree.pattern(Role::Root, p),
     }
     tree.encode()
 }
@@ -57,6 +60,7 @@ struct Node {
 struct Tree {
     nodes: Vec<Node>,
     parent: usize,
+    marker_names: BTreeMap<Span, Span>,
 }
 
 impl Tree {
@@ -105,16 +109,94 @@ impl Tree {
         self.leaf(Role::Name, Kind::Name, span);
     }
 
-    fn file(&mut self, role: Role, f: &File) {
-        let mut imports = f.imports.iter().peekable();
-        for item in &f.items {
-            while let Some(i) = imports.next_if(|i| i.span.start < item.span.start) {
-                self.leaf(role, Kind::Import, i.span);
-            }
-            self.item(role, item);
+    fn file(&mut self, f: &File) {
+        // Preserve source order across the ordinary and proof namespaces.
+        enum Decl<'a> {
+            Import(Kind),
+            Item(&'a Item),
+            Law(&'a LawDef),
+            Prove(&'a ProofDecl),
         }
-        for i in imports {
-            self.leaf(role, Kind::Import, i.span);
+        let mut declarations: Vec<_> = f.items.iter().map(|i| (i.span, Decl::Item(i))).collect();
+        declarations.extend(
+            f.imports
+                .iter()
+                .map(|i| (i.span, Decl::Import(Kind::Import))),
+        );
+        declarations.extend(
+            f.proofs
+                .law_imports
+                .iter()
+                .map(|i| (i.span, Decl::Import(Kind::LawImport))),
+        );
+        declarations.extend(f.proofs.laws.iter().map(|l| (l.span, Decl::Law(l))));
+        declarations.extend(f.proofs.proofs.iter().map(|p| (p.span, Decl::Prove(p))));
+        declarations.sort_unstable_by_key(|(span, _)| span.start);
+        let single = declarations.len() == 1;
+        let emit = |t: &mut Self, role| {
+            for (span, item) in declarations {
+                match item {
+                    Decl::Import(kind) => t.leaf(role, kind, span),
+                    Decl::Item(i) => t.item(role, i),
+                    Decl::Law(law) => t.branch(role, Kind::Law, span, |t| {
+                        t.name(law.name.span);
+                        for p in &law.params {
+                            t.branch(Role::Parameter, Kind::Parameter, p.span, |t| {
+                                t.name(p.name.span);
+                                match &p.kind {
+                                    LawParamKind::Type(bounds) => t.bounds(bounds),
+                                    LawParamKind::Callable(ty) => t.ty(Role::Type, ty),
+                                }
+                            });
+                        }
+                        for member in &law.members {
+                            t.law_call(Role::Bound, member);
+                        }
+                    }),
+                    Decl::Prove(p) => t.branch(role, Kind::Prove, span, |t| t.proof(p)),
+                }
+            }
+        };
+        if single {
+            emit(self, Role::Root);
+        } else {
+            self.branch(Role::Root, Kind::File, f.span, |t| emit(t, Role::Item));
+        }
+    }
+
+    fn law_call(&mut self, role: Role, call: &LawCall) {
+        self.branch(role, Kind::Call, call.span, |t| {
+            t.leaf(Role::Callee, Kind::Path, call.law.span);
+            for arg in &call.args {
+                t.leaf(Role::Argument, Kind::Name, arg.span);
+            }
+        });
+    }
+
+    fn proof(&mut self, proof: &ProofDecl) {
+        match &proof.kind {
+            ProofDeclKind::Law(call) => self.law_call(Role::Body, call),
+            ProofDeclKind::Block(block) => {
+                if let Some(root) = &block.root {
+                    self.name(root.span);
+                }
+                for b in &block.bindings {
+                    self.leaf(Role::Parameter, Kind::Name, b.parameter.span);
+                    self.leaf(Role::Value, Kind::Name, b.value.span);
+                }
+                for premise in &block.given {
+                    self.law_call(Role::Condition, premise);
+                }
+                for goal in &block.goals {
+                    let kind = if goal.reach { Kind::Reach } else { Kind::Holds };
+                    self.branch(Role::Statement, kind, goal.span, |t| {
+                        if let Some(f) = &goal.function {
+                            t.leaf(Role::Qualifier, Kind::Path, f.span);
+                        }
+                        t.name(goal.marker.span);
+                    });
+                }
+            }
         }
     }
 
@@ -432,13 +514,16 @@ impl Tree {
             }),
             Block(b) => self.block(role, b),
             UnsafeBlock(b) => self.branch(role, Kind::Unsafe, span, |t| t.block(Role::Body, b)),
-            Proof(kind, condition) => self.branch(role, Kind::Call, span, |t| {
-                let keyword = kind.keyword();
-                let name = Span::new(
-                    span.file,
-                    span.start,
-                    span.start + keyword.as_str().len() as u32,
-                );
+            Proof(ProofKind::Assert | ProofKind::Marker, condition) => {
+                self.branch(role, Kind::ProofMarker, span, |t| {
+                    t.name(t.marker_names[&span]);
+                    if let Some(condition) = condition {
+                        t.expr(Role::Condition, condition);
+                    }
+                })
+            }
+            Proof(ProofKind::Requires, condition) => self.branch(role, Kind::Call, span, |t| {
+                let name = Span::new(span.file, span.start, span.start + "requires".len() as u32);
                 t.branch(Role::Callee, Kind::Path, name, |t| {
                     t.leaf(Role::Segment, Kind::Name, name)
                 });
@@ -566,6 +651,37 @@ mod tests {
     }
 
     #[test]
+    fn proof_items_and_named_markers_retain_exact_source_ranges() {
+        assert_children(
+            "import law ./L; law A(T) = B(T); prove A(u8);",
+            Category::Item,
+            Kind::File,
+            &[
+                ("import law ./L;", Role::Item),
+                ("law A(T) = B(T);", Role::Item),
+                ("prove A(u8);", Role::Item),
+            ],
+        );
+        assert_children(
+            "prove f { given A(T); reach #a; holds #a; }",
+            Category::Item,
+            Kind::Prove,
+            &[
+                ("f", Role::Name),
+                ("A(T)", Role::Condition),
+                ("reach #a", Role::Statement),
+                ("holds #a", Role::Statement),
+            ],
+        );
+        assert_children(
+            "{ #a assert true; #b; }",
+            Category::Expr,
+            Kind::Block,
+            &[("#a assert true", Role::Statement), ("#b", Role::Statement)],
+        );
+    }
+
+    #[test]
     fn optional_slice_endpoints_have_distinct_roles() {
         for (input, role) in [("f(x)[n..]", Role::Start), ("f(x)[..n]", Role::End)] {
             assert_children(
@@ -607,7 +723,7 @@ mod tests {
     #[test]
     fn declaration_type_and_pattern_roots_preserve_roles_and_spans() {
         assert_children(
-            "fn check(n: usize) -> void requires(n > 0) requires(n < 10) { local_reach(); }",
+            "fn check(n: usize) -> void requires(n > 0) requires(n < 10) { #ready; }",
             Category::Item,
             Kind::Fn,
             &[
@@ -616,14 +732,8 @@ mod tests {
                 ("void", Role::ReturnType),
                 ("requires(n > 0)", Role::Condition),
                 ("requires(n < 10)", Role::Condition),
-                ("{ local_reach(); }", Role::Body),
+                ("{ #ready; }", Role::Body),
             ],
-        );
-        assert_children(
-            "local_reach()",
-            Category::Expr,
-            Kind::Call,
-            &[("local_reach", Role::Callee)],
         );
         assert_children(
             "fn take<T: Copy>(x: T) -> T { x }",

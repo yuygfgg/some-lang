@@ -937,6 +937,12 @@ Classify the form of one node. Consult [`Role`](#role-enum) to see how its paren
 - `Cast` — Type conversion.
 - `Try` — Error propagation with `?`.
 - `Paren` — Parenthesized expression.
+- `LawImport` — Import of Lean law definitions.
+- `Law` — Combination of named laws.
+- `Prove` — Proof declaration.
+- `ProofMarker` — Named program position with an optional assertion.
+- `Reach` — Requirement to reach a named position.
+- `Holds` — Requirement to satisfy a named assertion on each visit.
 
 ### `kind_name`
 

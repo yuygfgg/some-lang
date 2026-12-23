@@ -9,7 +9,46 @@ open Lean Elab
 private def comment (text : String) : String :=
   String.intercalate "\n" (((text.replace "\r" "").splitOn "\n").map ("-- " ++ ·))
 
+private def lawText (goal : Goal) (app : LawApp) : String :=
+  let image := goal.binding.image
+  let params := app.args.map fun
+    | .type ty _ => image.typeName ty
+    | .operation body => (image.sources[body]?.map (·.name)).getD s!"body {body}"
+    | .callback _ _ name => name
+  let law := s!"{app.decl}({String.intercalate ", " params})"
+  if (`SomeLang.Local).isPrefixOf app.source then law else s!"{law} from {app.source}"
+
+private def Binding.entryDomain (b : Binding) : String :=
+  if b.callbacks.isEmpty then
+    if b.family.isSome then "all compatible instances, fresh inputs and legal schedules"
+    else "all fresh inputs and legal schedules"
+  else
+    let body := b.image.program.bodies[b.target]?.getD default
+    let params := body.locals.zipIdx.filter (·.1.role.isParameter)
+    let tags := params.zipIdx.filterMap fun ((_, slot), i) => do
+      let tag ← b.callbacks.lookup i
+      let name := b.image.sources[b.target]?.bind (·.localName? slot)
+      return s!"{name.getD s!"slot{slot}"} = {tag}"
+    let instances := if b.family.isSome then "all compatible instances, " else ""
+    s!"{instances}all fresh inputs matching the selected callback tags ({String.intercalate ", " tags}) and all legal schedules"
+
+-- The frontend checks that independent inputs have finite layouts. A type
+-- parameter or an open closure can introduce references after instantiation.
+private partial def Binding.mayBorrow (b : Binding) : Ty → Bool
+  | .array t | .boxed t => b.mayBorrow t
+  | .aggregate id =>
+    (b.family.any fun f => f.types.contains id || f.captures.any (·.1 == id)) ||
+    (b.image.program.layouts[id]?).any fun l => l.fieldTypes.any b.mayBorrow
+  | t => t.isRef
+
+private def Binding.storageNote (b : Binding) : List String :=
+  if b.independent && (Runtime.Assertion.parameterTypes b.image.program).any b.mayBorrow then
+    ["Each input reference has separate backing storage."]
+  else []
+
 private def context (goal : Goal) : List String := Id.run do
+  if goal.site.kind == .law then
+    return goal.site.atoms.map fun app => s!"Prove {lawText goal app}"
   let image := goal.binding.image
   let entry := image.program.entry
   let target := goal.site.body
@@ -17,9 +56,11 @@ private def context (goal : Goal) : List String := Id.run do
   let some info := image.sources[target]? | return []
   let signature := Compiler.Capture.signature image.layoutInfo body.locals body.returnLocal info
   let caller := (image.sources[entry]?.map (·.name)).getD "main"
-  let predicate := goal.proposition.getAppFn.constName!.replacePrefix `SomeLang .anonymous
+  let predicate := goal.proposition.getForallBody.getAppFn.constName!.replacePrefix `SomeLang .anonymous
   let scope := if goal.binding.independent then
-      s!"Start {caller} independently with all legal inputs and schedules."
+      let prep := if goal.binding.family.isSome then "for" else "with"
+      let fixed := if goal.binding.fixed.isEmpty then "" else s!"[{goal.binding.fixed}]"
+      s!"Start {caller}{fixed} independently {prep} {goal.binding.entryDomain}."
     else s!"Cover all legal schedules from {caller}."
   let body := if target == goal.binding.target then s!"{goal.program}.body" else toString target
   let detail := match goal.site.kind with
@@ -30,10 +71,19 @@ private def context (goal : Goal) : List String := Id.run do
     | .reach =>
       if goal.binding.independent then ["The initial activation must reach this point for each admitted input."]
       else ["Every fair execution must reach this point at least once."]
-    | .assertion => []
-  let guards := if goal.site.kind == .reach then s!" ({repr goal.binding.guards})" else ""
-  return [signature, scope] ++ detail ++
-    [s!"Prove {predicate} {goal.program} {body} {goal.site.id}{guards}"]
+    | .assertion => ["At each visit, the assertion must finish with true."]
+    | .law => []
+  let givens := goal.site.givens.map fun app => s!"Given {lawText goal app}"
+  let inputs := if goal.binding.callbacks.isEmpty then
+      if goal.site.kind == .reach then s!" ({repr goal.binding.guards})" else ""
+    else
+      let kind := match goal.site.selectedKind goal.binding with
+        | .assertion => ".assertion"
+        | .requirement => ".requirement"
+        | .reach guards => s!"(.reach {repr guards})"
+      s!" {repr goal.binding.tags} {kind}"
+  return [signature, scope] ++ goal.binding.storageNote ++ givens ++ detail ++
+    [s!"Prove {predicate} {goal.program} {body} {goal.site.id}{inputs}"]
 
 private def status (env : Environment) (goal : Goal) : String :=
   match env.constants.map₂.find? goal.name with
@@ -55,15 +105,12 @@ structure Templates where
 
 -- Source positions and comments are advisory. Only the Lean environment
 -- determines whether a declaration already exists.
-private def review (source header origin : String) : Option String := Id.run do
+private def review (source header description : String) : Option String := Id.run do
   let [before, _] := source.splitOn ("\n" ++ header) | return none
   let lines := (before.splitOn "\n").reverse.takeWhile (·.startsWith "-- ")
   let block := String.intercalate "\n" ("" :: lines.reverse)
-  if lines.any (·.startsWith "-- Prove AssertionHolds ") ||
-      lines.contains "-- Cover all admissible inputs to this function." then
-    return some "The assertion now covers executions from the program entry."
-  if lines.any (·.startsWith "-- Prove ") && !block.contains ("\n" ++ origin ++ "\n") then
-    return some "Its source or location changed."
+  if lines.any (·.startsWith "-- Prove ") && !block.contains ("\n" ++ description) then
+    return some "Its source, location or proof context changed."
   return none
 
 @[export sl_templates] def templates (s : Session) (notes : List (String × String))
@@ -78,8 +125,11 @@ private def review (source header origin : String) : Option String := Id.run do
     let roots := s.goals.eraseDupsBy (fun a b => a.binding.root == b.binding.root)
     let candidates := Proof.VCG.registeredCalls cs.env
     for root in roots do
-      if root.binding.independent then
-        text := text ++ s!"independent  {root.program}  all independent inputs and legal schedules\n"
+      if root.binding.independent && root.site.kind != .law then
+        let kind := if root.binding.family.isSome then "family" else "independent"
+        text := text ++ s!"{kind}  {root.program}  {root.binding.entryDomain}\n"
+        unless root.binding.fixed.isEmpty do
+          text := text ++ s!"  fixed  {root.binding.fixed}\n"
       let indent := if root.binding.independent then "  " else ""
       for assumption in root.assumptions do
         text := text ++ s!"{indent}external  {assumption}\n"
@@ -90,23 +140,26 @@ private def review (source header origin : String) : Option String := Id.run do
             text := text ++ s!"{indent}candidate  {src}  {theoremName}\n"
   for (goal, (location, source)) in s.goals.zip notes do
     let state := status cs.env goal
-    let header := s!"theorem {goal.name} : {goal.label} := by"
-    let origin := comment s!"{location}\n{source}"
+    let header := s!"theorem {goal.name} : {goal.label}"
+    let description := comment <| String.intercalate "\n" (location :: source :: context goal)
     if listing then
       text := text ++ s!"{location}  {state}  {goal.name}\n"
+      for app in goal.site.givens do
+        text := text ++ s!"  given  {lawText goal app}\n"
+      for app in goal.site.atoms do
+        text := text ++ s!"  prove  {lawText goal app}\n"
     if state != "missing" then
       if !listing && state != "declared" then
         notices := notices ++ s!"{location}: {state} declaration {goal.name}. Run some-lang check.\n"
-      if let some reason := review existing header origin then
+      if let some reason := review existing header description then
         notices := notices ++ s!"{location}: review {goal.name}. {reason}\n"
       continue
     if listing then continue
-    let details := (context goal).map comment
     -- A symbolic scan checks several branches of the same runtime graph.
     -- Scope the increased elaboration budget to the generated theorem.
     if !goal.assumptions.isEmpty then
       text := text ++ "set_option maxHeartbeats 1800000 in\n"
-    text := text ++ String.intercalate "\n" (origin :: details) ++ s!"\n{header}\n  some_auto\n\n"
+    text := text ++ s!"{description}\n{header} := by\n  some_auto\n\n"
   if !listing && !text.isEmpty then
     unless cs.scopes.head!.currNamespace.isAnonymous do
       throw <| IO.userError "close the namespace before appending proof templates"

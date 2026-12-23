@@ -50,7 +50,7 @@ impl Parser {
         (parameters, determined_from)
     }
 
-    fn constraint_expr(&mut self, allow_hidden: bool) -> Vec<ConstraintTerm> {
+    pub(super) fn constraint_expr(&mut self, allow_hidden: bool) -> Vec<ConstraintTerm> {
         if !self.enter_nesting() {
             return Vec::new();
         }

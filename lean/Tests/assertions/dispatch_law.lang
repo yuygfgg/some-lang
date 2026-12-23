@@ -1,0 +1,20 @@
+import law ../../../examples/Proof/Compare as cmp;
+
+fn asc(x: &u8, y: &u8) -> bool { *x < *y }
+
+law Ascending(less: fn(&u8, &u8) -> bool) =
+    cmp::Plain(less) + cmp::Refines(less, asc);
+
+fn check(@less: fn(&u8, &u8) -> bool) -> void {
+    let a: u8 = 1;
+    let b: u8 = 2;
+    #before assert less(&a, &b);
+}
+
+prove check {
+    given Ascending(less);
+    reach #before;
+    holds #before;
+}
+
+fn main() -> void { check(asc); }

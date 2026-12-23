@@ -2,11 +2,11 @@
 
 use super::{
     abi, assertion_files, failure, list, resolve_requests, string, with_assertions, AssertionGraph,
-    Sites,
+    Requirements,
 };
 use crate::diagnostic::{Diagnostic, ProofCode};
 use crate::driver::CompiledProgram;
-use crate::ids::{BodyId, Span};
+use crate::ids::{BodyId, FileId, Span};
 use crate::lean::foreign;
 use crate::source::display_name;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,14 +25,14 @@ pub(crate) enum ProofAction {
 }
 
 enum Template {
-    Assertions(Sites),
+    Assertions(FileId, Requirements),
     Foreign(PathBuf),
 }
 
 impl Template {
     fn extension(&self) -> &'static str {
         match self {
-            Self::Assertions(_) => "lean",
+            Self::Assertions(..) => "lean",
             Self::Foreign(_) => "ffi.lean",
         }
     }
@@ -59,7 +59,7 @@ fn assertion_note(program: &CompiledProgram, span: Span) -> (String, String) {
     }
     (
         location,
-        src.span_text(span).unwrap_or("proof_assert").to_owned(),
+        src.span_text(span).unwrap_or("proof site").to_owned(),
     )
 }
 
@@ -109,7 +109,9 @@ impl Companion {
     ) -> Result<(String, String), String> {
         let existing = self.previous.as_deref().unwrap_or("");
         let (mut text, notices) = match &self.template {
-            Template::Assertions(sites) => self.assertions(graph, sites, existing, action)?,
+            Template::Assertions(file, sites) => {
+                self.assertions(graph, *file, sites, existing, action)?
+            }
             Template::Foreign(source) => foreign::render(graph.program, source, existing, action)?,
         };
         if action == ProofAction::Add && !text.is_empty() && !existing.is_empty() {
@@ -126,16 +128,22 @@ impl Companion {
     fn assertions(
         &self,
         graph: &mut AssertionGraph<'_>,
-        sites: &Sites,
+        file: FileId,
+        sites: &Requirements,
         existing: &str,
         action: ProofAction,
     ) -> Result<(String, String), String> {
         let program = graph.program;
         let fresh = existing.trim().is_empty();
         let source = if fresh { HEADER } else { existing };
-        let bindings = graph.bindings(sites)?;
+        let bindings = graph.bindings(file, sites)?;
+        let report = if action == ProofAction::List {
+            bindings.laws.report()
+        } else {
+            String::new()
+        };
         if bindings.values.is_empty() {
-            return Ok(Default::default());
+            return Ok((report, String::new()));
         }
         let imports = bindings.imports(program, source)?;
         let notes = list(bindings.locations.into_iter().map(|span| {
@@ -170,7 +178,7 @@ impl Companion {
             }
             text.push('\n');
         }
-        Ok((text, notices))
+        Ok((report + &text, notices))
     }
 
     fn publish(&self, text: &str) -> io::Result<()> {
@@ -216,7 +224,7 @@ fn companions(
     action: ProofAction,
     report: &mut String,
 ) -> Result<Vec<Companion>, Vec<Diagnostic>> {
-    let mut sites = assertion_files(program, entry, |_| true)?;
+    let mut sites = assertion_files(program, |_| true);
     let plan = &program.package_inputs.proofs;
     let mut declarations = BTreeMap::new();
     // A declaration can be unused in the selected program. Its shadow
@@ -236,7 +244,7 @@ fn companions(
             continue;
         }
         let proof = source.with_extension("lean");
-        let assertions = sites.remove(&proof);
+        let assertions = sites.remove(&id);
         let input_error = |e: io::Error| {
             failure(
                 ProofCode::Input,
@@ -247,7 +255,12 @@ fn companions(
         if action == ProofAction::List && plan.target.is_some() {
             let required = plan.checks(id);
             let status = if required { "required" } else { "skipped" };
-            if assertions.is_some() || program.sdk.has_file(&proof).map_err(input_error)? {
+            // Importing or composing a law needs no companion of its own.
+            // The consuming goal reports the definitions it actually uses.
+            let module = program.proof_modules.get(&id);
+            let obligations = assertions.as_ref().is_some_and(|s| !s.is_empty())
+                || module.is_some_and(|m| !m.proofs.is_empty());
+            if obligations || program.sdk.has_file(&proof).map_err(input_error)? {
                 report.push_str(&format!(
                     "{status}  {}\n",
                     display_name(&proof.to_string_lossy())
@@ -261,11 +274,14 @@ fn companions(
             if !required {
                 // Report source locations without elaborating the skipped file.
                 // Selected FFI assumptions appear under the caller's proof.
-                let markers: BTreeSet<_> = assertions
+                let mut markers: BTreeSet<_> = assertions
                     .iter()
                     .flat_map(|sites| sites.values())
-                    .flat_map(|markers| markers.values().map(|m| m.span))
+                    .flat_map(|markers| markers.values().copied())
                     .collect();
+                if let Some(module) = module {
+                    markers.extend(module.proofs.iter().map(|d| d.span));
+                }
                 for span in markers {
                     let (location, source) = assertion_note(program, span);
                     report.push_str(&format!("{location}  skipped  {source}\n"));
@@ -325,9 +341,9 @@ fn companions(
                 .values()
                 .flat_map(|m| m.values())
                 .next()
-                .unwrap()
-                .span;
-            add(Template::Assertions(markers), span)?;
+                .copied()
+                .unwrap_or_else(|| super::roots::first_span(program, id));
+            add(Template::Assertions(id, markers), span)?;
         }
     }
     Ok(files)

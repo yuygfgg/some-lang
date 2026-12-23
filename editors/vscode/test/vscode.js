@@ -143,7 +143,7 @@ async function checkProofAction() {
     const file = path.join(folder, "proof example.lang");
     const proof = path.join(folder, "proof example.lean");
     const shadow = path.join(folder, "proof example.ffi.lean");
-    fs.writeFileSync(file, 'extern "C" fn sample() -> u32;\nfn main() -> void { proof_assert(true); }\n');
+    fs.writeFileSync(file, 'extern "C" fn sample() -> u32;\nfn main() -> void { #ok assert true; }\nprove { holds main#ok; }\n');
     const doc = await vscode.workspace.openTextDocument(file);
     const header = "import SomeLang.FFI.Refine\n";
     fs.writeFileSync(shadow, header);
@@ -167,9 +167,9 @@ async function checkProofAction() {
         await vscode.commands.executeCommand(fix.command.command, ...fix.command.arguments);
         assert.equal(vscode.window.activeTextEditor.document.uri.fsPath, expected);
     }
-    await quickFix("proof_assert", proof);
+    await quickFix("#ok", proof);
     const text = fs.readFileSync(proof, "utf8");
-    assert.match(text, /theorem main\.assertion0_proof : main\.assertion0 := by\n  some_auto/);
+    assert.match(text, /theorem main\.program\.assertion_ok_proof : main\.program\.assertion_ok := by\n  some_auto/);
     const spec = fs.readFileSync(shadow, "utf8");
     assert.match(spec, /:= \.unknown\nsome_lang refine "sample" using/);
     await quickFix("extern", shadow);

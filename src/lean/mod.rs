@@ -12,7 +12,7 @@ mod layout;
 mod modules;
 mod proof;
 
-pub(crate) use modules::{check_proofs, Check};
+pub(crate) use modules::{check_proofs, editor_laws, Check};
 pub(crate) use proof::templates::{templates, ProofAction};
 pub(crate) use proof::{proof_entry, verify};
 

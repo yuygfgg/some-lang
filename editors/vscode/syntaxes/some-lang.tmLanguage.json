@@ -57,8 +57,19 @@
       ]
     },
     {
+      "match": "(#[A-Za-z_][A-Za-z_0-9]*)(?:\\s+(assert)\\b)?",
+      "captures": {
+        "1": { "name": "entity.name.label.some-lang" },
+        "2": { "name": "keyword.other.some-lang" }
+      }
+    },
+    {
       "name": "keyword.other.some-lang",
-      "match": "\\b(as|drop|dyn|enum|export|fn|gen|impl|import|interface|let|local_assert|local_reach|move|mut|proof_assert|proof_reach|requires|struct|unsafe|vacant|with)\\b"
+      "match": "\\b(?:law(?=\\s+(?:[./]|[A-Za-z_]))|prove(?=\\s*(?:\\{|[A-Za-z_]))|given(?=\\s+[A-Za-z_])|(?:holds|reach)(?=\\s+(?:#|[A-Za-z_])))\\b"
+    },
+    {
+      "name": "keyword.other.some-lang",
+      "match": "\\b(as|drop|dyn|enum|export|fn|gen|impl|import|interface|let|move|mut|requires|struct|unsafe|vacant|with)\\b"
     },
     {
       "name": "storage.modifier.some-lang",

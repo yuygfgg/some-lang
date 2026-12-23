@@ -12,12 +12,16 @@ use some_lang::CompiledProgram;
 use crate::signature::CallSite;
 
 mod locals;
+mod proofs;
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Namespace,
+    LawNamespace,
+    Law,
+    Marker { assertion: bool },
     Function,
     Method,
     Struct,
@@ -42,7 +46,8 @@ pub struct Symbol {
     /// Cursor positions where this binding is visible. An unfinished block
     /// includes the insertion point at EOF. Do not slice the source by scope.
     pub scope: Option<Span>,
-    /// The containing type of a field, variant, or receiver selector.
+    /// The containing type of a field, variant, or receiver selector,
+    /// the function that owns a marker, or the import alias of a law.
     /// A selector on a type parameter has no fixed owner.
     pub owner: Option<String>,
     /// A receiver selector can have a different name from its interface operation.
@@ -177,6 +182,7 @@ pub fn collect(
         collector.declaration(item);
         collector.bindings(item);
     }
+    collector.proofs(file, true);
     (collector.symbols, collector.references)
 }
 
@@ -195,6 +201,7 @@ pub fn exports(file: &ast::File, source: &SourceFile) -> Vec<Symbol> {
     for item in file.items.iter().filter(|item| item.exported) {
         collector.declaration(item);
     }
+    collector.proofs(file, false);
     collector.symbols.retain(|symbol| symbol.exported);
     collector.symbols
 }

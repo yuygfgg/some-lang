@@ -13,6 +13,7 @@ mod layouts;
 mod literals;
 mod navigation;
 mod operators;
+pub(crate) mod proofs;
 pub(crate) mod registry;
 mod selectors;
 mod specializations;
@@ -27,6 +28,7 @@ use registry::{substitute, type_key, Bindings, Registry};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Outcome<T> = Result<T, Diagnostic>;
+pub(crate) const INSTANCE_LIMIT: usize = 1024;
 
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticCode::Type(TypeCode::Mismatch), message, span)
@@ -141,12 +143,16 @@ struct Elaborator {
     pending: VecDeque<(String, FnDef, Bindings)>,
     views: dynamic::DynamicViews,
     witnesses: BTreeSet<String>,
+    /// Free type parameters of an isolated proof instantiation.
+    proof_parameters: Vec<GenericParam>,
+    split: Option<(String, String)>,
 }
 
 pub(crate) fn elaborate(
     mut file: File,
     owners: crate::package::ModuleOwners,
     mut navigation: Option<&mut Navigation>,
+    mut proof: Option<&mut proofs::ProofPlan>,
 ) -> Result<(File, annotations::Annotations), Vec<Diagnostic>> {
     let source_items = file.items.len();
     let prelude = crate::types::prelude::source_declarations();
@@ -181,6 +187,8 @@ pub(crate) fn elaborate(
         pending: VecDeque::new(),
         views: Default::default(),
         witnesses: Default::default(),
+        proof_parameters: vec![],
+        split: None,
         specializations: Default::default(),
         annotations: Default::default(),
         layouts: Default::default(),
@@ -269,6 +277,7 @@ pub(crate) fn elaborate(
     if !errors.is_empty() {
         return Err(errors);
     }
+    let mut resolving_proof = false;
     // Dispatch bodies can introduce another concrete generic implementation.
     // Rebuild the generated view declarations after draining that work.
     loop {
@@ -300,9 +309,19 @@ pub(crate) fn elaborate(
             }
         }
         if this.pending.is_empty() && this.layouts.pending.is_empty() {
+            if let Some(plan) = proof.as_deref_mut().filter(|_| !resolving_proof) {
+                resolving_proof = true;
+                this.resolve_proof(plan, &mut out).map_err(|e| vec![e])?;
+                if !this.pending.is_empty() || !this.layouts.pending.is_empty() {
+                    continue;
+                }
+            }
             out.extend(views);
             break;
         }
+    }
+    if let Some(plan) = proof {
+        plan.split = this.split;
     }
     out.retain(|item| !matches!(&item.kind, ItemKind::Fn(f) if f.name.starts_with("<interface:") && !this.witnesses.contains(&f.name)));
     // Only function values and non-inlined calls need callable bodies.
@@ -510,7 +529,11 @@ impl Elaborator {
         let mut scope = Scope {
             result: (!generator).then(|| output.clone()),
             yielded: generator.then_some(output),
-            assumptions: if generic { f.generics.clone() } else { vec![] },
+            assumptions: if generic {
+                f.generics.clone()
+            } else {
+                self.proof_parameters.clone()
+            },
             substitutions: bindings,
             ..Default::default()
         };
@@ -524,11 +547,7 @@ impl Elaborator {
         f.result = self.lower_ty(&f.result, &scope)?;
         let expected = scope.result.clone();
         self.block(&mut f.body, &mut scope, expected.as_ref())?;
-        f.generics = if generic {
-            self.registry.lowered_parameters(&f.generics)?
-        } else {
-            vec![]
-        };
+        f.generics = self.registry.lowered_parameters(&scope.assumptions)?;
         f.selector = None;
         Ok(())
     }
@@ -542,11 +561,15 @@ impl Elaborator {
                     .ok_or_else(|| error(span, format!("cannot infer type argument `{}`", p.name)))
             })
             .collect::<Outcome<Vec<_>>>()?;
-        let key = (f.name.clone(), types);
+        let key = if self.proof_parameters.is_empty() {
+            (f.name.clone(), types)
+        } else {
+            (format!("<proof:{}>", f.name), types)
+        };
         if let Some(s) = self.instances.get(&key) {
             return Ok(s.clone());
         }
-        if self.instances.len() >= 1024 || key.1.iter().any(|s| s.len() > 4096) {
+        if self.instances.len() >= INSTANCE_LIMIT || key.1.iter().any(|s| s.len() > 4096) {
             return Err(error(span, "interface specialization limit exceeded"));
         }
         let name = format!("<instance:{}:{}>", f.name, self.instances.len());

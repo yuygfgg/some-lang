@@ -15,6 +15,7 @@ TAGS = {
         VariantPattern Block Let Assign Drop Yield Return Break Continue If Int
         Float String Bool Tuple Array Record Unsafe Match Arm While For Closure
         Capture Unary Operator Binary Call Index Slice GenericExpr Cast Try Paren
+        LawImport Law Prove ProofMarker Reach Holds
     """.split(),
     "Role": """
         Root Item Name GenericParam Field Variant Type Payload Bound Path Segment

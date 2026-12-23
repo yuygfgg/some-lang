@@ -7,24 +7,71 @@ mod proofs;
 use proofs::{accept, cli, reject};
 
 #[test]
+fn named_goals_share_one_effectful_assertion_and_its_source_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    // The header accepts false and changes it to true. Both a second
+    // evaluation and omitting either write would change the result.
+    let source = r#"fn check_effects(@p: bool) -> void
+    requires({ p = !p; p })
+{
+    #step assert {
+        p = !p;
+        !p
+    };
+    #done assert !p;
+}
+
+prove check_effects {
+    reach #step;
+    holds #step;
+    holds #done;
+}
+
+fn main() -> void { check_effects(false); }
+prove {
+    holds check_effects#step;
+    reach check_effects#done;
+}"#;
+    fs::write(dir.join("main.lang"), source).unwrap();
+    accept(cli(dir, &["proof", "init", "main.lang"]));
+    let file = fs::read_to_string(dir.join("main.lean")).unwrap();
+    let step = "-- main.lang:4:5\n-- #step assert {\n--         p = !p;\n--         !p\n--     }";
+    assert_eq!(file.matches(step).count(), 3, "{file}");
+    for text in [
+        "-- main.lang:2:5\n-- requires({ p = !p; p })",
+        "-- main.lang:8:5\n-- #done assert !p",
+        "Runtime.ReachHoldsAt check_effects.independent check_effects.independent.body 1 (some [0])",
+        "Runtime.AssertionHoldsAt check_effects.independent check_effects.independent.body 1",
+        "check_effects.independent.assertion_done_proof",
+        "check_effects.program.assertion_step_proof",
+        "check_effects.program.reach_done_proof",
+    ] {
+        assert!(file.contains(text), "{file}");
+    }
+    accept(cli(dir, &["run", "main.lang", "--interpreter", "rust"]));
+}
+
+#[test]
 fn a_library_entry_filters_inputs_but_must_check_the_calls_it_makes() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let source = r#"fn consume(x: i8) -> void requires(x > 0) {}
 
 fn check(x: i8) -> void requires(x > 0) requires(x < 10) {
-    local_assert(x > 0 && x < 10);
-    local_reach();
+    #range assert x > 0 && x < 10;
+    #before_call;
     consume(x);
-}"#;
+}
+prove check { holds #range; reach #before_call; }"#;
     fs::write(dir.join("lib.lang"), source).unwrap();
     accept(cli(dir, &["proof", "init", "lib.lang"]));
     let file = fs::read_to_string(dir.join("lib.lean")).unwrap();
     for text in [
         "check.independent.requires0_proof",
         "check.independent.requires1_proof",
-        "check.independent.assertion2_proof",
-        "check.independent.reach3_proof",
+        "check.independent.assertion_range_proof",
+        "check.independent.reach_before_call_proof",
         "check.independent.call1.requires0_proof",
         "Runtime.ReachHoldsAt check.independent check.independent.body 3 (some [0, 1])",
     ] {
@@ -51,10 +98,12 @@ fn a_real_caller_cannot_reject_an_input_or_specialize_an_independent_goal() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let source = r#"fn f(b: bool) -> void requires(b) {
-    local_assert(b);
-    local_reach();
+    #accepted assert b;
+    #done;
 }
-fn main() -> void { f(true); proof_reach(); }"#;
+prove f { holds #accepted; reach #done; }
+fn main() -> void { f(true); #called; }
+prove { reach main#called; }"#;
     fs::write(dir.join("main.lang"), source).unwrap();
     accept(cli(dir, &["proof", "init", "main.lang"]));
     let file = fs::read_to_string(dir.join("main.lean")).unwrap();
@@ -77,8 +126,9 @@ fn rejection_must_be_a_boolean_result_and_reach_needs_the_initial_activation() {
     let dir = dir.path();
     let source = r#"fn walk(first: bool) -> void requires(true) {
     if (first) { walk(false); return; }
-    local_reach();
-}"#;
+    #last;
+}
+prove walk { reach #last; }"#;
     fs::write(dir.join("walk.lang"), source).unwrap();
     accept(cli(dir, &["proof", "init", "walk.lang"]));
     reject(cli(dir, &["check", "walk.lean"]), "P002", "earlyReturn");
@@ -94,7 +144,8 @@ fn rejection_must_be_a_boolean_result_and_reach_needs_the_initial_activation() {
 fn another_task_can_abort_before_the_worker_runs() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let source = r#"fn worker() -> void { local_reach(); }
+    let source = r#"fn worker() -> void { #ready; }
+prove worker { reach #ready; }
 fn stop() -> void { abort(); }
 fn main() -> void {
     let a = spawn(|| worker());
@@ -106,7 +157,7 @@ fn main() -> void {
     accept(cli(dir, &["proof", "init", "main.lang"]));
     accept(cli(dir, &["check", "main.lang"]));
 
-    let program = source.replace("local_reach();", "local_reach(); proof_reach();");
+    let program = format!("{source}\nprove {{ reach worker#ready; }}");
     fs::write(dir.join("main.lang"), program).unwrap();
     accept(cli(dir, &["proof", "add", "main.lang"]));
     reject(cli(dir, &["check", "main.lang"]), "P002", "sourceAbort");
@@ -115,15 +166,15 @@ fn main() -> void {
     // The audit must reject this even when the Lean declaration is valid.
     let file = fs::read_to_string(dir.join("main.lean")).unwrap();
     let wrong = file.replace(
-        "worker.reach1 := by\n  some_auto",
-        "worker.independent.reach0 := worker.independent.reach0_proof",
+        "worker.program.reach_ready := by\n  some_auto",
+        "worker.independent.reach_ready := worker.independent.reach_ready_proof",
     );
     assert_ne!(file, wrong);
     fs::write(dir.join("main.lean"), wrong).unwrap();
     reject(
         cli(dir, &["check", "main.lang"]),
         "P002",
-        "worker.reach1_proof has type",
+        "worker.program.reach_ready_proof has type",
     );
 }
 
@@ -134,16 +185,18 @@ fn each_root_uses_its_own_external_world() {
     let source = r#"import /os as os;
 fn processors() -> void {
     let n = os::cpu_count();
-    local_assert(n > 0);
-    local_reach();
+    #positive assert n > 0;
 }
-fn plain() -> void { local_reach(); }
-fn main() -> void { proof_assert(true); }"#;
+fn plain() -> void { #ready; }
+fn main() -> void { #ok assert true; }
+prove processors { holds #positive; reach #positive; }
+prove plain { reach #ready; }
+prove { holds main#ok; }"#;
     fs::write(dir.join("main.lang"), source).unwrap();
     accept(cli(dir, &["proof", "init", "main.lang"]));
     let file = fs::read_to_string(dir.join("main.lean")).unwrap();
     for text in [
-        "Runtime.AssertionHoldsAt main main.body 0",
+        "Runtime.AssertionHoldsAt main.program main.program.body 0",
         "Runtime.AssertionHoldsWith processors.independent",
         "Runtime.ReachHoldsWith processors.independent",
         "Runtime.ReachHoldsAt plain.independent",
@@ -155,20 +208,25 @@ fn main() -> void { proof_assert(true); }"#;
 }
 
 #[test]
-fn independent_entries_require_concrete_constructible_inputs() {
+fn independent_entries_accept_type_parameters_but_cannot_invent_handles() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    for (source, error) in [
-        (
-            "fn f<T>(x: T) -> void { local_reach(); }",
-            "non-generic function",
-        ),
-        (
-            "fn f(t: &Task<bool>) -> void { local_reach(); }",
-            "cannot construct independent input '&Task<bool>'",
-        ),
-    ] {
-        fs::write(dir.join("lib.lang"), source).unwrap();
-        reject(cli(dir, &["proof", "show", "lib.lang"]), "P002", error);
-    }
+    let source = "fn f<T>(x: T) -> void { #ready; } prove f { reach #ready; }";
+    fs::write(dir.join("lib.lang"), source).unwrap();
+    let proof = accept(cli(dir, &["proof", "show", "lib.lang"]));
+    assert!(proof.contains("all compatible instances"), "{proof}");
+    assert!(
+        proof.contains("Each input reference has separate backing storage."),
+        "{proof}"
+    );
+    fs::write(
+        dir.join("lib.lang"),
+        "fn f(t: &Task<bool>) -> void { #ready; } prove f { reach #ready; }",
+    )
+    .unwrap();
+    reject(
+        cli(dir, &["proof", "show", "lib.lang"]),
+        "P002",
+        "cannot construct independent input '&Task<bool>'",
+    );
 }

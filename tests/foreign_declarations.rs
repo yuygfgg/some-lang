@@ -100,14 +100,11 @@ fn model_unknown_uses_the_lexical_model_scope() {
 }
 
 #[test]
-fn proof_assert_requires_executable_code_even_in_a_nested_closure() {
-    for body in [
-        "proof_assert(true);",
-        "let f = || { proof_assert(true); }; f();",
-    ] {
+fn markers_require_executable_code_even_in_a_nested_closure() {
+    for body in ["#ok assert true;", "let f = || { #ok assert true; }; f();"] {
         rejected(
             &format!(r#"extern "C" fn probe() -> void model {{ {body} }}"#),
-            "`proof_assert` is not allowed in a foreign model",
+            "proof markers are not allowed in a foreign model",
         );
     }
 }

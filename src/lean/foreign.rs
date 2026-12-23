@@ -86,6 +86,7 @@ fn start(
         list(std::iter::empty()),
         list(imports.paths.into_iter()),
         string(""),
+        abi::failure_site().result()?,
     )
     .result()?;
     if !abi::request_selector(session.share()).text().is_empty() {

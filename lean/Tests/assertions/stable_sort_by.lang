@@ -3,5 +3,9 @@ import /algorithm as alg;
 fn main() -> void {
     let @data: [u8; 2] = [9, 2];
     alg::stable_sort_by(&mut data[..], |a: &u8, b: &u8| *a < *b);
-    proof_assert(data[0] == 2 && data[1] == 9);
+    #ordered assert data[0] == 2 && data[1] == 9;
+}
+
+prove {
+    holds main#ordered;
 }

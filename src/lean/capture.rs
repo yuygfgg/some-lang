@@ -104,7 +104,7 @@ pub fn compile(
     runtime: &mut RuntimeProgram,
     root: BodyId,
 ) -> Result<Captured> {
-    build(program, runtime, root, false)
+    build(program, runtime, root, false, &Default::default())
 }
 
 pub fn compile_for_proof(
@@ -112,7 +112,27 @@ pub fn compile_for_proof(
     runtime: &mut RuntimeProgram,
     root: BodyId,
 ) -> Result<Captured> {
-    build(program, runtime, root, true)
+    build(program, runtime, root, true, &Default::default())
+}
+
+/// A proof may bind operations that the entry does not call directly.
+/// Register them before discovery, so the same body reached by a call
+/// and by a law receives exactly one identity.
+#[derive(Default)]
+pub(super) struct ProofInputs {
+    pub parameters: Vec<TypeId>,
+    pub arguments: Vec<TypeId>,
+    pub types: Vec<TypeId>,
+    pub operations: Vec<(BodyId, Vec<TypeId>)>,
+}
+
+pub(super) fn compile_instance(
+    program: &CompiledProgram,
+    runtime: &mut RuntimeProgram,
+    root: BodyId,
+    inputs: &ProofInputs,
+) -> Result<Captured> {
+    build(program, runtime, root, true, inputs)
 }
 
 fn build(
@@ -120,6 +140,7 @@ fn build(
     runtime: &mut RuntimeProgram,
     root: BodyId,
     proof: bool,
+    inputs: &ProofInputs,
 ) -> Result<Captured> {
     let externals: BTreeMap<_, _> = program
         .foreign_functions()
@@ -135,7 +156,14 @@ fn build(
         order: Vec::new(),
         indices: BTreeMap::new(),
     };
-    graph.index(root, &[])?;
+    graph.layouts.reserve_parameters(&inputs.parameters);
+    graph.index(root, &inputs.arguments)?;
+    for &(id, ref args) in &inputs.operations {
+        graph.index(id, args)?;
+    }
+    for &id in &inputs.types {
+        graph.layouts.ty(&graph.program.types, id)?;
+    }
     let by_id: BTreeMap<_, _> = program.bodies.iter().map(|b| (b.id, b)).collect();
     let mut constructors = graph.discover(program, &by_id)?;
     let mut bodies = Vec::new();
@@ -270,7 +298,7 @@ impl Graph<'_> {
         let mut visited_types = BTreeSet::new();
         let mut inline_types = BTreeSet::new();
         let mut remaining = crate::analysis::SpecializationLimits::default().max_states;
-        let mut queue = VecDeque::from([self.order[0].clone()]);
+        let mut queue = VecDeque::from(self.order.clone());
         while let Some((id, bindings)) = queue.pop_front() {
             if !seen.insert((id, bindings.clone())) {
                 continue;

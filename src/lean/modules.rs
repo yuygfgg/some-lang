@@ -3,6 +3,7 @@
 
 mod cache;
 mod certificate;
+mod laws;
 mod plan;
 
 use super::proof::{elaborate, frontend, load_with_sdk};
@@ -12,6 +13,8 @@ use crate::ids::{BodyId, FileId};
 use crate::package::sdk::{adjacent, Sdk};
 use crate::package::Packages;
 pub(super) use cache::Inputs;
+pub(crate) use laws::editor_laws;
+pub(super) use laws::{Export as LawExport, LawImports, LawLoader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,13 +218,18 @@ pub(super) fn assertion_imports<'a>(
     program: &'a CompiledProgram,
     bodies: &BTreeSet<BodyId>,
     text: &str,
+    laws: &LawImports,
 ) -> Result<Imports<'a>, String> {
     let mut builder = Builder::for_program(program);
+    // Use the exact checked objects whose exports supplied the law signatures.
+    // read_lock rejects a replacement between lookup and proof elaboration.
+    builder.built.clone_from(&laws.built);
     let tracked = builder.imports(text)?.iter().all(Option::is_some);
-    let providers = assertion_providers(program, bodies, &builder.local)?;
+    let mut providers = assertion_providers(program, bodies, &builder.local)?;
     for module in &providers {
         builder.ensure(module)?;
     }
+    providers.extend(laws.direct.iter().cloned());
     let mut owners: BTreeSet<_> = program
         .foreign_functions()
         .filter(|(id, _, _)| bodies.contains(id))
@@ -328,11 +336,15 @@ impl Source {
     }
 }
 
+type LawInputs = BTreeMap<String, (u64, Vec<String>)>;
+
 struct Builder<'a> {
     sdk: &'a Sdk,
     objects: PathBuf,
     local: BTreeMap<String, PathBuf>,
     local_objects: PathBuf,
+    /// Source fingerprints and direct imports for proof-only navigation.
+    law_inputs: Option<LawInputs>,
     built: BTreeMap<String, cache::Checked>,
     toolchain_overridden: bool,
     compiler: Option<&'a Path>,
@@ -346,6 +358,7 @@ impl<'a> Builder<'a> {
             objects: cache::root(sdk),
             local: BTreeMap::new(),
             local_objects: PathBuf::new(),
+            law_inputs: None,
             built: BTreeMap::new(),
             toolchain_overridden: toolchain_overridden(),
             compiler: None,
@@ -540,7 +553,8 @@ impl<'a> Builder<'a> {
             vec![],
             None,
             self.resolved()?,
-        )?;
+        )
+        .map_err(|e| e.message)?;
         self.messages.push_str(&messages.messages);
         Ok(())
     }

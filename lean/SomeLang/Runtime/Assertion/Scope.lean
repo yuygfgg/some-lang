@@ -4,7 +4,7 @@ import SomeLang.Runtime.Assertion
 Each independent check starts at `init` in the selected function's program.
 The initial frame identifies the only activation allowed to reject an input.
 Calls made by this activation, including recursive calls, must satisfy their
-preconditions. A local reach point belongs to the initial activation as well.
+preconditions. An independent reach goal requires a visit by the initial activation.
 Both kinds of check observe the ordinary scheduler and heap.
 -/
 
@@ -264,7 +264,7 @@ theorem Requirements.ofScan {fuel : Nat} {rule : Shortcut body site}
     Requirements body site initial s :=
   (checked ok).1
 
-private def inspectEntry (p : Program) (world : FFI.World) (args : List Value)
+def inspectEntry (p : Program) (world : FFI.World) (args : List Value)
     (run : Nat → State → Option Issue) : Option Issue :=
   match init p args world with
   | .running s =>
@@ -273,7 +273,7 @@ private def inspectEntry (p : Program) (world : FFI.World) (args : List Value)
     | [] => some .initialization
   | .stopped _ => some .initialization
 
-private theorem inspected {p : Program} {world : FFI.World} {args : List Value}
+theorem inspected {p : Program} {world : FFI.World} {args : List Value}
     {run : Nat → State → Option Issue} (ok : inspectEntry p world args run = none) :
     ∃ s f, init p args world = .running s ∧ s.stack.head? = some f ∧ run f.id s = none := by
   unfold inspectEntry at ok

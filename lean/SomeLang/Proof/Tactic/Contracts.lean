@@ -1,10 +1,11 @@
 import SomeLang.Audit
 import SomeLang.Proof.Assertion.External
 import SomeLang.Proof.Result
+import SomeLang.Proof.Law
 import SomeLang.Proof.Tactic.Reduction
 import SomeLang.Runtime.Assertion.Evaluation
 import SomeLang.Runtime.Assertion.Frame
-import SomeLang.Runtime.Assertion.Scope
+import SomeLang.Proof.Selection
 import SomeLang.Source
 import Lean.ScopedEnvExtension
 
@@ -20,6 +21,7 @@ open Lean Meta Elab Tactic Runtime.Assertion
 private inductive Key where
   | entry (kind program : Name)
   | call (source : String)
+  | law
   deriving BEq, Hashable, Inhabited
 
 private abbrev Registry := Std.HashMap Key (List Name)
@@ -37,11 +39,12 @@ def resultGoal (type : Expr) : Bool :=
   [``Returns, ``Aborts, ``Total, ``Safe].any type.isAppOf
 
 def externalGoal (type : Expr) : Bool :=
-  [``Runtime.AssertionHoldsWith, ``Runtime.RequireHoldsWith, ``Runtime.ReachHoldsWith].any type.isAppOf
+  [``Runtime.AssertionHoldsWith, ``Runtime.RequireHoldsWith, ``Runtime.ReachHoldsWith,
+    ``Runtime.SelectedHoldsWith].any type.isAppOf
 
 def assertionType (type : Expr) : Bool :=
   externalGoal type || [``Runtime.AssertionHoldsAt, ``Runtime.AssertionHolds,
-    ``Runtime.RequireHoldsAt, ``Runtime.ReachHoldsAt].any type.isAppOf
+    ``Runtime.RequireHoldsAt, ``Runtime.ReachHoldsAt, ``Runtime.SelectedHoldsAt].any type.isAppOf
 
 /-- Expand a compiler-generated assertion label without unfolding the
 program, its state, or the external quantifier. -/
@@ -81,6 +84,18 @@ summary to programs that contain the corresponding SDK function. -/
 def namedContract (type : Expr) :=
   (callBuilder? type.consumeMData).isSome || assertionType type.getForallBody.consumeMData
 
+-- An explicit theorem can certify one exported law or a conjunction of laws.
+partial def lawGoal (env : Environment) (target : Expr) : Bool :=
+  match_expr target.consumeMData with
+  | And p q => lawGoal env p && lawGoal env q
+  | _ => target.getAppFn.constName?.any (Law.exports.getState env).contains
+
+/-- Find the program supplied as part of a type or operation argument. -/
+def lawProgram? (claim : Expr) : Option Expr := do
+  let owner ← claim.find? fun e =>
+    e.isAppOfArity ``Law.Operation.mk 4 || e.isAppOfArity ``Law.TypeBinding.mk 3
+  owner.getAppArgs[0]?
+
 private def checkContract (name : Name) (source : Option String) : MetaM Key := do
   let info ← getConstInfo name
   unless info.isTheorem do throwError "[some_contract] requires a theorem"
@@ -89,9 +104,11 @@ private def checkContract (name : Name) (source : Option String) : MetaM Key := 
     unless !label.isEmpty && info.levelParams.isEmpty && namedContract info.type do
       throwError "a named [some_contract] requires an assertion, Summary, FrameSummary or TerminalSummary theorem"
     return .call label
-  forallTelescope info.type fun _ result => do
-    let some (kind, program) := entry? (← contractTarget result)
-      | throwError "expected an entry contract or an assertion. Use [some_contract \"name\"] for a call summary"
+  forallTelescope (← contractTarget info.type) fun _ result => do
+    let target ← contractTarget result
+    if lawGoal (← getEnv) target then return .law
+    let some (kind, program) := entry? target
+      | throwError "expected an entry contract, a law or an assertion. Use [some_contract \"name\"] for a call summary"
     return .entry kind program
 
 syntax (name := someContractAttr) "some_contract" (ppSpace str)? : attr
@@ -119,6 +136,80 @@ def registeredCalls (env : Environment) : Array (String × Name) := Id.run do
 def restoreCall (source : String) (name : Name) : CoreM Unit := do
   let key ← (checkContract name (some source)).run'
   contracts.add (key, name) .local
+
+def registeredLaws (env : Environment) : List Name :=
+  (contracts.getState env).getD .law []
+
+def restoreLaw (name : Name) : CoreM Unit := do
+  let .law ← (checkContract name none).run' | throwError "expected a law proof at {name}"
+  contracts.add (.law, name) .local
+
+-- A compiler-generated theorem may state a label rather than exposing
+-- the quantifiers. Expose this single alias before reducible matching.
+private def revealStatement (proof : Expr) : MetaM Expr := do
+  let type ← inferType proof
+  if !type.isConst then return proof
+  mkExpectedTypeHint proof (← contractTarget type)
+
+-- A source composition is one conjunction as a conclusion, but it supplies
+-- separate hypotheses in a conditional goal. Keep all original parameters
+-- and premises when making a projection available to the solver.
+private partial def lawMembers (proof type : Expr) : List Expr :=
+  match_expr type.consumeMData with
+  | And p q =>
+    lawMembers (mkApp3 (mkConst ``And.left) p q proof) p ++
+    lawMembers (mkApp3 (mkConst ``And.right) p q proof) q
+  | _ => [proof]
+
+private def projections (proof : Expr) : MetaM (List Expr) := do
+  let type ← contractTarget (← inferType proof)
+  unless type.getForallBody.consumeMData.isAppOf ``And do return []
+  forallTelescope type fun xs conclusion => do
+    unless lawGoal (← getEnv) conclusion do return []
+    (lawMembers (mkAppN proof xs) conclusion).mapM (mkLambdaFVars xs ·)
+
+-- Separate source declarations can bind the same program under different
+-- names. Match the literal program once, keeping the operation indices,
+-- callback environments and foreign bindings in the statement.
+private def alignLaw (graph : Expr) (proof : Expr) : MetaM Expr := do
+  let type ← contractTarget (← inferType proof)
+  let some original := lawProgram? type | return proof
+  if original == graph then return proof
+  let env ← getEnv
+  let .const old [] := original | return proof
+  let .const current [] := graph | return proof
+  let some (.defnInfo a) := env.find? old | return proof
+  let some (.defnInfo b) := env.find? current | return proof
+  unless a.type.isConstOf ``Runtime.Program && a.type == b.type && a.value == b.value do
+    return proof
+  mkExpectedTypeHint proof (type.replace fun e => if e == original then some graph else none)
+
+-- A law assumption has the code and its bindings as arguments. Use only
+-- matching theorems and local facts. Unfolding an unrelated program to test
+-- a candidate would be expensive and can start a fresh simulation.
+private def solveLaws (g : MVarId) (target : Expr) (explicit : Array Expr := #[]) : TacticM Bool := do
+  let env ← getEnv
+  unless lawGoal env target do return false
+  let names := registeredLaws env
+  let saved ← Tactic.saveState
+  let closed ← observing? <| withoutRecover do
+    let goal ← g.change target
+    let lemmas ← names.mapM fun n => do revealStatement (← mkConstWithFreshMVarLevels n)
+    let mut rules := explicit.toList ++ lemmas
+    let mut localRules := (← getLocalHyps).toList
+    if let some graph := lawProgram? target then
+      rules ← rules.mapM fun h => do alignLaw graph h
+      localRules ← localRules.mapM fun h => do alignLaw graph h
+    let members ← (rules ++ localRules).flatMapM fun h => do projections h
+    let candidates := rules ++ members ++ [mkConst ``And.intro]
+    let [] ← Meta.SolveByElim.solveByElim {
+      transparency := .reducible, maxDepth := 16, exfalso := false, symm := false,
+      intro := false, constructor := false
+    } (candidates.map pure) (fun _ => pure localRules) [goal] | failure
+    guard !(← instantiateMVars (mkMVar g)).hasMVar
+  if closed.isSome then return true
+  saved.restore
+  return false
 
 -- Evaluate only the expression at this dispatch. The kernel checks that
 -- the value used in the equality is the result of the actual instructions.
@@ -154,6 +245,7 @@ private def resumeCaller (g : MVarId) (type : Expr) (fuel : Nat) : TacticM Unit 
 
 private def premise (g : MVarId) (fuel : Nat) : TacticM Unit := g.withContext do
   let type := (← instantiateMVars (← g.getType)).consumeMData
+  if ← solveLaws g type then return
   let conclusion := type.getForallBody.consumeMData
   if conclusion.isAppOf ``Continuation then return ← resumeCaller g type fuel
   if conclusion.isAppOf ``Accepted then
@@ -207,7 +299,8 @@ def tryEntry (goal : MVarId) (target : Expr) (explicit : Array Expr) (fuel : Nat
     let ok ← observing? <| withoutRecover do
       -- Do not unfold an interpreter to match two different programs.
       let named ← goal.change target
-      let remaining ← withReducible <| named.apply candidate
+      let proof ← revealStatement candidate
+      let remaining ← withReducible <| named.apply proof
       for g in remaining do
         unless ← g.isAssigned do premise g fuel
       guard !(← instantiateMVars (mkMVar goal)).hasMVar
@@ -216,7 +309,7 @@ def tryEntry (goal : MVarId) (target : Expr) (explicit : Array Expr) (fuel : Nat
       return true
     saved.restore
     trace[some_auto] "declined {candidate}"
-  return false
+  solveLaws goal target explicit
 
 structure CallRules where
   supplied : List Expr := []

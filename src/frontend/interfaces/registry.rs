@@ -23,6 +23,23 @@ pub(crate) struct Selection {
     pub arguments: Vec<Type>,
 }
 
+/// A generic call can use an explicit bound or a complete set of
+/// marker-dependent implementations. Proofs must distinguish these cases.
+pub(super) enum Dispatch {
+    Concrete(Selection),
+    Assumed,
+    ByMarker((String, String)),
+}
+
+/// A structural marker on an erased value can lack evidence for both
+/// polarities. Other markers always have one of the two polarities.
+pub(crate) fn marker_cases(marker: &str) -> impl DoubleEndedIterator<Item = Option<bool>> {
+    let structural = crate::types::markers::Marker::from_name(marker).is_some();
+    [Some(true), Some(false), None]
+        .into_iter()
+        .filter(move |case| case.is_some() || structural)
+}
+
 pub(super) type AliasMembers = BTreeMap<String, BTreeSet<String>>;
 
 struct Implementation {
@@ -54,6 +71,9 @@ pub(crate) struct Registry {
     aliases: BTreeMap<String, InterfaceAlias>,
     impls: BTreeMap<String, Vec<Implementation>>,
     markers: markers::Markers,
+    /// During proof specialization an erased receiver may provide
+    /// neither positive nor negative evidence for a structural marker.
+    pub(super) erased_markers: BTreeSet<(String, String)>,
 }
 
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
@@ -136,6 +156,7 @@ impl Registry {
             aliases: BTreeMap::new(),
             impls: BTreeMap::new(),
             markers: markers::Markers::collect(file, owners)?,
+            erased_markers: Default::default(),
         };
         let mut diagnostics = Vec::new();
         let mut names = BTreeMap::new();

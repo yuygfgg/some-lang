@@ -1,0 +1,13 @@
+// Each relation describes comparisons on fresh, independent inputs.
+import law /algorithm/Order as order;
+import law /algorithm/Equality as equality;
+
+export law Ascending(T, less: fn(&T, &T) -> bool) =
+    order::AcceptsSmaller(T, less) + order::RejectsEqualOrLarger(T, less);
+
+export law StrictWeakOrder(T, less: fn(&T, &T) -> bool) =
+    order::Irreflexive(T, less) + order::Transitive(T, less) +
+    order::TransitiveTies(T, less);
+
+export law Equivalence(T: PartialEq) =
+    equality::Reflexive(T) + equality::Symmetric(T) + equality::Transitive(T);

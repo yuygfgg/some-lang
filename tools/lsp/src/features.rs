@@ -37,6 +37,8 @@ pub struct Snapshot {
     pub transformations: Transformations,
     pub implementations: Implementations,
     pub diagnostics: Diagnostics,
+    pub law_inputs: BTreeSet<PathBuf>,
+    law_imports: BTreeMap<Span, PathBuf>,
     uris: BTreeMap<PathBuf, Url>,
 }
 
@@ -61,6 +63,8 @@ impl Snapshot {
             tokens: report.tokens,
             comments: report.comments,
             diagnostics: BTreeMap::new(),
+            law_inputs: report.law_inputs,
+            law_imports: report.law_imports,
             uris,
         };
         for error in report.diagnostics {
@@ -187,6 +191,16 @@ impl Snapshot {
 
     pub fn definition(&self, position: Position) -> Option<Location> {
         let offset = positions::offset(self.file(), position)?;
+        if let Some((_, path)) = self
+            .law_imports
+            .iter()
+            .find(|(span, _)| (span.start..span.end).contains(&offset))
+        {
+            return Some(Location::new(
+                Url::from_file_path(path).ok()?,
+                Range::default(),
+            ));
+        }
         let destination = match self.index.import_at(offset) {
             Some(target) => Span::empty(target, 0),
             None => self.symbol_at(position)?.0.name_span,
@@ -267,11 +281,13 @@ impl Snapshot {
         }
         if !matches!(
             before.last().map(|t| &t.kind),
-            Some(TokenKind::ColonColon | TokenKind::Dot)
+            Some(TokenKind::ColonColon | TokenKind::Dot | TokenKind::Hash)
         ) {
             let keywords = Keyword::ALL
                 .iter()
-                .map(|k| (k.as_str(), CompletionItemKind::KEYWORD));
+                .map(|k| k.as_str())
+                .chain(self.index.proofs.completions(at).iter().copied())
+                .map(|k| (k, CompletionItemKind::KEYWORD));
             let types = PrimitiveType::ALL
                 .iter()
                 .map(|t| (t.as_str(), CompletionItemKind::STRUCT));
@@ -317,7 +333,10 @@ impl Snapshot {
         }
         top.sort_by_key(|s| s.range.start);
         for symbol in &mut top {
-            if matches!(symbol.kind, SymbolKind::STRUCT | SymbolKind::ENUM) {
+            if matches!(
+                symbol.kind,
+                SymbolKind::STRUCT | SymbolKind::ENUM | SymbolKind::FUNCTION
+            ) {
                 symbol.children = children.remove(symbol.name.as_str()).map(|mut members| {
                     members.sort_by_key(|s| s.range.start);
                     members
@@ -332,7 +351,9 @@ impl Kind {
     fn completion(self) -> CompletionItemKind {
         use CompletionItemKind as Item;
         match self {
-            Self::Namespace => Item::MODULE,
+            Self::Namespace | Self::LawNamespace => Item::MODULE,
+            Self::Law => Item::INTERFACE,
+            Self::Marker { .. } => Item::REFERENCE,
             Self::Function => Item::FUNCTION,
             Self::Method => Item::METHOD,
             Self::Struct => Item::STRUCT,
@@ -347,7 +368,9 @@ impl Kind {
 
     fn outline(self) -> SymbolKind {
         match self {
-            Self::Namespace => SymbolKind::MODULE,
+            Self::Namespace | Self::LawNamespace => SymbolKind::MODULE,
+            Self::Law => SymbolKind::INTERFACE,
+            Self::Marker { .. } => SymbolKind::KEY,
             Self::Function => SymbolKind::FUNCTION,
             Self::Method => SymbolKind::METHOD,
             Self::Struct => SymbolKind::STRUCT,

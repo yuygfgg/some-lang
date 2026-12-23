@@ -276,6 +276,7 @@ impl Registry {
         let mut headers = File {
             items: vec![],
             imports: vec![],
+            proofs: Default::default(),
             span: file.span,
         };
         let mut scopes = BTreeMap::new();

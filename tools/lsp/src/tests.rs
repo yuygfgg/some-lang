@@ -392,8 +392,10 @@ fn hints_do_not_guess_types_when_lowering_failed() {
 #[test]
 fn function_parameters_are_visible_in_preconditions() {
     let snapshot = check(
-        "fn check(n: usize) -> void requires(n > 0) { local_assert(n > 0); local_reach(); }
-         fn main() -> void { check(1); proof_reach(); }",
+        "fn check(n: usize) -> void requires(n > 0) { #positive assert n > 0; #done; }
+         fn main() -> void { check(1); #done; }
+         prove check { holds #positive; reach #done; }
+         prove { reach main#done; }",
         &[],
     );
     assert!(
@@ -402,10 +404,169 @@ fn function_parameters_are_visible_in_preconditions() {
         snapshot.diagnostics
     );
     assert_eq!(hover(&snapshot, "requires(n"), "n: usize");
-    assert_eq!(hover(&snapshot, "local_assert(n"), "n: usize");
+    assert_eq!(hover(&snapshot, "#positive assert n"), "n: usize");
     assert_eq!(
         hover(&snapshot, "{ check"),
         "fn check(n: usize) -> void requires(n > 0)"
+    );
+}
+
+#[test]
+fn proofs_resolve_function_markers_and_type_or_callable_parameters() {
+    let snapshot = check(
+        "import law ./Proof/Order as ord;
+         law Ordered(T, less: fn(&T, &T) -> bool) = ord::Ascending(T, less);
+         fn check<T>(x: T, less: fn(&T, &T) -> bool) -> void {
+             #ok assert true;
+             #done;
+         }
+         fn main() -> void { #ok assert false; }
+         prove check { given Ordered(T, less); holds #ok; reach #done; }
+         prove { holds main#ok; }",
+        &[],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert_eq!(hover(&snapshot, "holds #ok"), "#ok assert true");
+    assert_eq!(hover(&snapshot, "main#ok"), "#ok assert false");
+    assert_eq!(hover(&snapshot, "given Ordered(T"), "T");
+    assert_eq!(
+        hover(&snapshot, "given Ordered(T, less"),
+        "less: fn(&T, &T) -> bool"
+    );
+    assert_eq!(labels(&snapshot, "holds #"), ["ok"]);
+    assert_eq!(labels(&snapshot, "reach #"), ["done", "ok"]);
+    assert!(hover(&snapshot, "given Orde").starts_with("law Ordered("));
+    let help = snapshot
+        .signature_help(after(&snapshot, "given Ordered(T, "))
+        .unwrap();
+    assert_eq!(help.active_parameter, Some(1));
+    let ordinary = labels(&snapshot, "fn main() -> void { ");
+    assert!(!ordinary
+        .iter()
+        .any(|s| matches!(s.as_str(), "ok" | "done" | "Ordered" | "ord")));
+    let def = snapshot.definition(after(&snapshot, "reach #do")).unwrap();
+    assert_eq!(def.range.start.line, 4);
+}
+
+#[test]
+fn proof_names_use_module_exports_and_marker_ownership() {
+    let snapshot = check(
+        "import ./helper as h;
+         prove h::Public(u8);
+         prove { holds h::run#ready; }",
+        &[(
+            "helper.lang",
+            "export law Public(T) = Hidden(T);
+             law Hidden(T) = Other(T);
+             export fn run() -> void { #ready assert true; }",
+        )],
+    );
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert!(hover(&snapshot, "h::Pub").starts_with("law Public("));
+    assert_eq!(hover(&snapshot, "run#rea"), "#ready assert true");
+    let labels = labels(&snapshot, "prove h::");
+    assert!(labels.contains(&"Public".to_owned()));
+    assert!(!labels.contains(&"Hidden".to_owned()));
+}
+
+#[test]
+fn proof_imports_open_the_lean_module_without_building_it() {
+    let snapshot = check("import law /algorithm/Calls as alg;", &[]);
+    let destination = snapshot
+        .definition(after(&snapshot, "/algorithm/C"))
+        .unwrap();
+    assert!(destination
+        .uri
+        .path()
+        .ends_with("/algorithm/Proof/Calls.lean"));
+}
+
+#[test]
+fn proof_queries_use_cached_leaf_signatures_and_lean_locations() {
+    use some_lang::{driver::editor, ids::Span};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("main.lang");
+    let source = "import law ./Order;
+                  import law ./Order as ord;
+                  import law ./Unavailable as missing;
+                  import ./api as api;
+                  law Sorted(T, less: fn(&T, &T) -> bool) = ord::Ascending(T, less);
+                  prove Ascending(u8, lt);
+                  prove api::order::Ascending(u8, lt);
+                  prove api::hidden::Ascending(u8, lt);
+                  prove missing::Ascending(u8, lt);
+                  fn main() -> void { }";
+    let api = "export import law ./Order as order;
+               import law ./Order as hidden;";
+    let buffers = BTreeMap::from([
+        (main.clone(), source.to_owned()),
+        (root.join("api.lang"), api.to_owned()),
+    ]);
+    let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let mut report = editor::check(&main, &buffers, &sdk);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    let lean = report
+        .sources
+        .add_file(
+            root.join("Order.lean").to_str().unwrap(),
+            "namespace Fixture\ndef Ascending",
+        )
+        .unwrap();
+    for import in report.parsed.values().flat_map(|f| &f.proofs.law_imports) {
+        if import.path == "./Order" {
+            report.law_exports.insert(
+                import.span,
+                vec![editor::LawExport {
+                    name: "Ascending".into(),
+                    full_name: "Fixture.Ascending".into(),
+                    params: vec!["T: type".into(), "less: fn(&T, &T) -> bool".into()],
+                    span: Span::new(lean, 22, 31),
+                }],
+            );
+        }
+    }
+    let snapshot = Snapshot::new(report, BTreeMap::new());
+    for prefix in ["ord::", "api::order::"] {
+        assert_eq!(labels(&snapshot, prefix), ["Ascending"]);
+    }
+    for prefix in ["api::hidden::", "missing::"] {
+        assert!(labels(&snapshot, prefix).is_empty());
+    }
+    assert!(!labels(&snapshot, "fn main() -> void { ")
+        .iter()
+        .any(|s| s == "Ascending"));
+    assert!(!snapshot.outline().iter().any(|s| s.name == "Ascending"));
+    assert_eq!(
+        hover(&snapshot, "prove Asce"),
+        "law Ascending(T: type, less: fn(&T, &T) -> bool)  // Fixture.Ascending"
+    );
+    let help = snapshot
+        .signature_help(after(&snapshot, "ord::Ascending(T, "))
+        .unwrap();
+    assert_eq!(help.active_parameter, Some(1));
+    let parameters = help.signatures[0].parameters.as_ref().unwrap();
+    assert_eq!(parameters.len(), 2);
+    assert_eq!(
+        parameters[1].label,
+        ParameterLabel::Simple("less: fn(&T, &T) -> bool".into())
+    );
+    let destination = snapshot
+        .definition(after(&snapshot, "api::order::Asc"))
+        .unwrap();
+    assert!(destination.uri.path().ends_with("/Order.lean"));
+    assert_eq!(
+        destination.range,
+        Range::new(Position::new(1, 4), Position::new(1, 13))
     );
 }
 

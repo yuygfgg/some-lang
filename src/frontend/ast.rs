@@ -6,13 +6,17 @@
 
 use crate::ids::Span;
 
-use super::token::{FloatLiteral, IntLiteral, Keyword, PrimitiveType, StringLiteral};
+use super::token::{FloatLiteral, IntLiteral, PrimitiveType, StringLiteral};
+
+mod proofs;
+pub use proofs::*;
 
 /// A parsed source file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct File {
     pub imports: Vec<Import>,
     pub items: Vec<Item>,
+    pub proofs: ProofModule,
     pub span: Span,
 }
 
@@ -395,30 +399,12 @@ pub struct Expr {
     pub span: Span,
 }
 
-/// The proof obligation selected by a source marker.
+/// The runtime operation at a proof site. A declaration selects its scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProofKind {
     Assert,
-    LocalAssert,
     Requires,
-    Reach,
-    LocalReach,
-}
-
-impl ProofKind {
-    pub fn keyword(self) -> Keyword {
-        match self {
-            Self::Assert => Keyword::ProofAssert,
-            Self::LocalAssert => Keyword::LocalAssert,
-            Self::Requires => Keyword::Requires,
-            Self::Reach => Keyword::ProofReach,
-            Self::LocalReach => Keyword::LocalReach,
-        }
-    }
-
-    pub fn is_reach(self) -> bool {
-        matches!(self, Self::Reach | Self::LocalReach)
-    }
+    Marker,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -46,6 +46,24 @@ fn reopen_main(root: &Path) {
     assert!(editor.status.success(), "{editor:?}");
 }
 
+#[test]
+fn editor_restores_the_law_predicate_and_its_dependent_record_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("main.lang"),
+        include_str!("../lean/Tests/assertions/equivalence.lang"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.lean"),
+        include_str!("../lean/Tests/assertions/equivalence.lean"),
+    )
+    .unwrap();
+    cli(root, &["check", "main.lang"], None);
+    reopen_main(root);
+}
+
 const FIXTURE: &str = "import /demo as demo; export fn call() -> i64 { demo::number() }";
 
 fn library(dir: &Path, answer: u8) {
@@ -387,12 +405,13 @@ fn an_automatic_shadow_cannot_import_a_refinement_for_a_different_owner() {
 extern "C" fn noise() -> u32;
 fn main() -> void {
     let _ = unsafe { device_ping() };
-    proof_assert(unsafe { noise() } == 7);
-}"#,
+    #ok assert unsafe { noise() } == 7;
+}
+prove { holds main#ok; }"#,
     )
     .unwrap();
     let proof = "some_lang assertions\nopen SomeLang.Proof\n\
-                 theorem main.assertion0_proof : main.assertion0 := by some_auto\n";
+                 theorem main.program.assertion_ok_proof : main.program.assertion_ok := by some_auto\n";
     fs::write(root.join("main.lean"), format!("import SomeLang\n{proof}")).unwrap();
     let caller = ["check", "main.lang", "--std-root", "sdk"];
     cli(root, &caller, Some(issue));
@@ -400,7 +419,7 @@ fn main() -> void {
     // Explicit proof imports may include functions absent from the program.
     fs::write(
         root.join("main.lang"),
-        "fn main() -> void { proof_assert(true); }",
+        "fn main() -> void { #ok assert true; } prove { holds main#ok; }",
     )
     .unwrap();
     fs::write(
@@ -477,7 +496,7 @@ def providerAnswer : Nat := 42
     );
     fs::write(
         root.join("main.lang"),
-        "import /demo as selected; fn main() -> void { let n = selected::number(); proof_assert(n == 42); }",
+        "import /demo as selected; fn main() -> void { let n = selected::number(); #ok assert n == 42; } prove { holds main#ok; }",
     )
     .unwrap();
     cli(
@@ -499,7 +518,7 @@ example : localBudget.steps = 10 := rfl
 example : localBudget.label = "local" := rfl
 
 run_cmd Lean.Elab.Command.liftCoreM do
-  let .thmInfo proof ← Lean.getConstInfo ``main.assertion0_proof | throwError "missing proof"
+  let .thmInfo proof ← Lean.getConstInfo ``main.program.assertion_ok_proof | throwError "missing proof"
   unless proof.value.getUsedConstants.contains `checkedNumber do throwError "unused summary"
   if (← Lean.getEnv).contains `providerAnswer then throwError "unrelated SDK declaration"
 "#;
@@ -537,7 +556,7 @@ run_cmd Lean.Elab.Command.liftCoreM do
     fs::write(root.join("demo.lang"), "export fn number() -> i64 { 42 }").unwrap();
     fs::write(
         root.join("main.lang"),
-        "import ./demo as selected; fn main() -> void { proof_assert(selected::number() == 42); }",
+        "import ./demo as selected; fn main() -> void { #ok assert selected::number() == 42; } prove { holds main#ok; }",
     )
     .unwrap();
     fs::write(root.join("main.lean"), proof).unwrap();
@@ -561,7 +580,7 @@ fn automatic_contracts_cannot_introduce_foreign_assumptions() {
     fs::write(&dependency, helper).unwrap();
     fs::write(
         root.join("main.lang"),
-        "import /demo; fn main() -> void { proof_assert(number() == 42); }",
+        "import /demo; fn main() -> void { #ok assert number() == 42; } prove { holds main#ok; }",
     )
     .unwrap();
     let list = ["proof", "list", "main.lang", "--std-root", "sdk"];
@@ -605,7 +624,7 @@ theorem checkedPrefix (p : Program) (body site : Nat) (w : FFI.World)
     )
     .unwrap();
     let source = r#"import /demo as lib;
-fn main() -> void { proof_assert(lib::number() == 42); }"#;
+fn main() -> void { #ok assert lib::number() == 42; } prove { holds main#ok; }"#;
     fs::write(root.join("main.lang"), source).unwrap();
     fs::write(
         root.join("main.lean"),
@@ -613,10 +632,10 @@ fn main() -> void { proof_assert(lib::number() == 42); }"#;
 some_lang assertions
 open SomeLang SomeLang.Proof
 
-theorem main.assertion0_proof : main.assertion0 := by some_auto
+theorem main.program.assertion_ok_proof : main.program.assertion_ok := by some_auto
 
 run_cmd Lean.Elab.Command.liftCoreM do
-  let .thmInfo info ← Lean.getConstInfo ``main.assertion0_proof | throwError "missing theorem"
+  let .thmInfo info ← Lean.getConstInfo ``main.program.assertion_ok_proof | throwError "missing theorem"
   unless info.value.getUsedConstants.contains `checkedPrefix do
     throwError "missing entry theorem"
 "#,
@@ -669,10 +688,10 @@ app = "main.lang"
     };
     fs::write(
         root.join("main.lang"),
-        "import /demo; fn main() -> void { proof_assert(number() == 7); }",
+        "import /demo; fn main() -> void { #ok assert number() == 7; } prove { holds main#ok; }",
     )
     .unwrap();
-    fs::write(root.join("main.lean"), "import SomeLang\nopen SomeLang.Proof\nsome_lang assertions\ntheorem main.assertion0_proof : main.assertion0 := by some_auto\n").unwrap();
+    fs::write(root.join("main.lean"), "import SomeLang\nopen SomeLang.Proof\nsome_lang assertions\ntheorem main.program.assertion_ok_proof : main.program.assertion_ok := by some_auto\n").unwrap();
     let check = ["check", "--std-root", "sdk"];
     manifest("check = false");
     cli(root, &check, None);

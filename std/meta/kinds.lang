@@ -12,7 +12,8 @@ export enum Kind {
     Float, String, Bool, Tuple, Array, Record,
     Unsafe, Match, Arm, While, For, Closure,
     Capture, Unary, Operator, Binary, Call, Index,
-    Slice, GenericExpr, Cast, Try, Paren,
+    Slice, GenericExpr, Cast, Try, Paren, LawImport,
+    Law, Prove, ProofMarker, Reach, Holds,
 }
 
 export fn decode_kind(tag: u8) -> Kind {
@@ -34,7 +35,9 @@ export fn decode_kind(tag: u8) -> Kind {
         Kind::Arm, Kind::While, Kind::For, Kind::Closure,
         Kind::Capture, Kind::Unary, Kind::Operator, Kind::Binary,
         Kind::Call, Kind::Index, Kind::Slice, Kind::GenericExpr,
-        Kind::Cast, Kind::Try, Kind::Paren,
+        Kind::Cast, Kind::Try, Kind::Paren, Kind::LawImport,
+        Kind::Law, Kind::Prove, Kind::ProofMarker, Kind::Reach,
+        Kind::Holds,
     ];
     tags[tag as usize]
 }
@@ -112,6 +115,12 @@ export fn kind_name(value: Kind) -> &[u8] {
         Kind::Cast => "Cast",
         Kind::Try => "Try",
         Kind::Paren => "Paren",
+        Kind::LawImport => "LawImport",
+        Kind::Law => "Law",
+        Kind::Prove => "Prove",
+        Kind::ProofMarker => "ProofMarker",
+        Kind::Reach => "Reach",
+        Kind::Holds => "Holds",
     }
 }
 

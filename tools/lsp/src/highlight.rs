@@ -41,7 +41,9 @@ pub fn legend() -> SemanticTokensLegend {
 impl Kind {
     fn semantic(self) -> Type {
         match self {
-            Self::Namespace => Type::NAMESPACE,
+            Self::Namespace | Self::LawNamespace => Type::NAMESPACE,
+            Self::Law => Type::INTERFACE,
+            Self::Marker { .. } => Type::PROPERTY,
             Self::Function => Type::FUNCTION,
             Self::Method => Type::METHOD,
             Self::Struct => Type::STRUCT,
@@ -68,7 +70,9 @@ impl Snapshot {
             let mut flags = 0;
             let ty = match &token.kind {
                 Ident(name) => {
-                    if let Some(s) = self.index.resolve(&self.tokens, i) {
+                    if self.index.proofs.keyword(&self.tokens, i) {
+                        Type::KEYWORD
+                    } else if let Some(s) = self.index.resolve(&self.tokens, i) {
                         if token.span == s.name_span {
                             flags |= DECLARATION;
                         }

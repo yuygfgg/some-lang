@@ -1,7 +1,11 @@
 fn joined() -> void {
-    proof_assert(join(spawn(|| true)));
+    #completed assert join(spawn(|| true));
 }
 
 fn main() -> void {
     joined();
+}
+
+prove {
+    holds joined#completed;
 }

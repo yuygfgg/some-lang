@@ -18,8 +18,11 @@ use super::ast::{
 use super::lexer;
 mod expansion;
 mod interfaces;
+mod proofs;
 use super::token::{IntBase, IntLiteral, Keyword, Token, TokenKind};
+pub(crate) use expansion::parse_fragment_with_markers;
 pub use expansion::{parse_fragment, parse_skeleton, Category, FragmentSyntax, Header, Site};
+pub(crate) use proofs::parse_law_params;
 
 const BP_OR: u8 = 3;
 const BP_AND: u8 = 4;
@@ -100,6 +103,7 @@ pub fn parse_tokens(file: FileId, tokens: Vec<Token>) -> ParseOutput {
 struct Parser {
     prelude: bool,
     sites: Vec<Site>,
+    markers: Vec<super::ast::ProofMarker>,
     file: FileId,
     tokens: Vec<Token>,
     pos: usize,
@@ -131,6 +135,7 @@ impl Parser {
         Self {
             prelude: false,
             sites: Vec::new(),
+            markers: Vec::new(),
             file,
             tokens,
             pos: 0,
@@ -212,6 +217,7 @@ impl Parser {
         let start = self.current().span;
         let mut items = Vec::new();
         let mut imports = Vec::new();
+        let mut proofs = super::ast::ProofModule::default();
         while !self.at(&TokenKind::Eof) {
             if self.at_site() {
                 let span = self.parse_site(Category::Item);
@@ -225,11 +231,26 @@ impl Parser {
             let before = self.pos;
             let exported = self.eat_keyword(Keyword::Export);
             if self.at_keyword(Keyword::Import) {
-                let mut import = self.parse_import(exported);
+                let (mut import, law) = self.parse_import(exported);
                 if include_modifiers {
                     import.span.start = self.tokens[before].span.start;
                 }
-                imports.push(import);
+                if law {
+                    proofs.law_imports.push(import);
+                } else {
+                    imports.push(import);
+                }
+            } else if self.at_word("law") {
+                let mut law = self.parse_law(exported);
+                if include_modifiers {
+                    law.span.start = self.tokens[before].span.start;
+                }
+                proofs.laws.push(law);
+            } else if self.at_word("prove") {
+                if exported {
+                    self.unexpected("a proof goal cannot be exported");
+                }
+                proofs.proofs.push(self.parse_proof_decl());
             } else {
                 let mut item = self.parse_item();
                 if include_modifiers {
@@ -251,9 +272,11 @@ impl Parser {
         }
         let end = self.current().span.end;
         let span = Span::new(self.file, start.start, end);
+        proofs.markers = std::mem::take(&mut self.markers);
         File {
             items,
             imports,
+            proofs,
             span,
         }
     }
@@ -296,6 +319,10 @@ impl Parser {
 
     fn at_keyword(&self, keyword: Keyword) -> bool {
         self.at(&TokenKind::Keyword(keyword))
+    }
+
+    fn at_word(&self, word: &str) -> bool {
+        matches!(&self.current().kind, TokenKind::Ident(s) if s == word)
     }
 
     fn bump(&mut self) -> Token {
@@ -488,8 +515,19 @@ impl Parser {
         }
     }
 
-    fn parse_import(&mut self, exported: bool) -> Import {
+    fn parse_import(&mut self, exported: bool) -> (Import, bool) {
         let start = self.bump().span.start;
+        // A package may already be called `law` or `law/order`. A space
+        // separates the import category from an absolute SDK path.
+        let law = self.at_word("law")
+            && match self.peek(1).kind {
+                TokenKind::Slash => self.current().span.end < self.peek(1).span.start,
+                TokenKind::Dot | TokenKind::DotDot | TokenKind::Ident(_) => true,
+                _ => false,
+            };
+        if law {
+            self.bump();
+        }
         let mut path = String::new();
         if self.eat(&TokenKind::Slash) {
             path.push('/');
@@ -512,13 +550,14 @@ impl Parser {
             .then(|| self.expect_ident("a module alias"))
             .unzip();
         self.expect(&TokenKind::Semi, "`;`");
-        Import {
+        let import = Import {
             path,
             alias,
             alias_span,
             exported,
             span: Span::new(self.file, start, self.consumed_end()),
-        }
+        };
+        (import, law)
     }
 
     fn parse_generics(&mut self) -> Vec<GenericParam> {
@@ -832,17 +871,18 @@ impl Parser {
 
     /// These keywords introduce statements but cannot start expressions.
     fn starts_statement_only(&self) -> bool {
-        matches!(
-            self.current().kind,
-            TokenKind::Keyword(
-                Keyword::Let
-                    | Keyword::Drop
-                    | Keyword::Yield
-                    | Keyword::Return
-                    | Keyword::Break
-                    | Keyword::Continue
-            )
-        ) && !self.at_declaration()
+        self.at(&TokenKind::Hash)
+            || matches!(
+                self.current().kind,
+                TokenKind::Keyword(
+                    Keyword::Let
+                        | Keyword::Drop
+                        | Keyword::Yield
+                        | Keyword::Return
+                        | Keyword::Break
+                        | Keyword::Continue
+                )
+            ) && !self.at_declaration()
     }
 
     fn recover_statement_separator(&mut self) {
@@ -1164,6 +1204,7 @@ impl Parser {
     // points. A missing token can point at the next declaration or at EOF.
     fn parse_callable_body(&mut self, allow_requires: bool) -> Block {
         let before = self.diagnostics.len();
+        let first_marker = self.markers.len();
         // A requirement runs in parameter scope before the first written
         // statement. Keep its own span for diagnostics and proof templates.
         let mut requirements = Vec::new();
@@ -1171,7 +1212,12 @@ impl Parser {
             if !allow_requires {
                 self.unexpected("`requires` needs an ordinary function body");
             }
-            let expr = self.parse_proof(ProofKind::Requires);
+            let start = self.bump().span.start;
+            let condition = self.parse_condition();
+            let expr = Expr {
+                kind: ExprKind::Proof(ProofKind::Requires, Some(Box::new(condition))),
+                span: self.span_from(start),
+            };
             requirements.push(Stmt {
                 span: expr.span,
                 kind: StmtKind::Expr {
@@ -1181,6 +1227,7 @@ impl Parser {
             });
         }
         let mut body = self.parse_block();
+        self.check_marker_names(first_marker);
         if !requirements.is_empty() {
             body.stmts.splice(..0, requirements);
         }
@@ -1249,6 +1296,7 @@ impl Parser {
     fn parse_stmt(&mut self) -> Stmt {
         let start = self.current().span;
         match self.current().kind {
+            TokenKind::Hash => self.parse_marker(),
             TokenKind::Keyword(Keyword::Let) => {
                 let kind = self.parse_let_stmt();
                 let span = let_kind_span(&kind).unwrap_or(start);
@@ -2333,10 +2381,6 @@ impl Parser {
                 }
             }
             TokenKind::LParen => self.parse_tuple_or_paren_expr(start),
-            TokenKind::Keyword(Keyword::ProofAssert) => self.parse_proof(ProofKind::Assert),
-            TokenKind::Keyword(Keyword::LocalAssert) => self.parse_proof(ProofKind::LocalAssert),
-            TokenKind::Keyword(Keyword::ProofReach) => self.parse_proof(ProofKind::Reach),
-            TokenKind::Keyword(Keyword::LocalReach) => self.parse_proof(ProofKind::LocalReach),
             TokenKind::Keyword(Keyword::Unsafe) => {
                 self.bump();
                 let block = self.parse_block();
@@ -2469,21 +2513,6 @@ impl Parser {
         Expr {
             kind: ExprKind::Array(elements),
             span: Span::new(self.file, start.start, end),
-        }
-    }
-
-    fn parse_proof(&mut self, kind: ProofKind) -> Expr {
-        let start = self.bump().span.start;
-        let condition = if kind.is_reach() {
-            self.expect(&TokenKind::LParen, "`(`");
-            self.expect(&TokenKind::RParen, "`)`");
-            None
-        } else {
-            Some(Box::new(self.parse_condition()))
-        };
-        Expr {
-            kind: ExprKind::Proof(kind, condition),
-            span: self.span_from(start),
         }
     }
 

@@ -63,7 +63,7 @@ fn lex_kinds(text: &str) -> (Vec<TokenKind>, Vec<Diagnostic>) {
 
 #[test]
 fn lexes_every_operator_with_longest_match() {
-    let text = "( ) { } [ ] , ; : :: -> => . .. = == != < <= > >= + - * / % & && | || ^ ! ~ << >> += -= *= /= %= &= |= ^= <<= >>= ? @ `";
+    let text = "( ) { } [ ] , ; : :: -> => . .. = == != < <= > >= + - * / % & && | || ^ ! ~ << >> += -= *= /= %= &= |= ^= <<= >>= ? @ # `";
     let (kinds, diagnostics) = lex_kinds(text);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let expected = vec![
@@ -114,6 +114,7 @@ fn lexes_every_operator_with_longest_match() {
         TokenKind::ShrEq,
         TokenKind::Question,
         TokenKind::At,
+        TokenKind::Hash,
         TokenKind::Backtick,
         TokenKind::Eof,
     ];
@@ -122,7 +123,7 @@ fn lexes_every_operator_with_longest_match() {
 
 #[test]
 fn lexes_reserved_words_and_primitive_types() {
-    let reserved = "as break continue drop dyn else enum extern false fn for gen if impl in interface let local_assert local_reach match move mut proof_assert proof_reach requires return struct true unsafe vacant while with yield";
+    let reserved = "as break continue drop dyn else enum extern false fn for gen if impl in interface let match move mut requires return struct true unsafe vacant while with yield";
     let (kinds, diagnostics) = lex_kinds(reserved);
     assert!(diagnostics.is_empty());
     let keywords = [
@@ -143,13 +144,9 @@ fn lexes_reserved_words_and_primitive_types() {
         Keyword::In,
         Keyword::Interface,
         Keyword::Let,
-        Keyword::LocalAssert,
-        Keyword::LocalReach,
         Keyword::Match,
         Keyword::Move,
         Keyword::Mut,
-        Keyword::ProofAssert,
-        Keyword::ProofReach,
         Keyword::Requires,
         Keyword::Return,
         Keyword::Struct,
@@ -847,9 +844,7 @@ fn callback(f: fn(i64, i64) -> i64, bytes: &[u8]) -> void {
 fn target() -> never { abort(); }
 
 fn ret() -> i64 requires(true) {
-    local_assert(true);
-    local_reach();
-    proof_reach();
+    #ready;
     return 1;
 }
 
@@ -880,7 +875,7 @@ fn main() -> void {
     let call = id(a);
     let generic_call = id::<Array<Array<i64>>>(a);
     let tryv = id::<i64>(a)?;
-    proof_assert(a < b);
+    #ordered assert a < b;
     let paren = (a);
     let bin = a + b * 2 - b / 2 % 3 << 1 >> 1 & 3 ^ 1 | 2;
     let range = 0..a;
@@ -1282,10 +1277,8 @@ fn collect_expr(expr: &Expr, tags: &mut Tags) {
         }
         ExprKind::Proof(kind, condition) => {
             tags.add(match kind {
-                ProofKind::Assert => "expr.proof_assert",
-                ProofKind::LocalAssert => "expr.local_assert",
-                ProofKind::Reach => "expr.proof_reach",
-                ProofKind::LocalReach => "expr.local_reach",
+                ProofKind::Assert => "expr.assert",
+                ProofKind::Marker => "expr.marker",
                 ProofKind::Requires => "expr.requires",
             });
             if let Some(expr) = condition {
@@ -1493,10 +1486,8 @@ fn every_ast_node_kind_is_exercised() {
         "expr.slice",
         "expr.generic",
         "expr.cast",
-        "expr.proof_assert",
-        "expr.proof_reach",
-        "expr.local_assert",
-        "expr.local_reach",
+        "expr.assert",
+        "expr.marker",
         "expr.requires",
         "expr.try",
         "expr.paren",

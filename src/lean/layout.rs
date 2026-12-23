@@ -65,6 +65,17 @@ impl Layouts {
         })
     }
 
+    /// Reserve nominal indices for the formal types of one proof. The Lean
+    /// family substitutes these indices before invoking the runtime.
+    pub(super) fn reserve_parameters(&mut self, ids: &[TypeId]) {
+        for &id in ids {
+            let index = self.order.len();
+            self.indices.insert(id, index);
+            self.order.push(id);
+            self.types.insert(id, lean::type_aggregate(nat(index)));
+        }
+    }
+
     fn is_handle(&self, id: TypeDefId) -> bool {
         id == self.array || id == self.boxed
     }
@@ -166,6 +177,7 @@ impl Layouts {
                     }
                     arguments.as_slice()
                 }
+                TypeKind::Parameter(_) if self.indices.contains_key(&id) => continue,
                 TypeKind::Integer(_)
                 | TypeKind::Float(_)
                 | TypeKind::Bool
@@ -247,7 +259,9 @@ impl Layouts {
 
     pub fn names(&self, types: &TypeInterner, defs: &Definitions) -> lean::List<lean::LayoutInfo> {
         fn short(name: &str) -> &str {
-            name.rsplit("::").next().unwrap_or_default()
+            name.strip_prefix("<proof:type:")
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or_else(|| name.rsplit("::").next().unwrap_or_default())
         }
         let label = |symbol| lean::string(defs.symbol_name(symbol).map_or("", short));
         list(self.order.iter().map(|&id| {
@@ -313,6 +327,9 @@ impl Layouts {
         while let Some(&id) = self.order.get(values.len()) {
             self.check_type(types, defs, id)?;
             let value = match types.resolve(id).clone() {
+                TypeKind::Parameter(_) if self.indices.contains_key(&id) => {
+                    lean::layout_tuple(list(std::iter::empty()))
+                }
                 TypeKind::GeneratorFrame { .. } => {
                     let body = generators.get(&id).ok_or("unresolved generator frame")?;
                     resources.push(lean::resource(

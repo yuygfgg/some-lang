@@ -559,6 +559,7 @@ impl<'a> Lexer<'a> {
                 b'~' => Some(TokenKind::Tilde),
                 b'?' => Some(TokenKind::Question),
                 b'@' => Some(TokenKind::At),
+                b'#' => Some(TokenKind::Hash),
                 b'`' => Some(TokenKind::Backtick),
                 b if extra_punctuation && b.is_ascii_punctuation() => Some(TokenKind::Punct(b)),
                 _ => None,

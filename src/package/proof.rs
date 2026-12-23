@@ -118,7 +118,7 @@ impl Target {
 
 /// An explicit source without a project selection keeps the standalone
 /// checks. For projects, resolve package membership once per compilation.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Plan {
     pub target: Option<String>,
     pub enabled: bool,

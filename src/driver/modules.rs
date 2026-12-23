@@ -55,10 +55,138 @@ enum Namespace {
     Module,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Names {
     by_namespace: BTreeMap<Namespace, Table>,
     selectors: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProofSymbol {
+    Type,
+    Function,
+    Interface,
+}
+
+/// Resolve proof references in their source module. Keep the original
+/// tables only for programs with source proofs. A private declaration sees
+/// its module's imports while a client sees only public exports.
+#[derive(Debug, Default)]
+pub(super) struct ProofNames {
+    local: BTreeMap<FileId, Names>,
+    exports: BTreeMap<FileId, Names>,
+    defaults: Vec<FileId>,
+}
+
+impl super::CompiledProgram {
+    /// Imported law signatures name interfaces and callback argument types
+    /// in the module that introduced the law, including across re-exports.
+    pub(crate) fn bind_law_params(
+        &self,
+        file: FileId,
+        params: &mut [ast::LawParam],
+    ) -> Result<(), String> {
+        for param in params.iter_mut() {
+            let ast::LawParamKind::Type(bounds) = &mut param.kind else {
+                continue;
+            };
+            for term in bounds {
+                let path = &mut term.path.segments;
+                let name = path
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let canonical = self.proof_name(file, &name, ProofSymbol::Interface)?;
+                path.truncate(1);
+                path[0].name = canonical;
+            }
+        }
+        let names = &self.proof_names;
+        let visible = names
+            .local
+            .get(&file)
+            .ok_or("missing source scope for law signature")?;
+        let defaults: Vec<_> = names
+            .defaults
+            .iter()
+            .filter_map(|id| names.exports.get(id).map(|e| (*id, e)))
+            .collect();
+        bind::law_types(
+            visible,
+            &names.exports,
+            &self.module_prefixes,
+            &defaults,
+            params,
+        )
+    }
+
+    pub(crate) fn proof_name(
+        &self,
+        file: FileId,
+        name: &str,
+        kind: ProofSymbol,
+    ) -> Result<String, String> {
+        use crate::frontend::token::PrimitiveType;
+        let names = &self.proof_names;
+        let visible = names
+            .local
+            .get(&file)
+            .ok_or("missing source scope for proof")?;
+        let defaults: Vec<_> = names
+            .defaults
+            .iter()
+            .filter_map(|id| names.exports.get(id).map(|e| (*id, e)))
+            .collect();
+        let space = match kind {
+            ProofSymbol::Type => Namespace::Type,
+            ProofSymbol::Function => Namespace::Value,
+            ProofSymbol::Interface => Namespace::Interface,
+        };
+        if let Some(bound) = bind::proof_name(
+            visible,
+            &names.exports,
+            &self.module_prefixes,
+            &defaults,
+            name,
+            space,
+        )? {
+            return Ok(bound);
+        }
+        let prelude = match kind {
+            ProofSymbol::Type => {
+                PrimitiveType::ALL.iter().any(|ty| ty.as_str() == name)
+                    || self.definitions.type_def_id(name).is_some_and(|id| {
+                        self.definitions
+                            .type_def(id)
+                            .is_some_and(|ty| ty.span.is_synthetic())
+                    })
+            }
+            ProofSymbol::Function => self
+                .definitions
+                .value(name)
+                .is_some_and(|f| f.span.is_synthetic()),
+            ProofSymbol::Interface => crate::types::prelude::source_declarations()
+                .items
+                .iter()
+                .any(|item| match &item.kind {
+                    ast::ItemKind::Marker(def) => def.name == name,
+                    ast::ItemKind::Interface(def) => def.function.name == name,
+                    ast::ItemKind::InterfaceAlias(def) => def.name == name,
+                    _ => false,
+                }),
+        };
+        if prelude {
+            Ok(name.to_owned())
+        } else {
+            let what = match kind {
+                ProofSymbol::Type => "type",
+                ProofSymbol::Function => "function",
+                ProofSymbol::Interface => "interface",
+            };
+            Err(format!("unknown {what} '{name}' in proof"))
+        }
+    }
 }
 
 impl Names {
@@ -208,6 +336,9 @@ pub(super) fn import_path(
 
 pub(super) struct Loaded {
     pub file: ast::File,
+    pub proof_modules: BTreeMap<FileId, ast::ProofModule>,
+    pub proof_names: ProofNames,
+    pub proof_defaults: Vec<ast::Item>,
     pub uses_interfaces: bool,
     pub owners: ModuleOwners,
     pub prefixes: BTreeMap<FileId, String>,
@@ -257,6 +388,8 @@ pub(super) fn load(
     let mut used = BTreeSet::from([entry]);
     let mut operators = BTreeMap::new();
     let mut exports = BTreeMap::new();
+    let mut proof_modules = BTreeMap::new();
+    let mut proof_names = ProofNames::default();
     let mut prefixes = BTreeMap::new();
     let mut items = Vec::new();
     let prelude_names: BTreeSet<_> = prelude
@@ -381,12 +514,15 @@ pub(super) fn load(
             }
         }
         let mut public = Names::default();
-        for (import, target) in module.file.imports.iter().zip(module.targets) {
-            visible.import(import, target, &exports[&target]);
+        let mut proofs = module.file.proofs;
+        for (import, target) in module.file.imports.into_iter().zip(module.targets) {
+            visible.import(&import, target, &exports[&target]);
             if import.exported {
-                public.import(import, target, &exports[&target]);
+                public.import(&import, target, &exports[&target]);
             }
+            proofs.imports.push((import, target));
         }
+        proof_modules.insert(file_id, proofs);
         let mut declarations = module.file.items;
         for item in &mut declarations {
             let selector = match &item.kind {
@@ -485,6 +621,11 @@ pub(super) fn load(
         .map_err(|errors| CompileFailure::new(CompileStage::Collect, errors))?;
         diagnostics.record(CompileStage::Collect, body_errors);
         used.extend(uses.defaults);
+        let proofs = &proof_modules[&file_id];
+        if proofs.has_declarations() {
+            visible.selectors.clear();
+            proof_names.local.insert(file_id, visible);
+        }
         if defaults.contains_key(&file_id) {
             default_items.insert(file_id, declarations);
         } else {
@@ -493,18 +634,30 @@ pub(super) fn load(
         }
         exports.insert(file_id, public);
     }
+    let mut proof_defaults = Vec::new();
     for (id, declarations) in default_items {
         if used.contains(&id) {
             uses_interfaces = true;
             items.extend(declarations);
+        } else if !proof_names.local.is_empty() {
+            // A law may request a prelude interface that is unused at runtime.
+            proof_defaults.extend(declarations);
         }
+    }
+    if !proof_names.local.is_empty() {
+        proof_names.exports = exports;
+        proof_names.defaults = defaults.into_keys().collect();
     }
     Ok(Loaded {
         file: ast::File {
             imports: Vec::new(),
             items,
+            proofs: Default::default(),
             span,
         },
+        proof_modules,
+        proof_names,
+        proof_defaults,
         uses_interfaces,
         owners,
         prefixes,

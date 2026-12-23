@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Site {
-    reach: bool,
+    bare: bool,
     start: Option<(ProgramPoint, SourceRef)>,
     check: Option<(ProgramPoint, SourceRef)>,
 }
@@ -18,7 +18,7 @@ pub(super) fn verify(body: &TypedBody, issues: &mut Vec<Issue>) {
             let (id, marker) = match op.kind {
                 OperationKind::ProofStart { site, kind } => {
                     let markers = sites.entry(site).or_default();
-                    markers.reach = kind.is_reach();
+                    markers.bare = kind == crate::mir::ProofKind::Marker;
                     (site, &mut markers.start)
                 }
                 OperationKind::ProofAssert { site, .. } => {
@@ -38,7 +38,7 @@ pub(super) fn verify(body: &TypedBody, issues: &mut Vec<Issue>) {
         }
     }
     for (id, site) in sites {
-        // A reach marker has no condition. A diverging condition also
+        // A bare marker has no condition. A diverging condition also
         // has a start but no normal value to check.
         let Some((check, source)) = site.check else {
             continue;
@@ -50,10 +50,10 @@ pub(super) fn verify(body: &TypedBody, issues: &mut Vec<Issue>) {
             ));
             continue;
         };
-        if site.reach {
+        if site.bare {
             issues.push(Issue::new(
                 source,
-                format!("reach site {id} cannot have a condition"),
+                format!("bare marker {id} cannot have a condition"),
             ));
         }
         if source != origin {

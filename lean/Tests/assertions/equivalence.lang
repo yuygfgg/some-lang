@@ -1,0 +1,5 @@
+import /algorithm/laws as rules;
+
+// Bind the implementation that PartialEq selects for bool.
+prove rules::Equivalence(bool);
+fn main() -> void {}

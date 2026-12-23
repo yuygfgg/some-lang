@@ -2,6 +2,7 @@ import SomeLang.Proof.Tactic.Contracts
 import SomeLang.Proof.Tactic.Execute
 import SomeLang.Proof.Assertion.Inputs
 import SomeLang.Proof.Assertion.Slice
+import SomeLang.Proof.Family
 
 /-!
 Every assertion tactic proves the same runtime proposition. Shortcuts
@@ -102,7 +103,11 @@ private def checkScope (goal : MVarId) (target : Expr) (fuel : Nat)
     | Runtime.ReachHoldsAt p body site root world =>
       pure (p, world, mkApp6 (mkConst ``Runtime.ReachHoldsAt.ofInputScans)
         p body site root world (toExpr fuel))
-    | _ => throwError "expected a precondition or reachability goal"
+    | Runtime.SelectedHoldsAt p body site tags kind world =>
+      let rule := mkApp2 (mkConst ``Runtime.Assertion.Shortcut.none) body site
+      pure (p, world, mkApp8 (mkConst ``Runtime.SelectedHoldsAt.ofInputScans)
+        p body site tags kind world rule (toExpr fuel))
+    | _ => throwError "expected a precondition, reachability or selected entry goal"
   Inputs.enterScan goal rule
   let types ← External.reduce (mkApp (mkConst ``Runtime.Assertion.parameterTypes) p)
   let split := match strategy with | .slice => false | _ => true
@@ -194,10 +199,23 @@ A failed match always leaves the ordinary runtime check available. -/
 syntax "some_auto" (ppSpace colGt &"fuel" num)? (" using " "[" term,* "]")? : tactic
 
 elab_rules : tactic
-| `(tactic| some_auto $[fuel $fuel:num]? $[using [$specs:term,*]]?) =>
+| `(tactic| some_auto $[fuel $fuel:num]? $[using [$specs:term,*]]?) => do
+  -- Open a parameterized entry and its law hypotheses before selecting
+  -- a contract. Keep the introduced proof parameters in the main context.
+  withMainContext do
+    let target ← VCG.contractTarget (← getMainTarget)
+    if target.isForall && VCG.assertionType target.getForallBody then
+      -- A template command needs only the type of a generated declaration.
+      -- Defer before opening the symbolic program.
+      if target.bindingDomain!.isAppOf ``Family.Instance then
+        Inspection.requireVerification
+      let goal ← (← getMainGoal).change target
+      let (_, rest) ← goal.introNP target.getForallArity
+      replaceMainGoal [rest]
   withMainContext <| VCG.withSearch do
     let target ← VCG.contractTarget (← getMainTarget)
     let goal ← getMainGoal
+    if ← withReducible goal.assumptionCore then return ← replaceMainGoal []
     let explicit ← (specs.map (·.getElems) |>.getD #[]).mapM fun term =>
       elabTermForApply term (mayPostpone := false)
     let budget := scanBudget target fuel
@@ -209,6 +227,8 @@ elab_rules : tactic
       replaceMainGoal [← goal.change target]
       return ← evalTactic (← `(tactic| mir_vcg $[fuel $fuel:num]?))
     if fuel.isNone && (← Inputs.resumeScan target) then return
+    if fuel.isSome && VCG.lawGoal (← getEnv) target then
+      throwError "some_auto could not prove the law from the available theorems"
     if fuel.isSome then throwError "fuel requires a runtime goal"
     let [] ← VCG.solve goal (← `(tactic| first | omega | grind | skip))
       | throwError "some_auto could not prove the goal"

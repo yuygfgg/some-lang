@@ -3,5 +3,9 @@ import /algorithm as alg;
 fn check_last(left: u8, right: u8) -> void {
     let @values: [u8; 2] = [left, right];
     alg::sort_by(&mut values[..], |x: &u8, y: &u8| *x < *y);
-    local_assert(values[1] >= values[0]);
+    #ordered assert values[1] >= values[0];
+}
+
+prove check_last {
+    holds #ordered;
 }

@@ -12,6 +12,8 @@ Use the name with `--entry` to select a program.
 | --- | --- | --- |
 | [`println`](println.lang) | Implement `fmt::format` for a point and print it with `@(fmt::println)` | `count=3, point=(10, 20)` followed by `ready` |
 | [`rule90`](rule90.lang) | Expand a seed at compile time and print one row while a generator computes the next | A 16-row triangle of `#` characters |
+| [`ordering`](ordering.lang) | [Prove the ordering laws](ordering.lean) for a byte comparator and check a sort of two bytes | Exits successfully without output |
+| [`earliest`](earliest.lang) | Use [`given`](#check-a-conditional-proof) to prove that `min_by` selects the earlier departure | Exits successfully without output |
 | [`shards`](shards.lang) | Check two program assertions and [prove the batch size](shards.lean) for every worker index | One job range per online CPU |
 | [`destructors`](destructors/main.lang) | Compare explicit `drop` with scope exit for an imported [guard](destructors/guard.lang) | `1 2` |
 | [`crc`](metaprogramming/main.lang) | Generate a [CRC-32 lookup table](metaprogramming/crc.lang) at compile time | `CRC32 OK` |
@@ -71,3 +73,43 @@ compiler writes the executable to `examples/build/<entry>`.
 target/release/some-lang build --manifest-path examples/some.toml --entry tcp-notes
 examples/build/tcp-notes
 ```
+
+## Check the ordering example
+
+Run `target/release/some-lang proof list --manifest-path examples/some.toml --entry ordering`
+to see which properties the compiler checks. Run
+`target/release/some-lang run --manifest-path examples/some.toml --entry ordering`
+to check the proofs and execute the example. The program prints nothing.
+
+[`ordering.lang`](ordering.lang) imports [`/algorithm/laws`](../std/algorithm/README.md#comparison-laws).
+The [Lean companion](ordering.lean) proves that `asc` implements `<`
+for every pair of bytes. Then `some_auto` reuses that theorem to prove
+`StrictWeakOrder`. The separate proof for `check_pair` fixes the comparator
+to `asc` and the slice to `[9, 2]`. It checks that the function reaches
+`#ordered` and that the sort and the check finish with `true`.
+
+## Check a conditional proof
+
+Run the following commands from the repository root.
+
+```sh
+target/release/some-lang proof list --manifest-path examples/some.toml --entry earliest
+target/release/some-lang run --manifest-path examples/some.toml --entry earliest
+```
+
+[`earliest.lang`](earliest.lang) calls [`min_by`](../std/algorithm/README.md#min_by)
+on two departure hours, 14 and 9. The program exits without output.
+The two proof blocks ask different questions about `#earliest`.
+
+- `prove check_next` uses `given ByTime(less);` to check that the function
+  reaches the assertion and selects 9 for every admissible comparator.
+  [`Plain`](Proof/Compare.lean) requires an empty capture and a program
+  without resources or custom destructors. `Refines` requires the same
+  result and effects whenever the reference call to `earlier` returns.
+- `prove { holds check_next#earliest; }` checks the call from `main`.
+  It has no `given` premise. Replacing `earlier` in that call with
+  `|a: &u8, b: &u8| *a > *b` makes this proof fail. The conditional
+  theorem still applies to comparators that satisfy `ByTime`.
+
+The [Lean proof](earliest.lean) also constructs a callback that satisfies
+both premises. See [proof scopes and laws](../docs/lean-mir.md#conditional-proofs-and-generic-functions).

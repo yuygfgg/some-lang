@@ -3,7 +3,8 @@
 Use `import /algorithm as alg;` to rearrange a slice, locate a key or
 borrow an extremum. A comparison callback receives two shared references.
 Return `true` only when the first item precedes the second. Use a consistent
-strict weak ordering throughout an operation.
+strict weak ordering throughout an operation. Import `/algorithm/laws`
+to state properties of a comparator or an equality implementation.
 
 ## Quick lookup
 
@@ -11,6 +12,7 @@ strict weak ordering throughout an operation.
 | --- | --- |
 | [Rearrange a slice](#rearrange-a-slice) | [`swap`](#swap) · [`reverse`](#reverse) · [`sort_by`](#sort_by) · [`stable_sort_by`](#stable_sort_by) |
 | [Search](#search) | [`binary_search_by`](#binary_search_by) · [`min_by`](#min_by) · [`max_by`](#max_by) |
+| [Comparison laws](#comparison-laws) | [`Ascending`](#ascending) · [`StrictWeakOrder`](#strictweakorder) · [`Equivalence`](#equivalence) |
 
 [Generics and interfaces](../../skills/some-lang/references/06-interfaces.md) · [Iterators](../iter/README.md) · [Byte ordering](../bytes/README.md#compare)
 
@@ -86,6 +88,11 @@ Sort a slice in place with ipnsort.
 **Effect** — Orders the elements in place. Equivalent elements can change
 their relative order. The function keeps the same comparator and its
 captures throughout the sort.
+
+For a checked example, see [ordering.lang](../../examples/ordering.lang)
+and its [Lean proof](../../examples/ordering.lean). The example proves the
+[ordering laws](#comparison-laws) for all pairs of bytes. A separate
+proof checks the sort result for the input `[9, 2]`.
 
 An ordered or strictly descending slice takes one linear scan.
 For other inputs, [ipnsort](https://github.com/Voultapher/sort-research-rs/blob/main/writeup/ipnsort_introduction/text.md)
@@ -252,4 +259,126 @@ fn main() -> void {
 
 ```output
 8
+```
+
+## Comparison laws
+
+Use `import /algorithm/laws as rules;` to load the
+[standard combinations](laws.lang). A `prove` declaration requests
+a theorem. A `given` clause makes the law a premise of an independent
+proof. Neither form adds a runtime constraint to `sort_by` or
+`stable_sort_by`. See [proof declarations](../../docs/lean-mir.md#proof-declarations)
+and [law composition](../../docs/lean-mir.md#law-bindings-and-composition).
+
+Each comparison starts with [separate input storage](../../docs/lean-mir.md#input-storage-and-aliasing).
+The result must hold for all admitted captures, permitted foreign
+replies and fair schedules. The laws specify the Boolean result.
+They allow side effects. A call in a running program can share storage
+or depend on an earlier call. A [call theorem](../../docs/lean-mir.md#reuse-a-theorem)
+must account for that state.
+
+### `Ascending`
+
+Specify the usual increasing order on integer values.
+
+`law Ascending(T, less: fn(&T, &T) -> bool)`
+
+**Args**
+- `T` — A signed or unsigned integer type.
+- `less` — The comparison operation to check.
+
+**Property** — For every pair of values in the range of `T`, `less`
+must return `true` if the first value is smaller and `false` otherwise.
+The Lean predicate requires an integer type. The
+[`Order.ofCompare` theorem](Proof/Order.lean) proves both directions
+from one proof of the exact result.
+
+### `StrictWeakOrder`
+
+Specify a strict order that permits ties.
+
+`law StrictWeakOrder(T, less: fn(&T, &T) -> bool)`
+
+**Args**
+- `T` — An element type with at least one valid input.
+- `less` — The comparison operation to check.
+
+**Property** — The [comparison relation](Proof/Relation.lean) must be
+irreflexive and transitive. Two inputs tie if neither precedes the
+other. Ties must also be transitive. [`Order.ofKey`](Proof/Order.lean)
+proves these laws when `less` compares integer keys. `Order.ofAscending`
+derives the laws from `Ascending`.
+
+### `Equivalence`
+
+Require the selected equality operation to define an equivalence relation.
+
+`law Equivalence(T: PartialEq)`
+
+**Args**
+- `T` — A type with at least one valid input and a `PartialEq` implementation.
+
+**Property** — The selected `partial_eq` must implement a reflexive,
+symmetric and transitive relation. An implementation alone gives no
+proof of these properties. [`Equality.ofKey`](Proof/Equality.lean)
+derives all three laws from equality of keys with decidable equality.
+`Equality.ofBool` reduces the Boolean case to the four calls below.
+
+**Example — prove the comparison and equality laws**
+
+Save both files in one directory. Run `some-lang check main.lang`.
+The first proof checks `asc` for arbitrary bytes. The second proof uses
+the first theorem and `Order.ofAscending`. The last proof checks the
+implementation of `partial_eq` selected for `bool`.
+
+```some-lang main.lang
+import /algorithm/laws as rules;
+
+fn asc(a: &u8, b: &u8) -> bool { *a < *b }
+
+prove rules::Ascending(u8, asc);
+prove rules::StrictWeakOrder(u8, asc);
+prove rules::Equivalence(bool);
+fn main() -> void {}
+```
+
+```lean main.lean
+import SomeLang
+
+some_lang assertions
+
+open SomeLang SomeLang.Proof
+
+-- main.lang:5:7
+-- rules::Ascending(u8, asc)
+-- Prove Order.AcceptsSmaller(u8, main::asc) from SomeLang.Std.Algorithm.Order
+-- Prove Order.RejectsEqualOrLarger(u8, main::asc) from SomeLang.Std.Algorithm.Order
+theorem laws.rules_Ascending_u8_asc.holds_proof : laws.rules_Ascending_u8_asc.holds := by
+  apply Order.ofCompare (w := .u8) rfl
+  intro a b ha hb
+  apply Law.Operation.Returns.ofCheck 48
+  intro oracle
+  mir_step
+
+-- main.lang:6:7
+-- rules::StrictWeakOrder(u8, asc)
+-- Prove Order.Irreflexive(u8, main::asc) from SomeLang.Std.Algorithm.Order
+-- Prove Order.Transitive(u8, main::asc) from SomeLang.Std.Algorithm.Order
+-- Prove Order.TransitiveTies(u8, main::asc) from SomeLang.Std.Algorithm.Order
+theorem laws.rules_StrictWeakOrder_u8_asc.holds_proof : laws.rules_StrictWeakOrder_u8_asc.holds := by
+  some_auto fuel 0 using [laws.rules_Ascending_u8_asc.holds_proof]
+
+-- main.lang:7:7
+-- rules::Equivalence(bool)
+-- Prove Equality.Reflexive(bool) from SomeLang.Std.Algorithm.Equality
+-- Prove Equality.Symmetric(bool) from SomeLang.Std.Algorithm.Equality
+-- Prove Equality.Transitive(bool) from SomeLang.Std.Algorithm.Equality
+theorem laws.rules_Equivalence_bool.holds_proof : laws.rules_Equivalence_bool.holds := by
+  apply Equality.ofBool rfl rfl
+  intro a b
+  cases a <;> cases b <;>
+    apply Law.Operation.Returns.ofCheck 80 <;> intro oracle <;> mir_step
+```
+
+```output
 ```

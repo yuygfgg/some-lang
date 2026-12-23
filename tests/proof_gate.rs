@@ -35,7 +35,11 @@ fn every_backend_requires_a_proof_even_if_run_checks_are_off() {
         ],
         &["build", "--emit-llvm", "-o", "rejected.ll", "main.lang"],
     ] {
-        reject(cli(dir, args), "P001", "successor.assertion0_proof");
+        reject(
+            cli(dir, args),
+            "P001",
+            "successor.program.assertion_larger_proof",
+        );
     }
     assert!(!dir.join("rejected.ll").exists());
 }
@@ -46,26 +50,26 @@ fn only_a_complete_theorem_of_the_generated_proposition_is_accepted() {
     let dir = temp.path();
     fs::write(dir.join("main.lang"), SCALAR).unwrap();
     for (declaration, message) in [
-        ("", "missing theorem successor.assertion0_proof"),
+        ("", "missing theorem successor.program.assertion_larger_proof"),
         (
-            "theorem successor.assertion0_proof : True := by trivial",
-            "successor.assertion0_proof has type",
+            "theorem successor.program.assertion_larger_proof : True := by trivial",
+            "successor.program.assertion_larger_proof has type",
         ),
         (
-            "theorem successor.assertion0_proof : False → successor.assertion0 := False.elim",
-            "successor.assertion0_proof has type",
+            "theorem successor.program.assertion_larger_proof : False → successor.program.assertion_larger := False.elim",
+            "successor.program.assertion_larger_proof has type",
         ),
         (
-            "axiom successor.assertion0_proof : successor.assertion0",
-            "expected a theorem successor.assertion0_proof",
+            "axiom successor.program.assertion_larger_proof : successor.program.assertion_larger",
+            "expected a theorem successor.program.assertion_larger_proof",
         ),
         (
-            "theorem successor.assertion0_proof : successor.assertion0 := by sorry",
+            "theorem successor.program.assertion_larger_proof : successor.program.assertion_larger := by sorry",
             "nonstandard axioms [sorryAx]",
         ),
         (
             "axiom assumed : False\n\
-             theorem successor.assertion0_proof : successor.assertion0 := False.elim assumed",
+             theorem successor.program.assertion_larger_proof : successor.program.assertion_larger := False.elim assumed",
             "nonstandard axioms [assumed]",
         ),
     ] {
@@ -108,9 +112,9 @@ fn only_calls_reachable_from_the_entry_contribute_visits() {
         dir.join("main.lean"),
         r#"import SomeLang
 open SomeLang SomeLang.Proof
-example : verify.assertion0 = Runtime.AssertionHoldsAt verify verify.body 0 := rfl
-example : verify.entry ≠ verify.body := by decide
-theorem verify.assertion0_proof : verify.assertion0 := by some_auto
+example : verify.program.assertion_ok = Runtime.AssertionHoldsAt verify.program verify.program.body 0 := rfl
+example : verify.program.entry ≠ verify.program.body := by decide
+theorem verify.program.assertion_ok_proof : verify.program.assertion_ok := by some_auto
 "#,
     )
     .unwrap();
@@ -119,7 +123,7 @@ theorem verify.assertion0_proof : verify.assertion0 := by some_auto
     // Changing only the caller can break the proof.
     for suffix in ["", "let _ = atomic(false);"] {
         let source = format!(
-            "fn verify(flag: bool) -> void {{ proof_assert(flag); {suffix} }}
+            "fn verify(flag: bool) -> void {{ #ok assert flag; {suffix} }} prove {{ holds verify#ok; }}
              fn main() -> void {{ verify(true); if (false) {{ verify(false); }} }}"
         );
         fs::write(dir.join("main.lang"), &source).unwrap();
@@ -140,12 +144,12 @@ fn uncalled_closures_still_have_a_concrete_assertion_site() {
     fs::write(
         dir.join("main.lean"),
         "import SomeLang\nopen SomeLang.Proof\n\
-         theorem closure0.assertion0_proof : closure0.assertion0 := by mir_assert\n",
+         theorem main.program.assertion_ok_proof : main.program.assertion_ok := by mir_assert\n",
     )
     .unwrap();
     for source in [
-        "fn main() -> void { let _ = || with (x = 41) { proof_assert(x == 42); }; }",
-        "fn main() -> void { let _ = || with (x = abort()) { proof_assert(false); }; }",
+        "fn main() -> void { let _ = || with (x = 41) { #ok assert x == 42; }; } prove { holds main#ok; }",
+        "fn main() -> void { let _ = || with (x = abort()) { #ok assert false; }; } prove { holds main#ok; }",
     ] {
         fs::write(dir.join("main.lang"), source).unwrap();
         accept(cli(dir, &["check", "main.lang"]));
@@ -154,7 +158,7 @@ fn uncalled_closures_still_have_a_concrete_assertion_site() {
     // The same assertion fails as soon as the closure actually runs.
     fs::write(
         dir.join("main.lang"),
-        "fn main() -> void { let f = || with (x = 41) { proof_assert(x == 42); }; f(); }",
+        "fn main() -> void { let f = || with (x = 41) { #ok assert x == 42; }; f(); } prove { holds main#ok; }",
     )
     .unwrap();
     reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
@@ -187,7 +191,7 @@ fn verified_assertions_preserve_side_effects_and_short_circuiting() {
     }
 
     // Changing the assertion must invalidate the existing proof.
-    let changed = EFFECTS.replace("proof_assert(n == 1)", "proof_assert(n == 2)");
+    let changed = EFFECTS.replace("#once assert n == 1", "#once assert n == 2");
     assert_ne!(changed, EFFECTS);
     fs::write(dir.join("main.lang"), changed).unwrap();
     reject(
@@ -211,12 +215,12 @@ fn each_proof_sees_the_function_in_its_own_source_module() {
     for (file, ty) in [("a", "i64"), ("b", "bool")] {
         fs::write(
             dir.join(format!("{file}.lang")),
-            format!("export fn twice(x: {ty}) -> {ty} {{ proof_assert(x == x); x }}"),
+            format!("export fn twice(x: {ty}) -> {ty} {{ #ok assert x == x; x }} prove {{ holds twice#ok; }}"),
         )
         .unwrap();
     }
     let theorem = "import SomeLang\nopen SomeLang SomeLang.Proof\n\
-                   theorem twice.assertion0_proof : twice.assertion0 := by mir_assert\n";
+                   theorem twice.program.assertion_ok_proof : twice.program.assertion_ok := by mir_assert\n";
     fs::write(
         dir.join("a.lean"),
         format!(
@@ -234,7 +238,7 @@ fn each_proof_sees_the_function_in_its_own_source_module() {
     // reaches the second module's check with true, then with false.
     fs::write(
         dir.join("b.lang"),
-        "export fn twice(x: bool) -> bool { proof_assert(x); x }",
+        "export fn twice(x: bool) -> bool { #ok assert x; x } prove { holds twice#ok; }",
     )
     .unwrap();
     accept(cli(dir, &["check", "main.lang"]));
@@ -280,24 +284,24 @@ fn the_entry_checks_assertions_in_imported_libraries() {
     let dir = temp.path();
     fs::write(
         dir.join("helper.lang"),
-        "export fn id(x: i64) -> i64 { proof_assert(x == x); x }",
+        "export fn id(x: i64) -> i64 { #ok assert x == x; x } prove { holds id#ok; }",
     )
     .unwrap();
     fs::write(
         dir.join("lib.lang"),
         "import ./helper as helper;
-         export fn id(x: i64) -> i64 { proof_assert(x == x); helper::id(x) }",
+         export fn id(x: i64) -> i64 { #ok assert x == x; helper::id(x) } prove { holds id#ok; }",
     )
     .unwrap();
     let proof = "import SomeLang\nopen SomeLang SomeLang.Proof\n\
-                 example : id.assertion0 = Runtime.AssertionHoldsAt id.program id.program.body 0 := rfl\n\
-                 theorem id.assertion0_proof : id.assertion0 := by mir_assert\n";
+                 example : id.program.assertion_ok = Runtime.AssertionHoldsAt id.program id.program.body 0 := rfl\n\
+                 theorem id.program.assertion_ok_proof : id.program.assertion_ok := by mir_assert\n";
     fs::write(dir.join("helper.lean"), proof).unwrap();
     fs::write(dir.join("lib.lean"), "import SomeLang\n").unwrap();
     reject(
         cli(dir, &["check", "lib.lean"]),
         "P002",
-        "needs a calling program",
+        "whole-program proof needs an executable entry",
     );
     fs::write(
         dir.join("main.lang"),
@@ -307,26 +311,26 @@ fn the_entry_checks_assertions_in_imported_libraries() {
     reject(
         cli(dir, &["check", "main.lang"]),
         "P002",
-        "missing theorem id.assertion0_proof",
+        "missing theorem id.program.assertion_ok_proof",
     );
     fs::write(dir.join("lib.lean"), proof).unwrap();
     accept(cli(dir, &["check", "main.lang"]));
     fs::write(
         dir.join("helper.lang"),
-        "export fn id(x: i64) -> i64 { proof_assert(x > 0); x }",
+        "export fn id(x: i64) -> i64 { #ok assert x > 0; x } prove { holds id#ok; }",
     )
     .unwrap();
     reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
 }
 
 #[test]
-fn every_source_assertion_needs_a_concrete_instance() {
+fn each_program_goal_needs_a_concrete_instance() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(
         dir.join("helper.lean"),
         "import SomeLang\nopen SomeLang.Proof\n\
-         theorem checked.assertion0_proof : checked.assertion0 := by mir_assert\n",
+         theorem checked.program.assertion_ok_proof : checked.program.assertion_ok := by mir_assert\n",
     )
     .unwrap();
     fs::write(
@@ -335,19 +339,19 @@ fn every_source_assertion_needs_a_concrete_instance() {
     )
     .unwrap();
     for declaration in [
-        "export fn checked(x: i64) -> i64 { proof_assert(true); x }",
-        "export fn checked<T>(x: T) -> T { proof_assert(true); move x }",
+        "export fn checked(x: i64) -> i64 { #ok assert true; x } prove { holds checked#ok; }",
+        "export fn checked<T>(x: T) -> T { #ok assert true; move x } prove { holds checked#ok; }",
     ] {
         fs::write(dir.join("helper.lang"), declaration).unwrap();
         reject(
             cli(dir, &["check", "helper.lean"]),
             "P002",
-            "needs a calling program",
+            "whole-program proof needs an executable entry",
         );
         reject(
             cli(dir, &["check", "main.lang"]),
             "P002",
-            "needs a concrete call",
+            "no concrete call",
         );
     }
     fs::write(
@@ -367,13 +371,15 @@ fn interface_implementations_and_specialized_bodies_have_distinct_obligations() 
         r#"
         interface<T> fn level(x: &T) -> i64 = .level;
         interface Measured = level;
-        impl level(x: &i64) { proof_assert(true); *x }
-        impl level(x: &bool) { proof_assert(true); 1 }
+        impl level(x: &i64) { #ok assert true; *x }
+        impl level(x: &bool) { #ok assert true; 1 }
+        prove { holds level#ok; }
         fn positive<T: Measured>(x: &T) -> i64 {
             let n = x.level();
-            proof_assert(n > 0);
+            #ok assert n > 0;
             n
         }
+        prove { holds positive#ok; }
         fn main() -> void {
             let n = 1;
             let flag = true;
@@ -384,19 +390,23 @@ fn interface_implementations_and_specialized_bodies_have_distinct_obligations() 
     )
     .unwrap();
     let mut proof = "import SomeLang\nopen SomeLang.Proof\n".to_owned();
-    for name in ["level.instance0", "level.instance1", "positive.instance0"] {
+    for name in [
+        "level.program.instance0",
+        "level.program.instance1",
+        "positive.program.instance0",
+    ] {
         proof.push_str(&format!(
-            "theorem {name}.assertion0_proof : {name}.assertion0 := by mir_assert\n"
+            "theorem {name}.assertion_ok_proof : {name}.assertion_ok := by mir_assert\n"
         ));
     }
     fs::write(dir.join("main.lean"), &proof).unwrap();
     reject(
         cli(dir, &["check", "main.lang"]),
         "P002",
-        "missing theorem positive.instance1.assertion0_proof",
+        "missing theorem positive.program.instance1.assertion_ok_proof",
     );
     proof.push_str(
-        "theorem positive.instance1.assertion0_proof : positive.instance1.assertion0 := by mir_assert\n",
+        "theorem positive.program.instance1.assertion_ok_proof : positive.program.instance1.assertion_ok := by mir_assert\n",
     );
     fs::write(dir.join("main.lean"), proof).unwrap();
     accept(cli(dir, &["check", "main.lang"]));
@@ -408,15 +418,15 @@ fn anonymous_assertions_do_not_shadow_source_function_names() {
     let dir = temp.path();
     fs::write(
         dir.join("main.lang"),
-        "fn closure0() -> void { proof_assert(true); }
-         fn main() -> void { let f = || { proof_assert(true); }; f(); closure0(); }",
+        "fn closure0() -> void { #ok assert true; } prove { holds closure0#ok; }
+         fn main() -> void { let f = || { #ok assert true; }; f(); closure0(); } prove { holds main#ok; }",
     )
     .unwrap();
     fs::write(
         dir.join("main.lean"),
         "import SomeLang\nopen SomeLang.Proof\n\
-         theorem closure0.assertion0_proof : closure0.assertion0 := by mir_assert\n\
-         theorem closure1.assertion0_proof : closure1.assertion0 := by mir_assert\n",
+         theorem closure0.program.assertion_ok_proof : closure0.program.assertion_ok := by mir_assert\n\
+         theorem main.program.assertion_ok_proof : main.program.assertion_ok := by mir_assert\n",
     )
     .unwrap();
     accept(cli(dir, &["check", "main.lang"]));
@@ -451,7 +461,7 @@ fn anonymous_examples_and_definitions_cannot_hide_unfinished_proofs() {
 fn a_closed_proof_reuses_its_program_but_never_hides_an_edit() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
-    let source = "fn verify(n: i64) -> void { proof_assert(n < 8); proof_assert(n > 0); }
+    let source = "fn verify(n: i64) -> void { #ok assert n < 8; #positive assert n > 0; } prove { holds verify#ok; holds verify#positive; }
                   fn main() -> void { verify(7); }";
     fs::write(first.path().join("main.lang"), source).unwrap();
     accept(cli(first.path(), &["proof", "init", "main.lang"]));
@@ -513,7 +523,11 @@ fn cached_handwritten_proofs_keep_the_rest_of_the_file_live() {
     let dir = temp.path();
     let code = dir.join("main.lang");
     let companion = dir.join("main.lean");
-    fs::write(&code, "fn main() -> void { proof_assert(true); }").unwrap();
+    fs::write(
+        &code,
+        "fn main() -> void { #ok assert true; } prove { holds main#ok; }",
+    )
+    .unwrap();
     let proof = r#"import SomeLang
 some_lang assertions cached
 open SomeLang SomeLang.Proof
@@ -521,7 +535,7 @@ open SomeLang SomeLang.Proof
 private theorem helper : True := trivial
 
 set_option maxHeartbeats 1800000 in
-theorem main.assertion0_proof : main.assertion0 := by
+theorem main.program.assertion_ok_proof : main.program.assertion_ok := by
   run_tac IO.FS.withFile "body" .append fun h => h.putStrLn "checked"
   have h := helper
   some_auto
@@ -548,9 +562,17 @@ run_cmd IO.FS.withFile "commands" .append fun h => h.putStrLn "executed"
         "executed\nexecuted\n"
     );
 
-    fs::write(&code, "fn main() -> void { proof_assert(false); }").unwrap();
+    fs::write(
+        &code,
+        "fn main() -> void { #ok assert false; } prove { holds main#ok; }",
+    )
+    .unwrap();
     reject(check(), "P002", "assertionFailed");
-    fs::write(&code, "fn main() -> void { proof_assert(true); }").unwrap();
+    fs::write(
+        &code,
+        "fn main() -> void { #ok assert true; } prove { holds main#ok; }",
+    )
+    .unwrap();
     fs::write(
         &companion,
         proof.replace("  some_auto", "  fail \"edited proof\""),

@@ -102,10 +102,6 @@ words! {
         Dyn => "dyn",
         Extern => "extern",
         Unsafe => "unsafe",
-        ProofAssert => "proof_assert",
-        ProofReach => "proof_reach",
-        LocalAssert => "local_assert",
-        LocalReach => "local_reach",
         Requires => "requires",
         As => "as",
         Export => "export",
@@ -236,6 +232,7 @@ pub enum TokenKind {
     ShrEq,
     Question,
     At,
+    Hash,
     Backtick,
 
     Eof,
@@ -300,6 +297,7 @@ impl TokenKind {
             TokenKind::ShrEq => "`>>=`".to_owned(),
             TokenKind::Question => "`?`".to_owned(),
             TokenKind::At => "`@`".to_owned(),
+            TokenKind::Hash => "`#`".to_owned(),
             TokenKind::Backtick => "backtick".to_owned(),
             TokenKind::Eof => "end of file".to_owned(),
         }

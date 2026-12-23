@@ -25,13 +25,17 @@ fn proof(preamble: &str) -> String {
     format!(
         "import SomeLang\n{preamble}\nsome_lang assertions\n\
          open SomeLang SomeLang.Proof\n\
-         theorem main.assertion0_proof : main.assertion0 := by some_auto\n"
+         theorem main.program.assertion_ok_proof : main.program.assertion_ok := by some_auto\n"
     )
 }
 
 fn program(source: &str, preamble: &str) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("main.lang"), source).unwrap();
+    fs::write(
+        temp.path().join("main.lang"),
+        format!("{source}\nprove {{ holds main#ok; }}\n"),
+    )
+    .unwrap();
     fs::write(temp.path().join("main.lean"), proof(preamble)).unwrap();
     temp
 }
@@ -53,7 +57,7 @@ fn device(preamble: &str) -> tempfile::TempDir {
         extern "C" fn noise() -> i32;
         fn main() -> void {
             let _ = unsafe { noise() };
-            proof_assert(unsafe { hw::interval_ms(3) } == 3000);
+            #ok assert unsafe { hw::interval_ms(3) } == 3000;
         }"#,
         preamble,
     );
@@ -68,7 +72,10 @@ fn list_reports_assumptions_and_execution_calls_the_shim_once() {
     let list = accept(cli(dir, &["proof", "list", "main.lang"]));
     assert!(list.contains("interval_ms (trusted: millis)"), "{list}");
     assert!(list.contains("noise (unconstrained)"), "{list}");
-    assert!(list.contains("declared  main.assertion0_proof"), "{list}");
+    assert!(
+        list.contains("declared  main.program.assertion_ok_proof"),
+        "{list}"
+    );
 
     // Only the real implementation prints this byte.
     fs::write(
@@ -139,11 +146,11 @@ fn ownership_models_cannot_fix_or_correlate_external_replies() {
         let temp = program(&source, "");
         cli(temp.path(), &["check", "main.lang"])
     };
-    accept(check("if (n > 0) { proof_assert(n >= 0); }"));
+    accept(check("if (n > 0) { #ok assert n >= 0; }"));
     // Calls precede the assertion. Possible blocking cannot explain failure.
     for body in [
-        "proof_assert(n == 42);",
-        "let next = unsafe { read_num() }; proof_assert(n == next);",
+        "#ok assert n == 42;",
+        "let next = unsafe { read_num() }; #ok assert n == next;",
     ] {
         reject(check(body), "P002", "assertionFailed");
     }
@@ -153,7 +160,7 @@ fn ownership_models_cannot_fix_or_correlate_external_replies() {
 fn no_park_does_not_guarantee_completion_inside_a_visit() {
     let temp = program(
         r#"extern "C" fn wait_external() -> void no_park;
-        fn main() -> void { proof_assert({ unsafe { wait_external(); } true }); }"#,
+        fn main() -> void { #ok assert { unsafe { wait_external(); } true }; }"#,
         "",
     );
     reject(
@@ -171,7 +178,7 @@ fn unconstrained_float_replies_are_valid_for_either_word_size() {
                 r#"extern "C" fn measurement() -> {ty};
                 fn main() -> void {{
                     let _ = unsafe {{ measurement() }};
-                    proof_assert(true);
+                    #ok assert true;
                 }}"#,
             ),
             "",
@@ -187,7 +194,7 @@ fn foreign_writes_are_confined_to_the_borrowed_slice() {
         fn main() -> void {
             let @dst: [u8; 2] = [1, 2];
             unsafe { fill(&mut dst[1..]); }
-            proof_assert(dst[0] == 1);
+            #ok assert dst[0] == 1;
         }"#,
         "",
     );
@@ -197,7 +204,7 @@ fn foreign_writes_are_confined_to_the_borrowed_slice() {
         fn main() -> void {
             let @dst: [u8; 3] = [1, 2, 3];
             let n = unsafe { mark(&mut dst[1..]) };
-            proof_assert(n == 1 && dst[0] == 1 && dst[1] == 65 && dst[2] == 3);
+            #ok assert n == 1 && dst[0] == 1 && dst[1] == 65 && dst[2] == 3;
         }"#;
     let shadow = r#"
 def mark : SomeLang.FFI.Shadow [.bytes true] (.int .i32) where
@@ -223,7 +230,7 @@ some_lang refine "mark" using mark"#;
         r#"extern "C" fn mark(dst: &mut [u8]) -> i32;
         fn main() -> void {
             let @dst: [u8; 3] = [1, 2, 3];
-            proof_assert(unsafe { mark(&mut dst[1..]) } == 1);
+            #ok assert unsafe { mark(&mut dst[1..]) } == 1;
         }"#,
         &oversized,
     );
@@ -240,10 +247,10 @@ fn callback_writes_back_its_capture_and_returns_to_the_shadow() {
         r#"extern "C" fn visit(f: fn(i64) -> i64) -> i64;
         fn main() -> void {
             let @sum = 0;
-            proof_assert({
+            #ok assert {
                 let n = unsafe { visit(|x| with (p = &mut sum) { *p += x; *p }) };
                 sum == 5 && n == 6
-            });
+            };
         }"#,
         r#"
 def visit : SomeLang.FFI.Shadow [.callback [.int .i64] (.int .i64)] (.int .i64) where
@@ -264,7 +271,7 @@ fn opaque_handles_retain_identity_across_calls() {
         extern "C" fn peek(c: Counter) -> u32;
         fn main() -> void {
             let c = unsafe { open_counter() };
-            proof_assert(!ffi_is_null(c) && unsafe { peek(c) } == 9);
+            #ok assert !ffi_is_null(c) && unsafe { peek(c) } == 9;
         }"#,
         r#"
 def openCounter : SomeLang.FFI.Handle := ⟨9⟩
@@ -278,7 +285,7 @@ some_lang refine "peek" using peek"#,
 #[test]
 fn the_os_binding_automatically_supplies_its_process_shadow() {
     let temp = program(
-        "import /os as os; fn main() -> void { proof_assert(os::pid() == os::pid()); }",
+        "import /os as os; fn main() -> void { #ok assert os::pid() == os::pid(); }",
         "",
     );
     let list = accept(cli(temp.path(), &["proof", "list", "main.lang"]));
@@ -359,7 +366,7 @@ fn clock_and_write_shadows_keep_their_bounds_visible_to_proofs() {
         fn main() -> void {
             let start = time::now();
             let n = time::elapsed_ns(start);
-            proof_assert(n >= 0);
+            #ok assert n >= 0;
         }"#,
         "",
     );
@@ -367,12 +374,19 @@ fn clock_and_write_shadows_keep_their_bounds_visible_to_proofs() {
     let source = r#"import /io/bytes as io;
         fn main() -> void {
             let n = io::some_async_fd_write(1, "hello");
-            proof_assert(n <= 5);
+            #ok assert n <= 5;
         }"#;
     let temp = program(source, "");
     accept(cli(temp.path(), &["check", "main.lang"]));
     reopen(temp.path());
-    fs::write(temp.path().join("main.lang"), source.replace("<=", "==")).unwrap();
+    fs::write(
+        temp.path().join("main.lang"),
+        format!(
+            "{}\nprove {{ holds main#ok; }}\n",
+            source.replace("<=", "==")
+        ),
+    )
+    .unwrap();
     reject(
         cli(temp.path(), &["check", "main.lang"]),
         "P002",
@@ -390,10 +404,11 @@ fn the_generated_proof_of_a_short_read_preserves_the_remaining_bytes() {
         fn main() -> void {
             let @buf: [u8; 2] = [7, 8];
             match (io::read(io::stdin(), &mut buf[..])) {
-                Result::Ok(n) => { proof_assert(n <= 2 && (n == 2 || buf[1] == 8)); },
+                Result::Ok(n) => { #ok assert n <= 2 && (n == 2 || buf[1] == 8); },
                 Result::Err(_) => {},
             };
-        }"#,
+        }
+        prove { holds main#ok; }"#,
     )
     .unwrap();
     accept(cli(dir, &["proof", "init", "main.lang"]));
@@ -407,7 +422,8 @@ fn the_generated_proof_of_a_short_read_preserves_the_remaining_bytes() {
 fn local_proofs_can_establish_lemmas_before_the_refinement_boundary() {
     let temp = device("");
     let dir = temp.path();
-    let preamble = format!("theorem unit_fact : (1 : UInt32) = 1 := rfl\n{MILLIS}");
+    // A helper can share the spelling of a generated theorem's prefix.
+    let preamble = format!("theorem assertion_helper_proof : (1 : UInt32) = 1 := rfl\n{MILLIS}");
     fs::write(dir.join("main.lean"), proof(&preamble)).unwrap();
     accept(cli(dir, &["check", "main.lang"]));
     let late = proof("").replace(
@@ -472,8 +488,9 @@ fn an_existing_shadow_prevents_partial_init_and_a_stub_does_not_prove_a_result()
         "import ./device;
          fn main() -> void {
              let n = unsafe { interval_ms(3) };
-             proof_assert(n == 3000);
-         }",
+             #ok assert n == 3000;
+         }
+         prove { holds main#ok; }",
     )
     .unwrap();
     reject(
@@ -518,13 +535,15 @@ fn entry_overrides_apply_to_assertions_in_every_module() {
     fs::write(
         dir.join("use.lang"),
         "import ./device as hw;
-         export fn verify() -> void { proof_assert(unsafe { hw::interval_ms(3) } == 3000); }",
+         export fn verify() -> void { #ok assert unsafe { hw::interval_ms(3) } == 3000; }
+         prove { holds verify#ok; }",
     )
     .unwrap();
     fs::write(
         dir.join("main.lang"),
         "import ./use;
-         fn main() -> void { verify(); proof_assert(true); }",
+         fn main() -> void { verify(); #ok assert true; }
+         prove { holds main#ok; }",
     )
     .unwrap();
     let overrides = format!("import SomeLang.FFI.Refine\n{MILLIS}");
@@ -589,7 +608,7 @@ fn a_terminal_output_call_does_not_block_the_proof_or_disappear_at_run_time() {
         r#"import /fmt as fmt;
         fn main() -> void {
             let x = 42;
-            proof_assert(x == 42);
+            #ok assert x == 42;
             @(fmt::println) { "done" };
         }"#,
         "",
@@ -603,7 +622,10 @@ fn a_terminal_output_call_does_not_block_the_proof_or_disappear_at_run_time() {
     .unwrap();
     let list = accept(cli(dir, &["proof", "list", "main.lang"]));
     assert!(!list.contains("assertion prefix"), "{list}");
-    assert!(list.contains("declared  main.assertion0_proof"), "{list}");
+    assert!(
+        list.contains("declared  main.program.assertion_ok_proof"),
+        "{list}"
+    );
     assert!(list.contains("sl_std_fd_write (trusted:"), "{list}");
     assert_eq!(accept(cli(dir, &["run", "main.lang"])), "done\n");
     reopen(dir);
@@ -618,7 +640,7 @@ fn a_slice_can_forget_an_unused_quotient_of_an_external_reply() {
             let y = unsafe { raw() };
             let _ = 42 / y;
             let _ = unsafe { raw() };
-            proof_assert(x == 42);
+            #ok assert x == 42;
         }"#,
         "",
     );
@@ -646,7 +668,7 @@ some_lang refine "last" using previous"#;
         extern "C" fn last() -> i32;
         fn main() -> void {
             let _ = unsafe { raw() };
-            proof_assert(unsafe { last() } == 7);
+            #ok assert unsafe { last() } == 7;
         }"#,
         shadow,
     );
@@ -679,10 +701,10 @@ some_lang refine "finish" using invalid"#;
         );
         cli(temp.path(), &["check", "main.lang"])
     };
-    accept(check("unsafe { finish(); } proof_assert(false);", shadow));
-    accept(check("proof_assert(1 < 2); unsafe { finish(); }", shadow));
+    accept(check("unsafe { finish(); } #ok assert false;", shadow));
+    accept(check("#ok assert 1 < 2; unsafe { finish(); }", shadow));
     reject(
-        check("proof_assert({ unsafe { finish(); } true });", shadow),
+        check("#ok assert { unsafe { finish(); } true };", shadow),
         "P002",
         "invalid foreign shadow",
     );
@@ -692,7 +714,7 @@ some_lang refine "finish" using invalid"#;
         "run _ s := if s.flag then .invalid else .ret .unit",
     );
     reject(
-        check("unsafe { finish(); } proof_assert(false);", &partial),
+        check("unsafe { finish(); } #ok assert false;", &partial),
         "P002",
         "assertionFailed",
     );
@@ -705,7 +727,7 @@ fn a_call_cannot_hide_a_later_visit() {
         fn main() -> void {
             let @n = 0;
             while (n < 2) {
-                proof_assert(n == 0);
+                #ok assert n == 0;
                 unsafe { observe(); }
                 n += 1;
             }
@@ -726,7 +748,8 @@ fn a_wider_c_callback_signature_keeps_the_never_returning_target() {
     fs::write(
         dir.join("main.lang"),
         r#"extern "C" fn visit(f: fn() -> i64) -> void model { let _ = f(); }
-        fn stop() -> never { proof_assert(false); abort() }
+        fn stop() -> never { #ok assert false; abort() }
+        prove { holds stop#ok; }
         fn main() -> void {
             let f: fn() -> never = stop;
             unsafe { visit(move f); }
@@ -748,7 +771,7 @@ def once : FFI.Shadow [.callback [] (.int .i64)] .unit where
     | _ => .ret .unit
 some_lang refine "visit" using once
 some_lang assertions
-theorem stop.assertion0_proof : stop.assertion0 := by some_auto
+theorem stop.program.assertion_ok_proof : stop.program.assertion_ok := by some_auto
 "#,
     )
     .unwrap();

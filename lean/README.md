@@ -35,29 +35,38 @@ Other entries still execute the assertions. See the
 [entry settings](../docs/cli.md#select-proofs-for-an-entry) to check
 dependencies or control automatic theorem imports.
 
-Every `proof_assert` covers visits from the executable entry. At each
-visit, the expression must finish with `true` in the same invocation.
-For a site in `f`, `f.entry` identifies the entry and `f.body` identifies
-the target function. A new caller can add visits.
+Write `#ok assert condition;` at the check. Write `prove { holds f#ok; }`
+to check each visit from the executable entry. The expression must finish
+with `true` in the same invocation. The compiler binds `f.program.entry`
+to the executable entry and `f.program.body` to the target body.
 
-Use `local_assert` to check a function with independent inputs. Add
-`requires` clauses to restrict the inputs. Use `local_reach()` to require a
-visit in the initial invocation, or `proof_reach()` to require a visit from
-the executable entry. See [proof scopes](../docs/lean-mir.md#independent-entries)
+Use `prove f { reach #ok; holds #ok; }` to check an independent invocation.
+Each input reference has its own backing storage. `requires` clauses can
+restrict the initial inputs. See [proof scopes](../docs/lean-mir.md#independent-entries)
 and the [partition example](../examples/shards.lang).
 
-1. Run `some-lang proof init main.lang` to create companion files for
-   assertions and external declarations in the entry package.
-2. Run `some-lang proof list main.lang` to inspect external assumptions
-   and theorem names.
-3. Run `some-lang check main.lang` to verify the generated proofs.
+The [comparison laws](../std/algorithm/README.md#comparison-laws) use
+`@[some_law]` to export predicates. The [some-lang module](../std/algorithm/laws.lang)
+combines them. Use `prove` to require a theorem or `given` to supply a
+premise in an independent proof. For a standalone Lean file, use
+`import SomeLang.Std` to load the [SDK index](../std/algorithm/Algorithm.lean).
 
-Use `some-lang proof add main.lang` after adding sites or external
+1. Run `some-lang proof init main.lang` to create companion files for
+   proof goals and external declarations in the entry package.
+2. Run `some-lang proof list main.lang` to inspect theorem names, fixed
+   parameters, law premises and external assumptions.
+3. Run `some-lang check main.lang` to verify the proofs.
+
+Use `some-lang proof add main.lang` after adding goals or external
 declarations. The command retains existing proofs and shadows.
-Both `add` and `list` flag older templates that
-describe a proof over all function inputs. A library with assertions
-needs an executable caller that instantiates each body. See
-[proof templates](../docs/cli.md#proof-templates) for project entries.
+Both `add` and `list` flag changes to the source or proof context
+recorded in the generated comments. Use `proof show` to compare a
+fresh template with the current file.
+
+Only program goals need an executable caller that instantiates the
+selected body. A library can check independent goals and laws with
+`some-lang check lib.lean`. See [proof templates](../docs/cli.md#proof-templates)
+for project entries.
 
 The generated `some_auto` tactic checks legal schedules. It can use
 [backward slicing](../docs/lean-mir.md#choose-a-proof-method) to forget
@@ -73,7 +82,7 @@ integer and Boolean parameters for an explicit function entry.
 The [counter example](Examples/Count.lean) uses `mir_step` and induction
 to cover all loop lengths and all legal signed inputs.
 
-Use `@[some_contract]` to register an entry theorem.
+Use `@[some_contract]` to register an entry theorem or a law theorem.
 A [call summary](SomeLang/Runtime/Assertion/Summary.lean) also proves
 how a call returns to its caller in the current program. The compiler
 loads the SDK summaries for [sort_by](../std/algorithm/Proof/Auto/sort_by.lean)
@@ -87,8 +96,8 @@ For external calls, the optional `model` block serves ownership analysis.
 For a C declaration in `device.lang`, the compiler automatically loads
 Lean shadows from `device.ffi.lean`. A generated shadow starts with
 `.unknown`, which permits all default ABI behavior. Check the file
-directly with `some-lang check device.ffi.lean`. Assertions in the same
-source module use a separate proof file, `device.lean`.
+directly with `some-lang check device.ffi.lean`. Proof declarations in the
+same source module use a separate proof file, `device.lean`.
 
 The SDK supplies shadows for [descriptors](../std/runtime/task_abi.ffi.lean),
 [clocks](../std/time/time.ffi.lean) and [process queries](../std/os/os.ffi.lean).
@@ -110,6 +119,8 @@ the limits of the proof rules.
 | [Closure](Tests/assertions/closure.lang) | [Closure proof](Tests/assertions/closure.lean) | Calls share a mutable capture. |
 | [Generator](Tests/assertions/generator.lang) | [Generator proof](Tests/assertions/generator.lean) | A second resume uses the suspended frame. |
 | [Atomic](Tests/assertions/atomic.lang) | [Atomic proof](Tests/assertions/atomic.lean) | An exchange returns the old value from the caller's atomic. |
+| [Equality](Tests/assertions/equivalence.lang) | [Type law](Tests/assertions/equivalence.lean) | The selected Boolean equality operation is reflexive, symmetric and transitive. |
+| [Comparator](Tests/assertions/dispatch_law.lang) | [Conditional proof](Tests/assertions/dispatch_law.lean) | A live call satisfies an assertion under two explicit premises. |
 | [Task](Tests/assertions/task.lang) | [Task proof](Tests/assertions/task.lean) | The join returns true for each allowed schedule. |
 
 For standalone contracts, see [entry theorems](Examples/Manual.lean),
@@ -124,7 +135,7 @@ and [floating point](Examples/Floating.lean).
 3. Run **Tasks: Run Task** from the Command Palette.
 4. Select **some-lang: Build Lean proofs and check examples**.
 5. Open [the loop proof](Tests/assertions/loop.lean).
-6. Hover over `count.independent.assertion0` to inspect the generated proposition.
+6. Hover over `count.independent.assertion_in_range` to inspect the generated proposition.
 
 The [root Lake project](../lakefile.lean) and the
 [compiler package](lakefile.lean) use the same library. This makes

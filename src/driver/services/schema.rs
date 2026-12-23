@@ -74,6 +74,12 @@ pub(super) enum Kind {
     Cast = 68,
     Try = 69,
     Paren = 70,
+    LawImport = 71,
+    Law = 72,
+    Prove = 73,
+    ProofMarker = 74,
+    Reach = 75,
+    Holds = 76,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

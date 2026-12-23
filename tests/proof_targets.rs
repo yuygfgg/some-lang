@@ -66,10 +66,11 @@ fn disabled_entries_skip_lean_and_execute_the_original_assertions() {
     );
     let source = r#"fn main() -> void {
         let @n = 0;
-        proof_assert({ n += 1; true });
+        #ok assert { n += 1; true };
         if (n != 1) { abort(); }
-        proof_assert(false);
-    }"#;
+        #fails assert false;
+    }
+    prove { holds main#ok; holds main#fails; }"#;
     write(dir, "main.lang", source);
     write(dir, "verify.lang", source);
     write(dir, "main.lean", "import SomeLang\n#guard false\n");
@@ -80,7 +81,10 @@ fn disabled_entries_skip_lean_and_execute_the_original_assertions() {
     ));
     let list = accept(cli(dir, &["proof", "list"]));
     assert!(list.contains("proof checking disabled"), "{list}");
-    assert!(list.contains("skipped  proof_assert(false)"), "{list}");
+    assert!(
+        list.contains("skipped  prove { holds main#ok; holds main#fails; }"),
+        "{list}"
+    );
     assert!(!dir.join(".some-build").exists());
     for interpreter in ["rust", "lean"] {
         let out = cli(
@@ -126,7 +130,7 @@ fn disabled_entries_skip_lean_and_execute_the_original_assertions() {
             "failed.ll",
         ],
     ] {
-        reject(cli(dir, args), "P001", "main.assertion0_proof");
+        reject(cli(dir, args), "P001", "main.program.assertion_ok_proof");
     }
     assert!(!dir.join("failed.ll").exists());
 }
@@ -146,7 +150,7 @@ fn a_library_can_verify_its_own_cli_without_imposing_it_on_clients() {
     write(
         &lib,
         "src/private.lang",
-        "export fn expect(x: bool) -> void { proof_assert(x); }",
+        "export fn expect(x: bool) -> void { #ok assert x; } prove { holds expect#ok; }",
     );
     for file in ["main.lang", "verify.lang"] {
         write(
@@ -155,7 +159,11 @@ fn a_library_can_verify_its_own_cli_without_imposing_it_on_clients() {
             "import api; fn main() -> void { expect(false); }",
         );
     }
-    reject(cli(&lib, &["check"]), "P001", "expect.assertion0_proof");
+    reject(
+        cli(&lib, &["check"]),
+        "P001",
+        "expect.program.assertion_ok_proof",
+    );
     accept(cli(&lib, &["proof", "init"]));
     accept(cli(&lib, &["check", "--entry", "test"]));
     let proof = lib.join("src/private.lean");
@@ -165,7 +173,10 @@ fn a_library_can_verify_its_own_cli_without_imposing_it_on_clients() {
     accept(cli(dir, &["check"]));
     accept(cli(dir, &["check", "--entry", "verify"]));
     let list = accept(cli(dir, &["proof", "list", "--entry", "verify"]));
-    assert!(list.contains("skipped  proof_assert(x)"), "{list}");
+    assert!(
+        list.contains("skipped  prove { holds expect#ok; }"),
+        "{list}"
+    );
     assert_eq!(
         cli(dir, &["run", "--entry", "verify"]).status.code(),
         Some(3)
@@ -280,7 +291,7 @@ some_lang numberBody function "number"
     write(
         dir,
         "verify.lang",
-        "import api as lib; fn main() -> void { proof_assert(lib::number() == 7); }",
+        "import api as lib; fn main() -> void { #ok assert lib::number() == 7; } prove { holds main#ok; }",
     );
     let list = ["proof", "list", "--entry", "verify"];
     let check = ["check", "--entry", "verify"];
@@ -291,7 +302,7 @@ some_lang numberBody function "number"
     let template = fs::read_to_string(dir.join("verify.lean")).unwrap();
     let inspect = r#"
 run_cmd Lean.Elab.Command.liftCoreM do
-  let .thmInfo proof ← Lean.getConstInfo ``main.assertion0_proof | throwError "no proof"
+  let .thmInfo proof ← Lean.getConstInfo ``main.program.assertion_ok_proof | throwError "no proof"
   unless proof.value.getUsedConstants.contains `numberSteps do throwError "unused summary"
 "#;
     write(dir, "verify.lean", &format!("{template}{inspect}"));
@@ -359,7 +370,7 @@ some_lang refine "reading" using deviceReading
         "lib/src/Proof/Auto/reading.lean",
         "import SomeLang\n#guard false\n",
     );
-    let source = "import api; fn main() -> void { proof_assert(unsafe { reading() } == 9); }";
+    let source = "import api; fn main() -> void { #ok assert unsafe { reading() } == 9; } prove { holds main#ok; }";
     write(dir, "verify.lang", source);
     write(dir, "main.lang", source);
     let list = accept(cli(dir, &["proof", "list", "--entry", "verify"]));
@@ -429,13 +440,13 @@ fn targets_can_share_a_source_without_sharing_proof_requirements() {
     write(
         dir,
         "main.lang",
-        "fn main() -> void { proof_assert(true); }",
+        "fn main() -> void { #ok assert true; } prove { holds main#ok; }",
     );
     accept(cli(dir, &["check", "--entry", "release"]));
     reject(
         cli(dir, &["check", "--entry", "verify"]),
         "P001",
-        "main.assertion0_proof",
+        "main.program.assertion_ok_proof",
     );
     let ambiguous = cli(dir, &["check", "main.lang", "--manifest-path", "some.toml"]);
     assert_eq!(ambiguous.status.code(), Some(2));

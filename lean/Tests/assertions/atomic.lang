@@ -1,9 +1,13 @@
 fn exchange(flag: &Atomic<bool>) -> void {
-    proof_assert(atomic_exchange(flag, false));
+    #was_set assert atomic_exchange(flag, false);
 }
 
 fn main() -> void {
     let flag = atomic(true);
     exchange(&flag);
     if (atomic_load(&flag)) { abort(); }
+}
+
+prove {
+    holds exchange#was_set;
 }

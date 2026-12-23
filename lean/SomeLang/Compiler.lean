@@ -84,17 +84,20 @@ private def defineBodyNames (name : Name) (data : Capture) (index : Nat) : Comma
     defineData key i
     if let some layout := localLayout decl.ty then defineData (key ++ `layout) layout
 
-def registerProgram (name : Name) (data : Capture) : CommandElabM Unit := do
-  defineData name data.program
-  defineData (name ++ `sources) data.sources
-  defineBodyNames name data data.program.entry
-  -- A short name can denote several imports or generic instances. Only
-  -- introduce a name when it uniquely selects one entry in the tables.
+/-- Expose a short name only when it identifies a unique function instance. -/
+def functionAliases (name : Name) (data : Capture) : NameMap (Option Nat) := Id.run do
   let mut aliases : NameMap (Option Nat) := {}
   for (info, i) in data.sources.zipIdx do
     let short := (info.name.splitOn "::").getLast?.getD info.name
     let key := Name.str (name ++ `functions) short
     aliases := aliases.insert key (if aliases.contains key then none else some i)
+  return aliases
+
+def registerProgram (name : Name) (data : Capture) : CommandElabM Unit := do
+  defineData name data.program
+  defineData (name ++ `sources) data.sources
+  defineBodyNames name data data.program.entry
+  let mut aliases := functionAliases name data
   for (info, i) in data.layoutInfo.zipIdx do
     if !info.name.isEmpty then
       let key := Name.str (name ++ `layouts) info.name

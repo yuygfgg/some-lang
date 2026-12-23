@@ -6,7 +6,7 @@ use lsp_types::{
 };
 use some_lang::{
     frontend::{
-        ast::{CallExpr, ExprKind},
+        ast::{CallExpr, ExprKind, LawCall},
         token::TokenKind,
     },
     ids::Span,
@@ -37,6 +37,22 @@ impl From<&CallExpr> for CallSite {
         Self {
             name,
             callee: call.callee.span,
+            span: call.span,
+            arguments: call.args.iter().map(|arg| arg.span).collect(),
+        }
+    }
+}
+
+impl From<&LawCall> for CallSite {
+    fn from(call: &LawCall) -> Self {
+        let callee = call.law.span;
+        let segment = call.law.name.rsplit("::").next().unwrap_or_default();
+        Self {
+            name: Span {
+                start: callee.end.saturating_sub(segment.len() as u32),
+                ..callee
+            },
+            callee,
             span: call.span,
             arguments: call.args.iter().map(|arg| arg.span).collect(),
         }
@@ -81,7 +97,10 @@ impl Snapshot {
             .tokens
             .partition_point(|t| t.span.start < call.name.start);
         let symbol = self.index.resolve(&self.tokens, index)?;
-        if !matches!(symbol.kind, Kind::Function | Kind::Method | Kind::Interface) {
+        if !matches!(
+            symbol.kind,
+            Kind::Function | Kind::Method | Kind::Interface | Kind::Law
+        ) {
             return None;
         }
         // An expansion can map an argument to its header and leave the input

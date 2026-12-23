@@ -110,6 +110,10 @@ impl Builder<'_> {
     pub(super) fn ensure(&mut self, name: &str) -> Result<(), String> {
         let source =
             Source::for_module(self, name)?.ok_or_else(|| format!("unknown module {name}"))?;
+        self.ensure_source(name, source)
+    }
+
+    pub(super) fn ensure_source(&mut self, name: &str, source: Source) -> Result<(), String> {
         let mut plan = Plan::default();
         plan.add(self, name, source)?;
         self.build(plan.ordered)
@@ -140,7 +144,7 @@ impl Builder<'_> {
                 Some(output),
                 imports,
             )
-            .map_err(|e| format!("while checking {name}\n{e}"))
+            .map_err(|e| format!("while checking {name}\n{}", e.message))
         })?;
         self.built.insert(name, checked);
         Ok(())
@@ -213,9 +217,20 @@ impl Builder<'_> {
                         break;
                     };
                     let module = pending.remove(i);
+                    if let Some(inputs) = self.law_inputs.as_mut() {
+                        inputs.insert(
+                            module.name.clone(),
+                            (
+                                cache::hash((&module.source.path, &module.text)),
+                                module.deps.names.clone(),
+                            ),
+                        );
+                    }
                     let index = module.index;
                     let mut ids = module.deps.ids(&self.built);
-                    let objects = if module.name.starts_with("SomeLang.Packages.") {
+                    let objects = if module.name.starts_with("SomeLang.Packages.")
+                        || module.name.starts_with("SomeLang.Local.")
+                    {
                         // Rebinding an export to another source changes the meaning
                         // of relative selectors even if the proof text is identical.
                         ids.push(Some(cache::hash((

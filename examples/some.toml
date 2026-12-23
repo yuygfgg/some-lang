@@ -14,6 +14,8 @@ destructors = "destructors/main.lang"
 crc = "metaprogramming/main.lang"
 rule90 = "rule90.lang"
 shards = "shards.lang"
+ordering = "ordering.lang"
+earliest = "earliest.lang"
 sql-report = "sql_report.lang"
 sqlite-demo = "sqlite_notes.lang"
 tcp-notes = "tcp_notes.lang"
@@ -22,4 +24,10 @@ http-notes = "web_notes/http.lang"
 https-notes = "web_notes/https.lang"
 
 [proof.entries.shards]
+check = true
+
+[proof.entries.ordering]
+check = true
+
+[proof.entries.earliest]
 check = true

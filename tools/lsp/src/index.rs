@@ -19,6 +19,8 @@ use some_lang::{
 
 use crate::symbols::{self, Kind, References, Symbol};
 
+mod proofs;
+
 #[derive(Clone, Default)]
 struct Module {
     names: BTreeMap<String, Vec<Symbol>>,
@@ -95,6 +97,7 @@ pub struct Index {
     operators: BTreeMap<Operator, (FileId, String)>,
     pub references: References,
     imports: Vec<(Span, FileId)>,
+    pub proofs: proofs::Scopes,
 }
 
 impl Index {
@@ -158,6 +161,7 @@ impl Index {
                     module.add(symbol);
                 }
             }
+            module.law_exports(report, &file.proofs.law_imports, id == report.entry);
             module.visible = visible_modules(id, report);
             modules.insert(id, module);
         }
@@ -191,6 +195,7 @@ impl Index {
             modules,
             references,
             imports,
+            proofs: proofs::Scopes::new(report),
         }
     }
 
@@ -205,6 +210,7 @@ impl Index {
             .get(&self.entry)
             .into_iter()
             .flat_map(|module| module.matching(None))
+            .filter(|s| s.module == self.entry)
     }
 
     fn visible(&self, root: FileId) -> impl Iterator<Item = &Module> {
@@ -238,6 +244,9 @@ impl Index {
         let TokenKind::Ident(name) = &token.kind else {
             return None;
         };
+        if self.proofs.keyword(tokens, index) {
+            return None;
+        }
         if let Some(declaration) = self
             .modules
             .get(&self.entry)?
@@ -297,6 +306,10 @@ impl Index {
 
     /// Share shadowing, namespace and member rules between completion and lookup.
     pub fn candidates(&self, before: &[Token], at: u32, name: Option<&str>) -> Vec<&Symbol> {
+        if before.last().is_some_and(|t| t.kind == TokenKind::Hash) {
+            return self.marker_candidates(at, name);
+        }
+        let proof = self.proofs.contains(at);
         let mut end = before.len();
         while end >= 2
             && before[end - 1].kind == TokenKind::ColonColon
@@ -305,37 +318,51 @@ impl Index {
             end -= 2;
         }
         let mut root = self.entry;
+        let mut names = Vec::new();
         let mut qualifiers = before[end..].iter().step_by(2).peekable();
         while let Some(segment) = qualifiers.next() {
             let TokenKind::Ident(qualifier) = &segment.kind else {
                 unreachable!()
             };
-            if let Some(target) = self.alias(root, qualifier) {
-                root = target;
-            } else if qualifiers.peek().is_none() {
-                return self
-                    .visible(root)
-                    .flat_map(|module| module.matching(name))
-                    .filter(|s| s.kind == Kind::EnumMember && s.owner.as_ref() == Some(qualifier))
-                    .collect();
-            } else {
-                return Vec::new();
+            let target = self.alias(root, qualifier);
+            // A law import and an ordinary import can use the same alias.
+            if qualifiers.peek().is_none() && (proof || target.is_none()) {
+                names.extend(
+                    self.visible(root)
+                        .flat_map(|module| module.matching(name))
+                        .filter(|s| {
+                            s.owner.as_ref() == Some(qualifier)
+                                && match s.kind {
+                                    Kind::EnumMember => target.is_none(),
+                                    Kind::Law => proof,
+                                    _ => false,
+                                }
+                        }),
+                );
             }
+            let Some(target) = target else { return names };
+            root = target;
         }
         if end > 0 && before[end - 1].kind == TokenKind::Dot {
             return self.members(root, &before[..end - 1], name);
         }
-        let mut names: Vec<_> = self
-            .visible(root)
-            .flat_map(|module| module.matching(name))
-            .filter(|s| {
-                s.kind != Kind::Method
-                    && s.owner.is_none()
-                    && s.scope
-                        .is_none_or(|scope| scope.start <= at && at < scope.end)
-            })
-            .collect();
-        names.sort_by_key(|s| std::cmp::Reverse(s.scope.map(|scope| scope.start)));
+        names.extend(
+            self.visible(root)
+                .flat_map(|module| module.matching(name))
+                .filter(|s| {
+                    s.kind != Kind::Method
+                        && (proof || !matches!(s.kind, Kind::Law | Kind::LawNamespace))
+                        && s.owner.is_none()
+                        && s.scope
+                            .is_none_or(|scope| scope.start <= at && at < scope.end)
+                }),
+        );
+        names.sort_by_key(|s| {
+            std::cmp::Reverse((
+                s.scope.map(|scope| scope.start),
+                matches!(s.kind, Kind::Law | Kind::LawNamespace),
+            ))
+        });
         names
     }
 

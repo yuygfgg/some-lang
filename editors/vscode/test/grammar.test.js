@@ -64,6 +64,20 @@ test("contextual words can also name values", () => {
     assert.ok(tokens("let model = no_park;").every(([, scope]) => scope !== "storage.modifier.some-lang"));
 });
 
+test("proof markers and scoped keywords keep their own syntax", () => {
+    const parts = tokens("import law ./L; #ok assert true; prove f { given P(T); reach #ok; holds #ok; }");
+    const scopes = new Map(parts);
+    for (const word of ["law", "assert", "prove", "given", "reach", "holds"]) {
+        assert.equal(scopes.get(word), "keyword.other.some-lang", word);
+    }
+    assert.equal(scopes.get("#ok"), "entity.name.label.some-lang");
+    const ordinary = new Map(tokens("let law = prove(holds);"));
+    for (const word of ["law", "prove", "holds"]) {
+        assert.notEqual(ordinary.get(word), "keyword.other.some-lang", word);
+    }
+    assert.ok(tokens('r#"#label"#').every(([, scope]) => scope === "string.quoted.other.raw.some-lang"));
+});
+
 test("raw strings preserve comments, escapes and unmatched fences across lines", () => {
     const parts = tokens('r##"// "\\n"#\ntrue"##; /* false */ "ok\\n" // done');
     const scopes = new Map(parts);

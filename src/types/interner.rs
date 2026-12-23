@@ -246,6 +246,7 @@ impl TypeInterner {
             Some(TypeKind::GeneratorFrame { .. }) => "generator".into(),
             Some(TypeKind::Parameter(param)) => definitions
                 .generic_name(*param)
+                .map(display_name)
                 .unwrap_or("generic type")
                 .into(),
             Some(TypeKind::Internal(_)) => "internal type".into(),

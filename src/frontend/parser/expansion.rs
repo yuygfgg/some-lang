@@ -61,6 +61,15 @@ pub fn parse_fragment(
     text: &str,
     category: Category,
 ) -> Result<FragmentSyntax, Vec<Diagnostic>> {
+    parse_fragment_with_markers(file, text, category).map(|(syntax, _)| syntax)
+}
+
+/// An expression fragment has no containing file to hold its marker names.
+pub(crate) fn parse_fragment_with_markers(
+    file: FileId,
+    text: &str,
+    category: Category,
+) -> Result<(FragmentSyntax, Vec<crate::frontend::ast::ProofMarker>), Vec<Diagnostic>> {
     let mut parser = Parser::new(file, lexer::lex(file, text));
     let node = match category {
         Category::Item => FragmentSyntax::Item(parser.parse_file(true)),
@@ -70,7 +79,7 @@ pub fn parse_fragment(
     };
     parser.expect(&TokenKind::Eof, "end of fragment");
     if parser.diagnostics.is_empty() {
-        Ok(node)
+        Ok((node, parser.markers))
     } else {
         Err(parser.diagnostics)
     }
@@ -84,6 +93,7 @@ impl Parser {
     pub(super) fn parse_site(&mut self, category: Category) -> Span {
         let start = self.current().span.start;
         let outer_count = self.sites.len();
+        let marker_count = self.markers.len();
         // The header and input are parsed independently. Neither tree
         // becomes a child of the placeholder in the containing expression.
         let outer_depth = self.expression_depth;
@@ -114,6 +124,10 @@ impl Parser {
             let exported = self.eat_keyword(Keyword::Export);
             if self.at_keyword(Keyword::Import) {
                 self.parse_import(exported);
+            } else if self.at_word("law") {
+                self.parse_law(exported);
+            } else if self.at_word("prove") {
+                self.parse_proof_decl();
             } else {
                 self.parse_item();
             }
@@ -127,6 +141,7 @@ impl Parser {
         // Inner headers expand in a synthetic module. Sites inside the
         // attached declaration only become visible if the output retains them.
         self.sites.truncate(outer_count);
+        self.markers.truncate(marker_count);
         self.sites.push(Site {
             span,
             headers,

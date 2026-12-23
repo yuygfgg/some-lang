@@ -12,11 +12,12 @@ export function activate(context: ExtensionContext) {
         return;
     }
 
-    const files = workspace.createFileSystemWatcher("**/{*.lang,some.toml}");
+    const files = workspace.createFileSystemWatcher("**/{*.lang,*.lean,some.toml}");
+    const laws = workspace.createFileSystemWatcher("**/.some-build/lean/laws/*.json");
     const output = window.createOutputChannel("some-lang", { log: true });
     const options: LanguageClientOptions = {
         documentSelector: [{ scheme: "file", language: "some-lang" }],
-        synchronize: { fileEvents: files },
+        synchronize: { fileEvents: [files, laws] },
         outputChannel: output,
     };
 
@@ -58,6 +59,7 @@ export function activate(context: ExtensionContext) {
     });
     context.subscriptions.push(
         files,
+        laws,
         output,
         commands.registerCommand("some-lang.restartServer", restart),
         workspace.onDidChangeConfiguration(event => {

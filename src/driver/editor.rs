@@ -44,6 +44,16 @@ pub struct Expansion {
     pub items: Vec<String>,
 }
 
+/// A cached Lean export for navigation only. The span indexes the Lean
+/// source in this report. An empty range points to its containing file.
+#[derive(Clone, Debug)]
+pub struct LawExport {
+    pub name: String,
+    pub full_name: String,
+    pub params: Vec<String>,
+    pub span: Span,
+}
+
 /// All file IDs and spans belong to this snapshot.
 #[derive(Debug)]
 pub struct Report {
@@ -65,6 +75,12 @@ pub struct Report {
     /// Resolved import targets in source order. A syntax-only lookup uses
     /// FileId::INVALID for a skipped or unavailable dependency.
     pub imports: BTreeMap<FileId, Vec<FileId>>,
+    /// Resolve explicit law imports for navigation without executing Lean.
+    pub law_imports: BTreeMap<Span, PathBuf>,
+    /// Signatures by import site, including re-exports in dependencies.
+    pub law_exports: BTreeMap<Span, Vec<LawExport>>,
+    /// Source and symbol index paths that can refresh an import.
+    pub law_inputs: BTreeSet<PathBuf>,
     /// Modules that expose public names without a written import.
     pub prelude: Vec<FileId>,
     /// SDK declarations for compiler-provided builtins. These files use
@@ -214,10 +230,52 @@ impl Report {
             self.index_header_imports(path, buffers, &sdk.root);
         }
         self.index_prelude(sdk, interfaces, buffers);
+        self.index_laws(path, buffers, &sdk.root);
         if self.interfaces.implementations.is_empty() {
             for (&module, file) in &self.parsed {
                 if !self.builtins.contains(&module) {
                     self.interfaces.recover(file);
+                }
+            }
+        }
+    }
+
+    fn index_laws(&mut self, entry: &Path, buffers: &BTreeMap<PathBuf, String>, std_root: &Path) {
+        if self
+            .parsed
+            .values()
+            .all(|file| file.proofs.law_imports.is_empty())
+        {
+            return;
+        }
+        let Ok(packages) = Packages::for_editor(entry, std_root) else {
+            return;
+        };
+        for (&id, file) in &self.parsed {
+            for import in &file.proofs.law_imports {
+                if id != self.entry && !import.exported {
+                    continue;
+                }
+                let span = self.sources.original_range(import.span);
+                let Some(name) = self.sources.file_name(span.file) else {
+                    continue;
+                };
+                let owner = PathBuf::from(name);
+                if let Some((target, symbols)) = crate::lean::editor_laws(
+                    entry,
+                    &packages,
+                    &owner,
+                    &import.path,
+                    buffers,
+                    &mut self.sources,
+                    &mut self.law_inputs,
+                ) {
+                    if id == self.entry {
+                        self.law_imports.insert(span, target);
+                    }
+                    if !symbols.is_empty() {
+                        self.law_exports.insert(span, symbols);
+                    }
                 }
             }
         }
@@ -234,6 +292,9 @@ impl Report {
             expansions: BTreeMap::new(),
             parsed: BTreeMap::new(),
             imports: BTreeMap::new(),
+            law_imports: BTreeMap::new(),
+            law_exports: BTreeMap::new(),
+            law_inputs: BTreeSet::new(),
             prelude: Vec::new(),
             builtins: BTreeSet::new(),
             interfaces: InterfaceNavigation::default(),

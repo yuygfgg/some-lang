@@ -20,17 +20,7 @@ pub(super) fn bind(
     prefixes: &BTreeMap<FileId, String>,
     defaults: &[(FileId, &Names)],
 ) -> Result<(Uses, Vec<Diagnostic>), Vec<Diagnostic>> {
-    let mut binder = Binder {
-        uses: Uses::default(),
-        defaults,
-        visible,
-        exports,
-        prefixes,
-        locals: Vec::new(),
-        generics: BTreeSet::new(),
-        diagnostics: Vec::new(),
-        body_errors: 0,
-    };
+    let mut binder = Binder::new(visible, exports, prefixes, defaults);
     for item in items {
         binder.item(item);
     }
@@ -38,6 +28,67 @@ pub(super) fn bind(
         Ok((binder.uses, binder.diagnostics))
     } else {
         Err(binder.diagnostics)
+    }
+}
+
+/// A proof names an entire declaration. A suffix that denotes a variant or
+/// selector is not a separate type, function or interface.
+pub(super) fn proof_name(
+    visible: &Names,
+    exports: &BTreeMap<FileId, Names>,
+    prefixes: &BTreeMap<FileId, String>,
+    defaults: &[(FileId, &Names)],
+    name: &str,
+    space: Namespace,
+) -> Result<Option<String>, String> {
+    let segments: Vec<_> = name
+        .split("::")
+        .map(|name| PathExprSegment {
+            name: name.to_owned(),
+            name_span: Span::synthetic(),
+        })
+        .collect();
+    match Binder::new(visible, exports, prefixes, defaults)
+        .resolve(&segments, space)
+        .map_err(|e| e.message)?
+    {
+        Some((i, canonical)) if i + 1 == segments.len() => Ok(Some(canonical)),
+        None if segments.len() == 1 => Ok(None),
+        _ => Err(format!("unknown proof target '{name}'")),
+    }
+}
+
+pub(super) fn law_types(
+    visible: &Names,
+    exports: &BTreeMap<FileId, Names>,
+    prefixes: &BTreeMap<FileId, String>,
+    defaults: &[(FileId, &Names)],
+    params: &mut [LawParam],
+) -> Result<(), String> {
+    let mut binder = Binder::new(visible, exports, prefixes, defaults);
+    for p in params.iter() {
+        if matches!(p.kind, LawParamKind::Type(_)) {
+            binder.generics.insert(p.name.name.clone());
+        }
+    }
+    for p in params {
+        match &mut p.kind {
+            LawParamKind::Callable(ty) => binder.ty(ty),
+            LawParamKind::Type(bounds) => {
+                for term in bounds {
+                    for arg in &mut term.args {
+                        let ConstraintArg::Type(ty) = arg else {
+                            return Err("hidden type parameters in a law signature".into());
+                        };
+                        binder.ty(ty);
+                    }
+                }
+            }
+        }
+    }
+    match binder.diagnostics.into_iter().next() {
+        Some(error) => Err(error.message),
+        None => Ok(()),
     }
 }
 
@@ -94,6 +145,25 @@ impl Segment for TypePathSegment {
 }
 
 impl<'a> Binder<'a> {
+    fn new(
+        visible: &'a Names,
+        exports: &'a BTreeMap<FileId, Names>,
+        prefixes: &'a BTreeMap<FileId, String>,
+        defaults: &'a [(FileId, &'a Names)],
+    ) -> Self {
+        Self {
+            uses: Uses::default(),
+            defaults,
+            visible,
+            exports,
+            prefixes,
+            locals: Vec::new(),
+            generics: BTreeSet::new(),
+            diagnostics: Vec::new(),
+            body_errors: 0,
+        }
+    }
+
     fn path<S: Segment>(&mut self, segments: &mut Vec<S>, space: Namespace) {
         let result = self.resolve(segments, space);
         match result {

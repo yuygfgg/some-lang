@@ -13,6 +13,7 @@ structure Target where
   name : Name
   label : Name
   proposition : Expr
+  aliases : Array Name
 
 def report (message : String) : IO Unit := do
   try
@@ -62,18 +63,25 @@ def template (env : Environment) (input : Parser.InputContext) (header : HeaderS
 private def bind? (env : Environment) (t : Target) (bindings : NameMap Expr) :
     Option (NameMap Expr) := do
   let p := t.proposition
-  guard (Proof.VCG.assertionType p)
-  let args := p.getAppArgs
-  let some program := args[0]? | none
-  let some world := args.back? | none
-  let name ← program.constName?
+  let name ← Compiler.Editor.goalProgram? p
   let some (.defnInfo data) := env.find? name | none
   guard (data.type.isConstOf ``Runtime.Program)
-  -- A local implementation would require replaying the user's preamble.
-  for n in world.getUsedConstantsAsSet do guard (env.getModuleIdxFor? n).isSome
-  let some (.defnInfo body) := env.find? (name ++ `body) | none
-  let statement := mkAppN p.getAppFn (args.set! 0 data.value)
-  return ((bindings.insert name data.value).insert body.name body.value).insert t.label statement
+  -- Capture every occurrence of the program, including law arguments and
+  -- the scope of a universal quantifier. A local definition or shadow
+  -- would require replaying the user's preamble.
+  for n in p.getUsedConstantsAsSet do
+    guard (n == name || (env.getModuleIdxFor? n).isSome)
+  let mut bindings := bindings
+  if !bindings.contains name then
+    bindings := bindings.insert name data.value
+    -- The frontend records the exact aliases it installed before reading
+    -- any user declarations. A user-defined name under the same prefix
+    -- is not eligible for substitution into a cached proof.
+    for alias in t.aliases do
+      let some (.defnInfo d) := env.find? alias | none
+      bindings := bindings.insert alias d.value
+  let statement := p.replace fun e => if e.isConstOf name then some data.value else none
+  return bindings.insert t.label statement
 
 private def exported (moduleName : Name) (index : Nat) := Name.str moduleName s!"goal{index}"
 

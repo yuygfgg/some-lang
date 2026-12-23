@@ -188,7 +188,7 @@ fn assertion_visits_use_the_executing_machine() {
     let path = dir.path().join("visits.lang");
     std::fs::write(
         &path,
-        "fn visit(b: bool) -> void { proof_assert(b); } fn main() -> void { visit(true); }",
+        "fn visit(b: bool) -> void { #ok assert b; } fn main() -> void { visit(true); } prove { holds visit#ok; }",
     )
     .unwrap();
     let program = load(&path, "").unwrap();

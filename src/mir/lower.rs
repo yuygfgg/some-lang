@@ -6948,7 +6948,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         span: Span,
         expected: TypeTerm,
     ) -> Value {
-        debug_assert_eq!(kind.is_reach(), condition.is_none());
+        debug_assert_eq!(kind == ast::ProofKind::Marker, condition.is_none());
         let Ok(site) = self.builder.proof_sites.alloc() else {
             self.builder.overflowed = true;
             return self.poisoned(span);

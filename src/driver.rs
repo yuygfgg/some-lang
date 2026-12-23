@@ -53,8 +53,10 @@ pub mod editor;
 mod expansion;
 mod modules;
 mod services;
+use crate::frontend::interfaces::{self, proofs::ProofPlan};
 use crate::package::{sdk::Sdk, PackageInputs, Packages, Selection};
 use expansion::Session;
+pub(crate) use modules::ProofSymbol;
 
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_SOURCE_REJECTED: i32 = 1;
@@ -103,6 +105,12 @@ pub struct CompiledProgram {
     pub def_name: BTreeMap<DefId, String>,
     module_prefixes: BTreeMap<FileId, String>,
     pub(crate) entry_modules: BTreeSet<FileId>,
+    proof_names: modules::ProofNames,
+    pub(crate) proof_modules: BTreeMap<FileId, crate::frontend::ast::ProofModule>,
+    /// Keep the bound definitions before interface specialization only for
+    /// programs that declare proof targets.
+    pub(crate) proof_source:
+        Option<Box<(crate::frontend::ast::File, crate::package::ModuleOwners)>>,
     function_names: BTreeMap<BodyId, Span>,
     pub file: FileId,
 }
@@ -550,27 +558,99 @@ fn compile_loaded(
 ) -> Result<CompiledProgram, CompileFailure> {
     // Package activation is local to each compilation root.
     let mut packages = session.root_packages(file);
-    let mut types = TypeInterner::new();
-    use crate::types::prelude::Prelude;
-    let prelude = Prelude::new(&mut types);
-    let mut diagnostics = FrontendDiagnostics::default();
-    let modules::Loaded {
-        file: parsed,
-        uses_interfaces,
-        owners,
-        prefixes,
-    } = modules::load(
-        sources,
+    let mut frontend = Frontend::new(sources);
+    let input = modules::load(
+        frontend.sources,
         file,
         path,
         session,
-        &prelude,
+        &frontend.prelude,
         &mut packages,
-        &mut diagnostics,
+        &mut frontend.diagnostics,
     )
-    .map_err(|failure| diagnostics.stop(failure))?;
+    .map_err(|failure| frontend.diagnostics.stop(failure))?;
     let sdk = packages.sdk.clone();
-    let package_inputs = packages.into_build_inputs(&owners);
+    let package_inputs = packages.into_build_inputs(&input.owners);
+    let navigation = session.target_report().map(|report| &mut report.interfaces);
+    compile_unit(frontend, input, sdk, package_inputs, navigation, None)
+}
+
+/// Run a second, isolated instantiation of the same source for a proof.
+/// Proof-only instantiations must not add any executable call targets.
+pub(crate) fn proof_instance(
+    program: &CompiledProgram,
+    plan: &mut ProofPlan,
+) -> Result<CompiledProgram, Vec<Diagnostic>> {
+    let (file, owners) = program
+        .proof_source
+        .as_deref()
+        .expect("proofs retain their source");
+    let input = modules::Loaded {
+        file: file.clone(),
+        uses_interfaces: true,
+        owners: owners.clone(),
+        prefixes: program.module_prefixes.clone(),
+        proof_names: Default::default(),
+        proof_defaults: vec![],
+        proof_modules: Default::default(),
+    };
+    let mut sources = program.sources.clone();
+    let mut proof = compile_unit(
+        Frontend::new(&mut sources),
+        input,
+        program.sdk.clone(),
+        program.package_inputs.clone(),
+        None,
+        Some(plan),
+    )
+    .map_err(CompileFailure::into_diagnostics)?;
+    normalize_calls(&mut proof)?;
+    Ok(proof)
+}
+
+struct Frontend<'a> {
+    sources: &'a mut SourceMap,
+    types: TypeInterner,
+    prelude: crate::types::prelude::Prelude,
+    diagnostics: FrontendDiagnostics,
+}
+
+impl<'a> Frontend<'a> {
+    fn new(sources: &'a mut SourceMap) -> Self {
+        let mut types = TypeInterner::new();
+        let prelude = crate::types::prelude::Prelude::new(&mut types);
+        Self {
+            sources,
+            types,
+            prelude,
+            diagnostics: FrontendDiagnostics::default(),
+        }
+    }
+}
+
+fn compile_unit(
+    frontend: Frontend<'_>,
+    input: modules::Loaded,
+    sdk: Sdk,
+    package_inputs: PackageInputs,
+    navigation: Option<&mut interfaces::Navigation>,
+    proof: Option<&mut ProofPlan>,
+) -> Result<CompiledProgram, CompileFailure> {
+    let Frontend {
+        sources,
+        mut types,
+        prelude,
+        mut diagnostics,
+    } = frontend;
+    let modules::Loaded {
+        file: parsed,
+        proof_modules,
+        proof_names,
+        proof_defaults,
+        uses_interfaces,
+        owners,
+        prefixes,
+    } = input;
     let file = parsed.span.file;
     let entry_modules = prefixes
         .keys()
@@ -595,9 +675,16 @@ fn compile_loaded(
             }
         })
         .collect();
+    let proof_source = proof_modules
+        .values()
+        .any(|module| !module.proofs.is_empty())
+        .then(|| {
+            let mut source = parsed.clone();
+            source.items.extend(proof_defaults);
+            Box::new((source, owners.clone()))
+        });
     let (parsed, interface_arguments) = if uses_interfaces {
-        let navigation = session.target_report().map(|report| &mut report.interfaces);
-        crate::frontend::interfaces::elaborate(parsed, owners, navigation)
+        interfaces::elaborate(parsed, owners, navigation, proof)
             .map_err(|errors| diagnostics.stop(CompileFailure::new(CompileStage::Check, errors)))?
     } else {
         (parsed, Default::default())
@@ -715,6 +802,9 @@ fn compile_loaded(
         def_name,
         module_prefixes: prefixes,
         entry_modules,
+        proof_modules,
+        proof_names,
+        proof_source,
         function_names,
         file,
     })
