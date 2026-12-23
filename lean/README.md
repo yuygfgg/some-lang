@@ -42,7 +42,7 @@ to the executable entry and `f.program.body` to the target body.
 
 Use `prove f { reach #ok; holds #ok; }` to check an independent invocation.
 Each input reference has its own backing storage. `requires` clauses can
-restrict the initial inputs. See [proof scopes](../docs/lean-mir.md#independent-entries)
+restrict the initial inputs. See [proof scopes](../skills/some-lang/references/15-proofs.md#153-independent-entries)
 and the [partition example](../examples/shards.lang).
 
 The [comparison laws](../std/algorithm/README.md#comparison-laws) use
@@ -69,14 +69,14 @@ selected body. A library can check independent goals and laws with
 for project entries.
 
 The generated `some_auto` tactic checks legal schedules. It can use
-[backward slicing](../docs/lean-mir.md#choose-a-proof-method) to forget
+[backward slicing](../skills/some-lang/references/15-proofs.md#choose-a-proof-method) to forget
 unused results and exclude paths that cannot visit the site again.
 Use `mir_slice` to try the built-in rules without case splits.
 Use `mir_assert` to scan the original steps. A
 [cycle proof](SomeLang/Runtime/Assertion/Cycle.lean) can cover an infinite
 loop when the complete state repeats with no pending check and each step
 has a single runnable task. For a separate theorem over every function
-input, use an [explicit function binding](../docs/lean-mir.md#check-every-function-input).
+input, use an [explicit function binding](../skills/some-lang/references/15-proofs.md#check-every-function-input).
 Both entries use `Runtime.step`. The tactic introduces symbolic
 integer and Boolean parameters for an explicit function entry.
 The [counter example](Examples/Count.lean) uses `mir_step` and induction
@@ -89,7 +89,7 @@ loads the SDK summaries for [sort_by](../std/algorithm/Proof/Auto/sort_by.lean)
 and [stable_sort_by](../std/algorithm/Proof/Auto/stable_sort_by.lean)
 when their functions occur in the assertion graph. `proof list` shows
 the available candidates separately from external assumptions.
-Libraries can also [publish reusable proofs](../docs/lean-mir.md#publish-library-theorems)
+Libraries can also [publish reusable proofs](../skills/some-lang/references/15-proofs.md#publish-library-theorems)
 without requiring clients to check the library's own CLI.
 
 For external calls, the optional `model` block serves ownership analysis.
@@ -107,9 +107,10 @@ proof takes precedence for that file.
 Run `some-lang proof list main.lang` to review the selected assumptions.
 See [FFI proofs](../docs/lean-ffi.md) for the trust boundary.
 
-Start with [Chapter 15](../skills/some-lang/references/15-proofs.md).
-The [proof guide](../docs/lean-mir.md) describes each proposition and
-the limits of the proof rules.
+[Chapter 15](../skills/some-lang/references/15-proofs.md) describes each
+proposition and the limits of the proof rules. The
+[`successor` example](../skills/some-lang/references/15-proofs.md#154-require-a-proof)
+shows how to generate and inspect a theorem.
 
 | Source | Proof | Property |
 | --- | --- | --- |
@@ -167,7 +168,7 @@ cargo test --release --locked --no-default-features --lib lean::compare
 The first command prepares the selected SDK's Lean modules. Subsequent
 checks load the required modules. The compiler can also reuse complete
 assertion theorems from unchanged generated proof files. See
-[proof reuse and invalidation](../docs/lean-mir.md#precompute-and-reuse-proofs).
+[proof reuse and invalidation](../skills/some-lang/references/15-proofs.md#156-precompute-and-reuse-proofs).
 The second command also checks the examples, the proof audit and the
 Lean tests. The Rust tests compare Rust and Lean at instruction boundaries
 and at exit.

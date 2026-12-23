@@ -112,4 +112,4 @@ The two proof blocks ask different questions about `#earliest`.
   theorem still applies to comparators that satisfy `ByTime`.
 
 The [Lean proof](earliest.lean) also constructs a callback that satisfies
-both premises. See [proof scopes and laws](../docs/lean-mir.md#conditional-proofs-and-generic-functions).
+both premises. See [proof scopes and laws](../skills/some-lang/references/15-proofs.md#conditional-proofs-and-generic-functions).

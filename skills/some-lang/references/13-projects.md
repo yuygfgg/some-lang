@@ -158,7 +158,7 @@ The client selects its own proof policy. To check the library in the
 client's program, add `check_dependencies = ["gauges"]` to
 `[proof.entries.report]` in the client. To use the library's published
 theorems, leave automatic imports enabled. See
-[publishing library theorems](../../../docs/lean-mir.md#publish-library-theorems).
+[publishing library theorems](15-proofs.md#publish-library-theorems).
 
 To check which module the program uses, keep both copies of `gauge.lang`.
 
@@ -264,8 +264,8 @@ to `report(false)` to see C004 with `ready = false`.
 | C012 | Release the yielded item, including an `Option` or pair that holds it, before resuming. A [self-borrow](05-iteration.md#55-lending-storage-from-a-generator) can still block moving or unboxing the frame |
 | C013 | Verify the source, disjointness, and complete coverage of matrix groups |
 | C014 to C017 | Whether every path joins or publishes, whether cross-thread guarantees hold, and whether fields of a destructor-bearing object were moved out |
-| P001 | Run `some-lang proof init main.lang` to [create the missing proof file](15-proofs.md#generate-a-proof-file). |
-| P002, P003 | Check the [generated proposition](../../../docs/lean-mir.md), theorem type, proof dependencies and source paths. |
+| P001 | Run `some-lang proof init main.lang` to [create the missing proof file](15-proofs.md#154-require-a-proof). |
+| P002, P003 | Check the [generated proposition](15-proofs.md#151-what-the-tactic-proves), theorem type, proof dependencies and source paths. |
 | R, I | Check resource limits, commands, files, toolchains, unsupported features, or internal errors. Keep a minimal reproduction and the full diagnostic |
 
 `run` checks ownership at run time by default. For faster interpretation, use `some-lang run --no-run-checks main.lang`. Proofs, static ownership checks, bounds checks, arithmetic errors and the 500,000-instruction limit still apply. When encountering `R004`, first reduce the input size and look for an infinite loop. [Compile-time transformations](12-meta.md#124-debugging-transformation-functions) have a separate budget and a separate `--meta-checks` switch.

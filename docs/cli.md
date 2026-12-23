@@ -33,7 +33,8 @@ Generated programs have no Z3 dependency from these checks.
 For the SMT step of `some_auto`, install the Z3 executable on `PATH`.
 Check that `z3 --version` reports 4.15.4 or later. The compiler can
 use the earlier proof strategies without the executable. An unresolved
-proof still blocks compilation. See [automatic proof search](../skills/some-lang/references/15-proofs.md#automatic-proof-search).
+proof still blocks compilation. See
+[proof methods](../skills/some-lang/references/15-proofs.md#choose-a-proof-method).
 
 The native backend needs LLVM 23.1 development files, LLVM command-line
 tools, and Clang 23. Put `llvm-config` and Clang on `PATH`, or set
@@ -122,7 +123,7 @@ own storage checks. `--no-run-checks` controls the Rust interpreter.
 
 [Project entries](#select-proofs-for-an-entry) opt in to Lean proof
 checking. A standalone `.lang` file keeps proof checking enabled.
-The compiler checks each [proof file](lean-mir.md) in scope, including
+The compiler checks each [proof file](../skills/some-lang/references/15-proofs.md) in scope, including
 files with no assertions. A missing required theorem or an invalid proof
 file stops compilation. Lean commands can execute
 code on the host. Use trusted projects and proof providers.
@@ -132,7 +133,7 @@ in advance. A custom `--std-root` selects a separate cache for that SDK.
 The example contracts for `/ascii`, `/bytes` and `/algorithm` are separate
 Lean modules. An ordinary some-lang import does not load them. Import
 the relevant `Examples.Contracts` module in Lean to reuse an example.
-For assertions, the compiler can load matching [call summaries](lean-mir.md#reuse-a-theorem)
+For assertions, the compiler can load matching [call summaries](../skills/some-lang/references/15-proofs.md#157-reuse-a-theorem)
 from `Proof/Auto` beside an exported source module. The `candidate` lines
 in `proof list` show which registered theorems match a source name.
 The `deferred` status means the template command stopped before an
@@ -142,7 +143,7 @@ programs. Run `some-lang check` to verify the declaration.
 The compiler builds missing modules on demand. For generated assertion
 files, set `SOME_PROOF_TRACE=1` to see when the
 compiler saves or reuses a checked assertion theorem. See
-[proof reuse and invalidation](lean-mir.md#precompute-and-reuse-proofs)
+[proof reuse and invalidation](../skills/some-lang/references/15-proofs.md#156-precompute-and-reuse-proofs)
 for the supported templates and trust boundary.
 
 Use `--meta-checks` to enable runtime ownership checks during expansion.
@@ -233,7 +234,7 @@ The `proof` commands generate two kinds of files beside the source.
 | `requires` | `device.lean` or a caller's companion | Check entry conditions and calls in each selected graph. |
 | External functions | `device.ffi.lean` | Specify the behavior of each external function for Lean. |
 
-A [law import](lean-mir.md#law-bindings-and-composition) selects a Lean
+A [law import](../skills/some-lang/references/15-proofs.md#law-bindings-and-composition) selects a Lean
 module explicitly. The module can live in another package. The template
 commands never create or edit it. `proof list` shows the source of each law,
 the members of each composition and the premises of each goal. A `family`
@@ -250,7 +251,7 @@ Program sites cover executions from the selected executable entry.
 For a program site in a library, select a program that calls the function.
 A program site without an executable entry or a concrete instance of
 the body in the graph produces `P002`. For a library with only
-[independent entries](lean-mir.md#independent-entries), generate the
+[independent entries](../skills/some-lang/references/15-proofs.md#153-independent-entries), generate the
 companion with `some-lang proof init lib.lang`. Run
 `some-lang check lib.lean` to check the independent goals and any explicit
 function contracts.
@@ -258,7 +259,7 @@ function contracts.
 The `independent` lines in `proof list` identify additional roots. For
 a marker `#ready` in `f`, look for `f.independent.assertion_ready` and
 `f.independent.reach_ready`. Each input reference has
-[separate backing storage](lean-mir.md#input-storage-and-aliasing).
+[separate backing storage](../skills/some-lang/references/15-proofs.md#input-storage-and-aliasing).
 An entry's `requiresN` permits a false result
 only in the initial invocation. A name such as
 `f.independent.call1.requires0` checks a precondition of body 1 in that
@@ -308,7 +309,7 @@ Run these commands only in trusted projects.
 the wrong type or declaration kind. `unfinished` marks a theorem with an
 incomplete proof term. `declared` indicates a matching declaration.
 Run `some-lang check` to verify proofs and audit their dependencies.
-See [program proofs](lean-mir.md#require-a-proof) for an example.
+See [program proofs](../skills/some-lang/references/15-proofs.md#154-require-a-proof) for an example.
 
 ### Generate and check foreign function shadows
 

@@ -479,7 +479,7 @@ goal. A program block accepts no premises. A premise has no runtime effect
 and cannot satisfy an interface bound during compilation. Import
 [`/algorithm/laws`](../std/algorithm/README.md#comparison-laws) to use
 standard combinations. See
-[law bindings and composition](lean-mir.md#law-bindings-and-composition).
+[law bindings and composition](../skills/some-lang/references/15-proofs.md#law-bindings-and-composition).
 
 #### Visits, reachability and input storage
 
@@ -498,7 +498,7 @@ An independent invocation starts with one task. Each input reference gets
 separate backing storage, including references inside aggregates. The
 domain excludes references to the same location and slices of one shared
 allocation. To model those calls, construct the references inside an entry
-function. See [input storage and aliasing](lean-mir.md#input-storage-and-aliasing).
+function. See [input storage and aliasing](../skills/some-lang/references/15-proofs.md#input-storage-and-aliasing).
 
 For a program goal inside a closure, use the name of the enclosing
 function. For a site in an `impl`, use the interface operation name. A

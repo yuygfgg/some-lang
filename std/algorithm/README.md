@@ -267,14 +267,14 @@ Use `import /algorithm/laws as rules;` to load the
 [standard combinations](laws.lang). A `prove` declaration requests
 a theorem. A `given` clause makes the law a premise of an independent
 proof. Neither form adds a runtime constraint to `sort_by` or
-`stable_sort_by`. See [proof declarations](../../docs/lean-mir.md#proof-declarations)
-and [law composition](../../docs/lean-mir.md#law-bindings-and-composition).
+`stable_sort_by`. See [proof declarations](../../skills/some-lang/references/15-proofs.md#152-proof-declarations)
+and [law composition](../../skills/some-lang/references/15-proofs.md#law-bindings-and-composition).
 
-Each comparison starts with [separate input storage](../../docs/lean-mir.md#input-storage-and-aliasing).
+Each comparison starts with [separate input storage](../../skills/some-lang/references/15-proofs.md#input-storage-and-aliasing).
 The result must hold for all admitted captures, permitted foreign
 replies and fair schedules. The laws specify the Boolean result.
 They allow side effects. A call in a running program can share storage
-or depend on an earlier call. A [call theorem](../../docs/lean-mir.md#reuse-a-theorem)
+or depend on an earlier call. A [call theorem](../../skills/some-lang/references/15-proofs.md#157-reuse-a-theorem)
 must account for that state.
 
 ### `Ascending`

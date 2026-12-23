@@ -1,6 +1,6 @@
 # Prove assertions across C calls
 
-A [program goal](lean-mir.md#proof-declarations) such as `prove { holds main#ok; }`
+A [program goal](../skills/some-lang/references/15-proofs.md#152-proof-declarations) such as `prove { holds main#ok; }`
 covers every visit to `#ok` from the selected executable entry. A visit
 must finish with `true` in the same invocation.
 The proof covers all legal schedules and all permitted external replies.
@@ -482,4 +482,4 @@ that selection rules out every counterexample. Large I/O
 loops, recursive callbacks or an insufficient bound can leave obligations
 open. Use `mir_assert fuel n` to change the bound. For unbounded behavior,
 prove an invariant and progress in Lean. See the
-[proof guide](lean-mir.md#verification-boundary) for other assumptions.
+[proof guide](../skills/some-lang/references/15-proofs.md#159-verification-boundary) for other assumptions.

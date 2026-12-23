@@ -110,5 +110,5 @@ about the actual caller and store. The [SDK summaries](../../../std/algorithm/Pr
 check this relation. The compiler loads them from the selected SDK when
 the captured program calls the corresponding sort.
 
-See the [proof guide](../../../docs/lean-mir.md#reuse-a-theorem) for a
-runnable example and the [verification boundary](../../../docs/lean-mir.md#verification-boundary).
+See the [proof guide](../../../skills/some-lang/references/15-proofs.md#157-reuse-a-theorem) for a
+runnable example and the [verification boundary](../../../skills/some-lang/references/15-proofs.md#159-verification-boundary).

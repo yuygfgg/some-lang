@@ -6,7 +6,7 @@ Programs can run in the Rust or Lean interpreter or compile to native
 code with LLVM.
 
 some-lang also provides [tools for proving specific program properties
-in Lean](docs/lean-mir.md). The project manifest specifies
+in Lean](skills/some-lang/references/15-proofs.md). The project manifest specifies
 [which entries require proofs](docs/cli.md#select-proofs-for-an-entry).
 
 [Tutorial](skills/some-lang/SKILL.md) · [Quick reference](skills/some-lang/references/quick-reference.md) · [Examples](examples/README.md) · [Standard library](std/README.md) · [Compiler documentation](docs/README.md)
