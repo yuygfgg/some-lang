@@ -411,6 +411,39 @@ fn an_appended_subslice_keeps_its_lender_alive_across_a_call() {
 }
 
 #[test]
+fn recursive_array_members_retain_loans_when_indices_are_erased() {
+    let source = r#"
+        enum Tree { Leaf(&[u8]), Branch(Array<Tree>) }
+        fn branch(nodes: Array<Tree>) -> Tree { Tree::Branch(move nodes) }
+        fn build(data: &[u8]) -> Tree {
+            let child = branch([Tree::Leaf(data)]);
+            PARENT
+        }
+        fn main() -> void {
+            let @data: Array<u8> = [1, 2];
+            let tree = build(&data[..]);
+            CHANGE
+        }
+    "#;
+    // Erase the outer index at a call boundary or during a local append.
+    for parent in [
+        "branch([move child])",
+        "let @nodes = array::<Tree>(); push(&mut nodes, move child); Tree::Branch(move nodes)",
+    ] {
+        let tree = source.replace("PARENT", parent);
+        program::run(
+            "drop_tree.lang",
+            &tree.replace("CHANGE", "drop tree; data = [3];"),
+        );
+        let errors = check_capability_rejection(
+            "live_tree.lang",
+            &tree.replace("CHANGE", "data = [3]; drop tree;"),
+        );
+        assert_eq!(errors[0].code.code(), "C008", "{errors:?}");
+    }
+}
+
+#[test]
 fn storing_a_literal_replaces_the_old_field_loan_in_the_caller() {
     let source = r#"
         import /fmt/raw as out;

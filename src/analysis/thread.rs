@@ -195,7 +195,7 @@ pub(super) fn retained_shared_loan(
         }
         // Detached frame and capture slots have no structural path to this
         // value. Keep checking their referents directly.
-        slot = shape.field_parent(slot)?;
+        slot = shape.member_parent(slot)?;
     }
     (send || sync).then_some(SharedLoanSummary {
         container,

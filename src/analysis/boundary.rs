@@ -913,9 +913,12 @@ impl ValueMap {
     fn erased_member(&self, shape: &ContextShape, holder: SlotId) -> Option<(SlotId, SlotId)> {
         let mut slot = holder;
         while !self.slots.contains_key(&slot) {
-            let parent = shape.field_parent(slot)?;
+            let parent = shape.member_parent(slot)?;
             if let Some(&family) = self.slots.get(&parent) {
-                if shape.is_element_slot(slot) || shape.is_env_field(parent) {
+                if shape.is_element_slot(slot)
+                    || shape.summary_owner(slot).is_some()
+                    || shape.is_env_field(parent)
+                {
                     return Some((parent, family));
                 }
             }
@@ -932,7 +935,7 @@ impl ValueMap {
         // An enclosing variant payload can have its own summary. Continue
         // through it to the index that was erased at this boundary.
         let mut field = holder;
-        while let Some(parent) = shape.field_parent(field) {
+        while let Some(parent) = shape.member_parent(field) {
             if shape.is_element_slot(field)
                 && !self.slots.contains_key(&field)
                 && self.slots.contains_key(&parent)

@@ -56,6 +56,40 @@ fn receiver_selectors_can_infer_enum_arguments_from_the_rest_of_the_call() {
 }
 
 #[test]
+fn record_selectors_can_leave_type_arguments_open_for_the_enclosing_call() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Item<T> { value: Option<T>; n: i64; }
+        fn empty<T>() -> Item<T> { Item { value: Option::None, n: 0 } }
+        fn first<T>(@xs: Array<Item<T>>) -> Item<T> { remove(&mut xs, 0) }
+        fn add<T>(@x: Item<T>, n: i64) -> Item<T> = .add { x.n += n; move x }
+        fn build() -> Item<bool> { first([first([empty()]).add(3)]).add(4) }
+        fn main() -> void {
+            out::write_i64(build().n);
+            let item: Item<bool> = Item { value: Option::None, n: 1 }.add(2);
+            out::write_i64(item.n);
+        }
+        "#,
+        b"73",
+    );
+}
+
+#[test]
+fn callable_fields_take_priority_before_record_arguments_are_known() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Handler<T> { action: fn(T) -> i64; }
+        fn make<T>() -> Handler<T> { Handler { action: |n| 42 } }
+        fn fallback<T>(h: Handler<T>, t: T) -> i64 = .action { 0 }
+        fn main() -> void { out::write_i64(make().action(1)); }
+        "#,
+        b"42",
+    );
+}
+
+#[test]
 fn ordinary_record_literals_keep_contextual_type_inference() {
     run(
         r#"

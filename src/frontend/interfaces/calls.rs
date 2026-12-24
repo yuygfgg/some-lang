@@ -36,11 +36,16 @@ pub(super) fn with_hints(env: &Bindings, hints: &Bindings) -> Option<Bindings> {
 }
 
 impl Elaborator {
-    // A variant or function call can establish the enum before all its
-    // type arguments are known. Use that information for lookup only.
-    fn receiver_enum(&self, expr: &Expr, scope: &Scope) -> Option<&EnumDef> {
+    // Lookup only needs the nominal head. The enclosing call can still
+    // supply missing type arguments during ordinary inference.
+    fn open_receiver(&self, expr: &Expr, scope: &Scope) -> Option<selectors::Receiver<'_>> {
+        use selectors::Receiver;
         let path = match &expr.kind {
-            ExprKind::Paren(inner) => return self.receiver_enum(inner, scope),
+            ExprKind::Paren(inner) => return self.open_receiver(inner, scope),
+            ExprKind::Record(record) => {
+                let name = &expr_name(&record.path)?.segments.first()?.name;
+                return self.records.get(name).map(Receiver::OpenRecord);
+            }
             ExprKind::Call(call) => expr_name(&call.callee)?,
             _ => expr_name(expr)?,
         };
@@ -48,7 +53,8 @@ impl Elaborator {
             [ty, variant] => self
                 .enums
                 .get(&ty.name)
-                .filter(|en| en.variants.iter().any(|v| v.name == variant.name)),
+                .filter(|en| en.variants.iter().any(|v| v.name == variant.name))
+                .map(Receiver::OpenEnum),
             [f] if matches!(expr.kind, ExprKind::Call(_))
                 && !scope.locals.contains_key(&f.name)
                 && !self.generators.contains(&f.name) =>
@@ -57,7 +63,11 @@ impl Elaborator {
                 let TypeKind::Path(result) = &function.result.kind else {
                     return None;
                 };
-                self.enums.get(&result.segments.last()?.name)
+                let name = &result.segments.last()?.name;
+                self.records
+                    .get(name)
+                    .map(Receiver::OpenRecord)
+                    .or_else(|| self.enums.get(name).map(Receiver::OpenEnum))
             }
             _ => None,
         }
@@ -90,10 +100,10 @@ impl Elaborator {
         let mut selector = None;
         if let ExprKind::Field(f) = &mut base.kind {
             let actual = self.expr(&mut f.base, s, None)?;
-            let lookup = actual.as_ref().map(selectors::Receiver::Known).or_else(|| {
-                self.receiver_enum(&f.base, s)
-                    .map(selectors::Receiver::OpenEnum)
-            });
+            let lookup = actual
+                .as_ref()
+                .map(selectors::Receiver::Known)
+                .or_else(|| self.open_receiver(&f.base, s));
             if let Some(lookup) = lookup {
                 field_type = actual
                     .as_ref()

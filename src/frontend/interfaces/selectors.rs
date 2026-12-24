@@ -13,6 +13,7 @@ pub(super) struct SelectorCall {
 pub(super) enum Receiver<'a> {
     Known(&'a Type),
     OpenEnum(&'a EnumDef),
+    OpenRecord(&'a StructDef),
 }
 
 pub(super) fn resolve<'a>(
@@ -25,7 +26,14 @@ pub(super) fn resolve<'a>(
     let FieldName::Named { name, span } = &field.field else {
         return Ok(None);
     };
-    if has_callable_field && field.qualifier.is_empty() {
+    let callable = match &receiver {
+        Receiver::OpenRecord(record) => record
+            .fields
+            .iter()
+            .any(|f| f.name == *name && matches!(f.ty.kind, TypeKind::Function { .. })),
+        _ => has_callable_field,
+    };
+    if callable && field.qualifier.is_empty() {
         return Ok(None);
     }
     if !field.qualifier.is_empty() && field.candidates.is_none() {
@@ -38,14 +46,14 @@ pub(super) fn resolve<'a>(
     let open;
     let (actual, params) = match receiver {
         Receiver::Known(ty) => (ty, &[][..]),
-        Receiver::OpenEnum(en) => {
-            let args = en
-                .generics
+        Receiver::OpenEnum(EnumDef { name, generics, .. })
+        | Receiver::OpenRecord(StructDef { name, generics, .. }) => {
+            let args = generics
                 .iter()
                 .map(|p| super::named(&p.name, vec![], p.span))
                 .collect();
-            open = super::named(&en.name, args, field.span);
-            (&open, en.generics.as_slice())
+            open = super::named(name, args, field.span);
+            (&open, generics.as_slice())
         }
     };
     let mut matches = Vec::new();

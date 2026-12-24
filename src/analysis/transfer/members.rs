@@ -259,6 +259,19 @@ fn erased_holder_pairs(
     shape.element_summary_pairs(source, shape, destination)
 }
 
+/// A nested array can already have lost its indices. Its summaries hold
+/// resources just like indexed fields. The root's own summaries travel
+/// separately with the root's environment.
+fn member_descendants(shape: &ContextShape, root: SlotId) -> impl Iterator<Item = SlotId> + '_ {
+    shape.field_descendants(root).into_iter().flat_map(|field| {
+        let summaries = shape
+            .element_summaries(field)
+            .into_iter()
+            .flat_map(|s| s.values().copied());
+        std::iter::once(field).chain(summaries)
+    })
+}
+
 /// Move a value into a slot shared by several possible layouts or indices.
 pub(super) fn transfer_erased_holder_facts(
     shape: &ContextShape,
@@ -292,14 +305,14 @@ pub(super) fn transfer_erased_holders(
         });
         transfer_env_fields(shape, member, summary, may, must, true);
     }
-    for slot in std::iter::once(source).chain(shape.field_descendants(source)) {
+    for slot in std::iter::once(source).chain(member_descendants(shape, source)) {
         // Only the public value crosses this boundary. Its structural thread
         // restrictions can differ from those of its private representation.
         thread::clear_restrictions(slot, may);
         move_holder_facts(may, slot, destination, |prior| {
             thread::retained_shared_loan(shape, source, slot, destination, prior)
         });
-        if slot != source {
+        if slot != source && shape.is_field_slot(slot) {
             install_field_vacant(must, slot);
         }
     }
@@ -370,7 +383,7 @@ pub(super) fn copy_element_holders(
         if shape.is_owned_array_slot(to) && shape.field_children(to).is_empty() {
             let summaries: BTreeMap<_, _> =
                 erased_holder_pairs(shape, from, to).into_iter().collect();
-            for child in shape.field_descendants(from) {
+            for child in member_descendants(shape, from) {
                 let target = summaries.get(&child).copied().unwrap_or(to);
                 copy_holder_facts(may, child, target);
                 if target != to {

@@ -1131,6 +1131,12 @@ impl ContextShape {
             .copied()
     }
 
+    /// Follow a member's ownership path even when a nested array has
+    /// replaced its indexed fields with summary slots.
+    pub(super) fn member_parent(&self, slot: SlotId) -> Option<SlotId> {
+        self.field_parent(slot).or_else(|| self.summary_owner(slot))
+    }
+
     pub(super) fn visit_member_sources(
         &self,
         source: SlotId,
