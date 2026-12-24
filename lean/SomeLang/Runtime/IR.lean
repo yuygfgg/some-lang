@@ -44,6 +44,7 @@ inductive Intrinsic where
   | atomicFetchAdd | atomicFetchSub
   | taskGroupNew | taskGroupWait | requestCancel | cancelRequested
   | sharedNew | sharedRetain | sharedTryClaim | claimMut | sharedPublish | sharedRelease
+  | appendBytes
   deriving Repr, BEq, DecidableEq, Inhabited
 
 inductive Target where

@@ -180,6 +180,7 @@ fn intrinsic_kind_registry_covers_every_registered_name() {
         ("model_unknown", IntrinsicKind::ModelUnknown),
         ("__meta_exchange", IntrinsicKind::HostExchange),
         ("__mem_replace", IntrinsicKind::MemReplace),
+        ("__append_bytes", IntrinsicKind::AppendBytes),
         ("ffi_is_null", IntrinsicKind::FfiIsNull),
     ];
     assert_eq!(prelude.intrinsics.len(), expected.len());

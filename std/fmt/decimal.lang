@@ -6,7 +6,7 @@ import ./sink as sink;
 export interface<T> fn bytes(out: &mut T, data: &[u8]) -> void;
 impl bytes(out: &mut sink::Formatter, data: &[u8]) { sink::write_bytes(out, data); }
 impl bytes(out: &mut Array<u8>, data: &[u8]) {
-    for (i in 0..len(data)) { push(out, data[i]); }
+    __append_bytes(out, data);
 }
 
 export fn write_unsigned<T: bytes>(out: &mut T, value: u64) -> void {

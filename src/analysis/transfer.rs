@@ -545,6 +545,8 @@ pub enum IntrinsicCall {
     Len,
     /// Append one element to an exclusive owned array.
     Push,
+    /// Append a slice of bytes without retaining its storage.
+    AppendBytes,
     /// Remove one element from an exclusive owned array.
     Remove,
     /// Clear all elements of an exclusive owned array.
@@ -1006,22 +1008,28 @@ fn apply_intrinsic(
             finish_reference_argument(shape, may, must, &reference, RefMode::Shared);
             intrinsic_result(shape, body, destination, must, false)
         }
+        IntrinsicCall::AppendBytes => {
+            let [dst, src] = arguments else {
+                return Err(failure());
+            };
+            let (reference, array) = array_edit_target(shape, may, must, dst, call)?;
+            let source = inspect_reference_argument(shape, may, must, src, RefMode::Shared)
+                .ok_or_else(failure)?;
+            // Bytes carry no loans. Existing indices stay valid, but the
+            // length of the new suffix is unknown.
+            finish_reference_argument(shape, may, must, &source, RefMode::Shared);
+            finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
+            forget_append_position(must, array);
+            must.remove(&MustFact::EmptyArray(array));
+            restore_array_handle(shape, must, array);
+            intrinsic_result(shape, body, destination, must, false)
+        }
         IntrinsicCall::Push => {
-            if arguments.len() != 2 {
-                return Err(failure());
-            }
-            let Some(reference) =
-                inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
-            else {
+            let [dst, item] = arguments else {
                 return Err(failure());
             };
-            let Some(array) = single_reference_target(&reference) else {
-                return Err(failure());
-            };
-            if array_elements_pinned(shape, may, array, &reference) {
-                return Err(diagnostics::pinned_array());
-            }
-            let Some(item) = inspect_value_argument(shape, &arguments[1], must) else {
+            let (reference, array) = array_edit_target(shape, may, must, dst, call)?;
+            let Some(item) = inspect_value_argument(shape, item, must) else {
                 return Err(failure());
             };
             // Every member, including the new one, must establish the same
@@ -1067,26 +1075,16 @@ fn apply_intrinsic(
             intrinsic_result(shape, body, destination, must, false)
         }
         IntrinsicCall::Remove => {
-            if arguments.len() != 2 {
-                return Err(failure());
-            }
-            let Some(reference) =
-                inspect_reference_argument(shape, may, must, &arguments[0], RefMode::Exclusive)
-            else {
+            let [dst, index_arg] = arguments else {
                 return Err(failure());
             };
-            let Some(array) = single_reference_target(&reference) else {
-                return Err(failure());
-            };
+            let (reference, array) = array_edit_target(shape, may, must, dst, call)?;
             let length = append_position(must, array)
                 .or_else(|| shape.array_edit_lengths().get(&point).copied());
-            if array_elements_pinned(shape, may, array, &reference) {
-                return Err(diagnostics::pinned_array());
-            }
-            let Some(index) = inspect_value_argument(shape, &arguments[1], must) else {
+            let Some(index) = inspect_value_argument(shape, index_arg, must) else {
                 return Err(failure());
             };
-            let index_constant = match arguments[1].operand {
+            let index_constant = match index_arg.operand {
                 Operand::Local(local) => shape.constant_local(local),
                 Operand::Constant(_) => None,
             };
@@ -1101,11 +1099,7 @@ fn apply_intrinsic(
                     && prepared_member_may_be_vacant(shape, must, may, array, index_constant))
             {
                 return Err(diagnostics::missing_array_element(
-                    shape,
-                    body,
-                    point,
-                    array,
-                    &arguments[1],
+                    shape, body, point, array, index_arg,
                 ));
             }
             // A nested hole changes position as later elements shift. Until
@@ -1576,6 +1570,23 @@ pub(crate) fn transfer_deferred_intrinsic_call(
         output.insert_join(key, BaseState::reachable(may, must));
     }
     CheckedEdges::success(vec![(continuation, output)])
+}
+
+/// A length change can move the backing array or shift its elements.
+fn array_edit_target(
+    shape: &ContextShape,
+    may: &MaySet,
+    must: &MustSet,
+    argument: &CallArgument,
+    call: IntrinsicCall,
+) -> Result<(ReferenceArgument, SlotId), FailureReason> {
+    let reference = inspect_reference_argument(shape, may, must, argument, RefMode::Exclusive)
+        .ok_or_else(|| call.failure())?;
+    let array = single_reference_target(&reference).ok_or_else(|| call.failure())?;
+    if array_elements_pinned(shape, may, array, &reference) {
+        return Err(diagnostics::pinned_array());
+    }
+    Ok((reference, array))
 }
 
 /// Relocating or destroying elements requires exclusive access to their storage.

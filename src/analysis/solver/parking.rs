@@ -451,6 +451,7 @@ fn intrinsic_no_park(kind: IntrinsicKind) -> bool {
         Array
             | Len
             | Push
+            | AppendBytes
             | Remove
             | Clear
             | Boxed

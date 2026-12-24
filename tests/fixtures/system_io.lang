@@ -37,7 +37,10 @@ fn buffered() -> void {
         let @w = io::buf_writer(io::descriptor(&output), &mut buf[..]).unwrap();
         io::write_buffered(&mut w, "a").unwrap();
         expect(io::position(&output).unwrap() == 0);
-        io::write_buffered(&mut w, "bc\r\n\n012345\nlast\r").unwrap();
+        io::write_buffered(&mut w, "b").unwrap();
+        io::write_buffered(&mut w, "").unwrap();
+        expect(io::position(&output).unwrap() == 0);
+        io::write_buffered(&mut w, "c\r\n\n012345\nlast\r").unwrap();
         io::flush(&mut w).unwrap();
         io::flush(&mut w).unwrap();
     }

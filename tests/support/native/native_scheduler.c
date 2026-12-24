@@ -239,6 +239,31 @@ static sl_scope *outer, *inner;
 static unsigned finished;
 static void *gate;
 
+// Each child occupies one worker until the entire burst has started.
+// A thief must wake another idle worker before it enters a blocking job.
+static void rendezvous(void *out, void *env, void **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    pthread_mutex_lock(&barrier);
+    ++phase;
+    checked(pthread_cond_broadcast(&progress));
+    pthread_mutex_unlock(&barrier);
+    await_phase(running->pool->count);
+}
+
+static sl_task_stack *burst(script *s) {
+    if (!s->calls) {
+        outer = sl_scheduler_scope_new();
+        for (size_t i = 0; i < running->pool->count; ++i)
+            sl_scheduler_scope_spawn(outer, rendezvous, NULL, true);
+        return sl_scheduler_scope_wait(outer);
+    }
+    assert(s->calls == 1 && phase == running->pool->count);
+    free(outer);
+    return NULL;
+}
+
 // The last child completes the entire batch before saving its own stack.
 // The other tickets already refer to suspended stacks on this worker.
 static void *tickets[64];
@@ -606,6 +631,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "steal") == 0) s.step = busy_thief;
     else if (strcmp(argv[1], "mixed") == 0) s.step = mixed_waits;
     else if (strcmp(argv[1], "batch") == 0) s.step = batch_wait;
+    else if (strcmp(argv[1], "burst") == 0) s.step = burst;
     else if (strcmp(argv[1], "direct") == 0) s.step = run_jobs;
     else if (strcmp(argv[1], "bad-direct") == 0) s.step = reject_park;
     else if (strcmp(argv[1], "select") == 0) s.step = select_many;

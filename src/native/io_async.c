@@ -176,9 +176,26 @@ int64_t sl_io_try_stream(sl_io_request *r, bool *would_wait) {
     return result;
 }
 
-// A socket syscall also tests the descriptor type without a blocking file
-// operation. The reactor classifies other descriptors and watches pending sockets.
+// Only probe sockets here. A device driver can block even in poll with
+// a zero timeout. Leave other descriptors to the reactor.
+static bool try_ready(sl_io_request *r) {
+    if (sl_std_deadline_expired(r->deadline)) {
+        r->result = SL_IO_TIMED_OUT;
+        return true;
+    }
+    int type;
+    socklen_t size = sizeof(type);
+    r->socket = getsockopt(r->fd, SOL_SOCKET, SO_TYPE, &type, &size) == 0;
+    if (!r->socket) return false;
+    struct pollfd pfd = { .fd = r->fd, .events = r->kind == SL_IO_READABLE ? POLLIN : POLLOUT };
+    if (poll(&pfd, 1, 0) <= 0) return false;
+    r->result = (pfd.revents & POLLNVAL) ? -EBADF : 0;
+    return true;
+}
+
 bool sl_io_try_socket(sl_io_request *r) {
+    if (r->kind == SL_IO_READABLE || r->kind == SL_IO_WRITABLE) return try_ready(r);
+    // A transfer also tests the descriptor type without a blocking file operation.
     bool pending;
     r->socket = true;
     r->result = sl_io_try_stream(r, &pending);
@@ -192,18 +209,6 @@ static enum sl_io_dispatch begin(sl_io_request *r) {
     if (sl_std_deadline_expired(r->deadline)) {
         sl_io_complete(r, SL_IO_TIMED_OUT);
         return SL_IO_DONE;
-    }
-    // A blocking open may need a FIFO peer still in the submission queue.
-    if (r->kind == SL_IO_OPEN) return SL_IO_PEER;
-    switch (r->kind) {
-    case SL_IO_CLOSE:
-    case SL_IO_SEEK:
-    case SL_IO_LENGTH:
-    case SL_IO_TRUNCATE:
-    case SL_IO_SYNC:
-        return SL_IO_FILE;
-    default:
-        break;
     }
     if (r->socket) return SL_IO_WATCH;
     struct stat st;
@@ -230,13 +235,40 @@ static enum sl_io_dispatch begin(sl_io_request *r) {
     return S_ISCHR(st.st_mode) && isatty(r->fd) ? SL_IO_PEER : SL_IO_FILE;
 }
 
+// Keep one idle thread for successive opens. Never queue behind a busy
+// thread. A blocking FIFO open may need the next request to make progress.
+static pthread_mutex_t peer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t peer_ready = PTHREAD_COND_INITIALIZER;
+static bool idle_peer;
+static sl_io_request *handoff;
+
 static void *peer_operation(void *context) {
     pthread_detach(pthread_self());
-    sl_io_file_operation(context);
-    return NULL;
+    for (;;) {
+        sl_io_file_operation(context);
+        pthread_mutex_lock(&peer_lock);
+        if (idle_peer) {
+            pthread_mutex_unlock(&peer_lock);
+            return NULL;
+        }
+        idle_peer = true;
+        while (!handoff) pthread_cond_wait(&peer_ready, &peer_lock);
+        context = handoff;
+        handoff = NULL;
+        idle_peer = false;
+        pthread_mutex_unlock(&peer_lock);
+    }
 }
 
 void sl_io_start_peer(sl_io_request *r) {
+    pthread_mutex_lock(&peer_lock);
+    if (idle_peer && !handoff) {
+        handoff = r;
+        pthread_cond_signal(&peer_ready);
+        pthread_mutex_unlock(&peer_lock);
+        return;
+    }
+    pthread_mutex_unlock(&peer_lock);
     pthread_t thread;
     int error = pthread_create(&thread, NULL, peer_operation, r);
     if (error) sl_io_complete(r, -error);
@@ -248,6 +280,20 @@ static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 static sl_io_request *head, *tail;
 
 void sl_io_submit(sl_io_request *r) {
+    // Only transfers and readiness waits need the reactor to classify
+    // a descriptor or register a watch.
+    switch (r->kind) {
+    case SL_IO_READ:
+    case SL_IO_WRITE:
+    case SL_IO_READABLE:
+    case SL_IO_WRITABLE:
+        break;
+    default:
+        if (sl_std_deadline_expired(r->deadline)) sl_io_complete(r, SL_IO_TIMED_OUT);
+        else if (r->kind == SL_IO_OPEN) sl_io_start_peer(r);
+        else sl_io_queue_file(r);
+        return;
+    }
     r->next = NULL;
     pthread_mutex_lock(&pending_lock);
     bool first = !head;

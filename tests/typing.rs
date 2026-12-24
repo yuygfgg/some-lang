@@ -600,6 +600,7 @@ fn intrinsic_signature_count_and_names_are_frozen() {
         .map(|intrinsic| intrinsic.name)
         .collect::<BTreeSet<_>>();
     let expected = BTreeSet::from([
+        "__append_bytes",
         "__mem_replace",
         "__meta_exchange",
         "abort",
@@ -655,6 +656,17 @@ fn intrinsic_signature_count_and_names_are_frozen() {
     assert_eq!(remove.result, types.parameter(remove.generics[0].id));
     let clear = prelude.intrinsic_by_name("clear").expect("clear");
     assert_eq!(clear.result, types.void());
+    let append = prelude.intrinsic_by_name("__append_bytes").unwrap();
+    let byte = types.u8();
+    let array = types.nominal(prelude.type_ids.array, vec![byte]);
+    let slice = types.slice(byte);
+    assert_eq!(append.params.len(), 2);
+    assert_eq!(
+        append.params[0].ty,
+        types.reference(RefMode::Exclusive, array)
+    );
+    assert_eq!(append.params[1].ty, types.reference(RefMode::Shared, slice));
+    assert_eq!(append.result, types.void());
     let parse = prelude.intrinsic_by_name("parse_i64").expect("parse_i64");
     assert_eq!(parse.params.len(), 1);
     assert!(matches!(

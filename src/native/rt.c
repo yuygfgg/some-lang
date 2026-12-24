@@ -507,6 +507,32 @@ static unsigned cleanup_flags(void *addr, const sl_type *type) {
     }
 }
 
+static void drop_live(void *addr, const sl_type *type);
+
+// Keep the vacancy test at the call site. After a move LLVM can remove
+// both the cleanup and its stack gate. A first field write sets the live
+// byte of every enclosing record with a hook, even for partial values.
+__attribute__((always_inline)) void rt_drop(void *addr, const sl_type *type) {
+    switch (type->kind) {
+    case SL_RECORD:
+        if (type->hook && !*(uint8_t *)addr) return;
+        break;
+    case SL_ENUM:
+        if (!discriminant(addr)) return;
+        break;
+    case SL_SCALAR:
+    case SL_REF:
+    case SL_SLICE:
+    case SL_INLINE:
+        break;
+    default:
+        // Arrays start with their allocation pointer. Other handles are
+        // one pointer wide. An empty array can still own its capacity.
+        if (!handle(addr)) return;
+    }
+    drop_live(addr, type);
+}
+
 static void drop_component(const components *parts, size_t i) {
     const sl_type *child;
     void *field = component(parts, i, &child);
@@ -657,7 +683,7 @@ static void clear_array(sl_array *array, const sl_type *element) {
     array->len = 0;
 }
 
-void rt_drop(void *addr, const sl_type *type) {
+static void drop_live(void *addr, const sl_type *type) {
     if (type->hook && complete(addr, type))
         type->hook(addr);
     switch (type->kind) {
@@ -683,38 +709,31 @@ void rt_drop(void *addr, const sl_type *type) {
     }
     case SL_BOX: {
         box *b = handle(addr);
-        if (b) {
-            rt_drop(b->payload, b->type);
-            free(b);
-        }
+        rt_drop(b->payload, b->type);
+        free(b);
         break;
     }
     case SL_CLOSURE:
     case SL_GENERATOR:
     case SL_TASK:
-        if (handle(addr))
-            sl_handle_drop(addr, type->kind);
+        sl_handle_drop(addr, type->kind);
         break;
     case SL_ATOMIC:
         free(handle(addr));
         break;
     case SL_SHARED:
     case SL_CLAIM:
-        if (handle(addr))
-            release_group(handle(addr), type->kind == SL_CLAIM);
+        release_group(handle(addr), type->kind == SL_CLAIM);
         break;
     case SL_MATRIX: {
         matrix *m = handle(addr);
-        if (m) {
-            clear_array(&m->values, element_type(&m->values));
-            rt_free_buffer(m->values.data);
-            free(m);
-        }
+        clear_array(&m->values, element_type(&m->values));
+        rt_free_buffer(m->values.data);
+        free(m);
         break;
     }
     case SL_ROWS:
-        if (handle(addr))
-            release_rows(handle(addr));
+        release_rows(handle(addr));
         break;
     }
     memset(addr, 0, type->size);
@@ -766,14 +785,34 @@ void rt_array_init(sl_array *dst, size_t len, const sl_type *element) {
         reserve(dst, len, element);
 }
 
-void *rt_array_append(sl_array *array, const sl_type *element) {
-    if (array->len == array->capacity) {
-        size_t cap = array->capacity ? array->capacity * 2 : 1;
-        if (cap <= array->capacity)
+// Keep allocation out of the loop that fills the available capacity.
+static __attribute__((noinline)) void grow_array(sl_array *array, const sl_type *element,
+                                                 size_t required) {
+    // Match the capacity of repeated pushes with a single allocation.
+    size_t cap = array->capacity ? array->capacity : 1;
+    while (cap < required) {
+        if (__builtin_mul_overflow(cap, 2, &cap))
             rt_abort("array capacity overflow");
-        reserve(array, cap, element);
     }
+    reserve(array, cap, element);
+}
+
+void *rt_array_append(sl_array *array, const sl_type *element) {
+    if (array->len == array->capacity)
+        grow_array(array, element, array->len + 1);
     return at(array->data, element->size * array->len++);
+}
+
+void rt_append_bytes(sl_array *array, const sl_type *element, const uint8_t *src, size_t count) {
+    if (!count) return;
+    size_t len;
+    if (__builtin_add_overflow(array->len, count, &len))
+        rt_abort("array length overflow");
+    if (len > array->capacity)
+        grow_array(array, element, len);
+    // The exclusive array borrow excludes a source view into its storage.
+    memcpy(at(array->data, array->len), src, count);
+    array->len = len;
 }
 
 // Keep a single register-only calling convention for all typed prelude calls.

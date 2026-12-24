@@ -201,13 +201,19 @@ fn fill(reader: &mut BufReader) -> Result<bool, IoError> {
     Result::Ok(n != 0)
 }
 
+fn copy_bytes(dst: &mut [u8], src: &[u8]) -> void {
+    if (len(&*dst) != len(src)) { abort(); }
+    for (i in 0..len(src)) { dst[i] = src[i]; }
+}
+
 export fn read_buffered(reader: &mut BufReader, dst: &mut [u8]) -> Result<usize, IoError> {
     if (len(&*dst) == 0) { return Result::Ok(0); }
     if (!fill(&mut *reader)?) { return Result::Ok(0); }
     let available = (*reader).end - (*reader).begin;
     let n = if (available < len(&*dst)) { available } else { len(&*dst) };
-    for (i in 0..n) { dst[i] = (*reader).buffer[(*reader).begin + i]; }
-    (*reader).begin += n;
+    let start = (*reader).begin;
+    copy_bytes(&mut dst[..n], &(*reader).buffer[start..start + n]);
+    (*reader).begin = start + n;
     Result::Ok(n)
 }
 
@@ -257,10 +263,17 @@ export fn flush(writer: &mut BufWriter) -> Result<void, IoError> {
 }
 
 export fn write_buffered(writer: &mut BufWriter, src: &[u8]) -> Result<void, IoError> {
-    for (b in src) {
-        if ((*writer).end == len(&*(*writer).buffer)) { flush(&mut *writer)?; }
-        (*writer).buffer[(*writer).end] = *b;
-        (*writer).end += 1;
+    let capacity = len(&*(*writer).buffer);
+    let @pos: usize = 0;
+    while (pos < len(src)) {
+        if ((*writer).end == capacity) { flush(&mut *writer)?; }
+        let start = (*writer).end;
+        let space = capacity - start;
+        let left = len(src) - pos;
+        let n = if (left < space) { left } else { space };
+        copy_bytes(&mut (*writer).buffer[start..start + n], &src[pos..pos + n]);
+        (*writer).end = start + n;
+        pos += n;
     }
     Result::Ok(())
 }

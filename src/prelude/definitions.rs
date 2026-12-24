@@ -90,6 +90,8 @@ pub enum IntrinsicKind {
     Len,
     /// Append one item to an exclusive array.
     Push,
+    /// Append a shared byte slice to an exclusive byte array.
+    AppendBytes,
     /// Remove one item from an exclusive array.
     Remove,
     /// Clear an exclusive array.
@@ -210,6 +212,7 @@ pub(super) const INTRINSIC_REGISTRY: &[(&str, IntrinsicKind)] = &[
     ("model_unknown", IntrinsicKind::ModelUnknown),
     ("__meta_exchange", IntrinsicKind::HostExchange),
     ("__mem_replace", IntrinsicKind::MemReplace),
+    ("__append_bytes", IntrinsicKind::AppendBytes),
 ];
 
 impl IntrinsicKind {
@@ -271,7 +274,10 @@ impl IntrinsicKind {
     /// Whether operations of this kind can invalidate an aliased saved
     /// destination.
     pub fn invalidates_saved_destination(self) -> bool {
-        matches!(self, Self::Push | Self::Remove | Self::Clear | Self::Unbox)
+        matches!(
+            self,
+            Self::Push | Self::AppendBytes | Self::Remove | Self::Clear | Self::Unbox
+        )
     }
 }
 

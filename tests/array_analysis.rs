@@ -18,6 +18,21 @@ pub mod program;
 use program::{capability_rejection as check_capability_rejection, checked as check_ok};
 
 #[test]
+fn byte_append_rejects_a_source_borrowed_from_the_destination() {
+    check_capability_rejection(
+        "byte_append.lang",
+        r#"
+        import /bytes as bytes;
+        fn main() -> void {
+            let @out: Array<u8> = [1, 2, 3];
+            let src = &out[..];
+            bytes::append(&mut out, src);
+        }
+        "#,
+    );
+}
+
+#[test]
 fn array_literal_and_index_reads_check() {
     check_ok(
         "arrays_analysis_reads.lang",

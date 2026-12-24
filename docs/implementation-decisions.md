@@ -80,12 +80,18 @@ queue heads. A busy worker also checks a peer periodically. A worker that
 runs out of local work can steal an unbound task from a peer. A task
 keeps its stack addresses across waits and worker changes.
 
-Each worker has one lock for its queues. The pool lock protects completion
-records and the list of idle workers. Before sleeping, a worker announces
+Each worker has one lock for its queues. An atomic flag tells peers when
+the unbound queue has work. The pool lock protects join registration,
+completion and the list of idle workers. Before sleeping, a worker announces
 its search under the pool lock and checks every queue again. A worker
 that publishes a task checks the announcement after releasing the queue
 lock. This order prevents a wake from passing between the last check
 and the wait.
+
+A worker queues new children locally. It wakes one idle worker to search
+for work. Other publishers can share that notification until the search
+starts. If work remains after the search, the worker wakes another peer.
+An affinity-bound task always targets its own worker.
 
 The runtime separates two rights. One worker can execute a task at a time.
 One handle or group can consume its completion. Moving the handle changes
@@ -131,7 +137,10 @@ task can switch.
 
 ### Events and socket I/O
 
-An [event](../src/native/events.c) protects its own waiters. When a selector
+An [event](../src/native/events.c) protects its own waiters. A signal
+publishes the producer's writes through a permanent ready flag. An ordinary
+wait checks the flag before taking the lock. A pending wait checks again
+under the lock before registration. When a selector
 first adds an event, the event transfers its waiter list to the shared
 selector lock. The notifier can then select a winner and remove all sibling
 subscriptions in one critical section.
@@ -146,6 +155,13 @@ Each retry keeps the original absolute deadline. With one worker, the
 reactor performs the pending transfer to overlap I/O with task execution.
 The reactor also classifies non-socket descriptors and serializes the
 temporary changes to pipe flags.
+
+An explicit socket readiness wait first checks readiness with a zero-timeout
+poll. A pending wait uses the reactor with the original deadline.
+File operations with a known destination, such as a length query or close,
+go directly to the file workers. The first such operation starts the file
+queues. A blocking open can reuse an idle thread. Concurrent opens must
+be able to run independently because a FIFO may need another opener.
 
 Each pending native request has one waiting task and one producer.
 The scheduler gives the producer a single-use ticket for the parked task.
@@ -166,10 +182,13 @@ in the batch valid until its last use.
 ### Child completion
 
 Individual tasks and task groups use the same completion protocol.
-The scheduler counts a child before it makes the child runnable. The child
-finishes cleanup before it publishes completion. A handle retains the result
-until join. A group releases each finished child immediately and wakes its
-parent when the last child finishes.
+The owner increments the pending and live counts before it publishes a
+child. Atomic counters let earlier children finish during enrollment.
+The owner can register a join only after the last submission returns.
+The child finishes cleanup before it publishes completion. A handle
+retains the result until join. A group releases each finished child
+immediately. The last child can resume a waiting parent on its worker
+when the parent's affinity permits it.
 
 The [ownership analysis](#ownership-analysis-and-memory-use) keeps the
 child's completion effects with the handle or group through moves and calls.
@@ -469,6 +488,7 @@ indices differ without determining their values.
 | --- | --- | --- |
 | Array literal shape | `[a, b, c]` defaults to owned `Array<i64>`; an expected `[T; N]` selects an inline array and requires exactly `N` elements; an empty literal needs a contextual element type. Inline arrays are aggregate components; owned arrays are handles. | Implemented; `arrays_lowering`, `inference` |
 | Owned array representation/backing | `Array<T>` owns an `ArrayBacking` allocation with element cells in index order. Moving the handle preserves cell identity. When the backing is full, `push` checks surviving loans, doubles the capacity (starting at one), and relocates the elements to a new backing. An append within capacity preserves existing cells. Removal shifts survivors left in the same backing. `clear` cleans the elements and retains the empty backing. | Implemented; `array_runtime` |
+| Byte slice append | The internal `__append_bytes` operation borrows the destination array exclusively and the source slice for reading. It computes the capacity of repeated pushes before it moves any storage. The native backend copies the slice in one block. Rust and Lean preserve the same element order and capacity. | Implemented. See [`bytes::append`](../std/bytes/README.md#append) and [the capacity contract](../lean/Examples/Contracts/Bytes/Append.lean). |
 | Index places | `Projection::Index(local)` stores an index evaluated once before the access. The base is dereferenced when it is a reference. Indexing works on owned array handles, inline arrays, and slice-view references. A negative index or index at/above the length aborts as a bounds failure; the analysis marks every index/subslice place as possibly aborting and does not prove static bounds. | Implemented; `arrays_lowering`, `array_analysis`, `array_runtime` |
 | Slice places and bounds | `Projection::Subslice { start, end }` stores optional evaluated bound locals. An omitted start means zero and an omitted end means the sequence length. A negative signed bound, a value that does not fit `usize`, `end > len`, or `start > end` aborts as a bounds failure. A slice reference carries its explicit element-cell range, length, and element type; an empty slice uses a stable handle cell. `split_at`/`recombine_slices` use the same explicit element-range view metadata, and `single_bytes` reuses the fixed split roles on each loop iteration. | Implemented for bounded subslice places, split/recombine, and the `single_bytes` loop |
 | Slice recombination model | Every slice view carries a coarse source-slot identity: the complete source element-cell sequence plus the view's offset. `split_at` copies that identity to both halves. `recombine_slices` accepts adjacent same-source ranges whose concatenation equals the returned source range, rejects live child loans, and creates one merged exclusive loan over the union. The concrete interpreter never moves elements. The static transfer is coarser: it requires Full/Owns/exclusive access, compatible SameSource/Separate facts, disjoint held loans, and no live child loan; exact adjacency/coverage remains a runtime obligation. | Implemented; `slice_recombine` |

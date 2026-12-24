@@ -169,6 +169,16 @@ impl Function<'_, '_> {
                         let item = ir.call("rt_array_append", Ptr, &[array, element]);
                         self.transfer(Storage::new(item, src.ty), src, true)?;
                     }
+                    IntrinsicKind::AppendBytes => {
+                        let array = self.referent(args[0]);
+                        let src = self.view(args[1])?;
+                        let element = self.module.descriptor(src.element)?;
+                        self.module.ir.call(
+                            "rt_append_bytes",
+                            Void,
+                            &[array, element, src.data, src.len],
+                        );
+                    }
                     _ => self.prelude(intrinsic.name, dst, types.first().copied(), &args)?,
                 }
                 self.end_args(&args)?;

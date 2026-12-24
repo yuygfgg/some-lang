@@ -468,6 +468,7 @@ pub fn builtin(kind: IntrinsicKind) -> Result<Tag<IntrinsicKind>, String> {
         Array,
         Len,
         Push,
+        AppendBytes,
         Remove,
         Clear,
         Boxed,

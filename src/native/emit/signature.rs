@@ -54,9 +54,8 @@ impl Entry {
                 (Return::Indirect, Abi::Void)
             }
         };
-        // A leaf using only numeric data and projections has no way to
-        // observe the backing identity of an incoming view. Pass just the
-        // pointer and length there, even before LLVM inlining.
+        // Keep typed calls to simple leaf operations visible to LLVM.
+        // In particular, byte append can receive a constant slice length.
         let direct = body
             .iter_blocks()
             .all(|(_, block)| match block.terminator.kind {
@@ -75,13 +74,17 @@ impl Entry {
                     .is_some_and(|i| {
                         matches!(
                             i.intrinsic_kind,
-                            IntrinsicKind::Len | IntrinsicKind::BitCast
+                            IntrinsicKind::Len
+                                | IntrinsicKind::BitCast
+                                | IntrinsicKind::AppendBytes
                         )
                     }),
                 TerminatorKind::Call { .. } => false,
                 _ => true,
             });
         let scalar = |ty| Scalar::of(module.types.resolve(ty)).is_some();
+        // A numeric leaf cannot observe the backing identity of a view.
+        // It only needs the pointer and length.
         let thin = direct
             && !matches!(result, Return::Indirect)
             && body

@@ -134,6 +134,10 @@ static void socket_fast_path(void) {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     sl_io_request read_op = { .kind = SL_IO_READ, .fd = fds[0], .bytes = &byte, .size = 1 };
     sl_io_request write_op = { .kind = SL_IO_WRITE, .fd = fds[1], .bytes = &byte, .size = 1 };
+    sl_io_request readable = { .kind = SL_IO_READABLE, .fd = fds[0] };
+    sl_io_request writable = { .kind = SL_IO_WRITABLE, .fd = fds[1] };
+    assert(!sl_io_try_socket(&readable) && readable.socket);
+    assert(sl_io_try_socket(&writable) && writable.result == 0);
     assert(!sl_io_try_socket(&read_op) && read_op.socket);
     int flags = fcntl(fds[0], F_GETFL);
     assert(fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) == 0);
@@ -142,6 +146,10 @@ static void socket_fast_path(void) {
     assert(sl_io_try_socket(&write_op) && write_op.result == 1);
     byte = 0;
     read_op.deadline = sl_std_deadline_after_ms(0);
+    readable.deadline = read_op.deadline;
+    assert(sl_io_try_socket(&readable) && readable.result == SL_IO_TIMED_OUT);
+    readable.deadline = 0;
+    assert(sl_io_try_socket(&readable) && readable.result == 0);
     assert(sl_io_try_socket(&read_op) && read_op.result == SL_IO_TIMED_OUT);
     assert(byte == 0);
     read_op.deadline = 0;
@@ -151,6 +159,8 @@ static void socket_fast_path(void) {
     close(fds[0]);
 
     assert(pipe(fds) == 0);
+    sl_io_request pipe_wait = { .kind = SL_IO_WRITABLE, .fd = fds[1] };
+    assert(!sl_io_try_socket(&pipe_wait) && !pipe_wait.socket);
     read_op.fd = fds[0];
     write_op.fd = fds[1];
     assert(!sl_io_try_socket(&read_op) && !read_op.socket);
@@ -229,6 +239,23 @@ static void fifo_open(int mode, int peer_mode) {
     assert(unlink(path) == 0);
 }
 
+// Race new submissions against the previous open returning its thread.
+static void *repeat_open(void *path) {
+    for (int i = 0; i < 32; ++i) {
+        operation file;
+        submit(&file, SL_IO_OPEN, 0, path, strlen(path));
+        int fd = (int)await_io(&file);
+        assert(fd >= 0);
+        submit(&file, SL_IO_LENGTH, fd, NULL, 0);
+        assert(await_io(&file) == 1);
+        char byte;
+        assert(read(fd, &byte, 1) == 1 && byte == 'x');
+        submit(&file, SL_IO_CLOSE, fd, NULL, 0);
+        assert(await_io(&file) == 0);
+    }
+    return NULL;
+}
+
 static uint64_t monotonic_ns(void) {
     struct timespec t;
     assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
@@ -302,6 +329,10 @@ int main(void) {
     assert(await_io(&file) == 1);
     submit(&file, SL_IO_CLOSE, fd, NULL, 0);
     assert(await_io(&file) == 0);
+    pthread_t readers[4];
+    for (int i = 0; i < 4; ++i)
+        assert(pthread_create(&readers[i], NULL, repeat_open, path) == 0);
+    for (int i = 0; i < 4; ++i) assert(pthread_join(readers[i], NULL) == 0);
     submit(&file, SL_IO_OPEN, 0, path, strlen(path));
     fd = (int)await_io(&file);
 #ifdef __linux__

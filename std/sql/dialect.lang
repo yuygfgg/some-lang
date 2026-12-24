@@ -19,7 +19,7 @@ export interface<Q -> D: Dialect<Value = _>, R> fn compile(q: Q) -> Command<D, R
 impl<D: Dialect<Value = _>, R> compile<D, R>(q: Command<D, R>) { move q }
 
 export fn append_sql(out: &mut Array<u8>, bytes: &[u8]) -> void {
-    for (byte in bytes) { push(out, *byte); }
+    __append_bytes(out, bytes);
 }
 
 export fn decimal(out: &mut Array<u8>, value: usize) -> void {

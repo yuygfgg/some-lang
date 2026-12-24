@@ -19,10 +19,10 @@ typedef struct {
     sl_task *head, *tail;
 } ready_queue;
 
-// A handle waits for one publication. A scope registers all of its children
-// with the same counter before making them runnable.
+// A scope has one producer. It can enroll children while earlier ones finish.
+// Only the pool lock protects the waiter and the final completion.
 typedef struct {
-    size_t pending;
+    atomic_size_t pending;
     sl_task *waiter;
 } completion;
 
@@ -68,6 +68,7 @@ struct worker {
     scheduler *pool;
     pthread_mutex_t queue_lock;
     ready_queue ready, pinned;
+    atomic_bool stealable;
     uint64_t next_order;
     size_t victim;
     unsigned local_runs;
@@ -80,12 +81,15 @@ struct worker {
 struct scheduler {
     pthread_mutex_t lock;
     worker *workers, *idle;
+    _Atomic(worker *) thief;
     size_t count;
     atomic_bool searching_or_idle;
     bool collect_stats;
     atomic_size_t queued, peak_queue;
-    size_t live, waiting_for_join, max_segment_bytes;
-    uint64_t created, completed, direct_jobs, join_parks, event_parks, wakes, budget_yields;
+    atomic_size_t live;
+    size_t waiting_for_join, max_segment_bytes;
+    _Atomic(uint64_t) created;
+    uint64_t completed, direct_jobs, join_parks, event_parks, wakes, budget_yields;
     uint64_t growths, worker_calls;
 };
 
@@ -107,7 +111,7 @@ static void *allocate(size_t count, size_t size) {
     return memory;
 }
 
-// The pool lock protects sleepers and task lifetimes. Each worker owns
+// The pool lock protects sleepers and joins. Each worker owns
 // two FIFOs under one queue lock. Thieves can take only unpinned tasks.
 // A worker never takes the pool lock while holding a queue lock.
 static void notify_worker(worker *w) {
@@ -128,16 +132,36 @@ static void idle_until_notified(worker *w) {
     do {
         checked(pthread_cond_wait(&w->has_work, &pool->lock));
     } while (w->idle_link);
+    if (pool->thief == w) pool->thief = NULL;
 }
 
-static void push(worker *w, sl_task *task) {
+// Coalesce notifications until the designated thief starts its search.
+// It wakes another worker if work remains after it takes a task.
+static void wake_thief(scheduler *pool) {
+    if (pool->thief || !pool->idle) return;
+    pool->thief = pool->idle;
+    notify_worker(pool->idle);
+}
+
+static bool has_stealable_work(scheduler *pool) {
+    for (size_t i = 0; i < pool->count; ++i)
+        if (atomic_load(&pool->workers[i].stealable)) return true;
+    return false;
+}
+
+// Return true if this is the first job in the worker's combined FIFO.
+static bool push(worker *w, sl_task *task) {
     scheduler *pool = w->pool;
     ready_queue *queue = task->affinity ? &w->pinned : &w->ready;
     pthread_mutex_lock(&w->queue_lock);
+    bool first = !w->ready.head && !w->pinned.head;
     atomic_store_explicit(&task->state, READY, memory_order_relaxed);
     task->order = w->next_order++;
     if (queue->tail) queue->tail->next = task;
-    else queue->head = task;
+    else {
+        queue->head = task;
+        if (queue == &w->ready) atomic_store(&w->stealable, true);
+    }
     queue->tail = task;
     if (pool->collect_stats) {
         size_t n = atomic_fetch_add_explicit(&pool->queued, 1, memory_order_relaxed) + 1;
@@ -145,9 +169,10 @@ static void push(worker *w, sl_task *task) {
         while (peak < n && !atomic_compare_exchange_weak(&pool->peak_queue, &peak, n)) {}
     }
     pthread_mutex_unlock(&w->queue_lock);
+    return first;
 }
 
-// Called with the pool lock for spawns, joins and external notifications.
+// Called with the pool lock for remote joins and external notifications.
 static void enqueue_locked(sl_task *task) {
     scheduler *pool = task->pool;
     worker *bound = task->affinity;
@@ -169,14 +194,18 @@ static void publish(sl_task *task) {
     }
     worker *bound = task->affinity;
     push(bound ? bound : executor, task);
-    if (atomic_load(&pool->searching_or_idle)) {
+    // A notified thief clears its designation before checking the queues.
+    // A pinned task needs its own worker, even during that search.
+    if (atomic_load(&pool->searching_or_idle) && (bound || !atomic_load(&pool->thief))) {
         pthread_mutex_lock(&pool->lock);
-        notify_worker(bound ? bound : pool->idle);
+        if (bound) notify_worker(bound);
+        else wake_thief(pool);
         pthread_mutex_unlock(&pool->lock);
     }
 }
 
 static sl_task *take(worker *w, worker *from) {
+    if (from != w && !atomic_load(&from->stealable)) return NULL;
     pthread_mutex_lock(&from->queue_lock);
     ready_queue *q = &from->ready;
     if (from == w && w->pinned.head && (!q->head || w->pinned.head->order < q->head->order))
@@ -184,7 +213,10 @@ static sl_task *take(worker *w, worker *from) {
     sl_task *task = q->head;
     if (task) {
         q->head = task->next;
-        if (!q->head) q->tail = NULL;
+        if (!q->head) {
+            q->tail = NULL;
+            if (q == &from->ready) atomic_store(&from->stealable, false);
+        }
         if (w->pool->collect_stats)
             atomic_fetch_sub_explicit(&w->pool->queued, 1, memory_order_relaxed);
         task->next = NULL;
@@ -231,13 +263,15 @@ static sl_task *acquire(worker *w) {
     scheduler *pool = w->pool;
     pthread_mutex_lock(&pool->lock);
     while (pool->live) {
-        // Announce the search before rechecking every queue under its lock.
+        // Announce the search before rechecking every queue. The stealable
+        // flag and this announcement use sequentially consistent ordering.
         // A concurrent publisher either precedes that check or sees the
         // announcement and takes the pool lock before attempting a wake.
         atomic_store(&pool->searching_or_idle, true);
         task = find_work(w);
         if (task) {
             if (!pool->idle) atomic_store(&pool->searching_or_idle, false);
+            else if (!pool->thief && has_stealable_work(pool)) wake_thief(pool);
             break;
         }
         idle_until_notified(w);
@@ -248,7 +282,8 @@ static sl_task *acquire(worker *w) {
 
 // Execution and publication. Never take the event lock under the pool lock.
 static void check_progress(const scheduler *pool) {
-    if (pool->live && pool->live == pool->waiting_for_join)
+    size_t live = atomic_load(&pool->live);
+    if (live && live == pool->waiting_for_join)
         fail(2, "execution stalled: every unfinished task is waiting for a join");
 }
 
@@ -279,13 +314,14 @@ static sl_task *new_task(sl_func entry, void *out, void *env, void **args, size_
 static sl_task *start(scheduler *pool, sl_task *task, sl_scope *scope) {
     task->pool = pool;
     task->target = scope ? &scope->children : &task->done;
-    pthread_mutex_lock(&pool->lock);
-    ++task->target->pending;
-    ++pool->live;
-    ++pool->created;
-    task->last = executor && executor->pool == pool ? executor : NULL;
-    enqueue_locked(task);
-    pthread_mutex_unlock(&pool->lock);
+    // The owner cannot join until start returns. Count the child before
+    // publication. The queue lock publishes its initialized state.
+    if (scope) atomic_fetch_add_explicit(&scope->children.pending, 1, memory_order_relaxed);
+    else atomic_init(&task->done.pending, 1);
+    atomic_fetch_add_explicit(&pool->live, 1, memory_order_relaxed);
+    if (pool->collect_stats)
+        atomic_fetch_add_explicit(&pool->created, 1, memory_order_relaxed);
+    publish(task);
     // A scoped child can already have completed and released its storage.
     return scope ? NULL : task;
 }
@@ -413,7 +449,14 @@ static void finish(sl_task *task, sl_task_stack *stack) {
         sl_task *parent = target->waiter;
         target->waiter = NULL;
         // The parent may release the scope as soon as it resumes.
-        if (wake(parent)) enqueue_locked(parent);
+        if (wake(parent)) {
+            // We can run the parent next without waking an idle worker.
+            // Respect affinity and let a thief help with a local backlog.
+            if (parent->affinity && parent->affinity != executor)
+                enqueue_locked(parent);
+            else if (!push(executor, parent))
+                wake_thief(pool);
+        }
     }
     check_progress(pool);
     if (!pool->live)
@@ -499,6 +542,7 @@ sl_scope *sl_scheduler_scope_new(void) {
     if (!running) fail(4, "scope requires a running task");
     sl_scope *scope = allocate(1, sizeof(*scope));
     scope->owner = running;
+    atomic_init(&scope->children.pending, 0);
     return scope;
 }
 
@@ -548,6 +592,7 @@ void sl_run_root(void *out, void *env, void **args, sl_func entry) {
     for (size_t i = 0; i < pool.count; ++i) {
         worker *w = &pool.workers[i];
         w->pool = &pool;
+        atomic_init(&w->stealable, false);
         checked(pthread_mutex_init(&w->queue_lock, NULL));
         checked(pthread_cond_init(&w->has_work, NULL));
     }

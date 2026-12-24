@@ -5217,6 +5217,7 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::Array => Some(IntrinsicCall::Array),
         IntrinsicKind::Len => Some(IntrinsicCall::Len),
         IntrinsicKind::Push => Some(IntrinsicCall::Push),
+        IntrinsicKind::AppendBytes => Some(IntrinsicCall::AppendBytes),
         IntrinsicKind::Remove => Some(IntrinsicCall::Remove),
         IntrinsicKind::Clear => Some(IntrinsicCall::Clear),
         IntrinsicKind::Boxed => Some(IntrinsicCall::Boxed),

@@ -1,2 +1,5 @@
 // The compiler lowers this operation to two consecutive moves for /mem.
 fn __mem_replace<T>(slot: &mut T, incoming: T) -> T;
+
+// Copy a byte slice into the tail of an array for /bytes.
+fn __append_bytes(out: &mut Array<u8>, data: &[u8]) -> void;

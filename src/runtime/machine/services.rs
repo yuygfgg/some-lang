@@ -25,13 +25,7 @@ impl Machine<'_> {
             return Err(invalid().into());
         }
         let request =
-            self.consume_intrinsic_argument(index, argument, span, |machine, value| {
-                let RuntimeValue::Reference(reference) = value else {
-                    return Err(invalid().into());
-                };
-                machine.validate_byte_access(reference, RefMode::Shared)?;
-                machine.reference_byte_sequence(reference, "invalid host request")
-            })?;
+            self.consume_intrinsic_argument(index, argument, span, Self::read_shared_bytes)?;
         let host = self.services.as_mut().ok_or_else(|| {
             RuntimeError::new(
                 RuntimeErrorKind::HostService,

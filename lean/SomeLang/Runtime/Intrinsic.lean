@@ -82,10 +82,14 @@ private def Buffer.detach (b : Buffer) (start : Nat) : Eval Unit := do
   checkRelocation (b.descriptor :: suffix)
   shrink b.authority (← footprint .access suffix) (← footprint .relocation suffix)
 
-private def Buffer.grow (b : Buffer) : Eval Buffer := do
-  if b.elements.size < b.capacity then return b
+private def Buffer.grow (b : Buffer) (additional : Nat) : Eval Buffer := do
+  let length := b.elements.size + additional
+  if length ≤ b.capacity then return b
   b.detach 0
-  let capacity := max 1 (2 * b.capacity)
+  let mut capacity := b.capacity
+  for _ in [:additional] do
+    if length ≤ capacity then break
+    capacity := max 1 (2 * capacity)
   if capacity ≥ 2 ^ 64 then throw .capacity
   let (allocation, descriptor) ← newBacking b.element
   let mut elements := #[]
@@ -97,11 +101,28 @@ private def Buffer.grow (b : Buffer) : Eval Buffer := do
   return { b with allocation, descriptor, capacity, elements }
 
 private def push (arg item : Operand) (dst : Nat) : Eval Unit := do
-  let b ← (← openArray arg).grow
+  let b ← (← openArray arg).grow 1
   let id ← newCell b.allocation b.element
   put id (← takeOperand item b.allocation)
   Buffer.commit { b with elements := b.elements.push id }
   endHolder (← takeRef arg (← localCell dst)).holder
+  installUnit dst
+
+private def appendBytes (arg source : Operand) (dst : Nat) : Eval Unit := do
+  let target ← localCell dst
+  let r ← takeRef source target
+  let some seq := r.sequence | throw .typeMismatch
+  let b ← (← openArray arg).grow seq.length
+  let mut elements := b.elements
+  for src in seq.cells do
+    checkAccess src false r.authority
+    let .scalar (.int .u8 byte) ← read src | throw .typeMismatch
+    let id ← newCell b.allocation b.element
+    put id (.scalar (.int .u8 byte))
+    elements := elements.push id
+  Buffer.commit { b with elements }
+  endHolder r.holder
+  endHolder (← takeRef arg target).holder
   installUnit dst
 
 private def remove (arg index : Operand) (dst : Nat) : Eval Unit := do
@@ -211,6 +232,7 @@ def intrinsic (hooks : Hooks) (op : Intrinsic) (args : List Operand) (slot next 
   | .unbox, [x] => unbox x id
   | .len, [x] => install dst (.scalar (.int .usize (← lengthOf x)))
   | .push, [a, v] => push a v slot
+  | .appendBytes, [a, source] => appendBytes a source slot
   | .remove, [a, i] => remove a i id
   | .clear, [a] => unless ← clear hooks a slot do return
   | .splitAt, [a, i] => splitAt a i id

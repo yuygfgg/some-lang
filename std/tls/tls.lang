@@ -1,3 +1,4 @@
+import /bytes as bytes;
 import /io as io;
 import /net as net;
 import ./raw as c;
@@ -42,7 +43,7 @@ fn protocols(options: Options) -> Result<Array<u8>, TlsError> {
             return Result::Err(TlsError::InvalidConfig);
         }
         push(&mut names, n as u8);
-        for (byte in *protocol) { push(&mut names, *byte); }
+        bytes::append(&mut names, *protocol);
     }
     Result::Ok(move names)
 }

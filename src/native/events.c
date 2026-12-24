@@ -15,7 +15,7 @@ typedef struct external_event {
     atomic_size_t refs;
     pthread_mutex_t lock;
     bool shared;
-    bool ready;
+    atomic_bool ready;
     subscription *head;
 } external_event;
 
@@ -42,6 +42,7 @@ static pthread_mutex_t *lock_event(external_event *e) {
 void *some_event_new(void) {
     external_event *e = allocate(1, sizeof(*e));
     atomic_init(&e->refs, 1);
+    atomic_init(&e->ready, false);
     if (pthread_mutex_init(&e->lock, NULL)) rt_abort("event lock initialization failed");
     return e;
 }
@@ -92,7 +93,7 @@ static void unsubscribe_all(sl_event_waiter *waiter) {
 void some_event_signal(void *handle) {
     external_event *source = handle;
     pthread_mutex_t *lock = lock_event(source);
-    source->ready = true;
+    atomic_store_explicit(&source->ready, true, memory_order_release);
     while (source->head) {
         subscription *sub = source->head;
         sl_event_waiter *waiter = sub->waiter;
@@ -130,6 +131,9 @@ static bool wait_sources(sl_event_waiter *waiter, external_event **members, size
 
 bool sl_event_subscribe(sl_event_waiter *waiter, void *handle) {
     external_event *e = handle;
+    // Readiness is permanent. Acquire the producer's writes here, or
+    // recheck under the list lock before installing a subscription.
+    if (atomic_load_explicit(&e->ready, memory_order_acquire)) return false;
     pthread_mutex_t *lock = lock_event(e);
     bool pending = wait_sources(waiter, &e, 1, NULL, NULL);
     pthread_mutex_unlock(lock);

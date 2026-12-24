@@ -1,0 +1,256 @@
+import /bytes as bytes;
+import /env as env;
+import /fmt as fmt;
+import /http as http;
+import /io as io;
+import /net as net;
+import /num as num;
+import /sync;
+import /task as task;
+import /time as time;
+import /unwrap;
+import /wait as wait;
+
+fn buffer(size: usize) -> Array<u8> {
+    let @data = array::<u8>();
+    for (i in 0..size) { push(&mut data, (i % 251) as u8); }
+    move data
+}
+
+fn joins(n: usize) -> u64 {
+    let @sum: usize = 0;
+    let start = time::now();
+    for (i in 0..n) {
+        let t = spawn(|| with (x = i) x + 1);
+        sum += join(move t);
+    }
+    let elapsed = time::elapsed_ns(start);
+    if (sum != n * (n + 1) / 2) { abort(); }
+    elapsed
+}
+
+fn fanout(n: usize) -> u64 {
+    let total: Atomic<usize> = atomic(0);
+    let start = time::now();
+    task::scope(|group: &mut TaskGroup| with (count = n, sum = &total) {
+        for (i in 0..count) {
+            spawn_in(group, || with (value = i + 1, dst = sum) {
+                let _ = atomic_fetch_add(dst, value);
+            });
+        }
+    });
+    let elapsed = time::elapsed_ns(start);
+    if (atomic_load(&total) != n * (n + 1) / 2) { abort(); }
+    elapsed
+}
+
+fn compute(seed: usize) -> usize {
+    let @x = seed;
+    for (i in 0..16384) { x = x * 48271 % 2147483647; }
+    x
+}
+
+fn parallel(n: usize) -> u64 {
+    let total: Atomic<usize> = atomic(0);
+    let start = time::now();
+    task::scope(|group: &mut TaskGroup| with (count = n, sum = &total) {
+        for (i in 0..count) {
+            spawn_in(group, || with (seed = i + 1, dst = sum) {
+                let _ = atomic_fetch_add(dst, compute(seed));
+            });
+        }
+    });
+    let elapsed = time::elapsed_ns(start);
+    let @expected: usize = 0;
+    for (i in 0..n) { expected += compute(i + 1); }
+    if (atomic_load(&total) != expected) { abort(); }
+    elapsed
+}
+
+fn mutex_updates(n: usize, tasks: usize) -> u64 {
+    let counter = mutex(0);
+    let start = time::now();
+    task::scope(|group: &mut TaskGroup| with (m = &counter, count = n, workers = tasks) {
+        for (i in 0..workers) {
+            spawn_in(group, || with (shared_counter = m, rounds = count / workers) {
+                for (j in 0..rounds) {
+                    let @guard = shared_counter.lock();
+                    *guard.value() += 1;
+                }
+            });
+        }
+    });
+    let elapsed = time::elapsed_ns(start);
+    let @guard = counter.lock();
+    if (*guard.value() != (n as i64)) { abort(); }
+    elapsed
+}
+
+fn ready(n: usize) -> u64 {
+    let event = wait::event();
+    wait::signal(&event);
+    let start = time::now();
+    for (i in 0..n) { wait::wait(&event); }
+    time::elapsed_ns(start)
+}
+
+fn datagrams(n: usize) -> u64 {
+    let local = net::address("127.0.0.1", 0).unwrap();
+    let sender = net::udp_bind(&local).unwrap();
+    let receiver = net::udp_bind(&local).unwrap();
+    let addr = net::local_addr(&receiver).unwrap();
+    let @data = buffer(64);
+    let @reply = buffer(64);
+    reply[0] = 255;
+    let start = time::now();
+    for (i in 0..n) {
+        data[0] = (i % 251) as u8;
+        if (net::send_to(&sender, &data[..], &addr).unwrap() != 64) { abort(); }
+        let packet = net::recv_from(&receiver, &mut reply[..]).unwrap();
+        if (packet.size != 64 || !bytes::equal(&data[..], &reply[..])) { abort(); }
+    }
+    time::elapsed_ns(start)
+}
+
+fn socket_ready(n: usize) -> u64 {
+    let local = net::address("127.0.0.1", 0).unwrap();
+    let listener = net::listen(&local).unwrap();
+    let addr = net::local_addr(&listener).unwrap();
+    let sender = net::connect(&addr).unwrap();
+    let receiver = net::accept(&listener).unwrap();
+    let fd = net::descriptor(&receiver);
+    io::write_all(net::descriptor(&sender), "x").unwrap();
+    io::wait_readable(fd).unwrap();
+    let start = time::now();
+    for (i in 0..n) { io::wait_readable(fd).unwrap(); }
+    let elapsed = time::elapsed_ns(start);
+    let @byte: [u8; 1] = [0];
+    io::read_exact(fd, &mut byte[..]).unwrap();
+    if (byte[0] != 120) { abort(); }
+    elapsed
+}
+
+fn http_messages(n: usize, size: usize) -> u64 {
+    let @body = buffer(size);
+    let headers = [
+        http::header("Content-Type", "application/octet-stream"),
+        http::header("Cache-Control", "no-cache"),
+    ];
+    let start = time::now();
+    for (i in 0..n) {
+        body[0] = (i % 251) as u8;
+        let wire = http::encode_response(200, "OK", &headers[..], &body[..]).unwrap();
+        let msg = http::parse_response("GET", &wire[..]).unwrap();
+        if (msg.status != 200 || len(&msg.headers[..]) != 3 ||
+            !bytes::equal(&msg.body[..], &body[..])) { abort(); }
+    }
+    time::elapsed_ns(start)
+}
+
+fn file_length(n: usize) -> u64 {
+    let file = io::open_read("input.bin").unwrap();
+    let expected = io::length(&file).unwrap();
+    if (expected <= 0) { abort(); }
+    let start = time::now();
+    for (i in 0..n) {
+        if (io::length(&file).unwrap() != expected) { abort(); }
+    }
+    time::elapsed_ns(start)
+}
+
+fn open_close(n: usize) -> u64 {
+    let start = time::now();
+    for (i in 0..n) {
+        let file = io::open_read("input.bin").unwrap();
+        io::close(move file).unwrap();
+    }
+    time::elapsed_ns(start)
+}
+
+fn check(data: &[u8], size: usize) -> void {
+    if (len(data) != size) { abort(); }
+    for (i in 0..size) {
+        if (data[i] != ((i % 251) as u8)) { abort(); }
+    }
+}
+
+fn read_all(size: usize) -> u64 {
+    let @scratch = buffer(65536);
+    let start = time::now();
+    let data = io::read_file("input.bin", &mut scratch[..]).unwrap();
+    let elapsed = time::elapsed_ns(start);
+    check(&data[..], size);
+    elapsed
+}
+
+fn buffered_read(size: usize) -> u64 {
+    let @scratch = buffer(65536);
+    let @out = array::<u8>();
+    for (i in 0..size) { push(&mut out, 0); }
+    let file = io::open_read("input.bin").unwrap();
+    let @reader = io::buf_reader(io::descriptor(&file), &mut scratch[..]).unwrap();
+    let @pos: usize = 0;
+    let start = time::now();
+    while (pos < size) {
+        let left = size - pos;
+        let chunk = if (left < 1024) { left } else { 1024 };
+        let n = io::read_buffered(&mut reader, &mut out[pos..pos + chunk]).unwrap();
+        if (n == 0) { abort(); }
+        pos += n;
+    }
+    let elapsed = time::elapsed_ns(start);
+    check(&out[..], size);
+    elapsed
+}
+
+fn buffered_write(size: usize) -> u64 {
+    let @scratch = buffer(65536);
+    let data = buffer(1024);
+    let file = io::create("output.bin").unwrap();
+    let @writer = io::buf_writer(io::descriptor(&file), &mut scratch[..]).unwrap();
+    let start = time::now();
+    for (i in 0..(size / 1024)) {
+        io::write_buffered(&mut writer, &data[..]).unwrap();
+    }
+    io::flush(&mut writer).unwrap();
+    time::elapsed_ns(start)
+}
+
+fn append_blocks(size: usize, width: usize) -> u64 {
+    let data = buffer(width);
+    let @out = array::<u8>();
+    let start = time::now();
+    for (i in 0..(size / width)) { bytes::append(&mut out, &data[..]); }
+    let elapsed = time::elapsed_ns(start);
+    if (len(&out[..]) != size) { abort(); }
+    for (i in 0..size) { if (out[i] != data[i % width]) { abort(); } }
+    elapsed
+}
+
+fn run(name: &[u8], n: usize) -> u64 {
+    if (bytes::equal(name, "join")) { return joins(n); }
+    if (bytes::equal(name, "fanout")) { return fanout(n); }
+    if (bytes::equal(name, "parallel")) { return parallel(n); }
+    if (bytes::equal(name, "mutex")) { return mutex_updates(n, 1); }
+    if (bytes::equal(name, "contended")) { return mutex_updates(n, 16); }
+    if (bytes::equal(name, "ready")) { return ready(n); }
+    if (bytes::equal(name, "udp")) { return datagrams(n); }
+    if (bytes::equal(name, "socket-ready")) { return socket_ready(n); }
+    if (bytes::equal(name, "http-small")) { return http_messages(n, 64); }
+    if (bytes::equal(name, "http")) { return http_messages(n, 16384); }
+    if (bytes::equal(name, "length")) { return file_length(n); }
+    if (bytes::equal(name, "open")) { return open_close(n); }
+    if (bytes::equal(name, "read-all")) { return read_all(n); }
+    if (bytes::equal(name, "read")) { return buffered_read(n); }
+    if (bytes::equal(name, "write")) { return buffered_write(n); }
+    if (bytes::equal(name, "append")) { return append_blocks(n, 1024); }
+    if (bytes::equal(name, "append-small")) { return append_blocks(n, 4); }
+    abort()
+}
+
+fn main() -> void {
+    let args = env::args();
+    let n = num::parse::<usize>(&args[1][..]).unwrap();
+    let elapsed = run(&args[0][..], n);
+    @(fmt::println) { elapsed };
+}

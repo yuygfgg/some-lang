@@ -33,6 +33,27 @@ fn nested_hooks_run_once_after_field_by_field_construction() {
 }
 
 #[test]
+fn a_partial_array_drops_only_its_initialized_items() {
+    expect(
+        r#"
+        import /fmt/raw as out;
+        struct Item { id: i64; }
+        drop(i: &mut Item) { out::write_i64((*i).id); }
+        struct Batch { items: [Item; 2]; }
+        drop(b: &mut Batch) { out::write_bytes("batch"); }
+        fn main() -> void {
+            for (i in 0..3) {
+                let @b: Batch;
+                b.items[1] = Item { id: i };
+                if (i == 1) { b.items[0] = Item { id: 4 }; }
+            }
+        }
+        "#,
+        b"0batch412",
+    );
+}
+
+#[test]
 fn nested_plain_record_tracks_each_leaf_even_when_zero() {
     expect(
         r#"

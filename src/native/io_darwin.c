@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,6 @@
 
 static int reactor;
 static dispatch_queue_t file_lanes[2];
-static unsigned next_lane;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static _Noreturn void fail(const char *operation, int error) {
@@ -59,8 +59,17 @@ void sl_io_watch_stream(sl_io_request *r) {
     else sl_io_complete(r, -ENOMEM);
 }
 
+static void initialize_files(void) {
+    for (unsigned i = 0; i < 2; ++i)
+        file_lanes[i] = dispatch_queue_create("some-lang.io.file", DISPATCH_QUEUE_SERIAL);
+}
+
 void sl_io_queue_file(sl_io_request *r) {
-    dispatch_async_f(file_lanes[next_lane++ % 2], r, sl_io_file_operation);
+    static pthread_once_t files_once = PTHREAD_ONCE_INIT;
+    static atomic_uint next_lane;
+    pthread_once(&files_once, initialize_files);
+    unsigned lane = atomic_fetch_add_explicit(&next_lane, 1, memory_order_relaxed);
+    dispatch_async_f(file_lanes[lane % 2], r, sl_io_file_operation);
 }
 
 static void *reactor_loop(void *unused) {
@@ -92,8 +101,6 @@ static void initialize(void) {
     if (reactor < 0 || fcntl(reactor, F_SETFD, FD_CLOEXEC) < 0) fail("kqueue", errno);
     int error = change((struct kevent64_s){ .filter = EVFILT_USER, .flags = EV_ADD | EV_CLEAR });
     if (error) fail("register reactor wakeup", error);
-    for (unsigned i = 0; i < 2; ++i)
-        file_lanes[i] = dispatch_queue_create("some-lang.io.file", DISPATCH_QUEUE_SERIAL);
     pthread_t thread;
     error = pthread_create(&thread, NULL, reactor_loop, NULL);
     if (error) fail("start I/O reactor", error);

@@ -1330,14 +1330,16 @@ fn analyze_array_lengths(
     // summaries for that case and for a push in this body, even when
     // the initial prefix was empty.
     let mut poisoned = mutated_array_roots(body, definitions, |kind, root| {
-        matches!(kind, None | Some(IntrinsicKind::Push))
-            && body
-                .local_type(root)
-                .and_then(|&ty| array_shape(types, definitions, ty))
-                .is_some_and(|(element, _)| {
-                    MemberLayout::for_type(types, definitions, element)
-                        .is_none_or(|paths| !paths.is_empty())
-                })
+        matches!(
+            kind,
+            None | Some(IntrinsicKind::Push | IntrinsicKind::AppendBytes)
+        ) && body
+            .local_type(root)
+            .and_then(|&ty| array_shape(types, definitions, ty))
+            .is_some_and(|(element, _)| {
+                MemberLayout::for_type(types, definitions, element)
+                    .is_none_or(|paths| !paths.is_empty())
+            })
     });
     loop {
         let mut changed = false;
@@ -1605,7 +1607,12 @@ fn analyze_array_path_lengths(
     }
 
     let mutated = mutated_array_roots(body, definitions, |kind, root| match kind {
-        Some(IntrinsicKind::Push | IntrinsicKind::Remove | IntrinsicKind::Clear) => true,
+        Some(
+            IntrinsicKind::Push
+            | IntrinsicKind::AppendBytes
+            | IntrinsicKind::Remove
+            | IntrinsicKind::Clear,
+        ) => true,
         None => body.local_type(root).is_some_and(|&ty| {
             MemberLayout::for_type(types, definitions, ty)
                 .is_none_or(|fields| fields.keys().any(|path| path.contains(&MemberStep::Each)))

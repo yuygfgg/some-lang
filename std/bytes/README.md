@@ -40,7 +40,9 @@ Copy a slice to the end of an array.
 - `out` — Exclusive access to the destination array.
 - `data` — Source bytes from separate storage.
 
-**Effect** — The array grows by `len(data)`. The operation can move its storage.
+**Effect** — The array grows by `len(data)`. An empty slice leaves the array
+unchanged. The operation can move the backing storage. It computes the same
+capacity as repeated calls to `push` and grows the allocation at most once.
 
 **Example — extend a message**
 

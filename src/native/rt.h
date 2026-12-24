@@ -71,6 +71,7 @@ uint64_t rt_cast(int from, int to, uint64_t bits);
 void rt_free_buffer(void *data);
 void rt_array_init(sl_array *dst, size_t len, const sl_type *element);
 void *rt_array_append(sl_array *array, const sl_type *element);
+void rt_append_bytes(sl_array *array, const sl_type *element, const uint8_t *src, size_t count);
 void *rt_box_data(void *slot);
 void *rt_borrow_loan(void *parent, int32_t is_slice);
 

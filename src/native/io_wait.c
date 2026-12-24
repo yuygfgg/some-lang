@@ -84,9 +84,11 @@ int32_t sl_std_fd_close(int32_t fd) {
 }
 
 int32_t sl_std_fd_wait(int32_t fd, bool writable, uint64_t deadline) {
-    return (int32_t)perform(&(sl_io_request){
+    sl_io_request request = {
         .kind = writable ? SL_IO_WRITABLE : SL_IO_READABLE, .fd = fd, .deadline = deadline
-    });
+    };
+    if (sl_io_try_socket(&request)) return (int32_t)request.result;
+    return (int32_t)perform(&request);
 }
 
 int64_t sl_std_fd_seek(int32_t fd, int64_t offset, int32_t from) {

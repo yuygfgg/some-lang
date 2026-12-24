@@ -24,6 +24,33 @@ fn both_backends(program: CompiledProgram) {
 }
 
 #[test]
+fn byte_append_copies_exact_views_and_reuses_cleared_storage() {
+    let program = compile_source(
+        "byte_append.lang",
+        r#"
+        import /bytes as bytes;
+
+        fn main() -> void {
+            let @out: Array<u8> = [9, 8, 7];
+            let @input: [u8; 7] = [1, 0, 2, 3, 4, 255, 5];
+            bytes::append(&mut out, &input[1..6]);
+            input[3] = 42;
+            bytes::append(&mut out, "");
+            push(&mut out, 6);
+            let check: [u8; 9] = [9, 8, 7, 0, 2, 3, 4, 255, 6];
+            if (!bytes::equal(&out[..], &check[..])) { abort(); }
+            clear(&mut out);
+            bytes::append(&mut out, "abcd");
+            bytes::append(&mut out, "efghij");
+            if (!bytes::equal(&out[..], "abcdefghij")) { abort(); }
+        }
+        "#,
+    )
+    .unwrap();
+    both_backends(program);
+}
+
+#[test]
 fn concrete_layout_survives_vacancy_and_generic_calls() {
     let program = compile_source(
         "layouts.lang",

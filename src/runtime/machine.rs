@@ -3709,8 +3709,8 @@ impl<'a> Machine<'a> {
                     span,
                 )?;
             }
-            IntrinsicKind::Push => {
-                self.push_intrinsic(caller_index, arguments, span)?;
+            IntrinsicKind::Push | IntrinsicKind::AppendBytes => {
+                self.append_intrinsic(kind, caller_index, arguments, span)?;
             }
             IntrinsicKind::Remove => {
                 self.remove_intrinsic(caller_index, arguments, &destination, span)?;
@@ -4019,46 +4019,46 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn push_intrinsic(
+    fn append_intrinsic(
         &mut self,
+        kind: IntrinsicKind,
         index: usize,
         arguments: &[crate::mir::CallArgument],
         span: Span,
     ) -> ExecResult<()> {
-        let array_argument = arguments.first().ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "push expects an array reference and an item",
-            ))
-        })?;
-        let item_argument = arguments.get(1).ok_or_else(|| {
-            InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "push expects an item",
-            ))
-        })?;
-        let taken = self.take_reference_argument(index, array_argument, span)?;
-        if taken.elements.is_some() {
+        let invalid = || RuntimeError::new(RuntimeErrorKind::TypeMismatch, "invalid array append");
+        let [array, source] = arguments else {
+            return Err(invalid().into());
+        };
+        let bytes = if kind == IntrinsicKind::AppendBytes {
+            Some(self.consume_intrinsic_argument(index, source, span, Self::read_shared_bytes)?)
+        } else {
+            None
+        };
+        let taken = self.take_reference_argument(index, array, span)?;
+        if taken.mode != RefMode::Exclusive || taken.elements.is_some() {
             self.end_reference(taken.holder, &taken.loans);
-            return Err(InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "push requires an Array handle, not a slice view",
-            )));
+            return Err(invalid().into());
         }
         let array_cell = self.follow_box(taken.target_cell)?;
         let RuntimeValue::Array(handle) = self.storage.value(array_cell)? else {
             self.end_reference(taken.holder, &taken.loans);
-            return Err(InterpreterError::Runtime(RuntimeError::new(
-                RuntimeErrorKind::TypeMismatch,
-                "push target is not an Array",
-            )));
+            return Err(invalid().into());
         };
+        if bytes.is_some() && handle.element_ty != self.u8_type_id()? {
+            self.end_reference(taken.holder, &taken.loans);
+            return Err(invalid().into());
+        }
         let element_ty = handle.element_ty;
         let old_allocation = handle.allocation;
         let old_length = handle.elements.len() as u64;
-        let grow = old_length == handle.capacity;
+        let count = bytes.as_ref().map_or(1, Vec::len);
+        let new_length = old_length
+            .checked_add(count as u64)
+            .ok_or(InterpreterError::Limit(ExecutionLimit::Capacity))?;
+        let grow = new_length > handle.capacity;
         let allocation = if grow {
-            match self.grow_array_backing(array_cell) {
+            match self.grow_array_backing(array_cell, new_length) {
                 Ok(allocation) => allocation,
                 Err(error) => {
                     self.end_reference(taken.holder, &taken.loans);
@@ -4068,23 +4068,31 @@ impl<'a> Machine<'a> {
         } else {
             old_allocation
         };
-        let item_value = self.take_intrinsic_argument(index, item_argument, span)?;
-        let item_value = self.relocate_value(item_value, allocation)?;
-        let item_cell = self.storage.allocate_cell(allocation, element_ty, true)?;
-        self.trace.push(TraceEvent::Allocation {
-            allocation,
-            cell: item_cell,
-            ty: element_ty,
-        });
-        self.storage.put(item_cell, item_value)?;
-        self.end_reference(taken.holder, &taken.loans);
-        self.storage.append_array_cell(array_cell, item_cell)?;
+        if let Some(bytes) = bytes {
+            let cells = self.allocate_bytes(allocation, &bytes)?;
+            self.end_reference(taken.holder, &taken.loans);
+            for cell in cells {
+                self.storage.append_array_cell(array_cell, cell)?;
+            }
+        } else {
+            let value = self.take_intrinsic_argument(index, source, span)?;
+            let value = self.relocate_value(value, allocation)?;
+            let cell = self.storage.allocate_cell(allocation, element_ty, true)?;
+            self.trace.push(TraceEvent::Allocation {
+                allocation,
+                cell,
+                ty: element_ty,
+            });
+            self.storage.put(cell, value)?;
+            self.end_reference(taken.holder, &taken.loans);
+            self.storage.append_array_cell(array_cell, cell)?;
+        }
         if grow {
             self.trace.push(TraceEvent::ArrayGrowth {
                 from: old_allocation,
                 to: allocation,
                 old_length,
-                new_length: old_length + 1,
+                new_length,
             });
         }
         self.trace.push(TraceEvent::CellWrite { cell: array_cell });
@@ -4092,7 +4100,11 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn grow_array_backing(&mut self, array_cell: CellId) -> ExecResult<AllocationId> {
+    fn grow_array_backing(
+        &mut self,
+        array_cell: CellId,
+        required: u64,
+    ) -> ExecResult<AllocationId> {
         let snapshot = self.array_snapshot_at(array_cell)?;
         self.storage.check_cell_capacity(snapshot.elements.len())?;
         let (relocation, blocked) =
@@ -4109,11 +4121,12 @@ impl<'a> Machine<'a> {
         let allocation = self
             .storage
             .allocate_allocation(AllocationKind::ArrayBacking, Some(array_cell))?;
-        let new_capacity = snapshot
-            .capacity
-            .checked_mul(2)
-            .ok_or(InterpreterError::Limit(ExecutionLimit::Capacity))?
-            .max(1);
+        let mut new_capacity = snapshot.capacity.max(1);
+        while new_capacity < required {
+            new_capacity = new_capacity
+                .checked_mul(2)
+                .ok_or(InterpreterError::Limit(ExecutionLimit::Capacity))?;
+        }
         let mut elements = Vec::new();
         elements
             .try_reserve_exact(
@@ -6506,6 +6519,16 @@ impl<'a> Machine<'a> {
                 "parse_i64 argument is not a byte sequence",
             ))),
         }
+    }
+
+    fn read_shared_bytes(&self, value: &RuntimeValue) -> ExecResult<Vec<u8>> {
+        let RuntimeValue::Reference(reference) = value else {
+            return Err(
+                RuntimeError::new(RuntimeErrorKind::TypeMismatch, "expected a byte slice").into(),
+            );
+        };
+        self.validate_byte_access(reference, RefMode::Shared)?;
+        self.reference_byte_sequence(reference, "invalid byte slice")
     }
 
     /// Check both the descriptor and authority over every byte passed to

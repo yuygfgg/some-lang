@@ -665,6 +665,7 @@ impl IntrinsicCall {
         use IntrinsicCall::*;
         match self {
             Push => FailureReason::new(Code::MissingPermission, "`push` needs exclusive access to one array and an initialized value to append"),
+            AppendBytes => FailureReason::new(Code::MissingPermission, "appending bytes requires exclusive access to the destination and a readable source slice"),
             Remove => FailureReason::new(Code::MissingPermission, "`remove` needs exclusive access to one array and an initialized index"),
             Clear => FailureReason::new(Code::MissingPermission, "Clearing an array requires exclusive access and must leave no references to destroyed elements"),
             Len => FailureReason::new(Code::MissingPermission, "`len` requires a readable sequence"),

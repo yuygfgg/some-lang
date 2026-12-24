@@ -22,6 +22,7 @@ fn wakes_publish_saved_stacks_once_and_respect_thread_affinity() {
             ("2", "steal", 2),
             ("1", "mixed", 3),
             ("1", "batch", 65),
+            ("8", "burst", 1),
             ("1", "budget", 0),
             ("1", "direct", 1),
             ("1", "select", 2),

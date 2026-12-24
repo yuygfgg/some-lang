@@ -93,7 +93,18 @@ void sl_io_watch_stream(sl_io_request *r) {
     }
 }
 
+static void initialize_files(void) {
+    for (int i = 0; i < 2; ++i) {
+        pthread_t thread;
+        int error = pthread_create(&thread, NULL, file_worker, NULL);
+        if (error) fail("start file worker", error);
+        pthread_detach(thread);
+    }
+}
+
 void sl_io_queue_file(sl_io_request *r) {
+    static pthread_once_t files_once = PTHREAD_ONCE_INIT;
+    pthread_once(&files_once, initialize_files);
     pthread_mutex_lock(&lock);
     push(&files, r);
     pthread_cond_signal(&file_ready);
@@ -157,11 +168,6 @@ static void initialize(void) {
     if (epoll_ctl(reactor, EPOLL_CTL_ADD, wake_fd, &wake) < 0)
         fail("register reactor wakeup", errno);
     pthread_t thread;
-    for (int i = 0; i < 2; ++i) {
-        int error = pthread_create(&thread, NULL, file_worker, NULL);
-        if (error) fail("start file worker", error);
-        pthread_detach(thread);
-    }
     int error = pthread_create(&thread, NULL, reactor_loop, NULL);
     if (error) fail("start I/O reactor", error);
     pthread_detach(thread);

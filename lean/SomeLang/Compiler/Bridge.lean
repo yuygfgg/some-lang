@@ -149,6 +149,7 @@ namespace Bridge
 @[export sl_builtin_Array] def builtinArray := Runtime.Intrinsic.array
 @[export sl_builtin_Len] def builtinLen := Runtime.Intrinsic.len
 @[export sl_builtin_Push] def builtinPush := Runtime.Intrinsic.push
+@[export sl_builtin_AppendBytes] def builtinAppendBytes := Runtime.Intrinsic.appendBytes
 @[export sl_builtin_Remove] def builtinRemove := Runtime.Intrinsic.remove
 @[export sl_builtin_Clear] def builtinClear := Runtime.Intrinsic.clear
 @[export sl_builtin_Boxed] def builtinBoxed := Runtime.Intrinsic.boxed
