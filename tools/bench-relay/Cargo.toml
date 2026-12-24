@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "rust-relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "rust-relay"
+path = "relay.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread"] }

@@ -73,11 +73,19 @@ call. The interpreter has a separate transport for its host process.
 ### Scheduling a task
 
 The native compiler runs a non-scalar entry as a root task. The
-[scheduler](../src/native/scheduler.c) keeps a shared ready queue. A worker
-claims one execution interval. A task keeps its stack addresses across
-waits. Any worker can resume it unless a thread-affine C call has bound it
-to a particular thread. Each worker has a local queue for those tasks.
-Queue selection and idle notification use the scheduler lock.
+[scheduler](../src/native/scheduler.c) gives each worker two FIFO queues.
+One holds tasks that any worker can run. The other holds tasks bound to
+this thread by a thread-affine C call. A worker takes the older of its two
+queue heads. A busy worker also checks a peer periodically. A worker that
+runs out of local work can steal an unbound task from a peer. A task
+keeps its stack addresses across waits and worker changes.
+
+Each worker has one lock for its queues. The pool lock protects completion
+records and the list of idle workers. Before sleeping, a worker announces
+its search under the pool lock and checks every queue again. A worker
+that publishes a task checks the announcement after releasing the queue
+lock. This order prevents a wake from passing between the last check
+and the wait.
 
 The runtime separates two rights. One worker can execute a task at a time.
 One handle or group can consume its completion. Moving the handle changes
@@ -95,8 +103,8 @@ registration. No worker can claim a task while the old worker still uses its sta
 | --- | --- | --- |
 | `READY` | One eligible worker | Remove the task from its queue and enter `RUNNING`. |
 | `RUNNING` | The current worker | Finish, register a wait or offer the worker to other ready tasks at a scheduling point. |
-| `PARKING` | The current worker or a notifier under the scheduler lock | The worker commits the saved context to `WAITING`. An earlier wake records `RESCHEDULE`. |
-| `RESCHEDULE` | The worker saving the context | Publish the saved task to a ready queue. |
+| `PARKING` | The current worker or a notifier | The worker atomically commits the saved context to `WAITING`. An earlier wake records `RESCHEDULE`. |
+| `RESCHEDULE` | The worker after an early wake or budget yield, or the notifier after a late wake | Publish the saved task to a ready queue. |
 | `WAITING` | A notifier | Queue the task once when the wait completes. |
 | `COMPLETED` | The completion owner | Collect the result or release the group child. |
 
@@ -117,11 +125,43 @@ immediately. A child submission alone spends no units. The child's own
 parking effect stays on the child side of that call.
 
 A computation with no suspension boundaries can hold a worker indefinitely.
-The shared queue lets an idle worker claim new or
-resumed work. A future scheduler with local queues could steal eligible
-`READY` entries under the same handoff rules. Preemption at compiler-selected
-points would require a saved task context at each such point. A worker-stack
-call or a synchronous C callback must finish before the task can switch.
+The native scheduler reserves an eligible task before a budget yield.
+A worker-stack call or a synchronous C callback must finish before the
+task can switch.
+
+### Events and socket I/O
+
+An [event](../src/native/events.c) protects its own waiters. When a selector
+first adds an event, the event transfers its waiter list to the shared
+selector lock. The notifier can then select a winner and remove all sibling
+subscriptions in one critical section.
+
+The [byte transfer adapter](../src/native/io_wait.c) first tries a
+nonblocking socket transfer. An immediate result needs no event. A
+descriptor with `O_NONBLOCK` keeps its original would-block behavior.
+For a blocking socket that must wait, the reactor registers a watch.
+With multiple native workers, the reactor reports readiness and the
+worker retries the transfer. Another reader can consume the data first.
+Each retry keeps the original absolute deadline. With one worker, the
+reactor performs the pending transfer to overlap I/O with task execution.
+The reactor also classifies non-socket descriptors and serializes the
+temporary changes to pipe flags.
+
+Each pending native request has one waiting task and one producer.
+The scheduler gives the producer a single-use ticket for the parked task.
+The reactor collects up to 64 completed tickets and returns them before
+the next kernel wait. The scheduler publishes tasks from the same pool
+under one lock and honors each task's thread affinity. The same parking
+protocol handles completions that arrive before the task saves its stack.
+The interpreter host uses a retained event for each pending request.
+
+The [macOS reactor](../src/native/io_darwin.c) uses a one-shot kqueue
+registration per watch. The [Linux reactor](../src/native/io_linux.c)
+uses a duplicate descriptor for each epoll watch. Both share the
+[submission queue and deadline heap](../src/native/io_async.c). The first
+request in an empty queue wakes the reactor. The reactor processes the
+entire readiness batch before it expires watches. This keeps every pointer
+in the batch valid until its last use.
 
 ### Child completion
 

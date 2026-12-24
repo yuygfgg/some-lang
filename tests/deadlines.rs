@@ -7,9 +7,11 @@ fn tcp_deadlines_cancel_only_the_pending_operation() {
         include_str!("fixtures/deadlines.lang"),
         &[true],
         |_, mut command| {
-            let output = native::run_command(command.env("SOME_WORKERS", "1")).unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert_eq!(output.stdout, b"ok\n");
+            for workers in ["1", "4"] {
+                let output = native::run_command(command.env("SOME_WORKERS", workers)).unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, b"ok\n");
+            }
         },
     );
 }

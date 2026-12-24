@@ -28,16 +28,19 @@ typedef struct {
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 
-// Caller-owned fixture storage stays live until the producer drops its reference.
+// The language fixture covers timer events. This fixture waits on tickets.
 void *some_event_retain(void *context) { return context; }
-void *some_event_new(void) { abort(); } // Timer creation belongs to the language fixture.
-void some_event_signal(void *context) { (void)context; }
+void *some_event_new(void) { abort(); }
+void some_event_signal(void *context) { (void)context; abort(); }
+void some_event_release(void *context) { (void)context; abort(); }
 
-void some_event_release(void *context) {
-    operation *op = context;
+void sl_scheduler_resume(void *const *tickets, size_t count) {
     pthread_mutex_lock(&lock);
-    assert(!op->ready);
-    op->ready = true;
+    for (size_t i = 0; i < count; ++i) {
+        operation *op = tickets[i];
+        assert(!op->ready);
+        op->ready = true;
+    }
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
 }
@@ -108,14 +111,14 @@ static void socket_probes(void) {
     pthread_t observer;
     assert(pthread_create(&observer, NULL, check_blocking_mode, &check) == 0);
     char byte = 'x';
-    sl_io_request probe = { .fd = fds[0], .bytes = &byte, .size = 1 };
+    sl_io_request probe = { .fd = fds[0], .socket = true, .bytes = &byte, .size = 1 };
     for (int i = 0; i < 4096; ++i) {
         bool retry = false;
         probe.deadline = i % 2 ? sl_std_deadline_after_ms(5000) : 0;
         probe.kind = SL_IO_READ;
-        assert(sl_io_try_stream(&probe, true, &retry) == -EAGAIN && retry);
+        assert(sl_io_try_stream(&probe, &retry) == -EAGAIN && retry);
         probe.kind = SL_IO_WRITE;
-        assert(sl_io_try_stream(&probe, true, &retry) == 1 && !retry);
+        assert(sl_io_try_stream(&probe, &retry) == 1 && !retry);
         assert(read(fds[1], &byte, 1) == 1);
     }
     atomic_store(&check.done, true);
@@ -123,6 +126,38 @@ static void socket_probes(void) {
     close(check.alias);
     close(fds[0]);
     close(fds[1]);
+}
+
+static void socket_fast_path(void) {
+    int fds[2];
+    char byte = 'x';
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    sl_io_request read_op = { .kind = SL_IO_READ, .fd = fds[0], .bytes = &byte, .size = 1 };
+    sl_io_request write_op = { .kind = SL_IO_WRITE, .fd = fds[1], .bytes = &byte, .size = 1 };
+    assert(!sl_io_try_socket(&read_op) && read_op.socket);
+    int flags = fcntl(fds[0], F_GETFL);
+    assert(fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) == 0);
+    assert(sl_io_try_socket(&read_op) && read_op.result == -EAGAIN);
+    assert(fcntl(fds[0], F_SETFL, flags) == 0);
+    assert(sl_io_try_socket(&write_op) && write_op.result == 1);
+    byte = 0;
+    read_op.deadline = sl_std_deadline_after_ms(0);
+    assert(sl_io_try_socket(&read_op) && read_op.result == SL_IO_TIMED_OUT);
+    assert(byte == 0);
+    read_op.deadline = 0;
+    assert(sl_io_try_socket(&read_op) && read_op.result == 1 && byte == 'x');
+    close(fds[1]);
+    assert(sl_io_try_socket(&read_op) && read_op.result == 0);
+    close(fds[0]);
+
+    assert(pipe(fds) == 0);
+    read_op.fd = fds[0];
+    write_op.fd = fds[1];
+    assert(!sl_io_try_socket(&read_op) && !read_op.socket);
+    assert(!sl_io_try_socket(&write_op) && !write_op.socket);
+    close(fds[1]);
+    assert(read(fds[0], &byte, 1) == 0);
+    close(fds[0]);
 }
 
 static void mixed_deadlines(void) {
@@ -244,6 +279,7 @@ int main(void) {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
     streams(fds);
     socket_probes();
+    socket_fast_path();
     mixed_deadlines();
     pipe_backpressure();
     terminal_read();

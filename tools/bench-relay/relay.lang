@@ -1,0 +1,39 @@
+import /env as env;
+import /fmt as fmt;
+import /io as io;
+import /net as net;
+import /num as num;
+import /task as task;
+import /unwrap;
+
+fn forward(src: &net::TcpStream, dst: &net::TcpStream) -> void {
+    let @buffer = array::<u8>();
+    for (i in 0..32768) { push(&mut buffer, 0); }
+    let _ = io::copy(net::descriptor(src), net::descriptor(dst), &mut buffer[..]).unwrap();
+    net::shutdown_write(dst).unwrap();
+}
+
+fn relay(client: net::TcpStream, target: &net::SocketAddr) -> void {
+    let server = net::connect(target).unwrap();
+    let upload = spawn(|| with (a = &client, b = &server) forward(a, b));
+    forward(&server, &client);
+    join(move upload);
+}
+
+fn main() -> void {
+    let args = env::args();
+    let port = num::parse::<u16>(&args[0][..]).unwrap();
+    let count = num::parse::<usize>(&args[1][..]).unwrap();
+    let target = net::address("127.0.0.1", port).unwrap();
+    let local = net::address("127.0.0.1", 0).unwrap();
+    let listener = net::listen(&local).unwrap();
+    let bound = net::local_addr(&listener).unwrap();
+    @(fmt::println) { net::port(&bound) };
+
+    task::scope(|group: &mut TaskGroup| with (socket = &listener, addr = &target, n = count) {
+        for (i in 0..n) {
+            let client = net::accept(socket).unwrap();
+            spawn_in(group, || with (stream = move client, peer = addr) relay(move stream, peer));
+        }
+    });
+}

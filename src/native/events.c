@@ -13,6 +13,8 @@ static void *allocate(size_t count, size_t size) {
 
 typedef struct external_event {
     atomic_size_t refs;
+    pthread_mutex_t lock;
+    bool shared;
     bool ready;
     subscription *head;
 } external_event;
@@ -24,13 +26,23 @@ typedef struct {
     size_t count, capacity;
 } selector;
 
-// External producers can outlive all workers. Event lists never store a
-// scheduler pointer after wake. Acquire the event lock before the pool lock.
-static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
+// A selector must unlink a waiter from all its sources atomically. The
+// first selector to add an event transfers its list to this common lock.
+// Ordinary waits on unrelated events never contend on the selector lock.
+static pthread_mutex_t selector_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t *lock_event(external_event *e) {
+    pthread_mutex_lock(&e->lock);
+    if (!e->shared) return &e->lock;
+    pthread_mutex_unlock(&e->lock);
+    pthread_mutex_lock(&selector_lock);
+    return &selector_lock;
+}
 
 void *some_event_new(void) {
     external_event *e = allocate(1, sizeof(*e));
     atomic_init(&e->refs, 1);
+    if (pthread_mutex_init(&e->lock, NULL)) rt_abort("event lock initialization failed");
     return e;
 }
 
@@ -42,8 +54,10 @@ void *some_event_retain(void *handle) {
 
 void some_event_release(void *handle) {
     external_event *e = handle;
-    if (atomic_fetch_sub(&e->refs, 1) == 1)
+    if (atomic_fetch_sub(&e->refs, 1) == 1) {
+        pthread_mutex_destroy(&e->lock);
         free(e);
+    }
 }
 
 static void subscribe(sl_event_waiter *waiter, external_event *source, int64_t index) {
@@ -77,7 +91,7 @@ static void unsubscribe_all(sl_event_waiter *waiter) {
 
 void some_event_signal(void *handle) {
     external_event *source = handle;
-    pthread_mutex_lock(&event_lock);
+    pthread_mutex_t *lock = lock_event(source);
     source->ready = true;
     while (source->head) {
         subscription *sub = source->head;
@@ -87,7 +101,7 @@ void some_event_signal(void *handle) {
         unsubscribe_all(waiter);
         waiter->wake(waiter);
     }
-    pthread_mutex_unlock(&event_lock);
+    pthread_mutex_unlock(lock);
 }
 
 static bool wait_sources(sl_event_waiter *waiter, external_event **members, size_t count,
@@ -116,9 +130,9 @@ static bool wait_sources(sl_event_waiter *waiter, external_event **members, size
 
 bool sl_event_subscribe(sl_event_waiter *waiter, void *handle) {
     external_event *e = handle;
-    pthread_mutex_lock(&event_lock);
+    pthread_mutex_t *lock = lock_event(e);
     bool pending = wait_sources(waiter, &e, 1, NULL, NULL);
-    pthread_mutex_unlock(&event_lock);
+    pthread_mutex_unlock(lock);
     return pending;
 }
 
@@ -126,6 +140,7 @@ void *some_selector_new(void) {
     selector *s = allocate(1, sizeof(*s));
     atomic_init(&s->refs, 1);
     s->cancel = some_event_new();
+    s->cancel->shared = true;
     return s;
 }
 
@@ -151,7 +166,11 @@ void some_selector_release(void *handle) {
 
 int64_t some_selector_add(void *handle, void *source) {
     selector *s = handle;
-    pthread_mutex_lock(&event_lock);
+    external_event *e = source;
+    pthread_mutex_lock(&e->lock);
+    pthread_mutex_lock(&selector_lock);
+    if (!s->cancel->ready) e->shared = true;
+    pthread_mutex_unlock(&e->lock);
     int64_t index = -1;
     if (!s->cancel->ready) {
         if (s->count == s->capacity) {
@@ -167,15 +186,15 @@ int64_t some_selector_add(void *handle, void *source) {
         index = (int64_t)s->count;
         s->members[s->count++] = some_event_retain(source);
     }
-    pthread_mutex_unlock(&event_lock);
+    pthread_mutex_unlock(&selector_lock);
     return index;
 }
 
 bool sl_selector_subscribe(sl_event_waiter *waiter, void *handle, int64_t *winner) {
     selector *s = handle;
     *winner = -1;
-    pthread_mutex_lock(&event_lock);
+    pthread_mutex_lock(&selector_lock);
     bool ticket = wait_sources(waiter, s->members, s->count, s->cancel, winner);
-    pthread_mutex_unlock(&event_lock);
+    pthread_mutex_unlock(&selector_lock);
     return ticket;
 }

@@ -18,27 +18,50 @@ bool sl_std_deadline_expired(uint64_t deadline);
 uint64_t sl_io_remaining_ns(uint64_t deadline);
 
 typedef struct sl_io_request {
-    void *done;
+    void *done; /* Single-use native task ticket or retained host event. */
     enum sl_io_kind kind;
     int fd;
     void *bytes;
     size_t size;
     int64_t offset;
     int whence;
+    bool socket;
     uint64_t deadline; /* Absolute monotonic nanoseconds, zero for no deadline. */
     int64_t result;
-#ifdef __linux__
-    struct sl_io_request *next; /* Linux file worker queue. */
-#endif
+    struct sl_io_request *next;
 } sl_io_request;
 
-enum sl_io_dispatch { SL_IO_DONE, SL_IO_WATCH, SL_IO_FILE, SL_IO_PEER };
-enum sl_io_dispatch sl_io_begin(sl_io_request *request, bool *socket);
-int64_t sl_io_try_stream(sl_io_request *request, bool socket, bool *retry);
+// True returns the final result in request->result. False requires submission.
+bool sl_io_try_socket(sl_io_request *request);
+int64_t sl_io_try_stream(sl_io_request *request, bool *retry);
 void sl_io_complete(sl_io_request *request, int64_t result);
 void sl_io_file_operation(void *context);
 
+// The reactor owns each watch until it removes the kernel registration.
+typedef struct sl_io_watch {
+    sl_io_request *request;
+    size_t heap_index;
+#ifdef __linux__
+    int fd;
+    void *timer;
+#endif
+} sl_io_watch;
+
+sl_io_watch *sl_io_watch_new(sl_io_request *request);
+void sl_io_watch_free(sl_io_watch *watch);
+// Only the reactor collects completions. Flush before the next kernel wait.
+void sl_io_finish_watch(sl_io_watch *watch, int64_t result);
+void sl_io_flush(void);
+sl_io_watch *sl_io_earliest(void);
+
 void sl_io_submit(sl_io_request *request);
+void sl_io_drain(void);
+void sl_io_start_peer(sl_io_request *request);
+
+// Platform hooks for reactor notification, registration and file workers.
+void sl_io_notify(void);
+void sl_io_watch_stream(sl_io_request *request);
+void sl_io_queue_file(sl_io_request *request);
 
 int64_t some_fd_read(int32_t fd, uint8_t *dst, size_t size);
 int64_t some_fd_write(int32_t fd, const uint8_t *src, size_t size);

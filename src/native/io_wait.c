@@ -26,21 +26,49 @@ int64_t sl_std_selector_wait(void *selector) {
 #endif
 
 static int64_t perform(sl_io_request *request) {
-    request->done = some_event_new();
+#ifdef SL_INTERPRETER_HOST
+    void *event = some_event_new();
+    request->done = some_event_retain(event);
     sl_io_submit(request);
-    sl_std_event_wait(request->done);
-    some_event_release(request->done);
+    sl_std_event_wait(event);
+    some_event_release(event);
+#else
+    sl_task_stack *task = sl_scheduler_park(&request->done);
+    sl_io_submit(request);
+    sl_stack_suspend(task);
+#endif
     return request->result;
 }
 
+// One worker can overlap its work with a transfer on the reactor. With
+// multiple workers, let them transfer in parallel after a readiness batch.
+static int64_t transfer(sl_io_request *request) {
+    if (sl_io_try_socket(request)) return request->result;
+#ifndef SL_INTERPRETER_HOST
+    if (request->socket && sl_scheduler_is_parallel()) {
+        // A competing reader can consume the data first. Keep the same
+        // absolute deadline across every wait and nonblocking retry.
+        do {
+            int64_t status = perform(&(sl_io_request){
+                .kind = request->kind == SL_IO_READ ? SL_IO_READABLE : SL_IO_WRITABLE,
+                .fd = request->fd, .socket = true, .deadline = request->deadline
+            });
+            if (status < 0) return status;
+        } while (!sl_io_try_socket(request));
+        return request->result;
+    }
+#endif
+    return perform(request);
+}
+
 int64_t sl_std_fd_read(int32_t fd, uint8_t *bytes, size_t size, uint64_t deadline) {
-    return perform(&(sl_io_request){
+    return transfer(&(sl_io_request){
         .kind = SL_IO_READ, .fd = fd, .bytes = bytes, .size = size, .deadline = deadline
     });
 }
 
 int64_t sl_std_fd_write(int32_t fd, const uint8_t *bytes, size_t size, uint64_t deadline) {
-    return perform(&(sl_io_request){
+    return transfer(&(sl_io_request){
         .kind = SL_IO_WRITE, .fd = fd, .bytes = (void *)bytes, .size = size, .deadline = deadline
     });
 }

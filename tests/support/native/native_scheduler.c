@@ -70,14 +70,14 @@ static sl_task_stack *event_races(script *s) {
         some_event_signal(early);
         assert(sl_scheduler_wait_event(early) == NULL);
         some_event_release(early);
-        assert(pool->event_parks == 0 && pool->wakes == 0);
+        assert(running->event_parks == 0 && running->wakes == 0);
         void *immediate = some_event_new();
         ticket = sl_scheduler_wait_event(immediate);
         some_event_signal(immediate);
         some_event_signal(immediate);
         some_event_release(immediate);
         pthread_mutex_lock(&pool->lock);
-        assert(ticket && pool->event_parks == 1 && pool->wakes == 1);
+        assert(ticket && running->event_parks == 1 && running->wakes == 1);
         assert(running->state == RESCHEDULE && !pool->queued);
         pthread_mutex_unlock(&pool->lock);
     } else if (s->calls == 1) {
@@ -86,7 +86,7 @@ static sl_task_stack *event_races(script *s) {
         assert(ticket);
         checked(pthread_create(&producer, NULL, later_wake, source));
     } else {
-        assert(s->calls == 2 && pool->event_parks == 2 && pool->wakes == 2);
+        assert(s->calls == 2 && running->event_parks == 2 && running->wakes == 2);
     }
     if (s->calls == 2) checked(pthread_join(producer, NULL));
     return ticket;
@@ -239,6 +239,88 @@ static sl_scope *outer, *inner;
 static unsigned finished;
 static void *gate;
 
+// The last child completes the entire batch before saving its own stack.
+// The other tickets already refer to suspended stacks on this worker.
+static void *tickets[64];
+static unsigned parked;
+
+static sl_task_stack *batch_child(script *s) {
+    if (!s->calls) {
+        sl_task_stack *stack = sl_scheduler_park(&tickets[parked++]);
+        if (parked == 64) sl_scheduler_resume(tickets, parked);
+        return stack;
+    }
+    assert(s->calls == 1 && parked == 64);
+    ++finished;
+    return NULL;
+}
+
+static sl_task_stack *batch_wait(script *s) {
+    if (!s->calls) {
+        static script children[64];
+        outer = sl_scheduler_scope_new();
+        for (unsigned i = 0; i < 64; ++i) {
+            children[i].step = batch_child;
+            sl_scheduler_scope_spawn(outer, sl_test_entry, &children[i], false);
+        }
+        return sl_scheduler_scope_wait(outer);
+    }
+    assert(s->calls == 1 && finished == 64);
+    free(outer);
+    return NULL;
+}
+
+// The peer cannot drain its queue until the first worker steals its child.
+// The first worker has enough local jobs to stay busy across a full scan.
+enum { LOCAL_JOBS = 3 * SL_CALL_BUDGET };
+
+static void local_job(void *out, void *work, void **args) {
+    (void)out;
+    (void)work;
+    (void)args;
+    assert(pthread_equal(pthread_self(), parent_thread));
+    ++finished;
+}
+
+static sl_task_stack *stolen_job(script *s) {
+    assert(!s->calls && pthread_equal(pthread_self(), parent_thread));
+    assert(finished < LOCAL_JOBS);
+    return NULL;
+}
+
+static sl_task_stack *blocked_owner(script *s) {
+    assert(!s->calls && !pthread_equal(pthread_self(), parent_thread));
+    static script job = { stolen_job };
+    child = spawn_script(&job);
+    advance(1);
+    await_phase(2);
+    return NULL;
+}
+
+static sl_task_stack *busy_thief(script *s) {
+    if (!s->calls) {
+        parent_thread = pthread_self();
+        static script owner = { blocked_owner };
+        blocker = spawn_script(&owner);
+        await_phase(1);
+        outer = sl_scheduler_scope_new();
+        for (unsigned i = 0; i < LOCAL_JOBS; ++i)
+            sl_scheduler_scope_spawn(outer, local_job, NULL, true);
+        return sl_scheduler_wait(child);
+    }
+    if (s->calls == 1) {
+        sl_scheduler_take_result(child, NULL);
+        assert(finished == LOCAL_JOBS && !sl_scheduler_scope_wait(outer));
+        free(outer);
+        sl_task_stack *ticket = sl_scheduler_wait(blocker);
+        advance(2);
+        return ticket;
+    }
+    assert(s->calls == 2);
+    sl_scheduler_take_result(blocker, NULL);
+    return NULL;
+}
+
 static sl_task_stack *complete_now(script *s) {
     assert(!s->calls);
     assert(current_frame()->stack.out && running->result_size == 1);
@@ -368,7 +450,7 @@ static void prepare_budget(void *out, void *env, void **args) {
     (void)env;
     (void)args;
     // The first budget expired without any other work.
-    assert(!running->pool->budget_yields && current_frame()->stack.budget == SL_CALL_BUDGET);
+    assert(!executor->budget_yields && current_frame()->stack.budget == SL_CALL_BUDGET);
     child = sl_scheduler_spawn_sync(synchronous_polls, 0, NULL);
 }
 
@@ -385,7 +467,7 @@ static void finish_budget(void *out, void *env, void **args) {
     (void)out;
     (void)env;
     (void)args;
-    assert(finished == 1 && running->pool->budget_yields == 1);
+    assert(finished == 1 && executor->budget_yields == 1);
     assert(current_frame()->stack.budget == SL_CALL_BUDGET);
     sl_scheduler_take_result(child, NULL);
 }
@@ -403,6 +485,34 @@ static void exercise_budget(void *out, void *env, void **args) {
 static void *set, *left, *right;
 static sl_task *observers[2];
 static int64_t selected[2];
+
+static sl_task_stack *add_after_wait(script *s) {
+    if (!s->calls) {
+        set = some_selector_new();
+        assert(some_selector_add(set, left) == 0);
+        assert(some_selector_add(set, left) == 1);
+        sl_task_stack *ticket = sl_scheduler_select(set, &selected[0]);
+        assert(ticket);
+        some_event_signal(left);
+        return ticket;
+    }
+    assert(s->calls == 1 && selected[0] == 0);
+    some_selector_release(set);
+    return NULL;
+}
+
+static sl_task_stack *mixed_waits(script *s) {
+    if (!s->calls) {
+        left = some_event_new();
+        static script watcher = { add_after_wait };
+        child = spawn_script(&watcher);
+        return sl_scheduler_wait_event(left);
+    }
+    if (s->calls == 1) return sl_scheduler_wait(child);
+    assert(s->calls == 2);
+    sl_scheduler_take_result(child, NULL);
+    return NULL;
+}
 
 static sl_task_stack *select_one(script *s) {
     if (!s->calls) return sl_scheduler_select(set, &selected[1]);
@@ -493,6 +603,9 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "events") == 0) s.step = event_races;
     else if (strcmp(argv[1], "parallel") == 0) s.step = parallel_join;
     else if (strcmp(argv[1], "group") == 0) s.step = group_wait;
+    else if (strcmp(argv[1], "steal") == 0) s.step = busy_thief;
+    else if (strcmp(argv[1], "mixed") == 0) s.step = mixed_waits;
+    else if (strcmp(argv[1], "batch") == 0) s.step = batch_wait;
     else if (strcmp(argv[1], "direct") == 0) s.step = run_jobs;
     else if (strcmp(argv[1], "bad-direct") == 0) s.step = reject_park;
     else if (strcmp(argv[1], "select") == 0) s.step = select_many;

@@ -1,132 +1,109 @@
+// One kqueue owns stream readiness and deadlines. Blocking file operations
+// run on dispatch queues outside the task worker pool.
 #define _DARWIN_C_SOURCE
 #include "io.h"
 #include "some_event.h"
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
-#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <unistd.h>
 
-static dispatch_queue_t reactor;
+static int reactor;
 static dispatch_queue_t file_lanes[2];
 static unsigned next_lane;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-static void initialize(void) {
-    reactor = dispatch_queue_create("some-lang.io.ready", DISPATCH_QUEUE_SERIAL);
-    for (unsigned i = 0; i < 2; ++i)
-        file_lanes[i] = dispatch_queue_create("some-lang.io.file", DISPATCH_QUEUE_SERIAL);
+static _Noreturn void fail(const char *operation, int error) {
+    fprintf(stderr, "some-lang: %s: %s\n", operation, strerror(error));
+    exit(2);
 }
 
-typedef struct {
-    sl_io_request *request;
-    dispatch_source_t source;
-    dispatch_source_t timer;
-    unsigned pending;
-    bool socket;
-} watcher;
+static int change(struct kevent64_s event) {
+    int rc;
+    do { rc = kevent64(reactor, &event, 1, NULL, 0, 0, NULL); } while (rc < 0 && errno == EINTR);
+    return rc < 0 ? errno : 0;
+}
 
-static void cancelled(void *context) {
-    watcher *w = context;
-    // Both sources use the serial reactor. Drain both cancellation handlers
-    // before releasing the caller's buffer or letting it reuse the fd.
-    if (--w->pending != 0) return;
+// Key each registration by its watch as well as its descriptor and filter.
+// Independent readers on the same descriptor can then expire separately.
+static int update(sl_io_watch *w, uint16_t flags) {
     sl_io_request *r = w->request;
-    dispatch_release(w->source);
-    if (w->timer) dispatch_release(w->timer);
-    free(w);
-    sl_io_complete(r, r->result);
+    bool reading = r->kind == SL_IO_READ || r->kind == SL_IO_READABLE;
+    return change((struct kevent64_s){
+        .ident = r->fd, .filter = reading ? EVFILT_READ : EVFILT_WRITE,
+        .flags = flags | EV_UDATA_SPECIFIC, .udata = (uintptr_t)w
+    });
 }
 
-static void finish(watcher *w, int64_t result) {
-    w->request->result = result;
-    dispatch_source_cancel(w->source);
-    if (w->timer) dispatch_source_cancel(w->timer);
+static void arm(sl_io_watch *w) {
+    int error = update(w, EV_ADD | EV_ONESHOT);
+    if (error) sl_io_finish_watch(w, -error);
 }
 
-static void ready(void *context) {
-    watcher *w = context;
-    if (dispatch_source_testcancel(w->source)) return;
-    bool retry = false;
-    int64_t result = sl_io_try_stream(w->request, w->socket, &retry);
-    if (!retry) finish(w, result);
+static void ready(sl_io_watch *w) {
+    bool retry;
+    int64_t result = sl_io_try_stream(w->request, &retry);
+    if (retry) arm(w);
+    else sl_io_finish_watch(w, result);
 }
 
-static void check_deadline(void *context) {
-    watcher *w = context;
-    if (dispatch_source_testcancel(w->source)) return;
-    uint64_t remaining = sl_io_remaining_ns(w->request->deadline);
-    if (remaining == 0) {
-        finish(w, SL_IO_TIMED_OUT);
-        return;
+void sl_io_watch_stream(sl_io_request *r) {
+    sl_io_watch *w = sl_io_watch_new(r);
+    if (w) arm(w);
+    else sl_io_complete(r, -ENOMEM);
+}
+
+void sl_io_queue_file(sl_io_request *r) {
+    dispatch_async_f(file_lanes[next_lane++ % 2], r, sl_io_file_operation);
+}
+
+static void *reactor_loop(void *unused) {
+    (void)unused;
+    for (;;) {
+        struct kevent64_s events[64];
+        sl_io_watch *w = sl_io_earliest();
+        uint64_t ns = w ? sl_io_remaining_ns(w->request->deadline) : 0;
+        struct timespec timeout = { .tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000 };
+        int n = kevent64(reactor, NULL, 0, events, 64, 0, w ? &timeout : NULL);
+        if (n < 0 && errno != EINTR) fail("kevent64", errno);
+        for (int i = 0; i < n; ++i) {
+            if (events[i].filter == EVFILT_USER) sl_io_drain();
+            else ready((sl_io_watch *)(uintptr_t)events[i].udata);
+        }
+        // Drain the batch before removing any watch that it could reference.
+        while ((w = sl_io_earliest()) && sl_std_deadline_expired(w->request->deadline)) {
+            int error = update(w, EV_DELETE);
+            if (error) fail("remove kqueue watch", error);
+            sl_io_finish_watch(w, SL_IO_TIMED_OUT);
+        }
+        sl_io_flush();
     }
-    // Dispatch may deliver a timer early. Always recheck the absolute time.
-    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)remaining);
-    dispatch_source_set_timer(w->timer, when, DISPATCH_TIME_FOREVER, 0);
-}
-
-static void activate(watcher *w, dispatch_source_t source, dispatch_function_t handler) {
-    ++w->pending;
-    dispatch_set_context(source, w);
-    dispatch_source_set_event_handler_f(source, handler);
-    dispatch_source_set_cancel_handler_f(source, cancelled);
-    dispatch_resume(source);
-}
-
-static void watch(sl_io_request *r, bool socket) {
-    dispatch_source_type_t type = r->kind == SL_IO_READ || r->kind == SL_IO_READABLE
-        ? DISPATCH_SOURCE_TYPE_READ : DISPATCH_SOURCE_TYPE_WRITE;
-    watcher *w = calloc(1, sizeof(*w));
-    if (!w) {
-        sl_io_complete(r, -ENOMEM);
-        return;
-    }
-    w->source = dispatch_source_create(type, (uintptr_t)r->fd, 0, reactor);
-    if (!w->source) {
-        free(w);
-        sl_io_complete(r, -ENOMEM);
-        return;
-    }
-    w->request = r;
-    w->socket = socket;
-    activate(w, w->source, ready);
-    if (!r->deadline) return;
-    w->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, reactor);
-    if (!w->timer) {
-        finish(w, -ENOMEM);
-        return;
-    }
-    activate(w, w->timer, check_deadline);
-    check_deadline(w);
-}
-
-static void *blocking_operation(void *context) {
-    pthread_detach(pthread_self());
-    sl_io_file_operation(context);
     return NULL;
 }
 
-static void submit(void *context) {
-    sl_io_request *r = context;
-    bool socket = false;
-    switch (sl_io_begin(r, &socket)) {
-    case SL_IO_DONE: return;
-    case SL_IO_WATCH: watch(r, socket); return;
-    case SL_IO_FILE: dispatch_async_f(file_lanes[next_lane++ % 2], r, sl_io_file_operation); return;
-    case SL_IO_PEER: {
-        pthread_t thread;
-        int error = pthread_create(&thread, NULL, blocking_operation, r);
-        if (error) sl_io_complete(r, -error);
-        return;
-    }
-    }
+static void initialize(void) {
+    reactor = kqueue();
+    if (reactor < 0 || fcntl(reactor, F_SETFD, FD_CLOEXEC) < 0) fail("kqueue", errno);
+    int error = change((struct kevent64_s){ .filter = EVFILT_USER, .flags = EV_ADD | EV_CLEAR });
+    if (error) fail("register reactor wakeup", error);
+    for (unsigned i = 0; i < 2; ++i)
+        file_lanes[i] = dispatch_queue_create("some-lang.io.file", DISPATCH_QUEUE_SERIAL);
+    pthread_t thread;
+    error = pthread_create(&thread, NULL, reactor_loop, NULL);
+    if (error) fail("start I/O reactor", error);
+    pthread_detach(thread);
 }
 
-void sl_io_submit(sl_io_request *request) {
-    some_event_retain(request->done);
+void sl_io_notify(void) {
     pthread_once(&once, initialize);
-    dispatch_async_f(reactor, request, submit);
+    int error = change((struct kevent64_s){ .filter = EVFILT_USER, .fflags = NOTE_TRIGGER });
+    if (error) fail("wake I/O reactor", error);
 }
 
 static void timer_elapsed(void *event) {

@@ -68,11 +68,37 @@ fn partial_read(reader: io::Fd, writer: io::Fd) -> void {
     if (dst[1] != 67) { abort(); }
 }
 
+fn read_one(reader: io::Fd) -> u8 {
+    let @byte: [u8; 1] = [0];
+    match (io::read(reader, &mut byte[..])) {
+        Result::Ok(1) => byte[0],
+        Result::Err(io::IoError::TimedOut) => {
+            if (byte[0] != 0) { abort(); }
+            0
+        },
+        _ => abort(),
+    }
+}
+
+fn competing_reads(reader: io::Fd, writer: io::Fd) -> void {
+    let fd = io::with_deadline(reader, io::deadline_after_ms(500));
+    let first = spawn(|| read_one(fd));
+    let second = spawn(|| read_one(fd));
+    wait::sleep_ms(20);
+    io::write_all(writer, "D").unwrap();
+    let a = join(move first);
+    let b = join(move second);
+    if (!((a == 68 && b == 0) || (a == 0 && b == 68))) { abort(); }
+    io::write_all(writer, "E").unwrap();
+    if (read_one(io::with_deadline(reader, io::deadline_after_ms(5000))) != 69) { abort(); }
+}
+
 fn main() -> void {
     let (client, server) = pair();
     let reader = net::descriptor(&server);
     let writer = net::descriptor(&client);
     inactive_views(reader, writer);
     partial_read(reader, writer);
+    competing_reads(reader, writer);
     @(fmt::println) { "ok" };
 }

@@ -1,0 +1,37 @@
+import /env as env;
+import /fmt as fmt;
+import /num as num;
+import /task as task;
+import /time as time;
+import /unwrap;
+import /wait as w;
+
+fn pass(events: &[w::Event], first: usize) -> void {
+    let @i = first;
+    while (i + 1 < len(events)) {
+        w::wait(&events[i]);
+        w::signal(&events[i + 1]);
+        i += 2;
+    }
+}
+
+fn main() -> void {
+    let args = env::args();
+    let pairs = num::parse::<usize>(&args[0][..]).unwrap();
+    let steps = num::parse::<usize>(&args[1][..]).unwrap();
+    let @events = array::<w::Event>();
+    for (i in 0..(pairs * (steps + 1))) { push(&mut events, w::event()); }
+    let start = time::now();
+    task::scope(|group: &mut TaskGroup| with (all = &events[..], n = pairs, stride = steps + 1) {
+        for (i in 0..n) {
+            let row = &all[(i * stride)..((i + 1) * stride)];
+            spawn_in(group, || with (e = row) pass(e, 1));
+            spawn_in(group, || with (e = row) {
+                w::signal(&e[0]);
+                pass(e, 0);
+            });
+        }
+    });
+    let elapsed = time::elapsed_ns(start);
+    @(fmt::println) { "{} {}", pairs * steps, elapsed };
+}

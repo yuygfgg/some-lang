@@ -33,10 +33,11 @@ struct sl_scope {
 
 struct sl_task {
     scheduler *pool;
-    worker *affinity;
+    worker *affinity, *last;
     sl_task *next;
     uint64_t order;
-    task_state state;
+    _Atomic(task_state) state;
+    uint64_t event_parks, wakes;
     atomic_bool cancel;
     bool direct;
     completion done, *target;
@@ -65,7 +66,13 @@ struct worker {
     sl_worker_stack stack;
     pthread_t thread;
     scheduler *pool;
-    ready_queue pinned;
+    pthread_mutex_t queue_lock;
+    ready_queue ready, pinned;
+    uint64_t next_order;
+    size_t victim;
+    unsigned local_runs;
+    sl_task *reserved;
+    uint64_t budget_yields;
     pthread_cond_t has_work;
     worker *next_idle, **idle_link;
 };
@@ -74,9 +81,9 @@ struct scheduler {
     pthread_mutex_t lock;
     worker *workers, *idle;
     size_t count;
-    ready_queue ready;
-    size_t queued, peak_queue;
-    uint64_t next_order;
+    atomic_bool searching_or_idle;
+    bool collect_stats;
+    atomic_size_t queued, peak_queue;
     size_t live, waiting_for_join, max_segment_bytes;
     uint64_t created, completed, direct_jobs, join_parks, event_parks, wakes, budget_yields;
     uint64_t growths, worker_calls;
@@ -100,13 +107,15 @@ static void *allocate(size_t count, size_t size) {
     return memory;
 }
 
-// Queue policy. The pool lock covers eligibility, publication and sleep.
-// Any idle worker can take shared work. A pinned wake must reach its thread.
+// The pool lock protects sleepers and task lifetimes. Each worker owns
+// two FIFOs under one queue lock. Thieves can take only unpinned tasks.
+// A worker never takes the pool lock while holding a queue lock.
 static void notify_worker(worker *w) {
     if (!w || !w->idle_link) return;
     *w->idle_link = w->next_idle;
     if (w->next_idle) w->next_idle->idle_link = w->idle_link;
     w->idle_link = NULL;
+    if (!w->pool->idle) atomic_store(&w->pool->searching_or_idle, false);
     checked(pthread_cond_signal(&w->has_work));
 }
 
@@ -121,43 +130,117 @@ static void idle_until_notified(worker *w) {
     } while (w->idle_link);
 }
 
-static void enqueue(sl_task *task) {
-    scheduler *pool = task->pool;
-    worker *bound = task->affinity;
-    ready_queue *queue = bound ? &bound->pinned : &pool->ready;
-    task->state = READY;
-    task->order = pool->next_order++;
+static void push(worker *w, sl_task *task) {
+    scheduler *pool = w->pool;
+    ready_queue *queue = task->affinity ? &w->pinned : &w->ready;
+    pthread_mutex_lock(&w->queue_lock);
+    atomic_store_explicit(&task->state, READY, memory_order_relaxed);
+    task->order = w->next_order++;
     if (queue->tail) queue->tail->next = task;
     else queue->head = task;
     queue->tail = task;
-    if (++pool->queued > pool->peak_queue) pool->peak_queue = pool->queued;
+    if (pool->collect_stats) {
+        size_t n = atomic_fetch_add_explicit(&pool->queued, 1, memory_order_relaxed) + 1;
+        size_t peak = atomic_load_explicit(&pool->peak_queue, memory_order_relaxed);
+        while (peak < n && !atomic_compare_exchange_weak(&pool->peak_queue, &peak, n)) {}
+    }
+    pthread_mutex_unlock(&w->queue_lock);
+}
+
+// Called with the pool lock for spawns, joins and external notifications.
+static void enqueue_locked(sl_task *task) {
+    scheduler *pool = task->pool;
+    worker *bound = task->affinity;
+    worker *target = bound ? bound : pool->idle;
+    if (!target) target = task->last ? task->last : &pool->workers[0];
+    push(target, task);
     notify_worker(bound ? bound : pool->idle);
 }
 
-// Only this worker can run its pinned tasks. If another worker can take
-// shared work, let it do so. Otherwise pick the oldest eligible task.
-static ready_queue *eligible(worker *w) {
-    ready_queue *shared = &w->pool->ready;
-    ready_queue *local = &w->pinned;
-    if (local->head && (!shared->head || w->pool->idle || local->head->order < shared->head->order))
-        return local;
-    return shared;
+// A worker keeps a peer it just woke local. A producer outside the pool
+// must keep the pool alive through its last access after publication.
+static void publish(sl_task *task) {
+    scheduler *pool = task->pool;
+    if (!executor || executor->pool != pool) {
+        pthread_mutex_lock(&pool->lock);
+        enqueue_locked(task);
+        pthread_mutex_unlock(&pool->lock);
+        return;
+    }
+    worker *bound = task->affinity;
+    push(bound ? bound : executor, task);
+    if (atomic_load(&pool->searching_or_idle)) {
+        pthread_mutex_lock(&pool->lock);
+        notify_worker(bound ? bound : pool->idle);
+        pthread_mutex_unlock(&pool->lock);
+    }
+}
+
+static sl_task *take(worker *w, worker *from) {
+    pthread_mutex_lock(&from->queue_lock);
+    ready_queue *q = &from->ready;
+    if (from == w && w->pinned.head && (!q->head || w->pinned.head->order < q->head->order))
+        q = &w->pinned;
+    sl_task *task = q->head;
+    if (task) {
+        q->head = task->next;
+        if (!q->head) q->tail = NULL;
+        if (w->pool->collect_stats)
+            atomic_fetch_sub_explicit(&w->pool->queued, 1, memory_order_relaxed);
+        task->next = NULL;
+        task->last = w;
+        atomic_store_explicit(&task->state, RUNNING, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&from->queue_lock);
+    return task;
+}
+
+static worker *next_queue(worker *w) {
+    if (++w->victim == w->pool->count) w->victim = 0;
+    return &w->pool->workers[w->victim];
+}
+
+// A busy local queue must not strand work behind a blocked peer. Visit
+// one other queue periodically, and search all queues before sleeping.
+static sl_task *find_work(worker *w) {
+    if (++w->local_runs == SL_CALL_BUDGET) {
+        w->local_runs = 0;
+        sl_task *peer = take(w, next_queue(w));
+        if (peer) return peer;
+    }
+    sl_task *task = take(w, w);
+    if (task) return task;
+    for (size_t i = 1; i < w->pool->count; ++i) {
+        worker *from = next_queue(w);
+        if (from == w) from = next_queue(w);
+        task = take(w, from);
+        if (task) return task;
+    }
+    return NULL;
 }
 
 static sl_task *acquire(worker *w) {
+    if (w->reserved) {
+        sl_task *next = w->reserved;
+        w->reserved = NULL;
+        return next;
+    }
+    sl_task *task = find_work(w);
+    if (task) return task;
+
     scheduler *pool = w->pool;
     pthread_mutex_lock(&pool->lock);
-    ready_queue *queue;
-    while (!(queue = eligible(w))->head && pool->live)
+    while (pool->live) {
+        // Announce the search before rechecking every queue under its lock.
+        // A concurrent publisher either precedes that check or sees the
+        // announcement and takes the pool lock before attempting a wake.
+        atomic_store(&pool->searching_or_idle, true);
+        task = find_work(w);
+        if (task) {
+            if (!pool->idle) atomic_store(&pool->searching_or_idle, false);
+            break;
+        }
         idle_until_notified(w);
-    sl_task *task = queue->head;
-    if (task) {
-        queue->head = task->next;
-        if (!queue->head) queue->tail = NULL;
-        --pool->queued;
-        task->next = NULL;
-        task->state = RUNNING;
-        if (queue == &w->pinned && pool->ready.head) notify_worker(pool->idle);
     }
     pthread_mutex_unlock(&pool->lock);
     return task;
@@ -178,6 +261,7 @@ static sl_task *new_task(sl_func entry, void *out, void *env, void **args, size_
     task->direct = direct;
     task->result_size = result_size;
     atomic_init(&task->cancel, false);
+    atomic_init(&task->state, READY);
     if (direct) {
         direct_job *job = storage;
         job->entry = entry;
@@ -199,7 +283,8 @@ static sl_task *start(scheduler *pool, sl_task *task, sl_scope *scope) {
     ++task->target->pending;
     ++pool->live;
     ++pool->created;
-    enqueue(task);
+    task->last = executor && executor->pool == pool ? executor : NULL;
+    enqueue_locked(task);
     pthread_mutex_unlock(&pool->lock);
     // A scoped child can already have completed and released its storage.
     return scope ? NULL : task;
@@ -211,28 +296,27 @@ static resumable_task *current_frame(void) {
     return (resumable_task *)running;
 }
 
-// Registration can race with a wake before the running worker saves its
-// stack. Only that worker can publish a PARKING task, after sl_stack_resume
-// returns. A later wake owns the handoff from WAITING to READY.
+// The notifier and the worker saving the stack meet at PARKING. Only
+// the second participant publishes. An early wake leaves RESCHEDULE for
+// the worker. A late wake acquires the stack saved before WAITING.
 static void begin_park(sl_task *task) {
-    if (task->state != RUNNING) fail(4, "invalid task wait");
-    task->state = PARKING;
+    if (atomic_load_explicit(&task->state, memory_order_relaxed) != RUNNING)
+        fail(4, "invalid task wait");
+    atomic_store_explicit(&task->state, PARKING, memory_order_relaxed);
 }
 
-static void wake(sl_task *task) {
-    ++task->pool->wakes;
-    if (task->state == PARKING) task->state = RESCHEDULE;
-    else if (task->state == WAITING) enqueue(task);
-    else fail(4, "invalid task wake");
+static bool wake(sl_task *task) {
+    ++task->wakes;
+    task_state prior = atomic_exchange(&task->state, RESCHEDULE);
+    if (prior != PARKING && prior != WAITING) fail(4, "invalid task wake");
+    return prior == WAITING;
 }
 
 static void commit_suspend(sl_task *task) {
-    scheduler *pool = task->pool;
-    pthread_mutex_lock(&pool->lock);
-    if (task->state == RESCHEDULE) enqueue(task);
-    else if (task->state == PARKING) task->state = WAITING;
-    else fail(4, "invalid task suspension");
-    pthread_mutex_unlock(&pool->lock);
+    task_state prior = PARKING;
+    if (atomic_compare_exchange_strong(&task->state, &prior, WAITING)) return;
+    if (prior != RESCHEDULE) fail(4, "invalid task suspension");
+    publish(task);
 }
 
 static sl_task_stack *join_locked(scheduler *pool, completion *target) {
@@ -246,21 +330,48 @@ static sl_task_stack *join_locked(scheduler *pool, completion *target) {
     return &current_frame()->stack;
 }
 
-static void park_event(sl_event_waiter *waiter) {
-    sl_task *task = waiter->context;
-    scheduler *pool = task->pool;
-    pthread_mutex_lock(&pool->lock);
+static void begin_event_wait(sl_task *task) {
     begin_park(task);
-    ++pool->event_parks;
-    pthread_mutex_unlock(&pool->lock);
+    ++task->event_parks;
+}
+
+static void park_event(sl_event_waiter *waiter) {
+    begin_event_wait(waiter->context);
+}
+
+bool sl_scheduler_is_parallel(void) {
+    return executor->pool->count > 1;
+}
+
+// A single producer owns the only wake. PARKING already handles a
+// completion racing the stack save, so no event or subscription is needed.
+sl_task_stack *sl_scheduler_park(void **ticket) {
+    resumable_task *frame = current_frame();
+    begin_event_wait(running);
+    *ticket = running;
+    return &frame->stack;
+}
+
+void sl_scheduler_resume(void *const *tickets, size_t count) {
+    // Each outstanding ticket keeps its pool alive. Release the pool
+    // lock before switching pools, and never revisit a published task.
+    size_t i = 0;
+    while (i < count) {
+        sl_task *task = tickets[i];
+        scheduler *pool = task->pool;
+        pthread_mutex_lock(&pool->lock);
+        for (; i < count; ++i) {
+            task = tickets[i];
+            if (task->pool != pool) break;
+            if (wake(task)) enqueue_locked(task);
+        }
+        pthread_mutex_unlock(&pool->lock);
+    }
 }
 
 static void wake_event(sl_event_waiter *waiter) {
     sl_task *task = waiter->context;
-    scheduler *pool = task->pool;
-    pthread_mutex_lock(&pool->lock);
-    wake(task);
-    pthread_mutex_unlock(&pool->lock);
+    if (wake(task)) publish(task);
 }
 
 static sl_event_waiter *task_waiter(resumable_task *frame) {
@@ -293,12 +404,16 @@ static void finish(sl_task *task, sl_task_stack *stack) {
     } else {
         ++pool->direct_jobs;
     }
+    pool->event_parks += task->event_parks;
+    pool->wakes += task->wakes;
     ++pool->completed;
     --pool->live;
     if (--target->pending == 0 && target->waiter) {
         --pool->waiting_for_join;
-        wake(target->waiter);
+        sl_task *parent = target->waiter;
         target->waiter = NULL;
+        // The parent may release the scope as soon as it resumes.
+        if (wake(parent)) enqueue_locked(parent);
     }
     check_progress(pool);
     if (!pool->live)
@@ -316,20 +431,16 @@ static void run_direct(direct_job *job) {
     sl_restore_fp(&saved);
 }
 
-// The gate only calls this on the worker stack after the task spends its
-// budget. It restores the task stack before suspending the continuation.
+// Claim the next turn before offering the current task to other workers.
+// A pinned task on another worker cannot cause an empty rotation.
 static sl_task_stack *poll_budget(void) {
     resumable_task *frame = current_frame();
     frame->stack.budget = SL_CALL_BUDGET;
-    scheduler *pool = running->pool;
-    pthread_mutex_lock(&pool->lock);
-    bool rotate = eligible(executor)->head != NULL;
-    if (rotate) {
-        running->state = RESCHEDULE;
-        ++pool->budget_yields;
-    }
-    pthread_mutex_unlock(&pool->lock);
-    return rotate ? &frame->stack : NULL;
+    executor->reserved = find_work(executor);
+    if (!executor->reserved) return NULL;
+    ++executor->budget_yields;
+    atomic_store_explicit(&running->state, RESCHEDULE, memory_order_relaxed);
+    return &frame->stack;
 }
 
 static void *worker_loop(void *arg) {
@@ -430,12 +541,14 @@ static size_t worker_count(void) {
 }
 
 void sl_run_root(void *out, void *env, void **args, sl_func entry) {
-    scheduler pool = { .count = worker_count() };
+    const char *stats = getenv("SOME_SCHEDULER_STATS");
+    scheduler pool = { .count = worker_count(), .collect_stats = stats && !strcmp(stats, "1") };
     checked(pthread_mutex_init(&pool.lock, NULL));
     pool.workers = allocate(pool.count, sizeof(*pool.workers));
     for (size_t i = 0; i < pool.count; ++i) {
         worker *w = &pool.workers[i];
         w->pool = &pool;
+        checked(pthread_mutex_init(&w->queue_lock, NULL));
         checked(pthread_cond_init(&w->has_work, NULL));
     }
     sl_task *root = start(&pool, new_task(entry, out, env, args, 0, false), NULL);
@@ -447,13 +560,16 @@ void sl_run_root(void *out, void *env, void **args, sl_func entry) {
         checked(pthread_create(&w->thread, &attr, worker_loop, w));
     }
     pthread_attr_destroy(&attr);
+    // A thief can still consult a peer's queue after that peer has exited.
+    for (size_t i = 0; i < pool.count; ++i)
+        checked(pthread_join(pool.workers[i].thread, NULL));
     for (size_t i = 0; i < pool.count; ++i) {
         worker *w = &pool.workers[i];
-        checked(pthread_join(w->thread, NULL));
+        pool.budget_yields += w->budget_yields;
         checked(pthread_cond_destroy(&w->has_work));
+        checked(pthread_mutex_destroy(&w->queue_lock));
     }
-    const char *stats = getenv("SOME_SCHEDULER_STATS");
-    if (stats && strcmp(stats, "1") == 0)
+    if (pool.collect_stats)
         fprintf(stderr, "some-lang scheduler workers=%zu created=%" PRIu64
                 " completed=%" PRIu64 " parks=%" PRIu64 " wakes=%" PRIu64
                 " peak_queue=%zu growths=%" PRIu64 " worker_calls=%" PRIu64 " max_segment_bytes=%zu"
