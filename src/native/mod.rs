@@ -215,7 +215,7 @@ fn prepare(
     } else {
         "program.o"
     });
-    let adapters = ffi::adapters_for(checked, |_| true)?;
+    let adapters = ffi::adapters_for(checked, target)?;
     let (bitcode, shims) = compile_shims(dir, adapters, target, options, inputs)?;
     let gates = artifact::write(checked, target, options, &module, bitcode.as_deref())?;
     if options.emit_llvm {
@@ -272,6 +272,7 @@ fn compile_shims(
     )?;
     let bitcode = if let Some(adapters) = adapters {
         write("rt.h", include_str!("rt.h"))?;
+        write("foreign.h", include_str!("foreign.h"))?;
         let source = write("adapters.c", &adapters.source)?;
         let bc = dir.join("adapters.bc");
         run_tool(

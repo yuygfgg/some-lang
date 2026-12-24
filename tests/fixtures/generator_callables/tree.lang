@@ -1,0 +1,26 @@
+import /iter;
+
+enum Tree { Leaf(fn() -> i64), Branch(Array<Tree>) }
+
+fn gather(tree: Tree, out: &mut Array<fn() -> i64>) -> void {
+    match (move tree) {
+        Tree::Leaf(f) => push(out, move f),
+        Tree::Branch(children) => {
+            for (child in move children) { gather(move child, out); }
+        },
+    }
+}
+
+gen trees() -> Tree {
+    yield Tree::Leaf(|| 42);
+}
+
+fn main() -> void {
+    let @xs = array::<fn() -> i64>();
+    gather(Tree::Branch(trees().collect()), &mut xs);
+    if (len(&xs[..]) != 1) { abort(); }
+    for (action in move xs) {
+        let @fire = move action;
+        if (fire() != 42) { abort(); }
+    }
+}

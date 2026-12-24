@@ -258,6 +258,15 @@ use `SA_ONSTACK` throughout the worker's lifetime. Exception propagation across
 stacklets and third-party sanitizers are outside the supported configuration. A synchronous C callback
 must return to its C caller without parking.
 
+On some macOS arm64 systems, `longjmp` can set `SS_ONSTACK` on a normal
+thread stack. The kernel then delivers the next signal on the interrupted
+stack, which can be a small task stack. The [FFI guard](../src/native/foreign.c)
+checks the flag when an external call returns and when C enters a callback.
+The native gate keeps the call and the check on the OS stack. The interpreter
+host runs the same check on its own threads. See the
+[Qt probe](../tests/fixtures/qt_signal_stack/README.md) for the system
+behavior and the regression test.
+
 **Verification**
 
 ```sh
@@ -326,8 +335,11 @@ appends functions. It checks possible implementations separately to determine
 which captures can actually exist. For enum elements, a payload is absent
 only if every possible member excludes it. A write through a dynamic index
 can introduce a new payload while leaving earlier loans on other elements.
-See the [callable](../tests/callable_families.rs) and
-[variant](../tests/analysis_member_variants.rs) tests.
+When a child array has the same recursive type as its parent, both arrays
+use the same member paths. A leaf action keeps its captures across each
+level. See the [callable](../tests/callable_families.rs),
+[variant](../tests/analysis_member_variants.rs), and
+[recursive tree](../tests/fixtures/generator_callables/recursive.lang) tests.
 
 [Point histories](../src/analysis/point_states.rs) store changes within a
 block. A block entry can also share a common immutable base with other
@@ -586,6 +598,11 @@ static frame states instead of joining every suspension exit at a resume:
   own child loans from the persistent summary, and installs only the selected
   state's facts. Distinct yield states are not joined with each other; exits that
   share one state are joined within that state.
+- When a generator yields a closure, the checker maps the implementation and
+  its captures to the matching field of `Option::Some`. The checker uses the
+  instantiated generator layout for generic arguments. A captured borrow
+  can still prevent the next resume. The [yielded closure tests](../tests/fixtures/generator_callables/README.md)
+  cover direct calls and calls after collection.
 - Two frames of the same generator can stop at different yields. Each frame
   records the origin of its own saved borrows. Moving a box or a containing
   record transfers the frame state along the same field path. Resuming or

@@ -17,6 +17,9 @@ application and widget code should run on both systems without a web view.
 The GUI packages do not exist yet. The names below describe the design.
 [Prototype results](#prototype-results) distinguish the experiments from
 features available in this repository.
+The [GUI core proposal](gui-core.md) explores a GPUI-style API, custom
+elements and compositing with one interactive screen. Its choices are open
+for review.
 
 [Composition](#compose-views) · [State and identity](#state-and-identity) ·
 [Threads](#threads-and-lifetimes) · [Backend](#platform-boundary) ·

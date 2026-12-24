@@ -3,6 +3,7 @@
 // same thread. Private waits can release a lane while a request is pending.
 #include "host.h"
 #include "process.h"
+#include "foreign.h"
 #include "events.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -110,6 +111,7 @@ static void invoke(command *cmd) {
     if (cmd->kind != CALL)
         _Exit(4);
     sl_host_invoke(cmd->body, cmd->args, &cmd->result);
+    sl_check_signal_stack();
     fflush(stdout);
     pthread_mutex_lock(&output_lock);
     put(CALL);
@@ -137,6 +139,7 @@ void sl_host_callback(sl_host_arg *arg, size_t count, const sl_host_arg *values,
                       void *out, size_t size) {
     if (!current)
         _Exit(4);
+    sl_check_signal_stack();
     fflush(stdout);
     pthread_mutex_lock(&output_lock);
     put(CALLBACK);

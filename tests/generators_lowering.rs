@@ -450,18 +450,20 @@ fn resume_of_a_non_generator_is_rejected() {
 
 #[test]
 fn yield_operand_must_match_the_declared_yielded_type() {
-    let text = "gen bad() -> i64 {\n\
-        yield true;\n\
-    }\n\
-    fn main() -> void {}\n";
-    let diagnostics = compile(text).expect_err("mismatched yield must be rejected");
-    assert_no_internal_defects(&diagnostics);
-    assert!(
-        type_diagnostics(&diagnostics)
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("type mismatch")),
-        "{diagnostics:?}"
-    );
+    for generator in [
+        "gen bad() -> i64 { yield true; }",
+        "gen bad() -> (fn() -> i64, i64) { let pair = (|| true, 0); yield move pair; }",
+    ] {
+        let text = format!("{generator}\nfn main() -> void {{}}");
+        let diagnostics = compile(&text).expect_err("mismatched yield must be rejected");
+        assert_no_internal_defects(&diagnostics);
+        assert!(
+            type_diagnostics(&diagnostics)
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("type mismatch")),
+            "{diagnostics:?}"
+        );
+    }
 }
 
 #[test]

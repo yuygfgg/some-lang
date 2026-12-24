@@ -4,6 +4,90 @@ use some_lang::driver::{check_main, compile_source};
 #[path = "support/native.rs"]
 mod native;
 
+fn check_yielded_callable(source: &str) {
+    let program = compile_source("yielded_callable.lang", source).unwrap();
+    let checked = check_main(program, &AnalysisLimits::default()).unwrap();
+    native::expect(&checked, &[false, true], 0, b"");
+}
+
+#[test]
+fn yielding_a_closure_expression_uses_the_declared_signature() {
+    check_yielded_callable(include_str!(
+        "fixtures/generator_callables/direct_yield.lang"
+    ));
+}
+
+#[test]
+fn next_preserves_the_yielded_callable() {
+    check_yielded_callable(include_str!("fixtures/generator_callables/next_call.lang"));
+}
+
+#[test]
+fn collected_trees_preserve_their_leaf_actions() {
+    check_yielded_callable(include_str!("fixtures/generator_callables/tree.lang"));
+}
+
+#[test]
+fn collected_trees_preserve_their_leaf_captures() {
+    let source = include_str!("fixtures/generator_callables/tree.lang").replace(
+        "yield Tree::Leaf(|| 42);",
+        "let value = 42; yield Tree::Leaf(|| value);",
+    );
+    check_yielded_callable(&source);
+    check_yielded_callable(
+        &source.replace("trees().collect()", "[Tree::Leaf(|| with (n = 42) n)]"),
+    );
+}
+
+#[test]
+fn recursive_arrays_preserve_each_action_across_empty_branches() {
+    check_yielded_callable(include_str!("fixtures/generator_callables/recursive.lang"));
+}
+
+#[test]
+fn generic_yield_preserves_the_concrete_callback_environment() {
+    check_yielded_callable(
+        r#"
+        gen relay<T>(item: T) -> T { yield move item; }
+        fn main() -> void {
+            let n = 42;
+            let action: fn() -> i64 = || n;
+            let @g = relay(move action);
+            match (g.next()) {
+                Option::Some(f) => { if (f() != 42) { abort(); } },
+                Option::None => abort(),
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn yielded_tuple_keeps_each_callback_with_its_captures() {
+    check_yielded_callable(
+        r#"
+        gen actions() -> (fn() -> i64, fn(i64) -> i64) {
+            let start = 40;
+            let delta = 2;
+            yield (|| start, |x| x + delta);
+            let pair = (|| start, |x| x + delta);
+            yield move pair;
+        }
+        fn main() -> void {
+            let @g = actions();
+            for (i in 0..2) {
+                match (g.next()) {
+                    Option::Some((get, add)) => {
+                        if (add(get()) != 42) { abort(); }
+                    },
+                    Option::None => abort(),
+                }
+            }
+        }
+        "#,
+    );
+}
+
 #[test]
 fn generic_callbacks_across_two_yields_preserve_frame_drop_order() {
     let source = include_str!("support/higher_order_generator.lang");

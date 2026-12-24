@@ -1,0 +1,7 @@
+extern "C" fn qt_probe() -> void;
+extern "C" fn qt_stack_ready() -> bool;
+
+fn main() -> void {
+    unsafe { qt_probe(); }
+    if (!unsafe { qt_stack_ready() }) { abort(); }
+}

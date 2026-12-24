@@ -204,8 +204,8 @@ impl fmt::Display for CheckedStep {
 /// The state is the body state at the suspension point, before the yielded
 /// operand is moved outward. `yielded_slot` names the prepared body slot that
 /// carries the yielded value, when the operand was a local. Callers use it to
-/// project the yielded value's loans, targets, and address requirements onto
-/// their per-resume child loan.
+/// map the value and its captures to the caller and to check which loans
+/// still depend on the frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrameSuspension {
     /// The body state at the suspension point.
@@ -11561,6 +11561,44 @@ fn transfer_erased_capture(
     may.extend(projected);
 }
 
+/// A yield moves the value into the caller's Some payload. Match each
+/// implementation and its captures by the same paths as an ordinary return.
+pub(super) fn move_yielded_value(
+    generator: &ContextShape,
+    source: SlotId,
+    caller: &ContextShape,
+    payload: SlotId,
+    may: &mut MaySet,
+    must: &mut MustSet,
+) {
+    let pairs = super::boundary::value_pairs(generator, source, caller, payload);
+    // Several array members can share one destination. Exclude a variant
+    // only if every source excludes it, before moving any ancestor.
+    let mut inactive = BTreeMap::new();
+    for &(from, to) in &pairs {
+        if caller.summary_owner(to).is_some() {
+            *inactive.entry(to).or_insert(true) &= inactive_payload(generator, must, from);
+        }
+    }
+    for (from, to) in pairs {
+        if generator.is_env_field(from) {
+            move_capture(may, must, from, to);
+        } else {
+            if must.remove(&MustFact::InactivePayload(from)) {
+                must.insert(MustFact::InactivePayload(to));
+            }
+            transfer_holder_facts(may, must, from, to);
+        }
+    }
+    for (slot, absent) in inactive {
+        if absent {
+            must.insert(MustFact::InactivePayload(slot));
+        } else {
+            must.remove(&MustFact::InactivePayload(slot));
+        }
+    }
+}
+
 fn transfer_env_fields(
     shape: &ContextShape,
     source: SlotId,
@@ -11605,29 +11643,26 @@ fn transfer_env_fields(
                 vacate_source,
             );
         }
-        if must.contains(&MustFact::CaptureReady(source_field)) {
-            must.insert(MustFact::CaptureReady(destination_field));
-        } else {
-            must.remove(&MustFact::CaptureReady(destination_field));
-        }
         if vacate_source {
             move_field_tree(shape, may, must, source_field, destination_field);
-            transfer_holder_facts(may, must, source_field, destination_field);
-            transfer_must_slot(must, source_field, destination_field);
-            consume_slot_facts(may, must, source_field);
-            if shape.summary_owner(source_field).is_none() {
-                must.insert(MustFact::vacant(source_field));
-            }
+            // Moving the owner clears its environment. Marking its fields
+            // vacant would poison a later closure with fewer captures.
+            move_capture(may, must, source_field, destination_field);
         } else {
             copy_field_tree(shape, may, must, source_field, destination_field);
             copy_holder_facts(may, source_field, destination_field);
-            copy_must_slot(must, source_field, destination_field);
+            copy_capture_state(must, source_field, destination_field);
         }
         install_field_storage(shape, must, destination_field);
     }
 }
 
-fn copy_must_slot(must: &mut MustSet, source: SlotId, destination: SlotId) {
+fn copy_capture_state(must: &mut MustSet, source: SlotId, destination: SlotId) {
+    if must.contains(&MustFact::CaptureReady(source)) {
+        must.insert(MustFact::CaptureReady(destination));
+    } else {
+        must.remove(&MustFact::CaptureReady(destination));
+    }
     if must.contains(&MustFact::InactivePayload(source)) {
         must.insert(MustFact::InactivePayload(destination));
     } else {
@@ -11665,43 +11700,11 @@ fn copy_must_slot(must: &mut MustSet, source: SlotId, destination: SlotId) {
     }
 }
 
-fn transfer_must_slot(must: &mut MustSet, source: SlotId, destination: SlotId) {
+fn move_capture(may: &mut MaySet, must: &mut MustSet, source: SlotId, destination: SlotId) {
+    transfer_holder_facts(may, must, source, destination);
     move_enrollments(must, source, destination);
-    if must.remove(&MustFact::InactivePayload(source)) {
-        must.insert(MustFact::InactivePayload(destination));
-    } else {
-        must.remove(&MustFact::InactivePayload(destination));
-    }
-    let full = must.remove(&MustFact::full(source));
-    let completed = must.remove(&MustFact::FrameCompleted(source));
-    let owns = must.remove(&MustFact::owns(source));
-    let controls = must.remove(&MustFact::controls_package(source));
-    let read = must.remove(&MustFact::can_read(source));
-    let write = must.remove(&MustFact::can_write(source));
-    let vacant = must.remove(&MustFact::vacant(source));
-
-    if full {
-        must.insert(MustFact::full(destination));
-        must.remove(&MustFact::vacant(destination));
-    }
-    if completed {
-        must.insert(MustFact::FrameCompleted(destination));
-    }
-    if owns {
-        must.insert(MustFact::owns(destination));
-    }
-    if controls {
-        must.insert(MustFact::controls_package(destination));
-    }
-    if read {
-        must.insert(MustFact::can_read(destination));
-    }
-    if write {
-        must.insert(MustFact::can_write(destination));
-    }
-    if vacant && !full {
-        must.insert(MustFact::vacant(destination));
-    }
+    copy_capture_state(must, source, destination);
+    consume_slot_facts(may, must, source);
 }
 
 /// Restoring a frame that uses only an external lender is safe between yields.

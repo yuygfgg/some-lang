@@ -1,0 +1,8 @@
+gen actions() -> fn() -> i64 {
+    yield || 42;
+}
+
+fn main() -> void {
+    let @g = actions();
+    let _ = next(&mut g);
+}

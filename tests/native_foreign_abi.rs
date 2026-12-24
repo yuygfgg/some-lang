@@ -18,6 +18,68 @@ fn expect_binding(source: &str, c_source: &str, status: i32, expected: &[u8]) {
     native::expect_with_inputs(&checked, &inputs, &[false, true], status, expected);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn foreign_longjmp_preserves_signal_delivery_on_return_and_callback() {
+    expect_binding(
+        r#"
+        extern "C" fn jump() -> void;
+        extern "C" fn delivered() -> bool no_park;
+        extern "C" fn nested(check: fn() -> bool) -> bool no_park model { check() }
+        fn verify() -> void {
+            unsafe { jump(); }
+            if (!unsafe { delivered() }) { abort(); }
+            if (!unsafe { nested(|| unsafe { delivered() }) }) { abort(); }
+        }
+        fn main() -> void {
+            verify();
+            join(spawn(|| verify()));
+        }
+        "#,
+        r#"
+        #include <setjmp.h>
+        #include <signal.h>
+        #include <string.h>
+
+        // Some Darwin arm64 releases restore SS_ONSTACK from bytes that
+        // setjmp left untouched. The initial contents must have no effect.
+        void jump(void) {
+            jmp_buf env;
+            memset(env, 1, sizeof env);
+            if (!setjmp(env)) longjmp(env, 1);
+        }
+
+        _Bool nested(_Bool (*check)(void *), void *ctx) {
+            jump();
+            _Bool result = check(ctx);
+            jump();
+            return result;
+        }
+
+        static stack_t alt;
+        static volatile sig_atomic_t on_stack;
+        static void handler(int signo) {
+            char local;
+            on_stack = (uintptr_t)&local - (uintptr_t)alt.ss_sp < alt.ss_size;
+        }
+
+        _Bool delivered(void) {
+            if (sigaltstack(NULL, &alt) || (alt.ss_flags & SS_ONSTACK)) return 0;
+            // The interpreter host uses ordinary OS stacks.
+            if (alt.ss_flags & SS_DISABLE) return 1;
+            struct sigaction old, sa = { .sa_handler = handler, .sa_flags = SA_ONSTACK };
+            sigemptyset(&sa.sa_mask);
+            if (sigaction(SIGUSR1, &sa, &old)) return 0;
+            on_stack = 0;
+            int error = raise(SIGUSR1);
+            return !sigaction(SIGUSR1, &old, NULL) && !error && on_stack;
+        }
+        "#,
+        0,
+        b"",
+    );
+}
+
 #[test]
 fn c_calls_a_capturing_closure_and_preserves_scalar_bits_at_both_optimization_levels() {
     expect_binding(

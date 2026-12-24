@@ -1,0 +1,12 @@
+gen actions() -> fn() -> i64 {
+    let action: fn() -> i64 = || 42;
+    yield move action;
+}
+
+fn main() -> void {
+    let @g = actions();
+    match (next(&mut g)) {
+        Option::Some(f) => { if (f() != 42) { abort(); } },
+        Option::None => abort(),
+    }
+}

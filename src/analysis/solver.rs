@@ -23,7 +23,7 @@ use crate::analysis::prepare::{
     prepare_body_shape_with_constants, ActivationLayouts, PrepareError, PreparedBodyShape,
     PreparedBodyShapeTable,
 };
-use crate::analysis::shape::{ContextShape, FrameValueSchema, ResultExit};
+use crate::analysis::shape::{ContextShape, FieldStep, FrameValueSchema, ResultExit};
 use crate::analysis::state::{AbstractState, BaseState};
 use crate::analysis::transfer::{
     diagnostics, transfer_intrinsic_call, transfer_operation, transfer_operation_in_context,
@@ -2448,13 +2448,16 @@ impl<'a> ProgramSolver<'a> {
                 Some(point),
             ));
         };
-        let Some(callee) = self.prepared.get(generator).cloned() else {
+        let Some(mut callee) = self.prepared.get(generator).cloned() else {
             return Err(self.internal(
                 "generator constructor has no prepared shape",
                 generator,
                 Some(point),
             ));
         };
+        // Map arguments into the same capture and field slots that the body
+        // will use when the caller resumes this frame.
+        callee.shape = self.shape_for_body(generator, type_arguments)?;
         let Some(internal) = callee.generator_internal_loan() else {
             return Err(self.internal(
                 "generator body has no reserved internal loan",
@@ -2505,10 +2508,9 @@ impl<'a> ProgramSolver<'a> {
                 return Ok(());
             }
         };
-        let canonical_args = type_arguments.to_vec();
-        let generator_shape = self.shape_for_body(generator, &canonical_args)?;
+        let generator_shape = callee.shape;
         let callee_context = {
-            let key = ContextKey::new(generator, canonical_args, callee_entry.clone());
+            let key = ContextKey::new(generator, type_arguments.to_vec(), callee_entry.clone());
             let (callee_context, created) = self
                 .contexts
                 .intern(key)
@@ -2682,6 +2684,9 @@ impl<'a> ProgramSolver<'a> {
             .and_then(|place| body.local_type(place.base))
             .and_then(|ty| option_variants_for_type(self.types, self.definitions, *ty));
         let option_position = caller_shape.variant_position_for_slot(destination_slot);
+        let payload = option_variants.and_then(|(some, _)| {
+            caller_shape.field_child(destination_slot, FieldStep::VariantPayload(some, 0))
+        });
         self.generator_sites
             .entry(generator)
             .or_default()
@@ -2851,6 +2856,9 @@ impl<'a> ProgramSolver<'a> {
             return Ok(());
         }
         let generator_body = self.bodies.get(&generator);
+        // The constructor's generic substitution can add fields and captures
+        // that the caller's static frame schema does not contain.
+        let (local_slots, local_storage) = callee_frame_role_sets(&generator_shape);
 
         let mut output = AbstractState::new();
         for (key, base) in input.iter() {
@@ -2865,20 +2873,6 @@ impl<'a> ProgramSolver<'a> {
                 .frame_value(frame_slot)
                 .or_else(|| caller_shape.frame_value_owner(frame_slot))
                 .cloned();
-            // Body-local roles come from the prepared generator frame, not
-            // from the caller shape's merged foreign field schema. A foreign
-            // slot with the same identity is not a frame child and must not
-            // turn an external lender into a frame self-borrow.
-            let (local_slots, local_storage): (
-                BTreeSet<SlotId>,
-                BTreeSet<crate::ids::StorageRoleId>,
-            ) = match frame_schema.as_ref() {
-                Some(schema) => (
-                    schema.child_slots.iter().copied().collect(),
-                    schema.child_storage.iter().copied().collect(),
-                ),
-                None => callee_frame_role_sets(&generator_shape),
-            };
             let frame_storage = caller_shape.frame_storage_roles(frame_slot).to_vec();
             let frame_child_storage: Vec<crate::ids::StorageRoleId> = frame_schema
                 .as_ref()
@@ -3226,6 +3220,16 @@ impl<'a> ProgramSolver<'a> {
                     &local_storage,
                 ));
                 if let Some(slot) = suspension.yielded_slot {
+                    if let Some(payload) = payload {
+                        super::transfer::move_yielded_value(
+                            &generator_shape,
+                            slot,
+                            &caller_shape,
+                            payload,
+                            &mut some_may,
+                            &mut some_must,
+                        );
+                    }
                     super::transfer::consume_slot_facts(&mut some_may, &mut some_must, slot);
                     some_must.insert(MustFact::vacant(slot));
                 }
@@ -4125,25 +4129,28 @@ fn yielded_dependency_facts(
     local_slots: &BTreeSet<SlotId>,
 ) -> YieldProjection {
     let mut output = YieldProjection::default();
-    let Some(slot) = suspension.yielded_slot else {
-        return output;
-    };
-    let mut holders = BTreeSet::from([slot]);
-    holders.extend(shape.field_descendants(slot));
+    let holders = value_slots(shape, suspension.yielded_slot);
     for may in suspension.state.iter().filter_map(|(_, base)| base.may()) {
-        let loans: BTreeSet<_> = may
-            .iter()
-            .filter_map(|fact| match fact {
-                MayFact::HeldBy(loan, holder, _) if holders.contains(holder) => Some(*loan),
-                _ => None,
-            })
-            .collect();
+        let mut loans = BTreeSet::new();
+        for &fact in may {
+            let MayFact::HeldBy(loan, holder, _) = fact else {
+                continue;
+            };
+            if !holders.contains(&holder) {
+                continue;
+            }
+            loans.insert(loan);
+            output.facts.insert(MayFact::live_loan(loan));
+            // The callable needs its actual capture at dispatch. Keep that
+            // holder until move_yielded_value maps it to the caller.
+            if shape.is_env_field(holder) {
+                output.facts.insert(fact);
+            } else {
+                output.facts.insert(MayFact::held_by(loan, destination));
+            }
+        }
         if loans.is_empty() {
             continue;
-        }
-        for &loan in &loans {
-            output.facts.insert(MayFact::live_loan(loan));
-            output.facts.insert(MayFact::held_by(loan, destination));
         }
         let mut grants = loans.clone();
         super::transfer::include_parent_loans(may, &mut grants);
@@ -4357,11 +4364,7 @@ fn frame_state_may(
     local_storage: &BTreeSet<crate::ids::StorageRoleId>,
     frame_schema: Option<&FrameValueSchema>,
 ) -> BTreeSet<MayFact> {
-    let mut yielded_slots = BTreeSet::new();
-    if let Some(slot) = yielded_slot {
-        yielded_slots.insert(slot);
-        yielded_slots.extend(generator_shape.field_descendants(slot));
-    }
+    let yielded_slots = value_slots(generator_shape, yielded_slot);
     let mut yielded_loans = BTreeSet::new();
     for (_, base) in state.iter() {
         let Some(may) = base.may() else {
@@ -4395,7 +4398,9 @@ fn frame_state_may(
             // A sibling resume replaces the body-local facts. Keep the
             // callback's identity with the frame that will drop its captures.
             if let MayFact::Implementation(slot, id) = *fact {
-                if generator_shape.callable_locals.contains_key(&slot) {
+                if generator_shape.callable_locals.contains_key(&slot)
+                    && !yielded_slots.contains(&slot)
+                {
                     output.insert(MayFact::depends(
                         frame_slot,
                         DependencyTarget::FrameCallback(slot, id),
@@ -4585,7 +4590,8 @@ fn frame_state_must(
                 MustFact::FieldVacant(slot) if local_slots.contains(&slot) => {
                     Some(MustFact::FieldVacant(slot))
                 }
-                MustFact::InactivePayload(slot)
+                MustFact::CaptureReady(slot)
+                | MustFact::InactivePayload(slot)
                 | MustFact::VacantPayload(slot, _)
                 | MustFact::Enrolled(slot, _, _)
                     if local_slots.contains(&slot) =>
@@ -4975,21 +4981,27 @@ fn surviving_outward_child_loan(
     })
 }
 
+/// Follow structural fields and closure captures. A nested generator owns
+/// its own body slots, even when its frame is a field of this value.
+fn value_slots(shape: &ContextShape, roots: impl IntoIterator<Item = SlotId>) -> BTreeSet<SlotId> {
+    let mut slots = BTreeSet::new();
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    while let Some(slot) = pending.pop() {
+        if slots.insert(slot) {
+            pending.extend(shape.field_children(slot));
+            pending.extend(shape.env_field_slots(slot));
+        }
+    }
+    slots
+}
+
 /// Every prepared slot and storage role belonging to one callee body.
 fn callee_frame_role_sets(
     shape: &ContextShape,
 ) -> (BTreeSet<SlotId>, BTreeSet<crate::ids::StorageRoleId>) {
-    let mut slots: BTreeSet<SlotId> = shape.direct_locals().values().copied().collect();
-    for (base, children) in shape.field_children_map() {
-        slots.insert(*base);
-        slots.extend(children.iter().copied());
-    }
-    for slot in shape.element_slots().values() {
-        slots.insert(*slot);
-    }
-    for fields in shape.env_fields().values() {
-        slots.extend(fields.iter().copied());
-    }
+    // Start at the body's own locals. The shared schema also contains
+    // fields of borrowed arguments that belong to other activations.
+    let slots = value_slots(shape, shape.direct_locals().values().copied());
     let storage = slots
         .iter()
         .flat_map(|slot| shape.footprint(*slot).iter().copied())

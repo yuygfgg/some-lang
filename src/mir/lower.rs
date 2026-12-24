@@ -1900,21 +1900,15 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return;
         }
         self.inference
-            .generator_yield(value.ty.clone(), yielded_ty, span);
-
-        let operand = match value.operand {
-            Operand::Local(_) => value.operand,
-            Operand::Constant(constant) => {
-                let (local, destination) = self.new_temp(value.ty.clone(), span);
-                self.builder.emit_concrete(
-                    span,
-                    OperationKind::Constant {
-                        value: constant,
-                        destination,
-                    },
-                );
-                Operand::Local(local)
-            }
+            .generator_yield(value.ty.clone(), yielded_ty.clone(), span);
+        // Suspend requires the exact declared type. A store also converts
+        // concrete closures nested inside an aggregate to their signatures.
+        let local = if self.inference.resolve_term(&value.ty) == yielded_ty {
+            self.value_local(value, span)
+        } else {
+            let (local, _) = self.new_temp(yielded_ty, span);
+            self.write_to_local(local, value, span);
+            local
         };
 
         let continuation = self.builder.alloc_block(span);
@@ -1928,7 +1922,7 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         self.builder.terminate(
             span,
             TerminatorKind::Suspend {
-                yielded: operand,
+                yielded: Operand::Local(local),
                 state,
                 continuation,
             },
@@ -6331,20 +6325,26 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             return self.lower_unit(span, expected);
         }
         let expectations = self.tuple_expectations(&expected, elements.len(), span);
-        let mut values = Vec::with_capacity(elements.len());
+        let mut fields = Vec::with_capacity(elements.len());
         let mut element_terms = Vec::with_capacity(elements.len());
         let mut saw_never = false;
         for (element, expectation) in elements.iter().zip(expectations) {
             let value = self.lower_expr_value(element, expectation.clone());
-            let element_ty = if self.is_never_term(&value.ty) {
+            if self.is_never_term(&value.ty) {
                 saw_never = true;
-                expectation
             } else {
-                value.ty.clone()
-            };
-            element_terms.push(element_ty);
+                // A closure can defer its contextual check until this
+                // component has a type. Bind it even for an inferred tuple.
+                self.inference.equalize(
+                    value.ty.clone(),
+                    expectation,
+                    element.span,
+                    ExpectedSource::Contextual,
+                );
+            }
+            element_terms.push(value.ty);
             self.hold_operand(value.operand);
-            values.push(value);
+            fields.push(value.operand);
         }
         if saw_never {
             return self.stop_with_never(span);
@@ -6357,7 +6357,6 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
             ExpectedSource::Contextual,
         );
         let (local, destination) = self.new_temp(result_ty.clone(), span);
-        let fields = values.into_iter().map(|value| value.operand).collect();
         match self.concrete_tuple(&element_terms) {
             Some(kind) => {
                 self.builder.emit_concrete(
@@ -6393,26 +6392,18 @@ impl<'a, 'd> LoweringContext<'a, 'd> {
         length: usize,
         span: Span,
     ) -> Vec<TypeTerm> {
-        match expected {
-            TypeTerm::Tuple(elements) if elements.len() == length => elements.clone(),
-            TypeTerm::Resolved(id) => {
-                if let Some(TypeKind::Tuple(elements)) = self.types.get(*id) {
-                    if elements.len() == length {
-                        let elements = elements.clone();
-                        return elements
-                            .into_iter()
-                            .map(|element| TypeTerm::from_type(element, self.types))
-                            .collect();
-                    }
-                }
-                (0..length)
-                    .map(|_| self.fresh_var(span, "tuple component"))
-                    .collect()
+        let expected = match self.inference.resolve_term(expected) {
+            TypeTerm::Resolved(id) => TypeTerm::from_type(id, self.types),
+            term => term,
+        };
+        if let TypeTerm::Tuple(elements) = expected {
+            if elements.len() == length {
+                return elements;
             }
-            _ => (0..length)
-                .map(|_| self.fresh_var(span, "tuple component"))
-                .collect(),
         }
+        (0..length)
+            .map(|_| self.fresh_var(span, "tuple component"))
+            .collect()
     }
 
     fn concrete_tuple(&mut self, elements: &[TypeTerm]) -> Option<AggregateKind> {

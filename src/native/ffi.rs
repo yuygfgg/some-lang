@@ -238,9 +238,21 @@ pub(crate) fn callback_signature(
 #[cfg(feature = "native")]
 pub(crate) fn adapters_for(
     checked: &CheckedProgram,
-    reachable: impl Fn(BodyId) -> bool,
+    target: super::NativeTarget,
 ) -> Result<Option<AdapterSource>, String> {
-    generate(checked, reachable, "rt.h", native_adapter)
+    let adapter =
+        |source: &mut String, name: &str, binding: &ForeignBinding, sig: &ForeignSignature| {
+            if target != super::NativeTarget::DarwinArm64 || binding.runtime {
+                return native_adapter(source, name, binding, sig);
+            }
+            // Keep the call and the signal stack check on the OS stack.
+            // Private runtime bindings can suspend and must retain their own gates.
+            native_adapter(source, &format!("{name}_call"), binding, sig);
+            writeln!(source, "void {name}(void *out, void *env, void **args) {{").unwrap();
+            writeln!(source, "    sl_call_foreign(out, env, args, {name}_call);").unwrap();
+            source.push_str("}\n");
+        };
+    generate(checked, |_| true, "rt.h", adapter)
 }
 
 #[cfg(feature = "native")]
@@ -251,6 +263,7 @@ fn trampoline(source: &mut String, name: &str, parameters: &[CType], result: Opt
         callback_signature(name, parameters, result)
     )
     .unwrap();
+    source.push_str("    sl_check_signal_stack();\n");
     let args = if parameters.is_empty() {
         "NULL"
     } else {

@@ -27,11 +27,16 @@ Copy the entire directory to keep the chapters and their relative links together
   targets, the runtime, and analysis algorithms.
 - [Conformance map](conformance-map.md) connects language rules to tests
   and lists gaps in coverage.
+- [Generator regression tests](../tests/fixtures/generator_callables/README.md)
+  cover closures passed through `yield`, `next`, and `collect`.
 
 ## Library design
 
 - [Native GUI design](gui-design.md) records the view model, main-thread
   contract, proposed Qt backend and cross-platform validation plan.
+- [GUI core proposal](gui-core.md) traces one interactive surface through
+  layout, input and compositing. The [Qt signal stack probe](../tests/fixtures/qt_signal_stack/README.md)
+  checks signal delivery state after a foreign call on macOS.
 
 ## Verify a change
 

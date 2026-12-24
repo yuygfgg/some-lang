@@ -44,7 +44,7 @@ pub(in crate::analysis) fn inactive_payload(
         if must.contains(&MustFact::InactivePayload(slot)) {
             return true;
         }
-        let Some(parent) = shape.field_parent(slot) else {
+        let Some(parent) = shape.member_parent(slot) else {
             return false;
         };
         if let Some(tag) = shape
@@ -294,11 +294,12 @@ pub(super) fn transfer_erased_holders(
 ) {
     let restrictions = thread::summary(shape, may, must, source);
     for (member, summary) in pairs {
-        if must.contains(&MustFact::InactivePayload(summary))
-            && !inactive_payload(shape, must, member)
-        {
-            must.remove(&MustFact::InactivePayload(summary));
+        // An absent variant contributes no captures to the family. Its
+        // storage may still be vacant from an earlier loop iteration.
+        if inactive_payload(shape, must, member) {
+            continue;
         }
+        must.remove(&MustFact::InactivePayload(summary));
         thread::clear_restrictions(member, may);
         move_holder_facts(may, member, summary, |prior| {
             thread::retained_shared_loan(shape, source, member, destination, prior)
@@ -492,6 +493,7 @@ pub(super) fn copy_projected_member(
     for (field, summary) in shape.projected_summary_pairs(destination, shape, array, path) {
         if must.contains(&MustFact::InactivePayload(summary)) {
             must.insert(MustFact::InactivePayload(field));
+            continue;
         }
         copy_holder_facts(may, summary, field);
         transfer_env_fields(shape, summary, field, may, must, false);

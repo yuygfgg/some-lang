@@ -2653,7 +2653,7 @@ pub(super) fn enter_environment_call(
 
 /// Match an entire value across a call. Captures are positional children
 /// outside the structural field tree and can themselves contain closures.
-fn value_pairs(
+pub(super) fn value_pairs(
     source: &ContextShape,
     source_root: SlotId,
     destination: &ContextShape,

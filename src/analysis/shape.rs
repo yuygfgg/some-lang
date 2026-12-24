@@ -1111,14 +1111,29 @@ impl ContextShape {
         array: SlotId,
         prefix: &[MemberStep],
     ) -> Vec<(SlotId, SlotId)> {
+        let Some(fields) = destination.element_summaries(array) else {
+            return Vec::new();
+        };
         let mut result = Vec::new();
-        if let Some(fields) = destination.element_summaries(array) {
+        for (path, &target) in fields {
+            if let Some(tail) = path.strip_prefix(prefix) {
+                self.visit_member_sources(item, tail, &mut |source| result.push((source, target)));
+            }
+        }
+
+        // A recursive array has the same member paths at each depth. Follow
+        // the finite source layout until the next index is already erased.
+        let Some(ty) = destination.array_type(array) else {
+            return result;
+        };
+        let mut index = 0;
+        while let Some(&(source, _)) = result.get(index) {
+            index += 1;
+            if self.array_type(source) != Some(ty) {
+                continue;
+            }
             for (path, &target) in fields {
-                if let Some(tail) = path.strip_prefix(prefix) {
-                    self.visit_member_sources(item, tail, &mut |source| {
-                        result.push((source, target))
-                    });
-                }
+                self.visit_array_members(source, path, &mut |field| result.push((field, target)));
             }
         }
         result
@@ -1150,18 +1165,25 @@ impl ContextShape {
                     self.visit_member_sources(child, rest, visit);
                 }
             }
-            [MemberStep::Each, rest @ ..] => {
-                if let Some(fields) = self.element_summaries(source) {
-                    if let Some(&member) = fields.get(rest) {
-                        visit(member);
-                    }
-                } else if self.field_children(source).is_empty() && rest.is_empty() {
-                    visit(source);
-                } else {
-                    for &item in self.field_children(source) {
-                        self.visit_member_sources(item, rest, visit);
-                    }
-                }
+            [MemberStep::Each, rest @ ..] => self.visit_array_members(source, rest, visit),
+        }
+    }
+
+    fn visit_array_members(
+        &self,
+        array: SlotId,
+        path: &[MemberStep],
+        visit: &mut impl FnMut(SlotId),
+    ) {
+        if let Some(fields) = self.element_summaries(array) {
+            if let Some(&member) = fields.get(path) {
+                visit(member);
+            }
+        } else if self.field_children(array).is_empty() && path.is_empty() {
+            visit(array);
+        } else {
+            for &item in self.field_children(array) {
+                self.visit_member_sources(item, path, visit);
             }
         }
     }

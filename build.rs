@@ -274,6 +274,8 @@ fn compile_runtime(clang: &Path, target: &str, entry: &str, out: &Path) -> Resul
         "scheduler.h",
         "process.h",
         "process.c",
+        "foreign.h",
+        "foreign.c",
         "events.h",
         "events.c",
         "some_event.h",

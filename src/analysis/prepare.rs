@@ -2260,8 +2260,8 @@ struct ArrayLayout {
 }
 
 /// An array can lose every index while keeping its member fields distinct.
-/// A nested array adds one wildcard. Recursive allocation paths stop at the
-/// first repeated type and retain the residual state on the owner.
+/// A nested array adds one wildcard. At a recursive array the layout
+/// records the array path and reuses the member paths for deeper levels.
 struct MemberLayout<'a> {
     types: &'a TypeInterner,
     definitions: &'a Definitions,
@@ -2286,6 +2286,10 @@ impl<'a> MemberLayout<'a> {
             remaining: DEFAULT_MAX_INLINE_ARRAY_ELEMENTS,
         };
         layout.collect(ty)?;
+        // Tag markers are useful only when a member can hold a resource.
+        if layout.fields.values().all(Option::is_none) {
+            layout.fields.clear();
+        }
         Some(layout.fields)
     }
 
@@ -2360,6 +2364,11 @@ impl<'a> MemberLayout<'a> {
 
     fn collect(&mut self, ty: TypeId) -> Option<()> {
         if self.ancestors.contains(&ty) {
+            // Keep the path to a recursive array. Its members use the same
+            // summaries as the outer array, without growing the layout.
+            if let Some((MemberStep::Each, array)) = self.path.split_last() {
+                self.fields.entry(array.to_vec()).or_insert(None);
+            }
             return Some(());
         }
         self.remaining = self.remaining.checked_sub(1)?;

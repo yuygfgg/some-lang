@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+name = "qt_signal_stack"
+kind = "project"
+
+[project.entries]
+probe = "probe.lang"
+
+[[native.cmake]]
+path = "CMakeLists.txt"
+target = "paint"

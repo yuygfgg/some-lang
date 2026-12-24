@@ -1,4 +1,5 @@
 #pragma once
+#include "foreign.h"
 #include <stddef.h>
 #include <stdint.h>
 

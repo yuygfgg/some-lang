@@ -88,6 +88,67 @@ fn returning_a_wrapper_preserves_its_callbacks_captures() {
 }
 
 #[test]
+fn yielding_a_callable_preserves_capture_vacancy() {
+    let source = r#"
+        gen actions() -> fn() -> i64 {
+            let @take = || with (item = boxed(42)) unbox(move item);
+            yield move take;
+        }
+        fn main() -> void {
+            let @g = actions();
+            match (g.next()) {
+                Option::Some(@f) => { if (f() != 42) { abort(); } },
+                Option::None => abort(),
+            }
+        }
+    "#;
+    assert_eq!(output_of(source), b"");
+    let consumed = source.replace("yield move take;", "let _ = take(); yield move take;");
+    assert!(has_capability(
+        &reject(&consumed),
+        CapabilityCode::ConsumedCapture
+    ));
+}
+
+#[test]
+fn gathering_leaf_actions_does_not_restore_a_consumed_capture() {
+    let source = include_str!("fixtures/generator_callables/tree.lang").replace(
+        "yield Tree::Leaf(|| 42);",
+        "yield Tree::Leaf(|| with (item = boxed(42)) unbox(move item));",
+    );
+    assert_eq!(output_of(&source), b"");
+    let twice = source.replace("if (fire()", "let _ = fire(); if (fire()");
+    assert!(has_capability(
+        &reject(&twice),
+        CapabilityCode::ConsumedCapture
+    ));
+}
+
+#[test]
+fn a_yielded_closure_keeps_its_frame_borrow_until_its_last_call() {
+    let source = r#"
+        gen actions() -> fn() -> i64 {
+            let value = 42;
+            yield || with (p = &value) *p;
+        }
+        fn main() -> void {
+            let @g = actions();
+            match (g.next()) {
+                Option::Some(f) => { if (f() != 42) { abort(); } },
+                Option::None => abort(),
+            }
+            let _ = g.next();
+        }
+    "#;
+    assert_eq!(output_of(source), b"");
+    let conflict = source.replace("if (f()", "let _ = g.next(); if (f()");
+    assert!(has_capability(
+        &reject(&conflict),
+        CapabilityCode::GeneratorBorrow
+    ));
+}
+
+#[test]
 fn returning_a_wrapper_keeps_the_inner_borrow_live() {
     let source = r#"
         import /fmt/raw as out;
