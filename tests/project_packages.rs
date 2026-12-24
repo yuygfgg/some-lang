@@ -92,15 +92,21 @@ fn cpp_shims_check_private_bindings_without_importing_unrelated_c_symbols() {
     write(
         &lib,
         "private.lang",
-        r#"extern "C" fn check_flag(flag: bool, f: fn(bool) -> bool) -> bool model { f(flag) }
-        export fn answer() -> bool { unsafe { check_flag(false, |flag| !flag) } }"#,
+        r#"extern "C" struct Flag { set: bool; }
+        extern "C" fn check_flag(flag: Flag, f: fn(bool) -> bool) -> Flag model {
+            Flag { set: f(flag.set) }
+        }
+        export fn answer() -> bool {
+            let result = unsafe { check_flag(Flag { set: false }, |flag| !flag) };
+            result.set
+        }"#,
     );
     write(&lib, "CMakeLists.txt", "some_add_c_shim(bridge bridge.cpp)");
     // The prototype supplies C linkage as well as the callback signature.
     write(
         &lib,
         "bridge.cpp",
-        "bool check_flag(bool b, bool (*f)(void *, bool), void *ctx) { return f(ctx, b); }",
+        "Flag check_flag(Flag b, bool (*f)(void *, bool), void *ctx) { return Flag{f(ctx, b.set)}; }",
     );
     assert_eq!(success(cli(dir, &["run", "--c-shim", "app.c"])), b"42");
     if cfg!(feature = "native") {
@@ -110,6 +116,42 @@ fn cpp_shims_check_private_bindings_without_importing_unrelated_c_symbols() {
             b"42"
         );
     }
+}
+
+#[test]
+fn cpp_shims_reject_incompatible_record_packing_at_compile_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write(dir, "some.toml", PROJECT);
+    write(
+        dir,
+        "src/app.lang",
+        "import bridge; fn main() -> void { probe(); }",
+    );
+    let lib = dir.join("packages/bridge");
+    write(&lib, "some.toml", &format!("{LIBRARY}{NATIVE_TARGETS}"));
+    write(
+        &lib,
+        "api.lang",
+        r#"
+        extern "C" struct Record { tag: u8; value: i32; }
+        extern "C" fn consume(record: Record) -> void;
+        export fn probe() -> void { unsafe { consume(Record { tag: 1, value: 3 }); } }
+    "#,
+    );
+    write(
+        &lib,
+        "CMakeLists.txt",
+        r#"
+        some_add_c_shim(bridge bridge.cpp)
+        target_compile_options(bridge PRIVATE -fpack-struct=1)
+    "#,
+    );
+    write(&lib, "bridge.cpp", "void consume(Record record) {}");
+    let result = cli(dir, &["run"]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(error.contains("Record.value offset"), "{error}");
 }
 
 #[test]

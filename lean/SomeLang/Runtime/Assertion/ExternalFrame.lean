@@ -16,7 +16,7 @@ def ready (s : State) : Bool :=
   match s.stack, s.currentOp?, s.currentTerm? with
   | f :: _, none, some (.external decl) =>
     s.extra.ready.toList.isEmpty && f.work.isEmpty && decl.callbacks.isEmpty &&
-      decl.signature.params.all (· != .bytes true)
+      decl.signature.params.all (!·.writable) && !decl.signature.result.aggregate
   | _, _, _ => false
 
 -- Draw the ABI result and the value that the adapter installs together.
@@ -70,7 +70,8 @@ private def supply (decl : Foreign) (f : Frame) (world : FFI.World) (n : Nat) : 
   jump 1
 
 private theorem supplied {s t : State} {decl : Foreign} {f : Frame}
-    (callbacks : decl.callbacks = []) (plain : decl.signature.params.all (· != .bytes true))
+    (callbacks : decl.callbacks = []) (plain : decl.signature.params.all (!·.writable))
+    (scalar : decl.signature.result.aggregate = false)
     (move : Respond.reply decl f s.world s = .ok ((), t)) :
     ∃ n, supply decl f s.world n s = .ok ((), t) := by
   simp only [Respond.reply, Foreign.respond, supply, bind_eval, modify_eval] at move ⊢
@@ -81,13 +82,13 @@ private theorem supplied {s t : State} {decl : Foreign} {f : Frame}
   cases reply : impl.run ⟨values, f.replies, s.world.history⟩ (s.world.oracle.sample s.world.cursor) <;>
     unfold impl at reply <;> rw [reply] at move <;> try contradiction
   all_goals
-    rename_i writes
-    cases writes
-    case' cons pair rest =>
-      cases pair
-      simp only [bind_eval, Foreign.updateBuffers_readOnly plain] at move
+    rename_i writes updates
+    by_cases changed : writes ≠ [] ∨ updates ≠ []
+    · simp only [bind_eval, Foreign.updateBuffers_readOnly plain _ _ _ _ changed] at move
       contradiction
-    simp only [bind_eval, Foreign.updateBuffers_nil] at move
+    simp at changed
+    obtain ⟨rfl, rfl⟩ := changed
+    simp only [bind_eval, Foreign.updateBuffers_nil, scalar, Bool.false_eq_true, ↓reduceIte] at move
     try rw [Foreign.invoke_noCallbacks callbacks] at move; contradiction
   -- Read the return slot, then identify the admitted scalar.
   iterate 4 split at move <;> try contradiction
@@ -112,13 +113,14 @@ theorem back {body site : Nat} {s : State} {post : State → Prop}
   split at ok <;> try contradiction
   rename_i f fs decl stack op term
   simp only [Bool.and_eq_true] at ok
-  obtain ⟨⟨⟨alone, work⟩, callbacks⟩, readOnly⟩ := ok
+  obtain ⟨⟨⟨⟨alone, work⟩, callbacks⟩, readOnly⟩, scalar⟩ := ok
+  simp only [Bool.not_eq_true'] at scalar
   apply Respond.back (by simp [Respond.ready, stack, op, term, alone, work])
   apply wlp_iff.mpr
   intro t moved
   simp only [Respond.returned, stack, term] at moved
   obtain ⟨_, executed, resume⟩ := after_running moved
-  obtain ⟨n, reply⟩ := supplied (List.isEmpty_iff.mp callbacks) readOnly executed
+  obtain ⟨n, reply⟩ := supplied (List.isEmpty_iff.mp callbacks) readOnly scalar executed
   apply wlp_iff.mp (rest n)
   simp only [returned, stack, term]
   exact resume _ reply

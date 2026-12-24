@@ -73,11 +73,11 @@ pub(crate) fn compile(
     .expect("host has foreign bindings");
     adapters
         .source
-        .push_str("uint64_t sl_host_invoke(uint64_t body, sl_host_arg *args) { switch(body) {\n");
+        .push_str("void sl_host_invoke(uint64_t body, sl_host_arg *args, sl_host_arg *out) { switch(body) {\n");
     for &body in bindings.keys() {
         writeln!(
             adapters.source,
-            "case {}: return {}(args);",
+            "case {}: {}(args, out); return;",
             body.index(),
             ffi::adapter_name(body)
         )

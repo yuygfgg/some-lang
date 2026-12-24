@@ -283,7 +283,7 @@ fn check_intrinsic_types(
     diagnostics: &mut DiagnosticRecorder,
 ) {
     use crate::mir::CallTarget;
-    use crate::types::ffi::ForeignValue;
+    use crate::types::ffi::CScalar;
     use crate::types::prelude::IntrinsicKind;
     for (_, block) in body.iter_blocks() {
         let TerminatorKind::Call {
@@ -298,7 +298,7 @@ fn check_intrinsic_types(
         let foreign_type = || {
             type_arguments
                 .first()
-                .and_then(|ty| ForeignValue::from_type(*ty, types, definitions))
+                .and_then(|ty| CScalar::from_type(*ty, types, definitions))
         };
         let message = match kind {
             Some(IntrinsicKind::BitCast) => {
@@ -312,10 +312,14 @@ fn check_intrinsic_types(
                 }
                 "bit_cast requires integer or floating-point types of the same width"
             }
-            Some(IntrinsicKind::ModelUnknown) if foreign_type().is_none() => {
-                "model_unknown requires a scalar or an opaque C handle"
+            Some(IntrinsicKind::ModelUnknown)
+                if !type_arguments.first().is_some_and(|ty| {
+                    crate::types::ffi::CType::from_type(*ty, types, definitions).is_ok()
+                }) =>
+            {
+                "model_unknown requires a scalar, an opaque C handle, a C struct or a C array"
             }
-            Some(IntrinsicKind::FfiIsNull) if foreign_type() != Some(ForeignValue::Handle) => {
+            Some(IntrinsicKind::FfiIsNull) if foreign_type() != Some(CScalar::Handle) => {
                 "ffi_is_null requires an opaque C handle"
             }
             _ => continue,

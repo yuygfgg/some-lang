@@ -137,7 +137,7 @@ byte and returns 1.
 An explicit model replaces the default. For example, a body that contains
 only `model_unknown::<i32>()` would describe an unknown result and omit
 the write to `dst`. Each evaluation of `model_unknown::<T>()` supplies a
-fresh unknown value of the scalar or opaque handle type `T`.
+fresh unknown value of the scalar, handle, C struct or fixed array type `T`.
 
 The compiler supplies C prototypes to the shim, and Clang can catch many signature mismatches. The wrapper author must still compare against the C implementation to verify the actual write range, the pointer's lifetime, and whether the model covers all possible behavior.
 
@@ -163,11 +163,12 @@ the thread that created it. See [C bindings](../../../docs/syntax.md#c-bindings)
 | `usize`, `bool`, `f32`, `f64` | `size_t`, `_Bool`, `float`, `double` |
 | `extern "C" type Raw;` | A nullable `void *` with a distinct type name on the language side |
 | Returning `void` | `void` |
-| Parameter `&[u8]` | `const uint8_t *p, size_t n`, with no additional string-terminator guarantee |
-| Parameter `&mut [u8]` | `uint8_t *p, size_t n` |
+| `extern "C" struct T` | Generated typedef `T` |
+| Parameter `&T` or `&mut T` | Pointer to a const or writable object |
+| Parameter `&[T]` or `&mut [T]` | Pointer to const or writable elements and a `size_t` element count |
 | Parameter `fn(i64) -> i32` | `int32_t (*f)(void *, int64_t), void *ctx` |
 
-C code should not depend on the memory layout of some-lang structs, and external functions cannot return borrowed slices. For results of variable length, the caller can pass a destination buffer, and the C function returns the number of bytes written or an error code.
+Only structs declared with `extern "C"` expose their layout to C. External functions cannot return borrowed slices. For results of variable length, the caller can pass a destination buffer, and the C function returns the number of bytes written or an error code.
 
 ### Ranges of Lengths and Return Values
 
@@ -209,6 +210,53 @@ fn main() -> void {
 ```
 
 Run `some-lang run main.lang --c-shim prefix.c`. The loop condition compares the index with the length first and then reads the byte. For an empty slice, the first test is immediately false, and short-circuit evaluation makes the program skip the indexed access. Swapping the order of the two tests would break this guarantee.
+
+### Passing Structs
+
+Define the shared data in some-lang. The compiler generates the matching
+typedefs in `some_lang_ffi.h`. Save these files as `points.c` and `main.lang`.
+
+```c points.c
+#include "some_lang_ffi.h"
+
+Point translate(Point *points, size_t count, const Point *delta) {
+    Point last = {0};
+    for (size_t i = 0; i < count; ++i) {
+        points[i].x += delta->x;
+        points[i].y += delta->y;
+        last = points[i];
+    }
+    return last;
+}
+```
+
+```some-lang
+import /fmt as fmt;
+
+extern "C" struct Point { x: i32; y: i32; }
+extern "C" fn translate(points: &mut [Point], delta: &Point) -> Point no_park;
+
+fn main() -> void {
+    let @points = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+    let delta = Point { x: 10, y: 20 };
+    let last = unsafe { translate(&mut points[..], &delta) };
+    @(fmt::println) { "{} {}", points[0].x, last.y };
+}
+```
+
+```output
+11 24
+```
+
+Run `some-lang run main.lang --c-shim points.c`. The shim receives two
+elements. It changes both points and returns a copy of the last point.
+A native build lends the original array. The interpreter copies the changed
+elements back on return. Neither call lets C retain the borrowed pointers.
+
+A C struct can contain other C structs, scalar values, opaque handles and
+nonempty fixed arrays. The header checks the size, alignment and field
+offsets at compile time. Keep resource cleanup in a separate owner type.
+See [C structs and typed borrows](../../../docs/syntax.md#c-structs-and-typed-borrows).
 
 ## 11.3 Calling a Closure from C
 
@@ -253,7 +301,7 @@ The closure takes an exclusive borrow of `sum` when it is created. On the first 
 
 If the C library performs the second callback after the function returns, the original closure environment may already be destroyed, and `sum` may have left scope. Even storing `ctx` in a C global variable does not extend the lifetime of the data it points to.
 
-Callbacks must therefore complete synchronously and serially on the original thread. C code must not re-enter the same callback and must not retain the function pointer or context. Exceptions and `longjmp` cannot cross the call boundary. Callback parameters and return values are limited to scalars or handles, and the return type may also be `void`.
+Callbacks must therefore complete synchronously and serially on the original thread. C code must not re-enter the same callback and must not retain the function pointer or context. Exceptions and `longjmp` cannot cross the call boundary. Callbacks accept and return scalars, handles and C structs by value. A callback can also return `void`.
 
 During `f(a)`, the C frame for `visit_pair` is still on the calling thread's stack. The callback must return to that frame. Both `run` and `build` require proof that the callback and its cleanup cannot park, even if you remove `no_park` from `visit_pair`. This explains why the example accumulates into `sum` and prints afterward. Using `@(fmt::println)` inside the callback could make the task wait for I/O.
 

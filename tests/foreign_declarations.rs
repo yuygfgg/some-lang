@@ -114,7 +114,7 @@ fn invalid_unused_foreign_signatures_fail_during_declaration_checking() {
     for (decl, message) in [
         ("fn f<T>(x: T) -> T model { move x }", "generic"),
         ("fn f(x: i64) -> &i64 model { &x }", "C result"),
-        ("fn f(x: &[i32]) -> void model {}", "C parameter"),
+        ("fn f(x: &[Array<i32>]) -> void model {}", "C parameter"),
         ("fn f(x: & &[u8]) -> void model {}", "C parameter"),
         (
             "fn f(@x: fn(&i32) -> i32) -> void model {}",
@@ -123,7 +123,7 @@ fn invalid_unused_foreign_signatures_fail_during_declaration_checking() {
         ("fn main() -> void model {}", "reserved C symbol"),
         ("fn double() -> void model {}", "reserved C symbol"),
         ("fn f() -> void {}", "expected `;` or a `model` block"),
-        ("fn f(x: &[i32]) -> void;", "C parameter"),
+        ("fn f(x: &Array<i32>) -> void;", "C parameter"),
         ("fn f() -> &i64;", "C result"),
         ("fn f() -> i32 model {}", "mismatch"),
     ] {
@@ -296,4 +296,55 @@ fn a_copied_sdk_can_bind_the_runtime_and_custom_modules_keep_their_c_symbols() {
     assert!(errors
         .iter()
         .any(|e| e.message.contains("reserved C symbol `sl_std_fd_close`")));
+}
+
+#[test]
+fn c_record_layout_is_checked_even_without_a_call() {
+    for (decl, message) in [
+        ("struct Empty {}", "must have fields"),
+        ("struct Generic<T> { x: T; }", "cannot be generic"),
+        ("struct Invalid { x: [u32; 0]; }", "positive length"),
+        ("struct Invalid { x: Array<i32>; }", "C struct"),
+        ("struct Invalid { x: &i32; }", "C struct"),
+        (
+            "struct Bad { x: [Plain; 2]; } struct Plain { n: u8; }",
+            "C struct",
+        ),
+        ("struct Bad { x: Bad; }", "C struct"),
+        ("struct Bad { int: i32; }", "reserved C field"),
+        ("struct Bad { n: i32; } drop(x: &mut Bad) {}", "destructor"),
+        (
+            "struct Bad { n: i32; } extern \"C\" fn Bad() -> void;",
+            "duplicate C symbol",
+        ),
+        ("fn bad(x: [u32; 2]) -> void;", "C parameter"),
+        ("fn bad() -> [u32; 2];", "C result"),
+    ] {
+        rejected(&format!("extern \"C\" {decl}"), message);
+    }
+}
+
+#[test]
+fn c_records_preserve_handle_thread_restrictions() {
+    let program = compile_source(
+        "thread.lang",
+        r#"
+        extern "C" type Device;
+        extern "C" struct Reading { owner: Device; value: i64; }
+        extern "C" fn read_device() -> Reading;
+        fn main() -> void {
+            let r = unsafe { read_device() };
+            let t = spawn(|| with (v = r) { ffi_is_null(v.owner) });
+            let _ = join(move t);
+        }
+        "#,
+    )
+    .unwrap();
+    let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("thread") || d.message.contains("Send")),
+        "{errors:?}"
+    );
 }

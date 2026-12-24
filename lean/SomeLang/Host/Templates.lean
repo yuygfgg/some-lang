@@ -173,16 +173,27 @@ private def review (source header description : String) : Option String := Id.ru
     catch e => notices := notices ++ s!"could not cache MIR bindings for the editor: {e}\n"
   return ⟨text.trimAsciiEnd.toString, notices⟩
 
-private def scalarType : FFI.Scalar → String
-  | .unit => ".unit"
-  | .bool => ".bool"
-  | .handle => ".handle"
-  | .int t => s!"(.int .{Compiler.typeLabel [] (.int t)})"
-  | .float t => s!"(.float .{Compiler.typeLabel [] (.float t)})"
+mutual
+  private def scalarType : FFI.Scalar → String
+    | .unit => ".unit"
+    | .bool => ".bool"
+    | .handle => ".handle"
+    | .int t => s!"(.int .{Compiler.typeLabel [] (.int t)})"
+    | .float t => s!"(.float .{Compiler.typeLabel [] (.float t)})"
+    | .array t n => s!"(.array {scalarType t} {n})"
+    | .record name fields =>
+      s!"(.record {repr name} [{String.intercalate ", " (fieldTypes fields)}])"
+
+  private def fieldTypes : List (String × FFI.Scalar) → List String
+    | [] => []
+    | (name, t) :: fs => s!"({repr name}, {scalarType t})" :: fieldTypes fs
+end
 
 private def paramType : FFI.Param → String
   | .scalar t => s!".scalar {scalarType t}"
   | .bytes mutable => s!".bytes {mutable}"
+  | .ref w t => s!".ref {w} {scalarType t}"
+  | .slice w t => s!".slice {w} {scalarType t}"
   | .callback args r =>
     s!".callback [{String.intercalate ", " (args.map scalarType)}] {scalarType r}"
 

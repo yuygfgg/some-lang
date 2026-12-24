@@ -259,6 +259,7 @@ impl Registry {
                                 name,
                                 name_span: span,
                                 opaque: false,
+                                c_name: None,
                                 generics: vec![],
                                 fields: vec![],
                                 span,

@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 enum { CALL = 1, CALLBACK = 2, STOP = 3, PARKED = 4 };
@@ -44,8 +45,28 @@ static void *array(size_t n, size_t size) {
     return p;
 }
 
+// Send the same size-prefixed object in both directions. Empty views still
+// need distinct, aligned addresses for the duration of the foreign call.
+static void send_value(const sl_host_arg *value) {
+    put(value->size);
+    transfer(1, value->bytes, value->size);
+}
+
+static void read_value(sl_host_arg *value) {
+    value->size = get();
+    value->bytes = array(value->size, 1);
+    transfer(0, value->bytes, value->size);
+}
+
+void sl_host_result(sl_host_arg *out, const void *data, size_t size) {
+    out->size = size;
+    out->bytes = array(size, 1);
+    memcpy(out->bytes, data, size);
+}
+
 typedef struct command {
-    uint64_t kind, call, body, count, result;
+    uint64_t kind, call, body, count;
+    sl_host_arg result;
     sl_host_arg *args;
     struct command *next;
 } command;
@@ -88,12 +109,13 @@ static command *take(lane *w) {
 static void invoke(command *cmd) {
     if (cmd->kind != CALL)
         _Exit(4);
-    uint64_t result = sl_host_invoke(cmd->body, cmd->args);
+    sl_host_invoke(cmd->body, cmd->args, &cmd->result);
     fflush(stdout);
     pthread_mutex_lock(&output_lock);
     put(CALL);
     put(cmd->call);
-    put(result);
+    send_value(&cmd->result);
+    free(cmd->result.bytes);
     size_t written = 0;
     for (size_t i = 0; i < cmd->count; i++)
         written += cmd->args[i].written;
@@ -102,18 +124,17 @@ static void invoke(command *cmd) {
         sl_host_arg *arg = &cmd->args[i];
         if (arg->written) {
             put(i);
-            put(arg->size);
-            transfer(1, arg->bytes, arg->size);
+            send_value(arg);
         }
-        if (arg->size)
-            free(arg->bytes);
+        free(arg->bytes);
     }
     pthread_mutex_unlock(&output_lock);
     free(cmd->args);
     free(cmd);
 }
 
-uint64_t sl_host_callback(sl_host_arg *arg, size_t count, const uint64_t *bits) {
+void sl_host_callback(sl_host_arg *arg, size_t count, const sl_host_arg *values,
+                      void *out, size_t size) {
     if (!current)
         _Exit(4);
     fflush(stdout);
@@ -122,14 +143,19 @@ uint64_t sl_host_callback(sl_host_arg *arg, size_t count, const uint64_t *bits) 
     put(arg->call);
     put(arg->parameter);
     put(count);
-    transfer(1, (void *)bits, count * sizeof(*bits));
+    for (size_t i = 0; i < count; i++)
+        send_value(&values[i]);
     pthread_mutex_unlock(&output_lock);
     for (;;) {
         command *cmd = take(current);
         if (cmd->kind == CALLBACK) {
-            uint64_t result = cmd->result;
+            if (cmd->result.size != size)
+                rt_abort("wrong callback result size");
+            if (size)
+                memcpy(out, cmd->result.bytes, size);
+            free(cmd->result.bytes);
             free(cmd);
-            return result;
+            return;
         }
         invoke(cmd);
     }
@@ -212,7 +238,7 @@ static void *read_commands(void *arg) {
         }
         uint64_t owner = get();
         if (kind == CALLBACK)
-            cmd->result = get();
+            read_value(&cmd->result);
         else if (kind == CALL) {
             cmd->call = get();
             cmd->body = get();
@@ -222,10 +248,7 @@ static void *read_commands(void *arg) {
                 sl_host_arg *arg = &cmd->args[i];
                 arg->call = cmd->call;
                 arg->parameter = i;
-                arg->bits = get();
-                arg->size = get();
-                arg->bytes = arg->size ? array(arg->size, 1) : &arg->empty;
-                transfer(0, arg->bytes, arg->size);
+                read_value(arg);
             }
         } else
             _Exit(4);

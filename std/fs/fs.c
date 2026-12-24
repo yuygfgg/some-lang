@@ -20,17 +20,18 @@ static int path(char *out, const uint8_t *src, size_t len) {
 
 enum { OTHER, REGULAR, DIRECTORY, SYMLINK };
 
-int32_t some_fs_metadata(const uint8_t *src, size_t len, bool follow,
-                         void (*save)(void *, int32_t, int64_t, uint32_t, int64_t), void *context) {
+SomeFsMetadata some_fs_metadata(const uint8_t *src, size_t len, bool follow) {
     char name[PATH_MAX];
     int rc = path(name, src, len);
-    if (rc) return rc;
+    if (rc) return (SomeFsMetadata){.status = rc};
     struct stat st;
-    if ((follow ? stat(name, &st) : lstat(name, &st)) < 0) return -errno;
+    if ((follow ? stat(name, &st) : lstat(name, &st)) < 0)
+        return (SomeFsMetadata){.status = -errno};
     int kind = S_ISREG(st.st_mode) ? REGULAR : S_ISDIR(st.st_mode) ? DIRECTORY :
                S_ISLNK(st.st_mode) ? SYMLINK : OTHER;
-    save(context, kind, st.st_size, st.st_mode & 07777, st.st_mtime);
-    return 0;
+    return (SomeFsMetadata){
+        .kind = kind, .size = st.st_size, .mode = st.st_mode & 07777, .modified = st.st_mtime
+    };
 }
 
 int32_t some_fs_exists(const uint8_t *src, size_t len) {
@@ -104,14 +105,13 @@ int32_t some_fs_copy_target(int32_t fd, const uint8_t *dst, size_t len) {
     return out;
 }
 
-int32_t some_fs_open_dir(const uint8_t *src, size_t len, void (*opened)(void *, void *), void *context) {
+SomeFsOpenDir some_fs_open_dir(const uint8_t *src, size_t len) {
     char name[PATH_MAX];
     int rc = path(name, src, len);
-    if (rc) return rc;
+    if (rc) return (SomeFsOpenDir){.status = rc};
     DIR *dir = opendir(name);
-    if (!dir) return -errno;
-    opened(context, dir);
-    return 0;
+    if (!dir) return (SomeFsOpenDir){.status = -errno};
+    return (SomeFsOpenDir){.handle = dir};
 }
 
 int32_t some_fs_read_dir(void *dir, void (*visit)(void *, void *, size_t), void *context) {

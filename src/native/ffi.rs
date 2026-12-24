@@ -4,9 +4,9 @@
 use crate::driver::CheckedProgram;
 use crate::frontend::ast::ForeignBinding;
 use crate::ids::BodyId;
-use crate::types::ffi::{ForeignParam, ForeignSignature, ForeignValue};
+use crate::types::ffi::{CRecord, CScalar, CType, ForeignParam, ForeignSignature};
 use crate::types::{FloatType, IntType, RefMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub(crate) struct AdapterSource {
@@ -29,51 +29,76 @@ pub(crate) fn generate(
         "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\
          #ifndef __cplusplus\n",
     );
-    let mut cpp = BTreeMap::<usize, String>::new();
+    let mut cpp = BTreeMap::<usize, Header>::new();
+    let mut c = Header::default();
+    for (&id, record) in &program.definitions.c_records {
+        c.record(record, false);
+        let file = program.definitions.type_def(id).unwrap().span.file;
+        if let Some(&package) = program.package_inputs.ffi_packages.get(&file) {
+            cpp.entry(package).or_default().record(record, true);
+        }
+    }
     let mut source = format!("#include \"some_lang_ffi.h\"\n#include \"{private_header}\"\n");
-    let mut empty = true;
+    let mut empty = c.text.is_empty();
     for (body, binding, def) in program.foreign_functions() {
         let sig = ForeignSignature::from_value(&program.types, &program.definitions, def)?;
         let enabled = reachable(body);
         if !binding.runtime {
             // Check unreachable bindings too. C adapters need all public
             // declarations. Other packages can use C names reserved by C++.
-            prototype(&mut header, &binding.symbol, &sig, c_type);
+            prototype(&mut c.text, &binding.symbol, &sig, false);
             if let Some(&package) = program.package_inputs.ffi_packages.get(&def.span.file) {
-                prototype(
-                    cpp.entry(package).or_default(),
-                    &binding.symbol,
-                    &sig,
-                    cpp_type,
-                );
+                let h = cpp.entry(package).or_default();
+                for param in &sig.parameters {
+                    match param {
+                        ForeignParam::Value(ty) | ForeignParam::Borrow { element: ty, .. } => {
+                            h.include(ty, true)
+                        }
+                        ForeignParam::Callback { parameters, result } => {
+                            for ty in parameters.iter().chain(result) {
+                                h.include(ty, true);
+                            }
+                        }
+                    }
+                }
+                if let Some(ty) = &sig.result {
+                    h.include(ty, true);
+                }
+                prototype(&mut h.text, &binding.symbol, &sig, true);
             }
         } else if enabled {
-            prototype(&mut source, &binding.symbol, &sig, c_type);
+            prototype(&mut source, &binding.symbol, &sig, false);
         }
         if enabled {
             adapter(&mut source, &adapter_name(body), binding, &sig);
         }
         empty = false;
     }
+    header.push_str(&c.text);
     header.push_str("#else\nextern \"C\" {\n");
     for (package, declarations) in cpp {
         writeln!(header, "#ifdef SOME_LANG_FFI_PACKAGE_{package}").unwrap();
         writeln!(header, "#undef SOME_LANG_FFI_PACKAGE_{package}").unwrap();
-        header.push_str(&declarations);
+        header.push_str(&declarations.text);
         header.push_str("#endif\n");
     }
     header.push_str("}\n#endif\n");
     Ok((!empty).then_some(AdapterSource { header, source }))
 }
 
-pub(crate) fn c_type(value: Option<ForeignValue>) -> &'static str {
-    match value {
-        None => "void",
-        Some(ForeignValue::Bool) => "_Bool",
-        Some(ForeignValue::Handle) => "void *",
-        Some(ForeignValue::Float(FloatType::F32)) => "float",
-        Some(ForeignValue::Float(FloatType::F64)) => "double",
-        Some(ForeignValue::Integer(i)) => match i {
+pub(crate) fn base(ty: &CType, cpp: bool) -> &str {
+    let scalar = match ty {
+        CType::Record(r) => return &r.name,
+        CType::Array { element, .. } => return base(element, cpp),
+        CType::Scalar(scalar) => scalar,
+    };
+    match scalar {
+        CScalar::Bool if cpp => "bool",
+        CScalar::Bool => "_Bool",
+        CScalar::Handle => "void *",
+        CScalar::Float(FloatType::F32) => "float",
+        CScalar::Float(FloatType::F64) => "double",
+        CScalar::Integer(i) => match i {
             IntType::I8 => "int8_t",
             IntType::I16 => "int16_t",
             IntType::I32 => "int32_t",
@@ -87,35 +112,102 @@ pub(crate) fn c_type(value: Option<ForeignValue>) -> &'static str {
     }
 }
 
-fn cpp_type(value: Option<ForeignValue>) -> &'static str {
-    match value {
-        Some(ForeignValue::Bool) => "bool",
-        _ => c_type(value),
+// In C the array dimensions follow the name, including in a pointer to an array.
+fn declaration(mut ty: &CType, name: &str, cpp: bool) -> String {
+    let mut result = format!("{} {name}", base(ty, cpp));
+    while let CType::Array { count, element, .. } = ty {
+        write!(result, "[{count}]").unwrap();
+        ty = element;
+    }
+    result
+}
+
+#[derive(Default)]
+struct Header {
+    text: String,
+    emitted: BTreeSet<String>,
+}
+
+impl Header {
+    fn include(&mut self, ty: &CType, cpp: bool) {
+        match ty {
+            CType::Record(r) => self.record(r, cpp),
+            CType::Array { element, .. } => self.include(element, cpp),
+            CType::Scalar(_) => {}
+        }
+    }
+
+    fn record(&mut self, r: &CRecord, cpp: bool) {
+        if !self.emitted.insert(r.name.clone()) {
+            return;
+        }
+        for f in &r.fields {
+            self.include(&f.ty, cpp);
+        }
+        let name = &r.name;
+        let out = &mut self.text;
+        writeln!(out, "typedef struct {name} {{").unwrap();
+        for f in &r.fields {
+            writeln!(out, "    {};", declaration(&f.ty, &f.name, cpp)).unwrap();
+        }
+        writeln!(out, "}} {name};").unwrap();
+        let (check, align) = if cpp {
+            ("static_assert", "alignof")
+        } else {
+            ("_Static_assert", "_Alignof")
+        };
+        writeln!(
+            out,
+            "{check}(sizeof({name}) == {}, \"{name} size\");",
+            r.layout.size()
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{check}({align}({name}) == {}, \"{name} alignment\");",
+            r.layout.align()
+        )
+        .unwrap();
+        for f in &r.fields {
+            writeln!(
+                out,
+                "{check}(offsetof({name}, {}) == {}, \"{name}.{} offset\");",
+                f.name, f.offset, f.name
+            )
+            .unwrap();
+        }
     }
 }
 
-fn prototype(
-    out: &mut String,
-    symbol: &str,
-    sig: &ForeignSignature,
-    type_name: fn(Option<ForeignValue>) -> &'static str,
-) {
+fn prototype(out: &mut String, symbol: &str, sig: &ForeignSignature, cpp: bool) {
     let mut declarations = Vec::new();
     for param in &sig.parameters {
         match param {
-            ForeignParam::Value(t) => declarations.push(type_name(Some(*t)).to_string()),
-            ForeignParam::Bytes(mode) => {
-                let pointer = if *mode == RefMode::Exclusive {
-                    "uint8_t *"
-                } else {
-                    "const uint8_t *"
+            ForeignParam::Value(t) => declarations.push(base(t, cpp).to_string()),
+            ForeignParam::Borrow {
+                mode,
+                element,
+                slice,
+            } => {
+                let pointer = match (mode, element) {
+                    (RefMode::Shared, CType::Array { .. }) => "const (*)",
+                    (RefMode::Shared, _) => "const *",
+                    (_, CType::Array { .. }) => "(*)",
+                    _ => "*",
                 };
-                declarations.extend([pointer.to_string(), "size_t".into()]);
+                declarations.push(declaration(element, pointer, cpp));
+                if *slice {
+                    declarations.push("size_t".into());
+                }
             }
             ForeignParam::Callback { parameters, result } => {
                 let mut params = vec!["void *"];
-                params.extend(parameters.iter().map(|&t| type_name(Some(t))));
-                declarations.push(format!("{} (*)({})", type_name(*result), params.join(", ")));
+                params.extend(parameters.iter().map(|t| base(t, cpp)));
+                declarations.push(format!(
+                    "{} (*)({})",
+                    result.as_ref().map_or("void", |ty| base(ty, cpp)),
+                    params.join(", ")
+                ));
                 declarations.push("void *".into());
             }
         }
@@ -123,25 +215,24 @@ fn prototype(
     if declarations.is_empty() {
         declarations.push("void".into());
     }
-    writeln!(
-        out,
-        "{} {symbol}({});",
-        type_name(sig.result),
-        declarations.join(", ")
-    )
-    .unwrap();
+    let result = sig.result.as_ref().map_or("void", |ty| base(ty, cpp));
+    writeln!(out, "{result} {symbol}({});", declarations.join(", ")).unwrap();
 }
 
 pub(crate) fn callback_signature(
     name: &str,
-    parameters: &[ForeignValue],
-    result: Option<ForeignValue>,
+    parameters: &[CType],
+    result: Option<&CType>,
 ) -> String {
     let mut args = vec!["void *sl_context".to_string()];
-    for (i, &param) in parameters.iter().enumerate() {
-        args.push(format!("{} v{i}", c_type(Some(param))));
+    for (i, param) in parameters.iter().enumerate() {
+        args.push(format!("{} v{i}", base(param, false)));
     }
-    format!("static {} {name}({})", c_type(result), args.join(", "))
+    format!(
+        "static {} {name}({})",
+        result.map_or("void", |ty| base(ty, false)),
+        args.join(", ")
+    )
 }
 
 #[cfg(feature = "native")]
@@ -153,12 +244,7 @@ pub(crate) fn adapters_for(
 }
 
 #[cfg(feature = "native")]
-fn trampoline(
-    source: &mut String,
-    name: &str,
-    parameters: &[ForeignValue],
-    result: Option<ForeignValue>,
-) {
+fn trampoline(source: &mut String, name: &str, parameters: &[CType], result: Option<&CType>) {
     writeln!(
         source,
         "{} {{",
@@ -180,12 +266,8 @@ fn trampoline(
         "sl_args"
     };
     // The synchronous trampoline owns the arguments until the callback returns.
-    let storage = if result.is_some() {
-        c_type(result)
-    } else {
-        "uint8_t"
-    };
-    writeln!(source, "    {storage} sl_result = 0;").unwrap();
+    let storage = result.map_or("uint8_t", |ty| base(ty, false));
+    writeln!(source, "    {storage} sl_result = {{0}};").unwrap();
     writeln!(source, "    sl_call(&sl_result, sl_context, {args});").unwrap();
     if result.is_some() {
         source.push_str("    return sl_result;\n");
@@ -208,8 +290,8 @@ fn native_adapter(
             ForeignParam::Value(t) => {
                 // The language storage can be byte-aligned and may have a
                 // different effective type. Use fixed-size bit copies so Clang
-                // can generate the exact scalar load and apply the C ABI.
-                writeln!(prepare, "    {} sl_arg{i};", c_type(Some(*t))).unwrap();
+                // can load the declared C object and apply the target ABI.
+                writeln!(prepare, "    {} sl_arg{i};", base(t, false)).unwrap();
                 writeln!(
                     prepare,
                     "    __builtin_memcpy(&sl_arg{i}, sl_args[{i}], sizeof sl_arg{i});"
@@ -217,7 +299,16 @@ fn native_adapter(
                 .unwrap();
                 arguments.push(format!("sl_arg{i}"));
             }
-            ForeignParam::Bytes(_) => {
+            ForeignParam::Borrow { slice: false, .. } => {
+                writeln!(prepare, "    sl_ref sl_ref{i};").unwrap();
+                writeln!(
+                    prepare,
+                    "    __builtin_memcpy(&sl_ref{i}, sl_args[{i}], sizeof sl_ref{i});"
+                )
+                .unwrap();
+                arguments.push(format!("sl_ref{i}.data"));
+            }
+            ForeignParam::Borrow { slice: true, .. } => {
                 // Borrow the contiguous data for the duration of the call.
                 // Supply a valid, distinct address even for empty arrays.
                 writeln!(prepare, "    sl_slice sl_view{i};").unwrap();
@@ -226,7 +317,11 @@ fn native_adapter(
                     "    __builtin_memcpy(&sl_view{i}, sl_args[{i}], sizeof sl_view{i});"
                 )
                 .unwrap();
-                writeln!(prepare, "    uint8_t sl_empty{i} = 0;").unwrap();
+                writeln!(
+                    prepare,
+                    "    _Alignas(max_align_t) unsigned char sl_empty{i};"
+                )
+                .unwrap();
                 arguments.extend([
                     format!("sl_view{i}.len ? sl_view{i}.data : &sl_empty{i}"),
                     format!("sl_view{i}.len"),
@@ -234,7 +329,7 @@ fn native_adapter(
             }
             ForeignParam::Callback { parameters, result } => {
                 let name = format!("{adapter}_callback_{i}");
-                trampoline(source, &name, parameters, *result);
+                trampoline(source, &name, parameters, result.as_ref());
                 arguments.extend([name, format!("sl_args[{i}]")]);
             }
         }
@@ -249,8 +344,8 @@ fn native_adapter(
     }
     source.push_str(&prepare);
     let call = format!("{symbol}({})", arguments.join(", "));
-    if let Some(ret) = sig.result {
-        writeln!(source, "    {} sl_result = {call};", c_type(Some(ret))).unwrap();
+    if let Some(ret) = &sig.result {
+        writeln!(source, "    {} sl_result = {call};", base(ret, false)).unwrap();
         source.push_str("    __builtin_memcpy(sl_out, &sl_result, sizeof sl_result);\n");
     } else {
         writeln!(source, "    {call};").unwrap();

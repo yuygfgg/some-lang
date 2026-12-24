@@ -406,6 +406,7 @@ pub struct CollectOutcome {
 pub struct Definitions {
     body_ids: BTreeMap<DefId, crate::ids::BodyId>,
     types: Vec<TypeDef>,
+    pub(crate) c_records: BTreeMap<TypeDefId, std::sync::Arc<super::ffi::CRecord>>,
     values: BTreeMap<SymbolId, ValueDef>,
     type_names: BTreeMap<SymbolId, TypeDefId>,
     destructors: BTreeMap<TypeDefId, DefId>,
@@ -441,6 +442,7 @@ impl Definitions {
         Self {
             body_ids: BTreeMap::new(),
             types: Vec::new(),
+            c_records: BTreeMap::new(),
             values: BTreeMap::new(),
             type_names: BTreeMap::new(),
             destructors: BTreeMap::new(),
@@ -1045,7 +1047,7 @@ impl Definitions {
         }
 
         // Phase 2a: resolve struct fields and enum variants.
-        for (id, definition) in struct_headers {
+        for &(id, definition) in &struct_headers {
             let scope = self.generic_scope(
                 self.type_def(id)
                     .map(|definition| definition.generics.as_slice())
@@ -1130,8 +1132,17 @@ impl Definitions {
             }
         }
 
-        // Phase 2b: resolve callable parameters and result/yielded types.
+        // Resolve C layouts after all field types, including forward references.
         let mut foreign_symbols = BTreeMap::new();
+        let mut records = BTreeMap::new();
+        for (id, decl) in struct_headers {
+            let Some(name) = &decl.c_name else { continue };
+            declare_c_symbol(&mut foreign_symbols, name, decl.name_span, diagnostics);
+            records.insert(id, name.as_str());
+        }
+        self.c_records = super::ffi::collect_records(types, self, records, diagnostics);
+
+        // Phase 2b: resolve callable parameters and result/yielded types.
         for header in value_headers {
             let scope = self.generic_scope(&header.generics);
             let mut params = Vec::with_capacity(header.params.len());
@@ -1203,25 +1214,13 @@ impl Definitions {
             value.yielded = yielded;
             let value = value.clone();
             if let Some(binding) = &value.foreign {
-                let symbol = &binding.symbol;
                 if !binding.runtime {
-                    if reserved_c_symbol(symbol) {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticCode::Type(TypeCode::Mismatch),
-                            format!("reserved C symbol `{symbol}`"),
-                            value.span,
-                        ));
-                    }
-                    if let Some(first) = foreign_symbols.insert(symbol.clone(), value.span) {
-                        diagnostics.push(
-                            Diagnostic::new(
-                                DiagnosticCode::Type(TypeCode::Mismatch),
-                                format!("duplicate C symbol `{symbol}`"),
-                                value.span,
-                            )
-                            .with_related(first, "previous declaration of this C symbol"),
-                        );
-                    }
+                    declare_c_symbol(
+                        &mut foreign_symbols,
+                        &binding.symbol,
+                        value.span,
+                        diagnostics,
+                    );
                 }
                 if let Err(message) =
                     crate::types::ffi::ForeignSignature::from_value(types, self, &value)
@@ -1343,6 +1342,9 @@ impl Definitions {
             ));
         };
         let nominal = self.type_def(*definition).expect("resolved nominal type");
+        if self.c_records.contains_key(definition) {
+            return Err(reject("a C struct cannot have a destructor"));
+        }
         if nominal.span.is_synthetic()
             || nominal.span.file != span.file
             || matches!(nominal.kind, TypeDefKind::ForeignHandle)
@@ -1550,6 +1552,27 @@ impl Definitions {
     }
 }
 
+fn declare_c_symbol(
+    symbols: &mut BTreeMap<String, Span>,
+    name: &str,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let code = DiagnosticCode::Type(TypeCode::Mismatch);
+    if reserved_c_symbol(name) {
+        diagnostics.push(Diagnostic::new(
+            code,
+            format!("reserved C symbol `{name}`"),
+            span,
+        ));
+    } else if let Some(first) = symbols.insert(name.into(), span) {
+        diagnostics.push(
+            Diagnostic::new(code, format!("duplicate C symbol `{name}`"), span)
+                .with_related(first, "previous declaration of this C symbol"),
+        );
+    }
+}
+
 fn reserved_c_symbol(name: &str) -> bool {
     // Source identifiers already use the C identifier alphabet. Exclude C11
     // keywords, implementation-reserved names, and compiler-generated symbols.
@@ -1557,44 +1580,48 @@ fn reserved_c_symbol(name: &str) -> bool {
         || ["rt_", "sl_", "prelude_"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
-        || matches!(
-            name,
-            "main"
-                | "auto"
-                | "break"
-                | "case"
-                | "char"
-                | "const"
-                | "continue"
-                | "default"
-                | "do"
-                | "double"
-                | "else"
-                | "enum"
-                | "extern"
-                | "float"
-                | "for"
-                | "goto"
-                | "if"
-                | "inline"
-                | "int"
-                | "long"
-                | "register"
-                | "restrict"
-                | "return"
-                | "short"
-                | "signed"
-                | "sizeof"
-                | "static"
-                | "struct"
-                | "switch"
-                | "typedef"
-                | "union"
-                | "unsigned"
-                | "void"
-                | "volatile"
-                | "while"
-        )
+        || name == "main"
+        || c_keyword(name)
+}
+
+pub(super) fn c_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+    )
 }
 
 struct ValueHeader<'a> {

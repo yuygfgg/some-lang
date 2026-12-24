@@ -2,11 +2,7 @@
 export extern "C" type Db;
 export extern "C" type Stmt;
 
-// Constructors write a primary SQLite result code to a one-byte buffer.
-export extern "C" fn dbshim_open(path: &[u8], mode: i32, code: &mut [u8]) -> Db no_park model {
-    if (len(&*code) == 1) { code[0] = model_unknown::<u8>(); }
-    model_unknown::<Db>()
-}
+export extern "C" fn dbshim_open(path: &[u8], mode: i32, code: &mut i32) -> Db no_park;
 
 export extern "C" fn dbshim_close(db: Db) -> i32 no_park;
 export extern "C" fn dbshim_exec(db: Db, sql: &[u8]) -> i32 no_park;
@@ -16,10 +12,7 @@ export extern "C" fn dbshim_last_insert_rowid(db: Db) -> i64 no_park;
 export extern "C" fn dbshim_changes(db: Db) -> i64 no_park;
 export extern "C" fn dbshim_total_changes(db: Db) -> i64 no_park;
 
-export extern "C" fn dbshim_prepare(db: Db, sql: &[u8], single: bool, code: &mut [u8]) -> Stmt no_park model {
-    if (len(&*code) == 1) { code[0] = model_unknown::<u8>(); }
-    model_unknown::<Stmt>()
-}
+export extern "C" fn dbshim_prepare(db: Db, sql: &[u8], single: bool, code: &mut i32) -> Stmt no_park;
 export extern "C" fn dbshim_finalize(s: Stmt) -> i32 no_park;
 export extern "C" fn dbshim_reset(s: Stmt) -> i32 no_park;
 export extern "C" fn dbshim_clear_bindings(s: Stmt) -> i32 no_park;

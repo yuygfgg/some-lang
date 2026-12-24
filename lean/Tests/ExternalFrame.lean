@@ -51,6 +51,11 @@ example (w : FFI.World) (n : Nat) :
   constructor <;> mir_step
 
 example : ready (request {} { query with signature.params := [.bytes true] }) = false := by mir_step
+example : ready (request {} { query with signature.params := [.ref true (.int .i32)] }) = false := by mir_step
+example : ready (request {} { query with signature.params := [.slice true .bool] }) = false := by mir_step
+example : ready (request {} { query with signature.params := [.slice false .bool] }) = true := by mir_step
+example : ready (request {} { query with signature.result := .record "P" [("x", .bool)] }) = false := by
+  mir_step
 example : ready (request {} { query with callbacks := [(0, [1])] }) = false := by mir_step
 example : ready { request {} with extra.ready := { front := [1] } } = false := by mir_step
 

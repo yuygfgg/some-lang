@@ -94,10 +94,11 @@ private theorem Ready.responded (h : r.Ready s) (range : r.result.inRange n)
   case' isFalse blocked => rw [respond.resolve_left blocked]
   all_goals
     simp only [StateT.bind, bind, Except.bind, params, values, answer]
-    simp only [Foreign.updateBuffers_nil, bodyAt, localCell, top, cell, get, getThe,
+    simp only [Foreign.updateBuffers_nil, h.signature, FFI.Scalar.aggregate, Bool.false_eq_true,
+      ↓reduceIte, bodyAt, localCell, top, cell, get, getThe,
       MonadStateOf.get, bind, StateT.bind, StateT.get, pure, Except.pure, Except.bind,
       StateT.pure, body, List.head?_cons, slot, h.vacant, Foreign.outputScalar, resultCell,
-      range, ite_true]
+      range]
     simp [put, updateCell, cell, get, getThe, MonadStateOf.get, bind, StateT.bind, modify,
       modifyGet, MonadStateOf.modifyGet, StateT.modifyGet, StateT.get, pure, Except.pure,
       Except.bind, StateT.pure, h.vacant, resultCell, Numeric.adapt, Program.resource?,

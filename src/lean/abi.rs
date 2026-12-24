@@ -304,6 +304,11 @@ constants! {
 constructors! {
     ffi_int(ty: Tag<IntType>) -> FfiScalar;
     ffi_float(ty: Tag<FloatType>) -> FfiScalar;
+    ffi_field(name: Owned<String>, ty: Owned<FfiScalar>) -> (String, FfiScalar);
+    ffi_record(name: Owned<String>, fields: List<(String, FfiScalar)>) -> FfiScalar;
+    ffi_array(element: Owned<FfiScalar>, length: Owned<Nat>) -> FfiScalar;
+    ffi_ref(writable: u8, target: Owned<FfiScalar>) -> FfiParam;
+    ffi_slice(writable: u8, element: Owned<FfiScalar>) -> FfiParam;
     ffi_value(ty: Owned<FfiScalar>) -> FfiParam;
     ffi_bytes(writable: u8) -> FfiParam;
     ffi_callback(args: List<FfiScalar>, result: Owned<FfiScalar>) -> FfiParam;

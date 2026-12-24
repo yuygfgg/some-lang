@@ -202,6 +202,11 @@ namespace Bridge
 @[export sl_ffi_bool] def ffiBool := FFI.Scalar.bool
 @[export sl_ffi_int] def ffiInt := FFI.Scalar.int
 @[export sl_ffi_float] def ffiFloat := FFI.Scalar.float
+@[export sl_ffi_field] def ffiField (name : String) (ty : FFI.Scalar) := (name, ty)
+@[export sl_ffi_record] def ffiRecord := FFI.Scalar.record
+@[export sl_ffi_array] def ffiArray := FFI.Scalar.array
+@[export sl_ffi_ref] def ffiRef := FFI.Param.ref
+@[export sl_ffi_slice] def ffiSlice := FFI.Param.slice
 @[export sl_ffi_value] def ffiValue := FFI.Param.scalar
 @[export sl_ffi_bytes] def ffiBytes := FFI.Param.bytes
 @[export sl_ffi_callback] def ffiCallback := FFI.Param.callback

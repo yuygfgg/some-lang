@@ -46,4 +46,13 @@ example : True := by
     have : AssertionHoldsWith (compareReply .eq) 0 0 [] := by some_auto
   trivial
 
+-- Each array element and handle has its own path. There is no host word
+-- limit on a symbolic handle identity.
+open SomeLang.FFI in
+example :
+    ∃ choices, (Scalar.record "Block" [("items", .array (.int .i8) 2), ("owner", .handle)]).draw
+      choices = .record [.array [.int (-128), .int 127], .handle (2^70)] := by
+  apply Scalar.draw_iff.mpr
+  simp [Scalar.accepts, acceptsFields]
+
 end ForeignTests

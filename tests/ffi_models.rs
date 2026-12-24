@@ -8,7 +8,7 @@ use some_lang::runtime::{ExecutionLimits, ExecutionOutcome};
 fn model_intrinsics_check_their_context_and_result_type() {
     for (source, message) in [
         ("fn main() -> void { let x: i64 = model_unknown(); }", "only available"),
-        ("extern \"C\" fn fake() -> i64 model { let x = model_unknown::<&i64>(); *x } fn main() -> void {}", "scalar or an opaque C handle"),
+        ("extern \"C\" fn fake() -> i64 model { let x = model_unknown::<&i64>(); *x } fn main() -> void {}", "a C struct or a C array"),
         ("fn main() -> void { let x = ffi_is_null(10); }", "requires an opaque C handle"),
     ] {
         let diagnostics = compile_source("ffi_model.lang", source).unwrap_err();

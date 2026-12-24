@@ -521,10 +521,10 @@ fn place_index_may_abort(body: &TypedBody, place: PlaceId) -> bool {
 /// The compiler-known intrinsic call shapes the analysis models.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum IntrinsicCall {
-    /// An unconstrained scalar or opaque foreign pointer, with no tracked loans.
+    /// An unconstrained scalar result with no tracked loans.
     OpaqueValue,
-    /// A model produces an opaque pointer tied to the active thread.
-    ForeignHandle,
+    /// A model can produce a C object with thread-restricted handles.
+    ModelUnknown,
     /// Concurrency operations whose observable result carries only scalar data.
     AtomicNew,
     AtomicRead,
@@ -946,7 +946,7 @@ fn apply_intrinsic(
             ));
             true
         }
-        IntrinsicCall::ForeignHandle => {
+        IntrinsicCall::ModelUnknown => {
             let Some(slot) = slot_for_place(shape, body, destination) else {
                 return Err(failure());
             };

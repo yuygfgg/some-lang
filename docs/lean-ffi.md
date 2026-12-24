@@ -24,9 +24,10 @@ to execute these programs.
 ## Prove a property without a refinement
 
 Without a refinement, each external call can return any value of its result type.
-The [scalar coverage theorem](../lean/SomeLang/FFI/Basic.lean) proves
-that the default choice includes exactly the ABI values, including every
-floating-point bit pattern.
+The [value coverage theorem](../lean/SomeLang/FFI/Basic.lean) proves that
+the default choices cover exactly the declared values. This includes all
+floating-point bit patterns and independent choices for nested fields and
+fixed array elements.
 Two calls with the same arguments can return different values. This guard
 proves the assertion independently of the device reading.
 
@@ -81,7 +82,11 @@ with `n == 17` makes the proof fail. Other positive readings remain possible.
 
 ### What an external call can do
 
-- A shared byte slice supplies the visible bytes of that slice.
+- A C struct supplies its fields in declaration order.
+- A shared reference supplies the value of its target. A slice supplies
+  the elements in the borrowed range.
+- An exclusive reference permits a replacement of the target. A writable
+  slice permits changes to its elements within the borrowed range.
 - Each byte in a mutable slice can take any value. The caller owns the
   storage and retains the original length. A write cannot extend the slice.
 - A C handle has an opaque identity. Zero denotes null. Two handles can
@@ -296,17 +301,103 @@ this invocation in the same order.
 
 | Action | Effect |
 | --- | --- |
-| `.ret result writes` | Apply the listed prefix writes in order. Return the result. |
-| `.call index args writes` | Apply the writes. Invoke the callback at the zero-based argument index. Resume the shadow after the callback returns. |
+| `.ret result writes updates` | Apply the byte writes, then the typed updates. Return the result. |
+| `.call index args writes updates` | Apply the writes and updates. Invoke the callback at the zero-based argument index. Resume the shadow after the callback returns. |
 | `.stop` | Stop this execution. An outstanding assertion fails. |
 | `.invalid` | Stop the modeled execution with `.foreignContract`. An outstanding assertion fails. |
 
-Omit `writes` for an empty list. Set `total := false` to allow the environment
+Both lists default to empty. Set `total := false` to allow the environment
 to stop or wait at any interaction. The default value `true` makes the
 shadow responsible for describing all behavior, including any stop or
 repeated callback. For a bounded result, `sample.between lo hi` can
 choose every integer in the inclusive interval. See the
 [callback and short read tests](../tests/proof_ffi.rs).
+
+## Describe C structs and typed borrows
+
+Use `some-lang proof init` to generate the exact signature. Lean checks the
+record name, field names, field order, types and fixed array lengths.
+A shadow receives field values in declaration order. The C compiler checks
+padding and offsets separately.
+
+| some-lang | Shadow parameter | Argument snapshot |
+| --- | --- | --- |
+| `p: Point` | `.scalar point` | `.record [x, y]` |
+| `p: &Point` | `.ref false point` | `.record [x, y]` |
+| `p: &mut Point` | `.ref true point` | `.record [x, y]` |
+| `ps: &[Point]` | `.slice false point` | `.slice points` |
+| `ps: &mut [Point]` | `.slice true point` | `.slice points` |
+| `row: &[Point; 2]` | `.ref false (.array point 2)` | `.array [a, b]` |
+
+Here `point` names the Lean type description in the example below.
+The existing `.bytes` parameter and `.bytes` snapshot apply to byte slices.
+A callback takes and returns the same snapshots as a by-value call.
+
+Each entry of `updates` pairs an argument index with a replacement value.
+For a slice, supply a prefix of the borrowed range. The adapter rejects
+writes to shared arguments, excess elements, invalid scalar values and
+incorrect record or array shapes. A callback sees the effects of earlier
+updates. When the shadow resumes, it receives fresh argument snapshots.
+
+### Swap the first point and return its previous value
+
+Save the three files in one directory. The shim must leave the rest of
+the slice unchanged. The assertion checks both the return value and the
+effect on the caller's array.
+
+```c points.c
+#include "some_lang_ffi.h"
+
+Point swap_first(Point *points, size_t count) {
+    if (count == 0) return (Point){0};
+    Point first = points[0];
+    points[0] = (Point){first.y, first.x};
+    return first;
+}
+```
+
+```some-lang main.lang
+extern "C" struct Point { x: i32; y: i32; }
+extern "C" fn swap_first(points: &mut [Point]) -> Point no_park;
+
+fn main() -> void {
+    let @points = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+    #ok assert {
+        let first = unsafe { swap_first(&mut points[..]) };
+        first.x == 1 && points[0].x == 2 && points[1].x == 3
+    };
+}
+
+prove { holds main#ok; }
+```
+
+```lean main.lean
+import SomeLang
+open SomeLang.FFI
+
+def point : Scalar := .record "Point" [("x", .int .i32), ("y", .int .i32)]
+
+def swapFirst : Shadow [.slice true point] point where
+  run input _ := match input.args with
+    | [.slice []] => .ret (.record [.int 0, .int 0])
+    | [.slice (.record [x, y] :: _)] =>
+      .ret (.record [x, y]) (updates := [(0, .slice [.record [y, x]])])
+    | _ => .invalid
+
+some_lang refine "swap_first" using swapFirst
+some_lang assertions
+
+theorem main.program.assertion_ok_proof : main.program.assertion_ok := by
+  some_auto
+```
+
+```output
+```
+
+Run `some-lang check main.lang` to check the proof with the shadow.
+Run `some-lang run main.lang --c-shim points.c` to execute the C shim.
+Both commands finish without output. The proof assumes the specified
+behavior of the shim. It does not verify the C implementation.
 
 ## Review and override standard specifications
 

@@ -498,7 +498,7 @@ impl Parser {
                 self.parse_interface_item()
             }
             TokenKind::Keyword(Keyword::Extern) => self.parse_foreign_item(),
-            TokenKind::Keyword(Keyword::Struct) => self.parse_struct(),
+            TokenKind::Keyword(Keyword::Struct) => self.parse_struct(false),
             TokenKind::Keyword(Keyword::Enum) => self.parse_enum(),
             TokenKind::Keyword(keyword @ (Keyword::Fn | Keyword::Gen | Keyword::Drop)) => {
                 self.parse_fn(keyword, false)
@@ -564,7 +564,7 @@ impl Parser {
         self.generic_parameters(false).0
     }
 
-    fn parse_struct(&mut self) -> Item {
+    fn parse_struct(&mut self, foreign: bool) -> Item {
         let start = self.bump().span;
         let (name, name_span) = self.expect_ident("a struct name");
         let generics = self.parse_generics();
@@ -597,6 +597,7 @@ impl Parser {
         Item {
             exported: false,
             kind: ItemKind::Struct(StructDef {
+                c_name: foreign.then(|| name.clone()),
                 name,
                 name_span,
                 opaque,
@@ -680,6 +681,11 @@ impl Parser {
                 self.bump();
             }
         }
+        if self.at_keyword(Keyword::Struct) {
+            let mut item = self.parse_struct(true);
+            item.span.start = start.start;
+            return item;
+        }
         if self.at_keyword(Keyword::Fn) {
             return self.parse_fn(Keyword::Fn, true);
         }
@@ -693,6 +699,7 @@ impl Parser {
                     name,
                     name_span,
                     opaque: true,
+                    c_name: None,
                     generics: Vec::new(),
                     fields: Vec::new(),
                     span,
@@ -701,7 +708,7 @@ impl Parser {
                 exported: false,
             };
         }
-        self.unexpected("expected `fn` or `type` in an external declaration");
+        self.unexpected("expected `fn`, `struct` or `type` in an external declaration");
         self.recover_to_item();
         Item {
             kind: ItemKind::Invalid,

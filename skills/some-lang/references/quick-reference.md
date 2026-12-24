@@ -81,6 +81,7 @@ When checking a function call, verify the types of arguments, parameters, and th
 | `let s = "ok";` | `s` has type `&[u8]`, and `s[0]` has type `u8`. After `import /fmt as fmt;`, use `@(fmt::println) { s }`. Provide explicit `u8` type information when constructing a writable byte array |
 | `for (item in move items)` | Each iteration's `item` is a new binding. If an element owns a resource such as an array, destructure it with `match (move item)`. When passing a noncopyable field `v` of it by value, still write `push(&mut out, move v)`. See Chapter 4 for generic examples |
 | Heterogeneous collections | When declaring separately, write the element type explicitly, as in `let a: [&dyn I; 2] = [&x, &y];`. References of different concrete types can dispatch through the same interface. Omitting the annotation attempts to unify them into one concrete type |
+| `extern "C" struct T` | Declare [shared C data](11-ffi.md#passing-structs) with scalar, handle, nested C struct or fixed array fields. Pass `T` by value, `&T` or `&mut T` by pointer, and `&[T]` or `&mut [T]` by pointer and element count. |
 | `unsafe { foreign(...) }` | Check the C prototype against the declaration. Use `size_t` for a slice length passed as `usize`. End a declaration with `;` for conservative ownership checks. An optional `model` must cover all possible writes, returns and callbacks. Use a separate [Lean refinement](../../../docs/lean-ffi.md) to specify external behavior for a proof. |
 
 [Back to contents](../SKILL.md)

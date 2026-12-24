@@ -159,6 +159,8 @@ pub struct StructDef {
     pub name_span: Span,
     /// An opaque prelude type or a source-declared C handle.
     pub opaque: bool,
+    /// The C typedef keeps its original name after module qualification.
+    pub c_name: Option<String>,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDef>,
     pub span: Span,

@@ -20,7 +20,16 @@ pub(crate) fn default_model(
         param.name = format!("<ffi:{index}>");
         let arg = expr_path(&param.name, param.name_span);
         match &param.ty.kind {
-            TypeKind::Reference { mutable: true, .. } => body.push(write_bytes(arg, param)),
+            TypeKind::Reference {
+                mutable: true,
+                target,
+            } => {
+                if matches!(target.kind, TypeKind::Slice(_)) {
+                    body.push(write_slice(arg, param));
+                } else {
+                    body.push(write_value(arg, param));
+                }
+            }
             TypeKind::Function { params, .. } => callbacks.push(maybe_call(arg, params)),
             _ => {}
         }
@@ -61,22 +70,29 @@ fn effect(kind: ExprKind, span: Span) -> Stmt {
     )
 }
 
-// Each byte of an exclusive slice can keep its old value or take any new
-// value. The borrow excludes access through other arguments or callbacks.
-fn write_bytes(arg: Expr, param: &Parameter) -> Stmt {
+fn write_value(arg: Expr, param: &Parameter) -> Stmt {
     let span = param.span;
-    let byte = "<ffi:byte>";
     let assign = AssignStmt {
-        target: unary(UnaryOp::Deref, expr_path(byte, param.name_span)),
+        target: unary(UnaryOp::Deref, arg),
         op: None,
         op_span: span,
         value: unknown(param.ty.span),
         span,
     };
+    statement(StmtKind::Assign(assign), span)
+}
+
+// The exclusive borrow excludes access through other arguments or callbacks.
+fn write_slice(arg: Expr, param: &Parameter) -> Stmt {
+    let span = param.span;
+    let element = "<ffi:element>";
     let write = ForExpr {
-        pattern: binding(byte, span),
+        pattern: binding(element, span),
         iter: Box::new(unary(UnaryOp::RefMut, unary(UnaryOp::Deref, arg))),
-        body: block(vec![statement(StmtKind::Assign(assign), span)], span),
+        body: block(
+            vec![write_value(expr_path(element, param.name_span), param)],
+            span,
+        ),
         span,
     };
     effect(ExprKind::For(Box::new(write)), span)

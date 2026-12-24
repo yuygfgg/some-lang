@@ -593,6 +593,11 @@ theorem preserve_popFrame : Keeps (Cut.mk a 0) popFrame := by
   intro s hs v t moved
   exact pop_good hs moved
 
+theorem preserve_snapshot (consume depth id) : Keeps c (Foreign.snapshot consume depth id) := by
+  induction depth generalizing id with
+  | zero => rw [Foreign.snapshot]; protect_all
+  | succ n ih => rw [Foreign.snapshot]; protect_all <;> apply ih
+
 theorem preserve_resume (f ret) : Keeps (Cut.mk a 0) (Foreign.resume f ret) := by
   protect_all
   all_goals exact fun _ h => ⟨h, rfl⟩
@@ -626,6 +631,11 @@ theorem preserve_returnFrame : Keeps (Cut.mk a 0) (returnFrame Extensions.hooks)
 
 theorem preserve_input (kind id) : Keeps c (Foreign.input kind id) := by protect_all
 theorem preserve_outputScalar (ty v) : Keeps c (Foreign.outputScalar ty v) := by protect_all
+
+theorem preserve_storeObject (replace depth id v) : Keeps c (Foreign.storeObject replace depth id v) := by
+  induction depth generalizing id v with
+  | zero => rw [Foreign.storeObject]; protect_all
+  | succ n ih => rw [Foreign.storeObject]; protect_all <;> apply ih
 
 private theorem excludes_target {d : Foreign} {id body : Nat} {targets : List Nat}
     (safe : ∀ entry ∈ d.callbacks, c.body ∉ entry.2)

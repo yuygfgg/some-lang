@@ -36,9 +36,9 @@ export fn open_with_mode(path: &[u8], mode: OpenMode) -> Result<Connection, Sqli
         OpenMode::ReadOnly => 1,
         OpenMode::ReadWrite => 2,
     };
-    let @code: [u8; 1] = [0];
-    let raw = unsafe { c::dbshim_open(path, flags, &mut code[..]) };
-    status(code[0] as i32)?;
+    let @code: i32 = 0;
+    let raw = unsafe { c::dbshim_open(path, flags, &mut code) };
+    status(code)?;
     Result::Ok(Connection { handle: Option::Some(raw) })
 }
 
@@ -77,9 +77,9 @@ export fn total_changes(db: &Connection) -> Result<i64, SqliteError> {
 }
 
 fn prepare_sql(db: &Connection, sql: &[u8], single: bool) -> Result<Statement, SqliteError> {
-    let @code: [u8; 1] = [0];
-    let raw = unsafe { c::dbshim_prepare(db_handle(db), sql, single, &mut code[..]) };
-    status(code[0] as i32)?;
+    let @code: i32 = 0;
+    let raw = unsafe { c::dbshim_prepare(db_handle(db), sql, single, &mut code) };
+    status(code)?;
     Result::Ok(Statement { handle: Option::Some(raw), owner: db })
 }
 export fn prepare(db: &Connection, sql: &[u8]) -> Result<Statement, SqliteError> {

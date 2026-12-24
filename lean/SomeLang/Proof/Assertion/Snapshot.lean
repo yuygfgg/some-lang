@@ -123,14 +123,23 @@ private def grant (g : Grant) (k : Grant → β) : β :=
 private def literal : Force (Array UInt8 × Sequence) β
   | (bytes, view), k => array byte bytes fun xs => sequence view fun v => k (xs, v)
 
-private def data : Force FFI.Data β
-  | .unit, k => k .unit
-  | .callback, k => k .callback
-  | .bool b, k => flag b fun x => k (.bool x)
-  | .int n, k => integer n fun x => k (.int x)
-  | .float n, k => number n fun x => k (.float x)
-  | .handle n, k => number n fun x => k (.handle x)
-  | .bytes bs, k => list byte bs fun xs => k (.bytes xs)
+mutual
+  private def data : Force FFI.Data β
+    | .unit, k => k .unit
+    | .callback, k => k .callback
+    | .bool b, k => flag b fun x => k (.bool x)
+    | .int n, k => integer n fun x => k (.int x)
+    | .float n, k => number n fun x => k (.float x)
+    | .handle n, k => number n fun x => k (.handle x)
+    | .bytes bs, k => list byte bs fun xs => k (.bytes xs)
+    | .record fs, k => dataList fs fun xs => k (.record xs)
+    | .array es, k => dataList es fun xs => k (.array xs)
+    | .slice es, k => dataList es fun xs => k (.slice xs)
+
+  private def dataList : Force (List FFI.Data) β
+    | [], k => k []
+    | a :: as, k => data a fun x => dataList as fun xs => k (x :: xs)
+end
 
 private def record : Force FFI.Record β
   | ⟨symbol, args, result⟩, k =>

@@ -15,9 +15,7 @@ static int cstring(const uint8_t *bytes, size_t size, char **result) {
     return SQLITE_OK;
 }
 
-// Handle constructors return the primary SQLite result code in one byte.
-void *dbshim_open(const uint8_t *path, size_t size, int32_t mode, uint8_t *code, size_t n) {
-    if (n != 1) return NULL;
+void *dbshim_open(const uint8_t *path, size_t size, int32_t mode, int32_t *code) {
     char *name = NULL;
     sqlite3 *db = NULL;
     int rc = cstring(path, size, &name);
@@ -27,7 +25,7 @@ void *dbshim_open(const uint8_t *path, size_t size, int32_t mode, uint8_t *code,
         rc = sqlite3_open_v2(name, &db, flags | SQLITE_OPEN_URI, NULL);
         free(name);
     }
-    *code = (uint8_t)rc;
+    *code = rc;
     if (rc == SQLITE_OK) return db;
     sqlite3_close_v2(db);
     return NULL;
@@ -53,8 +51,7 @@ int64_t dbshim_last_insert_rowid(void *db) { return sqlite3_last_insert_rowid(db
 int64_t dbshim_changes(void *db) { return sqlite3_changes64(db); }
 int64_t dbshim_total_changes(void *db) { return sqlite3_total_changes64(db); }
 
-void *dbshim_prepare(void *db, const uint8_t *text, size_t size, _Bool single, uint8_t *code, size_t n) {
-    if (n != 1) return NULL;
+void *dbshim_prepare(void *db, const uint8_t *text, size_t size, _Bool single, int32_t *code) {
     sqlite3_stmt *stmt = NULL;
     int rc = SQLITE_MISUSE;
     if (size > INT_MAX) rc = SQLITE_TOOBIG;
@@ -75,7 +72,7 @@ void *dbshim_prepare(void *db, const uint8_t *text, size_t size, _Bool single, u
             }
         }
     }
-    *code = (uint8_t)rc;
+    *code = rc;
     return stmt;
 }
 

@@ -777,3 +777,169 @@ theorem stop.program.assertion_ok_proof : stop.program.assertion_ok := by some_a
     .unwrap();
     reject(cli(dir, &["check", "main.lang"]), "P002", "assertionFailed");
 }
+
+#[test]
+fn record_templates_keep_nominal_types_fields_array_lengths_and_borrows() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"
+        extern "C" struct Packet { coords: [Point; 2]; ready: bool; }
+        extern "C" struct Point { x: f32; y: f32; }
+        export extern "C" fn sample(p: &Packet, out: &mut [Point], n: &mut usize,
+            rows: &[[i16; 3]], visit: fn(Point) -> Point) -> Packet;
+    "#;
+    let path = dir.join("sensor.lang");
+    fs::write(&path, source).unwrap();
+    accept(cli(dir, &["proof", "init", "sensor.lang"]));
+    let shadow = fs::read_to_string(dir.join("sensor.ffi.lean")).unwrap();
+    for text in [
+        ".ref false (.record \"Packet\"",
+        "(\"coords\", (.array (.record \"Point\"",
+        ".slice true (.record \"Point\"",
+        ".ref true (.int .usize)",
+        ".slice false (.array (.int .i16) 3)",
+        ".callback [(.record \"Point\"",
+    ] {
+        assert!(shadow.contains(text), "{shadow}");
+    }
+    accept(cli(dir, &["check", "sensor.ffi.lean"]));
+    for changed in [
+        source.replace("Point", "Other"),
+        source.replace("x: f32; y: f32;", "y: f32; x: f32;"),
+        source.replace("Point; 2", "Point; 3"),
+        source.replace("&mut usize", "&usize"),
+    ] {
+        fs::write(&path, changed).unwrap();
+        reject(
+            cli(dir, &["check", "sensor.ffi.lean"]),
+            "P002",
+            "for 'sample' has type",
+        );
+    }
+}
+
+#[test]
+fn record_results_and_typed_updates_preserve_borrowed_storage() {
+    let source = r#"
+        extern "C" struct Point { x: i32; y: i32; }
+        extern "C" struct Segment { ends: [Point; 2]; }
+        extern "C" fn paint(s: Segment, origin: &Point, points: &mut [Point], n: &mut i32) -> Segment;
+        fn main() -> void {
+            let a = Point { x: 1, y: 2 };
+            let b = Point { x: 3, y: 4 };
+            let @ps = [a, b, a];
+            let @count: i32 = 0;
+            #ok assert {
+                let line = unsafe { paint(Segment { ends: [a,b] }, &b, &mut ps[1..], &mut count) };
+                count == 1 && ps[0].x == 1 && ps[1].y == 9 && ps[2].x == 1 &&
+                    line.ends[0].x == 3 && line.ends[1].y == 2
+            };
+        }
+    "#;
+    let spec = r#"
+open SomeLang.FFI
+def point : Scalar := .record "Point" [("x", .int .i32), ("y", .int .i32)]
+def segment : Scalar := .record "Segment" [("ends", .array point 2)]
+def paint : Shadow [.scalar segment, .ref false point, .slice true point, .ref true (.int .i32)] segment where
+  run input _ := match input.args with
+    | [.record [.array [a, b]], .record [.int 3, .int 4], .slice [_, _], .int 0] =>
+      .ret (.record [.array [b, a]]) (updates := [(2, .slice [.record [.int 7, .int 9]]), (3, .int 1)])
+    | _ => .invalid
+some_lang refine "paint" using paint"#;
+    let temp = program(source, spec);
+    accept(cli(temp.path(), &["check", "main.lang"]));
+    reopen(temp.path());
+}
+
+#[test]
+fn record_callbacks_return_snapshots_to_the_next_interaction() {
+    let temp = program(
+        r#"
+        extern "C" struct Pair { a: i32; b: i32; }
+        extern "C" fn visit(slot: &mut Pair, f: fn(Pair) -> Pair) -> Pair;
+        fn main() -> void {
+            let @slot = Pair { a: 7, b: 11 };
+            #ok assert {
+                let result = unsafe { visit(&mut slot, |p: Pair| Pair { a: p.b, b: p.a }) };
+                result.a == 11 && result.b == 7 && slot.a == 3 && slot.b == 4
+            };
+        }"#,
+        r#"
+open SomeLang.FFI
+def pair : Scalar := .record "Pair" [("a", .int .i32), ("b", .int .i32)]
+def visit : Shadow [.ref true pair, .callback [pair] pair] pair where
+  run input _ := match input.args, input.results with
+    | [p, .callback], [] =>
+      .call 1 [p] (updates := [(0, .record [.int 1, .int 2])])
+    | [.record [.int 1, .int 2], .callback], [p] =>
+      .ret p (updates := [(0, .record [.int 3, .int 4])])
+    | _, _ => .invalid
+some_lang refine "visit" using visit"#,
+    );
+    accept(cli(temp.path(), &["check", "main.lang"]));
+}
+
+#[test]
+fn record_writes_reject_wrong_shapes_ranges_permissions_and_lengths() {
+    let source = r#"
+        extern "C" struct Block { items: [u8; 2]; }
+        extern "C" fn fill(dst: &mut [Block]) -> bool;
+        fn main() -> void {
+            let @blocks = [Block { items: [1, 2] }];
+            #ok assert unsafe { fill(&mut blocks[..]) };
+        }"#;
+    let spec = r#"
+open SomeLang.FFI
+def blockType : Scalar := .record "Block" [("items", .array (.int .u8) 2)]
+def fill : Shadow [.slice true blockType] .bool where
+  run _ _ := .ret (.bool true) (updates := [(0, .slice [VALUES])])
+some_lang refine "fill" using fill"#;
+    let valid = ".record [.array [.int 5, .int 8]]";
+    for (src, shadow) in [
+        (
+            source.to_owned(),
+            spec.replace("VALUES", ".record [.array [.int 5]]"),
+        ),
+        (
+            source.to_owned(),
+            spec.replace("VALUES", ".record [.array [.int 256, .int 8]]"),
+        ),
+        (
+            source.to_owned(),
+            spec.replace("VALUES", &format!("{valid}, {valid}")),
+        ),
+        (
+            source.replace("&mut ", "&"),
+            spec.replace("VALUES", valid)
+                .replace(".slice true", ".slice false"),
+        ),
+    ] {
+        let temp = program(&src, &shadow);
+        reject(
+            cli(temp.path(), &["check", "main.lang"]),
+            "P002",
+            "invalid foreign shadow",
+        );
+    }
+}
+
+#[test]
+fn unknown_record_effects_are_independent_and_confined_to_the_borrow() {
+    let source = r#"
+        extern "C" struct Pair { a: i32; b: i32; }
+        extern "C" fn update(dst: &mut [Pair]) -> Pair;
+        fn main() -> void {
+            let p = Pair { a: 1, b: 2 };
+            let @ps = [p, p];
+            let result = unsafe { update(&mut ps[1..]) };
+            #ok assert CONDITION;
+        }"#;
+    let check = |condition: &str| {
+        let temp = program(&source.replace("CONDITION", condition), "");
+        cli(temp.path(), &["check", "main.lang"])
+    };
+    accept(check("ps[0].a == 1"));
+    for condition in ["result.a == result.b", "ps[1].a == result.a"] {
+        reject(check(condition), "P002", "assertionFailed");
+    }
+}

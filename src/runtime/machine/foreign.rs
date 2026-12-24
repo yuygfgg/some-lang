@@ -1,8 +1,8 @@
 //! Suspend and resume checked foreign calls without executing a model body.
 use super::*;
-use crate::runtime::host::{Argument, Host, Reply};
+use crate::runtime::host::{Host, Reply};
 use crate::types::{
-    ffi::{ForeignParam, ForeignValue},
+    ffi::{CScalar, CType, ForeignParam},
     FloatType,
 };
 
@@ -10,7 +10,7 @@ use crate::types::{
 pub(super) struct ForeignExecution {
     pub(super) host: Option<Host>,
     calls: BTreeMap<ActivationId, Flight>,
-    pub(super) callbacks: BTreeMap<ActivationId, Option<ForeignValue>>,
+    pub(super) callbacks: BTreeMap<ActivationId, Option<CType>>,
     finishing: BTreeSet<ActivationId>,
 }
 struct Flight {
@@ -20,31 +20,51 @@ struct Flight {
 fn invalid(message: impl Into<String>) -> InterpreterError {
     RuntimeError::new(RuntimeErrorKind::TypeMismatch, message).into()
 }
-fn pack(value: &RuntimeValue, ty: ForeignValue) -> ExecResult<u64> {
+fn pack(value: &RuntimeValue, ty: CScalar) -> ExecResult<u64> {
     match (value, ty) {
-        (RuntimeValue::Integer(v), ForeignValue::Integer(ty)) if v.ty() == ty => Ok(v.bits()),
-        (RuntimeValue::Float(v), ForeignValue::Float(ty)) if v.ty() == ty => Ok(v.bits()),
-        (RuntimeValue::Bool(v), ForeignValue::Bool) => Ok(u64::from(*v)),
-        (RuntimeValue::ForeignHandle(v), ForeignValue::Handle) => Ok(*v),
+        (RuntimeValue::Integer(v), CScalar::Integer(ty)) if v.ty() == ty => Ok(v.bits()),
+        (RuntimeValue::Float(v), CScalar::Float(ty)) if v.ty() == ty => Ok(v.bits()),
+        (RuntimeValue::Bool(v), CScalar::Bool) => Ok(u64::from(*v)),
+        (RuntimeValue::ForeignHandle(v), CScalar::Handle) => Ok(*v),
         _ => Err(invalid("C scalar has the wrong runtime type")),
     }
 }
-fn unpack(bits: u64, ty: Option<ForeignValue>) -> RuntimeValue {
+fn unpack(bits: u64, ty: CScalar) -> RuntimeValue {
     match ty {
-        None => RuntimeValue::Unit,
-        Some(ForeignValue::Integer(ty)) => {
-            RuntimeValue::Integer(IntegerValue::from_bits(ty, bits.into()))
-        }
-        Some(ForeignValue::Float(FloatType::F32)) => {
+        CScalar::Integer(ty) => RuntimeValue::Integer(IntegerValue::from_bits(ty, bits.into())),
+        CScalar::Float(FloatType::F32) => {
             RuntimeValue::Float(FloatValue::from_f32_bits(bits as u32))
         }
-        Some(ForeignValue::Float(FloatType::F64)) => {
-            RuntimeValue::Float(FloatValue::from_f64_bits(bits))
-        }
-        Some(ForeignValue::Bool) => RuntimeValue::Bool(bits != 0),
-        Some(ForeignValue::Handle) => RuntimeValue::ForeignHandle(bits),
+        CScalar::Float(FloatType::F64) => RuntimeValue::Float(FloatValue::from_f64_bits(bits)),
+        CScalar::Bool => RuntimeValue::Bool(bits != 0),
+        CScalar::Handle => RuntimeValue::ForeignHandle(bits),
     }
 }
+fn borrowed_cells(reference: &ReferenceValue, slice: bool) -> ExecResult<&[CellId]> {
+    if slice {
+        reference
+            .elements
+            .as_deref()
+            .ok_or_else(|| invalid("C slice has no element cells"))
+    } else {
+        Ok(std::slice::from_ref(&reference.target.cell))
+    }
+}
+
+fn component(ty: &CType, i: usize) -> ExecResult<(&CType, std::ops::Range<usize>)> {
+    let (field, offset) = match ty {
+        CType::Record(r) => {
+            let f = r.fields.get(i).ok_or_else(|| invalid("invalid C field"))?;
+            (&f.ty, f.offset)
+        }
+        CType::Array { element, count, .. } if i < *count as usize => {
+            (element.as_ref(), i * element.layout().size())
+        }
+        _ => return Err(invalid("invalid C component")),
+    };
+    Ok((field, offset..offset + field.layout().size()))
+}
+
 impl Machine<'_> {
     pub(crate) fn attach_host(&mut self, host: Host) {
         self.tasks.attach_host(host.workers);
@@ -126,12 +146,75 @@ impl Machine<'_> {
         }
     }
 
-    fn byte_argument(&self, cell: CellId, mode: RefMode) -> ExecResult<&ReferenceValue> {
+    fn borrowed(&self, cell: CellId, mode: RefMode) -> ExecResult<&ReferenceValue> {
         let RuntimeValue::Reference(reference) = self.storage.value(cell)? else {
-            return Err(invalid("C byte slice requires a reference"));
+            return Err(invalid("C borrow requires a reference"));
         };
-        self.validate_byte_access(reference, mode)?;
+        self.validate_foreign_access(reference, mode)?;
         Ok(reference)
+    }
+
+    // Only scalar leaves cross the storage boundary. Never copy language
+    // references, allocation identities or padding into the host process.
+    fn pack_object(&self, cell: CellId, ty: &CType, dst: &mut [u8]) -> ExecResult<()> {
+        if let CType::Scalar(scalar) = ty {
+            let bits = pack(self.storage.value(cell)?, *scalar)?;
+            dst.copy_from_slice(&bits.to_le_bytes()[..dst.len()]);
+        } else {
+            let RuntimeValue::Aggregate(value) = self.storage.value(cell)? else {
+                return Err(invalid("expected a C aggregate"));
+            };
+            for (i, &child) in value.components.iter().enumerate() {
+                let (field, range) = component(ty, i)?;
+                self.pack_object(child, field, &mut dst[range])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pack_objects(&self, cells: &[CellId], ty: &CType) -> ExecResult<Vec<u8>> {
+        let stride = ty.layout().size();
+        let len = stride
+            .checked_mul(cells.len())
+            .ok_or(InterpreterError::Limit(ExecutionLimit::Capacity))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| InterpreterError::Limit(ExecutionLimit::Capacity))?;
+        bytes.resize(len, 0);
+        for (&cell, dst) in cells.iter().zip(bytes.chunks_exact_mut(stride)) {
+            self.pack_object(cell, ty, dst)?;
+        }
+        Ok(bytes)
+    }
+
+    // For a returned record, allocate the normal component cells. On a
+    // writeback, update the existing cells so other projections stay valid.
+    fn unpack_object(&mut self, cell: CellId, ty: &CType, src: &[u8]) -> ExecResult<()> {
+        if src.len() != ty.layout().size() {
+            return Err(invalid("wrong C object size"));
+        }
+        if let CType::Scalar(scalar) = ty {
+            let mut bytes = [0; 8];
+            bytes[..src.len()].copy_from_slice(src);
+            let value = unpack(u64::from_le_bytes(bytes), *scalar);
+            if self.storage.cell(cell).is_some_and(|c| c.is_present()) {
+                *self.storage.value_mut(cell)? = value;
+            } else {
+                self.storage.put(cell, value)?;
+            }
+            self.trace.push(TraceEvent::CellWrite { cell });
+        } else {
+            self.ensure_aggregate_skeleton(cell, &BTreeSet::new())?;
+            let RuntimeValue::Aggregate(value) = self.storage.value(cell)? else {
+                return Err(invalid("expected a C aggregate destination"));
+            };
+            for (i, child) in value.components.clone().into_iter().enumerate() {
+                let (field, range) = component(ty, i)?;
+                self.unpack_object(child, field, &src[range])?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn foreign_step(&mut self, index: usize, body: &TypedBody) -> ExecResult<Step> {
@@ -179,32 +262,41 @@ impl Machine<'_> {
                     else {
                         return Err(invalid("invalid C callback parameter"));
                     };
-                    self.enter_callback(parameters[parameter], types, *result, &arguments, span)?;
+                    self.enter_callback(
+                        parameters[parameter],
+                        types,
+                        result.clone(),
+                        &arguments,
+                        span,
+                    )?;
                 }
-                Reply::Returned { bits, writes, .. } => {
+                Reply::Returned { result, writes, .. } => {
                     for (i, bytes) in writes {
-                        if sig.parameters.get(i) != Some(&ForeignParam::Bytes(RefMode::Exclusive)) {
+                        let Some(ForeignParam::Borrow {
+                            mode: RefMode::Exclusive,
+                            element,
+                            slice,
+                        }) = sig.parameters.get(i)
+                        else {
                             return Err(invalid("invalid C writeback parameter"));
+                        };
+                        let reference = self.borrowed(parameters[i], RefMode::Exclusive)?;
+                        let cells = borrowed_cells(reference, *slice)?.to_vec();
+                        let stride = element.layout().size();
+                        if cells.len().checked_mul(stride) != Some(bytes.len()) {
+                            return Err(invalid("C writeback changed the object size"));
                         }
-                        let reference = self.byte_argument(parameters[i], RefMode::Exclusive)?;
-                        let elements = reference
-                            .elements
-                            .as_ref()
-                            .ok_or_else(|| invalid("mutable byte slice has no element cells"))?
-                            .clone();
-                        if elements.len() != bytes.len() {
-                            return Err(invalid("C writeback changed slice length"));
-                        }
-                        for (cell, byte) in elements.into_iter().zip(bytes) {
-                            *self.storage.value_mut(cell)? = RuntimeValue::Integer(
-                                IntegerValue::from_bits(IntType::U8, byte.into()),
-                            );
-                            self.trace.push(TraceEvent::CellWrite { cell });
+                        for (cell, src) in cells.into_iter().zip(bytes.chunks_exact(stride)) {
+                            self.unpack_object(cell, element, src)?;
                         }
                     }
                     let cell = self.local_cell(index, body.return_local)?;
                     self.storage.mark_live(cell)?;
-                    self.storage.put(cell, unpack(bits, sig.result))?;
+                    if let Some(ty) = &sig.result {
+                        self.unpack_object(cell, ty, &result)?;
+                    } else {
+                        self.storage.put(cell, RuntimeValue::Unit)?;
+                    }
                     self.foreign.calls.remove(&id);
                     self.foreign.finishing.insert(id);
                 }
@@ -213,22 +305,27 @@ impl Machine<'_> {
         }
         let mut args = Vec::new();
         for (&cell, param) in parameters.iter().zip(&sig.parameters) {
-            let mut arg = Argument {
-                bits: 0,
-                bytes: Vec::new(),
-            };
-            match param {
-                ForeignParam::Value(ty) => arg.bits = pack(self.storage.value(cell)?, *ty)?,
-                ForeignParam::Bytes(mode) => {
-                    let r = self.byte_argument(cell, *mode)?;
-                    arg.bytes = self.reference_byte_sequence(r, "invalid FFI byte view")?;
+            let arg = match param {
+                ForeignParam::Value(ty) => self.pack_objects(&[cell], ty)?,
+                ForeignParam::Borrow {
+                    mode,
+                    element,
+                    slice,
+                } => {
+                    let r = self.borrowed(cell, *mode)?;
+                    if *slice && matches!(element, CType::Scalar(CScalar::Integer(IntType::U8))) {
+                        self.reference_byte_sequence(r, "invalid FFI byte view")?
+                    } else {
+                        self.pack_objects(borrowed_cells(r, *slice)?, element)?
+                    }
                 }
                 ForeignParam::Callback { .. } => {
                     if !matches!(self.storage.value(cell)?, RuntimeValue::Closure { .. }) {
                         return Err(invalid("expected C callback closure"));
                     }
+                    Vec::new()
                 }
-            }
+            };
             args.push(arg);
         }
         let lane = if waiting { u64::MAX } else { worker as u64 };
@@ -246,9 +343,9 @@ impl Machine<'_> {
     fn enter_callback(
         &mut self,
         closure: CellId,
-        types: &[ForeignValue],
-        result: Option<ForeignValue>,
-        args: &[u64],
+        types: &[CType],
+        result: Option<CType>,
+        args: &[Vec<u8>],
         span: Span,
     ) -> ExecResult<()> {
         let RuntimeValue::Closure { body, bindings, .. } = self.storage.value(closure)? else {
@@ -276,11 +373,11 @@ impl Machine<'_> {
                     )?;
                 }
                 crate::mir::LocalRole::Parameter => {
-                    let (&bits, &ty) = args
+                    let (bytes, ty) = args
                         .next()
                         .ok_or_else(|| invalid("missing callback argument"))?;
                     self.storage.mark_live(cell)?;
-                    self.storage.put(cell, unpack(bits, Some(ty)))?;
+                    self.unpack_object(cell, ty, bytes)?;
                 }
                 _ => {}
             }
@@ -298,16 +395,16 @@ impl Machine<'_> {
             .callbacks
             .remove(&self.activations[index].id)
             .unwrap();
-        let bits = if let Some(ty) = result {
-            pack(self.storage.value(cell)?, ty)?
+        let bytes = if let Some(ty) = result {
+            self.pack_objects(&[cell], &ty)?
         } else {
-            0
+            Vec::new()
         };
         let frame = self.activations.pop().unwrap();
         self.release_activation(frame)?;
         let task = self.current_task();
         let host = self.foreign.host.as_mut().unwrap();
-        host.resume(self.tasks.worker(task), bits)
+        host.resume(self.tasks.worker(task), &bytes)
             .map_err(|e| self.host_error(e))?;
         self.tasks.wait_foreign();
         Ok(Step::Continue)

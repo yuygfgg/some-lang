@@ -6527,18 +6527,18 @@ impl<'a> Machine<'a> {
                 RuntimeError::new(RuntimeErrorKind::TypeMismatch, "expected a byte slice").into(),
             );
         };
-        self.validate_byte_access(reference, RefMode::Shared)?;
+        self.validate_foreign_access(reference, RefMode::Shared)?;
         self.reference_byte_sequence(reference, "invalid byte slice")
     }
 
-    /// Check both the descriptor and authority over every byte passed to
+    /// Check both the descriptor and authority over each object passed to
     /// the C host or a compiler service.
-    fn validate_byte_access(&self, reference: &ReferenceValue, mode: RefMode) -> ExecResult<()> {
+    fn validate_foreign_access(&self, reference: &ReferenceValue, mode: RefMode) -> ExecResult<()> {
         self.validate_reference(reference)?;
         if reference.mode != mode {
             return Err(RuntimeError::new(
                 RuntimeErrorKind::TypeMismatch,
-                "byte slice has the wrong borrow mode",
+                "foreign argument has the wrong borrow mode",
             )
             .into());
         }

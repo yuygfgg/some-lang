@@ -1,9 +1,11 @@
-export extern "C" fn some_fs_metadata(path: &[u8], follow: bool, save: fn(i32, i64, u32, i64) -> void) -> i32 no_park no_affinity model {
-    if (model_unknown::<bool>()) {
-        save(model_unknown::<i32>(), model_unknown::<i64>(), model_unknown::<u32>(), model_unknown::<i64>());
-    }
-    model_unknown::<i32>()
+export extern "C" struct SomeFsMetadata {
+    status: i32;
+    kind: i32;
+    size: i64;
+    modified: i64;
+    mode: u32;
 }
+export extern "C" fn some_fs_metadata(path: &[u8], follow: bool) -> SomeFsMetadata no_park no_affinity;
 export extern "C" fn some_fs_exists(path: &[u8]) -> i32 no_park no_affinity;
 export extern "C" fn some_fs_create_dir(path: &[u8], parents: bool) -> i32 no_park no_affinity;
 export extern "C" fn some_fs_remove(path: &[u8], directory: bool) -> i32 no_park no_affinity;
@@ -12,10 +14,8 @@ export extern "C" fn some_fs_copy_target(fd: i32, dst: &[u8]) -> i32 no_park no_
 
 export extern "C" type Dir;
 export extern "C" type Name;
-export extern "C" fn some_fs_open_dir(path: &[u8], opened: fn(Dir) -> void) -> i32 no_park no_affinity model {
-    if (model_unknown::<bool>()) { opened(model_unknown::<Dir>()); }
-    model_unknown::<i32>()
-}
+export extern "C" struct SomeFsOpenDir { handle: Dir; status: i32; }
+export extern "C" fn some_fs_open_dir(path: &[u8]) -> SomeFsOpenDir no_park no_affinity;
 export extern "C" fn some_fs_read_dir(dir: Dir, visit: fn(Name, usize) -> void) -> i32 no_park no_affinity model {
     if (model_unknown::<bool>()) { visit(model_unknown::<Name>(), model_unknown::<usize>()); }
     model_unknown::<i32>()

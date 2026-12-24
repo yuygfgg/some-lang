@@ -1,5 +1,4 @@
 import /io as io;
-import /unwrap;
 import ./raw as c;
 
 export enum FileKind { File, Directory, Symlink, Other }
@@ -21,12 +20,14 @@ fn file_kind(code: i32) -> FileKind {
 }
 
 fn stat(path: &[u8], follow: bool) -> Result<Metadata, io::IoError> {
-    let @info: Option<Metadata> = Option::None;
-    let save = |kind: i32, size: i64, mode: u32, modified: i64| with (out = &mut info) {
-        *out = Option::Some(Metadata { kind: file_kind(kind), size: size, mode: mode, modified: modified });
-    };
-    status(unsafe { c::some_fs_metadata(path, follow, move save) })?;
-    Result::Ok(info.unwrap())
+    let info = unsafe { c::some_fs_metadata(path, follow) };
+    status(info.status)?;
+    Result::Ok(Metadata {
+        kind: file_kind(info.kind),
+        size: info.size,
+        mode: info.mode,
+        modified: info.modified,
+    })
 }
 
 export fn metadata(path: &[u8]) -> Result<Metadata, io::IoError> { stat(path, true) }
@@ -70,10 +71,9 @@ struct Directory { raw: c::Dir; }
 drop(dir: &mut Directory) { unsafe { c::some_fs_close_dir((*dir).raw); } }
 
 fn open_dir(path: &[u8]) -> Result<Directory, io::IoError> {
-    let @handle: Option<c::Dir> = Option::None;
-    let opened = |dir: c::Dir| with (out = &mut handle) { *out = Option::Some(dir); };
-    status(unsafe { c::some_fs_open_dir(path, move opened) })?;
-    Result::Ok(Directory { raw: handle.unwrap() })
+    let result = unsafe { c::some_fs_open_dir(path) };
+    status(result.status)?;
+    Result::Ok(Directory { raw: result.handle })
 }
 
 fn read_entry(dir: &Directory) -> Result<Option<DirEntry>, io::IoError> {

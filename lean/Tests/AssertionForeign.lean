@@ -95,7 +95,7 @@ private theorem unknownReplies :
       cases rest with
       | int rest =>
         cases rest
-        exact ⟨_, rfl, FFI.Scalar.draw_iff.mp ⟨sample.nat, rfl⟩⟩
+        exact ⟨_, rfl, FFI.Scalar.draw_iff.mp ⟨fun _ => sample.nat, rfl⟩⟩
 
 private def replied (w : FFI.World) (t : State) : Prop :=
   ∃ n, IntTy.i64.inRange n ∧ t = writeRequest.returned (request w) n

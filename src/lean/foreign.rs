@@ -6,31 +6,58 @@ use super::modules;
 use super::proof::{templates::ProofAction, Elaboration};
 use crate::driver::CompiledProgram;
 use crate::ids::FileId;
-use crate::types::ffi::{ForeignParam, ForeignSignature, ForeignValue};
-use crate::types::RefMode;
+use crate::types::ffi::{CScalar, CType, ForeignParam, ForeignSignature};
+use crate::types::{IntType, RefMode};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
-fn scalar(value: Option<ForeignValue>) -> Owned<abi::FfiScalar> {
-    match value {
-        None => abi::ffi_unit(),
-        Some(ForeignValue::Bool) => abi::ffi_bool(),
-        Some(ForeignValue::Integer(t)) => abi::ffi_int(t.into()),
-        Some(ForeignValue::Float(t)) => abi::ffi_float(t.into()),
-        Some(ForeignValue::Handle) => abi::ffi_handle(),
+// Shadows use declaration order and scalar kinds. Target-specific padding
+// and addresses never enter the proposition.
+fn value(ty: &CType) -> Owned<abi::FfiScalar> {
+    match ty {
+        CType::Scalar(CScalar::Bool) => abi::ffi_bool(),
+        CType::Scalar(CScalar::Integer(t)) => abi::ffi_int((*t).into()),
+        CType::Scalar(CScalar::Float(t)) => abi::ffi_float((*t).into()),
+        CType::Scalar(CScalar::Handle) => abi::ffi_handle(),
+        CType::Record(record) => abi::ffi_record(
+            string(&record.name),
+            list(
+                record
+                    .fields
+                    .iter()
+                    .map(|f| abi::ffi_field(string(&f.name), value(&f.ty))),
+            ),
+        ),
+        CType::Array { element, count, .. } => {
+            abi::ffi_array(value(element), abi::nat(*count as usize))
+        }
     }
 }
 
 pub(super) fn signature(sig: &ForeignSignature) -> Owned<abi::FfiSignature> {
     let params = sig.parameters.iter().map(|p| match p {
-        ForeignParam::Value(value) => abi::ffi_value(scalar(Some(*value))),
-        ForeignParam::Bytes(mode) => abi::ffi_bytes((*mode == RefMode::Exclusive).into()),
+        ForeignParam::Value(ty) => abi::ffi_value(value(ty)),
+        ForeignParam::Borrow {
+            mode,
+            element,
+            slice,
+        } => {
+            let writable = (*mode == RefMode::Exclusive).into();
+            match (slice, element) {
+                (true, CType::Scalar(CScalar::Integer(IntType::U8))) => abi::ffi_bytes(writable),
+                (true, _) => abi::ffi_slice(writable, value(element)),
+                (false, _) => abi::ffi_ref(writable, value(element)),
+            }
+        }
         ForeignParam::Callback { parameters, result } => abi::ffi_callback(
-            list(parameters.iter().map(|v| scalar(Some(*v)))),
-            scalar(*result),
+            list(parameters.iter().map(value)),
+            result.as_ref().map_or_else(abi::ffi_unit, value),
         ),
     });
-    abi::ffi_signature(list(params), scalar(sig.result))
+    abi::ffi_signature(
+        list(params),
+        sig.result.as_ref().map_or_else(abi::ffi_unit, value),
+    )
 }
 
 pub(super) struct Declarations {

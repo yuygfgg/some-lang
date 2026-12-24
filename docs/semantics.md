@@ -537,9 +537,10 @@ obligations of foreign implementations.
 A source `extern "C" fn` can end with a semicolon. The checker then uses
 the following default ownership model.
 
-- Each result can be any value of the declared scalar or handle type.
-- Each byte in a writable slice can change independently. The shim cannot
-  change the slice length or write beyond its bounds.
+- Each result can be any value of its declared C type.
+- Each object behind an exclusive reference and each element in a writable
+  slice can change independently. The shim must preserve the slice length
+  and stay within the borrowed storage.
 - A shim can call any callback zero or more times, in any order. Each call
   supplies unknown values of the declared parameter types. The checker
   carries the state of each closure across invocations.
@@ -547,7 +548,7 @@ the following default ownership model.
 An explicit `model` block replaces the default. Analysis treats the block
 as the function body, including calls through callback parameters,
 branches, scope exits and drops. A reachable `model_unknown::<T>()` supplies
-an unknown value of the given scalar or foreign handle type. Each evaluation
+an unknown scalar, handle, C struct or fixed C array. Each evaluation
 can give a different value. For example, a model that calls a callback while a fresh
 unknown Boolean is true represents zero or more calls. A model that calls it
 once promises a single call on that path. A constant success code promises

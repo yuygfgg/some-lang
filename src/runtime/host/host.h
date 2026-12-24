@@ -5,12 +5,12 @@
 
 // Private to a host command. The C shim only sees typed arguments.
 typedef struct {
-    uint64_t bits, call, parameter;
+    void *bytes;
     size_t size;
-    uint8_t *bytes;
+    uint64_t call, parameter;
     int written;
-    uint8_t empty;
 } sl_host_arg;
 
-uint64_t sl_host_callback(sl_host_arg *, size_t, const uint64_t *);
-uint64_t sl_host_invoke(uint64_t body, sl_host_arg *args);
+void sl_host_callback(sl_host_arg *, size_t, const sl_host_arg *, void *, size_t);
+void sl_host_invoke(uint64_t body, sl_host_arg *args, sl_host_arg *out);
+void sl_host_result(sl_host_arg *out, const void *data, size_t size);

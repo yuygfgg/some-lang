@@ -692,7 +692,7 @@ impl IntrinsicCall {
             ParseI64 | HostExchange => FailureReason::new(Code::MissingPermission, "the input bytes must remain readable throughout this call"),
             AtomicNew | AtomicRead | AtomicWrite | AtomicArithmetic => FailureReason::new(Code::MissingPermission, "this atomic operation requires an initialized value and access to its storage"),
             Cancel | CancellationState => FailureReason::new(Code::MissingPermission, "this operation requires a live, accessible task handle"),
-            OpaqueValue | ForeignHandle | Abort => FailureReason::new(Code::InvalidTransfer, "cannot transfer the arguments or store the result of this call"),
+            OpaqueValue | ModelUnknown | Abort => FailureReason::new(Code::InvalidTransfer, "cannot transfer the arguments or store the result of this call"),
         }
     }
 }

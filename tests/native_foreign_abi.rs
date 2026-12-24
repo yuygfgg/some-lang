@@ -291,3 +291,132 @@ fn standard_output_and_shim_bytes_share_a_stream_up_to_abort() {
         b"before\x00\xff-7",
     );
 }
+
+#[test]
+fn c_records_share_their_layout_across_values_borrows_and_slices() {
+    expect_binding(
+        r#"
+        import /fmt/raw as out;
+        extern "C" struct Packet {
+            tag: u8;
+            coords: [Point; 2];
+            stamp: u64;
+            flags: [[bool; 2]; 2];
+        }
+        extern "C" struct Point { x: f32; y: f32; }
+        extern "C" fn point(p: Point) -> Point;
+        extern "C" fn make_packet(p: Point) -> Packet;
+        extern "C" fn transform(p: Packet, origin: &Point, result: &mut Packet) -> Packet;
+        extern "C" fn shift(p: &mut [Packet], weights: &[i32], total: &mut i64) -> usize;
+        extern "C" fn inspect(p: &[Packet], total: &i64) -> bool;
+        fn main() -> void {
+            let origin = unsafe { point(Point { x: 3.0, y: 4.0 }) };
+            let @p = unsafe { make_packet(origin) };
+            let q = unsafe { transform(p, &origin, &mut p) };
+            if (p.stamp != 42 || q.stamp != 41 || !p.flags[1][0]) { abort(); }
+            let @packets: Array<Packet> = [q, p, q];
+            let weights: [i32; 2] = [5, -7];
+            let @total: i64 = -2;
+            if (unsafe { shift(&mut packets[1..], &weights[..], &mut total) } != 2) { abort(); }
+            if (!unsafe { inspect(&packets[..], &total) }) { abort(); }
+            if (unsafe { shift(&mut packets[0..0], &weights[0..0], &mut total) } != 0) { abort(); }
+            if (packets[0].tag != 1 || packets[1].tag != 6 || packets[2].coords[1].y != -3.0) { abort(); }
+            out::write_i64(total);
+        }
+        "#,
+        r#"
+        _Static_assert(sizeof(Packet) == 40, "record stride");
+        _Static_assert(offsetof(Packet, stamp) == 24, "nested alignment");
+        Point point(Point p) { return (Point){p.x + 2, p.y}; }
+        Packet make_packet(Point p) {
+            return (Packet){ .tag = 1, .coords = { p, p }, .stamp = 41, .flags = {{0, 1}, {1, 0}} };
+        }
+        Packet transform(Packet p, const Point *origin, Packet *result) {
+            if (origin->x != 5 || p.coords[0].x != 5 || !p.flags[0][1]) p.stamp = 0;
+            *result = p;
+            result->stamp++;
+            return p;
+        }
+        size_t shift(Packet *p, size_t n, const int32_t *w, size_t m, int64_t *sum) {
+            if (!p || !w || n != m || (uintptr_t)p % _Alignof(Packet)) return 99;
+            for (size_t i = 0; i < n; i++) {
+                p[i].tag += 5;
+                p[i].coords[1].y += w[i];
+                *sum += p[i].stamp;
+            }
+            return n;
+        }
+        _Bool inspect(const Packet *p, size_t n, const int64_t *sum) {
+            return n == 3 && *sum == 81 && p[1].coords[1].y == 9;
+        }
+        "#,
+        0,
+        b"81",
+    );
+}
+
+#[test]
+fn references_preserve_fixed_array_dimensions_and_handle_identity() {
+    expect_binding(
+        r#"
+        import /fmt/raw as out;
+        extern "C" type Token;
+        extern "C" struct Item { token: Token; weight: f64; }
+        extern "C" fn sample_item() -> Item;
+        extern "C" fn update_item(i: &mut Item, a: &[i16; 3], b: &mut [[i16; 3]]) -> bool;
+        extern "C" fn read_item(i: &Item, t: &Token) -> i64;
+        fn main() -> void {
+            let @i = unsafe { sample_item() };
+            let a: [i16; 3] = [10, -6, 42];
+            let @b: [[i16; 3]; 2] = [a, a];
+            if (!unsafe { update_item(&mut i, &a, &mut b[..]) }) { abort(); }
+            if (b[1][2] != -6 || b[0][1] != -6) { abort(); }
+            out::write_i64(unsafe { read_item(&i, &i.token) });
+        }
+        "#,
+        r#"
+        static int token;
+        Item sample_item(void) { return (Item){ &token, -0.5 }; }
+        _Bool update_item(Item *i, const int16_t (*a)[3], int16_t (*b)[3], size_t n) {
+            if (n != 2 || (*a)[2] != 42 || i->token != &token) return 0;
+            b[1][2] = (*a)[1];
+            i->weight *= (*a)[0];
+            return 1;
+        }
+        int64_t read_item(const Item *i, void *const *p) {
+            return *p == &token ? (int64_t)i->weight : 0;
+        }
+        "#,
+        0,
+        b"-5",
+    );
+}
+
+#[test]
+fn synchronous_callbacks_take_and_return_records_by_value() {
+    expect_binding(
+        r#"
+        import /fmt/raw as out;
+        extern "C" struct Reading { stamp: i64; samples: [i32; 4]; }
+        extern "C" fn adjust(f: fn(Reading) -> Reading) -> Reading;
+        fn main() -> void {
+            let @n: i64 = 0;
+            let r = unsafe {
+                adjust(|r: Reading| with (count = &mut n) {
+                    *count += 1;
+                    Reading { stamp: r.stamp + *count, samples: r.samples }
+                })
+            };
+            out::write_i64(r.stamp + (r.samples[2] as i64));
+        }
+        "#,
+        r#"
+        Reading adjust(Reading (*f)(void *, Reading), void *ctx) {
+            Reading start = { 32, { 1, 2, 7, 8 } };
+            return f(ctx, f(ctx, start));
+        }
+        "#,
+        0,
+        b"42",
+    );
+}

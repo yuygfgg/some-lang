@@ -37,7 +37,6 @@ use crate::ids::{
 };
 use crate::mir::{AggregateKind, CallTarget, OperationKind, TerminatorKind, TypedBody};
 use crate::types::definitions::Definitions;
-use crate::types::ffi::ForeignValue;
 use crate::types::interner::TypeInterner;
 use crate::types::prelude::IntrinsicKind;
 use crate::types::TypeKind;
@@ -3396,16 +3395,6 @@ impl<'a> ProgramSolver<'a> {
                     Some(point),
                 ));
             };
-            let call = if kind == Some(IntrinsicKind::ModelUnknown)
-                && shape
-                    .place_value_type(destination)
-                    .and_then(|ty| ForeignValue::from_type(ty, self.types, self.definitions))
-                    == Some(ForeignValue::Handle)
-            {
-                IntrinsicCall::ForeignHandle
-            } else {
-                call
-            };
             transfer_intrinsic_call(
                 shape,
                 body,
@@ -5244,9 +5233,8 @@ fn intrinsic_call_for_kind(kind: Option<IntrinsicKind>) -> Option<IntrinsicCall>
         IntrinsicKind::ParseI64 => Some(IntrinsicCall::ParseI64),
         IntrinsicKind::HostExchange => Some(IntrinsicCall::HostExchange),
         IntrinsicKind::Abort => Some(IntrinsicCall::Abort),
-        IntrinsicKind::ModelUnknown | IntrinsicKind::FfiIsNull | IntrinsicKind::BitCast => {
-            Some(IntrinsicCall::OpaqueValue)
-        }
+        IntrinsicKind::ModelUnknown => Some(IntrinsicCall::ModelUnknown),
+        IntrinsicKind::FfiIsNull | IntrinsicKind::BitCast => Some(IntrinsicCall::OpaqueValue),
         IntrinsicKind::MatrixFromValues => Some(IntrinsicCall::MatrixFromValues),
         IntrinsicKind::MatrixRows => Some(IntrinsicCall::MatrixRows),
         IntrinsicKind::RowCount => Some(IntrinsicCall::RowCount),

@@ -22,21 +22,17 @@ use std::{
     time::Instant,
 };
 
-pub(crate) struct Argument {
-    pub bits: u64,
-    pub bytes: Vec<u8>,
-}
 pub(crate) enum Reply {
     Parked(ActivationId),
     Returned {
         call: ActivationId,
-        bits: u64,
+        result: Vec<u8>,
         writes: Vec<(usize, Vec<u8>)>,
     },
     Callback {
         call: ActivationId,
         parameter: usize,
-        arguments: Vec<u64>,
+        arguments: Vec<Vec<u8>>,
     },
 }
 
@@ -45,31 +41,39 @@ fn word(input: &mut impl Read) -> io::Result<u64> {
     input.read_exact(&mut bytes)?;
     Ok(u64::from_ne_bytes(bytes))
 }
+fn read_bytes(input: &mut impl Read) -> io::Result<Vec<u8>> {
+    let size = word(input)?;
+    let mut bytes = Vec::new();
+    input.take(size).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
 fn read_reply(input: &mut impl Read) -> io::Result<Reply> {
     let kind = word(input)?;
     let call = ActivationId::from_u64(word(input)?);
     match kind {
         4 => Ok(Reply::Parked(call)),
         1 => {
-            let bits = word(input)?;
+            let result = read_bytes(input)?;
             let mut writes = Vec::new();
             for _ in 0..word(input)? {
                 let index = word(input)? as usize;
-                let size = word(input)?;
-                let mut bytes = Vec::new();
-                input.take(size).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 != size {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                writes.push((index, bytes));
+                writes.push((index, read_bytes(input)?));
             }
-            Ok(Reply::Returned { call, bits, writes })
+            Ok(Reply::Returned {
+                call,
+                result,
+                writes,
+            })
         }
         2 => {
             let parameter = word(input)? as usize;
             let mut arguments = Vec::new();
             for _ in 0..word(input)? {
-                arguments.push(word(input)?);
+                arguments.push(read_bytes(input)?);
             }
             Ok(Reply::Callback {
                 call,
@@ -206,7 +210,7 @@ impl Host {
         lane: u64,
         call: ActivationId,
         body: BodyId,
-        args: &[Argument],
+        args: &[Vec<u8>],
     ) -> io::Result<()> {
         self.words(&[
             1,
@@ -216,13 +220,14 @@ impl Host {
             args.len() as u64,
         ])?;
         for arg in args {
-            self.words(&[arg.bits, arg.bytes.len() as u64])?;
-            self.commands.write_all(&arg.bytes)?;
+            self.words(&[arg.len() as u64])?;
+            self.commands.write_all(arg)?;
         }
         self.commands.flush()
     }
-    pub fn resume(&mut self, lane: usize, bits: u64) -> io::Result<()> {
-        self.words(&[2, lane as u64, bits])?;
+    pub fn resume(&mut self, lane: usize, result: &[u8]) -> io::Result<()> {
+        self.words(&[2, lane as u64, result.len() as u64])?;
+        self.commands.write_all(result)?;
         self.commands.flush()
     }
     pub fn poll(&self, block: bool) -> io::Result<Option<Reply>> {

@@ -243,7 +243,7 @@ needs to understand the meaning of item 9.
   selection and surrounding text on the platform side. Supply accessibility
   data from a semantic snapshot. The main thread must be able to answer
   system queries without waiting for the UI task to call back into it.
-- **FFI lifetime.** C++ must copy bytes it needs after a call returns.
+- **FFI lifetime.** C++ must copy borrowed data it needs after a call returns.
   A synchronous [callback](../skills/some-lang/references/11-ffi.md#113-calling-a-closure-from-c)
   cannot park or escape the call. For asynchronous notification, retain
   the [event handle](../std/wait/README.md#with_event_handle) before the
@@ -281,6 +281,13 @@ boundary. Use opaque resource IDs in scenes. Use the existing
 [CMake shim support](../skills/some-lang/references/11-ffi.md#116-configuring-a-shim-in-a-project)
 and the [C ABI](syntax.md#c-bindings). The compiler and standard library
 remain independent of the selected backend.
+
+Use [C structs and typed borrows](syntax.md#c-structs-and-typed-borrows)
+for shared geometry and drawing commands. Define each record once in
+some-lang. The C++ shim uses the generated typedefs from `some_lang_ffi.h`.
+A batch such as `&[DrawRect]` supplies a pointer and a rectangle count.
+The shim converts each rectangle to Qt values. A queued frame must own
+the data it needs after the call.
 
 ### First backend
 

@@ -754,8 +754,9 @@ extern "C" fn sample(dst: &mut [u8]) -> i32;
 extern "C" fn once(f: fn() -> void) -> void no_park model { f(); }
 ```
 
-The default model permits any result of the declared type, any byte changes
-within each writable slice and any sequence of synchronous callbacks.
+The default model permits any result of the declared type. It permits writes
+to each object or slice element borrowed exclusively. It also permits any
+sequence of synchronous callbacks.
 Replace the semicolon with `model { ... }` when the checker needs a tighter
 description. In the second declaration, the shim must call `f` exactly once.
 Models never execute. They cannot contain assertions or reach markers.
@@ -790,21 +791,52 @@ a C prototype for the shim with the following parameter and result types.
 | `usize`, `bool`, `f32`, `f64` | `size_t`, `_Bool`, `float`, `double` respectively |
 | Opaque handle | `void *` |
 | `void` result | `void` |
-| `&[u8]` parameter | `const uint8_t *` and `size_t` length |
-| `&mut [u8]` parameter | `uint8_t *` and `size_t` length |
+| `extern "C" struct T` | Generated C typedef `T` passed or returned by value |
+| `&T`, `&mut T` parameters | Pointer to a const or writable `T` |
+| `&[T]`, `&mut [T]` parameters | Pointer to const or writable elements and a `size_t` element count |
 | `fn(A, B) -> R` parameter | `R (*)(void *, A, B)` and `void *` context |
 
 The shim receives each parameter in declaration order. A callback accepts
-scalars and handles. It returns a scalar, handle or `void`. Pass the supplied
+scalars, handles and C structs by value. It can return any of these types
+or `void`. Pass the supplied
 context as the callback's first argument. The binding model specifies how
 often the shim can call the callback.
 
-Native calls borrow the contiguous bytes of each slice directly. The
-interpreter sends a copy to its host process and copies mutable bytes back
-on normal return. The shim must respect the supplied length even for an
-empty slice. Permission to use the pointer and callback context expires
-when the call returns. To keep bytes after return, the shim must make its
-own copy. See the [model rules](semantics.md#44-summaries-as-interfaces).
+#### C structs and typed borrows
+
+```text
+extern "C" struct Point { x: f32; y: f32; }
+extern "C" struct Line { ends: [Point; 2]; color: u32; }
+extern "C" fn translate(lines: &mut [Line], delta: Point) -> void;
+```
+
+The compiler writes these definitions and the function prototype to
+`some_lang_ffi.h`. The C signature is `void translate(Line *, size_t, Point)`.
+The header checks each struct's size, alignment and field offsets against
+the target C compiler. C typedefs and C functions share one namespace.
+Use distinct, unqualified names across modules. Use field names that are
+valid in the shim's source language.
+
+A C struct must have at least one field. It cannot have type parameters or
+a destructor. Fields may contain scalars, opaque handles, other C structs
+and nonempty fixed arrays of those types. A fixed array keeps its dimensions
+inside a struct. Borrow an array as `&[T; N]` to pass a pointer to the entire
+array, or as a slice to pass its elements and length. To pass an array by
+value, wrap it in a C struct. Ordinary structs have no public C layout.
+
+Native calls borrow the original storage. The interpreter sends a copy to
+the C host and writes back exclusive borrows on normal return. The shim must
+access only initialized objects within the borrow. It must preserve valid
+field values and the slice length. Padding has no language value. Do not
+compare object addresses or padding to infer language-level identity.
+Permission to use a borrowed pointer or callback context expires when the
+call returns. See the [model rules](semantics.md#44-summaries-as-interfaces)
+and the [C tutorial](../skills/some-lang/references/11-ffi.md#passing-structs).
+
+[Lean shadows](lean-ffi.md#describe-c-structs-and-typed-borrows) use the
+declared fields and array dimensions. They can supply results, request
+callbacks and update exclusive borrows. The proof observes the values
+independently of target padding.
 
 ## 6. Structs, Enums, and Patterns
 

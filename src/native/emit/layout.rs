@@ -183,7 +183,25 @@ impl Module<'_> {
                             .iter()
                             .map(|f| self.types.substitute(f.ty, &subst))
                             .collect();
-                        self.record(items, hook)?
+                        let layout = self.record(items, hook)?;
+                        if let Some(c) = self.checked.program.definitions.c_records.get(&definition)
+                        {
+                            // The same layout drives header assertions and interpreter I/O.
+                            if layout.size != c.layout.size() as u64
+                                || layout.align != c.layout.align() as u64
+                                || layout
+                                    .fields
+                                    .iter()
+                                    .map(|f| f.offset)
+                                    .ne(c.fields.iter().map(|f| f.offset as u64))
+                            {
+                                return Err(format!(
+                                    "native layout disagrees with C struct `{}`",
+                                    c.name
+                                ));
+                            }
+                        }
+                        layout
                     }
                     TypeDefKind::Enum { variants } => {
                         // Discriminant zero denotes vacant storage. Variant payloads
