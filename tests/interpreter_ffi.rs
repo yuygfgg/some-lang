@@ -57,7 +57,7 @@ fn blocking_shims_and_nested_callbacks_use_the_tasks_original_worker() {
         cli()
             .current_dir(dir.path())
             .args(["run", "main.lang", "--c-shim", "meet.c"])
-            .env("SOME_WORKERS", "2"),
+            .env("SOME_WORKERS", "1"),
     )
     .unwrap();
     assert!(
@@ -169,13 +169,14 @@ fn a_single_worker_releases_a_pending_pipe_read_and_writes_back_only_the_view() 
         r#"
         import /io as io;
         import /unwrap;
-        fn main() -> void {
+        fn read_and_write() -> void {
             let producer = spawn(|| io::write_all(io::stdout(), "ok"));
             let @bytes: [u8; 4] = [77, 0, 0, 88];
             if (io::read(io::stdin(), &mut bytes[1..3]).unwrap() != 2) { abort(); }
             join(move producer).unwrap();
             if (bytes[0] != 77 || bytes[1] != 111 || bytes[2] != 107 || bytes[3] != 88) { abort(); }
         }
+        fn main() -> void { join(spawn(|| read_and_write())); }
     "#,
     )
     .unwrap();

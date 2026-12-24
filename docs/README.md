@@ -28,6 +28,11 @@ Copy the entire directory to keep the chapters and their relative links together
 - [Conformance map](conformance-map.md) connects language rules to tests
   and lists gaps in coverage.
 
+## Library design
+
+- [Native GUI design](gui-design.md) records the view model, main-thread
+  contract, proposed Qt backend and cross-platform validation plan.
+
 ## Verify a change
 
 Run the [compiler regression suites](conformance-map.md#running-the-regression-suites),

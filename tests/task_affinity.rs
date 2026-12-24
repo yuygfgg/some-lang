@@ -6,6 +6,75 @@ mod runner;
 use std::{fs, process::Command};
 
 #[test]
+fn root_calls_and_cleanup_use_the_entry_thread_and_children_use_the_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.lang"),
+        r#"
+        import /wait as w;
+        extern "C" fn on_entry() -> bool no_park no_affinity;
+        extern "C" fn invoke(f: fn() -> bool) -> bool no_park no_affinity;
+
+        struct Guard {}
+        drop(g: &mut Guard) {
+            if (!unsafe { on_entry() }) { abort(); }
+        }
+
+        fn main() -> void {
+            if (!unsafe { on_entry() }) { abort(); }
+            let guard = Guard {};
+            let child = spawn(|| {
+                w::sleep_ms(2);
+                unsafe { on_entry() }
+            });
+            if (join(move child)) { abort(); }
+            if (!unsafe { invoke(|| unsafe { on_entry() }) }) { abort(); }
+            let @group = task_group();
+            spawn_in(&mut group, || {
+                if (unsafe { on_entry() }) { abort(); }
+            });
+            join_group(move group);
+            w::sleep_ms(2);
+            if (!unsafe { on_entry() }) { abort(); }
+        }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("entry.c"),
+        r#"
+        #include <pthread.h>
+        static pthread_t entry;
+        __attribute__((constructor)) static void remember_entry(void) { entry = pthread_self(); }
+        _Bool on_entry(void) { return pthread_equal(pthread_self(), entry); }
+        _Bool invoke(_Bool (*f)(void *), void *ctx) { return f(ctx); }
+        "#,
+    )
+    .unwrap();
+    let cli = |op: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_some-lang"));
+        cmd.current_dir(dir.path())
+            .args([op, "main.lang", "--c-shim", "entry.c"]);
+        cmd
+    };
+    let check = |cmd: &mut Command| {
+        for workers in ["1", "2"] {
+            let output = runner::run_command(cmd.env("SOME_WORKERS", workers)).unwrap();
+            assert!(output.status.success(), "{cmd:?}: {output:?}");
+        }
+    };
+    check(&mut cli("run"));
+    if cfg!(feature = "native") {
+        let bin = dir.path().join("app");
+        for level in ["-O0", "-O2"] {
+            let build = runner::run_command(cli("build").args([level, "-o"]).arg(&bin)).unwrap();
+            assert!(build.status.success(), "{build:?}");
+            check(&mut Command::new(&bin));
+        }
+    }
+}
+
+#[test]
 fn portable_calls_allow_handoff_and_a_thread_bound_call_pins_the_new_worker() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -20,7 +89,7 @@ fn portable_calls_allow_handoff_and_a_thread_bound_call_pins_the_new_worker() {
         extern "C" fn bind_here() -> void no_park model {}
         extern "C" fn local() -> i64 no_park model { model_unknown::<i64>() }
 
-        fn main() -> void {
+        fn handoff() -> void {
             let other = spawn(|| unsafe { relay(); });
             unsafe { wait_relay(); }
             let hold = spawn(|| unsafe { hold_first(); });
@@ -37,6 +106,7 @@ fn portable_calls_allow_handoff_and_a_thread_bound_call_pins_the_new_worker() {
             w::sleep_ms(2);
             if (unsafe { local() } != expected) { abort(); }
         }
+        fn main() -> void { join(spawn(|| handoff())); }
     "#,
     )
     .unwrap();

@@ -16,7 +16,9 @@ fn descend(n: i64, root: &i64) -> i64 {
     *saved + inner
 }
 
-fn main() -> void {
+fn exercise() -> void {
     let root: i64 = 7;
     out::write_i64(descend(48, &root));
 }
+
+fn main() -> void { join(spawn(|| exercise())); }

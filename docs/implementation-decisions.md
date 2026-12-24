@@ -72,8 +72,18 @@ call. The interpreter has a separate transport for its host process.
 
 ### Scheduling a task
 
-The native compiler runs a non-scalar entry as a root task. The
-[scheduler](../src/native/scheduler.c) gives each worker two FIFO queues.
+The native compiler runs a non-scalar entry as a root task on the process
+entry thread. This thread runs only the root. It submits children to the
+pool and sleeps on a condition variable while the root is parked. A wake
+marks the root ready under the pool lock and signals the entry thread.
+The root uses the same stack and wait protocol as a suspended child.
+
+The [interpreter C host](../src/runtime/host/host.c) reserves lane zero
+for ordinary calls from the root on the host's entry thread. A separate
+reader routes commands and callback replies even during a blocking call.
+Lanes 1 through `SOME_WORKERS` serve children.
+
+The [scheduler](../src/native/scheduler.c) gives each worker two FIFO queues.
 One holds tasks that any worker can run. The other holds tasks bound to
 this thread by a thread-affine C call. A worker takes the older of its two
 queue heads. A busy worker also checks a peer periodically. A worker that
@@ -93,25 +103,25 @@ for work. Other publishers can share that notification until the search
 starts. If work remains after the search, the worker wakes another peer.
 An affinity-bound task always targets its own worker.
 
-The runtime separates two rights. One worker can execute a task at a time.
+The runtime separates two rights. One thread can execute a task at a time.
 One handle or group can consume its completion. Moving the handle changes
-the consumer. Parking changes which worker can run the task. The task keeps
+the consumer. Parking can change which worker runs a child. The task keeps
 the same execution record in both cases.
 
-The worker registers a wait before it saves the task context. A wake during
-registration or stack switching records a pending reschedule. Only the
-worker that saves the context can publish this task after it has returned
-to the scheduler stack. A later wake can queue an already suspended task
-directly. A scheduling budget uses the same handoff without a wait
-registration. No worker can claim a task while the old worker still uses its stack.
+The executing thread registers a wait before it saves the task context.
+A wake during registration or stack switching records a pending reschedule.
+The thread that saves the context publishes the task after it returns to
+the scheduler stack. A later wake can publish a suspended task directly.
+A budget yield uses the same handoff without a wait registration.
+No thread can claim a task while another thread still uses its stack.
 
 | State | Who can advance the task | Next action |
 | --- | --- | --- |
-| `READY` | One eligible worker | Remove the task from its queue and enter `RUNNING`. |
-| `RUNNING` | The current worker | Finish, register a wait or offer the worker to other ready tasks at a scheduling point. |
-| `PARKING` | The current worker or a notifier | The worker atomically commits the saved context to `WAITING`. An earlier wake records `RESCHEDULE`. |
-| `RESCHEDULE` | The worker after an early wake or budget yield, or the notifier after a late wake | Publish the saved task to a ready queue. |
-| `WAITING` | A notifier | Queue the task once when the wait completes. |
+| `READY` | The entry thread or an eligible worker | Resume the root or take a queued child and enter `RUNNING`. |
+| `RUNNING` | The current thread | Finish, register a wait or let another ready child use the worker at a scheduling point. |
+| `PARKING` | The current thread or a notifier | The thread atomically commits the saved context to `WAITING`. An earlier wake records `RESCHEDULE`. |
+| `RESCHEDULE` | The thread after an early wake or budget yield, or the notifier after a late wake | Signal the entry thread or queue the child. |
+| `WAITING` | A notifier | Publish the task once when the wait completes. |
 | `COMPLETED` | The completion owner | Collect the result or release the group child. |
 
 The [stack switch](../src/native/stacklet.c) restores the saved stack pointer,
@@ -120,9 +130,10 @@ the worker link for this dispatch. Resumption leaves the call chain, local
 addresses and loan identities in place. A [thread-affine binding](syntax.md#c-bindings)
 records its required worker separately. The worker can run other tasks during the wait.
 
-The compiler uses existing suspension boundaries for cooperative scheduling.
+Pool workers use existing suspension boundaries for cooperative scheduling.
 The [call-site analysis](../src/driver.rs) identifies calls that can park
-the current task. Each such call spends one unit of the task's budget.
+the current task. Each such call spends one unit of a child's budget.
+The root has no budget because it never shares its thread.
 The native scheduler and the interpreter with a C host currently use
 64 units per dispatch. The language makes no guarantee about the size of
 this budget. When it runs out the scheduler checks for other eligible work. This

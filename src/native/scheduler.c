@@ -80,6 +80,9 @@ struct worker {
 
 struct scheduler {
     pthread_mutex_t lock;
+    // The entry thread runs only the root. It never joins the idle list.
+    sl_task *root;
+    pthread_cond_t root_ready;
     worker *workers, *idle;
     _Atomic(worker *) thief;
     size_t count;
@@ -175,6 +178,11 @@ static bool push(worker *w, sl_task *task) {
 // Called with the pool lock for remote joins and external notifications.
 static void enqueue_locked(sl_task *task) {
     scheduler *pool = task->pool;
+    if (task == pool->root) {
+        task->state = READY;
+        checked(pthread_cond_signal(&pool->root_ready));
+        return;
+    }
     worker *bound = task->affinity;
     worker *target = bound ? bound : pool->idle;
     if (!target) target = task->last ? task->last : &pool->workers[0];
@@ -186,7 +194,7 @@ static void enqueue_locked(sl_task *task) {
 // must keep the pool alive through its last access after publication.
 static void publish(sl_task *task) {
     scheduler *pool = task->pool;
-    if (!executor || executor->pool != pool) {
+    if (!executor || executor->pool != pool || task == pool->root) {
         pthread_mutex_lock(&pool->lock);
         enqueue_locked(task);
         pthread_mutex_unlock(&pool->lock);
@@ -376,7 +384,7 @@ static void park_event(sl_event_waiter *waiter) {
 }
 
 bool sl_scheduler_is_parallel(void) {
-    return executor->pool->count > 1;
+    return running->pool->count > 1;
 }
 
 // A single producer owns the only wake. PARKING already handles a
@@ -452,7 +460,7 @@ static void finish(sl_task *task, sl_task_stack *stack) {
         if (wake(parent)) {
             // We can run the parent next without waking an idle worker.
             // Respect affinity and let a thief help with a local backlog.
-            if (parent->affinity && parent->affinity != executor)
+            if (parent == pool->root || (parent->affinity && parent->affinity != executor))
                 enqueue_locked(parent);
             else if (!push(executor, parent))
                 wake_thief(pool);
@@ -508,6 +516,28 @@ static void *worker_loop(void *arg) {
     sl_stack_worker_leave(&w->stack);
     executor = NULL;
     return NULL;
+}
+
+// Only the root runs on this thread. Leave the budget poll disabled and
+// executor unset so each child goes straight to the pool.
+static void run_root(scheduler *pool) {
+    sl_worker_stack thread;
+    sl_stack_worker_enter(&thread);
+    running = pool->root;
+    sl_task_stack *stack = &current_frame()->stack;
+    for (;;) {
+        running->state = RUNNING;
+        sl_stack_resume(&thread, stack);
+        if (stack->finished) break;
+        commit_suspend(running);
+        pthread_mutex_lock(&pool->lock);
+        while (running->state != READY)
+            checked(pthread_cond_wait(&pool->root_ready, &pool->lock));
+        pthread_mutex_unlock(&pool->lock);
+    }
+    running = NULL;
+    finish(pool->root, stack);
+    sl_stack_worker_leave(&thread);
 }
 
 void sl_scheduler_pin(void) {
@@ -588,6 +618,7 @@ void sl_run_root(void *out, void *env, void **args, sl_func entry) {
     const char *stats = getenv("SOME_SCHEDULER_STATS");
     scheduler pool = { .count = worker_count(), .collect_stats = stats && !strcmp(stats, "1") };
     checked(pthread_mutex_init(&pool.lock, NULL));
+    checked(pthread_cond_init(&pool.root_ready, NULL));
     pool.workers = allocate(pool.count, sizeof(*pool.workers));
     for (size_t i = 0; i < pool.count; ++i) {
         worker *w = &pool.workers[i];
@@ -596,7 +627,8 @@ void sl_run_root(void *out, void *env, void **args, sl_func entry) {
         checked(pthread_mutex_init(&w->queue_lock, NULL));
         checked(pthread_cond_init(&w->has_work, NULL));
     }
-    sl_task *root = start(&pool, new_task(entry, out, env, args, 0, false), NULL);
+    pool.root = new_task(entry, out, env, args, 0, false);
+    start(&pool, pool.root, NULL);
     pthread_attr_t attr;
     checked(pthread_attr_init(&attr));
     checked(pthread_attr_setstacksize(&attr, 8 * 1024 * 1024));
@@ -605,6 +637,7 @@ void sl_run_root(void *out, void *env, void **args, sl_func entry) {
         checked(pthread_create(&w->thread, &attr, worker_loop, w));
     }
     pthread_attr_destroy(&attr);
+    run_root(&pool);
     // A thief can still consult a peer's queue after that peer has exited.
     for (size_t i = 0; i < pool.count; ++i)
         checked(pthread_join(pool.workers[i].thread, NULL));
@@ -623,7 +656,8 @@ void sl_run_root(void *out, void *env, void **args, sl_func entry) {
                 pool.count, pool.created, pool.completed, pool.join_parks + pool.event_parks,
                 pool.wakes, pool.peak_queue, pool.growths, pool.worker_calls, pool.max_segment_bytes,
                 pool.join_parks, pool.event_parks, pool.budget_yields, pool.direct_jobs);
+    checked(pthread_cond_destroy(&pool.root_ready));
     pthread_mutex_destroy(&pool.lock);
-    free(root);
+    free(pool.root);
     free(pool.workers);
 }

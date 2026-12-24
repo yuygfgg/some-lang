@@ -9,6 +9,7 @@ fn run_both(
     source: &str,
     program: &CheckedProgram,
     expected: &[u8],
+    worker_joins: usize,
     check_stats: impl Fn(&BTreeMap<&str, usize>),
 ) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_some-lang"));
@@ -53,6 +54,12 @@ fn run_both(
         assert_eq!(
             counts["parks"],
             counts["join_parks"] + counts["event_parks"],
+            "{stats}"
+        );
+        // Nested joins on the sole worker must park. The entry thread
+        // can reach its outer join before or after that worker finishes.
+        assert!(
+            (worker_joins..=worker_joins + 1).contains(&counts["join_parks"]),
             "{stats}"
         );
         check_stats(&counts);
@@ -104,8 +111,7 @@ fn retry_uses_one_native_body_for_both_callback_effects() {
             );
         }
     }
-    run_both(source, &program, b"82|41", |stats| {
-        assert_eq!(stats["join_parks"], 1);
+    run_both(source, &program, b"82|41", 1, |stats| {
         assert!(stats["worker_calls"] > 0, "{stats:?}");
     });
 }
@@ -120,16 +126,14 @@ fn dropping_a_container_parks_and_resumes_each_destructor_in_order() {
             out::write_i64((*g).id + join(move task));
         }
         fn clean() -> void { let a = [Guard { id: 4 }, Guard { id: 6 }]; }
-        fn main() -> void { clean(); out::write_bytes("|"); }
+        fn main() -> void { join(spawn(|| clean())); out::write_bytes("|"); }
     "#;
     let program = check_main(
         compile_source("cleanup.lang", source).unwrap(),
         &Default::default(),
     )
     .unwrap();
-    run_both(source, &program, b"79|", |stats| {
-        assert_eq!(stats["join_parks"], 2);
-    });
+    run_both(source, &program, b"79|", 2, |_| {});
 }
 
 #[test]
@@ -140,8 +144,7 @@ fn recursive_indirect_calls_preserve_each_live_borrow_across_a_deep_join() {
         &Default::default(),
     )
     .unwrap();
-    run_both(source, &program, b"1183", |stats| {
-        assert_eq!(stats["join_parks"], 1);
+    run_both(source, &program, b"1183", 1, |stats| {
         assert!(stats["growths"] >= 3, "{stats:?}");
     });
 }
@@ -325,15 +328,14 @@ fn one_large_machine_frame_gets_a_segment_before_its_first_store() {
             {sum}
             total
         }}
-        fn main() -> void {{ out::write_i64(large({arguments})); }}"
+        fn main() -> void {{ out::write_i64(join(spawn(|| large({arguments})))); }}"
     );
     let checked = check_main(
         compile_source("large.lang", &source).unwrap(),
         &Default::default(),
     )
     .unwrap();
-    run_both(&source, &checked, b"44851", |stats| {
-        assert_eq!(stats["join_parks"], 1);
+    run_both(&source, &checked, b"44851", 1, |stats| {
         assert!(stats["max_segment_bytes"] >= 4096, "{stats:?}");
     });
 }

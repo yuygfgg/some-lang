@@ -22,7 +22,7 @@ fn main() -> void {
     let note = r#"{"id":1,"title":"test"}"#;
     let listener = server::listen(0).unwrap();
     let addr = net::local_addr(&listener).unwrap();
-    // The debug interpreter runs both peers and the database on one worker.
+    // The debug interpreter interleaves the client, server and database calls.
     let options = server::Options { limit: Option::Some(2), timeout_ms: 180000 };
     let peer = spawn(|| with (l = &listener, opts = options) {
         let config = plain::Plain {};

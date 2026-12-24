@@ -1429,10 +1429,15 @@ a child or used to join one member separately. The library operation
 [`scope`](../std/task/README.md#scope) waits before returning the callback
 result, including an error.
 
-The scheduler can run another ready task at a call that can park the
+The root task starts and resumes on the native process's main thread.
+During interpretation, ordinary C calls from the root run on the main
+thread of the C host process. A child created by `spawn` or `spawn_in`
+runs in the worker pool. A child does not inherit the parent's thread.
+
+A worker can run another ready task at a call that can park the
 current task. This also applies when the operation completes immediately.
 Scheduling alone does not complete a child, publish a claim or end a
-borrow. A task can resume on a different worker. [Foreign bindings](syntax.md#c-bindings)
+borrow. A child can resume on a different worker. [Foreign bindings](syntax.md#c-bindings)
 can constrain that choice.
 
 `request_cancel(&task) -> void` sets an idempotent request on that task.

@@ -13,7 +13,7 @@ fn print_index(index: Option<usize>) -> void {
     }
 }
 
-fn main() -> void {
+fn exercise() -> void {
     let first = w::event();
     let second = w::event();
     let both = w::selector();
@@ -53,3 +53,6 @@ fn main() -> void {
     if (w::select(&timers).unwrap() != 1) { abort(); }
     w::sleep_ms(0);
 }
+
+// Keep the selector and its senders on the same worker for the park checks.
+fn main() -> void { join(spawn(|| exercise())); }

@@ -165,7 +165,7 @@ fn an_opaque_destructor_cannot_forward_an_unproven_callback_to_c() {
 #[test]
 fn each_invocation_of_the_same_callback_consumer_has_its_own_summary() {
     let program = checked(include_str!("support/parking_callbacks.lang"));
-    let main = body(&program, "main");
+    let caller = body(&program, "exercise");
     let retry = body(&program, "retry");
     let analysis = &program.report.analysis;
     let effects: BTreeSet<_> = analysis
@@ -175,11 +175,11 @@ fn each_invocation_of_the_same_callback_consumer_has_its_own_summary() {
         .map(|(_, data)| data.may_park)
         .collect();
     assert_eq!(effects, BTreeSet::from([false, true]));
-    let sites = direct_sites(&program, main, retry);
+    let sites = direct_sites(&program, caller, retry);
     assert_eq!(sites.len(), 2);
     let no_park = analysis.no_park_calls();
-    assert!(no_park[&main].contains(&sites[0]));
-    assert!(!no_park[&main].contains(&sites[1]));
+    assert!(no_park[&caller].contains(&sites[0]));
+    assert!(!no_park[&caller].contains(&sites[1]));
     assert!(no_park[&retry].is_empty());
 }
 

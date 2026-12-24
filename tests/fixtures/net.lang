@@ -100,7 +100,7 @@ fn exercise(ip: &[u8]) -> Result<void, io::IoError> {
     udp(&addr)
 }
 
-fn main() -> void {
+fn loopback() -> void {
     let bad: [u8; 4] = [58,58,49,0];
     match (net::address(&bad[..], 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
     match (net::address("localhost", 0)) { Result::Err(io::IoError::Os(_)) => {}, _ => abort(), }
@@ -108,3 +108,5 @@ fn main() -> void {
     exercise("::1").unwrap();
     @(fmt::println) { "ok" };
 }
+
+fn main() -> void { join(spawn(|| loopback())); }

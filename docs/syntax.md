@@ -767,13 +767,16 @@ implementation itself never parks the calling task. Otherwise the compiler
 assumes that it can park. The compiler also checks calls and cleanup in
 the model.
 
-An ordinary external call binds the task to the current worker for the
-rest of the task's life. Use `no_affinity` only if the implementation and
+The root task makes ordinary external calls on the main thread. With
+`some-lang run`, this is the main thread of the C host process.
+An ordinary external call binds a child task to its current worker for
+the rest of the task's life. Use `no_affinity` only if the implementation and
 the state it creates can tolerate a different worker after a suspension.
 For example, a function that returns a handle tied to the current thread
 must keep the default. A function that reads only the supplied bytes and
 returns a number can use `no_affinity`. The two modifiers can appear in
-either order, once each. Neither changes `Send` or `Sync` requirements.
+either order, once each. Both preserve root placement and the requirements
+for `Send` and `Sync`.
 Keeping a worker does not give the task exclusive access to thread-local
 data. Other tasks can use that worker while the task waits.
 

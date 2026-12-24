@@ -426,7 +426,7 @@ arguments. Compiler options and source paths must be valid UTF-8.
 | `SOME_LANG_BITCODE_CLANG` | Override Clang for native FFI bitcode compilation. |
 | `CMAKE_PREFIX_PATH` | Search these installation prefixes for native packages such as Botan. Separate paths with a colon. |
 | `SOME_PROOF_NATIVE_DECIDE` | Set to `0` to reject [native proof decisions](#native-proof-decisions). The default is `1`. |
-| `SOME_WORKERS` | Set the number of native workers or interpreter C host lanes from 1 to 256. The default is 2. Each worker can serve many tasks. |
+| `SOME_WORKERS` | Set the size of the pool for spawned tasks from 1 to 256. The default is 2. The main thread is separate. With one worker, the root and a child can still run concurrently. |
 | `SOME_SCHEDULER_STATS` | Set to `1` to print scheduler counters to standard error on normal native shutdown. `budget_yields` counts handoffs after a task spent its scheduling budget. `direct_jobs` counts children that ran without a private stack. |
 
 See [runtime scheduling](../skills/some-lang/references/10-tasks.md#108-runtime-scheduling)

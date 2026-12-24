@@ -26,17 +26,17 @@ static sl_task *spawn_script(script *s) {
 }
 
 // A join cycle is only a stall after its last runnable sibling finishes.
-static sl_task *root;
 static sl_task_stack *wait_on_root(script *s) {
     assert(s->calls == 0);
-    return sl_scheduler_wait(root);
+    return sl_scheduler_wait(running->pool->root);
 }
 
 static sl_task_stack *observe_cycle(script *s) {
     assert(s->calls == 0);
     scheduler *pool = running->pool;
     pthread_mutex_lock(&pool->lock);
-    assert(pool->live == 3 && pool->waiting_for_join == 2);
+    // The entry thread is also waiting for the scenario to finish.
+    assert(pool->live == 4 && pool->waiting_for_join == 3);
     pthread_mutex_unlock(&pool->lock);
     puts("last runnable task");
     return NULL;
@@ -44,7 +44,6 @@ static sl_task_stack *observe_cycle(script *s) {
 
 static sl_task_stack *create_cycle(script *s) {
     assert(s->calls == 0);
-    root = running;
     static script child = { wait_on_root }, observer = { observe_cycle };
     sl_task *t = spawn_script(&child);
     spawn_script(&observer);
@@ -396,7 +395,7 @@ static sl_task_stack *group_wait(script *s) {
     if (s->calls == 1) {
         // A completed child releases its storage while enrollment stays open.
         assert(finished == 1 && !outer->children.pending);
-        assert(running->pool->live == 1);
+        assert(running->pool->live == 2); // The launcher and this task.
         some_event_release(gate);
         gate = some_event_new();
         static script nested = { nested_scope }, wait = { wait_gate };
@@ -611,33 +610,65 @@ static sl_task_stack *race_two_signals(script *s) {
     return NULL;
 }
 
+// Work stealing, migration and budget rotation require a pool task. Hold
+// the start gate until the root has registered its join so that this wrapper
+// adds exactly one park, even when the scenario finishes immediately.
+static sl_func scenario;
+static sl_task *scenario_task;
+static pthread_mutex_t launch = PTHREAD_MUTEX_INITIALIZER;
+
+static void await_launch(void *out, void *env, void **args) {
+    (void)out;
+    (void)env;
+    (void)args;
+    checked(pthread_mutex_lock(&launch));
+    checked(pthread_mutex_unlock(&launch));
+}
+
+static void worker_scenario(void *out, void *env, void **args) {
+    sl_on_worker_stack(NULL, NULL, NULL, await_launch);
+    scenario(out, env, args);
+}
+
+static script test;
+static sl_task_stack *launch_scenario(script *s) {
+    if (!s->calls) {
+        checked(pthread_mutex_lock(&launch));
+        scenario_task = sl_scheduler_spawn(worker_scenario, 0, &test);
+        sl_task_stack *ticket = sl_scheduler_wait(scenario_task);
+        checked(pthread_mutex_unlock(&launch));
+        assert(ticket);
+        return ticket;
+    }
+    sl_scheduler_take_result(scenario_task, NULL);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
+    scenario = sl_test_entry;
     if (strcmp(argv[1], "budget") == 0) {
         sl_poll();
-        sl_run_root(NULL, NULL, NULL, exercise_budget);
-        return 0;
-    }
-    script s = {0};
-    if (!strcmp(argv[1], "handoff") || !strcmp(argv[1], "budget-handoff")) {
-        s.step = finish_handoff;
-        sl_run_root(NULL, &s, NULL, !strcmp(argv[1], "handoff") ? event_handoff : budget_handoff);
-        return 0;
-    }
-    if (strcmp(argv[1], "stalled") == 0) s.step = create_cycle;
-    else if (strcmp(argv[1], "events") == 0) s.step = event_races;
-    else if (strcmp(argv[1], "parallel") == 0) s.step = parallel_join;
-    else if (strcmp(argv[1], "group") == 0) s.step = group_wait;
-    else if (strcmp(argv[1], "steal") == 0) s.step = busy_thief;
-    else if (strcmp(argv[1], "mixed") == 0) s.step = mixed_waits;
-    else if (strcmp(argv[1], "batch") == 0) s.step = batch_wait;
-    else if (strcmp(argv[1], "burst") == 0) s.step = burst;
-    else if (strcmp(argv[1], "direct") == 0) s.step = run_jobs;
-    else if (strcmp(argv[1], "bad-direct") == 0) s.step = reject_park;
-    else if (strcmp(argv[1], "select") == 0) s.step = select_many;
-    else if (strcmp(argv[1], "race") == 0) s.step = race_two_signals;
+        scenario = exercise_budget;
+    } else if (!strcmp(argv[1], "handoff") || !strcmp(argv[1], "budget-handoff")) {
+        test.step = finish_handoff;
+        scenario = !strcmp(argv[1], "handoff") ? event_handoff : budget_handoff;
+    } else if (strcmp(argv[1], "stalled") == 0) test.step = create_cycle;
+    else if (strcmp(argv[1], "events") == 0) test.step = event_races;
+    else if (strcmp(argv[1], "parallel") == 0) test.step = parallel_join;
+    else if (strcmp(argv[1], "group") == 0) test.step = group_wait;
+    else if (strcmp(argv[1], "steal") == 0) test.step = busy_thief;
+    else if (strcmp(argv[1], "mixed") == 0) test.step = mixed_waits;
+    else if (strcmp(argv[1], "batch") == 0) test.step = batch_wait;
+    else if (strcmp(argv[1], "burst") == 0) test.step = burst;
+    else if (strcmp(argv[1], "direct") == 0) test.step = run_jobs;
+    else if (strcmp(argv[1], "bad-direct") == 0) test.step = reject_park;
+    else if (strcmp(argv[1], "select") == 0) test.step = select_many;
+    else if (strcmp(argv[1], "race") == 0) test.step = race_two_signals;
     else return 1;
-    sl_run_root(NULL, &s, NULL, sl_test_entry);
+    script launcher = { launch_scenario };
+    bool on_root = test.step == event_races || test.step == parallel_join || test.step == race_two_signals;
+    sl_run_root(NULL, on_root ? &test : &launcher, NULL, sl_test_entry);
     if (left) {
         // The losing event's producer still owns a reference after teardown.
         checked(pthread_create(&producer, NULL, later_wake, left));

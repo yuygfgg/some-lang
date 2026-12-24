@@ -143,9 +143,13 @@ The compiler supplies C prototypes to the shim, and Clang can catch many signatu
 
 `mark_first` confines `unsafe` to the line that calls the C function. The caller only needs to check the boolean result. If this operation must be passed to the higher-order functions from Chapter 5, pass `mark_first` as well. An external symbol itself cannot be used directly as a some-lang function value.
 
-The compiler treats an external call as [MayPark](10-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` after the result type promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its worker with either declaration.
+The compiler treats an external call as [MayPark](10-tasks.md#how-the-compiler-analyzes-parking) by default. Writing `no_park` after the result type promises that the C implementation itself never parks the calling task. The compiler trusts that promise and separately analyzes the model, including callbacks and cleanup. Omit the marker when unsure. A blocking C call still occupies its thread with either declaration.
 
-An external call binds the current task to the worker for the rest of the
+Call a library that requires the process's main thread from the root task.
+The root stays there across waits and cleanup. With `some-lang run`,
+ordinary C calls from the root use the C host's main thread.
+
+An external call binds a child task to the worker for the rest of the
 task's life by default. Add `no_affinity` after the result type if consecutive
 calls and cleanup can safely run on different workers. This is a separate
 promise from `no_park`. Keep the default for a handle that must stay on
@@ -251,7 +255,7 @@ If the C library performs the second callback after the function returns, the or
 
 Callbacks must therefore complete synchronously and serially on the original thread. C code must not re-enter the same callback and must not retain the function pointer or context. Exceptions and `longjmp` cannot cross the call boundary. Callback parameters and return values are limited to scalars or handles, and the return type may also be `void`.
 
-During `f(a)`, the C frame for `visit_pair` is still on the worker stack. The callback must return to it before the worker can run another task. Both `run` and `build` require proof that the callback and its cleanup cannot park, even if you remove `no_park` from `visit_pair`. This explains why the example accumulates into `sum` and prints afterward. Using `@(fmt::println)` inside the callback could make the task wait for I/O.
+During `f(a)`, the C frame for `visit_pair` is still on the calling thread's stack. The callback must return to that frame. Both `run` and `build` require proof that the callback and its cleanup cannot park, even if you remove `no_park` from `visit_pair`. This explains why the example accumulates into `sum` and prints afterward. Using `@(fmt::println)` inside the callback could make the task wait for I/O.
 
 The default model permits zero or more calls to each callback, in any
 order, with unknown arguments. The model in this example specifies two

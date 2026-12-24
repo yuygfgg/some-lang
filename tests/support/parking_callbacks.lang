@@ -6,7 +6,7 @@ fn sum(n: i64, base: &i64) -> i64 {
 
 fn retry(f: fn(i64) -> i64, n: i64) -> i64 { f(n) }
 
-fn main() -> void {
+fn exercise() -> void {
     let base: i64 = 2;
     let a = retry(|n: i64| sum(n, &base), 80);
     let b = retry(|n: i64| { let task = spawn(|| n + 1); join(move task) }, 40);
@@ -14,3 +14,5 @@ fn main() -> void {
     out::write_bytes("|");
     out::write_i64(b);
 }
+
+fn main() -> void { join(spawn(|| exercise())); }

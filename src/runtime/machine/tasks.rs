@@ -94,6 +94,18 @@ impl Tasks {
         }
     }
 
+    fn wake(&mut self, id: ActivationId) {
+        let task = self.entries.get_mut(&id).unwrap();
+        task.state = TaskState::Runnable;
+        // The root keeps its lane across all waits. A synchronous foreign
+        // call also keeps the caller's lane until it returns.
+        #[cfg(unix)]
+        if task.lane.is_some() {
+            return;
+        }
+        self.ready.push_back(id);
+    }
+
     pub(super) fn is_child(&self) -> bool {
         self.current
             .is_some_and(|id| self.entries[&id].child.is_some())
@@ -194,9 +206,10 @@ impl Tasks {
     }
 }
 
-/// The interpreter steps one host lane at a time. A running task occupies
-/// a lane until it parks, exhausts its budget or completes. Only unassigned tasks are
-/// on the ready queue. A synchronous C call and its callbacks keep the lane.
+/// The host reserves lane zero for the root and lanes 1..=workers for
+/// children. The interpreter steps one lane at a time. A child occupies a
+/// lane until it parks, exhausts its budget or completes. Only unassigned
+/// tasks enter the ready queue.
 #[cfg(unix)]
 #[derive(Default)]
 struct HostLanes {
@@ -210,7 +223,7 @@ const CALL_BUDGET: u8 = 64;
 #[cfg(unix)]
 impl Tasks {
     pub(super) fn attach_host(&mut self, workers: usize) {
-        self.lanes.owners = vec![None; workers];
+        self.lanes.owners = vec![None; workers + 1];
     }
 
     pub(super) fn worker(&self, task: ActivationId) -> usize {
@@ -229,16 +242,15 @@ impl Tasks {
     }
 
     pub(super) fn wake_foreign(&mut self, id: ActivationId) {
-        let task = self.entries.get_mut(&id).unwrap();
-        debug_assert_eq!(task.state, TaskState::WaitingForeign);
-        task.state = TaskState::Runnable;
-        if task.lane.is_none() {
-            self.ready.push_back(id);
-        }
+        debug_assert_eq!(self.entries[&id].state, TaskState::WaitingForeign);
+        self.wake(id);
     }
 
     pub(super) fn release_worker(&mut self, task: ActivationId) {
         let entry = self.entries.get_mut(&task).unwrap();
+        if entry.lane == Some(0) {
+            return;
+        }
         entry.budget = CALL_BUDGET;
         if let Some(lane) = entry.lane.take() {
             debug_assert_eq!(self.lanes.owners[lane], Some(task));
@@ -251,7 +263,7 @@ impl Tasks {
     pub(super) fn spend_budget(&mut self) {
         let current = self.current.unwrap();
         let task = self.entries.get_mut(&current).unwrap();
-        if task.state != TaskState::Runnable {
+        if task.lane == Some(0) || task.state != TaskState::Runnable {
             return;
         }
         task.budget -= 1;
@@ -290,10 +302,10 @@ impl Tasks {
         ) {
             self.release_worker(current);
         }
-        let workers = self.lanes.owners.len();
-        for _ in 0..workers {
+        let lanes = self.lanes.owners.len();
+        for _ in 0..lanes {
             let lane = self.lanes.next;
-            self.lanes.next = (lane + 1) % workers;
+            self.lanes.next = (lane + 1) % lanes;
             if let Some(next) = self.acquire(lane) {
                 if next != current {
                     self.dispatch(next, active);
@@ -637,8 +649,7 @@ impl Machine<'_> {
             }
         };
         if let Some(waiter) = waiter {
-            self.tasks.entries.get_mut(&waiter).unwrap().state = TaskState::Runnable;
-            self.tasks.ready.push_back(waiter);
+            self.tasks.wake(waiter);
         }
         Ok(Step::Continue)
     }
@@ -688,55 +699,81 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_eligible_work_uses_the_expired_budget() {
+    fn the_root_keeps_lane_zero_across_waits_and_budget_checks() {
         let root = ActivationId::from_u64(1);
         let other = ActivationId::from_u64(2);
         let mut tasks = Tasks::default();
-        tasks.attach_host(2);
+        tasks.attach_host(1);
         tasks.start_root(root);
-        let mut waiting = Task::runnable(Vec::new(), None);
-        waiting.affinity = Some(1);
-        tasks.entries.insert(other, waiting);
+        tasks
+            .entries
+            .insert(other, Task::runnable(Vec::new(), None));
         tasks.ready.push_back(other);
         for _ in 0..CALL_BUDGET {
             tasks.spend_budget();
         }
         assert_eq!(tasks.worker(root), 0);
         assert_eq!(tasks.ready, [other]);
+        tasks.wait_foreign();
+        tasks.release_worker(root);
+        assert_eq!(tasks.acquire(0), None);
+        tasks.wake_foreign(root);
+        assert_eq!(tasks.acquire(0), Some(root));
+        assert_eq!(tasks.acquire(1), Some(other));
+    }
+
+    #[cfg(unix)]
+    fn running_child_and_ready_peer() -> (Tasks, ActivationId, ActivationId) {
+        let current = ActivationId::from_u64(1);
+        let other = ActivationId::from_u64(2);
+        let mut tasks = Tasks::default();
+        tasks.attach_host(2);
+        tasks.start_root(ActivationId::from_u64(0));
+        tasks.current = Some(current);
+        for id in [current, other] {
+            tasks.entries.insert(id, Task::runnable(Vec::new(), None));
+            tasks.ready.push_back(id);
+        }
+        assert_eq!(tasks.acquire(1), Some(current));
+        (tasks, current, other)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_eligible_work_uses_the_expired_budget() {
+        let (mut tasks, current, other) = running_child_and_ready_peer();
+        tasks.entries.get_mut(&other).unwrap().affinity = Some(2);
+        for _ in 0..CALL_BUDGET {
+            tasks.spend_budget();
+        }
+        assert_eq!(tasks.worker(current), 1);
+        assert_eq!(tasks.ready, [other]);
         tasks.entries.get_mut(&other).unwrap().affinity = None;
         for _ in 0..CALL_BUDGET {
             tasks.spend_budget();
         }
-        assert_eq!(tasks.ready, [other, root]);
-        assert_eq!(tasks.acquire(0), Some(other));
+        assert_eq!(tasks.ready, [other, current]);
+        assert_eq!(tasks.acquire(1), Some(other));
     }
 
     #[cfg(unix)]
     #[test]
     fn a_parked_task_can_change_lanes_until_a_foreign_call_pins_it() {
-        let root = ActivationId::from_u64(1);
-        let other = ActivationId::from_u64(2);
-        let mut tasks = Tasks::default();
-        tasks.attach_host(2);
-        tasks.start_root(root);
-        tasks
-            .entries
-            .insert(other, Task::runnable(Vec::new(), None));
-        tasks.ready.push_back(other);
+        let (mut tasks, current, other) = running_child_and_ready_peer();
         tasks.wait_foreign();
-        // Synchronous C still owns lane 0. An async registration releases it.
-        assert_eq!(tasks.acquire(0), None);
-        tasks.release_worker(root);
-        assert_eq!(tasks.acquire(0), Some(other));
-        tasks.wake_foreign(root);
-        assert_eq!(tasks.acquire(1), Some(root));
-        tasks.pin(root);
+        // Synchronous C still owns lane 1. An async registration releases it.
+        assert_eq!(tasks.acquire(1), None);
+        tasks.release_worker(current);
+        assert_eq!(tasks.acquire(1), Some(other));
+        tasks.wake_foreign(current);
+        assert_eq!(tasks.acquire(2), Some(current));
+        tasks.pin(current);
         tasks.wait_foreign();
-        tasks.release_worker(root);
+        tasks.release_worker(current);
         tasks.release_worker(other);
-        tasks.wake_foreign(root);
-        assert_eq!(tasks.acquire(0), None);
-        assert_eq!(tasks.acquire(1), Some(root));
+        tasks.wake_foreign(current);
+        assert_eq!(tasks.acquire(1), None);
+        assert_eq!(tasks.acquire(2), Some(current));
         assert!(tasks.ready.is_empty());
     }
 

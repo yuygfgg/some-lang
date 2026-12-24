@@ -1,6 +1,6 @@
-// Each ordinary lane is a persistent OS thread. While a synchronous callback is
-// active it services nested calls on that very thread. Private waits use a
-// separate thread and release the logical worker until their result is ready.
+// Lane zero runs on the process entry thread. Each pool lane has its own
+// persistent OS thread. Synchronous callbacks service nested calls on the
+// same thread. Private waits can release a lane while a request is pending.
 #include "host.h"
 #include "process.h"
 #include "events.h"
@@ -12,6 +12,7 @@
 
 enum { CALL = 1, CALLBACK = 2, STOP = 3, PARKED = 4 };
 static int input, output;
+static size_t lane_count;
 static pthread_mutex_t output_lock = PTHREAD_MUTEX_INITIALIZER;
 _Noreturn void rt_abort(const char *reason) {
     fprintf(stderr, "some-lang: %s\n", reason);
@@ -56,6 +57,21 @@ typedef struct {
 } lane;
 static _Thread_local lane *current;
 static _Thread_local uint64_t waiting_call;
+
+static void init_lane(lane *w) {
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_cond_init(&w->ready, NULL);
+    w->tail = &w->head;
+    w->started = 1;
+}
+
+static void submit(lane *w, command *cmd) {
+    pthread_mutex_lock(&w->lock);
+    *w->tail = cmd;
+    w->tail = &cmd->next;
+    pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->lock);
+}
 
 static command *take(lane *w) {
     pthread_mutex_lock(&w->lock);
@@ -121,8 +137,14 @@ uint64_t sl_host_callback(sl_host_arg *arg, size_t count, const uint64_t *bits) 
 
 static void *run_lane(void *arg) {
     current = arg;
-    for (;;)
-        invoke(take(current));
+    for (;;) {
+        command *cmd = take(current);
+        if (cmd->kind == STOP) {
+            free(cmd);
+            return NULL;
+        }
+        invoke(cmd);
+    }
 }
 static void *run_wait(void *arg) {
     command *cmd = arg;
@@ -177,23 +199,18 @@ static int64_t wait_for(void *handle, int selector) {
 void sl_std_event_wait(void *event) { (void)wait_for(event, 0); }
 int64_t sl_std_selector_wait(void *selector) { return wait_for(selector, 1); }
 
-int main(int argc, char **argv) {
-    if (argc < 4)
-        return 4;
-    sl_init_args(argc, argv, 4);
-    input = atoi(argv[1]);
-    output = atoi(argv[2]);
-    if (fcntl(input, F_SETFD, FD_CLOEXEC) || fcntl(output, F_SETFD, FD_CLOEXEC))
-        return 4;
-    size_t workers = strtoul(argv[3], NULL, 10);
-    lane *lanes = array(workers, sizeof(*lanes));
+// Keep routing calls and callback replies while the root is inside C.
+static void *read_commands(void *arg) {
+    lane *lanes = arg;
     for (;;) {
         uint64_t kind = get();
-        if (kind == STOP)
-            return 0;
-        uint64_t owner = get();
         command *cmd = array(1, sizeof(*cmd));
         cmd->kind = kind;
+        if (kind == STOP) {
+            submit(&lanes[0], cmd);
+            return NULL;
+        }
+        uint64_t owner = get();
         if (kind == CALLBACK)
             cmd->result = get();
         else if (kind == CALL) {
@@ -211,25 +228,34 @@ int main(int argc, char **argv) {
                 transfer(0, arg->bytes, arg->size);
             }
         } else
-            return 4;
+            _Exit(4);
         if (owner == UINT64_MAX && kind == CALL) {
             start(run_wait, cmd);
             continue;
         }
-        if (owner >= workers)
-            return 4;
+        if (owner >= lane_count)
+            _Exit(4);
         lane *w = &lanes[owner];
         if (!w->started) {
-            pthread_mutex_init(&w->lock, NULL);
-            pthread_cond_init(&w->ready, NULL);
-            w->tail = &w->head;
-            w->started = 1;
+            init_lane(w);
             start(run_lane, w);
         }
-        pthread_mutex_lock(&w->lock);
-        *w->tail = cmd;
-        w->tail = &cmd->next;
-        pthread_cond_signal(&w->ready);
-        pthread_mutex_unlock(&w->lock);
+        submit(w, cmd);
     }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4)
+        return 4;
+    sl_init_args(argc, argv, 4);
+    input = atoi(argv[1]);
+    output = atoi(argv[2]);
+    if (fcntl(input, F_SETFD, FD_CLOEXEC) || fcntl(output, F_SETFD, FD_CLOEXEC))
+        return 4;
+    lane_count = 1 + strtoul(argv[3], NULL, 10);
+    lane *lanes = array(lane_count, sizeof(*lanes));
+    init_lane(&lanes[0]);
+    start(read_commands, lanes);
+    run_lane(&lanes[0]);
+    return 0;
 }

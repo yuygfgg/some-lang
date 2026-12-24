@@ -56,13 +56,18 @@ Therefore, a function that creates a task must complete `join` on every normal e
 
 ### Suspending and Resuming Tasks
 
-How can the parent wait for the child if both run on one thread? A **task** owns the state of a computation. A **worker** is an operating system thread that runs ready tasks. Trace the program that prints 53 with a single native worker.
+A **task** owns the state of a computation. The native program runs its
+root task on the process's main thread. A **worker** is an operating system
+thread in the pool that runs child tasks. Trace one possible execution of
+the program that prints 53.
 
 1. `spawn` queues the child. The parent keeps running and computes 11.
-2. At `join` the child has yet to run. The runtime **parks** the parent, saving its place in the call and freeing the worker to run the child. The parent keeps its local value 11.
-3. The child returns 42. The runtime **wakes** the parent by putting it back in the ready queue. When the worker runs the parent again, `join` returns 42 and the parent adds 11.
+2. At `join` the child is still running. The runtime **parks** the parent. The main thread waits with the parent's local value 11 intact.
+3. The child returns 42. The runtime **wakes** the parent on the main thread. The call to `join` returns 42 and the parent adds 11.
 
-With two workers the child might finish before the parent reaches `join`. Then the parent takes the result immediately. In both cases the type of `join(move pending)` is `i64`.
+Even with one worker, the child can finish before the parent reaches `join`.
+Then the parent takes the result immediately. In both cases the type of
+`join(move pending)` is `i64`.
 
 An ordinary function call stays in the current task. If a helper calls `join`, waits for an event, or reads from a pipe, the whole task can park inside that helper. You write an ordinary `fn` and call it directly, without `async`, `await`, or an explicit event loop. [Section 10.8](#108-runtime-scheduling) shows how the compiler follows these calls.
 
@@ -419,18 +424,23 @@ so that every reading contributes to the same pair. The display can call
 
 ## 10.8 Runtime Scheduling
 
-The interpreter can interleave tasks between instructions. Native workers
-take runnable tasks from a shared queue. A waiting task releases its worker.
-Any worker can resume that task unless an external call requires the original
-thread. The task keeps its local values and their addresses through the wait.
+The root task runs `main` and its ordinary calls on the main thread.
+Only the root uses that thread. The root always resumes there after a wait.
+The Rust interpreter interleaves tasks. It routes the root's ordinary
+foreign calls to the main thread of its C host process.
 
-The scheduler checks for other work at calls that can park the current
-task. A call can complete immediately, for example when a socket already
+Both `spawn` and `spawn_in` send children to the worker pool. A waiting
+child releases its worker. Any worker can resume that child unless an
+external call requires the original thread. Each task keeps its local
+values and their addresses through a wait.
+
+Workers check for other work at calls that can park the current child.
+A call can complete immediately, for example when a socket already
 has data. After a sequence of such calls the scheduler gives another
 ready task a turn. The program needs no explicit scheduling calls.
 
-A busy loop with no such calls can occupy the worker indefinitely. A
-blocking C call also occupies a worker. Use an [event](#104-events-timeouts-and-cancellation)
+A busy loop with no such calls can occupy a thread indefinitely. A
+blocking C call also occupies its thread. Use an [event](#104-events-timeouts-and-cancellation)
 to wait for a notification or `join` to wait for a child result. Polling
 an atomic flag in a busy loop cannot guarantee progress on one worker.
 
@@ -442,7 +452,7 @@ can run directly on a worker stack.
 
 ### How the Compiler Analyzes Parking
 
-At each ordinary call site, the compiler asks whether the call can park the current task. If it can rule out parking (**NoPark**), the call can borrow the worker stack. Otherwise the compiler keeps the call on the task stack (**MayPark**). A MayPark call can still return immediately, as `w::wait(&done)` does after `join` in [Section 10.4](#104-events-timeouts-and-cancellation).
+At each ordinary call site, the compiler asks whether the call can park the current task. If it can rule out parking (**NoPark**), the call can borrow the current thread's stack. Otherwise the compiler keeps the call on the task stack (**MayPark**). A MayPark call can still return immediately, as `w::wait(&done)` does after `join` in [Section 10.4](#104-events-timeouts-and-cancellation).
 
 ```some-lang
 import /fmt as fmt;
@@ -467,7 +477,7 @@ Both callbacks have type `fn(i64) -> i64` and both return 21. The compiler follo
 
 | Call site | What can run there | Native stack choice |
 | --- | --- | --- |
-| First `apply` in `main` | The callback adds one | NoPark, worker stack |
+| First `apply` in `main` | The callback adds one | NoPark, main thread stack |
 | Second `apply` in `main` | `spawn` queues separate work. The callback's `join` can park the caller | MayPark, task stack |
 | `f(n)` inside `apply` | One compiled body serves both calls. This instruction can invoke either callback | MayPark, so the instruction must allow for suspension |
 
@@ -475,7 +485,8 @@ A call site qualifies as NoPark only if the compiler can rule out parking for ev
 
 ### Observing a Park
 
-Save the example as `main.lang` and compare two native runs. The default is two workers, configurable from 1 to 256.
+Save the example as `main.lang` and compare two native runs. The default
+is two workers, configurable from 1 to 256. The count excludes the main thread.
 
 ```sh
 some-lang build main.lang -o app
@@ -483,6 +494,9 @@ SOME_WORKERS=1 SOME_SCHEDULER_STATS=1 ./app
 SOME_WORKERS=2 SOME_SCHEDULER_STATS=1 ./app
 ```
 
-Look for `join_parks=1` on standard error with one worker. With two workers the count can be 0 or 1, depending on whether the child finishes before the parent calls `join`. Both runs use the same compiled code. The counters measure actual suspensions. Printing can also wait for I/O, so `parks = join_parks + event_parks`.
+Look for `join_parks` on standard error. Either run can report 0 or 1.
+The count is 1 if the root had to wait for the child. Both runs use the
+same compiled code. Printing can also wait for I/O, so
+`parks = join_parks + event_parks`.
 
 [Previous chapter](09-matrix.md) · [Next chapter · Sharing Data Between Tasks](10a-sharing.md) · [Contents](../SKILL.md)

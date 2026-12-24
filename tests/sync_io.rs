@@ -319,13 +319,14 @@ fn a_parked_pipe_reader_releases_its_only_worker_to_the_writer() {
     let source = r#"
         import /io as io;
         import /unwrap;
-        fn main() -> void {
+        fn read_and_write() -> void {
             let producer = spawn(|| io::write_all(io::stdout(), "ok"));
             let @data: [u8; 2] = [0, 0];
             io::read_exact(io::stdin(), &mut data[..]).unwrap();
             join(move producer).unwrap();
             if (data[0] != 111 || data[1] != 107) { abort(); }
-        }"#;
+        }
+        fn main() -> void { join(spawn(|| read_and_write())); }"#;
     native::for_each_command(source, &[false, true], |_, mut command| {
         let (reader, writer) = std::io::pipe().unwrap();
         let child = command

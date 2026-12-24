@@ -598,7 +598,7 @@ join it, even when `T` is `void`. Dropping a live handle is a check error.
 
 ### `spawn`
 
-Queue work for a child task.
+Queue work for a child task in the worker pool.
 
 `fn spawn<R>(work: fn() -> R) -> Task<R>`
 
@@ -625,7 +625,8 @@ Wait for a child and collect its result.
 borrowed after the join.
 
 **Waiting** — A completed child supplies the result immediately. Otherwise the caller can
-park until the child finishes its work and cleanup. The worker can run a different task.
+park until the child finishes its work and cleanup. A waiting child releases its worker.
+The root always resumes on the main thread.
 
 **Errors** — If `R` is a `Result`, join all other children before propagating an error.
 Use [`task::join_all`](../../task/README.md#join_all) to collect a batch in order.

@@ -206,7 +206,7 @@ fn repeated_ready_waits_give_other_tasks_a_turn() {
     native::for_each_command(
         r#"
         import /wait as w;
-        fn main() -> void {
+        fn share_worker() -> void {
             let ready = w::event();
             w::signal(&ready);
             let flag: Atomic<i64> = atomic(0);
@@ -217,7 +217,8 @@ fn repeated_ready_waits_give_other_tasks_a_turn() {
             }
             if (atomic_load(&flag) != 1) { abort(); }
             join(move t);
-        }"#,
+        }
+        fn main() -> void { join(spawn(|| share_worker())); }"#,
         &[false, true],
         |backend, mut cmd| {
             let run = native::run_command(

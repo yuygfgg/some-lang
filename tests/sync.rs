@@ -351,13 +351,14 @@ fn moving_a_permit_allows_the_only_worker_to_run_the_releaser() {
     // No I/O or other events can contribute to the event park counter.
     let source = r#"
         import /sync;
-        fn main() -> void {
+        fn share_worker() -> void {
             let s = semaphore(1);
             let first = s.acquire();
             let t = spawn(|| with (p = move first) { drop p; });
             let second = s.acquire();
             join(move t);
         }
+        fn main() -> void { join(spawn(|| share_worker())); }
     "#;
     native::for_each_command(source, &[false, true], |backend, mut command| {
         let result = native::run_command(
