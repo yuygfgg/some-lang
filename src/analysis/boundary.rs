@@ -499,6 +499,7 @@ fn may_roles(fact: &MayFact) -> impl Iterator<Item = Role> {
                 DependencyTarget::Allocation(id) => Some(Allocation(id)),
                 DependencyTarget::Loan(id) => Some(Loan(id)),
                 DependencyTarget::SavedBorrow(_)
+                | DependencyTarget::FrameCallback(..)
                 | DependencyTarget::Input(_)
                 | DependencyTarget::CurrentThread
                 | DependencyTarget::ThreadLocalSharing => None,

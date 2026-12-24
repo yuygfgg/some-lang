@@ -15,7 +15,7 @@ use crate::analysis::boundary::{
     apply_callable_exit, enter_call_with_suspended, enter_selected_callable,
 };
 use crate::analysis::context::{ContextKey, ContextTable, ExitLabel, Waiter, WaiterTable};
-use crate::analysis::facts::{MayFact, MustFact};
+use crate::analysis::facts::{DependencyTarget, MayFact, MustFact};
 use crate::analysis::limits::{AnalysisIncomplete, AnalysisLimits};
 use crate::analysis::partitions::{ObservationLabel, PartitionKey};
 use crate::analysis::point_states::{PointStates, ScalarSuccessor};
@@ -2736,13 +2736,17 @@ impl<'a> ProgramSolver<'a> {
         let mut generator_bad = false;
         let mut abort_blocks = BTreeSet::new();
         let mut generator_shape: Option<ContextShape> = None;
-        // A direct exclusive argument travels with its frame. Joining a
+        // Shared and exclusive loans travel with their frame. Joining a
         // sibling's suspension could otherwise give a yielded element the
         // wrong caller target. Only narrow the set of constructors when
         // every incoming frame has identifiable lenders.
         let mut frame_targets = BTreeSet::new();
+        let mut initial = true;
         if body_contexts.len() > 1 {
             for (key, &(slot, _)) in &resolutions {
+                initial &= caller_shape.frame_value(slot).is_some_and(|schema| {
+                    key.label_at(schema.position) == ObservationLabel::FrameState(schema.initial)
+                });
                 let targets = input
                     .get(key)
                     .and_then(BaseState::may)
@@ -2768,7 +2772,13 @@ impl<'a> ProgramSolver<'a> {
             abort_blocks.extend(&data.abort_blocks);
             let compatible = frame_targets.is_empty()
                 || self.prepared.get(generator).is_none_or(|prepared| {
-                    let targets = exclusive_argument_targets(prepared, &data.key().entry);
+                    let targets = frame_argument_targets(prepared, &data.key().entry);
+                    // A new frame still holds every argument. Sharing just
+                    // one input does not make two constructors equivalent.
+                    // A suspended frame may have released some arguments.
+                    if initial && !targets.is_subset(&frame_targets) {
+                        return false;
+                    }
                     unmatched.retain(|target| !targets.contains(target));
                     targets.is_empty() || !targets.is_disjoint(&frame_targets)
                 });
@@ -4393,6 +4403,17 @@ fn frame_state_may(
                     continue;
                 }
             }
+            // A sibling resume replaces the body-local facts. Keep the
+            // callback's identity with the frame that will drop its captures.
+            if let MayFact::Implementation(slot, id) = *fact {
+                if generator_shape.callable_locals.contains_key(&slot) {
+                    output.insert(MayFact::depends(
+                        frame_slot,
+                        DependencyTarget::FrameCallback(slot, id),
+                    ));
+                    continue;
+                }
+            }
             output.insert(*fact);
         }
     }
@@ -5010,26 +5031,24 @@ fn place_is_generator_frame(
     matches!(types.get(*ty), Some(TypeKind::GeneratorFrame { .. }))
 }
 
-fn exclusive_argument_targets(
-    prepared: &super::prepare::PreparedBodyShape,
-    entry: &AbstractState,
-) -> BTreeSet<SlotId> {
+fn frame_argument_targets(prepared: &PreparedBodyShape, entry: &AbstractState) -> BTreeSet<SlotId> {
     let mut targets = BTreeSet::new();
     for (&slot, mode) in prepared
         .parameter_slots
         .iter()
         .zip(&prepared.parameter_modes)
     {
-        if *mode != Some(crate::types::RefMode::Exclusive) {
-            continue;
-        }
-        for may in entry.iter().filter_map(|(_, base)| base.may()) {
-            let lenders = reference_targets(may, slot);
-            if lenders.is_empty() {
-                // No evidence for ruling out this constructor.
-                return BTreeSet::new();
+        // The constructor also transfers loans held in records and closure
+        // captures to the frame. Account for them when matching its lenders.
+        for holder in super::transfer::subtree_slots(&prepared.shape, slot) {
+            for may in entry.iter().filter_map(|(_, base)| base.may()) {
+                let lenders = reference_targets(may, holder);
+                if holder == slot && mode.is_some() && lenders.is_empty() {
+                    // No evidence for ruling out this constructor.
+                    return BTreeSet::new();
+                }
+                targets.extend(lenders);
             }
-            targets.extend(lenders);
         }
     }
     targets

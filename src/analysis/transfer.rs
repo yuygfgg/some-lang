@@ -1094,7 +1094,9 @@ fn apply_intrinsic(
             // with every prior element consumption.
             let removed_child = index_constant.and_then(|index| shape.element_child(array, index));
             let empty_box = removed_child.is_some_and(|slot| owns_empty_box(shape, must, slot));
-            if member_may_be_moved(may, must, array, index_constant)
+            let candidates = indirect_array_fields(shape, array);
+            if (!candidates.is_empty() && subtree_has_hole(shape, must, may, array))
+                || member_may_be_moved(may, must, array, index_constant)
                 || (!empty_box
                     && prepared_member_may_be_vacant(shape, must, may, array, index_constant))
             {
@@ -1123,6 +1125,27 @@ fn apply_intrinsic(
                 None => return Err(failure()),
             };
             install_reserved_slot(must, result, false);
+            if !candidates.is_empty() {
+                // The returned member can carry loans from a nested array
+                // or from a previous append through the same coarse grant.
+                // No one candidate can establish facts for all the others.
+                let mut common = must.clone();
+                copy_selected_member(shape, may, &mut common, array, result);
+                for &field in &candidates {
+                    let mut selected = must.clone();
+                    copy_selected_member(shape, may, &mut selected, field, result);
+                    common.retain(|fact| selected.contains(fact));
+                }
+                *must = common;
+                install_result_fields(shape, result, must);
+                finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
+                // Removal shifts elements, not the enclosing record's fields.
+                for field in candidates {
+                    forget_append_position(must, field);
+                    clear_field_tree(shape, may, must, field);
+                }
+                return Ok(());
+            }
             if empty_box {
                 must.remove(&MustFact::full(result));
                 must.remove(&MustFact::can_read(result));
@@ -1209,12 +1232,24 @@ fn apply_intrinsic(
             if array_elements_pinned(shape, may, array, &reference) {
                 return Err(diagnostics::pinned_array());
             }
-            // End loans held by the array's element package. Loans that other
-            // holders still hold survive, so external survivors stay tracked.
             if let Some(loan) = outward_frame_loan(shape, may, array) {
                 return Err(FailureReason::new(Code::GeneratorBorrow, "Clearing this array would destroy a generator still borrowed by a yielded value")
                     .with_yielded_borrow(shape, body, may, loan));
             }
+            let candidates = indirect_array_fields(shape, array);
+            if !candidates.is_empty() {
+                // Each array is either empty or unchanged. No particular
+                // field is known to have released its element loans.
+                for field in candidates {
+                    forget_append_position(must, field);
+                }
+                finish_reference_argument(shape, may, must, &reference, RefMode::Exclusive);
+                return intrinsic_result(shape, body, destination, must, false)
+                    .then_some(())
+                    .ok_or_else(failure);
+            }
+            // End loans held by the array's element package. Loans that other
+            // holders still hold survive, so external survivors stay tracked.
             let members = std::iter::once(array).chain(shape.field_descendants(array));
             for holder in members.flat_map(|slot| {
                 std::iter::once(slot).chain(shape.env_field_slots(slot).iter().copied())
@@ -1570,6 +1605,19 @@ pub(crate) fn transfer_deferred_intrinsic_call(
         output.insert_join(key, BaseState::reachable(may, must));
     }
     CheckedEdges::success(vec![(continuation, output)])
+}
+
+/// A returned reference to a nested array can target its whole lender.
+/// A length change then invalidates positions in any of its array fields.
+fn indirect_array_fields(shape: &ContextShape, target: SlotId) -> Vec<SlotId> {
+    if shape.is_owned_array_slot(target) {
+        return Vec::new();
+    }
+    shape
+        .field_descendants(target)
+        .into_iter()
+        .filter(|&field| shape.is_owned_array_slot(field))
+        .collect()
 }
 
 /// A length change can move the backing array or shift its elements.
@@ -12124,6 +12172,7 @@ fn prune_destroyed_loan_facts(
                     !destroyed_allocations.contains(&allocation)
                 }
                 DependencyTarget::SavedBorrow(_)
+                | DependencyTarget::FrameCallback(..)
                 | crate::analysis::facts::DependencyTarget::Input(_)
                 | crate::analysis::facts::DependencyTarget::CurrentThread
                 | crate::analysis::facts::DependencyTarget::ThreadLocalSharing => true,

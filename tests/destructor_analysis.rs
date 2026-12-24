@@ -261,6 +261,39 @@ fn erasing_a_callback_preserves_possible_writes_by_a_generic_capture() {
 }
 
 #[test]
+fn dropping_a_suspended_callback_checks_its_own_captures() {
+    let source = r#"
+        struct Guard { log: &mut Array<i64>; }
+        drop(g: &mut Guard) { push(&mut *(*g).log, 1); }
+        gen repeat(@run: fn() -> void) -> i64 {
+            while (true) { run(); yield 1; }
+        }
+        fn main() -> void {
+            let @log = array::<i64>();
+            let @g = repeat(|| with (items = &mut log) { push(&mut *items, 1); });
+            let _ = g.next();
+            let @other = repeat(|| {});
+            let _ = other.next();
+            drop g;
+            if (log[0] != 1) { abort(); }
+        }
+    "#;
+    checked(source).expect("the callback only borrows the log");
+    let guarded = source.replace(
+        "with (items = &mut log) { push(&mut *items, 1); }",
+        "with (g = Guard { log: &mut log }) {}",
+    );
+    let errors = checked(&guarded).expect_err("the first callback owns a guard");
+    let dropped = guarded.find("drop g;").unwrap() + "drop ".len();
+    assert!(
+        errors.iter().any(
+            |e| e.message.contains("destructor effects") && e.primary.start as usize == dropped
+        ),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn a_callback_owning_a_guard_still_has_opaque_aggregate_effects() {
     let errors = checked(
         "struct Counter { n: i64; }

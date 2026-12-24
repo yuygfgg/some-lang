@@ -7,8 +7,7 @@ use crate::types::{BuiltinType, RefMode, TypeDefKind, TypeKind};
 
 impl ProgramSolver<'_> {
     /// Follow owned types only. Crossing a reference does not destroy its target.
-    fn may_contain_hook(&self, root: TypeId) -> bool {
-        let mut pending = vec![root];
+    fn may_contain_hook(&self, mut pending: Vec<TypeId>) -> bool {
         let mut seen = BTreeSet::new();
         while let Some(ty) = pending.pop() {
             if !seen.insert(ty) {
@@ -64,20 +63,14 @@ impl ProgramSolver<'_> {
 
     /// A function signature erases its environment. Only the implementation
     /// facts on this value can prove that none of its owned captures run hooks.
-    fn callable_may_contain_hook(&self, slot: SlotId, may: &BTreeSet<MayFact>) -> bool {
+    fn callable_may_contain_hook(&self, ids: impl Iterator<Item = ImplementationId>) -> bool {
         let mut known = false;
-        for fact in may {
-            let MayFact::Implementation(holder, id) = fact else {
-                continue;
-            };
-            if *holder != slot {
-                continue;
-            }
+        for id in ids {
             known = true;
-            let Some((body, _)) = self.implementations.get(id) else {
+            let Some((body, _)) = self.implementations.get(&id) else {
                 return true;
             };
-            let Some(bindings) = self.implementation_bindings.get(id) else {
+            let Some(bindings) = self.implementation_bindings.get(&id) else {
                 return true;
             };
             let Some(count) = self.definitions.closure_capture_count(*body) else {
@@ -88,7 +81,7 @@ impl ProgramSolver<'_> {
                 let concrete = capture.and_then(|ty| {
                     crate::analysis::prepare::concrete_capture_type(self.types, ty, bindings)
                 });
-                if concrete.is_none_or(|ty| self.may_contain_hook(ty)) {
+                if concrete.is_none_or(|ty| self.may_contain_hook(vec![ty])) {
                     return true;
                 }
             }
@@ -113,14 +106,41 @@ impl ProgramSolver<'_> {
                             | BuiltinType::Claim
                             | BuiltinType::Matrix
                     )
-                ) && arguments.iter().any(|&ty| self.may_contain_hook(ty))
+                ) && self.may_contain_hook(arguments.clone())
             }
-            Some(TypeKind::Function(_)) => self.callable_may_contain_hook(slot, may),
-            Some(
-                TypeKind::GeneratorFrame { .. }
-                | TypeKind::Closure { .. }
-                | TypeKind::InlineArray { .. },
-            ) => self.may_contain_hook(ty),
+            Some(TypeKind::Function(_)) => {
+                self.callable_may_contain_hook(may.iter().filter_map(|&fact| match fact {
+                    MayFact::Implementation(holder, id) if holder == slot => Some(id),
+                    _ => None,
+                }))
+            }
+            Some(TypeKind::GeneratorFrame { body, arguments }) => {
+                let Some(frame) = self.prepared.get(*body) else {
+                    return true;
+                };
+                let mut owned = arguments.clone();
+                for &local in frame.shape.direct_locals().values() {
+                    if !frame.shape.callable_locals.contains_key(&local) {
+                        owned.push(frame.local_types[&local]);
+                        continue;
+                    }
+                    let ids = may.iter().filter_map(|&fact| match fact {
+                        MayFact::Depends(holder, DependencyTarget::FrameCallback(saved, id))
+                            if holder == slot && saved == local =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    });
+                    if self.callable_may_contain_hook(ids) {
+                        return true;
+                    }
+                }
+                self.may_contain_hook(owned)
+            }
+            Some(TypeKind::Closure { .. } | TypeKind::InlineArray { .. }) => {
+                self.may_contain_hook(vec![ty])
+            }
             _ => false,
         }
     }

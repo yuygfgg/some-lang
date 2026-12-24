@@ -51,6 +51,9 @@ pub enum DependencyTarget {
     /// This frame saves a reference to its own storage. The role names the
     /// borrow site. Its body-local holder can be reused by another frame.
     SavedBorrow(LoanRoleId),
+    /// The implementation saved in a callable local of this frame instance.
+    /// The local slot alone is shared by every frame of the same body.
+    FrameCallback(SlotId, ImplementationId),
     /// A formal input-capability port.
     Input(BoundaryPortId),
     /// Ownership of this value cannot cross a thread boundary.
@@ -66,6 +69,7 @@ impl fmt::Display for DependencyTarget {
             DependencyTarget::Allocation(role) => write!(f, "Allocation({role})"),
             DependencyTarget::Loan(role) => write!(f, "Loan({role})"),
             DependencyTarget::SavedBorrow(role) => write!(f, "SavedBorrow({role})"),
+            DependencyTarget::FrameCallback(slot, id) => write!(f, "FrameCallback({slot}, {id})"),
             DependencyTarget::Input(port) => write!(f, "Input({port})"),
             DependencyTarget::CurrentThread => f.write_str("CurrentThread"),
             DependencyTarget::ThreadLocalSharing => f.write_str("ThreadLocalSharing"),

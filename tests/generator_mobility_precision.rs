@@ -81,6 +81,37 @@ fn a_yielded_reborrow_keeps_its_lender_after_the_original_descriptor_drops() {
 }
 
 #[test]
+fn sibling_generators_yield_slices_of_their_own_input() {
+    let source = r#"
+        import /fmt/raw as out;
+        gen part<T>(xs: &[T]) -> &[T] { yield &xs[..1]; }
+        fn main() -> void {
+            let @a = [1, 2];
+            let b = [3, 4];
+            let @left = part(&a[..]);
+            let @right = part(&b[..]);
+            match (left.next()) {
+                Option::Some(xs) => { drop left; out::write_i64(xs[0]); },
+                Option::None => abort(),
+            }
+            match (right.next()) {
+                Option::Some(xs) => out::write_i64(xs[0]),
+                Option::None => abort(),
+            }
+        }
+    "#;
+    assert_eq!(run("sibling_slices.lang", source), b"13");
+    let invalid = source.replace("drop left;", "drop left; a[0] = 7;");
+    assert_conflict("sibling_slice_lender.lang", &invalid, "a[0] = 7;");
+
+    let shared = source
+        .replace("xs: &[T]", "xs: &[T], other: &[T]")
+        .replace("let @left", "let c = [5]; let @left")
+        .replace("[..]);", "[..], &c[..]);");
+    assert_eq!(run("one_shared_input.lang", &shared), b"13");
+}
+
+#[test]
 fn collected_shared_subslices_outlive_the_frame_and_retain_the_input() {
     let source = r#"
         import /fmt/raw as out;

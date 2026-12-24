@@ -65,6 +65,39 @@ fn replacing_and_removing_return_ownership_before_cleanup() {
 }
 
 #[test]
+fn editing_an_array_value_preserves_the_enclosing_map_fields() {
+    returns(
+        r#"
+        import /collections;
+        import /unwrap;
+        import /fmt/raw as out;
+        struct Workbook { deps: Map<i64, Array<i64>>; }
+        fn edit(w: &mut Workbook, i: usize) -> void {
+            match ((*w).deps.get_mut(1)) {
+                Option::Some(items) => out::write_i64(remove(&mut *items, i)),
+                Option::None => abort(),
+            }
+            let old = (*w).deps.insert(1, [4]).unwrap();
+            out::write_i64(old[0]);
+            match ((*w).deps.get_mut(1)) {
+                Option::Some(items) => clear(&mut *items),
+                Option::None => abort(),
+            }
+            let empty = (*w).deps.insert(1, [5]).unwrap();
+            if (len(&empty[..]) != 0) { abort(); }
+        }
+        fn main() -> void {
+            let @w = Workbook { deps: map::<i64, Array<i64>>() };
+            let _ = w.deps.insert(1, [1, 2]);
+            edit(&mut w, 1);
+            out::write_i64((*w.deps.get(1).unwrap())[0]);
+        }
+        "#,
+        b"215",
+    );
+}
+
+#[test]
 fn a_live_borrow_prevents_relocation_or_destruction() {
     for body in [
         "let p = m.get(1).unwrap(); let _ = m.insert(2, 9); out::write_i64(*p);",

@@ -213,6 +213,55 @@ fn remove_returns_a_usable_element_and_clear_keeps_the_array_full() {
 }
 
 #[test]
+fn removing_a_nested_member_transfers_its_borrow_to_the_result() {
+    let source = r#"
+        import /fmt/raw as out;
+        struct Inner { items: Array<&i64>; }
+        struct Record { inner: Inner; }
+        fn items(r: &mut Record) -> &mut Array<&i64> { &mut (*r).inner.items }
+        fn main() -> void {
+            let @x = 1;
+            let @r = Record { inner: Inner { items: [&x] } };
+            let item = remove(items(&mut r), 0);
+            drop r;
+            out::write_i64(*item);
+        }
+    "#;
+    assert_eq!(program::run("nested_remove.lang", source), b"1");
+    let invalid = source.replace("drop r;", "drop r; x = 2;");
+    let errors = check_capability_rejection("nested_remove_lender.lang", &invalid);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.primary.start as usize == invalid.find("x = 2;").unwrap()),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn clearing_a_returned_array_reference_keeps_sibling_loans() {
+    let source = r#"
+        struct Record { a: Array<&i64>; b: Array<&i64>; }
+        fn first(p: &mut Record) -> &mut Array<&i64> { &mut (*p).a }
+        fn main() -> void {
+            let x = 1;
+            let @y = 2;
+            let @r = Record { a: [&x], b: [&y] };
+            clear(first(&mut r));
+            y = 7;
+            drop r;
+        }
+    "#;
+    let errors = check_capability_rejection("clear_sibling.lang", source);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.primary.start as usize == source.find("y = 7;").unwrap()),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn boxed_and_unbox_check() {
     check_ok(
         "arrays_analysis_boxed.lang",
