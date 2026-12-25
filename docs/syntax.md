@@ -690,6 +690,16 @@ module cannot share a selector for overlapping receiver types, including
 reference variations. Across imports the compiler reports ambiguity at the
 call. A selector alone does not denote a function value.
 
+Functions and generators in one module can share a value name if they
+declare the same dot selector and their receiver types do not overlap.
+Use dot syntax to call an overload. Give each declaration a distinct value
+name if you need to call it by name or pass it as a function value.
+
+The receiver type selects the declaration. Once that choice is unique,
+the other arguments and the expected result can determine missing type
+arguments in the receiver expression. This inference also applies when
+an interface operation produces the receiver.
+
 Use `&dyn I<A>` or `&mut dyn I<A>` to borrow a receiver with a runtime
 choice of implementation. Supply all non-receiver interface arguments. Each
 operation in the view requires a first parameter of type `&T` or `&mut T`,

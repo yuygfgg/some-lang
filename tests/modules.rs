@@ -726,3 +726,57 @@ fn a_local_clone_can_use_the_qualified_library_operation() {
     )]);
     assert_eq!(p.success(&["run"]), b"65");
 }
+
+#[test]
+fn selector_overloads_preserve_visibility_and_reject_ambiguous_value_paths() {
+    let p = Project::new(&[
+        (
+            "ops.lang",
+            "
+            export fn get(a: i64) -> i64 = .get { a }
+            fn get(b: bool) -> i64 = .get { 2 }
+        ",
+        ),
+        (
+            "main.lang",
+            "
+            import ./ops as ops;
+            import /fmt/raw as out;
+            fn main() -> void { let n = 1; out::write_i64(n.ops::get()); }
+        ",
+        ),
+    ]);
+    assert_eq!(p.success(&["run"]), b"1");
+    p.write(
+        "main.lang",
+        "import ./ops as ops; fn main() -> void { let _ = true.ops::get(); }",
+    );
+    p.rejected_at("main.lang", "no selector `get` accepts this receiver");
+    p.write(
+        "main.lang",
+        "
+        fn get(a: i64) -> i64 = .get { a }
+        fn get(b: bool) -> i64 = .get { 2 }
+        fn main() -> void { let _ = get(1); }
+    ",
+    );
+    p.rejected_at("main.lang", "ambiguous function `get`");
+    p.write(
+        "main.lang",
+        "
+        fn get(a: i64) -> i64 = .get { a }
+        fn get(b: &i64) -> i64 = .get { *b }
+        fn main() -> void {}
+    ",
+    );
+    p.rejected_at("main.lang", "overlapping receiver selector");
+    p.write(
+        "main.lang",
+        "
+        fn get(a: i64) -> i64 = .get { a }
+        fn get(b: bool) -> i64 { 2 }
+        fn main() -> void {}
+    ",
+    );
+    p.rejected_at("main.lang", "duplicate value name");
+}

@@ -61,21 +61,56 @@ impl Elaborator {
                 .filter(|en| en.variants.iter().any(|v| v.name == variant.name))
                 .map(Receiver::OpenEnum),
             [f] if matches!(expr.kind, ExprKind::Call(_))
-                && !scope.locals.contains_key(&f.name)
-                && !self.generators.contains(&f.name) =>
+                && !scope.locals.contains_key(&f.name) =>
             {
-                let function = self.functions.get(&f.name)?;
-                let TypeKind::Path(result) = &function.result.kind else {
-                    return None;
-                };
-                let name = &result.segments.last()?.name;
-                self.records
-                    .get(name)
-                    .map(Receiver::OpenRecord)
-                    .or_else(|| self.enums.get(name).map(Receiver::OpenEnum))
+                self.open_result(&f.name)
             }
             _ => None,
         }
+    }
+
+    fn open_result(&self, name: &str) -> Option<selectors::Receiver<'_>> {
+        let function = self.functions.get(name)?;
+        if function.generics.is_empty() || self.generators.contains(name) {
+            return None;
+        }
+        let TypeKind::Path(result) = &function.result.kind else {
+            return None;
+        };
+        let name = &result.segments.last()?.name;
+        self.records
+            .get(name)
+            .map(selectors::Receiver::OpenRecord)
+            .or_else(|| self.enums.get(name).map(selectors::Receiver::OpenEnum))
+    }
+
+    // Only commit when the nominal receiver alone selects one declaration.
+    // Otherwise infer the receiver first to distinguish concrete overloads.
+    fn open_selector(&self, field: &FieldExpr, scope: &Scope) -> Option<selectors::SelectorCall> {
+        let mut base = &*field.base;
+        while let ExprKind::Paren(inner) = &base.kind {
+            base = inner;
+        }
+        let ExprKind::Call(call) = &base.kind else {
+            return None;
+        };
+        let receiver = match &call.callee.kind {
+            ExprKind::Field(inner) => {
+                let selected = self.open_selector(inner, scope)?;
+                self.open_result(&selected.name)?
+            }
+            ExprKind::Path(path) if path.segments.len() == 1 => self.open_receiver(base, scope)?,
+            _ => return None,
+        };
+        selectors::resolve(
+            field,
+            receiver,
+            false,
+            self.functions.values(),
+            &self.registry,
+        )
+        .ok()
+        .flatten()
     }
 
     pub(super) fn call(
@@ -101,57 +136,69 @@ impl Elaborator {
             _ => (&mut *c.callee, vec![]),
         };
         let mut receiver = None;
+        let mut deferred = None;
         let mut field_type = None;
         let mut selector = None;
         if let ExprKind::Field(f) = &mut base.kind {
-            let actual = self.expr(&mut f.base, s, None)?;
-            let lookup = actual
-                .as_ref()
-                .map(selectors::Receiver::Known)
-                .or_else(|| self.open_receiver(&f.base, s));
-            if let Some(lookup) = lookup {
+            let selected = if let Some(sel) = self.open_selector(f, s) {
+                deferred = Some(sel.parameter);
+                Some(sel)
+            } else {
+                let actual = self.expr(&mut f.base, s, None)?;
                 field_type = actual
                     .as_ref()
                     .and_then(|t| self.field_type(t, &f.field, s));
                 let callable = field_type
                     .as_ref()
                     .is_some_and(|t| matches!(t.kind, TypeKind::Function { .. }));
-                if let Some(sel) = selectors::resolve(
-                    f,
-                    lookup,
-                    callable,
-                    self.functions.values(),
-                    &self.registry,
-                )? {
-                    let mut expr = (*f.base).clone();
-                    let actual = if let Some(m) = sel.borrow {
-                        expr = Expr {
-                            span: expr.span,
-                            kind: ExprKind::Unary(UnaryExpr {
-                                op: if m { UnaryOp::RefMut } else { UnaryOp::Ref },
-                                op_span: expr.span,
-                                expr: Box::new(expr),
-                            }),
-                        };
-                        actual.map(|t| reference(m, t))
-                    } else {
-                        actual
-                    };
-                    if sel.parameter > c.args.len() {
-                        return Err(error(c.span, "not enough arguments for receiver selector"));
-                    }
-                    c.args.insert(
-                        sel.parameter,
-                        CallArg {
-                            span: expr.span,
-                            vacant: false,
-                            expr,
-                        },
-                    );
-                    receiver = Some((sel.parameter, actual));
-                    selector = Some(f.field.span());
-                    *base = expr_path(&sel.name, base.span);
+                let lookup = actual
+                    .as_ref()
+                    .map(selectors::Receiver::Known)
+                    .or_else(|| self.open_receiver(&f.base, s));
+                let selected = match lookup {
+                    Some(lookup) => selectors::resolve(
+                        f,
+                        lookup,
+                        callable,
+                        self.functions.values(),
+                        &self.registry,
+                    )?,
+                    None => None,
+                };
+                if let Some(sel) = &selected {
+                    let ty = actual.map(|t| match sel.borrow {
+                        Some(mutable) => reference(mutable, t),
+                        None => t,
+                    });
+                    receiver = Some((sel.parameter, ty));
                 }
+                selected
+            };
+            if let Some(sel) = selected {
+                let mut expr = (*f.base).clone();
+                if let Some(m) = sel.borrow {
+                    expr = Expr {
+                        span: expr.span,
+                        kind: ExprKind::Unary(UnaryExpr {
+                            op: if m { UnaryOp::RefMut } else { UnaryOp::Ref },
+                            op_span: expr.span,
+                            expr: Box::new(expr),
+                        }),
+                    };
+                }
+                if sel.parameter > c.args.len() {
+                    return Err(error(c.span, "not enough arguments for receiver selector"));
+                }
+                c.args.insert(
+                    sel.parameter,
+                    CallArg {
+                        span: expr.span,
+                        vacant: false,
+                        expr,
+                    },
+                );
+                selector = Some(f.field.span());
+                *base = expr_path(&sel.name, base.span);
             }
         }
         let path = expr_name(base).cloned();
@@ -285,8 +332,13 @@ impl Elaborator {
             widths.insert(var.to_owned(), kind);
             true
         });
+        // Infer an open receiver after the arguments that can constrain it.
+        if let Some(index) = deferred {
+            order.retain(|&i| i != index);
+        }
         let first_literal = order.len();
         order.extend_from_slice(&literals);
+        order.extend(deferred);
         let first_callback = order.len();
         let mut unknown_locals = Vec::new();
         order.extend(contextual);

@@ -266,3 +266,100 @@ fn branch_blocks_handle_return_and_discarded_diverging_expressions() {
         b"77783",
     );
 }
+
+#[test]
+fn selector_arguments_and_results_constrain_specialized_receivers() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn count(x: &T) -> i64;
+        impl count(x: &bool) -> i64 { 1 }
+        struct B<M> { f: Option<M>; }
+        fn make<M>(x: bool) -> B<M> {
+            let n = count(&x);
+            let _ = n;
+            B { f: Option::None }
+        }
+        fn attach<M>(@b: B<M>, m: M) -> B<M> = .attach {
+            b.f = Option::Some(move m);
+            move b
+        }
+        fn main() -> void {
+            let a: B<i64> = make(true).attach(7);
+            let b = make(false).attach(8);
+            out::write_i64(match (move a.f) { Option::Some(n) => n, Option::None => 0 });
+            out::write_i64(match (move b.f) { Option::Some(n) => n, Option::None => 0 });
+        }
+        "#,
+        b"78",
+    );
+}
+
+#[test]
+fn selector_result_constrains_interface_selection_on_an_empty_array() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Boxed<M> { tag: Option<M>; }
+        struct Wrap<M> { tag: Option<M>; }
+        interface<C, M> fn pack(items: C) -> Boxed<M>;
+        impl<M> pack(items: Array<M>) -> Boxed<M> {
+            let _ = move items;
+            Boxed { tag: Option::None }
+        }
+        fn to_wrap<M>(b: Boxed<M>) -> Wrap<M> = .into_view {
+            Wrap { tag: move b.tag }
+        }
+        fn f() -> Wrap<i64> { pack([]).into_view() }
+        fn main() -> void {
+            let w = f();
+            out::write_i64(match (move w.tag) { Option::Some(n) => n, Option::None => 42 });
+        }
+        "#,
+        b"42",
+    );
+}
+
+#[test]
+fn selector_overloads_can_share_the_function_name() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct A { n: i64; }
+        struct B { n: i64; }
+        fn get(a: A) -> i64 = .get { a.n }
+        fn get(b: B) -> i64 = .get { b.n }
+        fn main() -> void {
+            let a = A { n: 1 };
+            let b = B { n: 2 };
+            out::write_i64(a.get() + b.get());
+        }
+        "#,
+        b"3",
+    );
+}
+
+#[test]
+fn nested_selectors_pass_callback_types_to_a_constructor_that_clones() {
+    run(
+        r#"
+        import /fmt/raw as out;
+        struct Input<M> { value: i64; event: Option<M>; }
+        fn input<M>(value: &i64) -> Input<M> {
+            Input { value: clone(value), event: Option::None }
+        }
+        fn reset<M>(i: Input<M>) -> Input<M> = .reset { move i }
+        fn listen<M>(@i: Input<M>, cb: fn(i64) -> M) -> Input<M> = .on_input {
+            i.event = Option::Some(cb(i.value));
+            move i
+        }
+        fn edited(value: i64) -> i64 { value + 1 }
+        fn main() -> void {
+            let value = 4;
+            let x = input(&value).reset().on_input(edited);
+            out::write_i64(match (move x.event) { Option::Some(n) => n, Option::None => 0 });
+        }
+        "#,
+        b"5",
+    );
+}

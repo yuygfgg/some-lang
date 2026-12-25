@@ -224,6 +224,10 @@ impl<'a> Binder<'a> {
             {
                 return Ok(None);
             }
+            if namespace == Namespace::Value && names.overloaded.contains(name) {
+                return Err(name_error(span, format!("ambiguous function `{name}`"))
+                    .with_note("use a receiver selector to choose an overload"));
+            }
             if let Some(candidates) = names.get(namespace, name) {
                 let file = unique(name, span, candidates)?;
                 return Ok(Some((index, super::qualified(&self.prefixes[&file], name))));

@@ -59,6 +59,7 @@ enum Namespace {
 struct Names {
     by_namespace: BTreeMap<Namespace, Table>,
     selectors: BTreeMap<String, BTreeSet<String>>,
+    overloaded: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -207,6 +208,7 @@ impl Names {
         if let Some(alias) = &import.alias {
             self.insert(Namespace::Module, alias, target, import.span);
         } else {
+            self.overloaded.extend(exports.overloaded.iter().cloned());
             for (selector, functions) in &exports.selectors {
                 self.selectors
                     .entry(selector.clone())
@@ -225,6 +227,49 @@ impl Names {
             }
         }
     }
+}
+
+// Only functions with the same dot selector can share a value name.
+// Selector validation checks receiver overlap after binding the parameter types.
+fn selector_overloads(
+    items: &[ast::Item],
+    prelude: &Prelude,
+) -> Result<BTreeSet<String>, Diagnostic> {
+    let mut first = BTreeMap::new();
+    let mut overloaded = BTreeSet::new();
+    for item in items {
+        let (name, span, selector) = match &item.kind {
+            ast::ItemKind::Fn(f) => (&f.name, f.name_span, f.selector.as_ref()),
+            ast::ItemKind::Gen(g) => (&g.name, g.name_span, g.selector.as_ref()),
+            ast::ItemKind::Interface(op) => (&op.function.name, op.function.name_span, None),
+            _ => continue,
+        };
+        let selector = selector.map(|s| &s.name);
+        let Some(&(previous, original)) = first.get(name) else {
+            first.insert(name, (span, selector));
+            continue;
+        };
+        if original != selector {
+            return Err(Diagnostic::new(
+                DiagnosticCode::Type(TypeCode::Mismatch),
+                format!("duplicate value name `{name}`"),
+                span,
+            )
+            .with_related(previous, "first declaration of this name"));
+        }
+        if selector.is_some() {
+            if prelude.intrinsic_by_name(name).is_some()
+                || crate::frontend::interfaces::frames::reserved(name)
+            {
+                return Err(name_error(
+                    span,
+                    format!("value name `{name}` is reserved by the prelude"),
+                ));
+            }
+            overloaded.insert(name.clone());
+        }
+    }
+    Ok(overloaded)
 }
 
 struct Module {
@@ -524,21 +569,24 @@ pub(super) fn load(
         }
         proof_modules.insert(file_id, proofs);
         let mut declarations = module.file.items;
-        for item in &mut declarations {
-            let selector = match &item.kind {
-                ast::ItemKind::Fn(f) => f.selector.as_ref().map(|s| (&f.name, s)),
+        let overloaded = selector_overloads(&declarations, prelude)
+            .map_err(|error| CompileFailure::new(CompileStage::Collect, vec![error]))?;
+        for (index, item) in declarations.iter_mut().enumerate() {
+            let selector = match &mut item.kind {
+                ast::ItemKind::Fn(f) => f.selector.as_ref().map(|s| (&mut f.name, s)),
                 ast::ItemKind::Interface(op) => op
                     .function
                     .selector
                     .as_ref()
-                    .map(|s| (&op.function.name, s)),
-                ast::ItemKind::Gen(g) => g.selector.as_ref().map(|s| (&g.name, s)),
+                    .map(|s| (&mut op.function.name, s)),
+                ast::ItemKind::Gen(g) => g.selector.as_ref().map(|s| (&mut g.name, s)),
                 _ => None,
             };
             // Symbols have one declaration even if the default library is
             // otherwise unused. A dot selector follows ordinary visibility.
-            if let Some((op, span)) =
-                selector.and_then(|(_, s)| s.operator.map(|op| (op, s.name_span)))
+            if let Some((op, span)) = selector
+                .as_ref()
+                .and_then(|(_, s)| s.operator.map(|op| (op, s.name_span)))
             {
                 if let Some(previous) = operators.insert(op, span) {
                     let diagnostic = Diagnostic::new(
@@ -551,6 +599,14 @@ pub(super) fn load(
                     return Err(CompileFailure::new(CompileStage::Collect, vec![diagnostic]));
                 }
             } else if let Some((name, selector)) = selector {
+                // Give each overload its own identity before exporting candidates.
+                if overloaded.contains(name) {
+                    visible.overloaded.insert(name.clone());
+                    if item.exported {
+                        public.overloaded.insert(name.clone());
+                    }
+                    *name = format!("<selector:{name}:{index}>");
+                }
                 let canonical = qualified(&prefixes[&file_id], name);
                 visible
                     .selectors

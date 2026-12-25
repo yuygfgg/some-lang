@@ -332,7 +332,9 @@ fn main() -> void {
 
 The selector belongs to the function declaration. An ordinary `fn` can offer dot syntax even for a built-in type such as `i64`. To pass the function itself as a value, use its declared name, such as `adjust`. The same selector syntax works on [generators](05-iteration.md) and [interface operations](06-interfaces.md). [Chapter 2](02-ownership.md#23-how-borrowing-restricts-access) shows how a dot call can borrow its receiver.
 
-Selector lookup uses the receiver type. The other arguments and the expected result cannot disambiguate two matching selectors. If a selector comes from a module imported under an alias, put the qualifier after the dot, as in [`item.g::read()`](13-projects.md#131-modules-and-visibility).
+You can **overload a selector** in one module if the receiver types do not overlap. For example, two functions named `contribution` can both declare `= .amount` if one takes an `i64` and the other takes an `f64`. In `reading.amount()`, the type of `reading` selects the function. Give the functions distinct names if you also want to call them by name or pass them as values.
+
+The other arguments and the expected result cannot disambiguate two matching selectors. If a selector comes from a module imported under an alias, put the qualifier after the dot, as in [`item.g::read()`](13-projects.md#131-modules-and-visibility).
 
 ## 1.10 Exercise: Change the Valid Range of Readings
 
