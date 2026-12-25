@@ -535,6 +535,32 @@ fn main() -> void {
 }
 
 #[test]
+fn borrowed_generic_rows_keep_their_callback_signatures() {
+    let source = r#"
+import /fmt/raw as out;
+struct Row<T> { read: fn() -> T; add: fn(&mut T) -> void; }
+fn invoke<T>(rows: &mut [Row<T>], i: usize) -> T {
+    let @value = rows[i].read();
+    rows[i].add(&mut value);
+    move value
+}
+fn main() -> void {
+    let @rows = [
+        Row { read: || 2, add: |p| { *p += 1; } },
+        Row { read: || 5, add: |p| { *p += 2; } },
+    ];
+    for (i in 0..len(&rows[..])) {
+        out::write_i64(invoke(&mut rows[..], i));
+        out::write_i64(invoke(&mut rows[..], i));
+    }
+}
+"#;
+    assert_eq!(program::run("generic_callbacks.lang", source), b"3377");
+    let consumed = source.replace("|| 2", "|| with (b = boxed(2)) unbox(move b)");
+    program::capability_rejection("consumed_generic_callback.lang", &consumed);
+}
+
+#[test]
 fn element_summaries_follow_push_without_blocking_independent_writes() {
     let source = r#"
 import /fmt/raw as out;

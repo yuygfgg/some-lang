@@ -3230,14 +3230,13 @@ fn substitute_shape_type(
             arguments: substitute_shape_types(types, &arguments, substitution)?,
         },
         TypeKind::Function(signature) => {
-            let callable = types.callable(signature)?;
-            let contains_substituted = callable
-                .parameters
-                .iter()
-                .map(|parameter| parameter.passing_type)
-                .chain(std::iter::once(callable.result))
-                .any(|parameter| contains_substituted_parameter(types, parameter, substitution));
-            return (!contains_substituted).then_some(ty);
+            let mut callable = types.callable(signature)?.clone();
+            for parameter in &mut callable.parameters {
+                parameter.passing_type =
+                    substitute_shape_type(types, parameter.passing_type, substitution)?;
+            }
+            callable.result = substitute_shape_type(types, callable.result, substitution)?;
+            TypeKind::Function(types.callable_id(&callable)?)
         }
         _ => return Some(ty),
     };
@@ -3257,31 +3256,6 @@ fn substitute_shape_types(
         .iter()
         .map(|element| substitute_shape_type(types, *element, substitution))
         .collect()
-}
-
-fn contains_substituted_parameter(
-    types: &TypeInterner,
-    ty: TypeId,
-    substitution: &BTreeMap<GenericParamId, TypeId>,
-) -> bool {
-    match types.get(ty) {
-        Some(TypeKind::Parameter(parameter)) => substitution.contains_key(parameter),
-        Some(TypeKind::Tuple(elements)) => elements
-            .iter()
-            .any(|element| contains_substituted_parameter(types, *element, substitution)),
-        Some(TypeKind::InlineArray { element, .. }) | Some(TypeKind::Slice { element }) => {
-            contains_substituted_parameter(types, *element, substitution)
-        }
-        Some(TypeKind::Reference { target, .. }) => {
-            contains_substituted_parameter(types, *target, substitution)
-        }
-        Some(TypeKind::Nominal { arguments, .. })
-        | Some(TypeKind::Closure { arguments, .. })
-        | Some(TypeKind::GeneratorFrame { arguments, .. }) => arguments
-            .iter()
-            .any(|argument| contains_substituted_parameter(types, *argument, substitution)),
-        _ => false,
-    }
 }
 
 /// Materialize the fields of generic values before the immutable layout

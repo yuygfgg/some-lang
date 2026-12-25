@@ -1,0 +1,73 @@
+import /mem as mem;
+
+interface<W> fn activate(w: &mut W) -> bool;
+interface Widget = activate;
+struct Button {}
+impl activate(w: &mut Button) -> bool { true }
+
+struct View<M> { widget: Box<dyn Widget>; event: fn() -> Option<M>; }
+struct Binding<M> { event: fn() -> Option<M>; }
+
+fn button<M>(msg: M) -> View<M> {
+    View {
+        widget: boxed(Button {}),
+        event: || with (current = Option::Some(move msg)) mem::take(&mut current),
+    }
+}
+
+fn map<A, B>(child: View<A>, f: fn(A) -> B) -> View<B> = .map {
+    View {
+        widget: move child.widget,
+        event: || with (emit = move child.event, convert = move f) {
+            match (emit()) {
+                Option::Some(msg) => Option::Some(convert(move msg)),
+                Option::None => Option::None,
+            }
+        },
+    }
+}
+
+fn dispatch<M>(
+    widgets: &mut [Box<dyn Widget>], bindings: &mut [Binding<M>], index: usize
+) -> Option<M> {
+    if (activate(&mut *widgets[index])) { return bindings[index].event(); }
+    Option::None
+}
+
+enum Local { Pick(Box<i64>) }
+enum Parent { Item(Local) }
+enum App { Panel(Parent) }
+
+fn item(a: Local) -> Parent { Parent::Item(move a) }
+
+fn panel(b: Parent) -> App { App::Panel(move b) }
+
+gen views(ids: &[i64]) -> View<App> {
+    for (id in ids) {
+        yield button(Local::Pick(boxed(*id))).map(item).map(panel);
+    }
+}
+
+fn main() -> void {
+    let @widgets = array::<Box<dyn Widget>>();
+    let @bindings = array::<Binding<App>>();
+    let ids = [7, 9];
+    let @items = views(&ids[..]);
+    for (v in &mut items) {
+        push(&mut widgets, move v.widget);
+        push(&mut bindings, Binding { event: move v.event });
+    }
+    if (len(&bindings[..]) != 2) { abort(); }
+    for (i in 0..len(&bindings[..])) {
+        match (dispatch(&mut widgets[..], &mut bindings[..], i)) {
+            Option::Some(App::Panel(Parent::Item(Local::Pick(id)))) => {
+                if (unbox(move id) != ids[i]) { abort(); }
+            },
+            Option::None => abort(),
+        }
+        match (dispatch(&mut widgets[..], &mut bindings[..], i)) {
+            Option::Some(_) => abort(),
+            Option::None => {},
+        }
+    }
+}

@@ -20,7 +20,12 @@ fn infer_return(
             return hints;
         }
     }
-    if let Some(ret) = context.value {
+    // A boxed interface supplies an erasure target. Infer the actual
+    // receiver from the call arguments before checking its implementation.
+    if let Some(ret) = context
+        .value
+        .filter(|t| !matches!(t.kind, TypeKind::Dyn(_)))
+    {
         registry::match_type(&function.result, ret, vars, env);
     }
     Bindings::new()
@@ -404,6 +409,16 @@ impl Elaborator {
                     .map(|k| ty(k, c.span)),
             );
         }
+        let result = (!unbound(&fun.result, &vars, &env)).then(|| substitute(&fun.result, &env));
+        if result
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, TypeKind::Dyn(_)))
+        {
+            return Err(error(
+                c.span,
+                "borrow the interface payload with `&*owner` or `&mut *owner`",
+            ));
+        }
         if let Some(name) = operators::builtin_callee(&c.callee).map(str::to_owned) {
             if let Some(raw) = operators::inline_call(&fun, c, &env, !explicit.is_empty()) {
                 *expr = raw;
@@ -411,7 +426,7 @@ impl Elaborator {
                 self.witnesses.insert(name);
             }
         }
-        Ok((!unbound(&fun.result, &vars, &env)).then(|| substitute(&fun.result, &env)))
+        Ok(result)
     }
 }
 

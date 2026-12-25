@@ -2,9 +2,17 @@
 
 **Draft for discussion · 2026-12-25**
 
-Keep the [view model and task boundaries](gui-design.md). Use one screen to
-decide what the core must expose before adding a catalog of controls.
-All API names below are proposals. The GUI packages do not exist yet.
+Keep the [view model and task boundaries](gui-design.md). Use a toolbar
+over changing content to test styling, input and compositing. A carousel
+changes the controls under the pointer. A movie can change every pixel
+while the controls stay in place. Both fit in the same `View<M>` tree.
+The GUI packages do not exist yet. The API sketches use proposed names.
+The [owned widget example](#owned-widget-dispatch) runs without a GUI library.
+
+[Styles](#styles-and-themes) · [Carousel](#interactive-carousel) ·
+[Scheduling](#scheduling-updates) · [Custom elements](#extension-boundary) ·
+[Geometry](#layout-and-input-share-geometry) · [Compositing](#rendering-and-compositing) ·
+[Media](#media-as-a-component)
 
 ## First screen
 
@@ -16,70 +24,213 @@ the action's appearance.
 
 ```text
 fn toolbar() -> View<Msg> {
-    h_flex().h(64).px(14).gap(12).items_center()
-        .rounded(18).backdrop_blur(7).bg(rgba(0xf8faff99))
-        .child(text("Swatches").text_size(20).flex_1())
-        .child(
-            pressable().key(1).on_activate(Msg::Shuffle)
-                .w(104).h(36).rounded(11).bg(rgb(0x151b32))
-                .hover(style().bg(rgb(0x293458)))
-                .child(text("Shuffle"))
-        )
+    row([
+        text("Swatches").size(20).width(Fill),
+        button("Shuffle").on_press(Msg::Shuffle)
+            .width(104).height(36).style(primary),
+    ]).spacing(12).padding([0, 14]).align_y(Center)
 }
 
 fn view(m: &Model) -> View<Msg> {
-    div().size_full()
-        .child(
-            v_flex().size_full().overflow_y_scroll()
-                .children(swatch_rows(&(*m).colors[..]))
-        )
-        .child(toolbar().absolute().top(24).left(20).right(20))
+    stack([
+        scrollable(column(swatch_rows(&(*m).colors[..]))).height(Fill),
+        container(toolbar()).height(64).width(Fill)
+            .style(glass).backdrop_blur(7)
+            .inset_top(24).inset_horizontal(20),
+    ])
 }
 ```
 
-The chain follows [GPUI Kit's element API](https://gpui-kit.com/docs/element/).
-Keep `View<M>`, ordinary functions, typed messages and explicit moves.
-Use [GPUI Base](https://gpui-kit.com/base/) as a reference for separating
-interaction from appearance. Use the [paint API](https://gpui-kit.com/docs/paint/)
-as a reference for custom elements.
+Use the [Iced 0.14 widget constructors](https://github.com/iced-rs/iced/blob/0.14.0/widget/src/helpers.rs)
+as the starting vocabulary. The some-lang API adds stable sibling keys,
+local themes and in-window effects. Here `glass` supplies an 18-unit corner
+radius and a translucent fill. The stack insets position the toolbar
+relative to the window content.
 
 ## What belongs in the core
 
 | Public surface | Contract |
 | --- | --- |
-| `div()`, `h_flex()`, `v_flex()` | Create the same kind of container. The helpers set the layout direction. |
-| `.child(view)`, `.children(items)` | Append in order. A generator supplies owned views. A fragment retains a matching scope without a layout box. |
-| `.w(n)`, `.h(n)`, `.px(n)`, `.gap(n)`, `.flex_1()` | Set layout properties. Here `px` sets horizontal padding. Numeric arguments use logical units. |
-| `.key(id)`, `.hover(style)`, `.focus_visible(style)` | Preserve sibling identity and select style changes from interaction state. |
-| `pressable()`, `.on_activate(msg)` | Share press, cancellation, keyboard activation, focus and accessibility behavior across different visuals. |
-| `.rounded(r)`, `.bg(color)`, `.backdrop_blur(sigma)`, `.opacity(a)` | Describe the shape, fill, sampled background and group opacity independently. |
-| `text(...)`, `canvas(...)`, custom element | Supply measured text, custom drawing or a new layout and interaction policy. |
+| `row(items)`, `column(items)` | Consume an array or a finite generator in order. All items have the same message type. |
+| `container(body)`, `scrollable(body)`, `stack(items)` | Give the content a layout box, a viewport or overlapping placements in paint order. |
+| `.width(...)`, `.height(...)`, `.padding(...)`, `.spacing(n)` | Use logical units. `Fill` requests available space. A padding pair sets vertical and horizontal edges. |
+| `.key(id)`, `.map(f)` | Match siblings across builds and route child messages to the parent. Neither creates a box. |
+| `.style(f)`, `.theme(theme)` | Select a widget's appearance or override theme roles in a logical subtree. |
+| `button(content).on_press(msg)` | Use text or an arbitrary view as content. Share keyboard activation, press cancellation, focus and accessibility behavior. Omit the binding to disable the button. |
+| `text_input(placeholder, value).on_input(f)` | Display the model value. Produce a message from each edit. Keep the caret, selection and input method preedit in widget state. |
+| `text(...)`, `canvas(...)`, custom widget | Supply measured text, custom drawing or new layout and interaction behavior. |
 
-Keep `row(xs)` and `column(xs)` as array conveniences. Reuse the same
-container implementation. A modifier sets a property. A repeated assignment
-to one property wins. A separate container expresses another layout or
-compositing boundary. Keep `.key` for sibling matching. Route input with the
-live node handle, including its generation.
+A modifier consumes a description and returns its configured value.
+At a child boundary, all widget kinds fit in `View<M>`. Use a separate
+container for another layout or compositing boundary. Follow the
+[binding renewal rules](gui-design.md#messages-and-background-work)
+before a second activation. Drawing can coalesce several updates.
 
-An activation moves the bound message once. Rebuild the bindings after
-dispatch, even if the model did not change. Process the next activation
-after rebinding. Drawing can coalesce several updates. Controls that supply
-a value, such as an editor, can construct a message from that value.
-The [generator regression tests](../tests/fixtures/generator_callables/README.md)
-cover a tree of generated views whose leaves store actions.
+## Styles and themes
+
+Follow Iced's [button styles](https://github.com/iced-rs/iced/blob/0.14.0/widget/src/button.rs#L471-L498).
+A control library can supply a named function of the theme and the
+widget's status. The toolbar chooses the button dimensions. The label
+inherits the button foreground.
+
+```text
+fn primary(t: &Theme, status: ButtonStatus) -> Paint {
+    let fill = match (status) {
+        ButtonStatus::Active => (*t).accent,
+        ButtonStatus::Hovered => (*t).hover_accent,
+        ButtonStatus::Pressed => (*t).down_accent,
+        ButtonStatus::Disabled => (*t).muted,
+    };
+    paint().background(fill).color((*t).on_accent)
+        .radius(11).focus_ring((*t).focus)
+}
+```
+
+| Value | Purpose |
+| --- | --- |
+| `Theme` | Supply semantic colors, typography, spacing, shapes, shadows, density and motion preferences. |
+| `Style` | Store explicit layout, text and appearance declarations for one widget. |
+| `Paint` | Describe the appearance for a status. Keep size, text metrics and hit geometry stable. |
+| `ResolvedStyle` | Supply concrete values for layout, geometry preparation and painting. |
+
+### Resolve theme roles
+
+A child can be built before its parent selects a theme. Retain the style
+function and any explicit overrides. After reconciliation, resolve the
+theme from parent to child before measurement. Invoke each style function
+with the effective theme. Literal colors keep their values across changes.
+
+```text
+row([
+    editor().theme(dark_theme()),
+    inspector().theme(theme().accent(rgb(0x7557ff))),
+])
+```
+
+Start with the [window theme](gui-design.md#first-backend). Apply each
+local override to the node and its descendants. The inspector keeps the
+other roles from its parent. A popup keeps its logical owner's theme in
+the window overlay.
+
+Inherit the font family, size, weight and foreground by default. Text and
+icons can follow a button's foreground together. Each box has its own
+background, padding, spacing, border, radius and shadow. Apply group
+opacity once during compositing. A control library can define a slider
+style with separate track and thumb paints.
+
+### Merge declarations and select states
+
+Resolve inherited values and widget defaults first. Apply the selected
+style function. Merge explicit property overrides last. The last explicit
+assignment to a property wins. An omitted field preserves the previous
+value. An explicit transparent fill replaces it. Expand padding into four
+edges before merging. To customize just one status, call `primary` from
+another named function and change only the relevant paint field.
+
+- A disabled button selects `Disabled`. Otherwise press takes precedence
+  over hover. Keyboard activation can press without hover.
+- Draw a visible focus ring independently of status. The ring consumes
+  no layout space and receives no input.
+- A status can change a decorative radius. The layout and hit shape stay
+  fixed. A change to a clip that affects input requires new geometry.
+- Keep width, padding and font size out of `Paint`. Reject
+  `paint().width(120)` during type checking. A size change could move a
+  hovered control out from under a stationary pointer.
+
+On a theme change, compare resolved values in the affected subtree.
+Preserve focus, selection and scroll position on compatible nodes.
+When the user requests reduced motion, skip decorative transitions.
+
+## Interactive carousel
+
+A control library can build a carousel from ordinary children. Each page
+can contain a different set of controls. Pass the interval and transition
+to the constructor. Its result accepts the same modifiers as any other
+`View<Msg>`.
+
+```text
+fn banner() -> View<Msg> {
+    let options = carousel_options().interval_ms(5000).transition(Transition::Slide);
+    carousel(options, [
+        button(image("product.png")).on_press(Msg::OpenProduct(7)).key(7),
+        row([
+            button(image("trailer.png")).on_press(Msg::PlayTrailer),
+            button("Save").on_press(Msg::Save),
+        ]).key(9),
+    ])
+}
+```
+
+The [mounted carousel](gui-design.md#local-updates) owns its selected
+page key, timer and transition progress. A parent rebuild can reorder
+the pages without changing the selection. The carousel handles the timer
+and swipe locally. Each page supplies its own actions. A nested player,
+chart or carousel uses the same child interface.
+
+Only the active page accepts input and participates in focus traversal
+and accessibility. During a slide, the carousel can draw both pages.
+Switch the active page, hit regions and semantic bounds together in a
+presented frame. Cancel a press when its target leaves the active page.
+Restore focus to a valid target if the outgoing page held focus.
+
+## Scheduling updates
+
+During a widget's event pass, the runtime supplies a short-lived
+[widget shell](https://github.com/iced-rs/iced/blob/0.14.0/core/src/shell.rs).
+The shell records messages, event capture and invalidation requests.
+Application code uses [tasks and subscriptions](gui-design.md#messages-and-background-work).
+Merge redundant wakeups and preserve message order.
+
+- A widget can request a redraw at a deadline. The carousel requests its
+  next advance after five seconds. Removal retires the deadline.
+- During a slide, request the next display refresh until the slide ends.
+- A new video frame requests paint using the current geometry.
+- Use a subscription when the application model needs periodic messages.
+  A widget that advances itself needs no second timer in the model.
+
+| Change | Work to repeat |
+| --- | --- |
+| Application message changes the child list | Rebuild the view and reconcile children. Resolve styles for changed nodes. |
+| Font metrics, padding or gap | Measure and arrange affected boxes. Propagate changed size requirements to parents. |
+| Scroll offset, clip or transform | Prepare drawing, hit regions and semantic bounds with the new geometry. |
+| Foreground, fill, focus ring or shadow | Repaint affected content, including descendants that inherit the foreground. |
+| Movie advances within fixed bounds | Repaint the video and any content that samples it. Keep the controls mounted. |
+
+Run subsequent passes as needed. A carousel can sleep between transitions.
+A new page can change its requested size. A fixed viewport can keep
+the change local. Reuse unaffected branches when assembling the window
+scene. A component with local state requires no additional platform window,
+offscreen target or compositing group.
+
+## Long lists
+
+A generator describes a finite sequence for one build. Retaining a
+generator that borrows model rows would prevent the next update from
+editing those rows. Scrolling to row 80000 must also avoid enumerating
+the first 80000 rows.
+
+Use a viewport and a stable row key. For fixed heights, derive the
+visible index range from the offset and row height. For variable heights,
+retain measurements by key and width. When a measurement changes above
+the viewport, preserve the first visible key and its offset. Build the
+requested rows during a short model borrow. Release the borrow before
+dispatching the next message. The range request API remains open.
 
 ## Extension boundary
 
-An application component composes views. A custom element can also
-participate in the following operations through a public library interface.
-An implementation may combine operations internally.
+An application component composes views. Use Iced's
+[Widget](https://github.com/iced-rs/iced/blob/0.14.0/core/src/widget.rs)
+as the reference for custom controls. Each operation receives only the
+state and services it needs.
 
 | Operation | Information available | Result |
 | --- | --- | --- |
-| Measure and arrange | Parent constraints, child measurements, text metrics | Requested size and child placements |
+| State and diff | New description, retained widget state and child keys | Reused or initialized state and matched children |
+| Layout | Parent constraints, resolved style, child measurements, text metrics | Requested size and child placements |
 | Prepare | Final bounds, transforms, active clips and scroll offsets | Paint geometry, hit regions, overlay anchors and accessibility bounds |
-| Paint | Prepared geometry and resolved style | Ordered, backend-independent scene commands |
-| Handle input | Local event, mounted state and focus or capture status | State changes, invalidation requests and optional messages |
+| Draw | Prepared geometry and resolved style | Ordered, backend-independent scene commands |
+| Update | Input, focus, capture status and widget shell | State changes, invalidation requests and optional messages |
+| Overlay | Logical owner and anchor bounds | Popup content above the window scene |
 
 Keep temporary geometry separate from persistent state. Only the mounted
 node owns long-lived interaction state. A custom element can request
@@ -87,7 +238,7 @@ pointer capture, focus, layout or repaint without borrowing the application
 model across updates. A removed capture target receives cancellation.
 A retired handle cannot dispatch to a new node at the same index.
 
-Build the first pressable and a custom draggable palette with the same
+Build the first button and a custom draggable palette with the same
 operations available to a library author. Adding either must require no
 changes to the layout traversal, platform event loop or renderer. Keep a
 small closed set of drawing operations. An additional rendering operation
@@ -100,6 +251,72 @@ changes the drag preview. Release sends one reorder message using stable
 item IDs. Cancellation clears the preview. The keyboard can invoke the
 same reorder operation without simulating pointer events.
 
+### Owned widget dispatch
+
+The following headless example isolates one binding per widget.
+The row owns different widget types through [boxed interfaces](syntax.md#interfaces-implementations-and-receiver-selectors).
+Each binding keeps its typed message outside the erased widget. The
+widget decides whether to activate. The dispatcher can then transfer
+the message without cloning it or extracting a callback from the widget.
+
+Save the example as `main.lang`. Run `some-lang run main.lang`.
+The driver visits a label and two buttons in order. Only the buttons
+produce output.
+
+```some-lang
+import /fmt as fmt;
+import /mem as mem;
+
+interface<W> fn activate(w: &mut W) -> bool;
+interface Widget = activate;
+struct Button { presses: i64; }
+struct Label {}
+
+impl activate(b: &mut Button) -> bool {
+    (*b).presses += 1;
+    true
+}
+impl activate(label: &mut Label) -> bool { false }
+
+struct View<M> { widget: Box<dyn Widget>; message: Option<M>; }
+
+fn button<M>(message: M) -> View<M> {
+    View { widget: boxed(Button { presses: 0 }), message: Option::Some(move message) }
+}
+
+fn text<M>() -> View<M> {
+    View { widget: boxed(Label {}), message: Option::None }
+}
+
+fn press<M>(row: &mut [View<M>], index: usize) -> Option<M> {
+    if (activate(&mut *row[index].widget)) {
+        return mem::take(&mut row[index].message);
+    }
+    Option::None
+}
+
+fn main() -> void {
+    let @children: Array<View<Box<i64>>> = [text(), button(boxed(7)), button(boxed(9))];
+    for (i in 0..len(&children[..])) {
+        match (press(&mut children[..], i)) {
+            Option::Some(n) => { @(fmt::println) { unbox(move n) }; },
+            Option::None => {},
+        }
+    }
+}
+```
+
+```output
+7
+9
+```
+
+This example omits rendering, hit testing and binding renewal. Putting a
+move-only message inside an erased widget and taking it through a dynamic
+index can still require a more precise borrow than the checker can prove.
+Keeping the message beside the widget lets the action use the ordinary
+array access rules.
+
 ## Layout and input share geometry
 
 Use a horizontal or vertical main axis. Resolve fixed dimensions, padding
@@ -109,7 +326,7 @@ Clamp to minimum and maximum sizes and redistribute the remaining space
 among eligible children. Stop when all space is assigned or all candidates
 have reached a limit. Keep residual overflow explicit.
 
-- `.flex_1()` sets grow 1, shrink 1 and basis 0. A child can request a
+- `Fill` on the main axis sets grow 1, shrink 1 and basis 0. A child can request a
   minimum separately. A fixed action in the probe keeps its requested width.
 - An unbounded scroll axis has no finite free space. Measure content along
   that axis. Clamp the viewport to the outer constraints.
@@ -134,6 +351,18 @@ snapshot for the displayed frame until its queued events have drained.
 Resolve a hit to a live node before dispatch. A dropped frame cannot
 become the input snapshot. Resizing can invalidate geometry while the
 next frame is in flight.
+
+Use the frame number to find the geometry the user saw. Use the mounted
+handle and its generation to identify the target. On pointer down, record
+the target. On release, require the same live, eligible target for a click.
+Never select the action from the current page index alone.
+
+| Between press and release | Expected result |
+| --- | --- |
+| Page 9 is pending or discarded while page 7 remains active | The product action on page 7 can fire. |
+| Page 9 replaces page 7 under the pointer | Cancel the product press. Neither action on page 9 fires. |
+| The carousel returns to page 7 after switching away | The cancelled press stays cancelled, even if the carousel kept page 7 mounted. |
+| The player displays new video frames under its pause button | The same pause button can still fire. |
 
 ## Rendering and compositing
 
@@ -187,6 +416,36 @@ expanded read region and the versions of earlier content that contribute
 to it. Do not sample the previous presented frame or read pixels from a
 later sibling.
 
+## Media as a component
+
+A player composes video content, subtitles and ordinary controls. The
+[media adapter](gui-design.md#optional-media-adapter) supplies playback.
+The core provides the same scheduling, custom drawing and input operations
+that the carousel and palette use.
+
+```text
+fn player_view(m: &PlayerModel) -> View<PlayerMsg> {
+    stack([
+        video_surface((*m).stream),
+        subtitles(m),
+        playback_controls(m),
+    ]).width(Fill).height(Fill)
+}
+```
+
+The session opens the source. Building the view reads a stream ID.
+The adapter keeps decoded frames behind the platform boundary. Keep at
+most one pending frame per stream. A newer frame ready for display can
+replace it. Request paint for the affected content. Use the same frame
+for all draws of that stream in one scene. Retain it until the renderer
+finishes using it.
+
+The Qt CPU renderer can draw a [video frame](https://doc.qt.io/qt-6/qvideoframe.html#paint)
+into the current target. The toolbar can then sample those pixels for
+backdrop blur. A new frame needs no application message carrying pixels.
+Only a change in intrinsic size that affects measurement requires layout.
+Start with full window redraws while updating the player locally.
+
 ## Evidence and remaining work
 
 A temporary macOS arm64 probe used some-lang view values, a simple horizontal
@@ -198,9 +457,29 @@ pixels and verified the backdrop changed after scrolling. The final probe
 omitted an optional path stroke. The [signal stack reproduction](../tests/fixtures/qt_signal_stack/README.md)
 tracks a separate exit failure.
 
-The offsets were synthetic. The probe did not exercise live input, full
-flex layout, reflow, IME, screen readers, nested effects or Linux. Before
-adding more controls, run the screen in a real window. Verify keyboard
-activation, drag cancellation, popup clipping and focus restoration.
-Use the same view and event tests on macOS and Linux. Compare frame time
-and temporary surface memory at both scales before choosing a GPU path.
+The offsets were synthetic. Three other temporary probes ran in the
+interpreter and an optimized native build.
+
+- **Style resolution.** An earlier modifier-based probe with two themes and two styles passed all 16 combinations
+  of hover, press, disabled and visible focus, plus two fallback checks.
+  The checker rejected a width setter on the paint value.
+- **Local input.** A headless model switched from a page with one action
+  to a page with two. It rejected stale clicks after a page change or
+  remount. A pending or discarded page could not receive input. A pause
+  button survived 60 simulated changes to the video content.
+- **Playback.** On macOS arm64, Qt 6.11.2 with Cocoa and the Darwin media
+  plugin delivered 60 frames of a two-second 1080p clip in each run.
+  Rounded clipping and foreground pixel checks passed in a memory image.
+  The native run measured a median of 9.6 ms and a 95th percentile of
+  13.3 ms for the frame paint call alone. With Qt's offscreen platform
+  plugin, both runs stayed in loading for the 6.5 second test interval.
+  The cause remains open. The audio track was silent and output was muted.
+
+These probes ran separately. Test the combined screen in a real window
+on macOS, Wayland and X11. Change the toolbar theme with the popup open.
+Check keyboard activation, drag cancellation and focus restoration.
+Check that a video frame changes the blur without moving the controls.
+Test source replacement, audible playback, synchronization and shutdown.
+Measure full frame time, input latency and temporary surface memory at
+both scales before choosing a GPU path. Full flex layout, reflow, IME,
+screen readers and nested effects still need integration tests.

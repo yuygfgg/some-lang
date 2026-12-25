@@ -1,8 +1,8 @@
-//! A closed program can represent a borrowed interface as a tagged reference.
-//! Constructing a variant stores the original loan. Dispatch matches that tag
-//! before applying the selected implementation to its own receiver.
+//! An erased interface stores a reference or an owned payload under a tag.
+//! A Box<dyn I> keeps both the tag and its concrete payload in the allocation.
+//! Only reference views dispatch operations.
 
-use super::build::{argument, binding, call, path, unary};
+use super::build::{argument, binding, call, path, take, unary};
 use super::registry::{same_type, substitute, type_key, Bindings, Registry};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, TypeCode};
 use crate::frontend::ast::*;
@@ -22,7 +22,7 @@ pub(crate) struct DynamicViews {
 // Only receivers erased to a particular instantiation can reach its methods.
 struct Layout {
     span: Span,
-    mutable: bool,
+    storage: Storage,
     parameters: Vec<GenericParam>,
     receivers: Vec<Type>,
     /// Missing thread guarantees stay inaccessible after erasure.
@@ -45,7 +45,7 @@ struct View {
     syntax: Type,
     interface: String,
     arguments: Vec<Type>,
-    mutable: bool,
+    storage: Storage,
     operations: Vec<(String, Vec<Type>)>,
     members: BTreeSet<usize>,
     methods: BTreeMap<usize, FnDef>,
@@ -209,14 +209,70 @@ fn var(name: &str, span: Span) -> Expr {
     }
 }
 
-pub(super) fn view_syntax(ty: &Type) -> Option<(bool, &PathType)> {
-    let TypeKind::Reference { mutable, target } = &ty.kind else {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    Shared,
+    Exclusive,
+    Owned,
+}
+
+impl Storage {
+    fn borrow(mutable: bool) -> Self {
+        if mutable {
+            Self::Exclusive
+        } else {
+            Self::Shared
+        }
+    }
+
+    fn wrap(self, ty: Type, span: Span) -> Type {
+        match self {
+            Self::Owned => ty,
+            Self::Shared | Self::Exclusive => reference(self == Self::Exclusive, ty, span),
+        }
+    }
+
+    fn check_source(self, source: Self, span: Span) -> Result<(), Diagnostic> {
+        match (source, self) {
+            (Self::Owned, Self::Owned) => Ok(()),
+            (_, Self::Owned) => Err(error(
+                span,
+                "a borrowed view cannot supply an owned interface",
+            )),
+            (Self::Owned, _) => Err(error(span, "borrow the boxed receiver with &* or &mut *")),
+            (Self::Shared, Self::Exclusive) => Err(error(
+                span,
+                "a shared reference cannot provide a mutable interface view",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn view_syntax(ty: &Type) -> Option<(Storage, &PathType)> {
+    match &ty.kind {
+        TypeKind::Dyn(path) => Some((Storage::Owned, path)),
+        TypeKind::Reference { mutable, target } => {
+            let TypeKind::Dyn(path) = &target.kind else {
+                return None;
+            };
+            Some((Storage::borrow(*mutable), path))
+        }
+        _ => None,
+    }
+}
+
+fn boxed_payload(ty: &Type) -> Option<&Type> {
+    let TypeKind::Path(path) = &ty.kind else {
         return None;
     };
-    let TypeKind::Dyn(view) = &target.kind else {
+    let [head] = path.segments.as_slice() else {
         return None;
     };
-    Some((*mutable, view))
+    let [payload] = head.args.as_slice() else {
+        return None;
+    };
+    (head.name == "Box").then_some(payload)
 }
 
 fn contains_param(ty: &Type, param: &str) -> bool {
@@ -249,7 +305,7 @@ impl DynamicViews {
         if let Some(index) = self.index(ty) {
             return Ok(Some(index));
         }
-        let Some((mutable, path)) = view_syntax(ty) else {
+        let Some((storage, path)) = view_syntax(ty) else {
             return Ok(None);
         };
         let last = path
@@ -303,14 +359,18 @@ impl DynamicViews {
             {
                 return Err(error(ty.span, format!("dynamic operation `{name}` must use its erased type only in the receiver parameter")));
             }
-            if *exclusive && !mutable {
+            if *exclusive && storage == Storage::Shared {
                 return Err(error(
                     ty.span,
                     format!("dynamic operation `{name}` requires a mutable interface reference"),
                 ));
             }
         }
-        let mode = if mutable { "mut" } else { "ref" };
+        let mode = match storage {
+            Storage::Shared => "ref",
+            Storage::Exclusive => "mut",
+            Storage::Owned => "box",
+        };
         let name = format!("<dyn:{mode}:{interface}>");
         let parameters = super::generics_with_hidden(assumptions)
             .into_iter()
@@ -324,19 +384,20 @@ impl DynamicViews {
             .collect::<Result<Vec<_>, _>>()?;
         let erased = super::named(&name, arguments, ty.span);
         let markers = reg.view_marker_facts(path, ty.span)?;
-        let mode = if mutable {
-            RefMode::Exclusive
-        } else {
-            RefMode::Shared
-        };
         let excluded_markers = [Marker::Send, Marker::Sync]
             .into_iter()
-            .filter(|m| markers.get(m.through_reference(mode).name()) != Some(&true))
+            .filter(|&m| {
+                let required = match storage {
+                    Storage::Shared => m.through_reference(RefMode::Shared),
+                    Storage::Exclusive | Storage::Owned => m,
+                };
+                markers.get(required.name()) != Some(&true)
+            })
             .map(Marker::name)
             .collect();
         self.layouts.entry(name.clone()).or_insert_with(|| Layout {
             span: ty.span,
-            mutable,
+            storage,
             parameters: (0..last.args.len())
                 .map(|i| GenericParam {
                     name: format!("<type:{i}>"),
@@ -356,7 +417,7 @@ impl DynamicViews {
             syntax: ty.clone(),
             interface,
             arguments: last.args.clone(),
-            mutable,
+            storage,
             operations,
             members: BTreeSet::new(),
             methods: BTreeMap::new(),
@@ -373,9 +434,20 @@ impl DynamicViews {
         reg: &Registry,
         specializes: &mut bool,
     ) -> Result<Type, Diagnostic> {
-        if let Some(index) = self.register(ty, assumptions, reg)? {
+        // The owning representation is valid only as the immediate payload of a box.
+        if matches!(ty.kind, TypeKind::Dyn(_)) {
+            return Err(error(
+                ty.span,
+                "a dynamic interface requires a reference or Box",
+            ));
+        }
+        let payload = boxed_payload(ty).filter(|t| matches!(t.kind, TypeKind::Dyn(_)));
+        if let Some(index) = self.register(payload.unwrap_or(ty), assumptions, reg)? {
             *specializes |= !self.views[index].parameters.is_empty();
             let mut lowered = self.views[index].erased.clone();
+            if payload.is_some() {
+                lowered = super::named("Box", vec![lowered], ty.span);
+            }
             lowered.vacant = ty.vacant;
             return Ok(lowered);
         }
@@ -385,9 +457,7 @@ impl DynamicViews {
             Ok(())
         };
         match &mut result.kind {
-            TypeKind::Dyn(_) => {
-                return Err(error(ty.span, "a dynamic interface requires a reference"))
-            }
+            TypeKind::Dyn(_) => unreachable!(),
             TypeKind::Path(p) => {
                 for arg in p.segments.iter_mut().flat_map(|s| &mut s.args) {
                     lower(arg)?;
@@ -437,6 +507,11 @@ impl DynamicViews {
             return Ok(false);
         }
         let Some(index) = self.register(expected, assumptions, reg)? else {
+            if let (Some(from), Some(to)) = (boxed_payload(actual), boxed_payload(expected)) {
+                if matches!(to.kind, TypeKind::Dyn(_)) && !same_type(from, to) {
+                    return Err(error(expr.span, "construct the interface box with `boxed(value)` to select its payload layout"));
+                }
+            }
             return Ok(false);
         };
         if let Some(source) = self.register(actual, assumptions, reg)? {
@@ -444,12 +519,7 @@ impl DynamicViews {
                 return Ok(false);
             }
             let (src, dst) = (&self.views[source], &self.views[index]);
-            if dst.mutable && !src.mutable {
-                return Err(error(
-                    expr.span,
-                    "a shared reference cannot provide a mutable interface view",
-                ));
-            }
+            dst.storage.check_source(src.storage, expr.span)?;
             if !reg.view_contains(
                 (&src.interface, &src.arguments),
                 (&dst.interface, &dst.arguments),
@@ -460,35 +530,21 @@ impl DynamicViews {
                     "the source interface does not guarantee the requested interface view",
                 ));
             }
-            self.conversions.insert((source, index));
-            let span = expr.span;
-            let value = std::mem::replace(
-                expr,
-                Expr {
-                    kind: ExprKind::Invalid,
-                    span,
-                },
-            );
-            *expr = call(
-                var(&format!("<dyn:{source}:as:{index}>"), span),
-                vec![argument(value, false)],
-                span,
-            );
+            self.convert(expr, source, index);
             return Ok(true);
         }
         let view = &mut self.views[index];
-        let TypeKind::Reference { mutable, target } = &actual.kind else {
-            return Err(error(
-                expr.span,
-                "borrow the receiver before converting it to an interface view",
-            ));
+        let (source, target) = match (&actual.kind, view.storage) {
+            (_, Storage::Owned) => (Storage::Owned, actual),
+            (TypeKind::Reference { mutable, target }, _) => (Storage::borrow(*mutable), &**target),
+            _ => {
+                return Err(error(
+                    expr.span,
+                    "borrow the receiver before converting it to an interface view",
+                ))
+            }
         };
-        if view.mutable && !mutable {
-            return Err(error(
-                expr.span,
-                "a shared reference cannot provide a mutable interface view",
-            ));
-        }
+        view.storage.check_source(source, expr.span)?;
         reg.check_view_in(
             &view.interface,
             &view.arguments,
@@ -501,14 +557,8 @@ impl DynamicViews {
                 .iter()
                 .any(|p| contains_param(target, &p.name));
         let span = expr.span;
-        let mut value = std::mem::replace(
-            expr,
-            Expr {
-                kind: ExprKind::Invalid,
-                span,
-            },
-        );
-        if *mutable && !view.mutable {
+        let mut value = take(expr);
+        if source == Storage::Exclusive && view.storage == Storage::Shared {
             value = unary(UnaryOp::Ref, unary(UnaryOp::Deref, value));
         }
         if abstract_receiver {
@@ -526,6 +576,39 @@ impl DynamicViews {
         Ok(true)
     }
 
+    fn convert(&mut self, expr: &mut Expr, source: usize, dest: usize) {
+        self.conversions.insert((source, dest));
+        let span = expr.span;
+        *expr = call(
+            var(&format!("<dyn:{source}:as:{dest}>"), span),
+            vec![argument(take(expr), false)],
+            span,
+        );
+    }
+
+    /// Match the tag behind the box and lend the active payload to the caller.
+    pub(super) fn borrow_payload(
+        &mut self,
+        expr: &mut Expr,
+        result: &Type,
+        assumptions: &[GenericParam],
+        reg: &Registry,
+    ) -> Result<(), Diagnostic> {
+        let TypeKind::Reference { target, .. } = &result.kind else {
+            return Ok(());
+        };
+        if matches!(target.kind, TypeKind::Dyn(_)) {
+            let source = self
+                .register(target, assumptions, reg)?
+                .expect("owned interface");
+            let dest = self
+                .register(result, assumptions, reg)?
+                .expect("borrowed interface");
+            self.convert(expr, source, dest);
+        }
+        Ok(())
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         name: &str,
@@ -538,6 +621,9 @@ impl DynamicViews {
             return Ok(None);
         };
         let view = &mut self.views[index];
+        if view.storage == Storage::Owned {
+            return Ok(None);
+        }
         let mut candidates = view
             .operations
             .iter()
@@ -577,7 +663,7 @@ impl DynamicViews {
             p.ty = substitute(&p.ty, &bindings);
         }
         let erased = view.erased.clone();
-        f.params[0].ty = if view.mutable {
+        f.params[0].ty = if view.storage == Storage::Exclusive {
             reference(true, erased, receiver.span)
         } else {
             erased
@@ -592,7 +678,10 @@ impl DynamicViews {
         value: Expr,
         temps: &mut super::build::Temporaries,
     ) -> Expr {
-        if self.index(receiver).is_some_and(|i| self.views[i].mutable) {
+        if self
+            .index(receiver)
+            .is_some_and(|i| self.views[i].storage == Storage::Exclusive)
+        {
             unary(UnaryOp::ReborrowView, temps.place("<view>", value))
         } else {
             value
@@ -605,8 +694,8 @@ impl DynamicViews {
         };
         let mut temps = super::build::Temporaries::default();
         let arg = &mut c.args[0].expr;
-        *arg = self.receiver_argument(receiver, super::build::take(arg), &mut temps);
-        *call = temps.finish(super::build::take(call));
+        *arg = self.receiver_argument(receiver, take(arg), &mut temps);
+        *call = temps.finish(take(call));
     }
 
     pub(crate) fn finish(&mut self, reg: &Registry) -> Result<Vec<Item>, Diagnostic> {
@@ -647,14 +736,14 @@ impl DynamicViews {
                         .iter()
                         .position(|r| same_type(r, ty))
                         .unwrap();
-                    let mut v = var("<receiver>", span);
-                    if from.mutable {
-                        v = if to.mutable {
-                            unary(UnaryOp::Move, v)
-                        } else {
+                    let v = var("<receiver>", span);
+                    let v = match (from.storage, to.storage) {
+                        (Storage::Owned, Storage::Shared) | (Storage::Shared, _) => v,
+                        (Storage::Exclusive, Storage::Shared) => {
                             unary(UnaryOp::Ref, unary(UnaryOp::Deref, v))
-                        };
-                    }
+                        }
+                        _ => unary(UnaryOp::Move, v),
+                    };
                     from.arm(id, to.construct(target_id, v))
                 })
                 .collect();
@@ -670,7 +759,11 @@ impl DynamicViews {
                     name_span: span,
                     mutable: false,
                     vacant: false,
-                    ty: from.erased.clone(),
+                    ty: if from.storage == Storage::Owned && to.storage != Storage::Owned {
+                        to.storage.wrap(from.erased.clone(), span)
+                    } else {
+                        from.erased.clone()
+                    },
                     span,
                 }],
                 result: to.erased.clone(),
@@ -693,11 +786,7 @@ impl DynamicViews {
                     name: format!("R{id}"),
                     name_span: span,
                     span,
-                    payload: VariantPayload::Tuple(vec![reference(
-                        layout.mutable,
-                        ty.clone(),
-                        span,
-                    )]),
+                    payload: VariantPayload::Tuple(vec![layout.storage.wrap(ty.clone(), span)]),
                 })
                 .collect();
             items.push(Item {
@@ -783,7 +872,7 @@ impl DynamicViews {
                         };
                     }
                     let mut recv = var("<receiver>", span);
-                    if view.mutable {
+                    if view.storage == Storage::Exclusive {
                         let exclusive = matches!(
                             reg.operation(operation).unwrap().params[0].ty.kind,
                             TypeKind::Reference { mutable: true, .. }
@@ -803,7 +892,7 @@ impl DynamicViews {
                         actuals.push(argument(unary(UnaryOp::Move, val), p.vacant));
                     }
                     let invoke = call(callee, actuals, span);
-                    let body = if view.mutable {
+                    let body = if view.storage == Storage::Exclusive {
                         view.restore_after_dispatch(id, &f, invoke)
                     } else {
                         invoke
@@ -811,7 +900,7 @@ impl DynamicViews {
                     arms.push(view.arm(id, body));
                 }
                 let mut operand = var(&f.params[0].name, span);
-                if view.mutable {
+                if view.storage == Storage::Exclusive {
                     operand = unary(UnaryOp::Move, unary(UnaryOp::Deref, operand));
                 }
                 f.body = view.match_members(operand, arms, layout);

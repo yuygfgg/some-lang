@@ -657,8 +657,18 @@ as described below.
   and captures by field path. It can then reject separate uses of two indices
   if one use consumes a capture. Replacing a callback through an unresolved
   element requires a more precise storage location and is rejected.
+  For a generic field, preparation substitutes the parameter and result
+  types and looks up the interned signature. This preserves the field path
+  when a helper calls the handler through a borrowed slice.
   A missing implementation still produces `I003`. A moved callable or a
   consumed capture produces a capability diagnostic.
+- [Owned interfaces](syntax.md#interfaces-implementations-and-receiver-selectors)
+  use one box containing a tagged payload. The closed program determines the
+  concrete variants. The largest variant affects allocation size. Building
+  the tag before allocation keeps the box handle uniform. Borrowing a payload
+  produces an ordinary dynamic reference to the active variant. The
+  [dispatch tests](../tests/interface_dynamic.rs) check cleanup, exclusive
+  access through indexed boxes, surviving loans and thread markers.
 - A [shared payload](semantics.md#67-in-place-package-handoff) can receive
   a replacement callback through any retained handle. The checker groups
   publications by payload type and by the original allocation site and

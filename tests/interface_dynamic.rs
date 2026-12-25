@@ -34,6 +34,140 @@ const MEASURE: &str = r#"
 "#;
 
 #[test]
+fn boxed_interface_owns_each_concrete_payload_and_drops_it_once() {
+    expect_output(
+        &format!(
+            r#"import /fmt/raw as out;
+            {MEASURE}
+            interface Measured = measure;
+            drop(p: &mut Point) {{ out::write_i64((*p).x); }}
+            fn erase<T: measure>(x: T) -> Box<dyn Measured> {{ boxed(move x) }}
+            fn main() -> void {{
+                let first = erase(Point {{ x: 7 }});
+                let items: Array<Box<dyn Measured>> = [move first, boxed(9)];
+                for (item in &items[..]) {{
+                    let v = &**item;
+                    out::write_i64(measure(v));
+                }}
+            }}"#
+        ),
+        b"797",
+    );
+}
+
+#[test]
+fn indexed_boxed_receivers_support_exclusive_dispatch() {
+    expect_output(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn bump(x: &mut T) -> i64;
+        struct Meter { n: i64; }
+        impl bump(x: &mut i64) -> i64 { *x += 1; *x }
+        impl bump(x: &mut Meter) -> i64 { (*x).n += 2; (*x).n }
+        fn apply(xs: &mut [Box<dyn bump>], index: usize) -> i64 {
+            bump(&mut *xs[index])
+        }
+        fn main() -> void {
+            let @xs: Array<Box<dyn bump>> = [boxed(3), boxed(Meter { n: 5 })];
+            for (i in 0..len(&xs[..])) {
+                out::write_i64(apply(&mut xs[..], i));
+                out::write_i64(apply(&mut xs[..], i));
+            }
+        }
+        "#,
+        b"4579",
+    );
+}
+
+#[test]
+fn boxed_interface_preserves_loans_in_both_directions() {
+    let header = r#"
+        interface<T> fn value(v: &T) -> &i64;
+        struct Label { n: &i64; }
+        impl value(v: &Label) -> &i64 { (*v).n }
+        impl value(v: &i64) -> &i64 { v }
+    "#;
+    for body in [
+        "let b: Box<dyn value> = boxed(7); let v = value(&*b); drop b; let _ = *v;",
+        "let @x = 7; let b: Box<dyn value> = boxed(Label { n: &x }); x = 8; let _ = value(&*b);",
+    ] {
+        let source = format!("{header} fn main() -> void {{ {body} }}");
+        let program = compile_source("loan.lang", &source).unwrap();
+        let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e.code, some_lang::diagnostic::DiagnosticCode::Capability(_))),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn boxed_interface_checks_the_exposed_thread_contract() {
+    let source = format!(
+        r#"import /fmt/raw as out;
+        {MEASURE}
+        interface Worker = measure + Send;
+        fn main() -> void {{
+            let b: Box<dyn Worker> = boxed(7);
+            let t = spawn(|| with (v = move b) measure(&*v));
+            out::write_i64(join(move t));
+        }}"#
+    );
+    expect_output(&source, b"7");
+    let local = source.replace("dyn Worker", "dyn measure");
+    let program = compile_source("local.lang", &local).unwrap();
+    let errors = check_main(program, &AnalysisLimits::default()).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.message.contains("Send")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn boxed_interface_requires_a_concrete_payload_at_construction() {
+    let header = format!("{MEASURE} interface Measured = measure;");
+    expect_output(
+        &format!(
+            r#"import /fmt/raw as out;
+            {header}
+            fn main() -> void {{
+                let b = boxed(Point {{ x: 6 }});
+                let owner: Box<dyn Measured> = boxed(unbox(move b));
+                out::write_i64(measure(&*owner));
+            }}"#
+        ),
+        b"6",
+    );
+    for (body, reason) in [
+        (
+            "let plain: dyn Measured = 7;",
+            "requires a reference or Box",
+        ),
+        (
+            "let b = boxed(7); let e: Box<dyn Measured> = move b;",
+            "construct the interface box",
+        ),
+        (
+            "let b: Box<dyn Measured> = boxed(7); let x = *b;",
+            "borrow the interface payload",
+        ),
+        (
+            "let b: Box<dyn Measured> = boxed(7); let x = unbox(move b);",
+            "borrow the interface payload",
+        ),
+    ] {
+        let source = format!("{header} fn main() -> void {{ {body} }}");
+        let errors = compile_source("boxed.lang", &source).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains(reason)),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
 fn borrowed_slice_iteration_preserves_dynamic_element_receivers() {
     expect_output(
         &format!(

@@ -118,6 +118,7 @@ See [source transformations](meta.md) for stacking and expansion order.
 | `&T`, `&mut T` | A shared reference or exclusive reference to a `T`. |
 | `&[T]`, `&mut [T]` | A shared or exclusive sequence view. |
 | `&dyn I<A>`, `&mut dyn I<A>` | A borrowed interface view. The receiver type is erased and the other type arguments are fixed. |
+| `Box<dyn I<A>>` | An owned interface value. The box stores one concrete receiver and its dispatch tag. |
 | `Option<T>`, `Result<T, E>` | Ordinary prelude enums. |
 | `fn(A, B) -> R` | A callable shape whose concrete implementations retain their flow summaries. |
 
@@ -700,6 +701,18 @@ transfer of an `&dyn Worker` across tasks. A conversion between views can
 discard marker guarantees. Each guarantee in the destination must already
 hold in the source view. See the
 [dynamic dispatch examples](../skills/some-lang/references/06-interfaces.md#64-handling-heterogeneous-sequences-with-dynamic-dispatch).
+
+To own a receiver, give `boxed(value)` an expected type of `Box<dyn I>`.
+The compiler checks the concrete value against `I` before erasure. Use
+`&*owner` to borrow the payload and `&mut *owner` for exclusive access.
+The same receiver and marker rules apply to these views. Move the box
+to transfer ownership. The concrete value may itself contain borrows.
+
+An existing `Box<T>` has a different payload layout. To move its value
+into a new interface box, write `let b: Box<dyn I> = boxed(unbox(move a));`.
+The usual relocation checks apply to `unbox`. The erased payload can
+only be borrowed. A bare `dyn I` and `unbox(move b)` are invalid.
+See the [widget dispatch example](gui-core.md#owned-widget-dispatch).
 
 ### Operator selectors
 

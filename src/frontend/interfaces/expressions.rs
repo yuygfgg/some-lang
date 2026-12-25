@@ -63,6 +63,8 @@ pub(super) struct Expectation<'a> {
     pub value: Option<&'a Type>,
     pub try_ok: Option<&'a Type>,
     pub try_error: Option<&'a Type>,
+    /// A dynamic box exposes its payload only to a borrow.
+    pub borrowed: bool,
 }
 
 impl<'a> From<Option<&'a Type>> for Expectation<'a> {
@@ -400,7 +402,21 @@ impl Elaborator {
             ExprKind::Closure(c) => self.closure_expr(c, s, expected, span),
             ExprKind::Unary(u) if matches!(u.op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::Not | UnaryOp::BitNot) =>
                 self.unary_operator(e, s, expected),
-            ExprKind::Unary(u) => self.unary_expr(u, s, expected, span),
+            ExprKind::Unary(u) => {
+                let result = self.unary_expr(u, s, expected, span)?;
+                if let Some(ty) = &result {
+                    match u.op {
+                        UnaryOp::Ref | UnaryOp::RefMut => {
+                            self.views.borrow_payload(e, ty, &s.assumptions, &self.registry)?;
+                        }
+                        UnaryOp::Deref if !context.borrowed && matches!(ty.kind, TypeKind::Dyn(_)) => {
+                            return Err(error(span, "borrow the interface payload with `&*owner` or `&mut *owner`"));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(result)
+            },
             ExprKind::Binary(_) => self.binary_operator(e, s, expected),
             ExprKind::Call(_) => self.call(e, s, context),
             ExprKind::Field(f) => self.field_expr(f, s),
@@ -655,7 +671,12 @@ impl Elaborator {
             }),
             _ => None,
         };
-        let inner = self.expr(&mut u.expr, s, hint)?;
+        let context = Expectation {
+            value: hint,
+            borrowed: matches!(u.op, UnaryOp::Ref | UnaryOp::RefMut),
+            ..Expectation::default()
+        };
+        let inner = self.expr(&mut u.expr, s, context)?;
         Ok(match u.op {
             UnaryOp::Ref if borrowed_literal => inner
                 .as_ref()
@@ -721,6 +742,7 @@ impl Elaborator {
             value: hint.as_ref(),
             try_ok: expected,
             try_error: error.as_ref(),
+            ..Expectation::default()
         };
         Ok(self.expr(inner, s, operand)?.and_then(|operand| {
             if is_never(&operand) {

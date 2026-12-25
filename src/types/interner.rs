@@ -386,6 +386,11 @@ impl TypeInterner {
         self.function(signature)
     }
 
+    /// Look up a callable signature without changing the intern table.
+    pub(crate) fn callable_id(&self, signature: &CallableSignature) -> Option<CallableSignatureId> {
+        self.callable_lookup.get(signature).copied()
+    }
+
     pub fn callable(&self, id: CallableSignatureId) -> Option<&CallableSignature> {
         self.callables.get(id)
     }

@@ -260,6 +260,43 @@ The dereference in `value(*item)` can be derived layer by layer from the element
 
 If the type annotation on `items` is omitted, the compiler tries to infer both elements as the same concrete type. When writing `total(&[&raw, &sample])` directly, the parameter already provides the target type to which the elements should be converted. To append elements, declare the container as `Array<&dyn Measured>`.
 
+### Owning the Receivers
+
+If a function creates the readings and returns the collection, the
+collection must own the readings. Give each `boxed` call an expected
+type of `Box<dyn Measured>`. The elements can then have different
+concrete receiver types.
+
+```some-lang
+import /fmt as fmt;
+
+struct Reading { raw: i64; bias: i64; }
+interface<T> fn value(x: &T) -> i64;
+interface Measured = value;
+impl value(x: &Reading) { (*x).raw + (*x).bias }
+impl value(x: &i64) { *x }
+
+fn readings() -> Array<Box<dyn Measured>> {
+    [boxed(12), boxed(Reading { raw: 7, bias: 1 })]
+}
+
+fn main() -> void {
+    let items = readings();
+    let @sum = 0;
+    for (owner in &items[..]) { sum += value(&**owner); }
+    @(fmt::println) { sum };
+}
+```
+
+```output
+20
+```
+
+Each loop iteration borrows a box. The first `*` reaches the box and
+the second reaches the payload. The outer `&` borrows that payload for
+`value`. Dropping the array releases both boxes. If a reading contains
+a reference, its lender must still outlive each use of that reference.
+
 ### Which Type Relationships Must Be Preserved
 
 Suppose an operation must merge two objects of the same model. Two `&dyn Measured` references may point to an integer and a record, so they cannot be guaranteed to have the same concrete type. Here the repeated `T` in `fn merge<T>(x: &T, y: &T)` expresses the required same-type relationship.

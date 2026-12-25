@@ -615,11 +615,17 @@ through that variable applies the selected implementation's summary. Taking a
 bounded generic function as a value checks its bounds at the point of use.
 
 Erasing a reference to a dynamic interface preserves the receiver's loan.
-Each dispatch uses the implementation that belongs to the selected receiver.
-The current compiler represents a view as an enum. Each variant stores a
-borrow of one concrete receiver type used in the program. A generated match
-selects the implementation. Both backends use the same MIR for this call.
-The representation is private to the compiled program and has no public C ABI.
+The compiler represents a borrowed view as a tagged reference. For
+`Box<dyn I>`, the box owns a tagged concrete receiver. The compiler
+checks the move into the tagged payload and retains the receiver's
+outstanding loans. Moving the box preserves the payload address.
+Dropping the box runs cleanup for the active variant exactly once.
+
+Borrowing the erased payload matches the tag and borrows the concrete
+receiver. A returned field reference keeps its original lender live.
+Only the marker guarantees of the declared interface survive erasure.
+Both backends use the same generated dispatch code. The representation
+is private to the compiled program and has no public C ABI.
 
 ### 4.5 Required Precision
 

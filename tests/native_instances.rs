@@ -45,6 +45,13 @@ fn recursive_arrays_preserve_each_action_across_empty_branches() {
 }
 
 #[test]
+fn mapped_views_dispatch_move_only_actions_through_a_slice() {
+    check_yielded_callable(include_str!(
+        "fixtures/generator_callables/mapped_views.lang"
+    ));
+}
+
+#[test]
 fn generic_yield_preserves_the_concrete_callback_environment() {
     check_yielded_callable(
         r#"
