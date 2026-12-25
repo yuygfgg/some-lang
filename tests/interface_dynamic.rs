@@ -80,6 +80,30 @@ fn indexed_boxed_receivers_support_exclusive_dispatch() {
 }
 
 #[test]
+fn exclusive_dispatch_follows_the_selected_box_payload_across_calls() {
+    expect_output(
+        r#"
+        import /fmt/raw as out;
+        interface<T> fn bump(x: &mut T) -> i64;
+        struct Meter { n: i64; }
+        impl bump(x: &mut i64) -> i64 { *x += 1; *x }
+        impl bump(x: &mut Meter) -> i64 { (*x).n += 2; (*x).n }
+        fn consume(@item: Box<dyn bump>) -> i64 { bump(&mut *item) }
+        fn main() -> void {
+            let xs: Array<Box<dyn bump>> = [boxed(3), boxed(Meter { n: 5 })];
+            for (item in move xs) {
+                let @v = move item;
+                out::write_i64(bump(&mut *v));
+                out::write_i64(bump(&mut *v));
+            }
+            out::write_i64(consume(boxed(1)));
+        }
+        "#,
+        b"45792",
+    );
+}
+
+#[test]
 fn boxed_interface_preserves_loans_in_both_directions() {
     let header = r#"
         interface<T> fn value(v: &T) -> &i64;

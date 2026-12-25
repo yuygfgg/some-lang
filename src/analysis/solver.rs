@@ -1710,7 +1710,7 @@ impl<'a> ProgramSolver<'a> {
                     let mut choices = BTreeMap::<_, AbstractState>::new();
                     for (key, base) in input.into_entries() {
                         let calls = key.labels()[shape.variant_position_count()..].to_vec();
-                        let bindings = super::boundary::argument_bindings(&base, &holders);
+                        let bindings = super::boundary::argument_bindings(shape, &base, &holders);
                         choices
                             .entry((calls, bindings))
                             .or_default()

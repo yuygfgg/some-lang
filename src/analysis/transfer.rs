@@ -1303,6 +1303,7 @@ fn apply_intrinsic(
                 transfer_subtree_holder_facts(shape, may, must, source, result);
                 transfer_env_fields(shape, source, result, may, must, true);
                 move_field_tree(shape, may, must, source, result);
+                install_present_field_storage(shape, must, result);
                 // Boxing and unboxing move the whole value, including any
                 // per-element holes recorded on its family. Carry that history
                 // to the new owner so a later read of a moved element is still
@@ -1876,7 +1877,7 @@ fn finish_reference_argument(
 /// claim publication can hand off a reference to another reference.
 #[derive(Default)]
 pub(super) struct ExclusiveAccess {
-    grants: BTreeSet<LoanRoleId>,
+    pub(super) grants: BTreeSet<LoanRoleId>,
     // Keep one origin for each target so a failed handoff can name it.
     pub(super) targets: BTreeMap<SlotId, LoanRoleId>,
     storage: BTreeSet<SlotId>,
@@ -12927,14 +12928,8 @@ fn refresh_ancestors_full(
                     if !borrowed {
                         must.insert(MustFact::can_read(parent));
                     }
-                    may.retain(|fact| {
-                        !matches!(
-                            fact,
-                            MayFact::Initialization(slot, InitAlternative::Vacant)
-                                if *slot == parent
-                        )
-                    });
                 }
+                may.remove(&MayFact::initialization(parent, InitAlternative::Vacant));
             } else {
                 must.remove(&MustFact::full(parent));
                 may.insert(MayFact::initialization(parent, InitAlternative::Vacant));

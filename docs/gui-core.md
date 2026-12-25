@@ -25,19 +25,20 @@ the action's appearance.
 ```text
 fn toolbar() -> View<Msg> {
     row([
-        text("Swatches").size(20).width(Fill),
+        text("Swatches").size(20).width(Fill).into_view(),
         button("Shuffle").on_press(Msg::Shuffle)
-            .width(104).height(36).style(primary),
-    ]).spacing(12).padding([0, 14]).align_y(Center)
+            .width(104).height(36).style(primary).into_view(),
+    ]).spacing(12).padding([0, 14]).align_y(Center).into_view()
 }
 
 fn view(m: &Model) -> View<Msg> {
+    let palette = column(swatch_rows(&(*m).colors[..])).into_view();
     stack([
-        scrollable(column(swatch_rows(&(*m).colors[..]))).height(Fill),
+        scrollable(move palette).height(Fill).into_view(),
         container(toolbar()).height(64).width(Fill)
             .style(glass).backdrop_blur(7)
-            .inset_top(24).inset_horizontal(20),
-    ])
+            .inset_top(24).inset_horizontal(20).into_view(),
+    ]).into_view()
 }
 ```
 
@@ -51,19 +52,28 @@ relative to the window content.
 
 | Public surface | Contract |
 | --- | --- |
-| `row(items)`, `column(items)` | Consume an array or a finite generator in order. All items have the same message type. |
-| `container(body)`, `scrollable(body)`, `stack(items)` | Give the content a layout box, a viewport or overlapping placements in paint order. |
+| `.into_view()` | Consume a typed builder and return `View<M>`. Keep the configured properties, children and bindings. |
+| `row(items)`, `column(items)` | Consume an array or a finite generator of `View<M>` in order. |
+| `container(body)`, `scrollable(body)`, `stack(items)` | Wrap one `View<M>` in a layout box or viewport, or stack views in paint order. |
 | `.width(...)`, `.height(...)`, `.padding(...)`, `.spacing(n)` | Use logical units. `Fill` requests available space. A padding pair sets vertical and horizontal edges. |
-| `.key(id)`, `.map(f)` | Match siblings across builds and route child messages to the parent. Neither creates a box. |
-| `.style(f)`, `.theme(theme)` | Select a widget's appearance or override theme roles in a logical subtree. |
-| `button(content).on_press(msg)` | Use text or an arbitrary view as content. Share keyboard activation, press cancellation, focus and accessibility behavior. Omit the binding to disable the button. |
+| `.key(id)`, `.theme(theme)` | Set a sibling key or override theme roles on a builder or a finished view. |
+| `.map(f)` | Convert `View<A>` to `View<B>` by mapping messages at dispatch. |
+| `.style(f)` | Select a style function that accepts the builder's widget status. |
+| `button(content).on_press(msg)` | Use a text label or a `View<M>` as content. Share keyboard activation, press cancellation, focus and accessibility behavior. Omit the binding to disable the button. |
 | `text_input(placeholder, value).on_input(f)` | Display the model value. Produce a message from each edit. Keep the caret, selection and input method preedit in widget state. |
 | `text(...)`, `canvas(...)`, custom widget | Supply measured text, custom drawing or new layout and interaction behavior. |
 
-A modifier consumes a description and returns its configured value.
-At a child boundary, all widget kinds fit in `View<M>`. Use a separate
-container for another layout or compositing boundary. Follow the
-[binding renewal rules](gui-design.md#messages-and-background-work)
+A widget modifier consumes a builder and returns the same builder type.
+For example, `button("Save").style(primary).on_press(msg)` and
+`button("Save").on_press(msg).style(primary)` both produce `Button<M>`.
+The compiler checks `primary` against `ButtonStatus`. A text builder has
+no `.on_press` selector.
+
+Call `.into_view()` once to put different widgets in the same
+[child array](gui-design.md#compose-views). The conversion preserves
+`M` and adds no layout box. A finished view exposes only operations
+common to all widgets. Apply widget-specific modifiers before conversion.
+Follow the [binding renewal rules](gui-design.md#messages-and-background-work)
 before a second activation. Drawing can coalesce several updates.
 
 ## Styles and themes
@@ -104,7 +114,7 @@ with the effective theme. Literal colors keep their values across changes.
 row([
     editor().theme(dark_theme()),
     inspector().theme(theme().accent(rgb(0x7557ff))),
-])
+]).into_view()
 ```
 
 Start with the [window theme](gui-design.md#first-backend). Apply each
@@ -143,21 +153,23 @@ When the user requests reduced motion, skip decorative transitions.
 
 ## Interactive carousel
 
-A control library can build a carousel from ordinary children. Each page
+A control library can build a carousel from ordinary views. Each page
 can contain a different set of controls. Pass the interval and transition
-to the constructor. Its result accepts the same modifiers as any other
-`View<Msg>`.
+to the constructor. Convert the configured carousel to `View<Msg>` like
+any other widget.
 
 ```text
 fn banner() -> View<Msg> {
     let options = carousel_options().interval_ms(5000).transition(Transition::Slide);
     carousel(options, [
-        button(image("product.png")).on_press(Msg::OpenProduct(7)).key(7),
+        button(image("product.png").into_view())
+            .on_press(Msg::OpenProduct(7)).key(7).into_view(),
         row([
-            button(image("trailer.png")).on_press(Msg::PlayTrailer),
-            button("Save").on_press(Msg::Save),
-        ]).key(9),
-    ])
+            button(image("trailer.png").into_view())
+                .on_press(Msg::PlayTrailer).into_view(),
+            button("Save").on_press(Msg::Save).into_view(),
+        ]).key(9).into_view(),
+    ]).into_view()
 }
 ```
 
@@ -253,7 +265,8 @@ same reorder operation without simulating pointer events.
 
 ### Owned widget dispatch
 
-The following headless example isolates one binding per widget.
+The following headless example uses a label and a button builder.
+Only the button accepts `.on_press`. Both types expose `.into_view()`.
 The row owns different widget types through [boxed interfaces](syntax.md#interfaces-implementations-and-receiver-selectors).
 Each binding keeps its typed message outside the erased widget. The
 widget decides whether to activate. The dispatcher can then transfer
@@ -269,10 +282,11 @@ import /mem as mem;
 
 interface<W> fn activate(w: &mut W) -> bool;
 interface Widget = activate;
-struct Button { presses: i64; }
+struct Button<M> { message: Option<M>; }
+struct ButtonState { presses: i64; }
 struct Label {}
 
-impl activate(b: &mut Button) -> bool {
+impl activate(b: &mut ButtonState) -> bool {
     (*b).presses += 1;
     true
 }
@@ -280,12 +294,20 @@ impl activate(label: &mut Label) -> bool { false }
 
 struct View<M> { widget: Box<dyn Widget>; message: Option<M>; }
 
-fn button<M>(message: M) -> View<M> {
-    View { widget: boxed(Button { presses: 0 }), message: Option::Some(move message) }
+fn button<M>() -> Button<M> { Button { message: Option::None } }
+fn text() -> Label { Label {} }
+
+fn on_press<M>(@b: Button<M>, msg: M) -> Button<M> = .on_press {
+    b.message = Option::Some(move msg);
+    move b
 }
 
-fn text<M>() -> View<M> {
-    View { widget: boxed(Label {}), message: Option::None }
+fn button_view<M>(b: Button<M>) -> View<M> = .into_view {
+    View { widget: boxed(ButtonState { presses: 0 }), message: move b.message }
+}
+
+fn label_view<M>(label: Label) -> View<M> = .into_view {
+    View { widget: boxed(move label), message: Option::None }
 }
 
 fn press<M>(row: &mut [View<M>], index: usize) -> Option<M> {
@@ -296,7 +318,11 @@ fn press<M>(row: &mut [View<M>], index: usize) -> Option<M> {
 }
 
 fn main() -> void {
-    let @children: Array<View<Box<i64>>> = [text(), button(boxed(7)), button(boxed(9))];
+    let @children: Array<View<Box<i64>>> = [
+        text().into_view(),
+        button().on_press(boxed(7)).into_view(),
+        button().on_press(boxed(9)).into_view(),
+    ];
     for (i in 0..len(&children[..])) {
         match (press(&mut children[..], i)) {
             Option::Some(n) => { @(fmt::println) { unbox(move n) }; },
@@ -426,10 +452,10 @@ that the carousel and palette use.
 ```text
 fn player_view(m: &PlayerModel) -> View<PlayerMsg> {
     stack([
-        video_surface((*m).stream),
+        video_surface((*m).stream).into_view(),
         subtitles(m),
         playback_controls(m),
-    ]).width(Fill).height(Fill)
+    ]).width(Fill).height(Fill).into_view()
 }
 ```
 

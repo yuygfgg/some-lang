@@ -278,6 +278,36 @@ fn vacancy_marker_requires_a_vacancy_permitting_parameter() {
 }
 
 #[test]
+fn restoring_an_enum_must_also_restore_its_exclusive_referent() {
+    let source = r#"
+        enum Ref { First(&mut i64), Second(&mut i64) }
+        fn bump(p: &mut Ref) -> void {
+            match (move *p) {
+                Ref::First(v) => { *v += 1; *p = Ref::First(move v); },
+                Ref::Second(v) => {
+                    let old = move *v;
+                    *v = old + 1;
+                    *p = Ref::Second(move v);
+                },
+            }
+        }
+        fn main() -> void {
+            let @a = 1;
+            let @b = 2;
+            let items = [Ref::First(&mut a), Ref::Second(&mut b)];
+            for (item in move items) {
+                let @r = move item;
+                bump(&mut r);
+            }
+        }
+    "#;
+    accepted("restored_referent.lang", source);
+    let invalid = source.replace("*v = old + 1;", "");
+    let errors = rejected("unrestored_referent.lang", &invalid);
+    assert_eq!(errors[0].code.code(), "C010");
+}
+
+#[test]
 fn returning_a_replaced_field_restores_the_borrowed_record() {
     let source = r#"
         struct State { pending: bool; closed: bool; }

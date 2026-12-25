@@ -15,6 +15,7 @@ rules and the existing main-thread contract.
 | Iced | some-lang proposal | Responsibility |
 | --- | --- | --- |
 | `Element<'a, Message>` | `View<M>` | Describe a widget tree that can produce messages of type `M`. |
+| Widget to element conversion | `.into_view()` | Consume a configured widget and keep its message type. |
 | `view` and `update` | Ordinary functions | Borrow the model to build views. Consume a message to change the model. |
 | `Element::map` | `.map(from_child)` | Convert a child message at dispatch. |
 | `Task<Message>` | `gui::Task<M>` | Describe work for the GUI runtime to start. |
@@ -40,6 +41,11 @@ defines its own messages. Each button carries a stable file ID. A named
 function maps the selected message to the parent. The parent decides
 how to open the file.
 
+Configure each widget on its concrete builder. For example, both
+`.on_press(msg)` and `.style(primary)` return `Button<M>`. Either can come
+first. Call `.into_view()` when an array, slot, generator or return type
+requires `View<M>`. A component such as `picker` already returns a view.
+
 ```text
 import /string;
 
@@ -56,15 +62,16 @@ gen file_rows(files: &[File]) -> View<PickerMsg> {
     for (file in files) {
         let id = (*file).id;
         yield row([
-            text((*file).name.as_bytes()).width(Fill),
-            button("Open").on_press(PickerMsg::Open(id)),
-        ]).spacing(8).key(id);
+            text((*file).name.as_bytes()).width(Fill).into_view(),
+            button("Open").on_press(PickerMsg::Open(id)).into_view(),
+        ]).spacing(8).key(id).into_view();
     }
 }
 
 fn picker(files: &[File]) -> View<PickerMsg> {
-    if (len(files) == 0) { return text("No files"); }
-    scrollable(column(file_rows(files)).spacing(6))
+    if (len(files) == 0) { return text("No files").into_view(); }
+    let rows = column(file_rows(files)).spacing(6).into_view();
+    scrollable(move rows).into_view()
 }
 
 fn from_picker(msg: PickerMsg) -> Msg { Msg::Picker(move msg) }
@@ -72,8 +79,8 @@ fn from_picker(msg: PickerMsg) -> Msg { Msg::Picker(move msg) }
 fn view(m: &Model) -> View<Msg> {
     column([
         picker(&(*m).files[..]).map(from_picker),
-        button("Close file").on_press(Msg::Close),
-    ]).spacing(12).padding(16)
+        button("Close file").on_press(Msg::Close).into_view(),
+    ]).spacing(12).padding(16).into_view()
 }
 
 fn update(m: &mut Model, msg: Msg) -> void {
@@ -88,9 +95,13 @@ fn main() -> void {
 }
 ```
 
-- `row` and `column` accept arrays or finite generators. The container
+- `row` and `column` accept an `Array<View<M>>` or a finite generator
+  that yields `View<M>`. The container
   consumes the children in order during the build. Use a [range request](gui-core.md#long-lists)
   for a large data source.
+- `.into_view()` erases the widget type. The compiler checks the
+  [widget-specific modifiers](gui-core.md#what-belongs-in-the-core)
+  before conversion. The conversion adds no layout node.
 - All siblings produce the same message type. A [message map](https://github.com/iced-rs/iced/blob/0.14.0/core/src/element.rs#L189-L200)
   changes `View<A>` to `View<B>` with a function of type `fn(A) -> B`.
   Invoke it only when an event produces an `A`. A map adds no layout box.
@@ -481,7 +492,8 @@ from committed edits. Report the caret rectangle for candidate placement.
 
 Keep the compiler and editor in the test plan. With source transformations
 disabled, check completion, hover, signature help and navigation in nested
-views. Include negative cases for escaping borrows and incompatible messages.
+views. Check that the compiler rejects a button style on a text widget,
+a button builder in an array of views, escaping borrows and incompatible messages.
 Reduce compiler failures to regression tests before changing the public API.
 
 ## Open decisions

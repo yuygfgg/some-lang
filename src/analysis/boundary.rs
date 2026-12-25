@@ -1182,7 +1182,11 @@ pub(super) fn reference_targets(state: &AbstractState, slot: SlotId) -> BTreeSet
 
 /// Identify the reference fields and referents a partition passes to a
 /// call. Their presence can vary even when the selected function is fixed.
-pub(super) fn argument_bindings(base: &BaseState, holders: &BTreeSet<SlotId>) -> Vec<MayFact> {
+pub(super) fn argument_bindings(
+    shape: &ContextShape,
+    base: &BaseState,
+    holders: &BTreeSet<SlotId>,
+) -> Vec<MayFact> {
     let mut bindings = Vec::new();
     if let Some(may) = base.may().filter(|_| !holders.is_empty()) {
         let mut loans = BTreeSet::new();
@@ -1194,9 +1198,13 @@ pub(super) fn argument_bindings(base: &BaseState, holders: &BTreeSet<SlotId>) ->
                 }
             }
         }
+        // Follow the same grants as the call's restoration check. An argument
+        // can point to the same enum in two partitions but borrow a different
+        // value through each variant.
+        let grants = super::transfer::exclusive_access(shape, may, &loans).grants;
         bindings.extend(
             may.iter()
-                .filter(|f| matches!(f, MayFact::Targets(loan, _) if loans.contains(loan))),
+                .filter(|f| matches!(f, MayFact::Targets(loan, _) if grants.contains(loan))),
         );
     }
     bindings
